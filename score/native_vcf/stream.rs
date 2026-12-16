@@ -349,6 +349,7 @@ pub(super) fn score_source(
     let scanned = match scan(reading, &plan, person_iids.len()) {
         // The input is read again a block at a time, holding the least any scan holds at a record.
         Err(refused) if refused.is::<Refusal>() => {
+            eprintln!("> The memory budget is tight: reading the input again in smaller steps.");
             let (mut reading, header_len) = Reading::open(open_variant_source(input_path)?, batch_blocks)?;
             reading.pass(header_len);
             scan(reading, &BatchPlan { batch_blocks: 1, ..plan }, person_iids.len())
