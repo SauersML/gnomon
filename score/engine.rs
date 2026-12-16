@@ -39,8 +39,9 @@ const SHARED_BATCH_BYTES: usize = 32 << 20;
 const MAX_BATCH_ROWS: usize = 4096;
 /// Bytes one read takes at most, when it covers more than one row.
 const READ_BYTES: usize = 1 << 20;
-/// Unneeded bytes a read runs through rather than stop: less than a page, they cost no more I/O.
-const READ_GAP: u64 = 4096;
+/// Unneeded bytes a read runs through rather than stop: they take less time than another read does
+/// from a disk, and about as little as one from memory.
+const READ_GAP: u64 = 64 << 10;
 /// Cell bytes a walk job covers, so that they stay in a core's cache while rows pass over them.
 const WALK_CELL_BYTES: usize = 512 << 10;
 
