@@ -577,6 +577,13 @@ impl<'a> RecordAccumulator<'a> {
         self.totals.apply(self.rules_by_key);
     }
 
+    /// Gives back the queues of the batches applied so far.
+    fn release(&mut self) {
+        self.totals.unapplied = Vec::new();
+        self.totals.unapplied_runs = Vec::new();
+        self.totals.unapplied_weights = Vec::new();
+    }
+
     /// What the accumulator holds between batches besides [`RecordAccumulator::bytes`]: the
     /// records taken at a position not yet decided and those waiting inside blocks, the buffers of
     /// its queues, which keep their size once emptied, and with `--unmatched-report`, the alleles seen kept so far.
@@ -3053,11 +3060,14 @@ fn decode_vcf_line(
         });
     }
     let mut record = noodles_vcf::Record::default();
-    let fit = VcfReader::new(line)
+    let mut fit = VcfReader::new(line)
         .read_record(&mut record)
         .map_err(Into::into)
         .and_then(|_| decode_scored_record(&record, inside, context, decoded, share));
     share.give(read);
+    if let Ok(Fit::Beyond { need, .. }) = &mut fit {
+        *need = need.saturating_add(read);
+    }
     fit
 }
 
@@ -7414,6 +7424,25 @@ mod tests {
                 .expect("gzip score");
             assert_same_native_result(&expected, &actual, label);
         }
+    }
+
+    /// Cut between two blocks, what is left inflates without an error, and scored without a word.
+    #[test]
+    fn a_vcf_cut_between_two_blocks_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (vcf, score) = prefilter_cohort();
+        let score_path = dir.path().join("score.gnomon.tsv");
+        std::fs::write(&score_path, &score).expect("write score");
+        let path = dir.path().join("cut.vcf.gz");
+        let score_of = || score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None);
+        let blocks: Vec<Vec<u8>> = vcf.as_bytes().chunks(512).map(bgzf_block).collect();
+        for kept in [blocks.len() / 2, blocks.len()] {
+            std::fs::write(&path, blocks[..kept].concat()).expect("write cut file");
+            let refused = score_of().expect_err("a cut file").to_string();
+            assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
+        }
+        std::fs::write(&path, bgzf_bytes(vcf.as_bytes(), 512)).expect("write whole file");
+        score_of().expect("the whole file");
     }
 
     #[test]

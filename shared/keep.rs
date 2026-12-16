@@ -15,7 +15,11 @@ pub(crate) fn kept_people<'p>(
         return Ok((0..iids.count()).collect());
     };
     let refused = |problem: String| format!("Keep file '{}' {problem}", path.display());
-    let text = std::fs::read_to_string(path).map_err(|error| refused(format!("could not be read: {error}")))?;
+    let bytes = std::fs::read(path).map_err(|error| refused(format!("could not be read: {error}")))?;
+    let text = std::str::from_utf8(&bytes).map_err(|error| {
+        let line = 1 + memchr::memchr_iter(b'\n', &bytes[..error.valid_up_to()]).count();
+        refused(format!("is not UTF-8 text on line {line}"))
+    })?;
     // Each IID's place, and whether another person has it too.
     let mut places: AHashMap<&str, (usize, bool)> = AHashMap::new();
     for (place, iid) in iids.enumerate() {
@@ -66,7 +70,7 @@ mod tests {
             (b"I0\ntwice\n", "whose IID several people have: twice"),
             (b"\n  \n#IID\n", "lists nobody"),
             // A name in Latin-1.
-            (b"I0\nP\xe9ter\nI2\n", "could not be read"),
+            (b"I0\nP\xe9ter\nI2\n", "is not UTF-8 text on line 2"),
         ];
         for (bytes, problem) in refused {
             let error = keep(bytes).expect_err(problem);
