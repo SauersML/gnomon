@@ -7991,34 +7991,8 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
-    #[test]
-    fn variant_source_skips_headers_when_concatenating_directory() {
-        let dir = tempdir().unwrap();
-        let files = [
-            ("chr2.bcf", vec![0x20]),
-            ("chr10.bcf", vec![0x10]),
-            ("chr1.bcf", vec![0x01]),
-        ];
-
-        for (name, payload) in &files {
-            let path = dir.path().join(name);
-            write_fake_bcf(&path, payload).unwrap();
-        }
-
-        let mut expected = fake_bcf_header();
-        expected.extend_from_slice(&[0x01]);
-        expected.extend_from_slice(&[0x20]);
-        expected.extend_from_slice(&[0x10]);
-
-        let source = open_variant_source(dir.path()).unwrap();
-        let bytes = read_all(source);
-
-        assert_eq!(bytes, expected);
-    }
-
     /// A folder with a part that is cut between two blocks is refused by that part's name,
-    /// wherever it stands: by the source, and by the dataset that a fit, a projection and the
-    /// sex check open.
+    /// wherever it stands, by the dataset that a fit, a projection and the sex check open.
     #[test]
     fn a_folder_with_a_part_cut_between_two_blocks_is_refused() {
         use crate::map::io::VcfLikeDataset;
@@ -8038,7 +8012,6 @@ mod tests {
             std::fs::write(&path, &whole).unwrap();
             parts.push((path, whole));
         }
-        open_variant_source(dir.path()).unwrap();
         VcfLikeDataset::open(dir.path()).unwrap();
         for ((path, whole), name) in parts.iter().zip(names) {
             let last = whole.len() - crate::files::BGZF_EOF_BLOCK.len();
@@ -8046,8 +8019,6 @@ mod tests {
             for cut in [last, last + 1, last + 17] {
                 std::fs::write(path, &whole[..cut]).unwrap();
                 let expected = format!("{name}' is truncated");
-                let source = open_variant_source(dir.path()).err().unwrap().to_string();
-                assert!(source.contains(&expected), "{cut}: {source}");
                 let dataset = VcfLikeDataset::open(dir.path()).err().unwrap().to_string();
                 assert!(dataset.contains(&expected), "{cut}: {dataset}");
             }
