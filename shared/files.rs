@@ -1904,6 +1904,44 @@ fn upload_mark(headers: &HeaderMap) -> Option<String> {
     mark.to_str().ok().map(str::to_string)
 }
 
+fn fetch_http_length(client: &Client, url: &str) -> Result<u64, PipelineError> {
+    match client.head(url).send() {
+        Ok(response) if response.status().is_success() => {
+            if let Some(len) =
+                HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH))
+            {
+                return Ok(len);
+            }
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    let response = client
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .map_err(|e| PipelineError::Io(format!("Failed to request HTTP range for {url}: {e:?}")))?;
+
+    if response.status() == StatusCode::PARTIAL_CONTENT
+        && let Some(total) =
+            HttpByteRangeSource::parse_content_range(response.headers().get(CONTENT_RANGE))
+    {
+        return Ok(total);
+    }
+
+    if response.status() == StatusCode::OK
+        && let Some(len) =
+            HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH))
+    {
+        return Ok(len);
+    }
+
+    let status = response.status();
+    Err(PipelineError::Io(format!(
+        "Failed to determine content length for {url}: HTTP {status}"
+    )))
+}
+
 struct HttpByteRangeSource {
     fetcher: Arc<HttpSegmentFetcher>,
     cache: Mutex<RemoteCache>,
@@ -2128,6 +2166,66 @@ impl ByteRangeSource for HttpByteRangeSource {
         }
 
         Ok(())
+    }
+}
+
+struct HttpStreamingReader {
+    client: Client,
+    url: String,
+    response: Option<reqwest::blocking::Response>,
+    done: bool,
+}
+
+impl HttpStreamingReader {
+    fn new(client: Client, url: String) -> Self {
+        Self {
+            client,
+            url,
+            response: None,
+            done: false,
+        }
+    }
+
+    fn start_response(&mut self) -> io::Result<()> {
+        if self.response.is_some() {
+            return Ok(());
+        }
+        let response = self.client.get(&self.url).send().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("Failed to start HTTP read for {}: {e}", self.url),
+            )
+        })?;
+        if !response.status().is_success() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "HTTP read for {} returned unexpected status {}",
+                    self.url,
+                    response.status()
+                ),
+            ));
+        }
+        self.response = Some(response);
+        Ok(())
+    }
+}
+
+impl Read for HttpStreamingReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.done {
+            return Ok(0);
+        }
+        self.start_response()?;
+        let response = self.response.as_mut().unwrap();
+        let read = response.read(buf)?;
+        if read == 0 {
+            self.done = true;
+        }
+        Ok(read)
     }
 }
 
