@@ -4,6 +4,7 @@
     python3 benches/parity.py                      everything: 26da4ccd against this checkout
     python3 benches/parity.py --size small         correctness only, a few minutes
     python3 benches/parity.py --only 'score.*bcf'  some cases
+    python3 benches/parity.py --size huge --threads 4    250,000 people, as in map/README.md
     python3 benches/parity.py --new REV_OR_BINARY --old REV_OR_BINARY
     python3 benches/parity.py --list               the cases
 
@@ -73,6 +74,7 @@ TOLERANCE = {"scores": 1e-10, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "var
              "predictions": 1e-4}
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
+PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's PCs; plink2's solver is approximate
 
 # ------------------------------------------------------------------ the cases
 
@@ -81,7 +83,7 @@ class Case(object):
     def __init__(self, name, size, steps, extra=None, plink2=None, tolerance=None):
         self.name, self.size, self.steps = name, size, steps  # steps: (command, values, flags); the last is timed
         self.extra = extra or {}      # further outputs: kind -> path
-        self.plink2 = plink2          # (genotype flags, score file, further flags, tolerance or None)
+        self.plink2 = plink2          # (genotype flags, score file or None for a PCA, further flags, tolerance)
         self.tolerance = tolerance or {}
 
 
@@ -139,7 +141,8 @@ def cases():
                 plink2=(flag, table + ".tsv", "", PLINK2_TOLERANCE))
         add("score/%s/keep-tenth" % geno, "large", score(geno, "one.tsv", "--keep tenth.txt"),
             plink2=(flag, "one.tsv", "--keep tenth.txt", PLINK2_TOLERANCE))
-        add("fit/%s" % geno, "large", [fit(geno)])
+        add("fit/%s" % geno, "large", [fit(geno, "--list autosomes.txt")],
+            plink2=(flag, None, "--autosome", PCA_TOLERANCE))
         add("project/%s" % geno, "large", [fit(geno, "--keep tenth.txt"), ("project", {"geno": geno}, "")])
         add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")])
     add("fit/cohort.bed/ld", "large", [fit("cohort.bed", "--ld")])
@@ -151,6 +154,12 @@ def cases():
     add("fit/tenth.vcf.gz", "large", [fit("tenth.vcf.gz")])
     add("score/person.vcf.gz/genome", "large", score("person.vcf.gz", "genome.tsv"),
         plink2=("--vcf person.vcf.gz dosage=DS", "genome.tsv", "", DOSAGE_TOLERANCE))
+    add("fit/cohort.bed", "huge", [fit("cohort.bed")], plink2=("--bfile cohort", None, "", PCA_TOLERANCE))
+    add("fit/cohort.bed/keep-tenth", "huge", [fit("cohort.bed", "--keep tenth.txt")],
+        plink2=("--bfile cohort", None, "--keep tenth.txt", PCA_TOLERANCE))
+    for table in ["one", "sparse"]:
+        add("score/cohort.bed/" + table, "huge", score("cohort.bed", table + ".tsv"),
+            plink2=("--bfile cohort", table + ".tsv", "", PLINK2_TOLERANCE))
     return out
 
 
@@ -480,6 +489,23 @@ def compare_plink2(sscore, plink, tolerance):
     return worst, where if worst > tolerance else None
 
 
+def compare_pca(pcs, eigenvectors, tolerance):
+    """The share of each PC that plink2's PCs do not span. Its eigenvectors are orthonormal."""
+    ours = {l[0]: list(map(float, l[1:])) for l in (t.split("\t") for t in as_text(pcs)) if l[0] != "#IID"}
+    rows = [l.split("\t") for l in as_text(eigenvectors)]
+    first = rows[0].index("PC1")
+    theirs = {r[rows[0].index("IID") if "IID" in rows[0] else 0]: list(map(float, r[first:])) for r in rows[1:]}
+    if set(ours) != set(theirs):
+        return 1.0, "other people than plink2: %d against %d" % (len(ours), len(theirs))
+    people, outside = sorted(ours), []
+    for c in range(len(ours[people[0]])):
+        column = [ours[p][c] for p in people]
+        inside = sum(sum(x * theirs[p][k] for x, p in zip(column, people)) ** 2 for k in range(len(rows[1]) - first))
+        outside.append(max(0.0, 1.0 - inside / sum(x * x for x in column)))
+    worst = max(outside)
+    return worst, "%.2g of PC%d lies outside plink2's PCs" % (worst, outside.index(worst) + 1) if worst > tolerance else None
+
+
 # ------------------------------------------------------------------ the whole comparison
 
 class Session(object):
@@ -513,7 +539,8 @@ class Session(object):
         steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --make-pgen --out joined"],
                  "large": ["--bfile cohort --make-pgen --out cohort",
                            "--bfile cohort --keep tenth.txt --export vcf bgz --out tenth",
-                           "--bfile cohort --keep tenth.txt --export bcf --out tenth"]}[size]
+                           "--bfile cohort --keep tenth.txt --export bcf --out tenth"],
+                 "huge": []}[size]
         for step in steps:
             with open(os.path.join(root, "plink2.log"), "a") as log:
                 sh([self.plink2] + step.split() + ["--threads", str(self.options.threads)], cwd=root, stdout=log)
@@ -548,12 +575,16 @@ class Session(object):
         if key not in self.plink2_runs:
             cwd = os.path.join(self.work, "plink2-%d" % len(self.plink2_runs))
             link_tree(self.data_for(case.size), cwd)
-            with open(os.path.join(cwd, table)) as lines:
-                columns = len(next(lines).split("\t"))
-            command = "%s --score %s 1 2 header-read no-mean-imputation cols=+scoresums --score-col-nums 4-%d %s " \
-                      "--threads %d --out plink" % (genotypes, table, columns, flags, self.options.threads)
+            if table is None:
+                task, output = "--pca approx allele-wts 4", "plink.eigenvec"
+            else:
+                with open(os.path.join(cwd, table)) as lines:
+                    columns = len(next(lines).split("\t"))
+                task = "--score %s 1 2 header-read no-mean-imputation cols=+scoresums --score-col-nums 4-%d" % (table, columns)
+                output = "plink.sscore"
+            command = "%s %s %s --threads %d --out plink" % (genotypes, task, flags, self.options.threads)
             result = run([self.plink2] + command.split(), cwd, self.options.threads, self.options.timeout)
-            self.plink2_runs[key] = (result, os.path.join(cwd, "plink.sscore"))
+            self.plink2_runs[key] = (result, os.path.join(cwd, output))
         return self.plink2_runs[key]
 
 
@@ -569,7 +600,7 @@ def one_case(session, case, programs, golden, saved):
     if genotype and not os.path.exists(os.path.join(data, genotype)):
         return dict(row, status="NOT RUN", detail="no plink2 to write " + genotype)
     results, places = {}, {}
-    repeats = options.repeat if case.size == "large" else 1
+    repeats = 1 if case.size == "small" else options.repeat
     labels = [w for w in ("old", "new") if w in programs]
     for r in range(repeats):
         for which in labels if r % 2 == 0 else labels[::-1]:  # alternate the order, so drift hits both
@@ -633,9 +664,10 @@ def one_case(session, case, programs, golden, saved):
         if result["code"] != 0:
             row["plink2"]["problem"] = "plink2 failed: " + result["log"]
         else:
+            check, kind = (compare_pca, "pcs") if case.plink2[1] is None else (compare_plink2, "scores")
             for which in labels:
                 if row[which]["code"] == 0:
-                    gap, wrong = compare_plink2(os.path.join(places[which], "out.sscore"), path, case.plink2[3])
+                    gap, wrong = check(os.path.join(places[which], expected_outputs(which, case)[kind]), path, case.plink2[3])
                     row["plink2"][which] = {"gap": gap, "wrong": wrong}
             if row["plink2"].get("new", {}).get("wrong"):
                 row["plink2"]["problem"] = "new is not plink2's: " + row["plink2"]["new"]["wrong"]
@@ -651,7 +683,7 @@ def one_case(session, case, programs, golden, saved):
 
 def report(rows, header):
     lines = ["", header, ""]
-    for size in ("small", "large"):
+    for size in ("small", "large", "huge"):
         chosen = [r for r in rows if r["size"] == size]
         if not chosen:
             continue
@@ -689,7 +721,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--old", default=OLD, help="revision or binary (default: %(default).8s)")
     parser.add_argument("--new", default=".", help="revision or binary (default: this checkout)")
-    parser.add_argument("--size", choices=["small", "large", "all"], default="all")
+    parser.add_argument("--size", choices=["small", "large", "all", "huge"], default="all",
+                        help="all is small and large")
     parser.add_argument("--only", default="", help="regular expression over case names")
     parser.add_argument("--repeat", type=int, default=3, help="runs of each large case (default 3; the median is reported)")
     parser.add_argument("--cold", action="store_true", help="drop the inputs from the page cache before each run (Linux)")
@@ -706,7 +739,7 @@ def main():
     parser.add_argument("--list", action="store_true")
     options = parser.parse_args()
     self_check()
-    chosen = [c for c in cases() if options.size in ("all", c.size) and re.search(options.only, c.name)]
+    chosen = [c for c in cases() if (c.size == options.size or options.size == "all" and c.size != "huge") and re.search(options.only, c.name)]
     if options.list:
         print("\n".join("%-6s %s" % (c.size, c.name) for c in chosen))
         return 0

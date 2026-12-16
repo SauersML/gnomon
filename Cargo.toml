@@ -136,39 +136,19 @@ unused_imports = "deny"
 [dev-dependencies]
 # Only to build a dominated-plateau refusal in calibrate's error-mapping test; same rev as gam.
 gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "5a2cbcaebba1a1c8dd0bb7ce849db04cbc604c3b" }
-criterion = { version = "0.5", features = ["html_reports"] }
 rand = "0.10.0"
-rand_distr = "0.6.0"
 tempfile = "3.21"
 approx = "0.5"
 reqwest = { version = "0.12.8", default-features = false, features = ["blocking", "rustls-tls"] }
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
-logtest = "2"
-serial_test = "3.2.0"
 
 [build-dependencies]
 walkdir = "2.5.0"
 grep = "0.3.2"
 
-[[bench]]
-name = "path_benchmark"
-harness = false
-
-# The probes are programs with their own main, which the default bench harness would never call.
-[[bench]]
-name = "map_memory_probe"
-harness = false
-
+# A program with its own main, which the default bench harness would never call.
 [[bench]]
 name = "packed_score_probe"
-harness = false
-
-[[bench]]
-name = "prepare_probe"
-harness = false
-
-[[bench]]
-name = "process_census_probe"
 harness = false
 
 [[test]]

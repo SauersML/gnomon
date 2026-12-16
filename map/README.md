@@ -540,20 +540,3 @@ marker classes. These are model-based
 design quantities: linkage, uncertainty in `F_c`, or violation of the rank-one
 spike model must be reflected in the effective marker counts or external error
 bounds rather than hidden by the calculator.
-
-The corresponding Lean proof graph can be checked on MSI without rebuilding
-the full `Calibrator` library:
-
-```bash
-sbatch scripts/msi-pc-proof-fast.sbatch
-```
-
-Pass a leaf target such as `Calibrator.PCCorrectability.Phase` while iterating.
-The job deliberately preserves Lake's incremental state; using `lake -R` here
-forces a project-wide replay and defeats the fast path.
-
-`Threshold`, `Geometry`, `Design`, and `Nonidentifiability` separate scalar
-definitions, sharp design criteria, and the two proof families; `Overlap`,
-`Phase`, and `Frequency` are independent sibling leaves. Target the file being
-edited and reserve the umbrella target for final integration, avoiding
-recompilation of unrelated layers.

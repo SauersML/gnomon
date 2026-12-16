@@ -3,6 +3,7 @@
 small  203 people. Every input format of the same genotypes: multi-allelic sites, indels, missing
        calls, haploid X and Y, a site nobody was called at, five populations, and linkage.
 large  50,000 people by 40,000 autosomal sites, plus X and Y, and one person with 500,000 sites.
+huge   250,000 people by 20,000 autosomal sites, the cohort of the tables in map/README.md.
 """
 import gzip
 import os
@@ -358,16 +359,18 @@ def interleave(low, high, n):
     return out.to_bytes(2 * ((n + 7) // 8), "little")[:(n + 3) // 4]
 
 
-def large(root, n=50000, autosomal=40000):
-    rng = random.Random(7)
+def cohort(root, rng, n, autosomal, sex_chromosomes):
+    """cohort.bed with POPULATIONS equal groups, and scores over all its autosomal sites."""
     each = n // POPULATIONS
     everyone = (1 << n) - 1
     male = int("01" * (n // 2), 2)
-    rows, tested = [], []
+    rows = []
     with open(root + "/cohort.bed", "wb") as bed, open(root + "/cohort.bim", "w") as bim:
         bed.write(b"\x6c\x1b\x01")
         plan = [(str(c), autosomal // 22 + (c <= autosomal % 22), 100000000 // c) for c in range(1, 23)]
-        for chrom, count, end in plan + [("X", 2000, 150000000), ("Y", 500, 26000000)]:
+        if sex_chromosomes:
+            plan += [("X", 2000, 150000000), ("Y", 500, 26000000)]
+        for chrom, count, end in plan:
             for pos in sorted(rng.sample(range(2800000, 2800000 + end), count)):
                 ref = rng.choice(BASES)
                 alt = rng.choice([b for b in BASES if b != ref])
@@ -388,15 +391,26 @@ def large(root, n=50000, autosomal=40000):
                 bim.write("%s\t%s:%d\t0\t%d\t%s\t%s\n" % (chrom, chrom, pos, pos, alt, ref))
                 if chrom not in "XY":
                     rows.append(("%s:%d" % (chrom, pos),) + ((alt, ref) if rng.random() < 0.5 else (ref, alt)))
-    write(root + "/cohort.fam", "".join("P%05d P%05d 0 0 %d -9\n" % (i, i, 1 if male >> i & 1 else 2) for i in range(n)))
-    write(root + "/tenth.txt", "".join("P%05d\n" % i for i in range(0, n, 10)))
+    write(root + "/cohort.fam", "".join("P%06d P%06d 0 0 %d -9\n" % (i, i, 1 if male >> i & 1 else 2) for i in range(n)))
+    write(root + "/tenth.txt", "".join("P%06d\n" % i for i in range(0, n, 10)))
 
-    def weights(k, chosen):
-        return [["%.6g" % rng.gauss(0, 0.01) for _ in range(k)] for _ in chosen]
+    write(root + "/autosomes.txt", "".join(r[0].replace(":", "\t") + "\n" for r in rows))
+    native_scores(root + "/one.tsv", rows, ["ONE"], weights(rng, 1, rows))
+    native_scores(root + "/sparse.tsv", rows[::80], ["SPARSE"], weights(rng, 1, rows[::80]))
+    native_scores(root + "/hundred.tsv", rows, ["H%d" % i for i in range(100)], weights(rng, 100, rows))
 
-    native_scores(root + "/one.tsv", rows, ["ONE"], weights(1, rows))
-    native_scores(root + "/sparse.tsv", rows[::80], ["SPARSE"], weights(1, rows[::80]))
-    native_scores(root + "/hundred.tsv", rows, ["H%d" % i for i in range(100)], weights(100, rows))
+
+def weights(rng, k, rows):
+    return [["%.6g" % rng.gauss(0, 0.01) for _ in range(k)] for _ in rows]
+
+
+def huge(root):
+    cohort(root, random.Random(8), 250000, 20000, False)
+
+
+def large(root):
+    rng = random.Random(7)
+    cohort(root, rng, 50000, 40000, True)
 
     # One person's imputed genome, and a genome-wide score for it.
     calls = ["0/0:0.02"] * 6 + ["0/1:1.01", "0/1:0.97", "1/1:1.99", "./.:."]
@@ -409,8 +423,8 @@ def large(root, n=50000, autosomal=40000):
             if rng.random() < 0.4:
                 rows.append(("%d:%d" % (c, pos), alt, ref) if rng.random() < 0.5 else ("%d:%d" % (c, pos), ref, alt))
     bgzf(root + "/person.vcf.gz", "".join(lines).encode())
-    native_scores(root + "/genome.tsv", rows, ["GENOME"], weights(1, rows))
+    native_scores(root + "/genome.tsv", rows, ["GENOME"], weights(rng, 1, rows))
 
 
 if __name__ == "__main__":
-    {"small": small, "large": large}[sys.argv[1]](sys.argv[2])
+    {"small": small, "large": large, "huge": huge}[sys.argv[1]](sys.argv[2])
