@@ -94,13 +94,14 @@ impl Object {
     }
 
     /// A reader that fetches `ranges`, which ascend and are disjoint, of a remote object ahead of
-    /// its caller. `None` for another object, and when the opening request gave them all.
+    /// its caller, near ones with one request. `None` for another object, and when the opening
+    /// request gave them all.
     fn read_ahead(&self, mut ranges: Vec<Range<u64>>) -> Option<PlannedReader> {
         let RangeAccess::Ranged(fetch) = &self.access else {
             return None;
         };
         ranges.retain(|range| range.end > self.first.len() as u64);
-        let plan = BedReadPlan::over(ranges);
+        let plan = BedReadPlan::over(join_near(ranges));
         (!plan.is_empty()).then(|| PlannedReader::with_limits(plan, Arc::clone(fetch), remote_limits()))
     }
 
@@ -163,13 +164,59 @@ fn read_exact_at(file: &File, mut dst: &mut [u8], mut offset: u64) -> io::Result
     Ok(())
 }
 
+/// Fills `pieces`, each with its place in `file`, on the pool: those near one another with one read.
+fn read_pieces(file: &File, mut pieces: Vec<(u64, &mut [u8])>) -> io::Result<()> {
+    let mut reads = Vec::new();
+    let mut rest = &mut pieces[..];
+    while !rest.is_empty() {
+        let taken = one_read(rest.iter().map(|(offset, piece)| *offset..*offset + piece.len() as u64));
+        let (read, after) = std::mem::take(&mut rest).split_at_mut(taken);
+        reads.push(read);
+        rest = after;
+    }
+    reads.into_par_iter().try_for_each_init(Vec::new, |span: &mut Vec<u8>, read| {
+        if let [(offset, piece)] = read {
+            return read_local(file, *offset, piece);
+        }
+        let start = read[0].0;
+        let end = read.last().map_or(start, |(offset, piece)| *offset + piece.len() as u64);
+        span.resize((end - start) as usize, 0);
+        read_exact_at(file, span, start)?;
+        for (offset, piece) in read {
+            let at = (*offset - start) as usize;
+            piece.copy_from_slice(&span[at..at + piece.len()]);
+        }
+        Ok(())
+    })
+}
+
+/// How many of `pieces` of a local file one read takes in: the first, and those that follow it with
+/// no more than a request's gap ahead of each, as long as the read stays short.
+pub(crate) fn one_read(mut pieces: impl Iterator<Item = Range<u64>>) -> usize {
+    let Some(first) = pieces.next() else {
+        return 0;
+    };
+    let mut end = first.end;
+    let near = |piece: &Range<u64>| {
+        let joins = (end..=end + LARGEST_GAP).contains(&piece.start) && piece.end - first.start <= LOCAL_READ_LEN as u64;
+        end = piece.end;
+        joins
+    };
+    1 + pieces.take_while(near).count()
+}
+
 /// The fewest ranges that cover `needed`, which ascend, with no two of them nearer than one
 /// request's gap.
 pub(crate) fn join_near(needed: impl IntoIterator<Item = Range<u64>>) -> Vec<Range<u64>> {
+    join_within(LARGEST_GAP, needed)
+}
+
+/// The fewest ranges that cover `needed`, which ascend, with more than `gap` bytes between them.
+pub(crate) fn join_within(gap: u64, needed: impl IntoIterator<Item = Range<u64>>) -> Vec<Range<u64>> {
     let mut ranges: Vec<Range<u64>> = Vec::new();
     for range in needed {
         match ranges.last_mut() {
-            Some(last) if range.start <= last.end.saturating_add(LARGEST_GAP) => {
+            Some(last) if range.start <= last.end.saturating_add(gap) => {
                 last.end = last.end.max(range.end);
             }
             _ => ranges.push(range),
@@ -319,11 +366,7 @@ impl Read for RangeReader {
                         .map_err(io::Error::other)?;
                 }
             }
-            (_, RangeAccess::Local(_)) => {
-                pieces
-                    .into_par_iter()
-                    .try_for_each(|(offset, piece)| self.object.read_at(offset, piece))?;
-            }
+            (_, RangeAccess::Local(file)) => read_pieces(file, pieces)?,
             _ => {
                 for (offset, piece) in pieces {
                     self.object.read_at(offset, piece)?;
@@ -344,6 +387,20 @@ mod tests {
         let joined = join_near([0..10, 10..20, 15..18, 20 + gap..30 + gap, 31 + 2 * gap..40 + 2 * gap]);
         assert_eq!(joined, [0..30 + gap, 31 + 2 * gap..40 + 2 * gap]);
         assert_eq!(join_near([]), Vec::<Range<u64>>::new());
+    }
+
+    #[test]
+    fn one_read_takes_in_near_pieces_and_stays_short() {
+        let every = |step: u64| (0..1_000).map(move |piece| piece * step..piece * step + 10);
+        assert_eq!(one_read(every(10)), 1_000);
+        assert_eq!(one_read(every(50_000)), 1 + (LOCAL_READ_LEN - 10) / 50_000);
+        assert_eq!(one_read(every(LARGEST_GAP + 10)), 1 + (LOCAL_READ_LEN - 10) / (LARGEST_GAP as usize + 10));
+        assert_eq!(one_read(every(LARGEST_GAP + 11)), 1);
+        // One behind the first, one that overlaps it, and a first that is long by itself.
+        assert_eq!(one_read([100..200, 50..60].into_iter()), 1);
+        assert_eq!(one_read([100..200, 150..250].into_iter()), 1);
+        let long = 3 * LOCAL_READ_LEN as u64;
+        assert_eq!(one_read([0..long, long..long + 1].into_iter()), 1);
     }
 
     #[test]

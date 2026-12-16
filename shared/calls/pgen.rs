@@ -7,7 +7,7 @@
 use super::bed::{MAGIC, clear_padding};
 use super::fetched::Fetched;
 use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch, of_file};
-use super::{Build, CallSource, Calls, Locus, Positions, Sample, SiteBatch, Unit};
+use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::adapt_plink2::{Decoding, DecoderPool, PgenDecoder, PgenHeader, PsamInfo, count_other_allele};
 use crate::files::{ByteRangeSource, open_text_source};
 use crate::pipeline_error::PipelineError;
@@ -25,6 +25,8 @@ pub struct PgenCalls {
     stride: usize,
     /// Whether the hard calls are read where a record stores dosages beside them.
     hard: bool,
+    /// As in [`CallSource::highest`].
+    highest: Vec<(Chrom, u32)>,
 }
 
 struct Fileset {
@@ -101,6 +103,7 @@ impl PgenCalls {
             samples,
             filesets,
             hard: false,
+            highest: Vec::new(),
         })
     }
 
@@ -263,6 +266,7 @@ impl CallSource for PgenCalls {
     ) -> Result<(), PipelineError> {
         let people = self.samples.len();
         let (found, records) = self.rows(wanted.into())?;
+        self.highest.clone_from(&found.chroms);
         let dosed = |row: &Row| !self.hard && self.filesets[row.fileset as usize].header.holds_dosages(row.record);
         let len = |dosages| if dosages { people * size_of::<i32>() } else { self.stride };
         let mut codes = Vec::new();
@@ -292,11 +296,14 @@ impl CallSource for PgenCalls {
         }
         Ok(())
     }
+
+    fn highest(&self) -> &[(Chrom, u32)] {
+        &self.highest
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::Chrom;
     use super::*;
     use crate::reader::tests::serve;
     use std::path::Path;
@@ -397,6 +404,7 @@ mod tests {
         assert_eq!(source.loci().expect("loci"), loci);
         let wanted: Positions = [(Chrom::parse("chr2"), 300), (Chrom::parse("3"), 50)].into_iter().collect();
         assert_eq!(read_rows(&mut source, Some(&wanted), 1 << 20).0.len(), 3);
+        assert_eq!(source.highest(), [(Chrom::parse("1"), 50), (Chrom::parse("2"), 300)]);
     }
 
     /// Nobody carries the ALT that a record does not have, and a score of its REF needs the site.

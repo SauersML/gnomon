@@ -7,9 +7,10 @@
 
 use super::fetched::Fetched;
 use super::rows::{Keep, Row, Rows, Table, agree, failed, for_each_text, next_batch, of_file};
-use super::{Build, CallSource, Calls, Locus, Positions, Sample, SiteBatch, Unit};
+use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::files::ByteRangeSource;
 use crate::pipeline_error::PipelineError;
+use crate::reader::object::one_read;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -18,9 +19,6 @@ use std::path::{Path, PathBuf};
 pub(super) const MAGIC: [u8; 3] = [0x6c, 0x1b, 0x01];
 /// Bytes of rows one task fills.
 const TASK_LEN: usize = 1 << 20;
-/// Unwanted bytes a read takes in to reach its next row, instead of ending there. A request for
-/// remote rows spans more.
-const READ_GAP: u64 = 16 << 10;
 
 /// One cohort in one or more PLINK 1 filesets.
 pub struct BedCalls {
@@ -28,6 +26,8 @@ pub struct BedCalls {
     filesets: Vec<Fileset>,
     /// Bytes a row takes.
     stride: usize,
+    /// As in [`CallSource::highest`].
+    highest: Vec<(Chrom, u32)>,
 }
 
 struct Fileset {
@@ -72,6 +72,7 @@ impl BedCalls {
             stride: samples.len().div_ceil(4),
             samples,
             filesets,
+            highest: Vec::new(),
         })
     }
 
@@ -122,30 +123,32 @@ impl BedCalls {
         Ok(())
     }
 
-    /// Reads `rows`, with one read for those that lie near one another.
-    fn read_task(&self, rows: &[Row], calls: &mut [u8], span: &mut Vec<u8>) -> Result<(), PipelineError> {
+    /// Reads `rows`, those of a local file that lie near one another with one read.
+    fn read_task(&self, mut rows: &[Row], mut calls: &mut [u8], span: &mut Vec<u8>) -> Result<(), PipelineError> {
         let stride = self.stride;
-        let near = |a: &Row, b: &Row| {
-            a.fileset == b.fileset && b.record > a.record && u64::from(b.record - a.record - 1) * stride as u64 <= READ_GAP
-        };
-        let mut rest = calls;
-        for run in rows.chunk_by(near) {
-            let (calls, tail) = std::mem::take(&mut rest).split_at_mut(run.len() * stride);
-            rest = tail;
-            let bed = &self.filesets[run[0].fileset as usize].bed;
-            let first = run[0].record;
-            let rows_spanned = (run[run.len() - 1].record - first + 1) as usize;
-            if rows_spanned == run.len() {
-                bed.read_at(self.offset(&run[0]), calls)
-                    .map_err(|err| of_file(bed.object.path(), err))?;
+        while let Some(first) = rows.first() {
+            let bed = &self.filesets[first.fileset as usize].bed;
+            let taken = if bed.object.is_remote() {
+                1
+            } else {
+                let of_bed = rows.iter().take_while(|row| row.fileset == first.fileset);
+                one_read(of_bed.map(|row| self.offset(row)..self.offset(row) + stride as u64))
+            };
+            let (run, after) = rows.split_at(taken);
+            let (mine, tail) = std::mem::take(&mut calls).split_at_mut(taken * stride);
+            (rows, calls) = (after, tail);
+            let start = self.offset(first);
+            let place = |row: &Row| (self.offset(row) - start) as usize;
+            let len = place(&run[taken - 1]) + stride;
+            let unread = |err| of_file(bed.object.path(), err);
+            if len == mine.len() {
+                bed.read_at(start, mine).map_err(unread)?;
                 continue;
             }
-            span.resize(rows_spanned * stride, 0);
-            bed.read_at(self.offset(&run[0]), span)
-                .map_err(|err| of_file(bed.object.path(), err))?;
-            for (row, calls) in run.iter().zip(calls.chunks_exact_mut(stride)) {
-                let start = (row.record - first) as usize * stride;
-                calls.copy_from_slice(&span[start..start + stride]);
+            span.resize(len, 0);
+            bed.read_at(start, span).map_err(unread)?;
+            for (row, calls) in run.iter().zip(mine.chunks_exact_mut(stride)) {
+                calls.copy_from_slice(&span[place(row)..][..stride]);
             }
         }
         Ok(())
@@ -176,6 +179,7 @@ impl CallSource for BedCalls {
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let found = self.rows(wanted.into())?;
+        self.highest.clone_from(&found.chroms);
         let mut calls = Vec::new();
         let mut rest = &found.rows[..];
         while !rest.is_empty() {
@@ -191,6 +195,10 @@ impl CallSource for BedCalls {
             visit(found.batch(rows, false, calls))?;
         }
         Ok(())
+    }
+
+    fn highest(&self) -> &[(Chrom, u32)] {
+        &self.highest
     }
 }
 
@@ -234,7 +242,6 @@ fn read_fam(path: &Path) -> Result<Vec<Sample>, PipelineError> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Chrom;
     use super::*;
     use crate::reader::tests::serve;
 
@@ -350,6 +357,8 @@ mod tests {
                     assert!(read_rows(&mut source, Some(&wanted), budget) == kept, "{people} people, {prefixes:?}, {budget}");
                 }
                 assert!(read_rows(&mut source, Some(&Positions::default()), 100).is_empty());
+                let last = rows.chunk_by(|a, b| a.0 == b.0).map(|rows| &rows[rows.len() - 1]);
+                assert!(source.highest().iter().cloned().eq(last.map(|row| (Chrom::parse(&row.0), row.1))));
             }
         }
     }

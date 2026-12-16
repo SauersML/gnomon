@@ -14,6 +14,7 @@
 use super::rows::{extend, failed};
 use super::{Alleles, Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::bcf_genotypes::{Cursor, GenotypeSeries, Series};
+use crate::filters::{self, FailedFilters};
 use crate::pipeline_error::PipelineError;
 use crate::reader::index::{Place, join};
 use crate::reader::records::{Layout, bcf_record_len, for_each_line, parts, read_u32};
@@ -38,6 +39,8 @@ use std::sync::Arc;
 const MARK_GAP: usize = 1 << 16;
 /// The code of a missing call.
 const MISSING: u8 = 1;
+/// What a call of more than two alleles is read as. A row holds it as a missing one, by the low bits.
+const BEYOND: u8 = 4 | MISSING;
 /// The code of a call by how many copies it counts.
 const COPIES: [u8; 3] = [0, 2, 3];
 /// The dosage of a call by its code, in billionths of a copy.
@@ -52,10 +55,15 @@ pub struct VariantCalls {
     hard: bool,
     /// Whether a file's header lists DS or GP.
     dosages: bool,
+    /// The build that the headers tell.
+    build: Option<Build>,
+    /// Whether the calls of a record that failed a filter are missing.
+    failed_missing: bool,
     /// The genome the files were called on.
     reference: Option<Arc<Reference>>,
-    /// As in [`CallSource::in_blocks`].
+    /// As in [`CallSource::in_blocks`] and [`CallSource::failed_filters`].
     in_blocks: Positions,
+    failed_filters: FailedFilters,
 }
 
 /// Places of a file's records, ascending: that of its first record, and then of one after every
@@ -131,6 +139,7 @@ struct Pass<'p> {
     /// As in [`VariantCalls`].
     hard: bool,
     dosages: bool,
+    failed_missing: bool,
     reference: Option<&'p Reference>,
 }
 
@@ -208,12 +217,14 @@ impl LeftOut {
     }
 }
 
-/// How many calls of a row are left out: those with more copies than their person has, and those
-/// that the file has no data for.
-#[derive(Clone, Copy, Default)]
+/// What a row's calls lack.
+#[derive(Default)]
 struct Missing {
+    /// How many are left out as having more copies than their person, and as having no data.
     beyond: u64,
     without_data: u64,
+    /// The filters that the record failed.
+    filters: String,
 }
 
 /// A gVCF's block over wanted positions after its REF.
@@ -239,6 +250,7 @@ struct Part {
     /// As in [`Missing`], for the rows at wanted positions.
     beyond: LeftOut,
     without_data: LeftOut,
+    failed_filters: FailedFilters,
     blocks: Vec<Block>,
     /// Records to keep the places of, each by where it starts in the part.
     marks: Vec<Mark<usize>>,
@@ -377,13 +389,14 @@ impl<'p> PartReader<'p> {
         Ok(start..start + count)
     }
 
-    /// Notes what is left out of the row added last, which is at `pos`, and the positions it covers.
+    /// Notes what the row added last, which is at `pos`, lacks, and the positions it covers.
     fn note(&mut self, pos: u32, wanted: bool, covers: Range<usize>, missing: Missing) {
-        let Part { runs, pos: rows, beyond, without_data, blocks, .. } = &mut self.part;
+        let Part { runs, pos: rows, beyond, without_data, failed_filters, blocks, .. } = &mut self.part;
         if wanted {
             let chrom = &runs.last().expect("the record's chromosome has a run").chrom;
             beyond.add(missing.beyond, || format!("{chrom}:{pos}"));
             without_data.add(missing.without_data, || format!("{chrom}:{pos}"));
+            failed_filters.add(&missing.filters);
         }
         if !covers.is_empty() {
             blocks.push(Block { row: rows.len() - 1, wanted, covers, missing });
@@ -406,17 +419,26 @@ impl<'p> PartReader<'p> {
         rows
     }
 
-    /// Reads the calls of a record at `pos` for its `rows`, which were added last, and gives how many
-    /// are left out. With `one_allele` the record names no ALT: a copy of one is a copy of any allele
-    /// there is, and a call without data is none.
-    fn fill(&mut self, pos: u32, rows: usize, shape: Shape, one_allele: bool, columns: &impl Columns) -> Result<Missing, String> {
-        let Pass { people, everyone, hard, dosages, .. } = *self.pass;
-        let dosed = !hard && columns.dosed();
+    /// Reads the calls of a record at `pos`, which failed `filters`, for its `rows`, which were added
+    /// last, and gives what they lack. With `one_allele` the record names no ALT: a copy of one is a
+    /// copy of any allele there is, and a call without data is none.
+    fn fill(
+        &mut self,
+        pos: u32,
+        filters: &str,
+        rows: usize,
+        shape: Shape,
+        one_allele: bool,
+        columns: &impl Columns,
+    ) -> Result<Missing, String> {
+        let Pass { people, everyone, hard, dosages, failed_missing, .. } = *self.pass;
+        let dropped = failed_missing && !filters.is_empty();
+        let dosed = !dropped && !hard && columns.dosed();
         if dosed && !dosages {
             return Err("it has a DS or a GP, which no header lists; add its ##FORMAT line".to_string());
         }
         let calls = &mut self.part.calls;
-        let mut missing = Missing::default();
+        let mut missing = Missing { filters: filters.to_string(), ..Missing::default() };
         if dosed {
             if !calls.dosed {
                 calls.dose(people);
@@ -436,8 +458,12 @@ impl<'p> PartReader<'p> {
             let start = calls.codes.len();
             calls.codes.resize(start + rows * shape.stride(), 0);
             let row = &mut calls.codes[start..];
-            columns.codes(shape, row)?;
-            if one_allele {
+            if dropped {
+                no_calls(shape, row);
+            } else {
+                missing.beyond = columns.codes(shape, row)?;
+            }
+            if one_allele && !dropped {
                 for codes in row.iter_mut() {
                     let copies = *codes & 0b1010_1010;
                     *codes = *codes & !(copies | copies >> 1) | copies >> 1;
@@ -484,7 +510,7 @@ impl<'p> PartReader<'p> {
         if !wanted && !one_allele {
             return Ok(());
         }
-        let info = field().and_then(|_| field()).and_then(|_| field());
+        let [_, filter, info] = [field(), field(), field()];
         let first = text(first)?;
         let covers = match info.filter(|_| one_allele).and_then(info_end) {
             Some(last) => self.covers(position, first, last)?,
@@ -508,9 +534,10 @@ impl<'p> PartReader<'p> {
             columns: rest.unwrap_or_default(),
             samples: &line[line.len() - rest.map_or(0, |rest| rest.len() + 1) - format.len()..],
         };
+        let failed_filters = filters::failed(text(filter.unwrap_or(b"."))?);
         let rows = self.add(position, first, alts.filter(|_| !one_allele));
         let missing = self
-            .fill(position, rows, shape, one_allele, &columns)
+            .fill(position, failed_filters, rows, shape, one_allele, &columns)
             .map_err(|problem| format!("{chrom}:{pos}: {problem}"))?;
         self.note(position, wanted, covers, missing);
         Ok(())
@@ -567,6 +594,12 @@ impl<'p> PartReader<'p> {
         if listed != people {
             return Err(at_site(&format!("it has the calls of {listed} people, not of {people}")));
         }
+        let mut failed_filters = Vec::new();
+        for number in site.ints().map_err(|err| at_site(&err))? {
+            let name = header.string_maps().strings().get_index(number);
+            let name = name.ok_or_else(|| at_site(&format!("its filter number {number} is not in the header")))?;
+            failed_filters.extend(Some(filters::failed(name)).filter(|name| !name.is_empty()));
+        }
         let series = usize::from(fixed[23]);
         let columns = BcfColumns {
             block: calls,
@@ -576,7 +609,9 @@ impl<'p> PartReader<'p> {
         };
         let shape = self.shape(alts.len());
         let rows = self.add(pos, first, alts.iter().copied().filter(|_| !one_allele));
-        let missing = self.fill(pos, rows, shape, one_allele, &columns).map_err(|err| at_site(&err))?;
+        let missing = self
+            .fill(pos, &failed_filters.join(";"), rows, shape, one_allele, &columns)
+            .map_err(|err| at_site(&err))?;
         self.note(pos, wanted, covers, missing);
         Ok(())
     }
@@ -626,8 +661,8 @@ trait Columns {
     /// Whether the record has dosages.
     fn dosed(&self) -> bool;
 
-    /// Fills in the codes of its rows.
-    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<(), String>;
+    /// Fills in the codes of its rows. Gives how many calls have more alleles than a row can hold.
+    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String>;
 
     /// Fills in the dosages of its rows, one for each of `alts`. Gives how many of them have more
     /// copies than their person.
@@ -650,7 +685,7 @@ impl Columns for VcfColumns<'_> {
         self.format.split(|&byte| byte == b':').any(|key| matches!(key, b"DS" | b"GP"))
     }
 
-    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<(), String> {
+    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
         vcf_calls(self.format, self.columns, shape, codes)
     }
 
@@ -701,10 +736,10 @@ impl Columns for BcfColumns<'_> {
         self.found[1].is_some() || self.found[2].is_some()
     }
 
-    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<(), String> {
+    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
         if self.series == 0 {
             no_calls(shape, codes);
-            return Ok(());
+            return Ok(0);
         }
         bcf_calls(&self.found, shape, codes)
     }
@@ -810,18 +845,19 @@ fn lose_call(row: &mut [u8], person: usize) -> bool {
 
 /// Fills in the codes of a VCF record's rows from its FORMAT and the `columns` of its samples. A
 /// call is read from the GT where the record has one. Elsewhere it is the one that PLINK 2 makes
-/// of the DS or, without that, of the GP.
-fn vcf_calls(format: &[u8], columns: &[u8], shape: Shape, codes: &mut [u8]) -> Result<(), String> {
+/// of the DS or, without that, of the GP. Gives what [`Columns::codes`] does.
+fn vcf_calls(format: &[u8], columns: &[u8], shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
     let (people, stride) = (shape.people, shape.stride());
     let key = |name: &[u8]| format.split(|&byte| byte == b':').position(|key| key == name);
     let mut values = Vec::new();
+    let mut beyond = 0;
     let read = if format == b"." {
         no_calls(shape, codes);
-        return Ok(());
+        return Ok(0);
     } else if let Some(gt) = key(b"GT") {
         let mut read = 0;
         for (row, alt) in codes.chunks_exact_mut(stride).zip(1..) {
-            read = gt_calls(columns, gt, alt, shape, row)?;
+            read = gt_calls(columns, gt, alt, shape, row, &mut beyond)?;
         }
         read
     } else if let Some((place, dosage)) = key(b"DS")
@@ -846,7 +882,7 @@ fn vcf_calls(format: &[u8], columns: &[u8], shape: Shape, codes: &mut [u8]) -> R
     if read != people {
         return Err(format!("it has the calls of {read} people, not of {people}"));
     }
-    Ok(())
+    Ok(beyond)
 }
 
 /// Gives `visit` the column of each person. Gives how many there are, or one more than `people`
@@ -869,12 +905,13 @@ fn for_each_column(
 }
 
 /// Writes each person's call of ALT number `alt`, from the GT that is field number `gt` of their
-/// column. Gives how many columns there are, as [`for_each_column`] does.
-fn gt_calls(columns: &[u8], gt: usize, alt: usize, shape: Shape, row: &mut [u8]) -> Result<usize, String> {
+/// column, adding to `beyond` those of too many alleles. Gives how many columns there are, as
+/// [`for_each_column`] does.
+fn gt_calls(columns: &[u8], gt: usize, alt: usize, shape: Shape, row: &mut [u8], beyond: &mut u64) -> Result<usize, String> {
     let (people, most) = (shape.people, shape.most());
     if gt > 0 {
         return for_each_column(columns, people, |person, column| {
-            set_code(row, person, column_call(column, gt, alt, most)?);
+            set_call(row, person, column_call(column, gt, alt, most)?, beyond);
             Ok(())
         });
     }
@@ -902,7 +939,7 @@ fn gt_calls(columns: &[u8], gt: usize, alt: usize, shape: Shape, row: &mut [u8])
             if rest.get(3) == Some(&b':') { memchr(b'\t', rest) } else { Some(3) }
         } else {
             let end = memchr(b'\t', rest);
-            set_code(row, person, column_call(&rest[..end.unwrap_or(rest.len())], 0, alt, most)?);
+            set_call(row, person, column_call(&rest[..end.unwrap_or(rest.len())], 0, alt, most)?, beyond);
             end
         };
         rest = end.and_then(|end| rest.get(end + 1..)).unwrap_or_default();
@@ -964,6 +1001,12 @@ fn set_code(row: &mut [u8], person: usize, code: u8) {
     row[person / 4] |= code << (2 * (person % 4));
 }
 
+/// [`set_code`] for a call as [`code_of`] gives it, counting those of too many alleles.
+fn set_call(row: &mut [u8], person: usize, call: u8, beyond: &mut u64) {
+    *beyond += u64::from(call == BEYOND);
+    set_code(row, person, call & 3);
+}
+
 /// The code for ALT number `alt` of the person whose `column` has their GT as field number `gt`.
 fn column_call(column: &[u8], gt: usize, alt: usize, most: usize) -> Result<u8, String> {
     let field = column.split(|&byte| byte == b':').nth(gt).unwrap_or(b".");
@@ -999,13 +1042,13 @@ fn call(field: &[u8], alt: usize, most: usize) -> Result<u8, &'static str> {
 }
 
 /// The code of a call of `count` alleles, `copies` of which are the row's ALT. A haploid call
-/// counts two copies. One of more than two alleles is missing: a row cannot hold it.
+/// counts two copies, and one of more than two alleles is [`BEYOND`] a row.
 fn code_of(count: usize, copies: usize, missing: bool) -> u8 {
     match count {
         _ if missing => MISSING,
         1 => COPIES[2 * copies],
         2 => COPIES[copies],
-        _ => MISSING,
+        _ => BEYOND,
     }
 }
 
@@ -1018,15 +1061,16 @@ fn no_calls(shape: Shape, codes: &mut [u8]) {
 
 /// Fills in the codes of a BCF record's rows from its GT, DS and GP series, as [`vcf_calls`] fills
 /// in those of a VCF record.
-fn bcf_calls(found: &[Option<Series<'_>>; 3], shape: Shape, codes: &mut [u8]) -> Result<(), String> {
+fn bcf_calls(found: &[Option<Series<'_>>; 3], shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
     let people = shape.people;
     let &[gt, ds, gp] = found;
     if let Some(gt) = gt {
         let calls = GenotypeSeries::of(gt, people).map_err(|err| err.to_string())?;
+        let mut beyond = 0;
         for (row, alt) in codes.chunks_exact_mut(shape.stride()).zip(1..) {
-            series_calls(&calls, alt, shape, row)?;
+            series_calls(&calls, alt, shape, row, &mut beyond)?;
         }
-        return Ok(());
+        return Ok(beyond);
     }
     for (series, dosage) in [(ds, Dosage::Copies), (gp, Dosage::Probabilities)] {
         let Some(Series { kind, len, values }) = series else {
@@ -1049,13 +1093,13 @@ fn bcf_calls(found: &[Option<Series<'_>>; 3], shape: Shape, codes: &mut [u8]) ->
             }
             dosage.write(&read, shape, person, codes)?;
         }
-        return Ok(());
+        return Ok(0);
     }
     Err("it has none of the FORMAT fields GT, DS and GP".to_string())
 }
 
-/// Writes each person's call of ALT number `alt` from a GT series.
-fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut [u8]) -> Result<(), String> {
+/// Writes each person's call of ALT number `alt` from a GT series, as [`gt_calls`] does from columns.
+fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut [u8], beyond: &mut u64) -> Result<(), String> {
     let most = shape.most();
     let mut next = 0;
     if let Some(codes) = series.diploid_int8_codes() {
@@ -1064,7 +1108,7 @@ fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut
                 Some(byte) => row[group] = byte,
                 None => {
                     for person in 4 * group..4 * group + 4 {
-                        set_code(row, person, series_call(series, person, alt, most)?);
+                        set_call(row, person, series_call(series, person, alt, most)?, beyond);
                     }
                 }
             }
@@ -1072,7 +1116,7 @@ fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut
         }
     }
     for person in next..shape.people {
-        set_code(row, person, series_call(series, person, alt, most)?);
+        set_call(row, person, series_call(series, person, alt, most)?, beyond);
     }
     Ok(())
 }
@@ -1186,7 +1230,7 @@ impl VariantCalls {
     /// Opens the VCF or BCF file at `path`, local or remote, or those that the directory or the
     /// prefix `path` holds, which must list the same people in the same order. The rows count what
     /// scores do. Every header is read now, so files of other people are refused before the first
-    /// is read through, and the unit is one for all of them.
+    /// is read through, as are files of two genome builds, and the unit is one for all of them.
     pub fn open(path: &Path) -> Result<Self, PipelineError> {
         let (first, others) = VariantFile::open_parts(path).map_err(|err| failed(path, err))?;
         let samples: Vec<Sample> = first
@@ -1202,17 +1246,23 @@ impl VariantCalls {
         }
         let names: Vec<String> = samples.iter().map(|sample| sample.iid.clone()).collect();
         let dosed = |file: &VariantFile| file.lists_format("DS") || file.lists_format("GP");
-        let mut dosages = dosed(&first);
-        let listed: Vec<Result<bool, PipelineError>> = others
+        let build = |file: &VariantFile| file.build().map(|build| if build == 37 { Build::Grch37 } else { Build::Grch38 });
+        let (mut dosages, mut told) = (dosed(&first), build(&first));
+        let listed: Vec<Result<_, PipelineError>> = others
             .par_iter()
             .map(|path| {
                 let file = VariantFile::open(path).map_err(|err| failed(path, err))?;
                 check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
-                Ok(dosed(&file))
+                Ok((dosed(&file), build(&file)))
             })
             .collect();
-        for listed in listed {
-            dosages |= listed?;
+        for (path, listed) in others.iter().zip(listed) {
+            let (dosed, of_file) = listed?;
+            dosages |= dosed;
+            if told.is_some() && of_file.is_some() && told != of_file {
+                return Err(failed(path, "its contig lengths are of another genome build than those of the files before it"));
+            }
+            told = told.or(of_file);
         }
         let files = std::iter::once(first.path().to_path_buf()).chain(others);
         Ok(Self {
@@ -1220,9 +1270,17 @@ impl VariantCalls {
             files: files.map(|path| (path, None)).collect(),
             hard: false,
             dosages,
+            build: told,
+            failed_missing: false,
             reference: None,
             in_blocks: Positions::default(),
+            failed_filters: FailedFilters::default(),
         })
+    }
+
+    /// The same rows, with every call missing in those of records that failed a filter.
+    pub fn failed_calls_missing(self) -> Self {
+        Self { failed_missing: true, ..self }
     }
 
     /// The same rows, and those inside a gVCF's blocks with the bases of the genome in the FASTA file
@@ -1358,6 +1416,7 @@ struct Giving<'v> {
     visit: &'v mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     beyond: LeftOut,
     without_data: LeftOut,
+    failed_filters: FailedFilters,
     /// The chromosome of the last record, and the blocks on it that cover more.
     chrom: Option<Chrom>,
     blocks: Vec<Covering>,
@@ -1392,6 +1451,7 @@ impl Giving<'_> {
         }
         self.beyond.merge(part.beyond);
         self.without_data.merge(part.without_data);
+        self.failed_filters.merge(part.failed_filters);
         Ok(())
     }
 
@@ -1423,6 +1483,7 @@ impl Giving<'_> {
                 let site = || format!("{chrom}:{position}");
                 self.beyond.add(block.missing.beyond, site);
                 self.without_data.add(block.missing.without_data, site);
+                self.failed_filters.add(&block.missing.filters);
                 self.push(position, (base, "."), true, &block.calls, 0)?;
             }
             blocks.retain(|block| !block.covers.is_empty());
@@ -1457,7 +1518,7 @@ impl CallSource for VariantCalls {
     }
 
     fn build(&self) -> Option<Build> {
-        None
+        self.build
     }
 
     fn unit(&self) -> Unit {
@@ -1473,6 +1534,7 @@ impl CallSource for VariantCalls {
             everyone: &[],
             hard: self.hard,
             dosages: self.dosages,
+            failed_missing: self.failed_missing,
             reference: None,
         };
         self.read(&pass, |part| {
@@ -1503,6 +1565,7 @@ impl CallSource for VariantCalls {
             everyone: &everyone,
             hard: self.hard,
             dosages: self.dosages,
+            failed_missing: self.failed_missing,
             reference: reference.as_deref(),
         };
         let mut giving = Giving {
@@ -1512,6 +1575,7 @@ impl CallSource for VariantCalls {
             visit,
             beyond: LeftOut::default(),
             without_data: LeftOut::default(),
+            failed_filters: FailedFilters::default(),
             chrom: None,
             blocks: Vec::new(),
             wanted,
@@ -1524,11 +1588,16 @@ impl CallSource for VariantCalls {
         giving.without_data.warn("the file has no data for them: a DP, MIN_DP, GQ or RGQ of 0");
         giving.held.give(people.div_ceil(4), giving.visit)?;
         self.in_blocks = giving.in_blocks.into_iter().collect();
+        self.failed_filters = giving.failed_filters;
         Ok(())
     }
 
     fn in_blocks(&self) -> Option<&Positions> {
         Some(&self.in_blocks)
+    }
+
+    fn failed_filters(&self) -> Option<&FailedFilters> {
+        Some(&self.failed_filters)
     }
 }
 
@@ -1767,10 +1836,10 @@ mod tests {
     /// Each row's chromosome, position and second allele, and each person's billionths of a copy.
     type Counted = (String, u32, String, Vec<Option<i32>>);
 
-    fn counted(source: &mut VariantCalls, budget: usize) -> Result<Vec<Counted>, PipelineError> {
+    fn counted(source: &mut VariantCalls, wanted: Option<&Positions>, budget: usize) -> Result<Vec<Counted>, PipelineError> {
         let people = source.samples().len();
         let mut rows = Vec::new();
-        source.for_each_batch(None, budget, &mut |batch| {
+        source.for_each_batch(wanted, budget, &mut |batch| {
             for row in 0..batch.len() {
                 let doses = match &batch.calls {
                     Calls::Hard { bytes, stride } => {
@@ -1832,7 +1901,7 @@ mod tests {
                 let mut source = VariantCalls::open(&path).expect("open");
                 assert_eq!(source.unit(), Unit::Decimal(9));
                 for budget in [1, 100, 1 << 20] {
-                    assert_eq!(counted(&mut source, budget).expect("read"), expected, "{}, {budget}", path.display());
+                    assert_eq!(counted(&mut source, None, budget).expect("read"), expected, "{}, {budget}", path.display());
                 }
                 assert_eq!(source.hard_calls().unit(), Unit::Decimal(0));
             }
@@ -1862,14 +1931,14 @@ mod tests {
         std::fs::write(mixed.join("chr2.vcf"), format!("{header}{}\n", dosed[0].0)).expect("write");
         let mut source = VariantCalls::open(&mixed).expect("open");
         assert_eq!(source.unit(), Unit::Decimal(9));
-        let rows = counted(&mut source, 1 << 20).expect("read");
+        let rows = counted(&mut source, None, 1 << 20).expect("read");
         assert_eq!(rows.iter().map(|row| &row.3).collect::<Vec<_>>(), [&calls_alone[0].1[0].1, &dosed[0].1[0].1]);
         // The unit is told from the headers, so a DS that none lists is refused.
         let path = dir.path().join("unlisted.vcf");
         std::fs::write(&path, unlisted + dosed[0].0 + "\n").expect("write");
         let mut source = VariantCalls::open(&path).expect("open");
         assert_eq!(source.unit(), Unit::Decimal(0));
-        let err = counted(&mut source, 100).expect_err("an unlisted DS").to_string();
+        let err = counted(&mut source, None, 100).expect_err("an unlisted DS").to_string();
         assert!(err.contains("1:300") && err.contains("##FORMAT"), "{err}");
     }
 
@@ -1947,6 +2016,76 @@ mod tests {
             let refused = told(&mut source, Some(&wanted), 100).expect_err("another genome").to_string();
             assert!(refused.contains("has G at 21:100, where the input has A"), "{refused}");
         }
+    }
+
+    /// The calls of a record that failed a filter count like any others or, when asked for, are
+    /// missing, in all of a block too. Either way the filters are counted at each position given.
+    #[test]
+    fn calls_that_failed_a_filter_are_counted_or_missing() {
+        let fields = "##FILTER=<ID=q10,Description=\"Quality below 10\">\n\
+                      ##FILTER=<ID=s50,Description=\"Less than half of the samples have data\">\n\
+                      ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n#CHROM";
+        let text = header(&["1"], 2).replace("#CHROM", fields)
+            + "1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\t1/1\n\
+               1\t200\t.\tA\tG\t.\t.\t.\tGT\t0/1\t1/1\n\
+               1\t300\t.\tA\tG\t.\tq10\t.\tGT:DS:GP\t0/1:0.5:0.5,0.5,0\t1/1:2:0,0,1\n\
+               1\t400\t.\tA\tG,T\t.\tq10;s50\t.\tGT\t0/1\t1/2\n\
+               1\t500\t.\tA\t<NON_REF>\t.\ts50\tEND=520\tGT\t0/0\t0/0\n\
+               1\t600\t.\tA\tG\t.\tq10\t.\tGT\t0/0\t0/0\n";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let genome = dir.path().join("genome.fa");
+        std::fs::write(&genome, format!(">1\n{}A{}\n", "C".repeat(499), "C".repeat(200))).expect("write");
+        let wanted: Positions = [100, 200, 300, 400, 500, 510].map(|position| (Chrom::parse("1"), position)).into_iter().collect();
+        let failed: FailedFilters =
+            serde_json::from_str(r#"{"failed_filter_records": 4, "failed_filters": {"q10": 2, "s50": 3}}"#).expect("filters");
+        let (none, copy) = ([None; 2], 1_000_000_000);
+        let (vcf, bcf) = write_vcf_and_bcf(dir.path(), "people", &text);
+        for path in [vcf, bcf] {
+            for budget in [1, 1 << 20] {
+                let open = || VariantCalls::open(&path).expect("open").with_reference(&genome).expect("genome");
+                let calls = |source: &mut VariantCalls| -> Vec<(u32, Vec<Option<i32>>)> {
+                    let rows = counted(source, Some(&wanted), budget).expect("read");
+                    rows.into_iter().map(|row| (row.1, row.3)).collect()
+                };
+                let passed = [(100, vec![Some(copy), Some(2 * copy)]), (200, vec![Some(copy), Some(2 * copy)])];
+                let others = [
+                    (300, vec![Some(copy / 2), Some(2 * copy)]),
+                    (400, vec![Some(copy), Some(copy)]),
+                    (400, vec![Some(0), Some(copy)]),
+                    (500, vec![Some(0); 2]),
+                    (510, vec![Some(0); 2]),
+                ];
+                let mut source = open();
+                assert_eq!(calls(&mut source), [&passed[..], &others].concat(), "{}", path.display());
+                assert_eq!(source.failed_filters(), Some(&failed));
+                let missing = others.map(|(position, _)| (position, none.to_vec()));
+                let mut source = open().failed_calls_missing();
+                assert_eq!(calls(&mut source), [&passed[..], &missing].concat(), "{}", path.display());
+                assert_eq!(source.failed_filters(), Some(&failed));
+            }
+        }
+    }
+
+    /// The contig lengths of the headers tell the build, and files of two builds are refused.
+    #[test]
+    fn headers_tell_the_build() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let write = |name: &str, chrom: &str, length: u32| {
+            let line = format!("##contig=<ID={chrom}>");
+            let text = header(&[chrom], 1).replace(&line, &format!("##contig=<ID={chrom},length={length}>"));
+            std::fs::write(dir.path().join(name), text + &format!("{chrom}\t100\t.\tA\tG\t.\t.\t.\tGT\t0/1\n")).expect("write");
+        };
+        let build = || VariantCalls::open(dir.path()).map(|source| source.build());
+        for (length, expected) in [(249_250_621, Some(Build::Grch37)), (248_956_422, Some(Build::Grch38)), (1_000, None)] {
+            write("a.vcf", "chr1", length);
+            assert_eq!(build().expect("open"), expected);
+        }
+        // The first file does not tell, and the second does.
+        write("b.vcf", "chr2", 243_199_373);
+        assert_eq!(build().expect("open"), Some(Build::Grch37));
+        write("a.vcf", "chr1", 248_956_422);
+        let refused = build().expect_err("two builds").to_string();
+        assert!(refused.contains("b.vcf") && refused.contains("another genome build"), "{refused}");
     }
 
     /// A block far ahead of a wanted position is found by the kept places, among shorter ones that lie
@@ -2062,18 +2201,36 @@ mod tests {
             let series = Series { kind: 1, len: 2, values: &values };
             let series = GenotypeSeries::of(series, PEOPLE).expect("a GT series");
             for alts in [0, 1] {
-                let err = gt_calls(text.as_bytes(), 0, 1, shape(alts), &mut row).expect_err("VCF");
+                let err = gt_calls(text.as_bytes(), 0, 1, shape(alts), &mut row, &mut 0).expect_err("VCF");
                 assert_eq!(err, format!("'0/2' {UNLISTED}"));
-                let err = series_calls(&series, 1, shape(alts), &mut row).expect_err("BCF");
+                let err = series_calls(&series, 1, shape(alts), &mut row, &mut 0).expect_err("BCF");
                 assert_eq!(err, format!("the GT of person {} {UNLISTED}", person + 1));
             }
             let mut rows = [[0; PEOPLE.div_ceil(4)]; 2];
-            assert_eq!(gt_calls(text.as_bytes(), 0, 2, shape(2), &mut rows[0]), Ok(PEOPLE));
-            series_calls(&series, 2, shape(2), &mut rows[1]).expect("BCF");
+            assert_eq!(gt_calls(text.as_bytes(), 0, 2, shape(2), &mut rows[0], &mut 0), Ok(PEOPLE));
+            series_calls(&series, 2, shape(2), &mut rows[1], &mut 0).expect("BCF");
             let mut expected = [0; PEOPLE.div_ceil(4)];
             set_code(&mut expected, person, COPIES[1]);
             assert_eq!(rows, [expected; 2], "{person}");
         }
+    }
+
+    /// A call of three alleles is left missing and counted, unless one of them is missing anyway.
+    #[test]
+    fn a_call_of_too_many_alleles_is_counted() {
+        let shape = Shape { alts: 1, people: 5, haploid: false };
+        let expected = [BEYOND & 3 | COPIES[1] << 2 | MISSING << 4 | COPIES[2] << 6, MISSING];
+        for (gt, columns) in [(0, "0/1/1\t0/1\t./1/1\t1\t0|0|0"), (1, "7:0/1/1\t7:0/1\t7:./1/1\t7:1\t7:0|0|0")] {
+            let (mut row, mut beyond) = ([0; 2], 0);
+            assert_eq!(gt_calls(columns.as_bytes(), gt, 1, shape, &mut row, &mut beyond), Ok(5));
+            assert_eq!((row, beyond), (expected, 2), "{columns}");
+        }
+        // Twice the allele's number and two, and 0x81 where the person has no more alleles.
+        let values = [2, 4, 4, 2, 4, 0x81, 0, 4, 4, 4, 0x81, 0x81, 2, 3, 3];
+        let series = GenotypeSeries::of(Series { kind: 1, len: 3, values: &values }, 5).expect("a GT series");
+        let (mut row, mut beyond) = ([0; 2], 0);
+        series_calls(&series, 1, shape, &mut row, &mut beyond).expect("BCF");
+        assert_eq!((row, beyond), (expected, 2));
     }
 
     /// A damaged or disordered file is refused, with the site where it is.
