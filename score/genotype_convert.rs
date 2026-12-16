@@ -525,9 +525,10 @@ fn cache_params_fingerprint(
         .unwrap_or_default();
     // The version is raised whenever the same input converts differently than before. A v1
     // conversion can hold a panel's calls on the wrong allele, v1 and v2 lack the
-    // homozygous reference calls, v3 lacks the X, Y and mitochondrial calls of lifted files, and
-    // v4 can take a file written on the opposite strand for one of the other build.
-    format!("v5\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
+    // homozygous reference calls, v3 lacks the X, Y and mitochondrial calls of lifted files, v4
+    // can take a file written on the opposite strand for one of the other build, and v5 can
+    // swap the genotypes of a lifted VCF or BCF.
+    format!("v6\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
 }
 
 /// Runs the converter. An input whose build it cannot tell stops, naming the option that states it.
@@ -1029,6 +1030,7 @@ pub fn ensure_plink_format_in(
                     assembly,
                     input_build: build.map(|b| b.to_string()),
                     include_reference_sites: true,
+                    set_failed_calls_missing: false,
                     sex: Some(inferred_sex),
                     par_boundaries: None,
                     standardize: false,
@@ -1112,6 +1114,7 @@ pub fn ensure_plink_format_in(
                     assembly,
                     input_build: build.map(|b| b.to_string()),
                     include_reference_sites: true,
+                    set_failed_calls_missing: false,
                     sex: None,
                     par_boundaries,
                     standardize: false,
