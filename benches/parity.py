@@ -128,10 +128,15 @@ def cases():
         other = "joined.vcf" if geno == "split.bed" else "split.bed"
         for name, flags in [("catalog", ""), ("catalog-keep-sums", "--keep half.txt --emit-components")]:
             add("score/%s/%s" % (geno, name), "small", score(geno, "catalog", flags), like=score(other, "catalog", flags))
-        add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"},
-            refuses="not position-sorted" if geno == "shuffled.bed" else None)
-    add("score/dosage.vcf/clean", "small", score("dosage.vcf", "clean.tsv"),
-        plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
+        add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"})
+    for kind in ["vcf", "bcf"]:
+        add("score/dosage.%s/clean" % kind, "small", score("dosage." + kind, "clean.tsv"),
+            plink2=("--%s dosage.%s dosage=DS" % (kind, kind), "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
+    add("score/limits.vcf", "small", score("limits.vcf", "limits.tsv"), truth="limits.expected", says=["more than two alleles"])
+    add("score/men.vcf", "small", score("men.vcf", "x_site.tsv"), refuses="from 0 to 2", says=["X:5000000"])
+    add("score/phred.vcf", "small", score("phred.vcf", "x_site.tsv"), refuses="phred-scaled", says=["X:5000000"])
+    add("score/named_phred.vcf", "small", score("named_phred.vcf", "x_site.tsv"), truth="named_phred.expected", says=["calls GP phred-scaled"])
+    add("score/par.bed", "small", score("par.bed", "par.tsv"), truth="par.expected")
     add("score/known.bed", "small", score("known.bed", "known_scores"), truth="known.expected", says=["calls they need disagree"])
     add("score/folder.bed", "small", score("folder.bed", "known_scores"), truth="known.expected")  # beside folder/, with other calls
     for geno in ["haploid.vcf", "haploid.bed", "haploid_ds.vcf", "haploid_ds_only.vcf"]:

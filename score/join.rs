@@ -15,7 +15,8 @@ use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{
-    RowMatch, Site, SiteAllele, UNSEEN, names_no_alternate, names_no_single_other_allele, unseen_alleles,
+    RowMatch, Site, SiteAllele, UNSEEN, match_lone_row, names_no_alternate, names_no_single_other_allele,
+    unseen_alleles,
 };
 use crate::score::unmatched::{EffectOnlyMatches, Rows, Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::{Factor, Weight};
@@ -231,6 +232,56 @@ impl<'w> Join<'w> {
         found: &mut Found,
     ) {
         let pairs = self.pairs;
+        let per_score = self.blocks.map_or(1, BlockPartition::columns_per_score) as u32;
+        let block = self.blocks.map(|blocks| 1 + blocks.assign(weights[0].key()));
+        let columns = |score: u32| [Some(0), block].into_iter().flatten().map(move |place| score * per_score + place);
+
+        // Most sites are one row that holds both of its alleles, and want nothing made. It is planned
+        // without a [`Site`]; the report of unmatched weights needs one.
+        let alleles = batch.alleles.get(rows.start);
+        if rows.len() == 1
+            && alleles.0 != UNSEEN
+            && alleles.1 != UNSEEN
+            && found.unmatched.is_none()
+            && weights.iter().all(|weight| weight.factor == Factor::Copies)
+        {
+            let start = plan.terms.len();
+            let mut decided: Option<(u32, RowMatch, bool)> = None;
+            for weight in weights {
+                let (_, decision, effect_only) = match decided {
+                    Some(earlier @ (pair, ..)) if pair == weight.pair => earlier,
+                    _ => {
+                        let (effect, other) = &pairs[weight.pair as usize];
+                        let decision = match_lone_row(effect, other, alleles);
+                        *decided.insert((weight.pair, decision, names_no_single_other_allele(other)))
+                    }
+                };
+                if effect_only {
+                    found.effect_only.record(decision);
+                }
+                let RowMatch::Scores(allele) = decision else {
+                    continue;
+                };
+                counts.rows[weight.column as usize].add(weight.value());
+                let (digits, exponent) = weight.per_copy();
+                plan.terms.extend(columns(weight.column).map(|column| Term {
+                    row: rows.start as u32,
+                    column,
+                    digits,
+                    exponent,
+                    first: matches!(allele, SiteAllele::Reference(_)),
+                    counts: false,
+                }));
+            }
+            let terms = &mut plan.terms[start..];
+            terms.sort_by_key(|term| term.column);
+            for of_column in terms.chunk_by_mut(|a, b| a.column == b.column) {
+                of_column[0].counts = true;
+                counts.variants[of_column[0].column as usize] += 1;
+            }
+            return;
+        }
+
         let declared = batch.declared[rows.clone()].iter().all(|&declared| declared);
         // The rows as the site rule reads them, and for each, the batch's row and whether it holds one
         // allele alone: such a row stands for several.
@@ -326,9 +377,6 @@ impl<'w> Join<'w> {
             format!("{reference}>{alternate}")
         };
         let position = weights[0].position;
-        let per_score = self.blocks.map_or(1, BlockPartition::columns_per_score) as u32;
-        let block = self.blocks.map(|blocks| 1 + blocks.assign(weights[0].key()));
-        let columns = |score: u32| [Some(0), block].into_iter().flatten().map(move |place| score * per_score + place);
         // The made rows of this site: whether each reads the whole site or one variant's rows, the
         // variant whose ALT it counts, or the REF, and whether it gives the unlike copies.
         let mut made: Vec<((bool, Option<usize>, bool), usize)> = Vec::new();
@@ -823,6 +871,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A row alone at its position is planned as any other site is, which the report of unmatched weights
+    /// makes it.
+    #[test]
+    fn asking_for_the_report_changes_no_term() {
+        let named = [("C", "T"), ("T", "C"), ("T", "."), ("C", "."), ("C", "A/T"), ("CA", "CT"), ("CA", "C"), ("A", "G"), (".", "C")];
+        let rows: Vec<_> = (0..).zip(named).map(|(index, (effect, other))| (7, effect, other, (8 - index) / 2, 1.5)).collect();
+        let (weights, pairs) = weights_of(&rows);
+        let blocks = BlockPartition::chromosomes();
+        let alleles = ["C", "T", "CA", "CT", "CAA", UNSEEN, "<NON_REF>"];
+        let mut scoring = 0;
+        for (first, second) in alleles.iter().flat_map(|&first| alleles.map(|second| (first, second))) {
+            for (declared, blocks) in [(true, None), (false, None), (true, Some(&blocks))] {
+                let batch = batch_of(&[(7, vec![(0, first, second, vec![Some(1), None])])], declared, None);
+                let planned = [false, true].map(|unmatched| {
+                    let join = Join::new(&weights, &pairs, 5, 2, blocks, unmatched);
+                    let (joined, counts, found) = whole(&join, &batch, Unit::Decimal(0));
+                    scoring += usize::from(!joined.terms.is_empty());
+                    format!("{joined:?} {counts:?} {:?} {:?}", found.effect_only, found.conflicts)
+                });
+                assert_eq!(planned[0], planned[1], "{first} {second}");
+            }
+        }
+        assert!(scoring > 100, "{scoring}");
     }
 
     /// Where nobody carries a second allele, a row that leaves it unnamed scores as one that names it,

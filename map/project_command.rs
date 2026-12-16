@@ -15,7 +15,8 @@ use super::project::{BLOCK, PEOPLE, Projection, Projector, Rows};
 use super::projection_model::{ProjectionModel, triangle};
 use super::vcf::{VcfLikeDataset, digits_per_copy, write_copies};
 use crate::adapt_plink2::GenomeBuild;
-use crate::calls::{CallSource, SiteBatch};
+use crate::calls::{CallSource, SiteBatch, failed_rows};
+use crate::filters::{FailedFilters, no_filter};
 use crate::memory::memory_bytes;
 use crate::output::{ensure_output_writable, write_atomically};
 use crate::pipeline_error::PipelineError;
@@ -53,6 +54,8 @@ pub struct ProjectRequest {
     /// Take everyone to have two copies of the reference allele at model variants
     /// that the dataset does not list.
     pub absent_is_reference: bool,
+    /// Take the calls of records that failed a filter for missing.
+    pub set_failed_calls_missing: bool,
 }
 
 fn refused(message: impl Into<String>) -> MapDriverError {
@@ -92,6 +95,9 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
     if dataset.n_samples() == 0 {
         return Err(refused("the genotypes hold no samples"));
     }
+    if request.set_failed_calls_missing && matches!(dataset, GenotypeDataset::Plink(_)) {
+        return Err(refused(no_filter(&request.genotype_path)));
+    }
     // Refuse before projecting when the results could not be saved, typically at a
     // default location beside read-only inputs.
     let scores_path = request
@@ -119,7 +125,7 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
     eprintln!("Model load time: {:.3}s", start.elapsed().as_secs_f64());
 
     let start = Instant::now();
-    let mut genotypes = Genotypes::open(&dataset, &model, request.genome_build)?;
+    let mut genotypes = Genotypes::open(&dataset, &model, request.genome_build, request.set_failed_calls_missing)?;
     eprintln!(
         "Variant selection time: {:.3}s",
         start.elapsed().as_secs_f64()
@@ -165,6 +171,7 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
         "Projection compute time: {:.3}s",
         start.elapsed().as_secs_f64()
     );
+    genotypes.failed_filters.report("projected", request.set_failed_calls_missing);
     noise.sort_unstable_by(f64::total_cmp);
     eprintln!(
         "Noise in the coordinate where it grows most, against a person with every model variant: {:.2} times at the median, {:.2} at most",
@@ -227,6 +234,10 @@ struct Genotypes<'a> {
     conventions: Option<Conventions>,
     /// Model rows at whose position the dataset has a record.
     visited: Vec<u32>,
+    /// Whether the calls of records that failed a filter are missing, and the filters that those at the
+    /// model's positions failed.
+    failed_missing: bool,
+    failed_filters: FailedFilters,
 }
 
 enum Source<'a> {
@@ -234,6 +245,8 @@ enum Source<'a> {
         bed: BedSource,
         row_bytes: usize,
         matches: Vec<Match>,
+        /// The rows whose calls a filter makes missing, ascending.
+        failed: Vec<u64>,
     },
     Records(&'a VcfLikeDataset),
 }
@@ -243,6 +256,7 @@ impl<'a> Genotypes<'a> {
         dataset: &'a GenotypeDataset,
         model: &'a ProjectionModel,
         build: Option<GenomeBuild>,
+        failed_missing: bool,
     ) -> Result<Self, MapDriverError> {
         let stated_build = build.map(build_number);
         let (people, k) = (dataset.n_samples(), model.components());
@@ -259,19 +273,23 @@ impl<'a> Genotypes<'a> {
                     bed: fileset.bed_source().clone(),
                     row_bytes: fileset.bytes_per_variant(),
                     matches: Vec::new(),
+                    failed: Vec::new(),
                 },
                 GenotypeDataset::Pgen(fileset) => Source::Fileset {
                     bed: fileset.bed_source(),
                     row_bytes: fileset.bytes_per_variant(),
                     matches: Vec::new(),
+                    failed: Vec::new(),
                 },
             },
             stated_build,
             evidence: Evidence::default(),
             conventions: None,
             visited: Vec::new(),
+            failed_missing,
+            failed_filters: FailedFilters::default(),
         };
-        if let Source::Fileset { matches, .. } = &mut genotypes.source {
+        if let Source::Fileset { matches, failed, .. } = &mut genotypes.source {
             let listing = match dataset.variant_lines()? {
                 VariantLines::Mapped(text) => match_bim_text(&text, model),
                 VariantLines::Stream(mut lines) => match_bim_lines(model, |visit| {
@@ -303,6 +321,14 @@ impl<'a> Genotypes<'a> {
                 .map_err(refused)?;
             let conventions = evidence.conventions();
             *matches = resolve(candidates, conventions, model);
+            if let GenotypeDataset::Pgen(fileset) = dataset {
+                let (rows, filters) = failed_rows(fileset.pvar_path(), &model.sites())
+                    .map_err(|error| MapDriverError::Dataset(VariantIoError::from(error).into()))?;
+                genotypes.failed_filters = filters;
+                if failed_missing {
+                    *failed = rows;
+                }
+            }
             genotypes.visited = visited;
             genotypes.evidence = evidence;
             genotypes.conventions = Some(conventions);
@@ -328,10 +354,11 @@ impl<'a> Genotypes<'a> {
                 bed,
                 row_bytes,
                 matches,
-            } => feed_fileset(bed, *row_bytes, self.round, matches, &mut add),
+                failed,
+            } => feed_fileset(bed, *row_bytes, self.round, matches, failed, &mut add),
             Source::Records(dataset) => {
                 let start = |conventions| {
-                    RecordRounds::new(dataset, model, self.round, self.stated_build, conventions)
+                    RecordRounds::new(dataset, model, self.round, self.stated_build, self.failed_missing, conventions)
                 };
                 let mut reading = start(self.conventions);
                 reading.run(&mut add)?;
@@ -360,6 +387,7 @@ impl<'a> Genotypes<'a> {
                     reading.run(&mut add)?;
                 }
                 self.conventions = Some(shown);
+                self.failed_filters = reading.failed_filters;
                 self.visited = reading.matcher.visited;
                 self.evidence = reading.matcher.evidence;
                 Ok(())
@@ -443,6 +471,7 @@ fn feed_fileset(
     row_bytes: usize,
     round: usize,
     matches: &[Match],
+    failed_rows: &[u64],
     add: &mut (dyn FnMut(&[Match], &Rows<'_>) + Send),
 ) -> Result<(), MapDriverError> {
     let offset = |found: &Match| BED_HEADER as u64 + found.source * row_bytes as u64;
@@ -471,7 +500,13 @@ fn feed_fileset(
     let read = |matches: &[Match], buffer: &mut Vec<u8>| {
         let offsets: Vec<u64> = matches.iter().map(offset).collect();
         buffer.resize(matches.len() * row_bytes, 0);
-        bed.read_rows_positional(&offsets, row_bytes, buffer)
+        let read = bed.read_rows_positional(&offsets, row_bytes, buffer);
+        for (found, row) in matches.iter().zip(buffer.chunks_exact_mut(row_bytes)) {
+            if failed_rows.binary_search(&found.source).is_ok() {
+                row.fill(0b01_01_01_01);
+            }
+        }
+        read
     };
     let mut rounds = matches.chunks(round);
     let (mut ready, mut next) = (Vec::new(), Vec::new());
@@ -525,8 +560,10 @@ struct RecordRounds<'a> {
     model: &'a ProjectionModel,
     round: usize,
     stated_build: Option<u32>,
+    failed_missing: bool,
     conventions: Option<Conventions>,
     people: usize,
+    failed_filters: FailedFilters,
     /// Records at model positions, whose `source` is a row of `held`.
     candidates: Vec<Candidate>,
     held: Vec<f64>,
@@ -541,6 +578,7 @@ impl<'a> RecordRounds<'a> {
         model: &'a ProjectionModel,
         round: usize,
         stated_build: Option<u32>,
+        failed_missing: bool,
         conventions: Option<Conventions>,
     ) -> Self {
         Self {
@@ -549,8 +587,10 @@ impl<'a> RecordRounds<'a> {
             model,
             round,
             stated_build,
+            failed_missing,
             conventions,
             people: dataset.n_samples(),
+            failed_filters: FailedFilters::default(),
             candidates: Vec::new(),
             held: Vec::new(),
             ready: Vec::new(),
@@ -560,7 +600,7 @@ impl<'a> RecordRounds<'a> {
 
     fn run(&mut self, add: &mut dyn FnMut(&[Match], &Rows<'_>)) -> Result<(), MapDriverError> {
         let mut reports = Reports::new();
-        let mut calls = self.dataset.calls().with_unknown_bases();
+        let mut calls = self.dataset.calls().with_unknown_bases().failed_calls_missing(self.failed_missing);
         self.stated_build = self.stated_build.or(calls.build().map(build_number));
         let digit = digits_per_copy(calls.unit());
         let mut stopped = None;
@@ -575,6 +615,7 @@ impl<'a> RecordRounds<'a> {
             return Err(error);
         }
         read.map_err(|error| MapDriverError::Dataset(VariantIoError::from(error).into()))?;
+        self.failed_filters = calls.failed_filters().cloned().unwrap_or_default();
         // How far each chromosome reaches tells the build of a file whose header does not.
         for (chrom, last) in calls.highest() {
             self.matcher.rows_at(chrom.to_string().as_bytes(), u64::from(*last));
@@ -1260,6 +1301,60 @@ mod tests {
             let refusal = run_project(&request).err().expect("a refusal").to_string();
             assert!(refusal.contains("on the same side"), "{refusal}");
         }
+    }
+
+    /// The calls of failed records count, and are as if nobody had been called there when they are asked to
+    /// be missing, in a VCF as in a `.pgen`.
+    #[test]
+    fn calls_of_failed_records_are_missing_on_request() {
+        const PEOPLE: usize = 6;
+        let fixture = Fixture::new(snps(VARIANTS));
+        let calls = cohort(PEOPLE, VARIANTS, 2);
+        let filter = |at: usize| if at % 3 == 1 { "q10" } else { "PASS" };
+        let mut gaps = calls.clone();
+        for (at, calls) in gaps.chunks_exact_mut(PEOPLE).enumerate() {
+            if filter(at) == "q10" {
+                calls.fill(f64::NAN);
+            }
+        }
+        let vcf = fixture.vcf("failed.vcf", &calls, |at, reference, alternate, own| {
+            let fields = diploid(at, reference, alternate, own)?;
+            Some(fields.replacen("\t.\t.\t.\t", &format!("\t.\t{}\t.\t", filter(at)), 1))
+        });
+        // A .pgen may be a .bed, whose first allele is then the ALT.
+        let turned: Vec<f64> = calls.iter().map(|call| 2.0 - call).collect();
+        let pgen = fixture.dir.path().join("failed.pgen");
+        let bed = fixture.bed("turned.bed", &turned, &fixture.keys);
+        fs::copy(&bed, &pgen).unwrap();
+        let mut pvar = String::from("#CHROM\tPOS\tID\tREF\tALT\tFILTER\n");
+        for (at, key) in fixture.keys.iter().enumerate() {
+            let (reference, alternate) = key.alleles.as_ref().unwrap();
+            pvar.push_str(&format!("{}\t{}\t.\t{reference}\t{alternate}\t{}\n", key.chromosome, key.position, filter(at)));
+        }
+        fs::write(pgen.with_extension("pvar"), pvar).unwrap();
+        let psam: String = (0..PEOPLE).map(|person| format!("P{person}\t0\n")).collect();
+        fs::write(pgen.with_extension("psam"), format!("#IID\tSEX\n{psam}")).unwrap();
+
+        let expected = [&calls, &gaps].map(|calls| fixture.project(&fixture.vcf("plain.vcf", calls, diploid)).unwrap());
+        assert_ne!(expected[0].quality, expected[1].quality);
+        for genotypes in [&vcf, &pgen] {
+            for (set_failed_calls_missing, expected) in [false, true].into_iter().zip(&expected) {
+                let request = ProjectRequest {
+                    set_failed_calls_missing,
+                    genome_build: Some(GenomeBuild::Grch38),
+                    ..fixture.request(genotypes)
+                };
+                let projected = read(run_project(&request).unwrap()).unwrap();
+                assert_close(&projected.scores, &expected.scores);
+                assert_eq!(projected.quality, expected.quality);
+            }
+        }
+        let request = ProjectRequest {
+            set_failed_calls_missing: true,
+            ..fixture.request(&bed)
+        };
+        let refusal = run_project(&request).err().expect("a refusal").to_string();
+        assert!(refusal.contains("has no FILTER"), "{refusal}");
     }
 
     /// Someone may have no variant with two copies of one of its alleles. A file that has
