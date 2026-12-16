@@ -49,11 +49,12 @@ pub struct ScoreInputs {
     #[arg(long, value_name = "FILE")]
     pub keep: Option<PathBuf>,
 
-    /// Reference genome FASTA for consumer (DTC) text input [default: downloaded]
+    /// Reference genome FASTA for consumer (DTC) text and --panel inputs [default: downloaded]
     #[arg(long, value_name = "FASTA")]
     pub reference: Option<PathBuf>,
 
-    /// Reference panel VCF used to harmonize strands
+    /// Reference panel VCF whose alleles the converted SNV calls are placed on; a call that fits
+    /// none of its site's panel alleles is left missing
     #[arg(long, value_name = "VCF")]
     pub panel: Option<PathBuf>,
 
