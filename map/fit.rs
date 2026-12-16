@@ -280,7 +280,6 @@ fn covariance_computation_mode(
 #[derive(Clone, Debug, Default)]
 pub struct FitOptions {
     pub ld: Option<LdConfig>,
-    pub cache_source: bool,
     pub(crate) precomputed_variant_statistics: Option<PrecomputedVariantStatistics>,
     /// Accept a fit whose eigensolver stopped short of its tolerance.
     ///
@@ -1133,6 +1132,29 @@ impl<'a> HardCallPacked<'a> {
         packed_variant_moments(bytes, masks, kept, swapped)
     }
 
+    /// `(sum, sum of squares, calls)` of every variant's dosages.
+    pub(crate) fn all_moments<P: FitProgressObserver>(
+        &self,
+        n_samples: usize,
+        progress: Option<&StageProgressHandle<P>>,
+    ) -> Option<Vec<(f64, f64, usize)>> {
+        const BATCH: usize = 1_024;
+        let n_variants = self.n_variants();
+        let batches: Option<Vec<Vec<_>>> = (0..n_variants.div_ceil(BATCH))
+            .into_par_iter()
+            .map(|batch| {
+                let variants = batch * BATCH..((batch + 1) * BATCH).min(n_variants);
+                if let Some(progress) = progress {
+                    progress.increment(variants.len());
+                }
+                variants
+                    .map(|variant| self.moments(variant, n_samples))
+                    .collect()
+            })
+            .collect();
+        Some(batches?.concat())
+    }
+
     /// Count missing hard calls for every logical sample across this view.
     ///
     /// Counts are taken for the physical rows, one array a worker, and read off
@@ -1814,11 +1836,9 @@ impl HwePcaModel {
         let gram_mode =
             covariance_computation_mode(n_samples, n_variants_hint, target_components, gram_budget);
 
-        let keep_genotypes =
-            matches!(gram_mode, CovarianceComputationMode::Partial) || options.cache_source;
         let mut cached_source = CachedVariantBlockSource::new(
             source,
-            if keep_genotypes {
+            if matches!(gram_mode, CovarianceComputationMode::Partial) {
                 cache_budget_bytes()
             } else {
                 0
@@ -3161,18 +3181,18 @@ where
     }
 }
 
-const NO_VARIANTS: &str = "VariantBlockSource yielded no variants";
+const NO_VARIANTS: &str = "the selection and the filters left no variant to fit";
 const MORE_THAN_HINTED: &str = "VariantBlockSource returned more variants than reported hint";
 
 /// Reads `source`, which the caller has just reset, to its end and hands every
 /// decoded block to `consume` with the position of its first variant. Returns the
-/// number of variants, which is never 0. Progress is told in bytes where the
-/// source can, else in variants.
-fn for_each_block<S, P>(
+/// number of variants. Progress is told in bytes where the source can, else in
+/// variants.
+pub(crate) fn for_each_block<S, P>(
     source: &mut S,
     block_capacity: usize,
     progress: &StageProgressHandle<P>,
-    mut consume: impl FnMut(usize, MatMut<'_, f64>) -> Result<(), HwePcaError>,
+    mut consume: impl FnMut(usize, &mut [f64]) -> Result<(), HwePcaError>,
 ) -> Result<usize, HwePcaError>
 where
     S: VariantBlockSource,
@@ -3180,6 +3200,9 @@ where
     P: FitProgressObserver + Send + Sync,
 {
     let (n_samples, hint) = (source.n_samples(), source.n_variants());
+    if n_samples == 0 {
+        return Err(HwePcaError::InvalidInput("the genotypes have no samples"));
+    }
     let mut storage = vec![0.0f64; n_samples * block_capacity];
     let mut processed = 0usize;
     loop {
@@ -3189,12 +3212,7 @@ where
         if filled == 0 {
             break;
         }
-        let block = MatMut::from_column_major_slice_mut(
-            &mut storage[..n_samples * filled],
-            n_samples,
-            filled,
-        );
-        consume(processed, block)?;
+        consume(processed, &mut storage[..n_samples * filled])?;
         processed += filled;
         if let Some((read, total)) = source.progress_bytes() {
             progress.advance_bytes(read, total);
@@ -3215,10 +3233,13 @@ where
         progress.set_total(processed);
     }
     progress.finish();
-    if processed == 0 {
-        return Err(HwePcaError::InvalidInput(NO_VARIANTS));
-    }
     Ok(processed)
+}
+
+/// The variants `values` holds one after the other, as columns of a matrix.
+fn as_columns(values: &mut [f64], n_samples: usize) -> MatMut<'_, f64> {
+    let variants = values.len() / n_samples;
+    MatMut::from_column_major_slice_mut(values, n_samples, variants)
 }
 
 fn compute_variant_statistics<S, P>(
@@ -3232,42 +3253,30 @@ where
     S::Error: Error + Send + Sync + 'static,
     P: FitProgressObserver + Send + Sync,
 {
-    const BATCH: usize = 1_024;
     let n_samples = source.n_samples();
     let mut statistics = VariantStatistics::default();
     source
         .reset()
         .map_err(|err| HwePcaError::Source(Box::new(err)))?;
     let n_variants = if let Some(packed) = source.hard_call_packed() {
-        let n_variants = packed.n_variants();
-        let batches: Option<Vec<Vec<_>>> = (0..n_variants.div_ceil(BATCH))
-            .into_par_iter()
-            .map(|batch| {
-                let variants = batch * BATCH..((batch + 1) * BATCH).min(n_variants);
-                progress.increment(variants.len());
-                variants
-                    .map(|variant| packed.moments(variant, n_samples))
-                    .collect()
-            })
-            .collect();
-        let batches = batches.ok_or(HwePcaError::InvalidInput(
-            "packed hard-call source contains an invalid variant selection",
-        ))?;
-        for moments in &batches {
-            statistics.push_moments(moments);
-        }
-        progress.set_total(n_variants);
+        let moments =
+            packed
+                .all_moments(n_samples, Some(&progress))
+                .ok_or(HwePcaError::InvalidInput(
+                    "packed hard-call source contains an invalid variant selection",
+                ))?;
+        statistics.push_moments(&moments);
         progress.finish();
-        if n_variants == 0 {
-            return Err(HwePcaError::InvalidInput(NO_VARIANTS));
-        }
-        n_variants
+        moments.len()
     } else {
-        for_each_block(source, block_capacity, &progress, |_, block| {
-            statistics.push_block(block.as_ref(), par);
+        for_each_block(source, block_capacity, &progress, |_, values| {
+            statistics.push_block(as_columns(values, n_samples).as_ref(), par);
             Ok(())
         })?
     };
+    if n_variants == 0 {
+        return Err(HwePcaError::InvalidInput(NO_VARIANTS));
+    }
     let (scaler, standardized_sums_sq) = statistics.into_parts();
     Ok((scaler, standardized_sums_sq, n_variants))
 }
@@ -3316,29 +3325,28 @@ where
     progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
     let stats_progress =
         StageProgressHandle::new(Arc::clone(progress), FitProgressStage::AlleleStatistics);
-    let processed = for_each_block(
-        source,
-        block_capacity,
-        &stats_progress,
-        |start, mut block| {
-            let variants = start..start + block.ncols();
-            if n_variants_hint > 0 && variants.end > n_variants_hint {
-                return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
-            }
-            statistics.push_block(block.as_ref(), par);
-            standardize_block_impl(
-                block.rb_mut(),
-                &statistics.frequencies[variants.clone()],
-                &statistics.scales[variants.clone()],
-                par,
-            );
-            if let Some(weights) = &ld_weights {
-                apply_ld_weights(block.rb_mut(), variants, weights);
-            }
-            add_gram_lower(covariance.as_mut(), block.as_ref());
-            Ok(())
-        },
-    )?;
+    let processed = for_each_block(source, block_capacity, &stats_progress, |start, values| {
+        let mut block = as_columns(values, n_samples);
+        let variants = start..start + block.ncols();
+        if n_variants_hint > 0 && variants.end > n_variants_hint {
+            return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
+        }
+        statistics.push_block(block.as_ref(), par);
+        standardize_block_impl(
+            block.rb_mut(),
+            &statistics.frequencies[variants.clone()],
+            &statistics.scales[variants.clone()],
+            par,
+        );
+        if let Some(weights) = &ld_weights {
+            apply_ld_weights(block.rb_mut(), variants, weights);
+        }
+        add_gram_lower(covariance.as_mut(), block.as_ref());
+        Ok(())
+    })?;
+    if processed == 0 {
+        return Err(HwePcaError::InvalidInput(NO_VARIANTS));
+    }
     let scale = 1.0 / (n_samples as f64 - 1.0);
     for col in 0..n_samples {
         for row in col..n_samples {
@@ -3397,12 +3405,6 @@ where
         if processed != windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
-        if processed == 0 {
-            stats_progress.finish();
-            ld_progress.finish();
-            return Err(HwePcaError::InvalidInput(NO_VARIANTS));
-        }
-
         let parallel = par.degree() > 1;
         let mut chunk_start = 0usize;
         while chunk_start < processed {
@@ -3438,7 +3440,8 @@ where
         stats_progress.finish();
         processed
     } else {
-        for_each_block(source, block_capacity, &stats_progress, |start, block| {
+        for_each_block(source, block_capacity, &stats_progress, |start, values| {
+            let block = as_columns(values, n_samples);
             let variants = start..start + block.ncols();
             if n_variants_hint > 0 && variants.end > n_variants_hint {
                 return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
@@ -3453,6 +3456,9 @@ where
     };
     if processed != windows.len() {
         return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
+    }
+    if processed == 0 {
+        return Err(HwePcaError::InvalidInput(NO_VARIANTS));
     }
 
     let weights = LdWeights {

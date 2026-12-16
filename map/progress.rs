@@ -58,6 +58,7 @@ impl OutputMode {
 /// Stages reported during model fitting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FitProgressStage {
+    Genotypes,
     SampleQc,
     VariantQc,
     AlleleStatistics,
@@ -69,6 +70,7 @@ pub enum FitProgressStage {
 impl FitProgressStage {
     pub fn describe(self) -> &'static str {
         match self {
+            Self::Genotypes => "genotype reading",
             Self::SampleQc => "sample missingness QC",
             Self::VariantQc => "variant QC",
             Self::AlleleStatistics => "allele statistics",
@@ -450,6 +452,7 @@ impl ConsoleFitProgress {
 
     pub fn stage_message(stage: FitProgressStage) -> &'static str {
         match stage {
+            FitProgressStage::Genotypes => "Reading genotypes",
             FitProgressStage::SampleQc => "Screening sample missingness",
             FitProgressStage::VariantQc => "Screening variant QC",
             FitProgressStage::AlleleStatistics => "Estimating allele statistics",
@@ -461,6 +464,7 @@ impl ConsoleFitProgress {
 
     pub fn stage_complete(stage: FitProgressStage) -> &'static str {
         match stage {
+            FitProgressStage::Genotypes => "Genotypes read",
             FitProgressStage::SampleQc => "Sample missingness QC complete",
             FitProgressStage::VariantQc => "Variant QC complete",
             FitProgressStage::AlleleStatistics => "Allele statistics complete",

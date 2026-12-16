@@ -222,13 +222,6 @@ Lanczos: every pass advances every requested component at once.
   `‖Cu − θu‖ = ‖B_j·s_tail‖` from the trailing block, again with no extra pass.
   That is what makes an adaptive pass count possible instead of a fixed
   iteration count chosen for someone else's dataset.
-* **Late passes need not be exact.** A Ritz vector's weight in a late block is
-  about as small as its residual, and it multiplies whatever error that block's
-  pass made. Once the residual allows it, passes over 2-bit genotypes keep their
-  running sums in single precision. What that can cost is computed from the
-  weights and added to the residual that is tested and reported; if it alone
-  would keep a component above the tolerance, the solve restarts in double
-  precision.
 * **The loadings cost no pass either.** Each pass computes `XᵀQ_j` on the way
   to `CQ_j`, and every Ritz vector is a combination of blocks already applied,
   so the variant cross-products `XᵀU = Σ_j (XᵀQ_j)·s_j` that the loadings,
