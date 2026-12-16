@@ -627,8 +627,6 @@ fn take_batch(
     Ok(())
 }
 
-}
-
 /// Decodes one part's records that the scorer acts on: every record at a scored
 /// position or with one inside its block, up to and including the first record that raises an error, and
 /// before the first record whose need does not fit `share`.
