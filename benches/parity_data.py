@@ -249,9 +249,16 @@ def small_scores(root, rng, sites, people, dosages):
             ["chr_name", "chr_position", "effect_allele", "other_allele", "effect_weight"] + flags) + "\n" + "".join(
             "\t".join([s.chrom, str(s.pos), s.alleles[1], s.alleles[0], w] + [str(f == flag) for f in flags]) + "\n"
             for s, flag, w in chosen))
-    scored = [(s, w) for s, flag, w in chosen if flag is None]  # of the compound file, without its joint rows
-    exact_scores(root + "/compound.expected", [(s.id, s.alleles[1], s.alleles[0]) for s, _ in scored], ["COMPOUND"],
-                 [[w] for _, w in scored], people, copies)
+        flagged = {s.id: flag for s, flag, _ in chosen}
+
+        def counted(site, allele, i):
+            """A dominant row counts one copy at most, and a recessive one only what comes after the first."""
+            dose = copies(site, allele, i)
+            return dose if dose is None or flagged[site] is None else min(dose, 1000) if flagged[site] == "is_dominant" else max(dose - 1000, 0)
+
+        scored = [(s, w) for s, flag, w in chosen if flag is None or name == "dominance"]  # a joint row has no dose
+        exact_scores(root + "/%s.expected" % name, [(s.id, s.alleles[1], s.alleles[0]) for s, _ in scored], [name.upper()],
+                     [[w] for _, w in scored], people, counted)
     write(root + "/other_build.txt", "#pgs_id=OTHER\n#genome_build=GRCh37\nchr_name\tchr_position\teffect_allele\tother_allele\t"
           "effect_weight\n" + "".join("%s\t%d\t%s\t%s\t0.1\n" % (s.chrom, s.pos, s.alleles[1], s.alleles[0]) for s in plain[::9]))
     haploid = [(s.id, s.alleles[1], s.alleles[0]) for s in sites if s.chrom == "X" and s.pos > PAR1_END]

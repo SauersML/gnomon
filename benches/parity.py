@@ -151,7 +151,8 @@ def cases():
         plink2=(joined, "clean.tsv", "", PLINK2_TOLERANCE))
     add("score/conflict.bed/clean", "small", score("conflict.bed", "clean.tsv"), truth="conflict.expected", says=["disagree"])
     for geno in ["split.bed", "joined.vcf"]:
-        for table, why in [("dominance", "is_recessive"), ("compound", "--leave-out-joint-rows"), ("other_build", "is on GRCh37, but")]:
+        add("score/%s/dominance" % geno, "small", score(geno, "dominance.txt"), truth="dominance.expected")
+        for table, why in [("compound", "--leave-out-joint-rows"), ("other_build", "is on GRCh37")]:
             add("score/%s/%s" % (geno, table), "small", score(geno, table + ".txt"), refuses=why)
         add("score/%s/without-joint-rows" % geno, "small", score(geno, "compound.txt", "--leave-out-joint-rows"),
             truth="compound.expected")
