@@ -1032,9 +1032,11 @@ impl Sizes {
             piece_bytes: bytes.min(self.rows),
         };
         let mut shapes = Vec::new();
+        // Copies are for workers that would wait for each other, which one alone does not.
         if split == Split::Rows
             || split == Split::Decide
-                && (self.threads == 1 || self.cells.saturating_mul(self.threads) <= OWN_CELL_BYTES)
+                && self.threads > 1
+                && self.cells.saturating_mul(self.threads) <= OWN_CELL_BYTES
         {
             shapes.push(own(self.threads));
         }
@@ -1394,6 +1396,8 @@ mod tests {
         };
         let few = sizes.shape(Split::Decide, usize::MAX).unwrap();
         assert_eq!((few.own, few.planners), (16, 0));
+        let alone = Sizes { threads: 1, ..sizes }.shape(Split::Decide, usize::MAX).unwrap();
+        assert_eq!((alone.own, alone.planners), (0, 1));
         let many = Sizes { cells: 1 << 30, ..sizes };
         let shared = many.shape(Split::Decide, usize::MAX).unwrap();
         assert_eq!((shared.own, shared.planners), (0, 8));
