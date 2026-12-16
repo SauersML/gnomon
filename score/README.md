@@ -19,6 +19,9 @@ Run a local score:
 ./gnomon/target/release/gnomon score "score.txt" arrays
 ```
 
+`arrays` is a prefix: its `.bed` fileset is scored, or its `.pgen` fileset when there is no `.bed`.
+Name one of the files, such as `arrays.pgen --build 38`, to choose yourself.
+
 Or use a score from PGS catalog:
 ```
 ./gnomon/target/release/gnomon score "PGS003725" arrays
@@ -194,8 +197,9 @@ S1	1:300	A	G	no_variant_at_position	.
 ```
 
 The reasons are `no_variant_at_position`, `in_reference_block` (a gVCF's block covers the
-position without giving its base), `no_allele_pair`, `several_alleles` (a row
-naming no single other allele whose effect allele is more than one allele there),
+position without giving its base), `no_allele_pair`, `several_alleles` (the row's alleles
+are more than one allele there, or a `.bim`, which writes no REF, leaves open which: an
+insertion and a deletion of the same bases, say),
 `outside_region`, `no_other_allele` (an N other allele) and `same_variant`: a variant
 counts once in its score however many rows name it, every row's weight adding to its
 dose, and the rows after the first by allele text are listed here. Every path decides a

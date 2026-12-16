@@ -1421,7 +1421,7 @@ impl RulePlan {
             .iter()
             .map(|score_info| match site.match_row(&score_info.effect_allele, &score_info.other_allele) {
                 RowMatch::Scores(allele) => Ok(allele),
-                RowMatch::NoVariant | RowMatch::Several(..) | RowMatch::Unread(_) => Err(PipelineError::Compute(format!(
+                RowMatch::NoVariant | RowMatch::Several => Err(PipelineError::Compute(format!(
                     "A plan's complex rule at {}:{} holds a score row naming {} and {}, which name no one allele of its site.",
                     rule.locus_chr_pos.0, rule.locus_chr_pos.1, score_info.effect_allele, score_info.other_allele
                 ))),

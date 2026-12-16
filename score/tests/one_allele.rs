@@ -197,6 +197,54 @@ fn assert_formats_score(rows: &[Row], sex: u8, unseen: Unseen, weights: &str, wa
     }
 }
 
+/// Two `.bim` rows that write an insertion alike are one variant: a person counts by the row that
+/// holds their call, and is missing where the two disagree.
+#[test]
+fn bim_rows_repeating_an_insertion_are_one_variant() {
+    let dir = tempdir().unwrap();
+    let rows = [
+        row(1010, "T", &["TG"], &[Some(0), None, Some(1), Some(2)]),
+        row(1010, "T", &["TG"], &[None, Some(2), Some(1), Some(0)]),
+    ];
+    write_plink(dir.path(), &rows, 0, Unseen::Named);
+    let (output, scores) = score_with(dir.path(), "P.bed", "1:1010\tT\tTG\t1\n", &[]);
+    assert_success(&output);
+    let want = expected(1, &[("2.0", 0), ("0.0", 0), ("1.0", 0), ("0.0", 1)]);
+    assert_eq!(fs::read_to_string(scores).unwrap(), want);
+    let messages = String::from_utf8_lossy(&output.stderr);
+    assert!(messages.contains("disagree"), "{messages}");
+}
+
+/// A score row that fits an insertion and a deletion at its position is left out, counted and
+/// reported, and the rest of the score counts.
+#[test]
+fn a_row_that_fits_two_variants_is_left_out_alone() {
+    let dir = tempdir().unwrap();
+    let rows = [
+        row(1010, "T", &["TG"], &[Some(1), Some(0)]),
+        row(1010, "TG", &["T"], &[Some(0), Some(1)]),
+        row(1040, "C", &["A"], &[Some(1), Some(2)]),
+    ];
+    write_plink(dir.path(), &rows, 0, Unseen::Named);
+    write_pgen(dir.path(), &rows, 0, Unseen::Named);
+    write_vcf(dir.path(), &rows, ["0/0", "0/1", "1/1"], Unseen::Named);
+    for genotypes in ["P.bed", "Q.pgen", "P.vcf"] {
+        let report = dir.path().join(format!("{genotypes}.tsv"));
+        let options = [OsStr::new("--unmatched-report"), report.as_os_str()];
+        let (output, scores) = score_with(dir.path(), genotypes, "1:1010\tTG\tT\t1\n1:1040\tA\tC\t10\n", &options);
+        assert_success(&output);
+        assert_eq!(fs::read_to_string(scores).unwrap(), expected(1, &[("10.0", 0), ("20.0", 0)]), "{genotypes}");
+        assert_eq!(
+            fs::read_to_string(report).unwrap(),
+            "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n\
+             S\t1:1010\tTG\tT\tseveral_alleles\tT/TG,T/TG\n",
+            "{genotypes}"
+        );
+        let messages = String::from_utf8_lossy(&output.stderr);
+        assert!(messages.contains("Left out 1 weight(s)"), "{genotypes}: {messages}");
+    }
+}
+
 /// A VCF line with `other`, for any allele not named, as its last ALT.
 fn with_placeholder(line: &str, other: &str) -> String {
     let mut fields: Vec<String> = line.split('\t').map(str::to_string).collect();

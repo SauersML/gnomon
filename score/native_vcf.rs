@@ -2371,48 +2371,31 @@ impl PendingPosition {
             let rule = &rules_by_key.rules[run];
             let effect_allele = rules_by_key.allele(rule.effect_allele);
             let other_allele = rules_by_key.allele(rule.other_allele);
-            let decision = site.match_row(effect_allele, other_allele);
+            let mut decision = site.match_row(effect_allele, other_allele);
+            // A record that lists an ALT twice leaves its copies unknown, and so the REF's.
+            if let (RowMatch::Scores(allele), Some(twice)) = (decision, site.listed_twice())
+                && (twice == allele.variant()
+                    || run_names_reference(rules_by_key, (run, matches!(allele, SiteAllele::Reference(_)))))
+            {
+                decision = RowMatch::Several;
+            }
             if let Some(report) = report.as_deref_mut()
-                && let Some(reason) = Unmatched::of(decision, other_allele)
+                && let Some(reason) = Unmatched::of(decision)
             {
                 let seen = *seen.get_or_insert_with(|| {
                     report.add_seen(alleles_seen(site_rows.iter().map(|&(_, reference, alternate)| (reference, alternate))))
                 });
                 report.add_run(rules_by_key, run, key, reason, seen);
             }
-            let effect_only = names_no_single_other_allele(other_allele);
-            if effect_only {
+            if decision == RowMatch::Several || names_no_single_other_allele(other_allele) {
                 for _ in rules_by_key.merged(run) {
                     effect_only_matches.record(decision, key);
                 }
             }
-            let allele = match decision {
-                RowMatch::NoVariant => continue,
-                RowMatch::Several(..) if effect_only => continue,
-                RowMatch::Several(first, second) => {
-                    // Unsplit, a filter on REF and ALT drops a whole multiallelic record with every
-                    // ALT it carries, so the example splits first.
-                    let second_variant = site.variants()[second];
-                    let (reference, alternate) = (second_variant.reference, second_variant.alternate);
-                    return Err(format!(
-                        "{}, for example splitting multiallelic records and dropping the one with REF {reference} and ALT {alternate}: bcftools norm -m -any INPUT | bcftools view -e 'CHROM==\"{chromosome}\" && POS=={position} && REF==\"{reference}\" && ALT==\"{alternate}\"'.",
-                        site.several_error(chromosome, position, effect_allele, other_allele, (first, second), "record")
-                    ));
-                }
-                RowMatch::Unread(_) => {
-                    return Err(site.unread_error(chromosome, position, effect_allele, other_allele, "records"));
-                }
-                RowMatch::Scores(allele) => allele,
+            let RowMatch::Scores(allele) = decision else {
+                continue;
             };
             let run = (run, matches!(allele, SiteAllele::Reference(_)));
-            if let Some(twice) = site.listed_twice()
-                && (twice == allele.variant() || run_names_reference(rules_by_key, run))
-            {
-                let (reference, alternate) = site.variants()[twice].written;
-                return Err(format!(
-                    "A record at {chromosome}:{position} lists the ALT {alternate} of REF {reference} twice, so the copies of {alternate} that a score row there needs are unknown. List each ALT of a record once."
-                ));
-            }
             for weight in rules_by_key.merged(run.0) {
                 let per_copy = weight.digits as f64 * 10f64.powi(weight.exponent);
                 totals.coverage.matched[weight.score_index].add(per_copy / weight_per_copy(key.0, 1.0));
@@ -5092,6 +5075,78 @@ pub(crate) mod tests {
         }
     }
 
+    /// Three people whose calls differ inside the same blocks: with reads, without any, and not
+    /// called. Each scores alike alone and among the others, at any number of threads, and wherever
+    /// the compressed file is cut. A block says nothing of an insertion or a deletion inside it, so
+    /// such rows are reported.
+    #[test]
+    fn people_with_different_calls_in_a_block_score_as_they_do_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">\n\
+             ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Fewest reads\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\tP3\n\
+             1\t90\t.\tT\t<NON_REF>\t.\t.\tEND=199\tGT:DP:GQ:MIN_DP\t0/0:30:81:27\t0/0:0:0:0\t./.:.:.:.\n\
+             1\t200\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT\t0/1\t0/0\t1/1\n\
+             1\t201\t.\tT\t<NON_REF>\t.\t.\tEND=400\tGT:DP\t0/0:9\t0/0:9\t0/0:0\n";
+        let (vcf, bcf) = write_vcf_and_bcf(dir.path(), "people", text);
+        let mut paths = vec![vcf, bcf];
+        let binary = bcf_bytes(text);
+        for block_len in [1, 7, 100] {
+            for (kind, bytes) in [("vcf.gz", text.as_bytes()), ("bcf", &binary[..])] {
+                let path = dir.path().join(format!("cut{block_len}.{kind}"));
+                std::fs::write(&path, bgzf_bytes(bytes, block_len)).expect("write cut file");
+                paths.push(path);
+            }
+        }
+        let score = dir.path().join("score.gnomon.tsv");
+        std::fs::write(
+            &score,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tC\tCAT\t1\n1:100\tCA\tC\t2\n1:101\tA\tG\t4\n\
+             1:150\tC\tT\t8\n1:199\tT\tG\t16\n1:200\tC\tT\t32\n1:201\tT\tA\t64\n1:300\tG\tT\t128\n",
+        )
+        .expect("write score");
+        let mut bases = [b'T'; 400];
+        bases[99..102].copy_from_slice(b"CAG");
+        bases[149] = b'C';
+        let genome = dir.path().join("genome.fa");
+        std::fs::write(&genome, format!(">1\n{}\n", String::from_utf8_lossy(&bases))).expect("write genome");
+        // P1 has every reference call, P2 none in the first block, P3 none in either.
+        let expected = [("P1", 216.0, 0), ("P2", 128.0, 3), ("P3", 64.0, 5)];
+        for path in &paths {
+            for threads in [1, 8] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
+                let score_of = |keep: Option<&Path>| {
+                    let report = dir.path().join("unmatched.tsv");
+                    let files = std::slice::from_ref(&score);
+                    let result = pool
+                        .install(|| score_vcf_streaming_reporting(path, files, keep, None, Some(&genome), Some(&report)))
+                        .expect("score");
+                    assert_eq!(result.score_variant_counts, [6]);
+                    assert_eq!(
+                        std::fs::read_to_string(&report).expect("report"),
+                        "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n\
+                         S\t1:100\tC\tCAT\tno_allele_pair\t./C\n\
+                         S\t1:100\tCA\tC\tno_allele_pair\t./C\n"
+                    );
+                    (result.sums(), result.missing_counts)
+                };
+                let context = format!("{} with {threads} threads", path.display());
+                let together = (expected.map(|(_, sum, _)| sum).to_vec(), expected.map(|(.., missing)| missing).to_vec());
+                assert_eq!(score_of(None), together, "{context}");
+                for (person, sum, missing) in expected {
+                    let keep = dir.path().join("keep.txt");
+                    std::fs::write(&keep, format!("{person}\n")).expect("write keep");
+                    assert_eq!(score_of(Some(keep.as_path())), (vec![sum], vec![missing]), "{person} in {context}");
+                }
+            }
+        }
+    }
+
     /// In a record that names no ALT, a reference call says nothing where the file gives no data for
     /// it: 0 for the depth, the fewest reads or the genotype quality. A field that is not there
     /// decides nothing, and where an ALT is named the call counts as written.
@@ -5380,11 +5435,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Two variants whose alleles a score row names, a pair written with REF and ALT swapped
-    /// between records, are refused by name from plain VCF, BGZF VCF and BCF: which one the row
-    /// means is unknown. So is a record listing one ALT twice.
+    /// A score row whose alleles are those of two variants, a pair written with REF and ALT swapped
+    /// between records, is left out and reported from plain VCF, BGZF VCF and BCF, and the rest of
+    /// the score counts. So is a row whose ALT one record lists twice.
     #[test]
-    fn records_swapping_a_scored_allele_pair_are_refused() {
+    fn a_row_naming_alleles_that_records_swap_is_left_out() {
         let dir = tempfile::tempdir().expect("tempdir");
         let header = "##fileformat=VCFv4.2\n##contig=<ID=1>\n\
              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
@@ -5395,29 +5450,25 @@ pub(crate) mod tests {
         let swapped_multiallelic = "1\t100\tb\tG\tA,T\t.\tPASS\t.\tGT:DS\t1|2:1,1\t0|1:1,0\n";
         let repeated_alt = "1\t100\ta\tA\tG,G\t.\tPASS\t.\tGT:DS\t0|1:0.9,0\t0|0:0.1,0\n";
         let other = "1\t200\tc\tC\tT\t.\tPASS\t.\tGT:DS\t0|1:1\t1|1:2\n";
-        let pairs = "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t0.5\n1:200\tT\tC\t1\n";
-        let with_effect_only = "variant_id\teffect_allele\tother_allele\tS\n\
-             1:100\tG\tA\t0.5\n1:100\tT\t.\t2\n1:200\tT\tC\t1\n";
         let score_path = dir.path().join("score.gnomon.tsv");
-        let different = "More than one record at 1:100 carries the alleles A and G, which a score row names, so which \
-             record the row scores is unknown. One has REF A and ALT G, another REF G and ALT A, so they are different \
-             variants: keep the one the row means, for example splitting multiallelic records and dropping the one with \
-             REF G and ALT A: bcftools norm -m -any INPUT | bcftools view -e 'CHROM==\"1\" && POS==100 && REF==\"G\" && \
-             ALT==\"A\"'.";
-        let twice = "A record at 1:100 lists the ALT G of REF A twice, so the copies of G that a score row there \
-             needs are unknown. List each ALT of a record once.";
-        for (case, body, scores, message) in [
-            ("swapped", [first, swapped, other].concat(), pairs, different),
-            ("swapped, the second multiallelic", [first, swapped_multiallelic, other].concat(), pairs, different),
-            ("swapped at an effect-only position", [first, swapped, other].concat(), with_effect_only, different),
-            ("one record repeating an ALT", [repeated_alt, other].concat(), pairs, twice),
+        let report_path = dir.path().join("report.tsv");
+        let columns = "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n";
+        for (records, effect_only, seen) in [
+            ([first, swapped, other].concat(), "", "A/G,A/G"),
+            ([first, swapped_multiallelic, other].concat(), "", "A/G,A/G,G/T"),
+            ([first, swapped, other].concat(), "1:100\tT\t.\t2\n", "A/G,A/G"),
+            ([repeated_alt, other].concat(), "", "A/G,A/G"),
         ] {
-            std::fs::write(&score_path, scores).expect("write score");
-            for path in cohort_files(dir.path(), &format!("{header}{body}")) {
-                let error = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
-                    .expect_err(case)
-                    .to_string();
-                assert_eq!(error, message, "{case}, {path:?}");
+            let rows = format!("1:100\tG\tA\t0.5\n{effect_only}1:200\tT\tC\t1\n");
+            std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\n{rows}")).expect("write score");
+            let absent = if effect_only.is_empty() { "" } else { "S\t1:100\tT\t.\tno_allele_pair\tA/G,A/G\n" };
+            let report = format!("{columns}S\t1:100\tG\tA\tseveral_alleles\t{seen}\n{absent}");
+            for path in cohort_files(dir.path(), &format!("{header}{records}")) {
+                let files = std::slice::from_ref(&score_path);
+                let result = score_vcf_streaming_reporting(&path, files, None, None, None, Some(&report_path)).expect("score");
+                assert_eq!(result.sums(), [1.0, 2.0], "{records}, {path:?}");
+                assert_eq!(result.score_variant_counts, [1], "{records}, {path:?}");
+                assert_eq!(std::fs::read_to_string(&report_path).expect("report"), report, "{path:?}");
             }
         }
     }
