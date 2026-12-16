@@ -14,7 +14,8 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-/// A place in a BGZF file: a block's offset, and an offset in the data it inflates to.
+/// A place in a BGZF file: a block's offset, and an offset in the data it inflates to. In text
+/// that is not compressed, every byte is a block of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Place {
     pub(crate) block: u64,
@@ -273,16 +274,20 @@ impl Index {
             }
         }
         stretches.sort_unstable_by_key(|stretch| stretch.start);
-        let mut joined: Vec<Range<Place>> = Vec::new();
-        for stretch in stretches {
-            let (start, end) = (Place::of(stretch.start), Place::of(stretch.end));
-            match joined.last_mut() {
-                Some(last) if start.block <= last.end.block => last.end = last.end.max(end),
-                _ => joined.push(start..end),
-            }
-        }
-        joined
+        join(stretches.into_iter().map(|stretch| Place::of(stretch.start)..Place::of(stretch.end)))
     }
+}
+
+/// `stretches`, which ascend, with those that meet in a block made one.
+pub(crate) fn join(stretches: impl IntoIterator<Item = Range<Place>>) -> Vec<Range<Place>> {
+    let mut joined: Vec<Range<Place>> = Vec::new();
+    for stretch in stretches {
+        match joined.last_mut() {
+            Some(last) if stretch.start.block <= last.end.block => last.end = last.end.max(stretch.end),
+            _ => joined.push(stretch),
+        }
+    }
+    joined
 }
 
 /// The sequence names of a tabix header, which follow its column numbers. Only the header of a

@@ -8,11 +8,15 @@
 
 mod bed;
 mod fetched;
+mod open;
 mod pgen;
 mod rows;
+mod variants;
 
 pub use bed::BedCalls;
+pub use open::open_hard_calls;
 pub use pgen::PgenCalls;
+pub use variants::VariantCalls;
 
 pub use crate::adapt_plink2::GenomeBuild as Build;
 use crate::pipeline_error::PipelineError;
@@ -171,6 +175,9 @@ pub enum Unit {
     Binary(u8),
 }
 
+/// A run of rows of one chromosome: that chromosome, and each row's position.
+pub type Locus = (Chrom, Vec<u32>);
+
 /// One person of a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sample {
@@ -192,10 +199,14 @@ pub trait CallSource {
     /// The unit of every dosage, or whole copies where the files hold hard calls alone.
     fn unit(&self) -> Unit;
 
-    /// Gives `visit` every row at a wanted position, or every row for `None`, in genome order:
-    /// chromosomes by number and then by name, positions ascending, and the rows of one position
-    /// in the order of the files. A batch holds about `budget` bytes of calls at most, and more
-    /// only where one position's rows take more.
+    /// Where every row with a second allele lies, in the order of the files, without its calls.
+    fn loci(&mut self) -> Result<Vec<Locus>, PipelineError>;
+
+    /// Gives `visit` every row at a wanted position, or every row for `None`: one chromosome after
+    /// another, positions ascending, and the rows of one position in the order of the files. The
+    /// chromosomes of PLINK filesets come by number and then by name, whatever order they are kept
+    /// in, and those of VCF and BCF files as the files keep them. A batch holds about `budget`
+    /// bytes of calls at most, and more only where one position's rows take more.
     fn for_each_batch(
         &mut self,
         wanted: Option<&Positions>,

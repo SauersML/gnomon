@@ -1,0 +1,102 @@
+//! Opens genotypes by the path that names them.
+
+use super::{BedCalls, CallSource, PgenCalls, VariantCalls};
+use crate::files::{has_variant_extension, list_variant_paths};
+use crate::pipeline_error::PipelineError;
+use std::path::{Path, PathBuf};
+
+/// What a path names.
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    /// PLINK 1 filesets, by their prefixes.
+    Bed(Vec<PathBuf>),
+    /// A PLINK 2 fileset, by its prefix.
+    Pgen(PathBuf),
+    /// A VCF or BCF file, or a directory or a Cloud Storage prefix that holds some.
+    Variants(PathBuf),
+}
+
+/// Opens the hard calls of the genotypes at `path`, local or remote: a PLINK 1 or PLINK 2 fileset
+/// by any of its files or by its prefix, or a VCF or BCF file. A directory is one cohort, split
+/// over its VCF and BCF files or, when it holds none, over its PLINK 1 filesets.
+pub fn open_hard_calls(path: &Path) -> Result<Box<dyn CallSource>, PipelineError> {
+    Ok(match named(path)? {
+        Named::Bed(prefixes) => Box::new(BedCalls::open(&prefixes)?),
+        Named::Pgen(prefix) => Box::new(PgenCalls::open(&[prefix])?.hard_calls()),
+        Named::Variants(path) => Box::new(VariantCalls::open(&path)?),
+    })
+}
+
+fn named(path: &Path) -> Result<Named, PipelineError> {
+    if path.is_dir() {
+        let filesets = filesets_in(path)?;
+        return Ok(if filesets.is_empty() || list_variant_paths(path).is_ok() {
+            Named::Variants(path.to_path_buf())
+        } else {
+            Named::Bed(filesets)
+        });
+    }
+    let text = path.to_string_lossy().to_ascii_lowercase();
+    let remote = text.contains("://");
+    if has_variant_extension(path) || (remote && [".bgz", "/", "/*"].iter().any(|end| text.ends_with(end))) {
+        return Ok(Named::Variants(path.to_path_buf()));
+    }
+    let member = |extension: &str| PathBuf::from(format!("{}.{extension}", path.display()));
+    Ok(match text.rsplit('.').next() {
+        Some("pgen" | "pvar" | "psam") => Named::Pgen(path.with_extension("")),
+        Some("bed" | "bim" | "fam") => Named::Bed(vec![path.with_extension("")]),
+        // A prefix that both kinds of fileset share names the PLINK 1 one, as it does for a score.
+        _ if !remote && !member("bed").is_file() && member("pgen").is_file() => Named::Pgen(path.to_path_buf()),
+        _ => Named::Bed(vec![path.to_path_buf()]),
+    })
+}
+
+/// The prefixes of the PLINK 1 filesets in `directory`, chromosome 2 ahead of chromosome 10.
+fn filesets_in(directory: &Path) -> Result<Vec<PathBuf>, PipelineError> {
+    let failed = |err| PipelineError::Io(format!("Unable to list {}: {err}", directory.display()));
+    let mut prefixes = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        let prefix = path.with_extension("");
+        // A score leaves `<stem>.sorted.bed` beside the fileset it sorted.
+        let sorted = prefix.extension().is_some_and(|end| end == "sorted");
+        if path.extension().is_some_and(|end| end == "bed") && path.is_file() && !sorted {
+            prefixes.push(prefix);
+        }
+    }
+    prefixes.sort_by(|a, b| natord::compare(&a.to_string_lossy(), &b.to_string_lossy()));
+    Ok(prefixes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_names_what_lies_there() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = |name: &str| dir.path().join(name);
+        let touch = |name: &str| std::fs::write(at(name), "").expect("write");
+        let of = |path: PathBuf| named(&path).expect("named");
+        for name in ["a.chr10.bed", "a.chr2.bed", "a.chr2.sorted.bed", "b.v1.pgen", "both.bed", "both.pgen"] {
+            touch(name);
+        }
+        let beds = |names: &[&str]| Named::Bed(names.iter().map(|name| at(name)).collect());
+
+        assert_eq!(of(at("a.chr2.bim")), beds(&["a.chr2"]));
+        assert_eq!(of(at("a.chr2")), beds(&["a.chr2"]));
+        assert_eq!(of(at("both")), beds(&["both"]));
+        assert_eq!(of(at("b.v1")), Named::Pgen(at("b.v1")));
+        assert_eq!(of(at("b.v1.psam")), Named::Pgen(at("b.v1")));
+        assert_eq!(of(dir.path().to_path_buf()), beds(&["a.chr2", "a.chr10", "both"]));
+        touch("calls.vcf.gz");
+        assert_eq!(of(at("calls.vcf.gz")), Named::Variants(at("calls.vcf.gz")));
+        assert_eq!(of(dir.path().to_path_buf()), Named::Variants(dir.path().to_path_buf()));
+        for remote in ["gs://bucket/cohort/", "gs://bucket/cohort/*", "https://host/calls.BCF"] {
+            assert_eq!(of(PathBuf::from(remote)), Named::Variants(PathBuf::from(remote)));
+        }
+        let prefix = PathBuf::from("gs://bucket/cohort.chr2");
+        assert_eq!(of(PathBuf::from("gs://bucket/cohort.chr2.bed")), Named::Bed(vec![prefix.clone()]));
+        assert_eq!(of(prefix.clone()), Named::Bed(vec![prefix]));
+    }
+}

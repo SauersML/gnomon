@@ -13,12 +13,12 @@ use super::{
 };
 use crate::files::VariantFormat;
 use crate::reader::bgzf::MAX_DATA_LEN;
-use crate::reader::records::{Layout, bcf_record_len, complete_records, for_each_line, parts, read_u32};
+use crate::reader::records::{Layout, bcf_record_len, check_end, complete_records, for_each_line, parts, read_u32};
 use crate::reader::stream::{Bytes, InflatedStream, SOURCE_READ_LEN};
 use crate::reader::{BLOCKS_PER_WORKER, VariantFile, check_same_samples};
 use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::types::parse_chromosome_label;
-use memchr::{memchr, memchr_iter, memrchr};
+use memchr::memchr;
 use noodles_bcf::io::Reader as BcfReader;
 use rayon::prelude::*;
 use std::cell::OnceCell;
@@ -444,40 +444,6 @@ fn scan_file<'a>(
             Ok(next) => next,
             Err(_) => next_batch(&mut reading, &plan, accumulator.held_bytes())?,
         };
-    }
-}
-
-/// Refuses a file whose last bytes, `filled`, of which `complete` hold whole records, show that it
-/// was cut or damaged: a BCF record that states no length or stops short of the one it states, or
-/// a VCF line without a newline that lacks columns.
-fn check_end(layout: Layout<'_>, filled: &[u8], complete: usize, broken: bool, samples: usize) -> io::Result<()> {
-    match layout {
-        Layout::Bcf(_) if broken => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the file is corrupt: a BCF record states that it is empty",
-        )),
-        Layout::Bcf(_) if complete < filled.len() => {
-            // A final record cut short fails as noodles fails to read it.
-            BcfReader::from(&filled[complete..])
-                .read_record(&mut noodles_bcf::Record::default())
-                .and(Err(io::ErrorKind::UnexpectedEof.into()))
-        }
-        Layout::Bcf(_) => Ok(()),
-        Layout::Vcf => {
-            let last = memrchr(b'\n', filled).map_or(0, |end| end + 1);
-            let line = &filled[last..];
-            let columns = memchr_iter(b'\t', line).count() + 1;
-            if line.is_empty() || columns >= 9 + samples {
-                return Ok(());
-            }
-            Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                format!(
-                    "the file is truncated: its last line stops after {columns} of {} columns",
-                    9 + samples
-                ),
-            ))
-        }
     }
 }
 

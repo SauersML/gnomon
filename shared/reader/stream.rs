@@ -78,6 +78,12 @@ pub(crate) struct InflatedStream {
     /// What the gzip decoder a stream fell back to holds: the compressed bytes it was handed and
     /// its own buffers, within a source read.
     fallback: usize,
+    /// How many bytes it has given.
+    given: u64,
+    /// Where the data of each block starts among those bytes, and the block in the file, as far
+    /// back as the caller holds bytes. Text is one block. Empty when the file cannot be read again
+    /// from a place in it.
+    starts: Vec<(u64, u64)>,
 }
 
 enum Input {
@@ -132,6 +138,7 @@ impl InflatedStream {
             compressed.commit(read);
             source_done = read == 0;
         }
+        let mut starts = Vec::new();
         let input = if compressed.filled().starts_with(&[0x1f, 0x8b]) {
             let end = source.ranges().first().map_or(0, |range| range.end);
             Input::Blocks(Blocks {
@@ -151,17 +158,23 @@ impl InflatedStream {
         } else {
             let Bytes { mut buf, len } = compressed;
             buf.truncate(len);
+            starts.push((0, 0));
             Input::Plain {
                 first: Cursor::new(buf),
                 source,
             }
         };
-        Ok(Self { input, fallback: 0 })
+        Ok(Self {
+            input,
+            fallback: 0,
+            given: 0,
+            starts,
+        })
     }
 
-    /// The `stretches` of the BGZF `object`, which ascend with no two in one block, fetched ahead
-    /// of the reader when the object is remote.
-    pub(crate) fn stretches(object: Arc<Object>, stretches: Vec<Range<Place>>) -> Self {
+    /// The `stretches` of `object`, which is in BGZF or plain text and in which they ascend with no
+    /// two in one block, fetched ahead of the reader when the object is remote.
+    pub(crate) fn stretches(object: Arc<Object>, stretches: Vec<Range<Place>>, bgzf: bool) -> Self {
         let len = object.len().unwrap_or(u64::MAX);
         let ranges = join_near(stretches.iter().map(|stretch| {
             // The length of the block a stretch ends in is known once it is read.
@@ -169,8 +182,8 @@ impl InflatedStream {
             stretch.start.block..(stretch.end.block + last).min(len)
         }));
         let source = RangeReader::planned(object, ranges);
-        Self {
-            input: Input::Blocks(Blocks {
+        let input = if bgzf {
+            Input::Blocks(Blocks {
                 compressed: Bytes::default(),
                 next: 0,
                 range: 0,
@@ -183,9 +196,29 @@ impl InflatedStream {
                 source_done: false,
                 frames: Vec::new(),
                 framed: (0, 0),
-            }),
+            })
+        } else {
+            Input::Plain {
+                first: Cursor::default(),
+                source,
+            }
+        };
+        Self {
+            input,
             fallback: 0,
+            given: 0,
+            starts: Vec::new(),
         }
+    }
+
+    /// Where the byte `back` bytes ahead of the end of those given lies, which the caller must
+    /// still hold: its block's offset in the file, and its own in what that inflates to. `None`
+    /// when the file cannot be read again from there.
+    pub(crate) fn place(&self, back: usize) -> Option<(u64, u64)> {
+        let at = self.given.checked_sub(back as u64)?;
+        let block = self.starts.partition_point(|&(start, _)| start <= at).checked_sub(1)?;
+        let (start, offset) = self.starts[block];
+        Some((offset, at - start))
     }
 
     /// Fetches the rest of a remote object ahead of the reader.
@@ -223,6 +256,16 @@ impl InflatedStream {
     /// of other bytes, returning `false` once the stream is exhausted. What a failing read leaves
     /// behind it is kept.
     pub(crate) fn fill(&mut self, out: &mut Bytes, blocks: usize) -> io::Result<bool> {
+        let held = out.len;
+        let oldest = self.given.saturating_sub(held as u64);
+        let passed = self.starts.partition_point(|&(start, _)| start <= oldest).saturating_sub(1);
+        self.starts.drain(..passed);
+        let more = self.append(out, blocks);
+        self.given += (out.len - held) as u64;
+        more
+    }
+
+    fn append(&mut self, out: &mut Bytes, blocks: usize) -> io::Result<bool> {
         let reading = match &mut self.input {
             Input::Done => return Ok(false),
             Input::Plain { first, source } => {
@@ -234,7 +277,15 @@ impl InflatedStream {
             Input::Gzip(source) => return read_text(source.as_mut(), out, blocks * MAX_DATA_LEN, None),
             Input::Blocks(reading) => reading,
         };
-        match reading.fill(out, blocks)? {
+        let filled = reading.fill(out, blocks)?;
+        if reading.whole {
+            let mut data = self.given;
+            for frame in &reading.frames {
+                self.starts.push((data, reading.at - (reading.next - frame.range.start) as u64));
+                data += frame.data_len as u64;
+            }
+        }
+        match filled {
             Filled::More => Ok(true),
             Filled::Last { any } => {
                 self.input = Input::Done;
@@ -249,6 +300,7 @@ impl InflatedStream {
 
     /// Reads the stream from compressed offset `start` on through `MultiGzDecoder`.
     fn fall_back(&mut self, start: usize) {
+        self.starts.clear();
         let Input::Blocks(blocks) = std::mem::replace(&mut self.input, Input::Done) else {
             unreachable!("only a BGZF stream falls back to gzip decoding");
         };
