@@ -1,11 +1,14 @@
 """Deterministic synthetic inputs for benches/parity.py. Standard library only.
 
 small  203 people. Every input format of the same genotypes: multi-allelic sites, indels, missing
-       calls, haploid X and Y, a site nobody was called at, five populations, and linkage.
-large  50,000 people by 40,000 autosomal sites, plus X and Y, and one person with 500,000 sites.
+       calls, haploid X and Y, a site nobody was called at, five populations, and linkage. And the
+       person with the most missing calls alone in a file.
+large  50,000 people by 40,000 autosomal sites, plus X and Y; 3,000 people by 500,000 sites; one
+       person with 500,000 sites; and calibration tables of 20,000 people.
 huge   500,000 people by 20,000 autosomal sites, every second one rare.
 """
 import gzip
+import math
 import os
 import random
 import struct
@@ -261,6 +264,9 @@ def small(root):
     rows = split(sites)
     write_bed(root + "/split", rows, people, sexes)
     write(root + "/split.vcf", vcf_text(rows, chroms, people))
+    alone = max(range(n), key=lambda i: sum(s.calls[i] is None for s in rows))
+    write_bed(root + "/alone", [Site(s.chrom, s.pos, s.alleles, [s.calls[alone]]) for s in rows],
+              [people[alone]], [sexes[alone]])
     shuffled = rows[:]
     rng.shuffle(shuffled)
     write_bed(root + "/shuffled", shuffled, people, sexes)
@@ -311,38 +317,50 @@ def small(root):
     write(root + "/half.txt", "".join(p + "\n" for i, p in enumerate(people) if i // POPULATIONS % 2))
     write(root + "/sites.txt", "".join("%s\t%d\n" % (s.chrom, s.pos) for s in biallelic[::2]))
     write(root + "/blocks.bed", "1\t0\t1000000\ta\n1\t1000000\t3500000\tb\n22\t500000\t3000000\tc\n")
-    calibration(root, rng, 1200)
+    calibration(root, rng, 1200, 2)
 
 
-def calibration(root, rng, n):
-    def person():
-        pcs = [rng.gauss(0, 1), rng.gauss(0, 1)]
-        return rng.gauss(0, 1), rng.randint(0, 1), pcs
-
+def calibration(root, rng, n, k):
+    """Training and prediction tables with k PCs, for a score whose effect varies with ancestry."""
     def row(*values):
         return "\t".join(v if isinstance(v, str) else "%.6g" % v for v in values) + "\n"
 
-    binary, continuous, test = [], [], []
-    survival, survival_test = [], []
+    pcs = "".join("\tPC%d" % (i + 1) for i in range(k)) + "\n"
+    tables = {"binary": ["phenotype\tscore\tsex" + pcs], "continuous": ["phenotype\tscore\tsex" + pcs],
+              "predict": ["sample_id\tscore\tsex" + pcs],
+              "survival": ["sample_id\tage_entry\tage_exit\tevent_target\tevent_competing\tpgs\tsex" + pcs],
+              "survival_predict": ["sample_id\tage_entry\tage_exit\tpgs\tsex" + pcs]}
     for i in range(n):
-        score, sex, pcs = person()
-        index = -0.5 + 0.2 * sex + 0.3 * pcs[0] + (0.5 + 0.15 * pcs[1]) * score
-        binary.append(row(float(rng.gauss(0, 1) < index), score, sex, *pcs))
-        continuous.append(row(index + rng.gauss(0, 1), score, sex, *pcs))
-        test.append(row("T%04d" % i, score, sex, *pcs))
+        name, sex, pc = "T%05d" % i, rng.randint(0, 1), [rng.gauss(0, 1) for _ in range(k)]
+        person = [rng.gauss(0, 1), sex] + pc
+        index = -0.5 + 0.2 * sex + 0.3 * pc[0] + (0.5 + 0.15 * pc[1]) * person[0]
+        tables["binary"].append(row(float(rng.gauss(0, 1) < index), *person))
+        tables["continuous"].append(row(index + rng.gauss(0, 1), *person))
+        tables["predict"].append(row(name, *person))
         entry = rng.uniform(40, 60)
-        failure = entry + rng.expovariate(0.03 * 2.718281828 ** (0.4 * index))
+        failure = entry + rng.expovariate(0.03 * math.exp(0.4 * index))
         other, censored = entry + rng.expovariate(0.01), entry + rng.uniform(5, 25)
         leave = min(failure, other, censored)
-        survival.append(row("T%04d" % i, entry, leave, float(leave == failure), float(leave == other), score, sex, *pcs))
-        survival_test.append(row("T%04d" % i, entry, entry + 10, score, sex, *pcs))
-    write(root + "/binary.tsv", "phenotype\tscore\tsex\tPC1\tPC2\n" + "".join(binary))
-    write(root + "/continuous.tsv", "phenotype\tscore\tsex\tPC1\tPC2\n" + "".join(continuous))
-    write(root + "/predict.tsv", "sample_id\tscore\tsex\tPC1\tPC2\n" + "".join(test))
-    write(root + "/survival.tsv",
-          "sample_id\tage_entry\tage_exit\tevent_target\tevent_competing\tpgs\tsex\tPC1\tPC2\n" + "".join(survival))
-    write(root + "/survival_predict.tsv",
-          "sample_id\tage_entry\tage_exit\tpgs\tsex\tPC1\tPC2\n" + "".join(survival_test))
+        tables["survival"].append(row(name, entry, leave, float(leave == failure), float(leave == other), *person))
+        tables["survival_predict"].append(row(name, entry, entry + 10, *person))
+    for name, lines in tables.items():
+        write("%s/%s.tsv" % (root, name), "".join(lines))
+
+
+def hard_calibration(root, rng):
+    """Tables that calibration once failed on."""
+    scores = [math.exp((i + 0.5) / 64 * 2.5) - 4.0 for i in range(64)]
+    signal = [0.6 * x + 1.3 * math.sin(i * 2.3) for i, x in enumerate(scores)]
+    middle = sorted(signal)[32]
+    write(root + "/skewed.tsv", "phenotype\tscore\tsex\n" + "".join(
+        "%d\t%r\t%d\n" % (signal[i] > middle, scores[i], i % 2) for i in range(64)))
+    lines = ["phenotype\tscore\tsex" + "".join("\tPC%d" % (i + 1) for i in range(6)) + "\n"]
+    for _ in range(200):
+        z, sex, pc = rng.gauss(0, 1), rng.randint(0, 1), [rng.gauss(0, 1) for _ in range(6)]
+        case = rng.gauss(0, 1) < -1 + 0.2 * sex + 0.3 * pc[0] + 0.55 * z
+        lines.append("%d\t%r\t%d" % (case, -7.55e-4 + 4.51e-4 * z, sex) + "".join(
+            "\t%r" % (x * scale) for x, scale in zip(pc, [98.7, 82.2, 54.4, 29.4, 4.9, 35.2])) + "\n")
+    write(root + "/raw.tsv", "".join(lines))
 
 
 # ---------------------------------------------------------------- large
@@ -371,13 +389,13 @@ def interleave(low, high, n):
     return out.to_bytes(2 * ((n + 7) // 8), "little")[:(n + 3) // 4]
 
 
-def cohort(root, rng, n, autosomal, sex_chromosomes, rare=lambda pos: False):
-    """cohort.bed with POPULATIONS equal groups, and scores over all its autosomal sites."""
+def cohort(prefix, rng, n, autosomal, sex_chromosomes=False, rare=lambda pos: False):
+    """A .bed of POPULATIONS equal groups; returns its autosomal sites."""
     each = n // POPULATIONS
     everyone = (1 << n) - 1
     male = int("01" * (n // 2), 2)
-    rows = []
-    with open(root + "/cohort.bed", "wb") as bed, open(root + "/cohort.bim", "w") as bim:
+    sites = []
+    with open(prefix + ".bed", "wb") as bed, open(prefix + ".bim", "w") as bim:
         bed.write(b"\x6c\x1b\x01")
         plan = [(str(c), autosomal // 22 + (c <= autosomal % 22), 100000000 // c) for c in range(1, 23)]
         if sex_chromosomes:
@@ -402,50 +420,58 @@ def cohort(root, rng, n, autosomal, sex_chromosomes, rare=lambda pos: False):
                 bed.write(interleave(low, high, n))
                 bim.write("%s\t%s:%d\t0\t%d\t%s\t%s\n" % (chrom, chrom, pos, pos, alt, ref))
                 if chrom not in "XY":
-                    rows.append(("%s:%d" % (chrom, pos),) + ((alt, ref) if rng.random() < 0.5 else (ref, alt)))
-    write(root + "/cohort.fam", "".join("P%06d P%06d 0 0 %d -9\n" % (i, i, 1 if male >> i & 1 else 2) for i in range(n)))
+                    sites.append((chrom, pos, ref, alt))
+    write(prefix + ".fam", "".join("P%06d P%06d 0 0 %d -9\n" % (i, i, 1 if male >> i & 1 else 2) for i in range(n)))
+    return sites
+
+
+def random_score(path, rng, sites, names):
+    """A weight for every site, with either allele as the effect allele."""
+    rows = [("%s:%d" % s[:2],) + (s[2:] if rng.random() < 0.5 else s[:1:-1]) for s in sites]
+    native_scores(path, rows, names, [["%.6g" % rng.gauss(0, 0.01) for _ in names] for _ in rows])
+
+
+def cohort_with_scores(root, rng, n, *shape, **options):
+    sites = cohort(root + "/cohort", rng, n, *shape, **options)
     write(root + "/tenth.txt", "".join("P%06d\n" % i for i in range(0, n, 10)))
     write(root + "/single.txt", "P%06d\n" % (n // 2 + 1))
-
-    write(root + "/autosomes.txt", "".join(r[0].replace(":", "\t") + "\n" for r in rows))
-    native_scores(root + "/one.tsv", rows, ["ONE"], weights(rng, 1, rows))
-    native_scores(root + "/sparse.tsv", rows[::80], ["SPARSE"], weights(rng, 1, rows[::80]))
-    native_scores(root + "/hundred.tsv", rows, ["H%d" % i for i in range(100)], weights(rng, 100, rows))
-    return rows
-
-
-def weights(rng, k, rows):
-    return [["%.6g" % rng.gauss(0, 0.01) for _ in range(k)] for _ in rows]
+    write(root + "/autosomes.txt", "".join("%s\t%d\n" % s[:2] for s in sites))
+    random_score(root + "/one.tsv", rng, sites, ["ONE"])
+    random_score(root + "/sparse.tsv", rng, sites[::80], ["SPARSE"])
+    random_score(root + "/hundred.tsv", rng, sites, ["H%d" % i for i in range(100)])
+    return sites
 
 
 def huge(root):
     rng = random.Random(8)
-    rows = cohort(root, rng, 500000, 20000, False, rare=lambda pos: pos % 2)
+    sites = cohort_with_scores(root, rng, 500000, 20000, rare=lambda pos: pos % 2)
     for name, odd in [("common", 0), ("rare", 1)]:
-        chosen = [r for r in rows if int(r[0].split(":")[1]) % 2 == odd]
-        native_scores(root + "/%s.tsv" % name, chosen, [name.upper()], weights(rng, 1, chosen))
+        random_score("%s/%s.tsv" % (root, name), rng, [s for s in sites if s[1] % 2 == odd], [name.upper()])
 
 
 def large(root):
     rng = random.Random(7)
-    rows = cohort(root, rng, 50000, 40000, True)
+    sites = cohort_with_scores(root, rng, 50000, 40000, True)
     os.mkdir(root + "/many")  # a catalog: 5,000 files of 200 sites
     for i in range(5000):
-        chosen = [rows[j] for j in sorted(rng.sample(range(len(rows)), 200))]
-        native_scores(root + "/many/M%04d.tsv" % i, chosen, ["M%04d" % i], weights(rng, 1, chosen))
+        random_score(root + "/many/M%04d.tsv" % i, rng, sorted(rng.sample(sites, 200)), ["M%04d" % i])
+    # Fewer people than a biobank, and all the markers of an array.
+    random_score(root + "/array.tsv", rng, cohort(root + "/array", rng, 3000, 500000), ["ARRAY"])
 
-    # One person's imputed genome, and a genome-wide score for it.
+    # One person's imputed genome, with the cohort's sites among half a million others.
     calls = ["0/0:0.02"] * 6 + ["0/1:1.01", "0/1:0.97", "1/1:1.99", "./.:."]
-    lines, rows = [vcf_header([str(c) for c in range(1, 23)], ["ME"], ["GT", "DS"])], []
-    for c in range(1, 23):
-        for pos in range(10000, 10000 + 100 * (500000 // 22), 100):
-            ref = rng.choice(BASES)
-            alt = rng.choice([b for b in BASES if b != ref])
-            lines.append("%d\t%d\t%d:%d\t%s\t%s\t.\tPASS\t.\tGT:DS\t%s\n" % (c, pos, c, pos, ref, alt, rng.choice(calls)))
+    known = {s[:2]: s[2:] for s in sites}
+    lines, scored = [vcf_header([str(c) for c in range(1, 23)], ["ME"], ["GT", "DS"])], []
+    for c in map(str, range(1, 23)):
+        for pos in sorted(set(range(10000, 10000 + 100 * (500000 // 22), 100)) | {p for chrom, p in known if chrom == c}):
+            ref, alt = known.get((c, pos)) or rng.sample(BASES, 2)
+            lines.append("%s\t%d\t%s:%d\t%s\t%s\t.\tPASS\t.\tGT:DS\t%s\n" % (c, pos, c, pos, ref, alt, rng.choice(calls)))
             if rng.random() < 0.4:
-                rows.append(("%d:%d" % (c, pos), alt, ref) if rng.random() < 0.5 else ("%d:%d" % (c, pos), ref, alt))
+                scored.append((c, pos, ref, alt))
     bgzf(root + "/person.vcf.gz", "".join(lines).encode())
-    native_scores(root + "/genome.tsv", rows, ["GENOME"], weights(rng, 1, rows))
+    random_score(root + "/genome.tsv", rng, scored, ["GENOME"])
+    calibration(root, rng, 20000, 6)
+    hard_calibration(root, rng)
 
 
 if __name__ == "__main__":
