@@ -384,7 +384,12 @@ impl<'a> Genotypes<'a> {
                 "the genotypes give reference calls in blocks, and the model lists the reference allele first at some variants and second at others, so those calls cannot be read; call genotypes at the model's positions, which `gnomon model-keys` lists",
             ));
         }
-        let unlisted = census.unlisted_allele();
+        self.visited.sort_unstable();
+        self.visited.dedup();
+        if self.visited.len() == total {
+            return Ok(Vec::new());
+        }
+        let unlisted = census.unlisted_allele(total - self.visited.len());
         if !absent_is_reference {
             return match unlisted {
                 None => Ok(Vec::new()),
@@ -402,8 +407,6 @@ impl<'a> Genotypes<'a> {
         .ok_or_else(|| {
             refused("--absent-is-reference: the genotypes do not show which allele of the model is the reference")
         })?;
-        self.visited.sort_unstable();
-        self.visited.dedup();
         let mut visited = self.visited.iter().map(|&row| row as usize).peekable();
         let absent: Vec<_> = (0..total)
             .filter(|row| visited.next_if_eq(row).is_none())
@@ -743,12 +746,14 @@ impl Census {
     }
 
     /// The allele, 0 or 1, for which the dataset leaves out the variants at which
-    /// everyone is homozygous, if that costs a hundredth of the signal or more.
-    fn unlisted_allele(&self) -> Option<usize> {
+    /// everyone is homozygous, if that costs a hundredth of the signal or more. All of
+    /// those are then among the `absent` model variants, so there must be enough.
+    fn unlisted_allele(&self, absent: usize) -> Option<usize> {
         let candidates = if self.first_is_reference { 1 } else { 2 };
         self.alleles[..candidates].iter().position(|allele| {
             allele.expected >= 50.0
                 && allele.observed as f64 * 100.0 <= allele.expected
+                && absent as f64 * 2.0 >= allele.expected
                 && allele.signal * 100.0 >= self.variants as f64
         })
     }
@@ -1198,6 +1203,27 @@ mod tests {
             let filled = read(run_project(&request).unwrap()).unwrap();
             assert_close(&filled.scores, &full.scores);
             assert_eq!(filled.quality[0][1], VARIANTS.to_string());
+        }
+    }
+
+    /// Someone may have no variant with two copies of one of its alleles. A file that has
+    /// every variant of the model leaves none out, so it is not taken for one that does.
+    #[test]
+    fn a_file_with_every_variant_leaves_none_out() {
+        let fixture = Fixture::new(snps(VARIANTS));
+        let calls: Vec<f64> = cohort(1, VARIANTS, 2).iter().map(|call| call.min(1.0)).collect();
+        let others: Vec<f64> = calls.iter().map(|call| 2.0 - call).collect();
+        for (name, calls) in [("no_second", &calls), ("no_first", &others)] {
+            let bed = fixture.bed(&format!("{name}.bed"), calls, &fixture.keys);
+            let vcf = fixture.vcf(&format!("{name}.vcf"), calls, diploid);
+            let expected = fixture.project(&bed).unwrap();
+            assert_close(&fixture.project(&vcf).unwrap().scores, &expected.scores);
+            let request = ProjectRequest {
+                absent_is_reference: true,
+                ..fixture.request(&bed)
+            };
+            let told = read(run_project(&request).unwrap()).unwrap();
+            assert_eq!(told.scores, expected.scores);
         }
     }
 
