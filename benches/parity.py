@@ -864,7 +864,8 @@ def one_case(session, case, programs):
             checks["the run it must agree with"] = session.compare_like("new", programs["new"], case, places["new"])
         if case.plink2 and session.plink2:
             result, path = session.run_plink2(case)
-            row["plink2"] = {k: result[k] for k in ("code", "wall", "cpu", "mb")}
+            if case.plink2[1] in (None, case.steps[-1][1].get("score")):  # its time for one of 5,000 scores says nothing
+                row["plink2"] = {k: result[k] for k in ("code", "wall", "cpu", "mb")}
             check, kind = (compare_pca, "pcs") if case.plink2[1] is None else (compare_plink2, "scores")
             checks["plink2"] = check(ours[kind], path, case.plink2[3]) if result["code"] == 0 \
                 else (1.0, "plink2 failed: " + result["log"])
