@@ -63,7 +63,7 @@ pub(super) fn run(args: AllArgs) -> CliResult {
         model: args.model.clone(),
         output_manifest: args.output_manifest.clone(),
     };
-    project_args.convert_consumer_file(args.inputs.panel.as_deref())?;
+    project_args.convert_consumer_file(args.inputs.panel.as_deref(), args.inputs.inferred_sex)?;
 
     let score = || {
         run_phase("score", || {

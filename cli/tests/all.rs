@@ -410,8 +410,17 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
         assert_success(&output);
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
-    let progress = run(&["all", "w.tsv", "genome.txt"], &model, "all/x");
-    assert_eq!(progress.matches("> Converting ").count(), 1, "{progress}");
+    let stated = [&model[..], &["--inferred-sex", "female"]].concat();
+    for (options, out) in [(&model[..], "all/x"), (&stated[..], "stated/x")] {
+        let progress = run(&["all", "w.tsv", "genome.txt"], options, out);
+        assert_eq!(progress.matches("> Converting ").count(), 1, "{progress}");
+    }
+    // A stated sex goes before what his calls show.
+    let is_woman = |out: &str| -> Result<bool, Box<dyn Error>> {
+        let fam = fs::read_to_string(only_file_ending_with(&dir.join(out), "genotypes.fam"))?;
+        Ok(fam.split_whitespace().nth(4) == Some("2"))
+    };
+    assert!(is_woman("stated")? && !is_woman("all")?);
     run(&["score", "w.tsv", "genome.txt"], &[], "score/x");
     run(&["project", "genome.txt"], &model, "project/x");
     run(&["sex", "genome.txt"], &[], "sex/x");

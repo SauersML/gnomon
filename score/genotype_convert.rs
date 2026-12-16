@@ -767,7 +767,7 @@ fn variant_file_sample_count(
 /// * `build` - Optional genome build override (auto-detected or defaults to GRCh38)
 /// * `panel` - Optional reference panel VCF whose alleles the SNV calls are placed on; a call that
 ///   fits none of a site's panel alleles is left missing
-/// * `inferred_sex` - The sample's sex, when it is known; `None` reads it from the whole VCF or BCF
+/// * `inferred_sex` - The sample's sex, when it is known; `None` infers it from the whole file
 /// * `set_failed_calls_missing` - Leave the calls of VCF and BCF records missing that failed a filter
 /// * `cache_root` - Where the conversion cache goes; `None` keeps it beside the input
 ///
@@ -901,8 +901,7 @@ pub fn ensure_plink_format(
         }
         InputFormat::Dtc => {
             // Check cache validity
-            // The converter finds the sex of a consumer file itself.
-            let cache_fingerprint = cache_params_fingerprint(build_name, panel, reference, None, false);
+            let cache_fingerprint = cache_params_fingerprint(build_name, panel, reference, inferred_sex, false);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -957,7 +956,8 @@ pub fn ensure_plink_format(
                     input_build: build_name.map(str::to_string),
                     include_reference_sites: true,
                     set_failed_calls_missing: false,
-                    sex: None,
+                    // Where none is stated, the converter infers it from the file.
+                    sex: inferred_sex.map(to_convert_sex),
                     par_boundaries,
                     standardize: false,
                     panel: panel.map(|p| p.to_path_buf()),

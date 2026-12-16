@@ -824,9 +824,8 @@ fn an_option_that_does_nothing_for_the_genotypes_is_refused() -> TestResult {
     for (genotypes, options, reason) in [
         ("cohort", &["--panel", "panel.vcf"][..], "--panel places the calls of a consumer (DTC) text file"),
         ("cohort.bed", &["--reference", "genome.fa"], "--reference is for a consumer (DTC) text file, a VCF or a BCF"),
-        ("cohort", &["--inferred-sex", "male"], "--inferred-sex is for a VCF or BCF with --panel"),
-        ("person.vcf", &["--inferred-sex", "male"], "--inferred-sex is for a VCF or BCF with --panel"),
-        ("genome.txt", &["--panel", "panel.vcf", "--inferred-sex", "male"], "--inferred-sex is for a VCF or BCF with --panel"),
+        ("cohort", &["--inferred-sex", "male"], "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel"),
+        ("person.vcf", &["--inferred-sex", "male"], "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel"),
         // A file without a FILTER cannot say which of its calls failed one.
         ("cohort", &["--set-failed-calls-missing"], "needs a VCF or BCF"),
         ("genome.txt", &["--set-failed-calls-missing"], "needs a VCF or BCF"),

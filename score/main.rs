@@ -59,8 +59,8 @@ pub struct ScoreInputs {
     #[arg(long, value_name = "VCF")]
     pub panel: Option<PathBuf>,
 
-    /// The sample's sex, when it is known, for a VCF or BCF with --panel. Without this it is
-    /// inferred from the whole file
+    /// The sample's sex, when it is known, for consumer (DTC) text and --panel inputs. Without this
+    /// it is inferred from the whole file
     #[arg(long, value_enum, value_name = "SEX")]
     pub inferred_sex: Option<Sex>,
 
@@ -88,9 +88,9 @@ impl ScoreInputs {
                 "--reference is for a consumer (DTC) text file, a VCF or a BCF. No reference genome is read for the PLINK fileset '{genotypes}': leave --reference out."
             ));
         }
-        if self.inferred_sex.is_some() && !(variant_file && self.panel.is_some()) {
+        if self.inferred_sex.is_some() && (plink || variant_file && self.panel.is_none()) {
             return Err(format!(
-                "--inferred-sex is for a VCF or BCF with --panel. It is not used for '{genotypes}': leave --inferred-sex out."
+                "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel. It is not used for '{genotypes}': leave --inferred-sex out."
             ));
         }
         if self.set_failed_calls_missing && !variant_file {

@@ -25,7 +25,7 @@ use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
 use gnomon::score::genotype_convert::{InputFormat, detect_input_format, ensure_plink_format};
 use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
-use gnomon::terms::{infer_sex_to_tsv, infer_sex_to_tsv_at};
+use gnomon::terms::{Sex, infer_sex_to_tsv, infer_sex_to_tsv_at};
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -105,7 +105,11 @@ impl GenotypeArgs {
     /// Replaces a consumer text file by the fileset that `gnomon score` makes of it and keeps,
     /// and says whether it did. The results keep the names they have for any other input, which
     /// makes no use of a reference genome.
-    fn convert_consumer_file(&mut self, panel: Option<&Path>) -> Result<bool, Box<dyn Error>> {
+    fn convert_consumer_file(
+        &mut self,
+        panel: Option<&Path>,
+        inferred_sex: Option<Sex>,
+    ) -> Result<bool, Box<dyn Error>> {
         let reference = self.reference.take();
         if detect_input_format(&self.genotypes) != Some(InputFormat::Dtc) {
             if reference.is_some() {
@@ -123,7 +127,7 @@ impl GenotypeArgs {
             reference.as_deref(),
             self.build,
             panel,
-            None,
+            inferred_sex,
             false,
             cache_root.as_deref(),
         )
@@ -152,9 +156,13 @@ struct ProjectArgs {
 
 impl ProjectArgs {
     /// [`GenotypeArgs::convert_consumer_file`], with the model still sought beside the file.
-    fn convert_consumer_file(&mut self, panel: Option<&Path>) -> CliResult {
+    fn convert_consumer_file(
+        &mut self,
+        panel: Option<&Path>,
+        inferred_sex: Option<Sex>,
+    ) -> CliResult {
         let model = self.input.genotypes.with_extension("hwe.json");
-        if self.input.convert_consumer_file(panel)? {
+        if self.input.convert_consumer_file(panel, inferred_sex)? {
             self.model
                 .get_or_insert_with(|| model.to_string_lossy().into_owned());
         }
@@ -457,7 +465,7 @@ fn run_score(args: ScoreArgs) -> CliResult {
 }
 
 fn run_project(mut args: ProjectArgs) -> CliResult {
-    args.convert_consumer_file(None)?;
+    args.convert_consumer_file(None, None)?;
     let scores = map_cli::run(map_cli::MapCommand::Project {
         genotype_path: args.input.genotypes,
         genome_build: args.input.build,
@@ -470,7 +478,7 @@ fn run_project(mut args: ProjectArgs) -> CliResult {
 }
 
 fn run_sex(mut args: GenotypeArgs) -> CliResult {
-    args.convert_consumer_file(None)?;
+    args.convert_consumer_file(None, None)?;
     let table = match args.out {
         Some(prefix) => infer_sex_to_tsv_at(
             &args.genotypes,
