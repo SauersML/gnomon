@@ -89,10 +89,10 @@ others, and the `.sscore` header then has a line for each such score,
 (`is_dominant`, `is_recessive`) are always refused.
 
 A PGS Catalog file says which genome build its positions are on. The run stops when the
-genotypes are on another one, which `--build`, the conversion of a consumer file (to GRCh38
-without `--build`), the contig lengths of a VCF or BCF header,
-or a `.bim` position past the end of a chromosome shows. `--build` wins over the other
-two. For each score the run prints how many of its weights matched a variant.
+genotypes are on another one. `--build` says so, or else the conversion of a consumer file
+or of a `--panel` input (always to GRCh38 without `--build`), the contig lengths of a VCF or
+BCF header, or a `.bim` position past the end of a chromosome. For each score the run prints
+how many of its weights matched a variant.
 
 #### Reference panels
 
