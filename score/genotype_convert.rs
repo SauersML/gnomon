@@ -30,46 +30,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::terms::infer_first_sample_sex;
 
-/// Reference genome sources: (FASTA URL, optional FAI URL)
-/// Sources with pre-built .fai indexes are preferred as they're more reliable
-const GRCH37_SOURCES: &[(&str, Option<&str>)] = &[
-    // 1000 Genomes - has pre-built index (most reliable)
-    (
-        "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.gz",
-        Some(
-            "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.fai",
-        ),
-    ),
-    // Hail (Google Cloud) - fast, has index
-    (
-        "https://storage.googleapis.com/hail-common/references/human_g1k_v37.fasta.gz",
-        Some("https://storage.googleapis.com/hail-common/references/human_g1k_v37.fasta.fai"),
-    ),
-    // Illumina DRAGEN S3 - uncompressed, no index
-    (
-        "https://ilmn-dragen-giab-samples.s3.amazonaws.com/FASTA/GRCh37.fa",
-        None,
-    ),
+/// Where each reference genome can be downloaded, the most reliable first.
+const GRCH37_SOURCES: &[&str] = &[
+    "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.gz",
+    "https://storage.googleapis.com/hail-common/references/human_g1k_v37.fasta.gz",
+    "https://ilmn-dragen-giab-samples.s3.amazonaws.com/FASTA/GRCh37.fa",
 ];
 
-const GRCH38_SOURCES: &[(&str, Option<&str>)] = &[
-    // Ensembl indexed - has pre-built index (most reliable)
-    (
-        "https://ftp.ensembl.org/pub/current_fasta/homo_sapiens/dna_index/Homo_sapiens.GRCh38.dna.toplevel.fa.gz",
-        Some(
-            "https://ftp.ensembl.org/pub/current_fasta/homo_sapiens/dna_index/Homo_sapiens.GRCh38.dna.toplevel.fa.gz.fai",
-        ),
-    ),
-    // UCSC - fast, no index
-    (
-        "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/latest/hg38.fa.gz",
-        None,
-    ),
-    // Illumina DRAGEN S3 - uncompressed, no index
-    (
-        "https://ilmn-dragen-giab-samples.s3.amazonaws.com/FASTA/hg38.fa",
-        None,
-    ),
+const GRCH38_SOURCES: &[&str] = &[
+    "https://ftp.ensembl.org/pub/current_fasta/homo_sapiens/dna_index/Homo_sapiens.GRCh38.dna.toplevel.fa.gz",
+    "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/latest/hg38.fa.gz",
+    "https://ilmn-dragen-giab-samples.s3.amazonaws.com/FASTA/hg38.fa",
 ];
 
 /// Supported input formats for genotype data.
@@ -172,7 +143,6 @@ fn get_gnomon_cache_dir() -> PathBuf {
 /// Ensures a reference genome is available, downloading if necessary.
 ///
 /// Tries multiple mirror URLs with fallback if one fails.
-/// Downloads both FASTA and .fai index when available.
 /// Returns the path to the uncompressed reference FASTA file.
 fn ensure_reference_genome(build: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let cache_dir = get_gnomon_cache_dir().join("refs");
@@ -219,34 +189,23 @@ fn ensure_reference_genome(build: &str) -> Result<PathBuf, Box<dyn Error + Send 
     // Runs that start together each download into a directory of their own.
     sweep_abandoned_staging(&cache_dir, &host_key(), process_alive, STAGING_ABANDONED_AFTER);
     let staging = create_staging_dir(&cache_dir, Path::new("g-reference"))?;
-    let published = download_reference(sources, &staging.join(canonical_filename), &ref_path, &fai_path);
+    let published = download_reference(sources, &staging.join(canonical_filename), &ref_path);
     let _ = fs::remove_dir_all(&staging);
     published?;
     eprintln!("> Reference genome cached at: {}", ref_path.display());
     Ok(ref_path)
 }
 
-/// Downloads the first of `sources` that works to `temp_path` and publishes it as `ref_path`, with
-/// its index as `fai_path` when the source has one.
+/// Downloads the first of `sources` that works to `temp_path` and publishes it as `ref_path`. The
+/// converter writes the index.
 fn download_reference(
-    sources: &[(&str, Option<&str>)],
+    sources: &[&str],
     temp_path: &Path,
     ref_path: &Path,
-    fai_path: &Path,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut last_error = String::new();
-    for (i, (fasta_url, fai_url)) in sources.iter().enumerate() {
+    for (i, fasta_url) in sources.iter().enumerate() {
         eprintln!("> Trying source {}/{}: {}", i + 1, sources.len(), fasta_url);
-
-        // Download .fai index first if available (small file, fast)
-        if let Some(fai_url) = fai_url {
-            eprintln!("> Downloading index file...");
-            if let Err(e) = download_file(fai_url, fai_path) {
-                eprintln!("> Warning: Failed to download index: {}", e);
-                // Continue anyway - we'll try to create the index later
-            }
-        }
-
         let published = download_with_progress(fasta_url, temp_path).and_then(|()| {
             if fasta_url.ends_with(".gz") {
                 eprintln!("> Decompressing reference genome...");
@@ -258,7 +217,6 @@ fn download_reference(
         match published {
             Ok(()) => return Ok(mark_reference_complete(ref_path)?),
             Err(e) => {
-                let _ = fs::remove_file(fai_path);
                 last_error = e.to_string();
                 eprintln!("> Source failed: {}. Trying next...", last_error);
             }
@@ -271,19 +229,6 @@ fn download_reference(
         last_error
     )
     .into())
-}
-
-/// Simple file download without progress (for small files like .fai)
-fn download_file(url: &str, dest: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let response = ureq::get(url)
-        .call()
-        .map_err(|e| format!("Download failed: {}", e))?;
-    let mut reader = response.into_reader();
-    crate::output::write_atomically(dest, |writer| {
-        io::copy(&mut reader, writer)?;
-        Ok(())
-    })?;
-    Ok(())
 }
 
 /// The empty block that ends every complete BGZF file (SAM/BAM specification).
@@ -485,16 +430,16 @@ pub fn default_output_prefix(input_path: &Path) -> Option<PathBuf> {
 /// File recording the conversion parameters a cache was produced under.
 const CACHE_PARAMS_FILE: &str = "conversion_params.txt";
 
-/// Fingerprint of the conversion parameters that change the cached output: a conversion of the same
-/// input for another build, or with another panel or reference, holds other genotypes. A panel or
-/// reference that was replaced under its old name is another one. `build` is resolved through the
-/// same `GRCh38` default the conversion uses, so `None` and an explicit `GRCh38` share a cache.
+/// Fingerprint of what changes a conversion of the same input: the converter, the build, and the
+/// panel and reference, where one replaced under its old name is another one. Without a stated build
+/// the input's own is found and lifted to GRCh38; `GRCh38` takes the positions as they are. The
+/// version is raised whenever the converter's output changes.
 fn cache_params_fingerprint(
     build: Option<&str>,
     panel: Option<&Path>,
     reference: Option<&Path>,
 ) -> String {
-    let assembly = build.unwrap_or("GRCh38");
+    let build = build.unwrap_or("found in the input");
     let named = |path: Option<&Path>| match path {
         Some(path) => match file_identity(path) {
             Some((len, modified)) => format!("{} {len} {modified}", path.display()),
@@ -502,7 +447,7 @@ fn cache_params_fingerprint(
         },
         None => String::new(),
     };
-    format!("v1\nbuild={assembly}\npanel={}\nreference={}\n", named(panel), named(reference))
+    format!("v3\nbuild={build}\npanel={}\nreference={}\n", named(panel), named(reference))
 }
 
 /// A file's size and modification time in nanoseconds, which tell it from an edited one.
@@ -556,7 +501,6 @@ fn is_generation_valid(generation: &Path, fingerprint: &str) -> bool {
             .all(|name| generation.join(name).is_file())
         && fs::read_to_string(generation.join(CACHE_PARAMS_FILE))
             .is_ok_and(|found| found == fingerprint)
-        && require_lifted(generation).is_ok()
 }
 
 /// Refuses a conversion to another genome build than its input's that moved no position. The
@@ -1377,7 +1321,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conversion_that_should_have_lifted_and_did_not_is_neither_published_nor_reused() {
+    fn a_conversion_that_should_have_lifted_and_did_not_is_not_published() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = dir.path().join("sample.gnomon_cache");
         let generation = cache_dir.join("g-0");
@@ -1387,10 +1331,6 @@ mod tests {
         assert!(error.contains("is on GRCh37") && error.contains("--build GRCh37"), "{error}");
         assert!(entry_names(&cache_dir).is_empty());
 
-        // One stored by an earlier version is replaced.
-        publish_generation(&generation, "v1\n", fake_conversion).expect("publish");
-        fake_conversion_of("GRCh37", false, &generation).expect("the earlier version's files");
-        assert!(!is_generation_valid(&generation, "v1\n"));
         publish_generation(&generation, "v1\n", |staging| fake_conversion_of("GRCh37", true, staging)).expect("publish");
         assert!(is_generation_valid(&generation, "v1\n"));
         assert_eq!(entry_names(&cache_dir), ["g-0"]);
@@ -1504,7 +1444,13 @@ mod tests {
         fs::write(&file, b"another").expect("write");
         let after = fingerprints();
         assert!(before[0] != after[0] && before[1] != after[1]);
-        assert_eq!(cache_params_fingerprint(None, None, None), "v1\nbuild=GRCh38\npanel=\nreference=\n");
+    }
+
+    #[test]
+    fn a_stated_build_is_another_conversion_than_the_one_found_in_the_input() {
+        let stated = |build| cache_params_fingerprint(build, None, None);
+        assert_ne!(stated(None), stated(Some("GRCh38")));
+        assert_ne!(stated(Some("GRCh37")), stated(Some("GRCh38")));
     }
 
     #[test]
