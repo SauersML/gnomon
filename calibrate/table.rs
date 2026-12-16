@@ -139,6 +139,13 @@ pub fn load_training_table(
         )));
     }
     check_sex(&data)?;
+    let numbers = covariates.iter().filter(|name| {
+        let index = data.headers.iter().position(|header| header == *name);
+        index.is_some_and(|index| data.column_kinds[index] == ColumnKindTag::Continuous)
+    });
+    for name in numbers {
+        check_plink_missing(name, column(&data, name))?;
+    }
     let weights = column(&data, WEIGHT_COLUMN);
     refuse_row(rows, |row| weights[row] < 0.0, "'weights' is negative")?;
     if weights.sum() <= 0.0 {
@@ -161,7 +168,9 @@ pub fn load_training_table(
         )?;
         ModelFamily::Survival
     } else {
-        ModelFamily::Gam(link_of(column(&data, PHENOTYPE_COLUMN))?)
+        let phenotype = column(&data, PHENOTYPE_COLUMN);
+        check_plink_missing(PHENOTYPE_COLUMN, phenotype)?;
+        ModelFamily::Gam(link_of(phenotype)?)
     };
     let ignored = present
         .into_iter()
@@ -253,7 +262,8 @@ fn check_labels(covariate: &SchemaColumn, codes: ArrayView1<f64>) -> Result<(), 
         let code = levels.iter().position(|label| wrong(label));
         code.map_or(Ok(()), |code| refuse_row(codes.len(), |row| codes[row] == code as f64, &reason))
     };
-    let is_missing = |label: &str| ["NA", "N/A", "NULL"].contains(&label.to_uppercase().as_str());
+    let is_missing =
+        |label: &str| ["NA", "N/A", "NULL", "NAN", "."].contains(&label.to_uppercase().as_str());
     let is_number = |label: &str| label.parse::<f64>().is_ok();
     refuse_label(&is_missing, format!("'{name}' is missing"))?;
     if levels.iter().any(|label| is_number(label)) {
@@ -287,19 +297,26 @@ fn check_ages(data: &EncodedDataset) -> Result<(), TableError> {
     refuse_row(entry.len(), |row| entry[row] >= exit[row], "'age_exit' must be above 'age_entry'")
 }
 
+/// PLINK writes a missing value as -9. Among 0, 1 and 2 it can mean nothing else, and it would make
+/// a 0/1 column continuous. Among measurements it may be one, so there it only gets a warning.
+fn check_plink_missing(name: &str, values: ArrayView1<f64>) -> Result<(), TableError> {
+    let is_missing = |value: f64| value == -9.0;
+    let coded = values.iter().filter(|&&value| is_missing(value)).count();
+    if values.iter().all(|&value| is_missing(value) || [0.0, 1.0, 2.0].contains(&value)) {
+        let reason = format!(
+            "'{name}' is -9, PLINK's code for missing. Drop these rows and code the rest 0/1"
+        );
+        refuse_row(values.len(), |row| is_missing(values[row]), &reason)?;
+    } else if coded > 0 {
+        log::warn!("'{name}' is exactly -9 in {coded} rows, PLINK's code for missing");
+    }
+    Ok(())
+}
+
 /// Binary (the probit marginal-slope fit) exactly when the phenotype takes the values 0 and 1, and
 /// continuous (the Gaussian location-scale fit) from three values up. Any other pair is a binary
-/// trait in another coding, which must not be fitted as a continuous one, and so is one with
-/// PLINK's -9 for a missing phenotype.
+/// trait in another coding, which must not be fitted as a continuous one.
 fn link_of(phenotype: ArrayView1<f64>) -> Result<LinkFunction, TableError> {
-    let codes = [-9.0, 0.0, 1.0, 2.0];
-    if phenotype.iter().all(|value| codes.contains(value)) {
-        refuse_row(
-            phenotype.len(),
-            |row| phenotype[row] == -9.0,
-            "'phenotype' is -9, PLINK's code for missing. Drop these rows and code the rest 0/1",
-        )?;
-    }
     let mut distinct: Vec<f64> = Vec::with_capacity(3);
     for &value in phenotype {
         if !distinct.contains(&value) {
@@ -444,11 +461,16 @@ pub(super) mod tests {
         let few: Columns = binary().into_iter().map(|(name, cells)| (name, cells[..19].to_vec())).collect();
         let error = train_on(&few, false, 0, &[]).expect_err("19 rows").to_string();
         assert!(error.contains("at least 20 rows; the table has 19"), "{error}");
-        for (cell, reason) in [("na", "row 7: 'site' is missing"), ("4", "row 1: 'site' holds text here and numbers")] {
+        for (cell, reason) in [("na", "row 7: 'site' is missing"), (".", "row 7: 'site' is missing"), ("4", "row 1: 'site' holds text here and numbers")] {
             let site = cells(24, |row| if row == 6 { cell } else { "north" });
             let error = train_on(&with(binary(), "site", site), false, 0, &["site"]).expect_err(reason);
             assert!(error.to_string().contains(reason), "{error}");
         }
+        let smoker = with(binary(), "smoker", cells(24, |row| [0, 1, -9][row % 3]));
+        let error = train_on(&smoker, false, 0, &["smoker"]).expect_err("-9 among 0 and 1");
+        assert!(error.to_string().contains("row 3: 'smoker' is -9"), "{error}");
+        let height = with(binary(), "age", cells(24, |row| if row == 6 { -9 } else { 150 + row as i32 }));
+        train_on(&height, false, 0, &["age"]).expect("a measurement of -9 only gets a warning");
         let age = cells(24, |row| if row == 6 { "unknown".to_string() } else { (40 + row).to_string() });
         let error = train_on(&with(binary(), "age", age), false, 0, &["age"]).expect_err("a stray cell");
         assert!(error.to_string().contains("row 7: 'age' holds text here and numbers"), "{error}");
