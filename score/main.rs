@@ -75,7 +75,7 @@ struct Args {
     #[clap(value_name = "GENOTYPE_PATH")]
     input_path: PathBuf,
 
-    /// Reference genome FASTA (optional; auto-downloaded if not provided for DTC files)
+    /// Reference genome FASTA for DTC and --panel inputs (auto-downloaded if not provided)
     #[clap(long)]
     reference: Option<PathBuf>,
 
@@ -83,7 +83,7 @@ struct Args {
     #[clap(long)]
     build: Option<String>,
 
-    /// Reference panel VCF for strand harmonization
+    /// Reference panel VCF whose alleles the converted SNV calls are placed on
     #[clap(long)]
     panel: Option<PathBuf>,
 
