@@ -140,13 +140,35 @@ def solve(matrix, right):
     return x
 
 
+def solve_shares(matrix, right):
+    """The one x >= 0 with matrix·x >= right, and equal to it wherever x > 0 (Lawson and Hanson's method)."""
+    x, having = [0.0] * len(matrix), []
+    while True:
+        short = {i: right - sum(map(mul, line, x)) for i, line in enumerate(matrix) if i not in having}
+        if not short or max(short.values()) <= 1e-10 * right:
+            return x
+        having.append(max(short, key=short.get))
+        while True:
+            found = solve([[matrix[i][j] for j in having] for i in having], [right] * len(having))
+            if min(found) > 0:
+                break
+            step = min(x[i] / (x[i] - f) for i, f in zip(having, found) if f <= 0)
+            for i, f in zip(having, found):
+                x[i] += step * (f - x[i])
+            having = [i for i, f in zip(having, found) if f > 0 or x[i] > 1e-15]
+        x = [0.0] * len(matrix)
+        for i, f in zip(having, found):
+            x[i] = f
+
+
 def ld_weights(sites, counts, near):
     """What a fit with --ld multiplies each site by. near(i, j) says whether j is in the window of i.
 
     R holds the r^2 of each pair among the people called at both, freed of its bias, and 1.001 on its
-    diagonal. The solution of R x = 1 is a site's share of the independent signal around it, and the
-    multiplier the root of that, 1e-6 at least. A ridge ten times as large, as often as needed, makes R
-    positive definite; the right side then grows as the diagonal does."""
+    diagonal. A site's share of the independent signal around it is its x, where x >= 0 covers every site,
+    R x >= 1, and none with a share more than once. The multiplier is the root of that, 1e-6 at least. A
+    ridge ten times as large, as often as needed, makes R positive definite; the 1 then grows as the
+    diagonal does."""
     ones = lambda bits: bin(bits).count("1")
     masks = [[sum(1 << i for i, c in enumerate(row) if c is not None and c in wanted) for wanted in ((0, 1, 2), (1,), (2,))]
              for row in counts]
@@ -171,12 +193,13 @@ def ld_weights(sites, counts, near):
             start -= 1
         while inside(end):
             end += 1
-        ridge, x = 1e-3, None
-        while x is None:
-            x = solve([[1 + ridge if a == b else r2(min(a, b), max(a, b)) for b in range(start, end)] for a in range(start, end)],
-                      [(1 + ridge) / 1.001] * (end - start))
+        window, ridge = range(start, end), 1e-3
+        matrix = [[1 + ridge if a == b else r2(min(a, b), max(a, b)) for b in window] for a in window]
+        while solve(matrix, [1.0] * len(window)) is None:
             ridge *= 10
-        weights.append(max(1e-6, math.sqrt(max(0.0, x[i - start]))))
+            for k, line in enumerate(matrix):
+                line[k] = 1 + ridge
+        weights.append(max(1e-6, math.sqrt(solve_shares(matrix, (1 + ridge) / 1.001)[i - start])))
     return weights
 
 

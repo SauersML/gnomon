@@ -11,12 +11,12 @@ use super::progress::{
     FitProgressObserver, FitProgressStage, NoopFitProgress, StageProgressHandle,
 };
 use super::variant_filter::{MatchKind, VariantKey};
-use core::cmp::min;
+use core::cmp::{Ordering, min};
 use core::fmt;
 use dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
 #[cfg(test)]
-use faer::linalg::solvers::{Llt as FaerLlt, Solve as FaerSolve};
+use faer::linalg::solvers::Llt as FaerLlt;
 use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
 use faer::prelude::ReborrowMut;
 use faer::{Accum, ColMut, ColRef, Conj, Mat, MatMut, MatRef, Par, Side, unzip, zip};
@@ -62,6 +62,8 @@ const ESTIMATED_KRYLOV_PASSES: f64 = 16.0;
 pub const DEFAULT_LD_WINDOW: usize = 51;
 const DEFAULT_LD_RIDGE: f64 = 1.0e-3;
 const MIN_LD_WEIGHT: f64 = 1.0e-6;
+/// How far below full coverage a marker without a share may lie, for rounding.
+const LD_COVER_TOLERANCE: f64 = 1.0e-10;
 
 /// Raised when the LD windows and the stream disagree about what variant an index
 /// names; see [`LdWindows`] for how a filter between them pulls them apart.
@@ -3558,42 +3560,24 @@ fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
     (numerator / denominator).max(0.0).min(1.0)
 }
 
-/// The multiplier of a marker whose window's system gives it `solution`.
+/// Weights the markers of one window by their shares of its independent signal, and
+/// writes the weight of every centre that has this window: `weights[t]` is the centre
+/// at row `first_center + t`.
 ///
-/// The solution is the marker's share of the window's independent signal, and
-/// it turns negative when the neighbours already cover the marker more than
-/// once: r² = 0.3 with each of five mutually independent markers gives the
-/// tagged one −0.90. Such a marker adds nothing, so it takes the floor, not the
-/// weight 1 of a marker in linkage equilibrium with everything around it.
-fn ld_weight_from_solution(solution: f64) -> f64 {
-    solution.max(0.0).sqrt().max(MIN_LD_WEIGHT)
-}
-
-/// Solves the ridge-regularized LD system of one window and writes the weight
-/// of every centre that shares it: `weights[t]` is the centre at row
-/// `first_center + t`.
+/// With r² off the diagonal of `R` and the ridged 1 on it, the shares are the one
+/// `x ≥ 0` that covers every marker, `R·x ≥ 1`, and none more than once that has a
+/// share itself. No r² is negative, so no share exceeds 1. A marker that the others
+/// cover without it has none, and takes the smallest weight. The solution of
+/// `R·x = 1` alone would give it a negative share and its neighbours too much: with
+/// r² = 0.7 between a marker and two that are independent, −18, 13.7 and 13.7.
 ///
-/// A window is a function of its range alone, so centres whose ranges agree
-/// solve the identical system, and the one factorization serves all of them.
+/// `fill_pairs` writes the strictly lower triangle into a zeroed matrix.
 ///
-/// `fill_pairs` writes the strictly lower triangle into a zeroed matrix, which
-/// with the ridged diagonal is exactly the factor `Llt::new(system,
-/// Side::Lower)` copies out of a symmetric system before factoring it, so the
-/// symmetric system is never assembled or copied.
-///
-/// The factorization and both triangular solves run sequentially, whatever the
-/// fit's parallelism. Windows are already solved concurrently, a task each, and
-/// a parallel factorization nested faer's scheduler inside that one: on a
-/// 562k-marker array a third of the stage's cycles went to threads coordinating
-/// with nothing to do. It also tied the weights to the thread count, because a
-/// blocked Cholesky splits its trailing updates by `Par`. Solved sequentially,
-/// every window runs the same arithmetic however many threads the fit has.
-///
-/// Missing calls make each r² an estimate over different people, and together
-/// those need not form a positive definite system. The ridge then grows tenfold
-/// until they do. That ends: no r² exceeds 1, so a ridge of `size` is enough.
-/// The right-hand side grows with the diagonal, so that a marker linked to none
-/// of the others keeps its weight.
+/// Missing calls make each r² an estimate over different people, and together those
+/// need not form a positive definite system, which is what makes the shares unique.
+/// The ridge then grows tenfold until they do. That ends: no r² exceeds 1, so a ridge
+/// of `size` is enough. The right-hand side grows with the diagonal, so that a marker
+/// linked to none of the others keeps its weight.
 fn solve_ld_system(
     size: usize,
     first_center: usize,
@@ -3601,47 +3585,118 @@ fn solve_ld_system(
     ridge: f64,
     fill_pairs: impl Fn(MatMut<'_, f64>),
 ) {
-    let par = Par::Seq;
+    let mut pairs = Mat::<f64>::zeros(size, size);
+    fill_pairs(pairs.as_mut());
+
+    let mut sharing: Vec<usize> = (0..size).collect();
     let mut grown = ridge;
-    let factor = loop {
-        // A failed factorization has overwritten what it read, so each attempt
-        // starts again from a zeroed matrix.
-        let mut factor = Mat::<f64>::zeros(size, size);
-        fill_pairs(factor.as_mut());
-        for i in 0..size {
-            factor[(i, i)] = 1.0 + grown;
+    let mut solved = loop {
+        match solve_shares(pairs.as_ref(), &sharing, grown, ridge) {
+            Some(solved) => break solved,
+            None => grown *= 10.0,
         }
-
-        let mut memory = MemBuffer::new(llt_factor::cholesky_in_place_scratch::<f64>(
-            size,
-            par,
-            Default::default(),
-        ));
-        let factored = llt_factor::cholesky_in_place(
-            factor.as_mut(),
-            Default::default(),
-            par,
-            MemStack::new(&mut memory),
-            Default::default(),
-        );
-        if factored.is_ok() {
-            break factor;
-        }
-        grown *= 10.0;
     };
+    let full = (1.0 + grown) / (1.0 + ridge);
 
-    let mut solution = Mat::<f64>::from_fn(size, 1, |_, _| (1.0 + grown) / (1.0 + ridge));
+    // Kim and Park's block pivoting: every marker on the wrong side changes it at once,
+    // and only the last of them where that has stopped helping, so that it ends.
+    let mut shares = vec![0.0; size];
+    let (mut fewest, mut patience) = (usize::MAX, 3);
+    loop {
+        shares.fill(0.0);
+        for (&marker, &share) in sharing.iter().zip(&solved) {
+            shares[marker] = share;
+        }
+        let mut has_share = vec![false; size];
+        for &marker in &sharing {
+            has_share[marker] = true;
+        }
+        let covered = |marker: usize| -> f64 {
+            sharing
+                .iter()
+                .zip(&solved)
+                .map(|(&other, share)| pairs[(marker.max(other), marker.min(other))] * share)
+                .sum()
+        };
+        let mut wrong: Vec<usize> = (0..size)
+            .filter(|&marker| {
+                if has_share[marker] {
+                    shares[marker] < 0.0
+                } else {
+                    covered(marker) < full * (1.0 - LD_COVER_TOLERANCE)
+                }
+            })
+            .collect();
+        if wrong.is_empty() {
+            break;
+        }
+        if wrong.len() < fewest {
+            (fewest, patience) = (wrong.len(), 3);
+        } else if patience > 0 {
+            patience -= 1;
+        } else {
+            wrong.drain(..wrong.len() - 1);
+        }
+        for &marker in &wrong {
+            has_share[marker] = !has_share[marker];
+        }
+        sharing = (0..size).filter(|&marker| has_share[marker]).collect();
+        solved = solve_shares(pairs.as_ref(), &sharing, grown, ridge)
+            .expect("a part of a positive definite system is one");
+    }
+
+    for (weight, share) in weights.iter_mut().zip(&shares[first_center..]) {
+        *weight = share.sqrt().max(MIN_LD_WEIGHT);
+    }
+}
+
+/// The shares of the markers `sharing` when the others have none, or `None` where
+/// their system is not positive definite with the ridge `grown`. `pairs` holds r² below
+/// its diagonal.
+///
+/// The factorization and both triangular solves run sequentially, whatever the fit's
+/// parallelism. Windows are already solved concurrently, a task each, and a parallel
+/// factorization nested faer's scheduler inside that one: on a 562k-marker array a
+/// third of the stage's cycles went to threads coordinating with nothing to do. It also
+/// tied the weights to the thread count, because a blocked Cholesky splits its trailing
+/// updates by `Par`. Solved sequentially, every window runs the same arithmetic however
+/// many threads the fit has.
+fn solve_shares(
+    pairs: MatRef<'_, f64>,
+    sharing: &[usize],
+    grown: f64,
+    ridge: f64,
+) -> Option<Vec<f64>> {
+    let (size, par) = (sharing.len(), Par::Seq);
+    let mut factor = Mat::<f64>::from_fn(size, size, |i, j| match i.cmp(&j) {
+        Ordering::Less => 0.0,
+        Ordering::Equal => 1.0 + grown,
+        Ordering::Greater => pairs[(sharing[i], sharing[j])],
+    });
+    let mut memory = MemBuffer::new(llt_factor::cholesky_in_place_scratch::<f64>(
+        size,
+        par,
+        Default::default(),
+    ));
+    llt_factor::cholesky_in_place(
+        factor.as_mut(),
+        Default::default(),
+        par,
+        MemStack::new(&mut memory),
+        Default::default(),
+    )
+    .ok()?;
+
+    let mut shares = Mat::<f64>::from_fn(size, 1, |_, _| (1.0 + grown) / (1.0 + ridge));
     let mut memory = MemBuffer::new(llt_solve::solve_in_place_scratch::<f64>(size, 1, par));
     llt_solve::solve_in_place_with_conj(
         factor.as_ref(),
         Conj::No,
-        solution.as_mut(),
+        shares.as_mut(),
         par,
         MemStack::new(&mut memory),
     );
-    for (offset, weight) in weights.iter_mut().enumerate() {
-        *weight = ld_weight_from_solution(solution[(first_center + offset, 0)]);
-    }
+    Some((0..size).map(|i| shares[(i, 0)]).collect())
 }
 
 /// The streaming LD-weight pass.
@@ -4221,21 +4276,53 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
-    /// The weight of the marker at row `center` straight from the definition.
-    /// `system` holds the window's r² on both sides of its diagonal.
+    /// The weight of the marker at row `center`, once the whole window's are checked
+    /// against the definition: shares `x ≥ 0` with `R·x ≥ 1`, and `R·x = 1` at every
+    /// marker that has one. A positive definite `R` allows no other. `system` holds the
+    /// window's r² on both sides of its diagonal.
     fn reference_weight(mut system: Mat<f64>, center: usize, ridge: f64) -> f64 {
         let size = system.nrows();
+        let mut weights = vec![0.0; size];
+        solve_ld_system(size, 0, &mut weights, ridge, |mut lower| {
+            for i in 0..size {
+                for j in 0..i {
+                    lower[(i, j)] = system[(i, j)];
+                }
+            }
+        });
         let mut grown = ridge;
         loop {
             for i in 0..size {
                 system[(i, i)] = 1.0 + grown;
             }
-            let rhs = Mat::<f64>::from_fn(size, 1, |_, _| (1.0 + grown) / (1.0 + ridge));
-            if let Ok(factor) = FaerLlt::new(system.as_ref(), Side::Lower) {
-                return ld_weight_from_solution(factor.solve(rhs.as_ref())[(center, 0)]);
+            if FaerLlt::new(system.as_ref(), Side::Lower).is_ok() {
+                break;
             }
             grown *= 10.0;
         }
+        let shares: Vec<f64> = weights
+            .iter()
+            .map(|&weight| {
+                if weight > MIN_LD_WEIGHT {
+                    weight * weight
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        for i in 0..size {
+            let covered: f64 = (0..size).map(|j| system[(i, j)] * shares[j]).sum();
+            let covered = covered * (1.0 + ridge) / (1.0 + grown);
+            assert!(
+                covered > 1.0 - 1.0e-9,
+                "marker {i} is covered {covered} times"
+            );
+            assert!(
+                shares[i] == 0.0 || covered < 1.0 + 1.0e-9,
+                "marker {i} is covered {covered} times and has a share"
+            );
+        }
+        weights[center]
     }
 
     /// Naive complete-pairs LD weights for every variant of a raw genotype
@@ -4795,22 +4882,48 @@ mod tests {
     }
 
     #[test]
-    fn a_marker_its_neighbours_cover_takes_the_floor_and_not_full_weight() {
-        // Marker 0 has r² = 0.3 with five markers independent of each other.
-        const R2: f64 = 0.3;
-        let mut weights = [0.0f64; 6];
-        solve_ld_system(6, 0, &mut weights, DEFAULT_LD_RIDGE, |mut lower| {
-            for row in 1..6 {
-                lower[(row, 0)] = R2;
+    fn a_marker_its_neighbours_cover_takes_the_floor_and_leaves_them_their_weight() {
+        // Marker 0 has the same r² with each of some markers that are independent.
+        // Without a share of its own, these are as if it were not there.
+        let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
+        for (r2, neighbours) in [(0.7, 2), (0.3, 5)] {
+            let mut weights = vec![0.0f64; neighbours + 1];
+            solve_ld_system(
+                neighbours + 1,
+                0,
+                &mut weights,
+                DEFAULT_LD_RIDGE,
+                |mut lower| {
+                    for row in 1..=neighbours {
+                        lower[(row, 0)] = r2;
+                    }
+                },
+            );
+            assert_eq!(weights[0], MIN_LD_WEIGHT);
+            for &weight in &weights[1..] {
+                assert!((weight - unlinked).abs() < 1.0e-12, "{weights:?}");
             }
-        });
-        // w₀ = (d − 5r)/(d² − 5r²) and w_i = (1 − r·w₀)/d on the ridged diagonal d.
-        let d = 1.0 + DEFAULT_LD_RIDGE;
-        let center = (d - 5.0 * R2) / (d * d - 5.0 * R2 * R2);
-        assert!(center < -0.8);
-        assert_eq!(weights[0], MIN_LD_WEIGHT);
-        for &weight in &weights[1..] {
-            assert!((weight - ((1.0 - R2 * center) / d).sqrt()).abs() < 1.0e-12);
+        }
+    }
+
+    /// Strongly linked markers, of which most windows leave several without a share,
+    /// against the definition in `reference_weight`.
+    #[test]
+    fn no_weight_exceeds_that_of_an_unlinked_marker() {
+        let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
+        for size in [2, 3, 10, 60] {
+            // r² of a Gaussian field over uneven positions, some of them the same.
+            let place = |i: usize| ((i * i * 7) % (3 * size)) as f64 / 4.0;
+            let system = Mat::<f64>::from_fn(size, size, |i, j| {
+                (-(place(i) - place(j)).powi(2) / 8.0).exp()
+            });
+            let mut without = 0;
+            for center in 0..size {
+                let weight = reference_weight(system.clone(), center, DEFAULT_LD_RIDGE);
+                assert!(weight <= unlinked + 1.0e-12, "{size}, {center}: {weight}");
+                without += usize::from(weight == MIN_LD_WEIGHT);
+            }
+            assert!(size < 60 || without > 10, "only {without} without a share");
         }
     }
 
