@@ -22,7 +22,7 @@ use crate::reader::records::{Layout, bcf_record_len, line_ends, parts, read_u32}
 use crate::reader::{VariantFile, check_same_samples};
 use crate::score::reference::Reference;
 use crate::score::site::DATA_FIELDS;
-use memchr::{memchr, memchr_iter};
+use memchr::{memchr, memchr_iter, memmem, memrchr};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -815,8 +815,7 @@ impl Columns for VcfColumns<'_> {
             return Ok(Vec::new());
         };
         let doses = ["DS", "GP"].map(|key| self.field(key));
-        let mut found = Vec::new();
-        for_each_column(self.columns, people, |person, column| {
+        let lacks = |column: &[u8]| {
             let value = |field: usize| column.split(|&byte| byte == b':').nth(field).unwrap_or(b".");
             let reference = alleles(value(gt)).split(|byte| matches!(byte, b'/' | b'|')).all(|allele| allele == b"0");
             let zero = |&field: &usize| {
@@ -824,11 +823,28 @@ impl Columns for VcfColumns<'_> {
                 value.starts_with(b"0") && text(value).is_ok_and(|value| value.parse::<f64>() == Ok(0.0))
             };
             let dose = |field: usize| value(field).iter().any(|byte| !matches!(byte, b'.' | b','));
-            if reference && fields.iter().any(zero) && !doses.into_iter().flatten().any(dose) {
-                found.push(person as u32);
+            reference && fields.iter().any(zero) && !doses.into_iter().flatten().any(dose)
+        };
+        let mut found = Vec::new();
+        if fields.contains(&0) {
+            for_each_column(self.columns, people, |person, column| {
+                found.extend(lacks(column).then_some(person as u32));
+                Ok(())
+            })?;
+            return Ok(found);
+        }
+        // Few people have a 0 in such a field, so a search for one passes over the columns of the others.
+        let (mut person, mut end) = (0, 0);
+        for zero in memmem::find_iter(self.columns, b":0") {
+            // The PL of a reference call starts with a 0 as well, but holds several numbers.
+            if zero < end || self.columns.get(zero + 2) == Some(&b',') {
+                continue;
             }
-            Ok(())
-        })?;
+            person += memchr_iter(b'\t', &self.columns[end..zero]).count();
+            let start = memrchr(b'\t', &self.columns[..zero]).map_or(0, |tab| tab + 1);
+            end = memchr(b'\t', &self.columns[zero..]).map_or(self.columns.len(), |tab| zero + tab);
+            found.extend(lacks(&self.columns[start..end]).then_some(person as u32));
+        }
         Ok(found)
     }
 }
@@ -2172,7 +2188,8 @@ mod tests {
     #[test]
     fn a_reference_call_without_reads_is_missing() {
         let fields = "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
-                      ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n#CHROM";
+                      ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n\
+                      ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Likelihoods\">\n#CHROM";
         let header = header(&["1", "X"], 5).replace("#CHROM", fields);
         let (none, one, two) = (None, Some(1_000_000_000), Some(2_000_000_000));
         let zero = Some(0);
@@ -2190,6 +2207,12 @@ mod tests {
                 Some(vec![[zero, zero, none, zero, two]]),
             ),
             ("1\t400\t.\tA\tG\t.\t.\t.\tGT:DP\t/0/0:0\t|0|0:0\t/0/0:4\t|0|1:0\t|1|1:0", vec![[none, none, zero, one, two]], None),
+            // A GQ of 0 beside an ALT says nothing, and fields may end early.
+            (
+                "1\t500\t.\tA\tG\t.\t.\t.\tGT:GQ:DP:PL\t0/0:0:4:0,0,0\t0/0:0:0:0,0,0\t0/1:0:0:0,0,0\t0/0:9:12:0,9,90\t0/0:.:0",
+                vec![[zero, none, one, zero, none]],
+                None,
+            ),
             ("X\t3000000\t.\tA\tG\t.\t.\t.\tDP:GT\t0:0\t4:0\t0:1\t0:0/0\t3:0/1", vec![[none, zero, two, none, one]], None),
         ];
         let text: String = records.iter().map(|(line, ..)| format!("{line}\n")).collect();
