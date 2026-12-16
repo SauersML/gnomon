@@ -3774,9 +3774,6 @@ fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
 /// tagged one −0.90. Such a marker adds nothing, so it takes the floor, not the
 /// weight 1 of a marker in linkage equilibrium with everything around it.
 fn ld_weight_from_solution(solution: f64) -> f64 {
-    if !solution.is_finite() {
-        return 1.0;
-    }
     solution.max(0.0).sqrt().max(MIN_LD_WEIGHT)
 }
 
@@ -3799,6 +3796,12 @@ fn ld_weight_from_solution(solution: f64) -> f64 {
 /// with nothing to do. It also tied the weights to the thread count, because a
 /// blocked Cholesky splits its trailing updates by `Par`. Solved sequentially,
 /// every window runs the same arithmetic however many threads the fit has.
+///
+/// Missing calls make each r² an estimate over different people, and together
+/// those need not form a positive definite system. The ridge then grows tenfold
+/// until they do. That ends: no r² exceeds 1, so a ridge of `size` is enough.
+/// The right-hand side grows with the diagonal, so that a marker linked to none
+/// of the others keeps its weight.
 fn solve_ld_system(
     size: usize,
     first_center: usize,
@@ -3807,13 +3810,14 @@ fn solve_ld_system(
     fill_pairs: impl Fn(MatMut<'_, f64>),
 ) {
     let par = Par::Seq;
-    for ridge in [ridge, 10.0 * ridge] {
+    let mut grown = ridge;
+    let factor = loop {
         // A failed factorization has overwritten what it read, so each attempt
         // starts again from a zeroed matrix.
         let mut factor = Mat::<f64>::zeros(size, size);
         fill_pairs(factor.as_mut());
         for i in 0..size {
-            factor[(i, i)] = 1.0 + ridge;
+            factor[(i, i)] = 1.0 + grown;
         }
 
         let mut memory = MemBuffer::new(llt_factor::cholesky_in_place_scratch::<f64>(
@@ -3828,26 +3832,24 @@ fn solve_ld_system(
             MemStack::new(&mut memory),
             Default::default(),
         );
-        if factored.is_err() {
-            continue;
+        if factored.is_ok() {
+            break factor;
         }
+        grown *= 10.0;
+    };
 
-        let mut solution = Mat::<f64>::from_fn(size, 1, |_, _| 1.0);
-        let mut memory = MemBuffer::new(llt_solve::solve_in_place_scratch::<f64>(size, 1, par));
-        llt_solve::solve_in_place_with_conj(
-            factor.as_ref(),
-            Conj::No,
-            solution.as_mut(),
-            par,
-            MemStack::new(&mut memory),
-        );
-        for (offset, weight) in weights.iter_mut().enumerate() {
-            *weight = ld_weight_from_solution(solution[(first_center + offset, 0)]);
-        }
-        return;
+    let mut solution = Mat::<f64>::from_fn(size, 1, |_, _| (1.0 + grown) / (1.0 + ridge));
+    let mut memory = MemBuffer::new(llt_solve::solve_in_place_scratch::<f64>(size, 1, par));
+    llt_solve::solve_in_place_with_conj(
+        factor.as_ref(),
+        Conj::No,
+        solution.as_mut(),
+        par,
+        MemStack::new(&mut memory),
+    );
+    for (offset, weight) in weights.iter_mut().enumerate() {
+        *weight = ld_weight_from_solution(solution[(first_center + offset, 0)]);
     }
-
-    weights.fill(1.0);
 }
 
 /// The streaming LD-weight pass.
@@ -4433,49 +4435,43 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    /// The weight of the marker at row `center` straight from the definition.
+    /// `system` holds the window's r² on both sides of its diagonal.
+    fn reference_weight(mut system: Mat<f64>, center: usize, ridge: f64) -> f64 {
+        let size = system.nrows();
+        let mut grown = ridge;
+        loop {
+            for i in 0..size {
+                system[(i, i)] = 1.0 + grown;
+            }
+            let rhs = Mat::<f64>::from_fn(size, 1, |_, _| (1.0 + grown) / (1.0 + ridge));
+            if let Ok(factor) = FaerLlt::new(system.as_ref(), Side::Lower) {
+                return ld_weight_from_solution(factor.solve(rhs.as_ref())[(center, 0)]);
+            }
+            grown *= 10.0;
+        }
+    }
+
     /// Naive complete-pairs LD weights for every variant of a raw genotype
     /// matrix, straight from the definition.
     ///
     /// Shares nothing with the streaming pass: it standardizes the whole matrix
     /// up front, takes each window from the config's ranges, gathers every
-    /// pair's jointly observed samples by hand and solves the dense system. It
-    /// keeps only the production solve's fallback — a tenfold ridge on a failed
-    /// factorization, then a unit weight — so that a window the production
-    /// path cannot factor is compared on the same footing.
+    /// pair's jointly observed samples by hand and solves the dense system.
     fn compute_reference_ld_weights(
         data: &[f64],
         n_samples: usize,
         scaler: &HweScaler,
         windows: &LdWindows,
-    ) -> Result<Vec<f64>, HwePcaError> {
-        let observed_variants = data.len() / n_samples;
-        assert_eq!(observed_variants * n_samples, data.len());
-        assert_eq!(windows.len(), observed_variants);
-
+    ) -> Vec<f64> {
+        assert_eq!(windows.len() * n_samples, data.len());
         let (standardized, observed) = standardize_with_mask(data, n_samples, scaler);
-        let mut weights = Vec::with_capacity(observed_variants);
-        for (centre, range) in windows.ranges.iter().enumerate() {
+        let weight = |(centre, range): (usize, &Range<usize>)| {
             let window: Vec<usize> = range.clone().collect();
-            let center = centre - range.start;
-            let mut ridge = windows.ridge;
-            let mut weight = 1.0;
-            for _attempt in 0..2 {
-                let system =
-                    reference_complete_pairs_system(&standardized, &observed, &window, ridge);
-                let rhs = Mat::<f64>::from_fn(window.len(), 1, |_, _| 1.0);
-                match FaerLlt::new(system.as_ref(), Side::Lower) {
-                    Ok(factor) => {
-                        let weight_sq = factor.solve(rhs.as_ref())[(center, 0)];
-                        weight = ld_weight_from_solution(weight_sq);
-                        break;
-                    }
-                    Err(_) => ridge *= 10.0,
-                }
-            }
-            weights.push(weight);
-        }
-
-        Ok(weights)
+            let system = reference_complete_pairs_system(&standardized, &observed, &window);
+            reference_weight(system, centre - range.start, windows.ridge)
+        };
+        windows.ranges.iter().enumerate().map(weight).collect()
     }
 
     /// What the fit's own LD pass computes from `data`.
@@ -4504,8 +4500,7 @@ mod tests {
     fn assert_ld_weights_match_reference(data: &[f64], n_samples: usize, windows: &LdWindows) {
         let (scaler, weights) =
             ld_weights(data, n_samples, windows, data.len() / n_samples, Par::Seq);
-        let reference = compute_reference_ld_weights(data, n_samples, &scaler, windows)
-            .expect("reference weights");
+        let reference = compute_reference_ld_weights(data, n_samples, &scaler, windows);
         assert_eq!(weights.len(), reference.len());
         let max_diff = weights
             .iter()
@@ -4906,7 +4901,7 @@ mod tests {
         (values, observed)
     }
 
-    /// Independent complete-pairs LD system for one window.
+    /// Independent complete-pairs LD system for one window, its diagonal left 0.
     ///
     /// Deliberately shares no code with the streaming pass: it gathers each
     /// pair's jointly observed samples by hand and computes that pair's Pearson
@@ -4916,12 +4911,10 @@ mod tests {
         standardized: &[Vec<f64>],
         observed: &[Vec<bool>],
         window: &[usize],
-        ridge: f64,
     ) -> Mat<f64> {
         let size = window.len();
         let mut system = Mat::<f64>::zeros(size, size);
         for i in 0..size {
-            system[(i, i)] = 1.0 + ridge;
             for j in 0..i {
                 let values_i = &standardized[window[i]];
                 let values_j = &standardized[window[j]];
@@ -4961,23 +4954,6 @@ mod tests {
         system
     }
 
-    /// Independent complete-pairs LD weight for one window; see
-    /// [`reference_complete_pairs_system`].
-    fn reference_complete_pairs_weight(
-        standardized: &[Vec<f64>],
-        observed: &[Vec<bool>],
-        window: &[usize],
-        center: usize,
-        ridge: f64,
-    ) -> f64 {
-        let system = reference_complete_pairs_system(standardized, observed, window, ridge);
-        let rhs = Mat::<f64>::from_fn(window.len(), 1, |_, _| 1.0);
-        let factor = FaerLlt::new(system.as_ref(), Side::Lower)
-            .expect("reference LD system must be positive definite");
-        let solution = factor.solve(rhs.as_ref());
-        solution[(center, 0)].max(0.0).sqrt().max(MIN_LD_WEIGHT)
-    }
-
     /// Runs the LD pass over `data` and checks every weight against the
     /// complete-pairs reference, given the windows the streaming schedule
     /// produces.
@@ -5011,13 +4987,8 @@ mod tests {
                 .iter()
                 .position(|&index| index == variant)
                 .expect("a variant's window must contain that variant");
-            let expected = reference_complete_pairs_weight(
-                &standardized,
-                &observed,
-                window,
-                center,
-                DEFAULT_LD_RIDGE,
-            );
+            let system = reference_complete_pairs_system(&standardized, &observed, window);
+            let expected = reference_weight(system, center, DEFAULT_LD_RIDGE);
             assert!(
                 (weights[variant] - expected).abs() < 1.0e-9,
                 "variant {variant}: weight {} but complete-pairs reference is {expected}",
@@ -5054,6 +5025,30 @@ mod tests {
         assert_eq!(weights[0], MIN_LD_WEIGHT);
         for &weight in &weights[1..] {
             assert!((weight - ((1.0 - R2 * center) / d).sqrt()).abs() < 1.0e-12);
+        }
+    }
+
+    #[test]
+    fn a_window_without_a_positive_definite_system_is_still_weighted() {
+        // Marker 1 equals marker 0 over the first four people and marker 2 over
+        // the next four, and markers 0 and 2 are uncorrelated over the last
+        // four: r² of 1, 1 and 0, whose system has the eigenvalue 1 − √2.
+        // Marker 3 is uncorrelated with all of them.
+        const NAN: f64 = f64::NAN;
+        let data = [
+            [0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0],
+            [0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN],
+            [NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0, 1.0, 0.0, 1.0, 2.0],
+            [1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0],
+        ];
+        let windows = ld_windows(&single_chromosome_keys(4), LdWindow::BasePairs(1_000));
+        let weights = ld_weights(data.as_flattened(), 12, &windows, 4, Par::Seq).1;
+
+        // Its neighbours cover marker 1 twice over, and nothing covers them.
+        let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
+        assert_eq!(weights[1], MIN_LD_WEIGHT, "{weights:?}");
+        for marker in [0, 2, 3] {
+            assert!((weights[marker] - unlinked).abs() < 1.0e-9, "{weights:?}");
         }
     }
 
@@ -5143,8 +5138,8 @@ mod tests {
         assert_eq!(data.len(), N_SAMPLES * 4);
 
         // Correlations over different sets of people need not form a positive
-        // definite system. In this order of the markers all four do, so the
-        // reference never has to guess at a factorization failure.
+        // definite system. In this order of the markers all four do, so every
+        // weight is taken at the default ridge.
         let windows: [&[usize]; 4] = [&[0, 1], &[0, 1, 2], &[1, 2, 3], &[2, 3]];
         assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 3, &windows);
     }
@@ -5301,20 +5296,7 @@ mod tests {
                         system[(j, i)] = value;
                     }
                 }
-                let mut expected = 1.0;
-                let mut ridge = DEFAULT_LD_RIDGE;
-                for _attempt in 0..2 {
-                    for i in 0..size {
-                        system[(i, i)] = 1.0 + ridge;
-                    }
-                    let rhs = Mat::<f64>::from_fn(size, 1, |_, _| 1.0);
-                    if let Ok(factor) = FaerLlt::new(system.as_ref(), Side::Lower) {
-                        let weight_sq = factor.solve(rhs.as_ref())[(centre - range.start, 0)];
-                        expected = ld_weight_from_solution(weight_sq);
-                        break;
-                    }
-                    ridge *= 10.0;
-                }
+                let expected = reference_weight(system, centre - range.start, DEFAULT_LD_RIDGE);
                 assert_eq!(
                     weights.weights[centre].to_bits(),
                     expected.to_bits(),
