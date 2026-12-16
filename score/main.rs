@@ -1590,11 +1590,7 @@ fn write_scores_to_file<V: ScoreValues>(
         writer.flush()?;
         let file = writer.get_mut();
         write_score_rows(
-            |text| {
-                file.write_all(text)?;
-                gnomon::output::begin_writeback(file);
-                Ok(())
-            },
+            |text| file.write_all(text),
             person_iids,
             score_variant_counts,
             values,

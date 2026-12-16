@@ -1085,9 +1085,11 @@ impl Sizes {
             batch_bytes: self.batch_bytes(bytes),
         };
         let mut shapes = Vec::new();
+        // Copies are for workers that would wait for each other, which one alone does not.
         if split == Split::Rows
             || split == Split::Decide
-                && (self.threads == 1 || self.cells.saturating_mul(self.threads) <= OWN_CELL_BYTES)
+                && self.threads > 1
+                && self.cells.saturating_mul(self.threads) <= OWN_CELL_BYTES
         {
             shapes.push(own(self.threads));
         }

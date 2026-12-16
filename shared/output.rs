@@ -44,26 +44,6 @@ where
     publish(dest, write, false)
 }
 
-/// Has the system begin to write to disk what `file` holds so far, so that the fsync that ends a long
-/// output has less left to wait for. The fsync still reports any error the disk gives.
-pub fn begin_writeback(file: &File) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        unsafe extern "C" {
-            fn sync_file_range(fd: i32, offset: i64, bytes: i64, flags: u32) -> i32;
-        }
-        const SYNC_FILE_RANGE_WRITE: u32 = 2;
-        // SAFETY: the call takes numbers alone, and `file` keeps the descriptor open. Zero bytes
-        // from the start means the whole file.
-        unsafe {
-            sync_file_range(file.as_raw_fd(), 0, 0, SYNC_FILE_RANGE_WRITE);
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = file;
-}
-
 fn publish<F>(dest: &Path, write: F, synced: bool) -> io::Result<()>
 where
     F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
