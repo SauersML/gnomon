@@ -837,10 +837,11 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             assert!(!messages.to_lowercase().contains("male") && !messages.contains("1:100"), "{messages}");
             let line = messages.lines().find(|line| line.contains("failed a filter")).ok_or(messages.clone())?;
             assert!(line.contains("> 500 ") && line.contains("(q10 500)") && line.contains(said), "{out}: {line}");
-            let line = messages.lines().find(|line| line.contains("has no data for them")).ok_or(messages.clone())?;
-            // A conversion counts the records of its input.
+            // A conversion counts the records of its input, also where the sex check, which reads
+            // the file before it, has counted the calls.
             let one = if panel { "> Warning: 1 record(s) " } else { "> Warning: 1 call(s) " };
-            assert!(line.starts_with(one), "{out}: {line}");
+            let told = messages.lines().any(|line| line.starts_with(one) && line.contains("has no data for them"));
+            assert!(told, "{out}: {messages}");
             let scores = fs::read_to_string(dir.path().join(format!("{out}.sscore")))?;
             assert!(scores.ends_with(row), "{out}: {scores}");
         }
