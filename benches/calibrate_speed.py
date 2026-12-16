@@ -7,6 +7,7 @@ Each case is fitted by every build in turn, `--rounds` times, so slow drift of t
 all of them. A line gives the wall time, the processor time, the peak memory and how the fit ended;
 the last lines give the largest difference between the builds' predictions on the training rows.
 Rows come from a fixed seed, so a case is the same table everywhere. Standard library only.
+Every BINARY must be a file called gnomon-calibrate: gnomon picks its mode from the program's name.
 """
 
 import argparse
