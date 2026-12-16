@@ -493,6 +493,9 @@ strand. Some records need the rest of the file to be read correctly:
 * A `.bim` row with allele `0`, or a VCF record with ALT `.` or `<NON_REF>`, says
   that everyone called there has two copies of the allele it names. A gVCF's block
   says the same of every SNP up to its END, by the allele order of the other records.
+  A call there with a depth or genotype quality of 0 (DP, MIN_DP, GQ or RGQ) is missing.
+* A haploid call, as of a man's X in a VCF, counts as the homozygous call a `.bed` has
+  for it, in a fit too.
 * A model fitted on a file that lists a variant twice holds it twice, and its rows
   take the records of that variant in turn.
 

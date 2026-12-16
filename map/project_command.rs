@@ -839,7 +839,7 @@ mod tests {
         ) -> PathBuf {
             let people = calls.len() / self.keys.len();
             let mut vcf = String::from(
-                "##fileformat=VCFv4.2\n##contig=<ID=1>\n##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+                "##fileformat=VCFv4.2\n##contig=<ID=1>\n##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
             );
             for person in 0..people {
                 vcf.push_str(&format!("\tP{person}"));
@@ -1054,7 +1054,7 @@ mod tests {
     }
 
     /// A gVCF gives the reference calls between its variants as blocks, whichever allele
-    /// of the model the reference is. A block nobody has a call in says nothing.
+    /// of the model the reference is. A block without reads says nothing, whatever it calls.
     #[test]
     fn the_blocks_of_a_gvcf_are_calls_at_every_position_they_cover() {
         use noodles_vcf::variant::io::Write as _;
@@ -1084,7 +1084,8 @@ mod tests {
                 // Each block reaches into the next variant's record, which goes first.
                 let end = fixture.keys[last].position + 10;
                 let block = |base: &str, call: f64| {
-                    format!("{base}\t<NON_REF>\t.\t.\tEND={end}\tGT\t{}", genotype(call))
+                    let reads = if call.is_nan() { 0 } else { 9 };
+                    format!("{base}\t<NON_REF>\t.\t.\tEND={end}\tGT:DP\t0/0:{reads}")
                 };
                 if !known(at) {
                     return (at == 0).then(|| block(reference, calls[0]));
