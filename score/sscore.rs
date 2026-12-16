@@ -25,12 +25,7 @@ impl Scored {
             self.write_header(writer, regions, components)?;
             writer.flush()?;
             let file = writer.get_mut();
-            let write = |text: &[u8]| {
-                file.write_all(text)?;
-                crate::output::begin_writeback(file);
-                Ok(())
-            };
-            write_rows(write, &self.people, self.columns.len(), |text, person, column| {
+            write_rows(|text| file.write_all(text), &self.people, self.columns.len(), |text, person, column| {
                 let missing = self.missing[person * self.columns.len() + column];
                 let mut buffer = ryu::Buffer::new();
                 text.push(b'\t');
