@@ -7,8 +7,10 @@ artifact mapping, and stable `gnomon::calibrate::*` entrypoints.
 Training writes `model.json`, an atomic, versioned bundle containing the model
 configuration and gam's saved model: the fitted predictor, the feature schema
 and ranges, and, for a marginal-slope model, the latent law the fit anchored
-on. Phenotype and sample weights are never prediction features. Bundles written
-by earlier versions require refitting.
+on; a survival bundle also holds the competing event's saved model. Phenotype and
+sample weights are never prediction features. A version 3 bundle, written before the
+competing event was fitted, still loads and predicts net risk; older ones require
+refitting.
 
 Core numerical engine modules (basis construction, PIRLS/REML, the
 marginal-slope kernels, persistence, prediction, and shared math types) live in
@@ -123,13 +125,35 @@ there are no score-warp or link-deviation blocks, and a baseline time wiggle is
 refused before fitting. `--survival-time-wiggle*` therefore requires
 `--latent-law standard-normal`.
 
-Survival calibration accepts score, sex, and the configured PCs. Extra static
+Survival calibration accepts score, sex, and the configured PCs. Extra
 covariates are rejected because the prediction API has no corresponding inputs.
-Competing events are censoring events for this net, cause-specific model, so a
-survival prediction's `net_risk_entry` and `net_risk_exit` are `1 − exp(−H)` of
-the target event's cause-specific hazard: net risk, the risk under independent
-censoring by the competing event, not the cumulative incidence that the competing
-event lowers (#2384).
+
+#### Net and absolute risk
+
+Training fits the target event and, when any row with positive weight has
+`event_competing = 1`, the competing event. Each is its own cause-specific model on
+the same rows, formulas and latent law, with the other event as censoring: under
+independent censoring and truncation the likelihood factors by cause, so the two
+fits are the joint fit. Write `ΔH_k(u)` for cause `k`'s cumulative hazard since
+entry. For a person event-free at `age_entry`, a prediction gives
+
+- `conditional_risk = 1 − exp(−ΔH_target(age_exit))`, the net risk: what the risk
+  would be if the competing event could not occur. `net_risk_entry` and
+  `net_risk_exit` are the same from age 0.
+- `absolute_risk = ∫ exp(−ΔH_target(u) − ΔH_competing(u)) dH_target(u)` over the
+  window: the probability of having the target event by `age_exit` when the
+  competing event may come first. This is the one to compare with observed
+  incidence, and it is never above the net risk.
+
+The integral uses cumulative hazards only. Each row halves the cells of its own age
+window until its risk settles to 1e-6, so a person's risk does not depend on who is
+predicted beside them.
+
+`absolute_risk` is `NA`, never the net risk, when the model has no fit of the
+competing event: no training row had one, gam refused that fit (training warns and
+keeps the target event's model), or the bundle is version 3. The competing fit costs
+about as much as the target one; code `event_competing` as 0 to train for net risk
+only.
 
 ## Penalties and smoothing selection
 
@@ -243,9 +267,9 @@ predictor for the saved model:
 - **Binary** — evaluates `q(x)` and `b(x)`, solves the anchor on the saved
   latent law, applies the stored deviation blocks, and averages `Φ(·)` over
   the coefficient posterior.
-- **Survival** — evaluates the plug-in cumulative hazard at each row's entry
-  and exit ages on one coefficient vector, and reports the conditional risk
-  `1 − exp(−(H(exit) − H(entry)))`.
+- **Survival** — evaluates each cause's plug-in cumulative hazard at ages from
+  each row's entry to its exit on one coefficient vector, and reports the net and
+  absolute risks above.
 
 ## Expected data format
 

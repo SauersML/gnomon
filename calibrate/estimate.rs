@@ -5,7 +5,8 @@
 //! formula route, and the Gaussian location-scale model with a link wiggle for a
 //! continuous one through a direct request, because the formula route refuses a
 //! link wiggle on a non-binomial family. `train_survival_model` fits the
-//! survival marginal-slope model through the formula route. In both
+//! survival marginal-slope model of the target event, and of the competing event
+//! where the training rows hold one, through the formula route. In both
 //! marginal-slope fits the score enters as given: the marginal index is anchored
 //! on the law declared by `ModelConfig::latent_law`, by default the weighted
 //! empirical law of the training rows' scores, and no transform of the score is
@@ -21,6 +22,7 @@ use crate::calibrate::model::{
     LatentLaw, MODEL_BUNDLE_VERSION, ModelConfig, ModelFamily, TrainedModel, predictor_headers,
 };
 use crate::calibrate::runtime::on_gam_pool;
+use crate::calibrate::survival::validate_survival_training;
 use crate::calibrate::survival_data::SurvivalTrainingBundle;
 
 use gam::FailureCategory;
@@ -350,6 +352,7 @@ fn train_model_on_pool(
         format_version: MODEL_BUNDLE_VERSION,
         config: config.clone(),
         saved,
+        competing: None,
     })
 }
 
@@ -457,6 +460,7 @@ fn assemble_gaussian_location_scale(
         format_version: MODEL_BUNDLE_VERSION,
         config: config.clone(),
         saved,
+        competing: None,
     })
 }
 
@@ -498,18 +502,7 @@ fn train_survival_model_on_pool(
         EstimationError::Domain("ModelConfig.survival missing for survival training".to_string())
     })?;
     let data = &bundle.data;
-    crate::calibrate::survival::validate_survival_inputs(
-        data.age_entry.view(),
-        data.age_exit.view(),
-        data.event_target.view(),
-        data.event_competing.view(),
-        data.sample_weight.view(),
-        data.pgs.view(),
-        data.sex.view(),
-        data.pcs.view(),
-        data.extra_static_covariates.view(),
-    )
-    .map_err(|error| EstimationError::Domain(error.to_string()))?;
+    validate_survival_training(data).map_err(|error| EstimationError::Domain(error.to_string()))?;
     if config.pcs.num_pcs != data.pcs.ncols() {
         return Err(EstimationError::Domain(
             "PC configuration count must match the training matrix".into(),
@@ -518,11 +511,6 @@ fn train_survival_model_on_pool(
     if !data.sample_weight.iter().any(|weight| *weight > 0.0) {
         return Err(EstimationError::Domain(
             "survival training requires a positive sample weight".into(),
-        ));
-    }
-    if data.extra_static_covariates.ncols() != 0 || !data.extra_static_names.is_empty() {
-        return Err(EstimationError::Domain(
-            "survival calibration accepts score, sex, and configured PCs; extra static covariates have no prediction schema".into(),
         ));
     }
     if survival_cfg.time_wiggle.is_some() && config.latent_law == LatentLaw::Empirical {
@@ -563,20 +551,44 @@ fn train_survival_model_on_pool(
         fit_config.time_num_internal_knots = knots;
     }
 
-    // Outcomes, times and weights are separate formula roles, never predictors.
-    let event_target = data.event_target.mapv(f64::from);
-    let mut columns = predictor_columns(data.pgs.view(), data.sex.view(), data.pcs.view());
-    let num_predictors = columns.len();
-    columns.push((AGE_ENTRY_COLUMN.to_string(), data.age_entry.view()));
-    columns.push((AGE_EXIT_COLUMN.to_string(), data.age_exit.view()));
-    columns.push((EVENT_COLUMN.to_string(), event_target.view()));
-    columns.push((WEIGHT_COLUMN.to_string(), data.sample_weight.view()));
-    let dataset = encoded_dataset(&columns);
-    let saved = fit_payload(formula, &dataset, fit_config, num_predictors)?;
+    // Outcomes, times and weights are separate formula roles, never predictors. The likelihood of
+    // two causes factors by cause, so each is its own fit on the same rows with the other's events
+    // as censoring.
+    let fit_cause = |event: &Array1<u8>| {
+        let event = event.mapv(f64::from);
+        let mut columns = predictor_columns(data.pgs.view(), data.sex.view(), data.pcs.view());
+        let num_predictors = columns.len();
+        columns.push((AGE_ENTRY_COLUMN.to_string(), data.age_entry.view()));
+        columns.push((AGE_EXIT_COLUMN.to_string(), data.age_exit.view()));
+        columns.push((EVENT_COLUMN.to_string(), event.view()));
+        columns.push((WEIGHT_COLUMN.to_string(), data.sample_weight.view()));
+        let dataset = encoded_dataset(&columns);
+        fit_payload(formula.clone(), &dataset, fit_config.clone(), num_predictors)
+    };
+    let saved = fit_cause(&data.event_target)?;
+    let has_competing_event = data
+        .event_competing
+        .iter()
+        .zip(data.sample_weight.iter())
+        .any(|(&event, &weight)| event == 1 && weight > 0.0);
+    let competing = if has_competing_event {
+        // The target event's model stands on its own: without the competing one it still gives net
+        // risk, and prediction writes no absolute risk.
+        fit_cause(&data.event_competing)
+            .inspect_err(|error| {
+                log::warn!(
+                    "the competing event's fit was refused, so this model will predict net risk but not absolute risk: {error}"
+                );
+            })
+            .ok()
+    } else {
+        None
+    };
     Ok(TrainedModel {
         format_version: MODEL_BUNDLE_VERSION,
         config: config.clone(),
         saved,
+        competing,
     })
 }
 
@@ -811,13 +823,12 @@ mod tests {
                 age_entry: Array1::from_iter((0..n).map(|index| 20.0 + (index % 5) as f64)),
                 age_exit: Array1::from_iter((0..n).map(|index| 40.0 + (index % 13) as f64)),
                 event_target: Array1::from_iter((0..n).map(|index| u8::from(index % 3 != 0))),
-                event_competing: Array1::zeros(n),
+                // Every row the target event spares has the competing one.
+                event_competing: Array1::from_iter((0..n).map(|index| u8::from(index % 3 == 0))),
                 sample_weight: Array1::ones(n),
                 pgs: Array1::from_iter((0..n).map(|index| ((index * 7) % n) as f64 / 8.0 - 2.0)),
                 sex: Array1::from_iter((0..n).map(|index| (index % 2) as f64)),
                 pcs: Array2::zeros((n, 0)),
-                extra_static_covariates: Array2::zeros((n, 0)),
-                extra_static_names: Vec::new(),
             },
         }
     }
@@ -915,8 +926,6 @@ mod tests {
     #[test]
     fn survival_public_train_save_load_predict_preserves_time_and_latent_score() {
         init_engine_test_logging();
-        use crate::calibrate::model::SurvivalRiskType;
-
         let n = 32;
         let bundle = survival_bundle(n);
         let config = survival_config(None);
@@ -945,7 +954,7 @@ mod tests {
         assert_empirical_training_law(&model.saved, data.pgs.view());
         let before = model.predict_survival(
             data.age_entry.view(), data.age_exit.view(), data.pgs.view(), data.sex.view(),
-            data.pcs.view(), SurvivalRiskType::Net,
+            data.pcs.view(),
         ).expect("predict fitted survival model");
         assert!(before.conditional_risk.iter().all(|risk| risk.is_finite() && *risk >= 0.0 && *risk <= 1.0));
         let directory = tempfile::tempdir().expect("model directory");
@@ -954,7 +963,7 @@ mod tests {
         let loaded = TrainedModel::load(path.to_str().expect("path")).expect("load survival model");
         let after = loaded.predict_survival(
             data.age_entry.view(), data.age_exit.view(), data.pgs.view(), data.sex.view(),
-            data.pcs.view(), SurvivalRiskType::Net,
+            data.pcs.view(),
         ).expect("predict restored survival model");
         for (expected, actual) in before.cumulative_hazard_exit.iter().zip(after.cumulative_hazard_exit.iter()) {
             assert!((expected - actual).abs() < 1e-10 * (1.0 + expected.abs()));
@@ -963,10 +972,43 @@ mod tests {
         let one = loaded.predict_survival(
             data.age_entry.slice(s![17..18]), data.age_exit.slice(s![17..18]),
             data.pgs.slice(s![17..18]), data.sex.slice(s![17..18]), data.pcs.slice(s![17..18, ..]),
-            SurvivalRiskType::Net,
         ).expect("predict one survival row");
         assert!((one.cumulative_hazard_entry[0] - after.cumulative_hazard_entry[17]).abs() < 1e-10);
         assert!((one.cumulative_hazard_exit[0] - after.cumulative_hazard_exit[17]).abs() < 1e-10);
         assert!((one.conditional_risk[0] - after.conditional_risk[17]).abs() < 1e-10);
+
+        // The competing event's fit is saved with the target's, and lowers every risk.
+        let absolute = before.absolute_risk.expect("the competing event was fitted");
+        for (absolute, net) in absolute.iter().zip(before.conditional_risk.iter()) {
+            assert!(*absolute > 0.0 && absolute < net, "absolute {absolute}, net {net}");
+        }
+        let restored = after.absolute_risk.expect("the competing event's fit was restored");
+        for (expected, actual) in absolute.iter().zip(restored.iter()) {
+            assert!((expected - actual).abs() < 1e-10);
+        }
+        assert!((one.absolute_risk.expect("absolute risk")[0] - restored[17]).abs() < 1e-10);
+
+        // A version 3 bundle has no competing fit: it loads, and predicts net risk alone.
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read bundle")).expect("parse bundle");
+        json["format_version"] = 3.into();
+        json.as_object_mut().expect("a JSON object").remove("competing").expect("a competing fit");
+        std::fs::write(&path, json.to_string()).expect("write a version 3 bundle");
+        let version_3 = TrainedModel::load(path.to_str().expect("path")).expect("load version 3");
+        assert!(version_3.competing.is_none());
+
+        // With no competing event to fit, there is no absolute risk to report.
+        let mut alone = survival_bundle(n);
+        alone.data.event_competing.fill(0);
+        let model = train_survival_model(&alone, &config).expect("train without competing events");
+        assert!(model.competing.is_none());
+        let net = model.predict_survival(
+            data.age_entry.view(), data.age_exit.view(), data.pgs.view(), data.sex.view(),
+            data.pcs.view(),
+        ).expect("predict net risk");
+        for (expected, actual) in before.conditional_risk.iter().zip(net.conditional_risk.iter()) {
+            assert!((expected - actual).abs() < 1e-6, "{expected} vs {actual}");
+        }
+        assert!(net.absolute_risk.is_none());
     }
 }
