@@ -449,18 +449,19 @@ impl<'p> PartReader<'p> {
     }
 
     /// Reads the calls of a record at `pos`, which failed `filters`, for its `rows`, which were added
-    /// last, and gives what they lack. With `one_allele` the record names no ALT, and a copy of one is
-    /// a copy of any allele there is.
+    /// last, and gives what they lack. With `names_none` the record names no ALT, and a copy of one is
+    /// a copy of any allele there is, unless the pass is for calls alone.
     fn fill(
         &mut self,
         pos: u32,
         filters: &str,
         rows: usize,
         shape: Shape,
-        one_allele: bool,
+        names_none: bool,
         columns: &impl Columns,
     ) -> Result<Missing, String> {
         let Pass { people, hard, dosages, failed_missing, .. } = *self.pass;
+        let one_allele = names_none && !hard;
         let dropped = failed_missing && !filters.is_empty();
         let dosed = !dropped && !hard && columns.dosed();
         if dosed && !dosages {
@@ -469,7 +470,7 @@ impl<'p> PartReader<'p> {
         let calls = &mut self.part.calls;
         let mut missing = Missing { filters: filters.to_string(), ..Missing::default() };
         if !dropped {
-            missing.without_data = columns.without_data(people, if one_allele { DATA_FIELDS.len() } else { 1 })?;
+            missing.without_data = columns.without_data(people, if names_none { DATA_FIELDS.len() } else { 1 })?;
         }
         let without_data = missing.without_data.iter().map(|&person| person as usize);
         if dosed {
@@ -538,7 +539,8 @@ impl<'p> PartReader<'p> {
         let position: u32 = pos.parse().map_err(|_| format!("'{pos}' on {chrom} is not a position"))?;
         let wanted = self.meets(chrom, position, offset)?;
         let alts = text(alts)?;
-        let one_allele = !self.pass.hard && names_no_alternate(alts);
+        let names_none = names_no_alternate(alts);
+        let one_allele = names_none && !self.pass.hard;
         if !wanted && !one_allele {
             return Ok(());
         }
@@ -565,7 +567,7 @@ impl<'p> PartReader<'p> {
         let failed_filters = filters::failed(text(filter.unwrap_or(b"."))?);
         let rows = self.add(position, first, alts.filter(|_| !one_allele));
         let missing = self
-            .fill(position, failed_filters, rows, shape, one_allele, &columns)
+            .fill(position, failed_filters, rows, shape, names_none, &columns)
             .map_err(|problem| format!("{chrom}:{pos}: {problem}"))?;
         self.note(position, wanted, covers, missing);
         Ok(())
@@ -612,7 +614,8 @@ impl<'p> PartReader<'p> {
         let [_, first, alts @ ..] = &names[..] else {
             return Err(at_site(&"it has no REF"));
         };
-        let one_allele = !self.pass.hard && matches!(alts, [] | [_]) && names_no_alternate(alts.first().unwrap_or(&""));
+        let names_none = matches!(alts, [] | [_]) && names_no_alternate(alts.first().unwrap_or(&""));
+        let one_allele = names_none && !self.pass.hard;
         let covers = if one_allele { self.covers(pos, first, last)? } else { 0..0 };
         if !self.pass.calls || (!wanted && covers.is_empty()) {
             return Ok(());
@@ -633,7 +636,7 @@ impl<'p> PartReader<'p> {
         let shape = self.shape(alts.len());
         let rows = self.add(pos, first, alts.iter().copied().filter(|_| !one_allele));
         let missing = self
-            .fill(pos, &failed_filters.join(";"), rows, shape, one_allele, &columns)
+            .fill(pos, &failed_filters.join(";"), rows, shape, names_none, &columns)
             .map_err(|err| at_site(&err))?;
         self.note(pos, wanted, covers, missing);
         Ok(())
@@ -2074,6 +2077,7 @@ mod tests {
     fn a_reference_call_without_reads_is_missing() {
         let fields = "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
                       ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n\
+                      ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Fewest reads\">\n\
                       ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Likelihoods\">\n#CHROM";
         let header = header(&["1", "X"], 5).replace("#CHROM", fields);
         let (none, one, two) = (None, Some(1_000_000_000), Some(2_000_000_000));
@@ -2097,6 +2101,12 @@ mod tests {
                 "1\t500\t.\tA\tG\t.\t.\t.\tGT:GQ:DP:PL\t0/0:0:4:0,0,0\t0/0:0:0:0,0,0\t0/1:0:0:0,0,0\t0/0:9:12:0,9,90\t0/0:.:0",
                 vec![[zero, none, one, zero, none]],
                 None,
+            ),
+            // A gVCF's block has several depths. A copy of an ALT it does not name counts as a call alone.
+            (
+                "1\t600\t.\tA\t<NON_REF>\t.\t.\t.\tGT:DP:GQ:MIN_DP\t0/0:2:0:0\t0/0:9:30:7\t0/0:3:20:0\t0/0:5:0:4\t0/1:5:12:4",
+                vec![[none, zero, none, none, none]],
+                Some(vec![[none, zero, none, none, one]]),
             ),
             ("X\t3000000\t.\tA\tG\t.\t.\t.\tDP:GT\t0:0\t4:0\t0:1\t0:0/0\t3:0/1", vec![[none, zero, two, none, one]], None),
         ];
