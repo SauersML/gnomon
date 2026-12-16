@@ -130,8 +130,8 @@ pub fn detect_input_format(path: &Path) -> Option<InputFormat> {
     }
 
     // Check if it's a prefix pointing to a PLINK fileset, of either version.
-    if !path_str.ends_with(".vcf") && !path_str.ends_with(".vcf.gz") && !path_str.ends_with(".bcf")
-    {
+    let is_vcf = [".vcf", ".vcf.gz", ".vcf.bgz"].iter().any(|extension| path_str.ends_with(extension));
+    if !is_vcf && !path_str.ends_with(".bcf") {
         // Not `with_extension`: a prefix may carry dots of its own
         // (`acaf_threshold.chr22`), which that would truncate.
         let stem =
@@ -145,7 +145,7 @@ pub fn detect_input_format(path: &Path) -> Option<InputFormat> {
     }
 
     // Check for VCF format
-    if path_str.ends_with(".vcf") || path_str.ends_with(".vcf.gz") {
+    if is_vcf {
         return Some(InputFormat::Vcf);
     }
 
@@ -154,9 +154,17 @@ pub fn detect_input_format(path: &Path) -> Option<InputFormat> {
         return Some(InputFormat::Bcf);
     }
 
-    // Directory (could contain PLINK files)
+    // A directory holds PLINK filesets, or the VCF and BCF parts of one cohort.
     if path.is_dir() {
-        return Some(InputFormat::Plink);
+        let holds_filesets = fs::read_dir(path).ok()?.flatten().any(|entry| {
+            let entry = entry.path();
+            entry.extension().is_some_and(|extension| extension == "bed" || extension == "pgen")
+        });
+        return Some(if !holds_filesets && crate::files::list_variant_paths(path).is_ok() {
+            InputFormat::Vcf
+        } else {
+            InputFormat::Plink
+        });
     }
 
     None
