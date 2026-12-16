@@ -167,11 +167,6 @@ pub(crate) fn selected_key(bytes: &[&[u8]], sample: usize) -> u8 {
     key
 }
 
-#[inline(always)]
-pub(crate) fn missing_bits(key: u8) -> u8 {
-    key & !(key >> 1) & 0x55
-}
-
 /// `scores[sample] += tables[group][keys[group][sample]]` for every group in
 /// order, with `keys` group-major and `tables` padded by `table_columns`. Each
 /// row is loaded into register lanes and stored once instead of once per group;
@@ -353,13 +348,6 @@ mod tests {
             let mut table = vec![f64::NAN; TABLE_ROWS * columns];
             build_table(&calls, columns, &mut table);
             for key in 0..TABLE_ROWS {
-                let mut missing = 0;
-                for variant in 0..4 {
-                    if (key >> (2 * variant)) & 3 == 1 {
-                        missing |= 1 << (2 * variant);
-                    }
-                }
-                assert_eq!(missing_bits(key as u8), missing);
                 for column in 0..columns {
                     let expected: f64 = (0..4)
                         .map(|variant| {
