@@ -282,7 +282,8 @@ fn score_out_writes_only_under_the_prefix_directory() -> TestResult {
     let results = snapshot(&tmp.path().join("results"));
     for path in results.keys() {
         assert!(
-            path == Path::new("eur.sscore") || path.starts_with("gnomon_score_cache"),
+            [Path::new("eur.sscore"), Path::new("eur.matched.tsv")].contains(&path.as_path())
+                || path.starts_with("gnomon_score_cache"),
             "unexpected output {}",
             path.display()
         );

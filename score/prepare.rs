@@ -19,7 +19,7 @@ use crate::score::types::{
     PreparationResult, ScoreColumnIndex, ScoreInfo, chromosome_label, parse_chromosome_label,
 };
 use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
-use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
+use crate::score::unmatched::{Coverage, Unmatched, UnmatchedRows, alleles_seen, same_variant};
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -476,6 +476,7 @@ struct JoinOutputs<'a> {
     baseline_missing_sum_by_score: Vec<f64>,
     baseline_errors: Vec<f64>,
     counts: VariantCounts<'a>,
+    coverage: Coverage,
     final_complex_rules: Vec<GroupedComplexRule>,
     /// The entries of the row being reconciled, reused across loci.
     row_entries: Vec<(ScoreColumnIndex, SimpleScoreAssignment)>,
@@ -505,6 +506,7 @@ impl<'a> JoinOutputs<'a> {
             baseline_missing_sum_by_score,
             baseline_errors,
             counts: VariantCounts::new(num_scores, blocks)?,
+            coverage: Coverage::new(num_scores),
             final_complex_rules: Vec::new(),
             row_entries: Vec::new(),
             row_keys: blocks.map(|_| Vec::new()),
@@ -517,19 +519,13 @@ impl<'a> JoinOutputs<'a> {
         self.report = Some(UnmatchedRows::new());
     }
 
-    /// Records each weight of `records`, at positions no `.bim` row holds, as unscored.
-    fn report_absent(&mut self, records: &[KeyedScoreRecord]) {
-        let Some(report) = self.report.as_mut() else {
-            return;
-        };
+    /// Takes `records`, at positions no `.bim` row holds: none of their weights is scored.
+    fn add_absent(&mut self, records: &[KeyedScoreRecord]) {
         for record in records {
-            report.add(
-                record.score_column_index.0,
-                record.key,
-                (record.effect_allele.as_str(), record.other_allele.as_str()),
-                Unmatched::NoVariant,
-                0,
-            );
+            self.coverage.all[record.score_column_index.0].add(record.weight);
+            if let Some(report) = self.report.as_mut() {
+                report.add(record.score_column_index.0, record.key, record.alleles(), Unmatched::NoVariant, 0);
+            }
         }
     }
 
@@ -583,6 +579,9 @@ impl<'a> JoinOutputs<'a> {
     ) -> Result<(), PrepError> {
         let bim_group = &name_unseen_alleles(bim_group, score_group);
         self.report_locus(key, bim_group, score_group);
+        for score in score_group {
+            self.coverage.all[score.score_column_index.0].add(score.weight);
+        }
         let score_group = &resolve_effect_only_records(key, bim_group, score_group, effect_only_matches);
         self.reconcile_locus(key, bim_group, score_group)
     }
@@ -624,6 +623,7 @@ impl<'a> JoinOutputs<'a> {
                     assignment.missing_correction,
                 );
                 self.counts.add(score.score_column_index, block);
+                self.coverage.matched[score.score_column_index.0].add(score.weight);
             }
             return Ok(());
         }
@@ -645,6 +645,7 @@ impl<'a> JoinOutputs<'a> {
                 };
                 apply_simple_score_assignment(&mut assignment, score.weight, !effect_is_ref);
                 self.row_entries.push((score.score_column_index, assignment));
+                self.coverage.matched[score.score_column_index.0].add(score.weight);
             }
             if !self.row_entries.is_empty() {
                 // Duplicate score lines stay separate entries, each one parsed weight, so the
@@ -691,7 +692,10 @@ impl<'a> JoinOutputs<'a> {
                         site.unread_error(&chromosome, key.1, effect, other, ".bim rows")
                     )));
                 }
-                RowMatch::Scores(allele) => scored.push((allele, score)),
+                RowMatch::Scores(allele) => {
+                    self.coverage.matched[score.score_column_index.0].add(score.weight);
+                    scored.push((allele, score));
+                }
             }
         }
         if scored.is_empty() {
@@ -845,7 +849,7 @@ where
                 diagnostics.add_score_key(score_key);
                 diagnostics.total_score_records_processed += 1;
                 if let Some(Ok(record)) = score_iter.next() {
-                    outputs.report_absent(std::slice::from_ref(&record));
+                    outputs.add_absent(std::slice::from_ref(&record));
                 }
             }
             Ordering::Equal => {
@@ -863,21 +867,11 @@ where
             }
         }
     }
-    // Score rows past the last `.bim` row sit where no row does. Without a report, the reader
-    // walks them later only for the errors they raise.
-    while outputs.report.is_some() {
-        match score_iter.peek() {
-            Some(Ok(_)) => {
-                if let Some(Ok(record)) = score_iter.next() {
-                    outputs.report_absent(std::slice::from_ref(&record));
-                }
-            }
-            Some(Err(error)) if unkeyable_contig(error).is_some() => {
-                if let Some(Err(error)) = score_iter.next() {
-                    skip_unkeyable(error, "score", seen_invalid_score_chrs)?;
-                }
-            }
-            _ => break,
+    // Score rows past the last `.bim` row sit where no row does.
+    for result in score_iter.by_ref() {
+        match result {
+            Ok(record) => outputs.add_absent(std::slice::from_ref(&record)),
+            Err(error) => skip_unkeyable(error, "score", seen_invalid_score_chrs)?,
         }
     }
     for result in bim_iter.by_ref() {
@@ -943,7 +937,7 @@ fn join_sorted_slices(
         group.extend_from_slice(end);
     }
     s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches)?;
-    outputs.report_absent(&scores[s..]);
+    outputs.add_absent(&scores[s..]);
     Ok(())
 }
 
@@ -963,7 +957,7 @@ fn join_sorted_rows(
             Ordering::Less => b += leading_count(&bim[b..], |row| row.key < score_key),
             Ordering::Greater => {
                 let absent = leading_count(&scores[s..], |record| record.key < bim_key);
-                outputs.report_absent(&scores[s..s + absent]);
+                outputs.add_absent(&scores[s..s + absent]);
                 s += absent;
             }
             Ordering::Equal => {
@@ -1595,14 +1589,6 @@ fn prepare_for_computation_with_retry(
             // Rows were emitted in key order; readers visit them in file order.
             outputs.sort_rows_by_bim_index()?;
         }
-        // A score row the join peeked at but never took can still be one that fails
-        // the run; finish() below reads the rows beyond it the same way.
-        if let Some(Err(_)) = score_iter.peek()
-            && let Some(Err(error)) = score_iter.next()
-            && unkeyable_contig(&error).is_none()
-        {
-            return Err(error);
-        }
     }
     let JoinOutputs {
         required_bim_indices,
@@ -1611,6 +1597,7 @@ fn prepare_for_computation_with_retry(
         mut baseline_missing_sum_by_score,
         baseline_errors,
         counts,
+        mut coverage,
         final_complex_rules,
         row_keys,
         report,
@@ -1619,6 +1606,9 @@ fn prepare_for_computation_with_retry(
 
     let region_filter_hits = score_iterator.take_region_filter_hits();
     let mut rejected_score_rows = score_iterator.finish()?;
+    for &(score, weight) in &rejected_score_rows.weights {
+        coverage.all[score].add(weight);
+    }
     if let (Some(filters), Some(hit_flags)) = (region_filters.as_ref(), region_filter_hits.as_ref())
     {
         for (idx, region_opt) in filters.iter().enumerate() {
@@ -1763,6 +1753,7 @@ fn prepare_for_computation_with_retry(
         complex: final_complex_rules,
         names: score_names,
         counts: counts.columns,
+        coverage,
         flags: required_is_complex,
         total_variants: total_variants_in_bim,
         starts: bim_boundaries
@@ -1888,7 +1879,7 @@ fn assemble_preparation(
         )
     };
 
-    Ok(PreparationResult::new(
+    let mut prep = PreparationResult::new(
         exact,
         plan.columns,
         plan.offsets,
@@ -1910,7 +1901,9 @@ fn assemble_preparation(
         spool_dense_map,
         spool_bytes_per_variant,
         pipeline_kind,
-    ))
+    );
+    prep.coverage = plan.coverage;
+    Ok(prep)
 }
 
 // ========================================================================================
@@ -3310,6 +3303,8 @@ fn unusable_weight_error(text: &str, line_number: u64, path: &Path, problem: &st
 #[derive(Debug, Default)]
 struct RejectedScoreRows {
     unknown_other_allele: u64,
+    /// Each weight of these rows, with its score.
+    weights: Vec<(usize, f64)>,
     /// The earliest rows of each file, as (file, physical line).
     examples: Vec<(PathBuf, u64)>,
 }
@@ -3317,8 +3312,23 @@ struct RejectedScoreRows {
 impl RejectedScoreRows {
     const EXAMPLES: usize = 5;
 
-    fn record(&mut self, path: &Path, line: u64) {
+    /// Takes the row at `line` of `path`, whose weight fields are `weights`. One that is no number
+    /// counts as zero.
+    fn record<'w>(
+        &mut self,
+        path: &Path,
+        line: u64,
+        weights: impl Iterator<Item = &'w str>,
+        columns: &[ScoreColumnIndex],
+    ) {
         self.unknown_other_allele += 1;
+        self.weights.extend(
+            columns
+                .iter()
+                .zip(weights)
+                .filter(|(_, weight)| !weight.trim().is_empty())
+                .map(|(column, weight)| (column.0, parse_weight(weight.trim()).unwrap_or(0.0))),
+        );
         if self
             .examples
             .iter()
@@ -3332,6 +3342,7 @@ impl RejectedScoreRows {
 
     fn absorb(&mut self, other: RejectedScoreRows) {
         self.unknown_other_allele += other.unknown_other_allele;
+        self.weights.extend(other.weights);
         self.examples.extend(other.examples);
     }
 
@@ -3910,7 +3921,7 @@ impl KWayMergeIterator {
             if other_allele == "N" {
                 // No .bim record pairs with an unknown other allele. The row is
                 // skipped on its own and reported; the rest of the file still counts.
-                stream.rejected.record(&stream.path, line_number);
+                stream.rejected.record(&stream.path, line_number, parts.clone(), column_map);
                 if let Some(drops) = unmatched_drops.as_deref_mut() {
                     let mut key_parts = variant_id.splitn(2, ':');
                     if let Ok(key) = parse_key(key_parts.next().unwrap_or(""), key_parts.next().unwrap_or("")) {
@@ -4104,17 +4115,11 @@ impl ScoreRows {
         }
     }
 
-    /// Reads whatever the merge-join left unread, so a row that fails the run fails
-    /// it wherever it sits, and returns every rejected row for the report. The
-    /// malformed-line count keeps its meaning: lines the join read.
+    /// Reads the rows left, so a row that fails the run fails it wherever it sits, and returns
+    /// every rejected row for the report.
     fn finish(&mut self) -> Result<RejectedScoreRows, PrepError> {
         match self {
             Self::Streamed(merge) => {
-                let malformed: Vec<usize> = merge
-                    .streams
-                    .iter()
-                    .map(|s| s.malformed_lines_count)
-                    .collect();
                 while let Some(item) = merge.next() {
                     if let Err(error) = item
                         && unkeyable_contig(&error).is_none()
@@ -4123,8 +4128,7 @@ impl ScoreRows {
                     }
                 }
                 let mut rejected = RejectedScoreRows::default();
-                for (stream, count) in merge.streams.iter_mut().zip(malformed) {
-                    stream.malformed_lines_count = count;
+                for stream in &mut merge.streams {
                     rejected.absorb(std::mem::take(&mut stream.rejected));
                 }
                 Ok(rejected)

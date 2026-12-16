@@ -8,7 +8,7 @@ use crate::score::site::{
     RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
 use crate::score::types::{GenomicRegion, parse_chromosome_label};
-use crate::score::unmatched::{Line, Unmatched, alleles_seen, same_variant, write_report};
+use crate::score::unmatched::{Coverage, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
 use crate::shared::files::open_variant_source;
 use ahash::{AHashMap, AHashSet};
 use flate2::read::MultiGzDecoder;
@@ -48,6 +48,8 @@ pub struct NativeVcfScoreResult {
     pub score_variant_counts: Vec<u32>,
     pub missing_counts: Vec<u32>,
     pub matched_variants: usize,
+    /// How many rows of each score the genotypes hold.
+    pub coverage: Coverage,
     /// Each person's exact sum of each score, at `10^places` of that score.
     cells: Vec<i128>,
     places: Vec<u32>,
@@ -152,6 +154,8 @@ struct ScoreRules {
     most_runs: usize,
     most_per_score: usize,
     most_weights: usize,
+    /// All the rows of each score within its region.
+    score_rows: Vec<Rows>,
     /// With `--unmatched-report`, the weights the rules leave out as they load; `None` without it.
     unmatched: Option<Vec<LoadDrop>>,
 }
@@ -199,6 +203,7 @@ struct ScoreRulesBuilder {
     rows: Vec<(VariantKey, ScoreRule, (usize, usize))>,
     alleles: String,
     applications: Vec<ScoreApplication>,
+    score_rows: Vec<Rows>,
     unmatched: Option<Vec<LoadDrop>>,
 }
 
@@ -325,6 +330,7 @@ impl ScoreRulesBuilder {
             most_runs,
             most_per_score,
             most_weights,
+            score_rows: self.score_rows,
             unmatched,
         }
     }
@@ -475,7 +481,7 @@ impl<'a> RecordAccumulator<'a> {
     /// What an accumulator for `people` and `scores` over `rules_by_key` allocates besides the
     /// records it takes: each person-score's i128 cell, i64 lane and u32 missing count (the lanes
     /// are freed before [`ScoreTotals::finish`] puts the missing counts in person order); each
-    /// score's headroom, matched count, weight and dosage places and output places, and the scores
+    /// score's headroom, rows, matched count, weight and dosage places and output places, and the scores
     /// an allele grows or flushes; each rule's decision; each range of people's wide cell parts
     /// and, as it adds, a cursor a run and one score's weights of an allele; the same once more to
     /// take alleles; the smallest buffers of its queues; and the one column a position builds at a
@@ -496,6 +502,8 @@ impl<'a> RecordAccumulator<'a> {
             cells.saturating_mul(std::mem::size_of::<i64>()),
             cells.saturating_mul(std::mem::size_of::<u32>()),
             scores * std::mem::size_of::<u128>(),
+            scores * std::mem::size_of::<Rows>(),
+            scores * std::mem::size_of::<Rows>(),
             scores * std::mem::size_of::<u32>(),
             scores * std::mem::size_of::<i32>(),
             scores * std::mem::size_of::<u8>(),
@@ -553,6 +561,7 @@ fn native_result(
         cells,
         missing_counts,
         score_variant_counts,
+        coverage,
         weight_places,
         dosage_places,
         spills,
@@ -573,6 +582,7 @@ fn native_result(
         score_variant_counts,
         missing_counts,
         matched_variants,
+        coverage,
         cells,
         places: weight_places
             .iter()
@@ -1225,6 +1235,7 @@ struct ScoreTotals {
     headroom: Vec<u128>,
     missing_counts: Vec<u32>,
     score_variant_counts: Vec<u32>,
+    coverage: Coverage,
     weight_places: Vec<i32>,
     dosage_places: Vec<u8>,
     /// People per range when the cells are split across the rayon pool.
@@ -1569,6 +1580,10 @@ impl ScoreTotals {
             headroom: vec![0u128; num_scores],
             missing_counts: vec![0u32; num_people * num_scores],
             score_variant_counts: vec![0u32; num_scores],
+            coverage: Coverage {
+                all: rules_by_key.score_rows.clone(),
+                matched: vec![Rows::default(); num_scores],
+            },
             weight_places,
             dosage_places: vec![0u8; num_scores],
             range_people,
@@ -2205,6 +2220,10 @@ impl PendingPosition {
                 return Err(format!(
                     "A record at {chromosome}:{position} lists the ALT {alternate} of REF {reference} twice, so the copies of {alternate} that a score row there needs are unknown. List each ALT of a record once."
                 ));
+            }
+            for weight in rules_by_key.merged(run.0) {
+                let value = weight.digits as f64 * 10f64.powi(weight.exponent);
+                totals.coverage.matched[weight.score_index].add(value);
             }
             named.push((allele.variant(), run));
         }
@@ -3145,10 +3164,11 @@ fn load_score_rules(
         .enumerate()
         .map(|(idx, name)| (name.clone(), idx))
         .collect();
-    let mut rules = ScoreRulesBuilder::default();
-    if unmatched {
-        rules.unmatched = Some(Vec::new());
-    }
+    let mut rules = ScoreRulesBuilder {
+        score_rows: vec![Rows::default(); score_names.len()],
+        unmatched: unmatched.then(Vec::new),
+        ..ScoreRulesBuilder::default()
+    };
     let mut skipped_contigs = SkippedContigs::default();
     let mut rejected = RejectedRows::default();
 
@@ -3204,23 +3224,21 @@ fn load_score_rules(
             }
             if other_allele == "N" {
                 rejected.unknown_other_allele(path, line_number);
-                if rules.unmatched.is_some() {
-                    let mut key_parts = variant_id.splitn(2, ':');
-                    let chromosome = parse_chromosome_label(key_parts.next().unwrap_or_default());
-                    let position = key_parts.next().unwrap_or_default().trim().parse::<u32>();
-                    if let (Ok(chromosome), Ok(position)) = (chromosome, position) {
-                        for (column, weight_text) in fields.enumerate() {
-                            if let (false, Some(Some(score_index))) =
-                                (weight_text.trim().is_empty(), score_indices.get(column).copied())
-                            {
-                                rules.push_drop(
-                                    (chromosome, position),
-                                    (effect_allele, other_allele),
-                                    score_index,
-                                    Unmatched::NoOtherAllele,
-                                );
-                            }
-                        }
+                let mut key_parts = variant_id.splitn(2, ':');
+                let chromosome = parse_chromosome_label(key_parts.next().unwrap_or_default());
+                let position = key_parts.next().unwrap_or_default().trim().parse::<u32>();
+                let key = chromosome.ok().zip(position.ok());
+                for (weight_text, score_index) in fields.zip(&score_indices) {
+                    let (weight_text, Some(score_index)) = (weight_text.trim(), *score_index) else {
+                        continue;
+                    };
+                    if weight_text.is_empty() {
+                        continue;
+                    }
+                    let weight = weight_text.parse().ok().filter(|weight: &f64| weight.is_finite());
+                    rules.score_rows[score_index].add(weight.unwrap_or(0.0));
+                    if let Some(key) = key {
+                        rules.push_drop(key, (effect_allele, other_allele), score_index, Unmatched::NoOtherAllele);
                     }
                 }
                 line.clear();
@@ -3274,6 +3292,7 @@ fn load_score_rules(
                     continue;
                 }
 
+                rules.score_rows[score_index].add(weight);
                 let (digits, exponent) = shortest_decimal_hinted(weight, &mut places_hint);
                 rules.push_application(ScoreApplication {
                     score_index,
@@ -6577,6 +6596,7 @@ mod tests {
             expected.matched_variants, actual.matched_variants,
             "{context}"
         );
+        assert_eq!(expected.coverage, actual.coverage, "{context}");
         let bits = |values: &[f64]| {
             values
                 .iter()

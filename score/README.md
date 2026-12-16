@@ -43,7 +43,8 @@ awk '{print $2}' arrays.fam | head -n 256 > keep.txt
 By default the results land beside the genotypes as `<genotypes>_<score stem>.sscore`
 (`arrays_score.sscore` for the first run above), or in the working directory for
 `gs://` and `https://` inputs. The converted and sorted score-file caches land beside
-the score file. gnomon refuses to overwrite an existing `.sscore`.
+the score file. gnomon refuses to overwrite an existing `.sscore`. Beside it, under the
+same name, goes `.matched.tsv` (see [Matched score rows](#matched-score-rows)).
 
 `--out PREFIX` writes the results to `PREFIX.sscore` instead. Everything else the run
 keeps goes under PREFIX's directory: downloaded PGS Catalog files and the score-file
@@ -131,6 +132,21 @@ routed to its score's column and to its `(score, block)` column, and the multi-s
 engine computes every partial with the arithmetic it uses for the unsplit score. The
 cost is `people x scores x (blocks + 2)` accumulator cells; more than 500 blocks
 needs `--blocks-max <n>` to proceed. Without `--blocks` nothing changes.
+
+#### Matched score rows
+
+A row of a score matches when the genotypes hold its alleles at its position. A row that does
+not match adds nothing to the score and is not in `_MISSING_PCT`, which is about the people's
+calls at the variants found. So every run writes `<results>.matched.tsv`:
+
+```
+#score	rows_matched	rows_unmatched	unmatched_weight_share
+S1	812	188	0.123400
+```
+
+The share is that of the score's total absolute weight. The run also prints it for the five
+scores that lose most. Rows outside a score's region are in neither count, nor are the rows
+that the normalization drops with a warning.
 
 #### Unmatched score rows
 

@@ -453,7 +453,7 @@ fn parse_line(
         _ => return Ok(LineOutcome::Malformed),
     };
     if other_allele == "N" {
-        rejected.record(path, line_number);
+        rejected.record(path, line_number, parts, column_map);
         return Ok(LineOutcome::Ignored);
     }
     let mut key_parts = variant_id.splitn(2, ':');
@@ -534,8 +534,8 @@ mod tests {
                 rows.examples.sort();
                 rows.examples.truncate(RejectedScoreRows::EXAMPLES);
                 format!(
-                    "rejected {} other alleles, examples {:?}",
-                    rows.unknown_other_allele, rows.examples
+                    "rejected {} other alleles, weights {:?}, examples {:?}",
+                    rows.unknown_other_allele, rows.weights, rows.examples
                 )
             }
             Err(e) => format!("error {e}"),

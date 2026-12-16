@@ -998,6 +998,26 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
             let reported = lines.lines().filter(|line| line.starts_with(&format!("{name}\t"))).count();
             assert_eq!(rows, counted + reported, "{input} {name}: {rows} rows, {counted} variants, {reported} lines");
         }
+        // Rows naming one variant all match it. S1's six rows weigh 8.5, and G/A and A/. match with
+        // 2.5; S2's five weigh 9, and three match with 6. A run without the report counts alike.
+        let output = Command::new(SCORE_BIN)
+            .current_dir(dir.path())
+            .env("GNOMON_CACHE_DIR", dir.path().join("cache"))
+            .arg("--out")
+            .arg(dir.path().join("plain").join(input.replace('.', "_")))
+            .arg(&score)
+            .arg(dir.path().join(input))
+            .output()?;
+        assert_success(&output);
+        for out in [dir.path().to_path_buf(), dir.path().join("plain")] {
+            assert_eq!(
+                fs::read_to_string(out.join(format!("{}.matched.tsv", input.replace('.', "_"))))?,
+                "#score\trows_matched\trows_unmatched\tunmatched_weight_share\n\
+                 S1\t2\t4\t0.705882\nS2\t3\t2\t0.333333\n",
+                "{input}, {}",
+                out.display()
+            );
+        }
     }
 
     // With S2 restricted to 1:100-250, its 1:300 row is outside the region instead.

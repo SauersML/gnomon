@@ -490,6 +490,7 @@ pub(super) fn expand_plan(
         complex,
         names: partition.column_names(&plan.names),
         counts: plan.counts,
+        coverage: plan.coverage,
         flags: plan.flags,
         starts: plan.starts,
         total_variants: plan.total_variants,
@@ -500,6 +501,7 @@ pub(super) fn expand_plan(
 mod tests {
     use super::*;
     use crate::score::types::{BimRowIndex, ScoreColumnIndex};
+    use crate::score::unmatched::Coverage;
 
     fn bed(text: &str) -> BlockPartition {
         BlockPartition::from_bed_text(text).expect("valid BED")
@@ -650,6 +652,7 @@ mod tests {
             names: vec!["A".to_string(), "B".to_string()],
             // Per score: total, b0000, b0001, b0002, as the join counts them.
             counts: vec![2, 0, 1, 1, 2, 1, 1, 0],
+            coverage: Coverage::new(2),
             flags: vec![0, 1, 0],
             starts: vec![0],
             total_variants: 3,
