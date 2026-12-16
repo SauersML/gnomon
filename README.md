@@ -52,68 +52,15 @@ A fast-forward pull refuses rather than discards when you have local commits or
 uncommitted edits. Resolve those yourself, so that no update throws away work
 you have not pushed.
 
-```
-# Compute a polygenic score
-./target/release/gnomon score PGS003725 path/to/genotypes
-```
+## Commands
 
 ```
-# Fit a PCA model
-./target/release/gnomon fit path/to/genotypes --components 10
-```
-
-```
-# Fit a PCA model using common variants only
-./target/release/gnomon fit path/to/genotypes --components 10 --maf 0.01
-```
-
-For array-scale biobank data, sample and marker missingness can be screened in
-the fit itself without writing an intermediate PLINK fileset:
-
-```
-./target/release/gnomon fit path/to/aou-array.bed --components 20 \
-  --mind 0.05 --geno 0.05 --maf 0.01 --threads 4 --out results/aou
-```
-
-The QC order matches PLINK: `--list`/`--markers`, then `--keep`, `--mind`,
-`--geno`, and `--maf`. Thresholds are inclusive, so a sample or variant exactly
-at its requested maximum missingness is retained. PCA frequencies, LD weights,
-loadings, scores, and sample manifests are all computed from the final retained
-sample set.
-
-`--out PREFIX` writes the complete artifact set under that prefix (for example,
-`results/aou.hwe.json` and `results/aou.hwe_scores.bin`) without touching the
-genotype directory. This makes simultaneous ancestry-specific fits safe and
-removes the need to stage or symlink PLINK files. Without `--out`, artifacts
-remain beside the input for quick interactive runs.
-
-`--ld` is safe by default on biobank arrays: when no expert overrides are
-provided it uses a 500 kbp physical window and, on a PLINK or PGEN source, an
-evenly spaced 100,000-marker budget. This matters because a full 1.2M-marker
-array with 500 kbp local solves can take days. A streamed VCF or BCF cannot be
-thinned before it is read, so there the fit keeps every variant it streams, or
-every `--list` variant it matches; pass a shorter `--list` to fit on fewer.
-Pass `--markers`, `--bp-window`, or `--sites-window` explicitly to override the
-production defaults.
-
-`--threads N` configures both the fit-local and process-wide Rayon pools before
-any fit work starts, so library kernels cannot silently escape the requested
-worker ceiling. Scheduler CPU affinity remains an additional deployment guard,
-not a requirement for correct CLI behavior.
-
-```
-# Infer sample sex
-./target/release/gnomon sex path/to/genotypes
-```
-
-```
-# Train a calibration model
-./target/release/gnomon train training_data.tsv --num-pcs 6
-```
-
-```
-# Apply calibration to new samples
-./target/release/gnomon infer test_data.tsv --model model.json
+gnomon score PGS003725 path/to/genotypes              # polygenic scores
+gnomon fit path/to/genotypes --components 10          # a PCA model
+gnomon project path/to/genotypes                      # samples on that model
+gnomon sex path/to/genotypes                          # each sample's sex
+gnomon train training_data.tsv --num-pcs 6            # a calibration model
+gnomon infer test_data.tsv --model model.json         # calibrated predictions
 ```
 
 Every command that writes files takes `--out PREFIX`, which leaves the input directory

@@ -19,7 +19,7 @@ recomputing cohort-specific statistics.
 ## CLI entry points
 | Command | Purpose | Required input | Primary outputs |
 | --- | --- | --- | --- |
-| `gnomon fit --components <N> [--threads N] [--allow-unconverged] [--maf MAF] [--geno RATE] [--list PATH] [--keep PATH] [--ld] <GENOTYPE_PATH>` | Train a Hardy–Weinberg PCA model | Genotype source (PLINK trio or VCF/BCF files, local or remote) | `hwe.json`, `samples.tsv`, `hwe_summary.tsv`, `hwe_scores.bin` plus `hwe_scores.metadata.json` |
+| `gnomon fit --components <N> [--threads N] [--allow-unconverged] [--maf MAF] [--geno RATE] [--mind RATE] [--list PATH] [--keep PATH] [--ld] [--out PREFIX] <GENOTYPE_PATH>` | Train a Hardy–Weinberg PCA model | Genotype source (PLINK trio or VCF/BCF files, local or remote) | `hwe.json`, `samples.tsv`, `hwe_summary.tsv`, `hwe_scores.bin` plus `hwe_scores.metadata.json` |
 | `gnomon project <GENOTYPE_PATH>` | Project samples with an existing `hwe.json` located next to the genotype data | Matching genotype source aligned to the model's variant set | `projection_scores.bin` plus `projection_scores.metadata.json` |
 
 Both commands print sample and variant counts, resolved source paths, and
@@ -95,6 +95,11 @@ Optional arguments:
   QC does not add another genome traversal. Like MAF, call rate is computed
   after `--list`, `--markers`, and `--keep`, and the exact retained marker list
   defines subsequent LD windows and PCA passes.
+* `--mind <RATE>` – Retain only samples whose missing-call fraction is at most
+  `RATE`. The screens run in PLINK's order: `--list` and `--markers`, `--keep`,
+  `--mind`, `--geno`, `--maf`. Their thresholds are inclusive.
+* `--out <PREFIX>` – Write `PREFIX.hwe.json` and the other artifacts there
+  instead of beside the genotypes, so that several fits can share one input.
 * `--allow-unconverged` – Emit the solver's best available model when it stops
   without converging: at its bounded pass budget, or sooner once its measured
   progress shows the requested boundary cannot resolve before that budget (see
