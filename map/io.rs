@@ -7046,6 +7046,46 @@ mod tests {
 
         assert_eq!(bytes, expected);
     }
+
+    /// A folder with a part that is cut between two blocks is refused by that part's name,
+    /// wherever it stands: by the source, and by the dataset that a fit, a projection and the
+    /// sex check open.
+    #[test]
+    fn a_folder_with_a_part_cut_between_two_blocks_is_refused() {
+        use crate::map::io::VcfLikeDataset;
+
+        let dir = tempdir().unwrap();
+        let names = ["chr1.vcf.gz", "chr2.vcf.gz", "chr3.vcf.gz"];
+        let mut parts = Vec::new();
+        for (chromosome, name) in (1..).zip(names) {
+            let text = format!(
+                "##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+                 {chromosome}\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
+            );
+            let mut whole = Vec::new();
+            noodles_bgzf::io::Writer::new(&mut whole).write_all(text.as_bytes()).unwrap();
+            let path = dir.path().join(name);
+            std::fs::write(&path, &whole).unwrap();
+            parts.push((path, whole));
+        }
+        open_variant_source(dir.path()).unwrap();
+        VcfLikeDataset::open(dir.path()).unwrap();
+        for ((path, whole), name) in parts.iter().zip(names) {
+            let last = whole.len() - crate::files::BGZF_EOF_BLOCK.len();
+            // Between two blocks, and where the header of the next one is not whole.
+            for cut in [last, last + 1, last + 17] {
+                std::fs::write(path, &whole[..cut]).unwrap();
+                let expected = format!("{name}' is truncated");
+                let source = open_variant_source(dir.path()).err().unwrap().to_string();
+                assert!(source.contains(&expected), "{cut}: {source}");
+                let dataset = VcfLikeDataset::open(dir.path()).err().unwrap().to_string();
+                assert!(dataset.contains(&expected), "{cut}: {dataset}");
+            }
+            std::fs::write(path, whole).unwrap();
+        }
+    }
+
     #[test]
     fn test_allele_aware_projection_logic() {
         use crate::map::fit::VariantBlockSource;
