@@ -74,6 +74,7 @@ OLD_OUTPUTS = {}
 # Largest difference from the old version that is not a change, relative to the largest magnitude in the column.
 TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
              "predictions": 1e-4}
+PERCENT_TOLERANCE = 2e-7  # of a percentage, which is worked out and printed in single precision
 ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file or another number of threads
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
@@ -84,7 +85,7 @@ PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's P
 
 
 class Case(object):
-    def __init__(self, name, size, steps, then=(), extra=None, plink2=None, refuses=False, like=None, threads=None,
+    def __init__(self, name, size, steps, then=(), extra=None, plink2=None, refuses=None, like=None, threads=None,
                  truth=None, says=(), limits=(None, 0), files=()):
         self.name, self.size, self.steps = name, size, steps  # steps: (command, values, flags); the last is timed
         self.then = list(then)        # steps after the timed one, to turn what it wrote into something to compare
@@ -97,7 +98,7 @@ class Case(object):
         self.truth = {"scores": truth} if isinstance(truth, str) else truth or {}
         self.says = says              # phrases the program must tell the user
         self.limits = limits          # seconds and GB, for a case that is known to run away
-        self.refuses = refuses        # the input is contradictory: a score for it would be made up
+        self.refuses = refuses        # what the error must say, when a result would be made up
 
 
 def cases():
@@ -119,10 +120,12 @@ def cases():
         other = "joined.vcf" if geno == "split.bed" else "split.bed"
         for name, flags in [("catalog", ""), ("catalog-keep-sums", "--keep half.txt --emit-components")]:
             add("score/%s/%s" % (geno, name), "small", score(geno, "catalog", flags), like=score(other, "catalog", flags))
-        add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"})
+        add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"},
+            refuses="not position-sorted" if geno == "shuffled.bed" else None)
     add("score/dosage.vcf/clean", "small", score("dosage.vcf", "clean.tsv"),
         plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
-    add("score/known.bed", "small", score("known.bed", "known"), truth="known.expected", says=["calls they need disagree"])
+    add("score/known.bed", "small", score("known.bed", "known_scores"), truth="known.expected", says=["calls they need disagree"])
+    add("score/folder.bed", "small", score("folder.bed", "known_scores"), truth="known.expected")  # beside folder/, with other calls
     for geno in ["haploid.vcf", "haploid.bed", "haploid_ds.vcf", "haploid_ds_only.vcf"]:
         add("score/" + geno, "small", score(geno, "haploid.tsv"), truth=stem(geno) + ".expected",
             says=["GT"] if "only" in geno else [])
@@ -145,9 +148,10 @@ def cases():
         plink2=(joined, "clean.tsv", "", PLINK2_TOLERANCE))
     add("score/conflict.bed/clean", "small", score("conflict.bed", "clean.tsv"), truth="conflict.expected", says=["disagree"])
     for geno in ["split.bed", "joined.vcf"]:
-        for table in ["dominance", "compound"]:
-            add("score/%s/%s" % (geno, table), "small", score(geno, table + ".txt"), truth=table + ".expected")
-        add("score/%s/other-build" % geno, "small", score(geno, "other_build.txt"), refuses=True)
+        for table, why in [("dominance", "is_recessive"), ("compound", "--leave-out-joint-rows"), ("other_build", "is on GRCh37, but")]:
+            add("score/%s/%s" % (geno, table), "small", score(geno, table + ".txt"), refuses=why)
+        add("score/%s/without-joint-rows" % geno, "small", score(geno, "compound.txt", "--leave-out-joint-rows"),
+            truth="compound.expected")
         add("score/%s/x" % geno, "small", score(geno, "x.tsv"), plink2=(joined, "x.tsv", "", PLINK2_TOLERANCE),
             truth="x.expected")
     for geno, size in [("people256.bed", "small"), ("people256.pgen", "small"), ("phased.vcf", "small"), ("phased.pgen", "small"),
@@ -156,12 +160,12 @@ def cases():
     add("score/fixed.pgen", "small", score("fixed.pgen", "people256.tsv"), truth="people256.expected")  # of fixed width
     for table in ["few", "clean"]:  # beside a .tbi, so only some of the file need be read
         add("score/indexed.vcf.gz/" + table, "small", score("indexed.vcf.gz", table + ".tsv"), truth=table + ".expected")
-    add("score/insertions.bed", "small", score("insertions.bed", "insertions.tsv"), limits=(30, 8))
+    add("score/insertions.bed", "small", score("insertions.bed", "insertions.tsv"), truth="insertions.expected", limits=(30, 8))
     add("score/split.bed/unmatched", "small", score("split.bed", "catalog", "--unmatched-report unmatched.tsv"),
         extra={"unmatched": "unmatched.tsv"}, like=score("split.bed", "catalog"))
     for blocks in ["chrom", "blocks.bed"]:
         add("score/split.bed/blocks-" + blocks, "small", score("split.bed", "catalog", "--blocks " + blocks),
-            extra={"blocks": "out.sscore.blocks.tsv"}, like=score("split.bed", "catalog"))
+            extra={"blocks": "out.blocks.tsv"}, like=score("split.bed", "catalog"))
 
     fit = lambda geno, flags="": ("fit", {"geno": geno}, "--components 4 " + flags)
     for geno in ["split.bed", "joined.pgen", "joined.vcf", "joined_bgz.vcf.gz", "joined.bcf", "vcfs"]:
@@ -171,8 +175,9 @@ def cases():
         add("fit/%s" % geno, "small", [fit(geno, listed)], like=[fit(other, listed)],
             plink2=(joined, None, "--extract sites.ids", PCA_TOLERANCE))
         add("project/%s" % geno, "small", projected(geno), like=projected(other))
-        add("all/%s" % geno, "small", projected(geno)[:1] + [("all", {"geno": geno, "score": "clean.tsv"}, "")],
-            like=projected(geno), truth={"scores": "clean.expected", "sex": "sex.txt"})
+        if geno != "vcfs":  # score reads one VCF, not a folder of them
+            add("all/%s" % geno, "small", projected(geno)[:1] + [("all", {"geno": geno, "score": "clean.tsv"}, "")],
+                like=projected(geno), truth={"scores": "clean.expected", "sex": "sex.txt"})
     add("fit/split.bed/one-thread", "small", [fit("split.bed")], like=[fit("split.bed")], threads=1)
     for name, flags in [("screens", "--maf 0.05 --geno 0.05 --mind 0.2"), ("all-sites", ""),
                         ("ld", "--ld"), ("ld-sites", "--ld --sites_window 21"), ("markers", "--markers 2000"),
@@ -377,7 +382,7 @@ def link_tree(source, target, words=None):
     those of a command line, only the files it names."""
     os.makedirs(target, exist_ok=True)
     for name in os.listdir(source):
-        if words is not None and not any(name == w or name.startswith(stem(w) + ".") for w in words):
+        if words is not None and not any(name == stem(w) or name.startswith(stem(w) + ".") for w in words):
             continue
         a, b = os.path.join(source, name), os.path.join(target, name)
         if os.path.isdir(a):
@@ -408,7 +413,9 @@ def argv(which, step):
 def expected_outputs(which, case):
     command, values, _ = (case.then or case.steps)[-1]
     paths = which == "old" and OLD_OUTPUTS.get(command) or OUTPUTS[command]
-    found = {k: v.format(stem=stem(values.get("geno", ""))) for k, v in paths.items()}
+    geno = values.get("geno", "")
+    # Beside a file its name comes first; the results of a folder go into it.
+    found = {k: v.format(stem=stem(geno)) if "." in geno else v.replace("{stem}.", geno + "/") for k, v in paths.items()}
     found.update(case.extra)
     return found
 
@@ -550,8 +557,8 @@ def compare_truth(sscore, expected):
         if set(columns) != set(ours[person]):
             return 1.0, "other columns than expected: " + " ".join(ours[person])
         for name, value in columns.items():
-            if ours[person][name] != value:
-                gap = abs(ours[person][name] - value) / (abs(value) or 1.0)
+            gap = abs(ours[person][name] - value) / (abs(value) or 1.0)
+            if gap > (PERCENT_TOLERANCE if name.endswith("_PCT") else 0.0):
                 if gap >= worst:
                     worst, wrong = gap, "%s of %s is %r, not %r" % (name, person, ours[person][name], value)
     return worst, wrong
@@ -755,7 +762,7 @@ def unsaid(case, place):
     """The phrases of case.says that the program did not print."""
     with open(os.path.join(place, ".log"), errors="replace") as log:
         text = log.read()
-    return [phrase for phrase in case.says if phrase not in text]
+    return [phrase for phrase in list(case.says) + [case.refuses or ""] if phrase not in text]
 
 
 def one_case(session, case, programs):
@@ -799,7 +806,7 @@ def one_case(session, case, programs):
     if silent:
         checks["the message"] = 1.0, "it does not say '%s'" % "', '".join(silent)
     if case.refuses:  # an error message and exit code 1; not a crash, and not a result
-        row.update(status="refused" if code in (1, 2) else "NOT REFUSED", detail=log)
+        row.update(status="refused" if code == 1 else "NOT REFUSED", detail=log)
     elif code != 0:
         row.update(status="FAILS", detail=log)
     else:

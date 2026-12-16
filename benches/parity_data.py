@@ -179,11 +179,6 @@ def native_scores(path, rows, names, weights):
             out.write("\t".join([site, effect, other] + row) + "\n")
 
 
-# What a dose in thousandths is worth under a flag of a PGS Catalog row. None: the row is left out.
-FLAGGED = {None: lambda dose: dose, "is_dominant": lambda dose: min(dose, 1000), "is_recessive": lambda dose: max(dose - 1000, 0),
-           "is_interaction": None, "is_haplotype": None, "is_diplotype": None}
-
-
 def exact_scores(path, rows, names, weights, people, dose):
     """The scores with exact arithmetic. dose(site id, allele, person) is in thousandths, or None if missing."""
     unit = 10 ** 24
@@ -246,15 +241,9 @@ def small_scores(root, rng, sites, people, dosages):
             ["chr_name", "chr_position", "effect_allele", "other_allele", "effect_weight"] + flags) + "\n" + "".join(
             "\t".join([s.chrom, str(s.pos), s.alleles[1], s.alleles[0], w] + [str(f == flag) for f in flags]) + "\n"
             for s, flag, w in chosen))
-        flag_of = {s.id: flag for s, flag, _ in chosen}
-
-        def flagged(site, allele, i):
-            dose = copies(site, allele, i)
-            return dose if dose is None else FLAGGED[flag_of[site]](dose)
-
-        scored = [(s, w) for s, flag, w in chosen if FLAGGED[flag] is not None]
-        exact_scores("%s/%s.expected" % (root, name), [(s.id, s.alleles[1], s.alleles[0]) for s, _ in scored], [name.upper()],
-                     [[w] for _, w in scored], people, flagged)
+    scored = [(s, w) for s, flag, w in chosen if flag is None]  # of the compound file, without its joint rows
+    exact_scores(root + "/compound.expected", [(s.id, s.alleles[1], s.alleles[0]) for s, _ in scored], ["COMPOUND"],
+                 [[w] for _, w in scored], people, copies)
     write(root + "/other_build.txt", "#pgs_id=OTHER\n#genome_build=GRCh37\nchr_name\tchr_position\teffect_allele\tother_allele\t"
           "effect_weight\n" + "".join("%s\t%d\t%s\t%s\t0.1\n" % (s.chrom, s.pos, s.alleles[1], s.alleles[0]) for s in plain[::9]))
     haploid = [(s.id, s.alleles[1], s.alleles[0]) for s in sites if s.chrom == "X" and s.pos > PAR1_END]
@@ -342,13 +331,17 @@ def known(root):
     calls = [("1", 1000, "A", "G", "00 01 11 .. 01 00"), ("1", 2000, "C", "T", "00 01 11 .. .. 00"),
              ("1", 3000, "G", "T", "00 01 11 .. 00 00"), ("1", 50000, "A", "C", "00 01 00 .. 01 11"),
              ("1", 50000, "A", "G", "00 00 11 .. .. 01")]
-    write_bed(root + "/known", [Site(c, pos, [ref, alt], [None if x == ".." else tuple(map(int, x)) for x in text.split()])
-                                for c, pos, ref, alt, text in calls], people, [1, 2, 1, 2, 1, 2])
-    os.mkdir(root + "/known")
-    native_scores(root + "/known/first.tsv", [("1:1000", "G", "A"), ("1:2000", "T", "C"), ("1:50000", "C", "A"),
-                                              ("1:50000", "G", "A")], ["ALT"], [["1"], ["2"], ["10"], ["-5"]])
-    native_scores(root + "/known/second.tsv", [("1:2000", "C", "T"), ("1:3000", "T", "G"), ("1:50000", "C", "A"),
-                                               ("1:50000", "A", "C"), ("1:50000", "G", "A")],
+    sites = [Site(c, pos, [ref, alt], [None if x == ".." else tuple(map(int, x)) for x in text.split()])
+             for c, pos, ref, alt, text in calls]
+    os.mkdir(root + "/folder")
+    for name in ["known", "folder"]:
+        write_bed(root + "/" + name, sites, people, [1, 2, 1, 2, 1, 2])
+    write_bed(root + "/folder/other", [Site(s.chrom, s.pos, s.alleles, s.calls[::-1]) for s in sites], people, [1, 2, 1, 2, 1, 2])
+    os.mkdir(root + "/known_scores")
+    native_scores(root + "/known_scores/first.tsv", [("1:1000", "G", "A"), ("1:2000", "T", "C"), ("1:50000", "C", "A"),
+                                                     ("1:50000", "G", "A")], ["ALT"], [["1"], ["2"], ["10"], ["-5"]])
+    native_scores(root + "/known_scores/second.tsv", [("1:2000", "C", "T"), ("1:3000", "T", "G"), ("1:50000", "C", "A"),
+                                                      ("1:50000", "A", "C"), ("1:50000", "G", "A")],
                   ["BOTH"], [["-4"], ["-6"], ["1"], ["0.5"], ["2"]])
     write(root + "/known.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\tBOTH_AVG\tBOTH_MISSING_PCT\n"
           "ref\t0\t0\t-1.75\t0\nhet\t3.25\t0\t-2.125\t0\nalt\t-1\t0\t-2\t0\n"
@@ -405,6 +398,8 @@ def insertions(root):
     sites.append(Site("1", 9000, ["A", "G"], [(i % 2, i % 3 == 0) for i in range(50)]))
     write_bed(root + "/insertions", sites, ["S%03d" % i for i in range(50)], [1] * 50)
     native_scores(root + "/insertions.tsv", [("1:5000", "CA", "C"), ("1:9000", "G", "A")], ["INS"], [["0.3"], ["0.7"]])
+    write(root + "/insertions.expected", "#IID\tINS_AVG\tINS_MISSING_PCT\n" + "".join(
+        "S%03d\t%r\t0\n" % (i, (3 * (i == 1) + 7 * (i % 2 + (i % 3 == 0))) / 20.0) for i in range(50)))
 
 
 def carriers(root, n, count):
