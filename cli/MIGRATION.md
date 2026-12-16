@@ -38,4 +38,5 @@ instead of the input path.
 
 It installs the latest release that passed the full checks, not the newest build, and only if it
 matches the SHA-256 that GitHub publishes. Otherwise it exits with 1 and changes nothing.
-`--release TAG` pins a release, as `GNOMON_INSTALL_MAIN_SHA` still does. It no replaces other copies of gnomon on `PATH`; it warns about them.
+`--release TAG` pins a release, as `GNOMON_INSTALL_MAIN_SHA` still does. It no longer
+replaces other copies of gnomon on `PATH`; it warns about them.
