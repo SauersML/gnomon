@@ -145,12 +145,13 @@ pub(super) struct Panel {
 pub(super) const X_WINDOW: u64 = 250_000;
 
 /// X heterozygosity relative to the autosomes: below the first with one X, above
-/// the second with two. On the 1000 Genomes Omni 2.5 and Affymetrix 6.0 arrays, men
-/// reach 0.09 and 99% of women are above 0.5.
+/// the second with two. On the 1000 Genomes Omni 2.5 and Affymetrix 6.0 arrays,
+/// 99.7% of men are below 0.09 and 99% of women above 0.5.
 const X_HET_RATIO_GAP: (f64, f64) = (0.2, 0.35);
 
 /// Y call rate relative to the autosomes: below the first without a Y, above the
-/// second with one. On the same arrays women reach 0.28, and 99% of men are above 0.67.
+/// second with one. On the same arrays all women are below 0.28 and 99% of men above
+/// 0.67.
 const Y_DENSITY_GAP: (f64, f64) = (0.3, 0.6);
 
 /// How unlikely, as a natural log, the other answer has to make an observed rate:
