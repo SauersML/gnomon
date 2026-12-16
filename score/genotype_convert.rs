@@ -80,17 +80,6 @@ pub enum InputFormat {
     Dtc,
 }
 
-fn parse_genome_build_hint(build: &str) -> Option<GenomeBuild> {
-    let lower = build.to_ascii_lowercase();
-    if lower.contains("37") || lower.contains("hg19") || lower.contains("grch37") {
-        Some(GenomeBuild::Grch37)
-    } else if lower.contains("38") || lower.contains("hg38") || lower.contains("grch38") {
-        Some(GenomeBuild::Grch38)
-    } else {
-        None
-    }
-}
-
 fn to_convert_sex(sex: Sex) -> convert_genome::cli::Sex {
     match sex {
         Sex::Male => convert_genome::cli::Sex::Male,
@@ -833,11 +822,12 @@ fn variant_file_sample_count(
 pub fn ensure_plink_format(
     input_path: &Path,
     reference: Option<&Path>,
-    build: Option<&str>,
+    build: Option<GenomeBuild>,
     panel: Option<&Path>,
     inferred_sex: Option<Sex>,
     cache_root: Option<&Path>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let build_name = build.map(GenomeBuild::name);
     let format = detect_input_format(input_path).ok_or_else(|| {
         format!(
             "Could not determine input format for '{}'. \
@@ -869,7 +859,7 @@ pub fn ensure_plink_format(
             }
 
             // Check cache validity
-            let cache_fingerprint = cache_params_fingerprint(build, panel, reference);
+            let cache_fingerprint = cache_params_fingerprint(build_name, panel, reference);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -891,11 +881,11 @@ pub fn ensure_plink_format(
                 _ => unreachable!(),
             };
 
-            let assembly = build.unwrap_or("GRCh38").to_string();
+            let assembly = build_name.unwrap_or("GRCh38").to_string();
             let sample_sex = match inferred_sex {
                 Some(sex) => sex,
                 // Without --build the positions say which build the input is in.
-                None => match infer_first_sample_sex(input_path, build.and_then(parse_genome_build_hint)) {
+                None => match infer_first_sample_sex(input_path, build) {
                     Ok(sex) => {
                         let sex = sex.unwrap_or(Sex::Unknown);
                         eprintln!("> Sex read from the input: {}", sex.label());
@@ -923,7 +913,7 @@ pub fn ensure_plink_format(
                     output_format: OutputFormat::Plink,
                     sample_id: "sample".to_string(),
                     assembly,
-                    input_build: build.map(|b| b.to_string()),
+                    input_build: build_name.map(str::to_string),
                     include_reference_sites: false,
                     sex: Some(to_convert_sex(sample_sex)),
                     par_boundaries: None,
@@ -954,7 +944,7 @@ pub fn ensure_plink_format(
         }
         InputFormat::Dtc => {
             // Check cache validity
-            let cache_fingerprint = cache_params_fingerprint(build, panel, reference);
+            let cache_fingerprint = cache_params_fingerprint(build_name, panel, reference);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -968,7 +958,7 @@ pub fn ensure_plink_format(
             }
 
             // Determine build (default to GRCh38 for modern DTC tests)
-            let assembly = build.unwrap_or("GRCh38").to_string();
+            let assembly = build_name.unwrap_or("GRCh38").to_string();
 
             eprintln!("> Detected format: DTC text file");
             eprintln!("> Using genome build: {}", assembly);
@@ -1004,7 +994,7 @@ pub fn ensure_plink_format(
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| "sample".to_string()),
                     assembly,
-                    input_build: build.map(|b| b.to_string()),
+                    input_build: build_name.map(str::to_string),
                     include_reference_sites: false,
                     sex: None,
                     par_boundaries: None,
@@ -1075,7 +1065,7 @@ mod tests {
         writer.try_finish().unwrap();
 
         for path in [&vcf_path, &bcf_path] {
-            let error = ensure_plink_format(path, None, Some("GRCh38"), None, None, None)
+            let error = ensure_plink_format(path, None, None, None, None, None)
                 .expect_err("a two-sample input must be refused")
                 .to_string();
             assert!(

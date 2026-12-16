@@ -279,7 +279,7 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let effective_input_path = genotype_convert::ensure_plink_format(
         &args.genotypes,
         args.inputs.reference.as_deref(),
-        args.build.map(GenomeBuild::name),
+        args.build,
         args.inputs.panel.as_deref(),
         args.inputs.inferred_sex,
         args.out.as_deref().and(cache_dir.as_deref()),
