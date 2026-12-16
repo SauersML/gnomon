@@ -180,10 +180,22 @@ fn open_score_text(path: &Path) -> io::Result<(Box<dyn Read + Send>, bool)> {
 }
 
 /// The first line of every file `reformat_pgs_file` writes. The number changes whenever
-/// conversion would write different rows from the same input, so a copy converted by
-/// an older gnomon is converted again instead of reused. Format 2 keeps rows that name
-/// no single other allele, which format 1 skipped.
-pub const CONVERSION_STAMP: &str = "#gnomon_conversion=2";
+/// conversion would write different rows from the same input, or refuse it, so a copy
+/// converted by an older gnomon is converted again instead of reused.
+pub const CONVERSION_STAMP: &str = "#gnomon_conversion=3";
+
+/// The columns that mark a row as something else than an additive weight of one variant.
+const NOT_ADDITIVE: [&str; 6] = [
+    "is_dominant",
+    "is_recessive",
+    "is_interaction",
+    "is_haplotype",
+    "is_diplotype",
+    INCLUSION,
+];
+
+/// The column that says in words under which condition a row counts.
+const INCLUSION: &str = "inclusion_criteria";
 
 /// A genome build by any of its usual names, 37 or 38.
 fn build_number(name: &str) -> Option<u8> {
@@ -269,6 +281,9 @@ pub enum ReformatError {
         line_content: String,
         details: String,
     },
+    /// Files with rows that are not additive weights of one variant, and how many of these
+    /// each column marks.
+    NotAdditive(Vec<(PathBuf, String)>),
     /// The provided PLINK fileset could not be re-ordered safely.
     InvalidPlinkFileset { path: PathBuf, details: String },
 }
@@ -332,6 +347,20 @@ impl Display for ReformatError {
                 )?;
                 writeln!(f, "Details:      {details}")?;
             }
+            ReformatError::NotAdditive(files) => {
+                for (path, marked) in files {
+                    writeln!(f, "File:         {} ({marked})", path.display())?;
+                }
+                writeln!(
+                    f,
+                    "Reason:       {} score file(s) have rows that are not additive weights of one variant. Scored like the others, these would give a wrong score.",
+                    files.len()
+                )?;
+                writeln!(
+                    f,
+                    "Details:      In brackets is how many rows each column marks. To go on, leave these files out, or score copies of them without the marked rows, which give only a part of the score."
+                )?;
+            }
             ReformatError::InvalidPlinkFileset { path, details } => {
                 writeln!(f, "File:         {}", path.display())?;
                 writeln!(f, "Reason:       Unable to sort PLINK fileset.")?;
@@ -352,8 +381,23 @@ impl Error for ReformatError {
             ReformatError::NotPgsFormat { .. } => None,
             ReformatError::MissingColumns { .. } => None,
             ReformatError::Parse { .. } => None,
+            ReformatError::NotAdditive(_) => None,
             ReformatError::InvalidPlinkFileset { .. } => None,
         }
+    }
+}
+
+impl ReformatError {
+    /// One error for all the files that `errors` refuse for rows that are not additive, if any.
+    pub fn not_additive<'a>(errors: impl Iterator<Item = &'a Self>) -> Option<Self> {
+        let files: Vec<_> = errors
+            .filter_map(|error| match error {
+                ReformatError::NotAdditive(files) => Some(files.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        (!files.is_empty()).then_some(ReformatError::NotAdditive(files))
     }
 }
 
@@ -423,6 +467,7 @@ pub fn reformat_pgs_file(
         hm_variant_id: Option<usize>,
         rs_id: Option<usize>,
         hm_rs_id: Option<usize>,
+        not_additive: [Option<usize>; NOT_ADDITIVE.len()],
     }
 
     let derive_score_label = |score_id: Option<&String>| -> String {
@@ -599,6 +644,7 @@ pub fn reformat_pgs_file(
             .get("hm_rsID")
             .or_else(|| header_map.get("hm_rsid"))
             .copied(),
+        not_additive: NOT_ADDITIVE.map(|name| header_map.get(name).copied()),
     };
 
     fn derive_identifier(line: &str, fields: &[&str], columns: &ColumnIndices) -> String {
@@ -795,6 +841,7 @@ pub fn reformat_pgs_file(
             rows: Vec::new(),
             sortable: Vec::new(),
             skipped: Vec::new(),
+            not_additive: [0; NOT_ADDITIVE.len()],
             invalid_utf8: None,
         };
         let Ok(chunk) = std::str::from_utf8(&block) else {
@@ -831,6 +878,15 @@ pub fn reformat_pgs_file(
                     end: resolved.rows.len(),
                 }),
                 Err(record) => resolved.skipped.push(record),
+            }
+            let marks = NOT_ADDITIVE.into_iter().zip(column_indices.not_additive);
+            for (count, (name, column)) in resolved.not_additive.iter_mut().zip(marks) {
+                let text = column.and_then(|column| fields.get(column)).map_or("", |text| text.trim());
+                let marked = match name {
+                    INCLUSION => !text.is_empty(),
+                    _ => text == "1" || text.eq_ignore_ascii_case("true"),
+                };
+                *count += usize::from(marked);
             }
         }
         resolved
@@ -892,6 +948,20 @@ pub fn reformat_pgs_file(
         return Err(error.into());
     }
     read_outcome?;
+    let marked: Vec<String> = NOT_ADDITIVE
+        .into_iter()
+        .enumerate()
+        .filter_map(|(column, name)| {
+            let rows: usize = resolved_chunks.iter().map(|chunk| chunk.not_additive[column]).sum();
+            (rows > 0).then(|| format!("{rows} {name}"))
+        })
+        .collect();
+    if !marked.is_empty() {
+        return Err(ReformatError::NotAdditive(vec![(
+            input_path.to_path_buf(),
+            marked.join(", "),
+        )]));
+    }
 
     let mut total_variant_lines = 0usize;
     let mut lines_to_sort =
@@ -1220,6 +1290,8 @@ struct ResolvedChunk {
     sortable: Vec<SortableRow>,
     /// Skips whose `line_number` is still relative to the chunk's first line.
     skipped: Vec<SkipRecord>,
+    /// How many rows each of [`NOT_ADDITIVE`] marks.
+    not_additive: [usize; NOT_ADDITIVE.len()],
     /// Set, with nothing resolved, when the block is not UTF-8.
     invalid_utf8: Option<io::Error>,
 }
@@ -1550,6 +1622,38 @@ chr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\n\
 
         reformat_pgs_file(&input_path, &output_path).expect("reformat outcome");
         assert!(conversion_is_current(&output_path));
+    }
+
+    #[test]
+    fn a_file_with_rows_that_are_not_additive_is_refused() {
+        let tmp = tempdir().expect("tempdir");
+        let (input, output) = (tmp.path().join("PGS.txt"), tmp.path().join("PGS.gnomon.tsv"));
+        for (column, first, second, marked) in [
+            ("is_dominant", "True", "False", Some("1 is_dominant")),
+            ("is_recessive", "1", "0", Some("1 is_recessive")),
+            ("is_interaction", "TRUE", "true", Some("2 is_interaction")),
+            ("is_haplotype", "", "True", Some("1 is_haplotype")),
+            ("is_diplotype", "True", "", Some("1 is_diplotype")),
+            ("inclusion_criteria", "", "carriers of rs1", Some("1 inclusion_criteria")),
+            ("is_dominant", "False", "", None),
+            ("inclusion_criteria", "", " ", None),
+            ("locus_name", "True", "1", None),
+        ] {
+            let text = format!(
+                "#pgs_id=PGS\nchr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\t{column}\n\
+                 1\t100\tA\tG\t0.5\t{first}\n1\t200\tA\tG\t0.5\t{second}\n"
+            );
+            fs::write(&input, text).expect("write input");
+            let outcome = reformat_pgs_file(&input, &output);
+            match (outcome, marked) {
+                (Err(error), Some(marked)) => {
+                    assert!(error.to_string().contains(&format!("PGS.txt ({marked})")), "{column}: {error}");
+                    assert!(!output.exists(), "{column}: a refused file has no conversion");
+                }
+                (Ok(_), None) => fs::remove_file(&output).expect("remove the conversion"),
+                (outcome, _) => panic!("{column} {first:?} {second:?}: refused is {}", outcome.is_err()),
+            }
+        }
     }
 
     /// A catalog file whose rows run in descending position, so conversion must sort.
