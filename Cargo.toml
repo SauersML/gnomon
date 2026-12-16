@@ -52,7 +52,7 @@ name = "gnomon-calibrate"
 path = "cli/main.rs"
 
 [dependencies]
-gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "bd87a37169a6ec1fede876cb0404cadd0c3c5782" }
+gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "fab05a11e3d4cf7dc92658903a24e242097df6a9" }
 ahash = "0.8.12"
 clap = { version = "4.5.48", features = ["derive"] }
 memmap2 = "0.9.8"
@@ -135,7 +135,7 @@ unused_imports = "deny"
 
 [dev-dependencies]
 # Only to build a dominated-plateau refusal in calibrate's error-mapping test; same rev as gam.
-gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "bd87a37169a6ec1fede876cb0404cadd0c3c5782" }
+gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "fab05a11e3d4cf7dc92658903a24e242097df6a9" }
 criterion = { version = "0.5", features = ["html_reports"] }
 rand = "0.10.0"
 rand_distr = "0.6.0"
