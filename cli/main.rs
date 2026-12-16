@@ -167,7 +167,7 @@ impl ProjectArgs {
         panel: Option<&Path>,
         inferred_sex: Option<Sex>,
     ) -> CliResult {
-        let model = self.input.genotypes.with_extension("hwe.json");
+        let model = prefixed_path(&without_format_extension(&self.input.genotypes), "hwe.json");
         if self.input.convert_consumer_file(panel, inferred_sex)? {
             self.model
                 .get_or_insert_with(|| model.to_string_lossy().into_owned());
