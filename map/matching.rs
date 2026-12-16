@@ -89,6 +89,9 @@ pub(crate) struct Evidence {
     /// Unambiguous matches, by allele order.
     same_order: usize,
     other_order: usize,
+    /// Those of them that are no indels, by allele order. An indel in the other order
+    /// may be another variant, which says nothing about the order.
+    orders: [usize; 2],
     /// SNP records at a model SNP whose alleles do not fit it.
     misfits: usize,
     /// Model SNPs inside a gVCF's blocks.
@@ -103,6 +106,8 @@ impl Evidence {
         self.other_strand += other.other_strand;
         self.same_order += other.same_order;
         self.other_order += other.other_order;
+        self.orders[0] += other.orders[0];
+        self.orders[1] += other.orders[1];
         self.misfits += other.misfits;
         self.covered += other.covered;
         for (extent, other) in self.extents.iter_mut().zip(other.extents) {
@@ -127,6 +132,9 @@ impl Evidence {
                 &mut self.same_order
             };
             *order += 1;
+            if fit.kind != Kind::Indel {
+                self.orders[usize::from(fit.swapped)] += 1;
+            }
         }
     }
 
@@ -152,6 +160,11 @@ impl Evidence {
                 Some(true)
             } else {
                 None
+            },
+            always_swapped: match self.orders {
+                [1.., 0] => Some(false),
+                [0, 1..] => Some(true),
+                _ => None,
             },
         }
     }
@@ -235,6 +248,10 @@ pub(crate) struct Conventions {
     pub strand: Strand,
     /// Whether it lists them in the other order. `None` when it follows no order.
     pub swapped: Option<bool>,
+    /// The same without an exception. Calls of a reference allele that the dataset does
+    /// not name are read by this: a variant that the model lists the other way round
+    /// would count for its other allele, and nothing would show it.
+    pub always_swapped: Option<bool>,
 }
 
 impl Conventions {
@@ -249,7 +266,7 @@ impl Conventions {
             },
             (Kind::Indel, Some(swapped)) => (fit.swapped == swapped).then_some(swapped),
             (Kind::Indel, None) if fit.ambiguous => None,
-            (Kind::Covered, swapped) => swapped,
+            (Kind::Covered, _) => self.always_swapped,
             _ => Some(fit.swapped),
         }
     }
