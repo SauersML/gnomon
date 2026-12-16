@@ -1,6 +1,6 @@
 """study/models/binary.py: every variant fits, persists and replays; slopes, forms and refusals hold.
 
-Runs on MSI only (gamfit fits). The data are a small logistic world, off every
+Runs on the cluster only (gamfit fits). The data are a small logistic world, off every
 fitted probit family (a linear probit truth sends a link wiggle's lambda to the
 boundary, gam#2978), with a known score coefficient, so each variant's reported
 probit slope can be checked against the true local probit slope.

@@ -46,7 +46,7 @@ jobs:
       - name: Build the portable scorer
         run: |
           set -euo pipefail
-          # Source regressions run on MSI; changing the CPU target additionally
+          # Source regressions run on the cluster; changing the CPU target additionally
           # requires public-fixture parity before staging this artifact in AoU.
           cat > rustc-iteration.sh <<'SH'
           #!/bin/sh
