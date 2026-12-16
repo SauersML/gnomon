@@ -669,6 +669,43 @@ fn a_named_bed_is_scored_beside_a_directory_of_its_name() -> TestResult {
     Ok(())
 }
 
+/// A member names its own fileset, although the other PLINK has one of the same prefix with other
+/// calls. The prefix alone means the `.bed`, and the `.pgen` once there is no `.bed`.
+#[test]
+fn a_named_member_says_which_fileset_is_scored() -> TestResult {
+    let tmp = tempdir()?;
+    let (genotypes, score) = stage_inputs(tmp.path())?;
+    let score_of = |genotypes: &Path| {
+        let results = tempdir()?;
+        let out = results.path().join("scores");
+        let [out_flag, build_flag, build] = ["--out", "--build", "38"].map(OsStr::new);
+        let args = [score.as_os_str(), genotypes.as_os_str(), out_flag, out.as_os_str(), build_flag, build];
+        assert_success(&run(SCORE_BIN, tmp.path(), &args));
+        fs::read_to_string(with_suffix(&out, "sscore"))
+    };
+    let bed = with_suffix(&genotypes, "bed");
+    let mut others = fs::read(&bed)?;
+    others[3..].iter_mut().for_each(|calls| *calls = !*calls);
+    fs::write(&bed, others)?;
+    let of_bed = score_of(&bed)?;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata");
+    for ext in ["pgen", "pvar", "psam"] {
+        fs::copy(fixture.join(format!("ld_p.{ext}")), with_suffix(&genotypes, ext))?;
+    }
+    let of_pgen = score_of(&with_suffix(&genotypes, "pgen"))?;
+    assert_ne!(of_pgen, of_bed);
+    for (ext, expected) in [("pvar", &of_pgen), ("psam", &of_pgen), ("bed", &of_bed), ("bim", &of_bed), ("fam", &of_bed)] {
+        assert_eq!(&score_of(&with_suffix(&genotypes, ext))?, expected, ".{ext}");
+    }
+    assert_eq!(score_of(&genotypes)?, of_bed);
+    for ext in ["bed", "bim", "fam"] {
+        fs::remove_file(with_suffix(&genotypes, ext))?;
+    }
+    assert_eq!(score_of(&genotypes)?, of_pgen);
+    Ok(())
+}
+
 #[test]
 fn score_names_a_missing_genotype_path_as_missing() -> TestResult {
     let tmp = tempdir()?;
