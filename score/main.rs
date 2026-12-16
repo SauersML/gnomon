@@ -59,7 +59,8 @@ pub struct ScoreInputs {
     #[arg(long, value_name = "VCF")]
     pub panel: Option<PathBuf>,
 
-    /// The sample's sex, when it is known; --panel otherwise infers it from the whole VCF
+    /// The sample's sex, when it is known, for consumer (DTC) text and --panel inputs. Without this
+    /// it is inferred from the whole file
     #[arg(long, value_enum, value_name = "SEX")]
     pub inferred_sex: Option<Sex>,
 
@@ -68,6 +69,37 @@ pub struct ScoreInputs {
     /// `gnomon all` projects the samples and calls their sex from these calls all the same
     #[arg(long)]
     pub set_failed_calls_missing: bool,
+}
+
+impl ScoreInputs {
+    /// Refuses an option that does nothing for these genotypes. The scores would be the same
+    /// without it, and the user would believe otherwise.
+    pub fn refuse_unused(&self, genotypes: &Path, format: InputFormat) -> Result<(), String> {
+        let variant_file = matches!(format, InputFormat::Vcf | InputFormat::Bcf);
+        let plink = format == InputFormat::Plink;
+        let genotypes = genotypes.display();
+        if self.panel.is_some() && plink {
+            return Err(format!(
+                "--panel places the calls of a consumer (DTC) text file, or of a VCF or BCF of one person, on the panel's alleles. '{genotypes}' is a PLINK fileset, which is scored with the alleles it has: leave --panel out."
+            ));
+        }
+        if self.reference.is_some() && plink {
+            return Err(format!(
+                "--reference is for a consumer (DTC) text file, a VCF or a BCF. No reference genome is read for the PLINK fileset '{genotypes}': leave --reference out."
+            ));
+        }
+        if self.inferred_sex.is_some() && (plink || variant_file && self.panel.is_none()) {
+            return Err(format!(
+                "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel. It is not used for '{genotypes}': leave --inferred-sex out."
+            ));
+        }
+        if self.set_failed_calls_missing && !variant_file {
+            return Err(format!(
+                "--set-failed-calls-missing needs a VCF or BCF: gnomon reads no FILTER from '{genotypes}'. For a .pgen, leave out the variants that failed first, with plink2 --var-filter."
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Args, Debug)]
@@ -193,14 +225,8 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         )
     })?;
 
+    args.inputs.refuse_unused(&args.genotypes, input_format)?;
     let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
-    if args.inputs.set_failed_calls_missing && !variant_file {
-        return Err(format!(
-            "--set-failed-calls-missing needs a VCF or BCF: gnomon reads no FILTER from '{}'. For a .pgen, leave out the variants that failed first, with plink2 --var-filter.",
-            args.genotypes.display()
-        )
-        .into());
-    }
     let use_native_vcf = variant_file && args.inputs.panel.is_none();
     if variant_file && args.inputs.panel.is_some() {
         eprintln!(

@@ -415,6 +415,12 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
         let progress = run(&["all", "w.tsv", "genome.txt"], options, out);
         assert_eq!(progress.matches("> Converting ").count(), 1, "{progress}");
     }
+    // A stated sex goes before what his calls show.
+    let is_woman = |out: &str| -> Result<bool, Box<dyn Error>> {
+        let fam = fs::read_to_string(only_file_ending_with(&dir.join(out), "genotypes.fam"))?;
+        Ok(fam.split_whitespace().nth(4) == Some("2"))
+    };
+    assert!(is_woman("stated")? && !is_woman("all")?);
     run(&["score", "w.tsv", "genome.txt"], &[], "score/x");
     run(&["project", "genome.txt"], &model, "project/x");
     run(&["sex", "genome.txt"], &[], "sex/x");
@@ -485,6 +491,31 @@ fn a_sex_call_is_written_and_not_printed() -> TestResult {
     let printed = String::from_utf8_lossy(&printed);
     assert!(printed.contains(" of 1 samples"), "{printed}");
     assert!(!printed.contains("male"), "{printed}");
+    Ok(())
+}
+
+/// Nothing is projected or called either: the command line is at fault, not a phase.
+#[test]
+fn an_option_that_does_nothing_for_the_input_stops_the_run() -> TestResult {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("inputs");
+    stage_plink(&dir)?;
+    fs::write(dir.join("person.vcf"), "")?;
+    let before = snapshot(&dir);
+    for (command, option) in [
+        (&["all", "w.tsv", "cohort"][..], &["--panel", "panel.vcf"][..]),
+        (&["all", "w.tsv", "cohort"], &["--reference", "genome.fa"]),
+        (&["all", "w.tsv", "cohort"], &["--set-failed-calls-missing"]),
+        (&["all", "w.tsv", "person.vcf"], &["--inferred-sex", "male"]),
+        (&["project", "cohort"], &["--reference", "genome.fa"]),
+        (&["sex", "person.vcf"], &["--reference", "genome.fa"]),
+    ] {
+        let output = gnomon(&dir, &[command, option].concat(), None);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{command:?} {option:?}: {error}");
+        assert!(error.contains(option[0]) && !error.contains("[all]"), "{command:?} {option:?}: {error}");
+    }
+    assert!(snapshot(&dir) == before, "a refused run wrote or changed a file");
     Ok(())
 }
 

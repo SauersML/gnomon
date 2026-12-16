@@ -841,12 +841,33 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             assert!(scores.ends_with(row), "{out}: {scores}");
         }
     }
+    Ok(())
+}
 
-    // A file without a FILTER cannot say which of its calls failed one.
-    let (cohort, weights) = stage_inputs(&dir.path().join("plink"))?;
-    let output = run("score", dir.path(), &[weights.as_os_str(), cohort.as_os_str(), OsStr::new(option)]);
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success() && error.contains("needs a VCF or BCF"), "{error}");
+/// An option that would leave the scores as they are without it is refused, with what it is for.
+#[test]
+fn an_option_that_does_nothing_for_the_genotypes_is_refused() -> TestResult {
+    let dir = tempdir()?;
+    stage_inputs(dir.path())?;
+    for name in ["person.vcf", "genome.txt"] {
+        fs::write(dir.path().join(name), "")?;
+    }
+    let before = snapshot(dir.path());
+    for (genotypes, options, reason) in [
+        ("cohort", &["--panel", "panel.vcf"][..], "--panel places the calls of a consumer (DTC) text file"),
+        ("cohort.bed", &["--reference", "genome.fa"], "--reference is for a consumer (DTC) text file, a VCF or a BCF"),
+        ("cohort", &["--inferred-sex", "male"], "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel"),
+        ("person.vcf", &["--inferred-sex", "male"], "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel"),
+        // A file without a FILTER cannot say which of its calls failed one.
+        ("cohort", &["--set-failed-calls-missing"], "needs a VCF or BCF"),
+        ("genome.txt", &["--set-failed-calls-missing"], "needs a VCF or BCF"),
+    ] {
+        let arguments = [&["w.tsv", genotypes][..], options].concat();
+        let output = run("score", dir.path(), &arguments.iter().map(OsStr::new).collect::<Vec<_>>());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains(reason), "{genotypes} {options:?}: {error}");
+    }
+    assert!(snapshot(dir.path()) == before, "a refused run wrote or changed a file");
     Ok(())
 }
 

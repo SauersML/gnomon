@@ -139,6 +139,9 @@ the panel's alleles at its site before scoring. A call that fits none of them, o
 only once complemented, is left missing, so an A/C call at a site the panel knows as A>G
 is never scored as A/G. Indels and sites the panel lacks pass through as called. The
 conversion reads a reference genome: `--reference PATH`, or a download without it.
+`--inferred-sex` states the person's sex, for a DTC file also without a panel; otherwise it is
+inferred from the file. A PLINK fileset is scored with the alleles it has. gnomon refuses
+these options where they would do nothing.
 
 Two header lines of an input VCF or BCF change this. `##pgsStrandFlipPrior=<p>` gives the
 probability that a site is reported on the other strand. From 0.01, a call that fits only

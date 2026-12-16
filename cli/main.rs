@@ -103,21 +103,28 @@ struct GenotypeArgs {
 
 impl GenotypeArgs {
     /// Replaces a consumer text file by the fileset that `gnomon score` makes of it and keeps,
-    /// and says whether it did. The results keep the names they have for any other input.
+    /// and says whether it did. The results keep the names they have for any other input, which
+    /// makes no use of a reference genome.
     fn convert_consumer_file(
         &mut self,
         panel: Option<&Path>,
         inferred_sex: Option<Sex>,
     ) -> Result<bool, Box<dyn Error>> {
-        if !self.genotypes.is_file()
-            || detect_input_format(&self.genotypes) != Some(InputFormat::Dtc)
-        {
+        let reference = self.reference.take();
+        if detect_input_format(&self.genotypes) != Some(InputFormat::Dtc) {
+            if reference.is_some() {
+                let genotypes = self.genotypes.display();
+                return Err(format!("--reference is for a consumer (DTC) text file, which '{genotypes}' is not: leave it out.").into());
+            }
+            return Ok(false);
+        }
+        if !self.genotypes.is_file() {
             return Ok(false);
         }
         let cache_root = self.out.as_deref().map(score_main::cache_dir_beside);
         let fileset = ensure_plink_format(
             &self.genotypes,
-            self.reference.as_deref(),
+            reference.as_deref(),
             self.build,
             panel,
             inferred_sex,
