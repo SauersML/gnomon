@@ -374,6 +374,10 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     }
 
     let filesets = resolve_filesets(&effective_input_path)?;
+    // Said before a score is downloaded.
+    if genome_build.is_none() && filesets.iter().any(|table| gnomon::files::is_pgen_path(table)) {
+        return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
+    }
     // A converted input's default results and downloads keep their place in its cache
     // directory, outside the generation directories that later conversions replace.
     let naming_prefix = genotype_convert::default_output_prefix(&args.input_path)

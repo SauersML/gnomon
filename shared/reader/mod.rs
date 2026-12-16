@@ -122,6 +122,11 @@ impl VariantFile {
         self.format
     }
 
+    /// Whether the header lists the FORMAT field `key`.
+    pub(crate) fn lists_format(&self, key: &str) -> bool {
+        self.header.formats().contains_key(key)
+    }
+
     pub(crate) fn sample_names(&self) -> impl ExactSizeIterator<Item = &String> {
         self.header.sample_names().iter()
     }

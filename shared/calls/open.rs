@@ -23,7 +23,7 @@ pub fn open_hard_calls(path: &Path) -> Result<Box<dyn CallSource>, PipelineError
     Ok(match named(path)? {
         Named::Bed(prefixes) => Box::new(BedCalls::open(&prefixes)?),
         Named::Pgen(prefix) => Box::new(PgenCalls::open(&[prefix])?.hard_calls()),
-        Named::Variants(path) => Box::new(VariantCalls::open(&path)?),
+        Named::Variants(path) => Box::new(VariantCalls::open(&path)?.hard_calls()),
     })
 }
 

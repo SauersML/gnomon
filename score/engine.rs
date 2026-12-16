@@ -13,7 +13,7 @@
 //!
 //! Dosages take the same way, but for the kernel: a score's rows are multiplied by their weights.
 
-use crate::calls::{Alleles, CallSource, Calls, Chrom, Positions, SiteBatch, Unit};
+use crate::calls::{Alleles, CallSource, Calls, Chrom, SiteBatch, Unit};
 use crate::pipeline_error::PipelineError;
 use crate::score::columns::{Columns, LaneTerm};
 use crate::score::doses::{DoseTerm, Limbs, MISSING, add_doses};
@@ -544,7 +544,8 @@ impl<const W: usize> Piece<W> {
 struct Matches<'j, 'w> {
     join: RwLock<&'j mut Join<'w>>,
     unit: Unit,
-    /// The piece whose finds come next, and those of the pieces after it.
+    /// The piece whose finds come next, and those of the pieces after it: taken in order, they give
+    /// every run the same examples in its warnings.
     waiting: Mutex<(usize, BTreeMap<usize, Found>)>,
 }
 
@@ -1129,9 +1130,7 @@ impl<'c> Sums<'c> {
         // What a row takes in a piece: a source with a unit may give dosages.
         let dosage_bytes = people * size_of::<i32>();
         let most_bytes = if unit == Unit::Decimal(0) { row_bytes } else { dosage_bytes };
-        let sites = weights.chunk_by(|a, b| a.key() == b.key());
-        let wanted: Positions =
-            sites.map(|site| (Chrom::Number(site[0].chromosome), site[0].position)).collect();
+        let wanted = join.positions();
         let threads = rayon::current_num_threads().max(1);
         let cost = weight_cost(columns, W);
         let positions = weights.chunk_by(|a, b| a.key() == b.key()).count();
@@ -1294,7 +1293,7 @@ impl<'c> Sums<'c> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calls::{Build, Locus, Sample};
+    use crate::calls::{Build, Locus, Positions, Sample};
     use crate::score::exact::WeightSpan;
 
     struct Rng(u64);
@@ -1524,7 +1523,7 @@ mod tests {
             let all: Vec<_> = given.rows.iter().collect();
             let whole = given.batch(&all);
             let (joined, _) =
-                Join::new(&weights, &pairs, scores as usize, people, false).rows(&whole, 0..whole.len(), Unit::Decimal(0));
+                Join::new(&weights, &pairs, scores as usize, people, None, false).rows(&whole, 0..whole.len(), Unit::Decimal(0));
             let (Calls::Hard { bytes, stride }, Calls::Hard { bytes: made, .. }) = (&whole.calls, &joined.made) else {
                 panic!("hard calls stay hard");
             };
@@ -1557,7 +1556,7 @@ mod tests {
                     given.unit = unit;
                     let columns = columns_of(&weights, scores, unit);
                     let mut sums = Sums::new(&columns, people, kept);
-                    let mut join = Join::new(&weights, &pairs, scores as usize, of.len(), false);
+                    let mut join = Join::new(&weights, &pairs, scores as usize, of.len(), None, false);
                     let passed = AtomicU64::new(0);
                     let settings = Settings { budget: MemoryBudget::of(usize::MAX, 0), dispatch, split, passed: &passed };
                     sums.add(&mut given, &weights, &mut join, &settings).expect("scored");
@@ -1593,7 +1592,7 @@ mod tests {
         let cohort = Cohort::everyone(people);
         let most = 256 << 10;
         for dispatch in [Dispatch::Decide, Dispatch::Dense, Dispatch::Sparse] {
-            let mut join = Join::new(&weights, &pairs, scores as usize, people, false);
+            let mut join = Join::new(&weights, &pairs, scores as usize, people, None, false);
             let matches = Matches { join: RwLock::new(&mut join), unit: given.unit, waiting: Mutex::new((0, BTreeMap::new())) };
             let scorer = Scorer::<8> { columns: &columns, people, row_bytes: cohort.row_bytes(), dispatch };
             let mut piece = Piece::<8>::new(&columns);

@@ -107,6 +107,13 @@ impl Dose {
         }
     }
 
+    /// The dose in billionths of a copy, if it is one of at most two copies.
+    pub(crate) fn billionths(self) -> Option<i32> {
+        let power = POW10[usize::from(PLACES.checked_sub(self.places)?)];
+        let billionths = i32::try_from(self.digits.saturating_mul(power)).ok()?;
+        (0..=2_000_000_000).contains(&billionths).then_some(billionths)
+    }
+
     fn is_negative(self) -> bool {
         self.digits < 0
     }
@@ -114,7 +121,7 @@ impl Dose {
 
 /// A plain decimal of at most fifteen digits, without sign, exponent or space.
 #[inline]
-pub(super) fn plain_decimal(bytes: &[u8]) -> Option<Dose> {
+pub(crate) fn plain_decimal(bytes: &[u8]) -> Option<Dose> {
     let mut mantissa = 0i64;
     let mut digits = 0usize;
     let mut fraction_digits = None;
