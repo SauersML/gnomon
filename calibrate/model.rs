@@ -396,8 +396,7 @@ impl TrainedModel {
     }
 
     /// Each row's risk of the target event over its own `(age_entry, age_exit]`. A window that leaves
-    /// the training ages gets none: gam's hazard is flat past them, so the risk would come out low
-    /// where it should be highest.
+    /// the training ages gets none: nobody was followed there, so gam only continues its trend.
     pub fn predict_survival(&self, table: &PredictionTable) -> Result<SurvivalPrediction, ModelError> {
         self.check(table, true)?;
         let Some([first, last]) = self.followed_ages else {

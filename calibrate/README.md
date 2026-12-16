@@ -161,8 +161,8 @@ falls over the age window or the integral does not settle; prediction warns with
 count and the first such row.
 
 Every risk of a row is `NA` when its age window leaves the ages of training, from the
-lowest `age_entry` to the highest `age_exit` of the rows with positive weight. gam's
-hazard is flat past them, so the risk would come out low where it should be highest.
+lowest `age_entry` to the highest `age_exit` of the rows with positive weight. Nobody was
+followed there, so the model would only continue its trend, which can be close or far off.
 Prediction warns with the count and the ages.
 
 ## Penalties and smoothing selection
