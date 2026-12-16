@@ -521,7 +521,10 @@ fn cache_params_fingerprint(
     let reference = reference
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    format!("v1\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
+    // The version is raised whenever the same input converts differently than before. A v1
+    // conversion can hold a panel's calls on the wrong allele, and v1 and v2 lack the
+    // homozygous reference calls.
+    format!("v3\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
 }
 
 /// Staging directory names tried before giving up. A collision needs another
@@ -806,7 +809,7 @@ pub struct EnsurePlinkOptions {
     /// Pre-computed sex to use instead of running `infer_first_sample_sex` on
     /// VCF/BCF inputs. When `Some`, the VCF-scan is skipped and this value is
     /// written into the FAM file directly. Takes precedence over
-    /// `skip_sex_inference`. Intended for pipelines (e.g. pgsEngine gather)
+    /// `skip_sex_inference`. Intended for pipelines
     /// that already ran sex inference upstream on the pre-imputed VCF and
     /// would otherwise pay the ~4min full-VCF scan again.
     pub inferred_sex: Option<Sex>,
@@ -816,9 +819,11 @@ pub struct EnsurePlinkOptions {
 ///
 /// # Arguments
 /// * `input_path` - Path to the input genotype file (PLINK prefix, VCF, BCF, or DTC text)
-/// * `reference` - Optional path to reference genome FASTA (required for DTC, auto-downloaded if None)
+/// * `reference` - Optional path to reference genome FASTA (used for DTC and `panel` conversions,
+///   auto-downloaded if None)
 /// * `build` - Optional genome build override (auto-detected or defaults to GRCh38)
-/// * `panel` - Optional reference panel VCF for strand harmonization (flips alleles to match panel)
+/// * `panel` - Optional reference panel VCF whose alleles the SNV calls are placed on; a call that
+///   fits none of a site's panel alleles is left missing
 ///
 /// # Returns
 /// * `Ok(PathBuf)` - Path to the PLINK prefix (either original or converted)
@@ -978,22 +983,23 @@ pub fn ensure_plink_format_in(
             };
 
             publish_generation(&generation, &cache_fingerprint, |staging| {
-                // No reference needed for VCF/BCF - they have embedded reference info
+                // With a panel the converter needs a reference, and downloads the
+                // assembly's when none is given.
                 let config = ConversionConfig {
                     input: input_path.to_path_buf(),
                     input_format,
                     input_origin: input_path.display().to_string(),
-                    reference_fasta: None,
-                    reference_origin: None,
+                    reference_fasta: reference.map(Path::to_path_buf),
+                    reference_origin: reference.map(|path| path.display().to_string()),
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: "sample".to_string(),
                     assembly,
                     input_build: build.map(|b| b.to_string()),
-                    include_reference_sites: false,
+                    include_reference_sites: true,
                     sex: Some(inferred_sex),
                     par_boundaries: None,
                     standardize: false,
@@ -1066,7 +1072,7 @@ pub fn ensure_plink_format_in(
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: input_path
                         .file_stem()
@@ -1074,7 +1080,7 @@ pub fn ensure_plink_format_in(
                         .unwrap_or_else(|| "sample".to_string()),
                     assembly,
                     input_build: build.map(|b| b.to_string()),
-                    include_reference_sites: false,
+                    include_reference_sites: true,
                     sex: None,
                     par_boundaries: None,
                     standardize: false,
@@ -1153,6 +1159,75 @@ mod tests {
                 path.display()
             );
         }
+    }
+
+    /// A call at a panel site is placed on the panel's alleles as it stands or left
+    /// missing. A C is not the panel's G because its complement is, whether G is the
+    /// panel's only ALT there or C has a record of its own beside it.
+    #[test]
+    fn a_panel_never_moves_a_call_onto_another_allele() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1,length=248956422>\n\
+             ##INFO=<ID=AC,Number=A,Type=Integer,Description=\"ALT count\">\n\
+             ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Allele number\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+        let panel = dir.path().join("panel.vcf");
+        let sites = [(100, "G"), (200, "C"), (200, "G"), (300, "G")];
+        let rows: String = sites
+            .iter()
+            .map(|(pos, alt)| format!("1\t{pos}\t.\tA\t{alt}\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n"))
+            .collect();
+        fs::write(&panel, format!("{header}{rows}")).unwrap();
+        let sample = dir.path().join("sample.vcf");
+        let calls = [(100, "C", "0/1"), (200, "C", "0/1"), (300, "G", "1/1")];
+        // A conversion of fewer than a thousand variants is refused.
+        let filler = (0..1500).map(|index| (1_000 + 10 * index, "G", "0/1"));
+        let rows: String = calls
+            .into_iter()
+            .chain(filler)
+            .map(|(pos, alt, gt)| format!("1\t{pos}\t.\tA\t{alt}\t.\tPASS\t.\tGT\t{gt}\n"))
+            .collect();
+        fs::write(&sample, format!("{header}{rows}")).unwrap();
+        // Given a reference, the conversion downloads none.
+        let reference = dir.path().join("reference.fa");
+        fs::write(&reference, format!(">1\n{}\n", "A".repeat(20_000))).unwrap();
+
+        let prefix = ensure_plink_format_with_options(
+            &sample,
+            Some(&reference),
+            Some("GRCh38"),
+            Some(&panel),
+            EnsurePlinkOptions {
+                skip_sex_inference: true,
+                ..EnsurePlinkOptions::default()
+            },
+        )
+        .expect("conversion");
+
+        // Each `.bim` row ends in REF and ALT; one person's call is the low two bits
+        // of its `.bed` byte: 1 is missing, 2 one copy of ALT and 3 two.
+        let bim = fs::read_to_string(prefix.with_extension("bim")).unwrap();
+        let bed = fs::read(prefix.with_extension("bed")).unwrap();
+        let converted: Vec<(&str, &str, &str, u8)> = bim
+            .lines()
+            .zip(&bed[3..])
+            .take(4)
+            .map(|(row, byte)| {
+                let fields: Vec<&str> = row.split('\t').collect();
+                (fields[3], fields[4], fields[5], byte & 3)
+            })
+            .collect();
+        assert_eq!(
+            converted,
+            [
+                ("100", "A", "G", 1),
+                ("200", "A", "C", 2),
+                ("300", "A", "G", 3),
+                ("1000", "A", "G", 2),
+            ]
+        );
     }
 
     #[test]
@@ -1543,6 +1618,46 @@ mod tests {
             cache_dir.join("genotypes.bed").is_file(),
             "a legacy file was removed"
         );
+    }
+
+    /// Every call of a consumer file is converted: homozygous reference, heterozygous and
+    /// homozygous for the other allele in turn, and one no-call.
+    #[test]
+    fn a_consumer_files_homozygous_reference_calls_are_converted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (reference, input) = (dir.path().join("ref.fa"), dir.path().join("genome.txt"));
+        fs::write(&reference, format!(">chr1\n{}\n", "ACGT".repeat(600))).expect("write");
+        let mut text = String::from("rsid\tchromosome\tposition\tallele1\tallele2\n");
+        let mut expected = Vec::new();
+        for (index, (base, other)) in
+            [("A", "G"), ("C", "T"), ("G", "A"), ("T", "C")].into_iter().cycle().take(1801).enumerate()
+        {
+            let position = index + 1;
+            // The .bim alleles, REF first, and the .bed code: 0 is two REF, 2 one, 3 none.
+            let (calls, alleles, code) = match index % 3 {
+                _ if index == 1800 => (["0", "0"], [base, "0"], 1),
+                0 => ([base, base], [base, "0"], 0),
+                1 => ([base, other], [base, other], 2),
+                _ => ([other, other], [base, other], 3),
+            };
+            text.push_str(&format!("rs{position}\t1\t{position}\t{}\t{}\n", calls[0], calls[1]));
+            expected.push((position.to_string(), alleles.map(String::from), code));
+        }
+        fs::write(&input, text).expect("write");
+
+        let prefix =
+            ensure_plink_format(&input, Some(&reference), Some("GRCh38"), None).expect("convert");
+        let bim = fs::read_to_string(prefix.with_extension("bim")).expect("read .bim");
+        let bed = fs::read(prefix.with_extension("bed")).expect("read .bed");
+        let converted: Vec<_> = bim
+            .lines()
+            .zip(&bed[3..])
+            .map(|(row, &code)| {
+                let fields: Vec<&str> = row.split_whitespace().collect();
+                (fields[3].to_string(), [fields[4], fields[5]].map(String::from), code & 3)
+            })
+            .collect();
+        assert_eq!(converted, expected);
     }
 
     #[test]

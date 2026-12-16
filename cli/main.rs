@@ -53,7 +53,7 @@ struct ScoreArgs {
     #[arg(long, value_name = "PREFIX")]
     out: Option<PathBuf>,
 
-    /// Reference genome FASTA (optional; auto-downloaded if not provided for DTC files)
+    /// Reference genome FASTA for DTC and --panel inputs (auto-downloaded if not provided)
     #[arg(long)]
     reference: Option<PathBuf>,
 
@@ -61,7 +61,8 @@ struct ScoreArgs {
     #[arg(long)]
     build: Option<String>,
 
-    /// Reference panel VCF for strand harmonization
+    /// Reference panel VCF whose alleles the converted SNV calls are placed on; a
+    /// call that fits none of its site's panel alleles is left missing
     #[arg(long)]
     panel: Option<PathBuf>,
 
@@ -266,7 +267,7 @@ struct AllArgs {
     #[arg(long)]
     keep: Option<PathBuf>,
 
-    /// Reference genome FASTA (optional; auto-downloaded if not provided for DTC files).
+    /// Reference genome FASTA for DTC and --panel inputs (auto-downloaded if not provided).
     #[arg(long)]
     reference: Option<PathBuf>,
 
@@ -274,7 +275,8 @@ struct AllArgs {
     #[arg(long)]
     build: Option<String>,
 
-    /// Reference panel VCF for strand harmonization.
+    /// Reference panel VCF whose alleles the converted SNV calls are placed on; a
+    /// call that fits none of its site's panel alleles is left missing.
     #[arg(long)]
     panel: Option<PathBuf>,
 
