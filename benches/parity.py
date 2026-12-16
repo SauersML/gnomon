@@ -38,6 +38,8 @@ import time
 import zipfile
 from itertools import zip_longest
 
+import parity_data
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 OLD = "26da4ccdc175ed3bea725bac6f853bd155aa4392"
@@ -82,7 +84,7 @@ KNOWN = [
     ("score/.*/other-build", "a GRCh37 score file is scored on GRCh38 genotypes"),
     ("score/joined.vcf/x", "a haploid call counts one copy in a VCF and two in a .bed"),
     ("score/insertions.bed", "it lists 2^40 readings of the site"),
-    ("score/people256.pgen", "sample numbers are read in one byte where plink2 writes two"),
+    ("score/people(256|65536).pgen", "sample numbers are read in one byte less than plink2 writes"),
 ]
 
 # Largest difference allowed, relative to the largest magnitude in the column. Zero means the same bytes.
@@ -149,8 +151,11 @@ def cases():
             add("score/%s/%s" % (geno, table), "small", score(geno, table + ".txt"), truth=table + ".expected")
         add("score/%s/other-build" % geno, "small", score(geno, "other_build.txt"), refuses=True)
         add("score/%s/x" % geno, "small", score(geno, "x.tsv"), plink2=(joined, "x.tsv", "", PLINK2_TOLERANCE))
-    for geno in ["people256.bed", "people256.pgen"]:
-        add("score/" + geno, "small", score(geno, "people256.tsv"), truth="people256.expected")
+    for geno, size in [("people256.bed", "small"), ("people256.pgen", "small"), ("phased.vcf", "small"), ("phased.pgen", "small"),
+                       ("people65536.bed", "large"), ("people65536.pgen", "large")]:
+        add("score/" + geno, size, score(geno, stem(geno) + ".tsv"), truth=stem(geno) + ".expected")
+    for table in ["few", "clean"]:  # beside a .tbi, so only some of the file need be read
+        add("score/indexed.vcf.gz/" + table, "small", score("indexed.vcf.gz", table + ".tsv"), truth=table + ".expected")
     add("score/insertions.bed", "small", score("insertions.bed", "insertions.tsv"), limits=(30, 8))
     for blocks in ["chrom", "blocks.bed"]:
         add("score/split.bed/blocks-" + blocks, "small", score("split.bed", "catalog", "--blocks " + blocks),
@@ -195,7 +200,7 @@ def cases():
         add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")])
     add("fit/cohort.bed/ld", "large", [fit("cohort.bed", "--ld")])
     for geno, flag in [("tenth.vcf.gz", "--vcf tenth.vcf.gz"), ("tenth.bcf", "--bcf tenth.bcf")]:
-        for table in ["one", "hundred"]:
+        for table in ["one", "hundred", "sparse"]:
             add("score/%s/%s" % (geno, table), "large", score(geno, table + ".tsv"),
                 plink2=(flag, table + ".tsv", "", PLINK2_TOLERANCE))
         add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")])
@@ -646,16 +651,19 @@ class Session(object):
         if self.plink2 is None:
             return
         steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --make-pgen --out joined",
-                           "--bfile people256 --make-pgen --out people256"],
+                           "--bfile people256 --make-pgen --out people256", "--vcf phased.vcf --make-pgen --out phased"],
                  "large": ["--bfile cohort --make-pgen --out cohort",
                            "--bfile cohort --keep tenth.txt --export vcf bgz --out tenth",
                            "--bfile cohort --keep tenth.txt --export bcf --out tenth",
                            "--bfile cohort --keep tenth.txt --make-bed --out tenth",
-                           "--bfile cohort --keep single.txt --make-bed --out single"],
+                           "--bfile cohort --keep single.txt --make-bed --out single",
+                           "--bfile people65536 --make-pgen --out people65536"],
                  "huge": []}[size]
         for step in steps:
             with open(os.path.join(root, "plink2.log"), "a") as log:
                 sh([self.plink2] + step.split() + ["--threads", str(self.options.threads)], cwd=root, stdout=log)
+        if size == "large":
+            parity_data.tabix(os.path.join(root, "tenth.vcf.gz"))
 
     def measure(self, which, program, case, repeat):
         """Run a case once in a new directory. The steps before the last run once per program."""

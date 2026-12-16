@@ -228,6 +228,9 @@ def small_scores(root, rng, sites, people, dosages):
         return None if dosage is None else dosage if allele == by_id[site].alleles[1] else 2000 - dosage
 
     exact_scores(root + "/clean.expected", rows, ["CLEAN"], one, people, copies)
+    few = [0, 1, len(rows) // 2, len(rows) - 1]
+    native_scores(root + "/few.tsv", [rows[i] for i in few], ["FEW"], [one[i] for i in few])
+    exact_scores(root + "/few.expected", [rows[i] for i in few], ["FEW"], [one[i] for i in few], people, copies)
     exact_scores(root + "/wide.expected", rows, names, weights, people, copies)
     held = [i for i, row in enumerate(rows) if (row[0], 0) in dosages]
     exact_scores(root + "/dosage.expected", [rows[i] for i in held], ["CLEAN"], [one[i] for i in held], people, imputed)
@@ -336,21 +339,75 @@ def insertions(root):
     native_scores(root + "/insertions.tsv", [("1:5000", "CA", "C"), ("1:9000", "G", "A")], ["INS"], [["0.3"], ["0.7"]])
 
 
-def people256(root):
-    """Sites with few carriers, which a PGEN stores as lists of sample numbers. From 256 people on plink2 writes
-    each number in two bytes."""
-    rng, people, sites = random.Random(256), ["S%03d" % i for i in range(256)], []
-    for k in range(400):
-        calls = [(0, 0)] * 256
-        for i in rng.sample(range(256), rng.randint(1, 12)):
+def carriers(root, n, count):
+    """Sites with few carriers, which a PGEN stores as lists of sample numbers. plink2 writes a number in one byte
+    more from 256 people on, and again from 65,536."""
+    name = "people%d" % n
+    rng, people, sites = random.Random(n), ["S%05d" % i for i in range(n)], []
+    for k in range(count):
+        calls = [(0, 0)] * n
+        for i in rng.sample(range(n), rng.randint(1, 12)):
             calls[i] = rng.choice([(0, 1), (0, 1), (1, 1), None])
         sites.append(Site("1", 1000 + 10 * k, ["A", "G"], calls))
-    calls_of = {s.id: s.calls for s in sites}
-    rows, weights = [(s.id, "G", "A") for s in sites], [["%.6g" % rng.gauss(0, 0.1)] for _ in sites]
-    write_bed(root + "/people256", sites, people, [1 + i % 2 for i in range(256)])
-    native_scores(root + "/people256.tsv", rows, ["RARE"], weights)
-    exact_scores(root + "/people256.expected", rows, ["RARE"], weights, people,
-                 lambda site, _, i: None if calls_of[site][i] is None else 1000 * sum(calls_of[site][i]))
+    write_bed("%s/%s" % (root, name), sites, people, [1 + i % 2 for i in range(n)])
+    alt_scores("%s/%s" % (root, name), rng, sites, people)
+
+
+def phased(root):
+    """Phased calls at sites with two ALTs, among them people who carry both."""
+    rng, people = random.Random(12), ["S%02d" % i for i in range(60)]
+    sites = [Site("1", 1000 + 10 * k, ["A", "G", "T"], [None if rng.random() < 0.04 else (
+        rng.choice([0, 0, 1, 2]), rng.choice([0, 0, 1, 2])) for _ in people]) for k in range(90)]
+    write(root + "/phased.vcf", vcf_text(sites, ["1"], people).replace("/", "|"))
+    alt_scores(root + "/phased", rng, sites, people)
+
+
+def alt_scores(prefix, rng, sites, people):
+    """A score of one ALT of every site, and its exact answers."""
+    by_id = {s.id: s for s in sites}
+    rows, weights = [(s.id, rng.choice(s.alleles[1:]), s.alleles[0]) for s in sites], [["%.6g" % rng.gauss(0, 0.1)] for _ in sites]
+
+    def copies(site, allele, i):
+        call = by_id[site].calls[i]
+        return None if call is None else 1000 * call.count(by_id[site].alleles.index(allele))
+
+    native_scores(prefix + ".tsv", rows, ["ALT"], weights)
+    exact_scores(prefix + ".expected", rows, ["ALT"], weights, people, copies)
+
+
+def tabix(path):
+    """Write the index that `tabix -p vcf` would: for each bin and each 16 kb window, where its records are."""
+    chroms, at, line, begin = {}, 0, b"", 0
+    with open(path, "rb") as data:
+        for head in iter(lambda: data.read(18), b""):
+            size = struct.unpack("<H", head[16:])[0] + 1
+            text, cut = zlib.decompress(data.read(size - 18)[:-8], -15), 0
+            while cut < len(text):
+                stop = text.find(b"\n", cut) + 1
+                line += text[cut:stop or len(text)]
+                if not stop:
+                    break
+                after = at << 16 | stop if stop < len(text) else at + size << 16
+                if line[:1] != b"#":
+                    chrom, pos, _, ref = line.split(b"\t", 4)[:4]
+                    first, last = int(pos) - 1, int(pos) + len(ref) - 2
+                    number = next((base + (first >> shift) for shift, base in ((14, 4681), (17, 585), (20, 73), (23, 9), (26, 1))
+                                   if first >> shift == last >> shift), 0)
+                    bins, windows = chroms.setdefault(chrom, ({}, {}))
+                    bins[number] = bins.get(number, (begin, 0))[0], after
+                    for window in range(first >> 14, (last >> 14) + 1):
+                        windows.setdefault(window, begin)
+                line, begin, cut = b"", after, stop
+            at += size
+    names = b"".join(c + b"\0" for c in chroms)
+    out = [b"TBI\1" + struct.pack("<8i", len(chroms), 2, 1, 2, 0, ord("#"), 0, len(names)) + names]
+    for bins, windows in chroms.values():
+        out.append(struct.pack("<i", len(bins)) + b"".join(struct.pack("<IiQQ", b, 1, *span) for b, span in bins.items()))
+        offsets = [0]
+        for window in range(max(windows) + 1):
+            offsets.append(windows.get(window, offsets[-1]))
+        out.append(struct.pack("<i%dQ" % (len(offsets) - 1), len(offsets) - 1, *offsets[1:]))
+    bgzf(path + ".tbi", b"".join(out))
 
 
 def small(root):
@@ -364,6 +421,8 @@ def small(root):
     text = vcf_text(sites, chroms, people).encode()
     write(root + "/joined.vcf", text.decode())
     bgzf(root + "/joined_bgz.vcf.gz", text)
+    bgzf(root + "/indexed.vcf.gz", text)
+    tabix(root + "/indexed.vcf.gz")
     with gzip.GzipFile(root + "/joined_gz.vcf.gz", "wb", mtime=0) as out:
         out.write(text)
     bgzf(root + "/joined.bcf", bcf_bytes(sites, chroms, people))
@@ -404,7 +463,8 @@ def small(root):
     small_scores(root, rng, sites, people, dosages)
     known(root)
     insertions(root)
-    people256(root)
+    carriers(root, 256, 400)
+    phased(root)
 
     # One consumer genotype file, with the reference it needs.
     snps = [s for s in biallelic if len(s.alleles[0]) == len(s.alleles[1]) == 1]
@@ -579,6 +639,7 @@ def large(root):
     random_score(root + "/genome.tsv", rng, scored, ["GENOME"])
     calibration(root, rng, 20000, 6)
     hard_calibration(root, rng)
+    carriers(root, 65536, 60)
 
 
 if __name__ == "__main__":
