@@ -229,6 +229,7 @@ def small_scores(root, rng, sites, people, dosages):
         return None if dosage is None else dosage if allele == by_id[site].alleles[1] else 2000 - dosage
 
     exact_scores(root + "/clean.expected", rows, ["CLEAN"], one, people, copies)
+    exact_scores(root + "/conflict.expected", rows, ["CLEAN"], one, people, lambda *at: None if at[2] == 5 else copies(*at))
     few = [0, 1, len(rows) // 2, len(rows) - 1]
     native_scores(root + "/few.tsv", [rows[i] for i in few], ["FEW"], [one[i] for i in few])
     exact_scores(root + "/few.expected", [rows[i] for i in few], ["FEW"], [one[i] for i in few], people, copies)
@@ -353,13 +354,19 @@ def known(root):
           "ref\t0\t0\t-1.75\t0\nhet\t3.25\t0\t-2.125\t0\nalt\t-1\t0\t-2\t0\n"
           "none\t0\t100\t0\t100\nhalf\t5.5\t50\t0\t75\nbad\t3.75\t0\t-2\t25\n")
 
-    # One site on two lines, the first without its second allele. 0/0 there and 0/1 here contradict each other.
-    twice = [Site("1", 1000, ["A"], [(0, 0), (0, 0), None, None]), Site("1", 1000, ["A", "G"], [(0, 0), (0, 1), (0, 1), None]),
-             Site("1", 2000, ["A", "G"], [(0, 1)] * 4)]
-    write(root + "/listed_twice.vcf", vcf_text(twice, ["1"], ["ref", "both", "het", "none"]))
-    native_scores(root + "/listed_twice.tsv", [("1:1000", "G", "A"), ("1:2000", "G", "A")], ["TWICE"], [["1"], ["2"]])
-    write(root + "/listed_twice.expected", "#IID\tTWICE_AVG\tTWICE_MISSING_PCT\n"
-          "ref\t1\t0\nboth\t2\t50\nhet\t1.5\t0\nnone\t2\t50\n")
+    # One site on two rows, the first without its second allele: it counts for those without a call on the other.
+    # And one on two rows that name both alleles, where the second person's calls contradict each other.
+    people = ["ref", "both", "het", "none", "hom"]
+    rows = [(1000, [], "00 00 .. .. 00"), (1000, ["G"], "00 01 01 .. .."), (1500, ["G"], "00 01 00 00 00"),
+            (1500, ["G"], "00 11 00 00 00"), (2000, ["G"], "01 01 01 01 01")]
+    twice = [Site("1", pos, ["A"] + alt, [None if x == ".." else tuple(map(int, x)) for x in text.split()]) for pos, alt, text in rows]
+    write(root + "/listed_twice.vcf", vcf_text(twice, ["1"], people))
+    for s in twice:
+        s.alleles = (s.alleles + ["0"])[:2]
+    write_bed(root + "/listed_twice", twice, people, [1, 2, 1, 2, 1])
+    native_scores(root + "/listed_twice.tsv", [("1:%d" % pos, "G", "A") for pos in (1000, 1500, 2000)], ["TWICE"], [["1"], ["4"], ["2"]])
+    write(root + "/listed_twice.expected", "#IID\tTWICE_AVG\tTWICE_MISSING_PCT\n" + "".join("%s\t%r\t%r\n" % row for row in [
+        ("ref", 2 / 3.0, 0.0), ("both", 1.5, 100 / 3.0), ("het", 1.0, 0.0), ("none", 1.0, 100 / 3.0), ("hom", 2 / 3.0, 0.0)]))
 
 
 def insertions(root):
@@ -488,7 +495,7 @@ def small(root):
     rng.shuffle(shuffled)
     write_bed(root + "/shuffled", shuffled, people, sexes)
     # Every variant on two rows with each person called on one of them, so nothing changes; and the
-    # same with one person called differently on both, which must be refused.
+    # same with one person called differently on both, who then has no call at all.
     for name, conflict in [("twice", False), ("conflict", True)]:
         doubled = []
         for s in rows:
@@ -519,6 +526,7 @@ def small(root):
 
     write(root + "/half.txt", "".join(p + "\n" for i, p in enumerate(people) if i // POPULATIONS % 2))
     write(root + "/sites.txt", "".join("%s\t%d\n" % (s.chrom, s.pos) for s in biallelic[::2]))
+    write(root + "/sites.ids", "".join(s.id + "\n" for s in biallelic[::2]))
     write(root + "/blocks.bed", "1\t0\t1000000\ta\n1\t1000000\t3500000\tb\n22\t500000\t3000000\tc\n")
     calibration(root, rng, 1200, 2)
 
@@ -533,6 +541,8 @@ def calibration(root, rng, n, k):
               "predict": ["sample_id\tscore\tsex" + pcs],
               "survival": ["sample_id\tage_entry\tage_exit\tevent_target\tevent_competing\tpgs\tsex" + pcs],
               "survival_predict": ["sample_id\tage_entry\tage_exit\tpgs\tsex" + pcs]}
+    true = {"binary": ["sample_id\tprediction\n"], "continuous": ["sample_id\tprediction\n"],
+            "survival": ["sample_id\tconditional_risk\n"]}
     for i in range(n):
         name, sex, pc = "T%05d" % i, rng.randint(0, 1), [rng.gauss(0, 1) for _ in range(k)]
         person = [rng.gauss(0, 1), sex] + pc
@@ -546,8 +556,13 @@ def calibration(root, rng, n, k):
         leave = min(failure, other, censored)
         tables["survival"].append(row(name, entry, leave, float(leave == failure), float(leave == other), *person))
         tables["survival_predict"].append(row(name, entry, entry + 10, *person))
+        true["binary"].append(row(name, 0.5 * math.erfc(-index / 2 ** 0.5)))
+        true["continuous"].append(row(name, index))
+        true["survival"].append(row(name, 1 - math.exp(-0.3 * math.exp(0.4 * index))))
     for name, lines in tables.items():
         write("%s/%s.tsv" % (root, name), "".join(lines))
+    for name, lines in true.items():
+        write("%s/%s.expected" % (root, name), "".join(lines))
 
 
 def hard_calibration(root, rng):
@@ -555,15 +570,18 @@ def hard_calibration(root, rng):
     scores = [math.exp((i + 0.5) / 64 * 2.5) - 4.0 for i in range(64)]
     signal = [0.6 * x + 1.3 * math.sin(i * 2.3) for i, x in enumerate(scores)]
     middle = sorted(signal)[32]
-    write(root + "/skewed.tsv", "phenotype\tscore\tsex\n" + "".join(
-        "%d\t%r\t%d\n" % (signal[i] > middle, scores[i], i % 2) for i in range(64)))
+    tables = {"skewed": ["phenotype\tscore\tsex\n"] + ["%d\t%r\t%d\n" % (signal[i] > middle, scores[i], i % 2) for i in range(64)]}
     lines = ["phenotype\tscore\tsex" + "".join("\tPC%d" % (i + 1) for i in range(6)) + "\n"]
     for _ in range(200):
         z, sex, pc = rng.gauss(0, 1), rng.randint(0, 1), [rng.gauss(0, 1) for _ in range(6)]
         case = rng.gauss(0, 1) < -1 + 0.2 * sex + 0.3 * pc[0] + 0.55 * z
         lines.append("%d\t%r\t%d" % (case, -7.55e-4 + 4.51e-4 * z, sex) + "".join(
             "\t%r" % (x * scale) for x, scale in zip(pc, [98.7, 82.2, 54.4, 29.4, 4.9, 35.2])) + "\n")
-    write(root + "/raw.tsv", "".join(lines))
+    tables["raw"] = lines
+    for name, lines in tables.items():
+        write("%s/%s.tsv" % (root, name), "".join(lines))
+        ids = ["sample_id"] + ["T%03d" % i for i in range(len(lines) - 1)]
+        write("%s/%s_predict.tsv" % (root, name), "".join(i + "\t" + l.split("\t", 1)[1] for i, l in zip(ids, lines)))
 
 
 # ---------------------------------------------------------------- large
@@ -639,7 +657,9 @@ def cohort_with_scores(root, rng, n, *shape, **options):
     write(root + "/tenth.txt", "".join("P%06d\n" % i for i in range(0, n, 10)))
     write(root + "/single.txt", "P%06d\n" % (n // 2 + 1))
     with open(root + "/cohort.fam") as fam:
-        write(root + "/sex.txt", "#IID\tSEX\n" + "".join("%s\t%s\n" % (l.split()[1], l.split()[4]) for l in fam))
+        sexes = ["%s\t%s\n" % (l.split()[1], l.split()[4]) for l in fam]
+    write(root + "/sex.txt", "#IID\tSEX\n" + "".join(sexes))
+    write(root + "/tenth_sex.txt", "#IID\tSEX\n" + "".join(sexes[::10]))
     write(root + "/autosomes.txt", "".join("%s\t%d\n" % s[:2] for s in sites))
     random_score(root + "/one.tsv", rng, sites, ["ONE"])
     random_score(root + "/sparse.tsv", rng, sites[::80], ["SPARSE"])

@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
-"""Build an old and a new gnomon, run both on the same synthetic data, and compare them.
+"""Build gnomon, run it on synthetic data, and check every result against something independent.
 
-    python3 benches/parity.py                      everything: 26da4ccd against this checkout
-    python3 benches/parity.py --size small         correctness only, a few minutes
+    python3 benches/parity.py --size small         this checkout; correctness only, a few minutes
+    python3 benches/parity.py                      and larger data, with time and memory
+    python3 benches/parity.py --old REV_OR_BINARY  the same, next to another version
+    python3 benches/parity.py --new REV_OR_BINARY  not this checkout
     python3 benches/parity.py --only 'score.*bcf'  some cases
     python3 benches/parity.py --size huge          500,000 people
-    python3 benches/parity.py --new REV_OR_BINARY --old REV_OR_BINARY
     python3 benches/parity.py --list               the cases
-    python3 benches/parity.py --compare A.sscore B.sscore    two outputs you already have
 
-It reports differences in results, wall time, CPU time and peak memory. Scores must be the same bytes
-as before, equal the exact answers that parity_data.py works out, and agree with plink2; other results
-have the tolerances below. The exit code is 1 if anything fails.
+Scores must equal the exact answers that parity_data.py works out, and agree with plink2. Other
+results are held to plink2, to what the data was made from, or to another run that must give the same:
+another format, one thread, one person alone. Nothing excuses a case. The exit code is 1 if one fails.
 
-When you change the command line or an output file, change COMMANDS["new"] or OUTPUTS["new"] in the
-same commit. When a result changes on purpose, add it to INTENDED; if that mends a fault, take the
-fault out of KNOWN. An input that must be refused is a case with refuses=True. Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux
-when it is not on PATH.
+With --old, the report also has that version's time and memory, and names the results that changed. A
+change fails only where nothing independent checks the case.
+
+When you change the command line or an output file, change COMMANDS or OUTPUTS in the same commit, and
+put the old form in OLD_COMMANDS or OLD_OUTPUTS. An input that must be refused is a case with
+refuses=True. Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux when it is not
+on PATH.
 """
 import argparse
 import array
@@ -36,17 +39,15 @@ import sys
 import tempfile
 import time
 import zipfile
-from itertools import zip_longest
 
 import parity_data
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-OLD = "26da4ccdc175ed3bea725bac6f853bd155aa4392"
 
-# ------------------------------------------------------------------ what each program is told
+# ------------------------------------------------------------------ what the program is told
 
-COMMANDS = {"old": {
+COMMANDS = {
     "score": "score {score} {geno} --build 38 --out out",
     "fit": "fit {geno} --build 38",
     "project": "project {geno} --build 38",
@@ -54,47 +55,28 @@ COMMANDS = {"old": {
     "all": "all {score} {geno} --build 38 --out out",
     "train": "train {table} --num-pcs {pcs}",
     "infer": "infer {table} --model model.json",
-}}
-COMMANDS["new"] = dict(COMMANDS["old"])
+}
+OLD_COMMANDS = {}  # those that the --old version spells differently
 
 # Where each command leaves its results, relative to its working directory. {stem} is the genotype
 # path without its format's extension.
-OUTPUTS = {"old": {
+OUTPUTS = {
     "score": {"scores": "out.sscore"},
     "fit": {"pcs": "{stem}.hwe_scores.bin", "variance": "{stem}.hwe_summary.tsv"},
     "project": {"pcs": "{stem}.projection_scores.bin"},
     "terms": {"sex": "out.sex.tsv"},
     "all": {"scores": "out.sscore", "pcs": "out.projection_scores.bin", "sex": "out.sex.tsv"},
     "infer": {"predictions": "predictions.tsv"},
-}}
-OUTPUTS["new"] = {k: dict(v) for k, v in OUTPUTS["old"].items()}
+}
+OLD_OUTPUTS = {}
 
-# Results that changed on purpose: (case name pattern, output, reason, what is allowed). What is allowed
-# is the digest of the new output, which the report prints; or, where the numbers depend on the
-# machine, the largest relative difference. Anything else still fails, and so does an entry for a
-# case that no longer differs. No entry excuses a crash, a wrong answer or a disagreement with plink2.
-INTENDED = [
-]
-
-# Faults of the old program that are still there: (case name pattern, reason). An entry excuses a case
-# only while its result is the old one, and fails once the fault is gone.
-KNOWN = [
-    ("score/.*/dominance", "dominant and recessive weights are scored as additive ones"),
-    ("score/.*/compound", "interaction, haplotype and diplotype weights are scored as those of one variant"),
-    ("score/.*/other-build", "a GRCh37 score file is scored on GRCh38 genotypes"),
-    ("score/joined.vcf/x", "a haploid call counts one copy in a VCF and two in a .bed"),
-    ("score/insertions.bed", "it lists 2^40 readings of the site"),
-    ("score/people(256|65536).pgen", "sample numbers are read in one byte less than plink2 writes"),
-    ("score/(zero.bed|dot.vcf|consumer.txt)", "a site where nobody carries the second allele is not matched"),
-    ("score/fixed.pgen", "every record is read one byte late, so people get each other's calls"),
-]
-
-# Largest difference allowed, relative to the largest magnitude in the column. Zero means the same bytes.
+# Largest difference from the old version that is not a change, relative to the largest magnitude in the column.
 TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
              "predictions": 1e-4}
 ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file or another number of threads
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
+MODEL_TOLERANCE = 0.5  # typical error of a prediction, as a share of how much the true risks vary
 PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's PCs; plink2's solver is approximate
 
 # ------------------------------------------------------------------ the cases
@@ -110,7 +92,8 @@ class Case(object):
         self.files = files            # (file of the data, where it must be in the empty home)
         self.extra = extra or {}      # further outputs: kind -> path
         self.plink2 = plink2          # (genotype flags, score file or None for a PCA, further flags, tolerance)
-        self.truth = truth            # file with the exact scores
+        # What is true, as kind of output -> file. A name alone is that of the exact scores.
+        self.truth = {"scores": truth} if isinstance(truth, str) else truth or {}
         self.says = says              # phrases the program must tell the user
         self.limits = limits          # seconds and GB, for a case that is known to run away
         self.refuses = refuses        # the input is contradictory: a score for it would be made up
@@ -132,11 +115,10 @@ def cases():
         for table in ["clean.tsv", "wide.tsv"]:
             add("score/%s/%s" % (geno, table[:-4]), "small", score(geno, table),
                 plink2=(joined, table, "", PLINK2_TOLERANCE), truth=table[:-4] + ".expected")
-        add("score/%s/catalog" % geno, "small", score(geno, "catalog", "--unmatched-report unmatched.tsv"),
-            extra={"unmatched": "unmatched.tsv"})
-        add("score/%s/catalog-keep-sums" % geno, "small",
-            score(geno, "catalog", "--keep half.txt --emit-components"))
-        add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")])
+        other = "joined.vcf" if geno == "split.bed" else "split.bed"
+        for name, flags in [("catalog", ""), ("catalog-keep-sums", "--keep half.txt --emit-components")]:
+            add("score/%s/%s" % (geno, name), "small", score(geno, "catalog", flags), like=score(other, "catalog", flags))
+        add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"})
     add("score/dosage.vcf/clean", "small", score("dosage.vcf", "clean.tsv"),
         plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
     add("score/known.bed", "small", score("known.bed", "known"), truth="known.expected", says=["calls they need disagree"])
@@ -148,7 +130,8 @@ def cases():
     # gives the same sums, but leaves weights of the unnamed allele out of its count.
     for geno in ["named.bed", "zero.bed", "dot.vcf"]:
         add("score/" + geno, "small", score(geno, "carried.tsv"), truth="carried.expected")
-    add("score/listed_twice.vcf", "small", score("listed_twice.vcf", "listed_twice.tsv"), truth="listed_twice.expected")
+    for geno in ["listed_twice.vcf", "listed_twice.bed"]:
+        add("score/" + geno, "small", score(geno, "listed_twice.tsv"), truth="listed_twice.expected", says=["disagree"])
     add("score/split.bed/keep", "small", score("split.bed", "clean.tsv", "--keep half.txt"),
         plink2=(joined, "clean.tsv", "--keep half.txt", PLINK2_TOLERANCE), like=score("split.bed", "clean.tsv"))
     add("score/alone.bed", "small", score("alone.bed", "catalog"), like=score("split.bed", "catalog"))
@@ -156,7 +139,7 @@ def cases():
     add("terms/alone.bed", "small", [("terms", {"geno": "alone.bed"}, "")], like=[("terms", {"geno": "split.bed"}, "")])
     add("score/twice.bed/clean", "small", score("twice.bed", "clean.tsv"),
         plink2=(joined, "clean.tsv", "", PLINK2_TOLERANCE))
-    add("score/conflict.bed/clean", "small", score("conflict.bed", "clean.tsv"), refuses=True)
+    add("score/conflict.bed/clean", "small", score("conflict.bed", "clean.tsv"), truth="conflict.expected", says=["disagree"])
     for geno in ["split.bed", "joined.vcf"]:
         for table in ["dominance", "compound"]:
             add("score/%s/%s" % (geno, table), "small", score(geno, table + ".txt"), truth=table + ".expected")
@@ -170,18 +153,24 @@ def cases():
     for table in ["few", "clean"]:  # beside a .tbi, so only some of the file need be read
         add("score/indexed.vcf.gz/" + table, "small", score("indexed.vcf.gz", table + ".tsv"), truth=table + ".expected")
     add("score/insertions.bed", "small", score("insertions.bed", "insertions.tsv"), limits=(30, 8))
+    add("score/split.bed/unmatched", "small", score("split.bed", "catalog", "--unmatched-report unmatched.tsv"),
+        extra={"unmatched": "unmatched.tsv"}, like=score("split.bed", "catalog"))
     for blocks in ["chrom", "blocks.bed"]:
         add("score/split.bed/blocks-" + blocks, "small", score("split.bed", "catalog", "--blocks " + blocks),
-            extra={"blocks": "out.sscore.blocks.tsv"})
+            extra={"blocks": "out.sscore.blocks.tsv"}, like=score("split.bed", "catalog"))
 
     fit = lambda geno, flags="": ("fit", {"geno": geno}, "--components 4 " + flags)
     for geno in ["split.bed", "joined.pgen", "joined.vcf", "joined_bgz.vcf.gz", "joined.bcf", "vcfs"]:
-        add("fit/%s" % geno, "small", [fit(geno)])
-        add("project/%s" % geno, "small", [fit(geno, "--keep half.txt"), ("project", {"geno": geno}, "")])
-        add("all/%s" % geno, "small",
-            [fit(geno, "--keep half.txt"), ("all", {"geno": geno, "score": "clean.tsv"}, "")])
+        other = "joined.vcf" if geno == "split.bed" else "split.bed"
+        listed = "--list sites.txt"
+        projected = lambda geno: [fit(geno, listed + " --keep half.txt"), ("project", {"geno": geno}, "")]
+        add("fit/%s" % geno, "small", [fit(geno, listed)], like=[fit(other, listed)],
+            plink2=(joined, None, "--extract sites.ids", PCA_TOLERANCE))
+        add("project/%s" % geno, "small", projected(geno), like=projected(other))
+        add("all/%s" % geno, "small", projected(geno)[:1] + [("all", {"geno": geno, "score": "clean.tsv"}, "")],
+            like=projected(geno), truth={"scores": "clean.expected", "sex": "sex.txt"})
     add("fit/split.bed/one-thread", "small", [fit("split.bed")], like=[fit("split.bed")], threads=1)
-    for name, flags in [("screens", "--maf 0.05 --geno 0.05 --mind 0.2"), ("list", "--list sites.txt"),
+    for name, flags in [("screens", "--maf 0.05 --geno 0.05 --mind 0.2"), ("all-sites", ""),
                         ("ld", "--ld"), ("ld-sites", "--ld --sites_window 21"), ("markers", "--markers 2000"),
                         ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp_window 100000")]:
         add("fit/split.bed/" + name, "small", [fit("split.bed", flags)])
@@ -198,9 +187,10 @@ def cases():
     # skewed and raw are the tables of issues 2405 and 2402: 64 people, and a score measured in ten-thousandths.
     for size, name, pcs in [("small", "binary", 2), ("small", "continuous", 2), ("small", "survival", 2),
                             ("large", "skewed", 0), ("large", "raw", 6), ("large", "binary", 6), ("large", "survival", 6)]:
-        predict = {"binary": "predict", "continuous": "predict", "survival": "survival_predict"}.get(name, name)
+        predict = {"binary": "predict", "continuous": "predict", "survival": "survival_predict"}.get(name, name + "_predict")
         add("train/" + name, size, [("train", {"table": name + ".tsv", "pcs": pcs}, "")],
-            then=[("infer", {"table": predict + ".tsv"}, "")])
+            then=[("infer", {"table": predict + ".tsv"}, "")],
+            truth=None if name in ("skewed", "raw") else {"predictions": name + ".expected"})
 
     for geno, flag in [("cohort.bed", "--bfile cohort"), ("cohort.pgen", "--pfile cohort")]:
         for table in ["one", "sparse", "hundred"]:
@@ -211,14 +201,14 @@ def cases():
         add("fit/%s" % geno, "large", [fit(geno, "--list autosomes.txt")],
             plink2=(flag, None, "--autosome", PCA_TOLERANCE))
         add("project/%s" % geno, "large", [fit(geno, "--keep tenth.txt"), ("project", {"geno": geno}, "")])
-        add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")])
+        add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"})
     add("fit/cohort.bed/ld", "large", [fit("cohort.bed", "--ld")])
     for geno, flag in [("tenth.vcf.gz", "--vcf tenth.vcf.gz --update-sex sex.txt"),
                        ("tenth.bcf", "--bcf tenth.bcf --update-sex sex.txt")]:
         for table in ["one", "hundred", "sparse"]:
             add("score/%s/%s" % (geno, table), "large", score(geno, table + ".tsv"),
                 plink2=(flag, table + ".tsv", "", PLINK2_TOLERANCE))
-        add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")])
+        add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")], truth={"sex": "tenth_sex.txt"})
     add("fit/tenth.vcf.gz", "large", [fit("tenth.vcf.gz")])
     add("score/tenth.bed/5000-scores", "large", score("tenth.bed", "many"))
     add("score/single.bed/one", "large", score("single.bed", "one.tsv"),
@@ -407,12 +397,14 @@ def stem(geno):
 
 def argv(which, step):
     command, values, flags = step
-    return (COMMANDS[which][command].format(**values) + " " + flags).split()
+    form = which == "old" and OLD_COMMANDS.get(command) or COMMANDS[command]
+    return (form.format(**values) + " " + flags).split()
 
 
 def expected_outputs(which, case):
     command, values, _ = (case.then or case.steps)[-1]
-    found = {k: v.format(stem=stem(values.get("geno", ""))) for k, v in OUTPUTS[which][command].items()}
+    paths = which == "old" and OLD_OUTPUTS.get(command) or OUTPUTS[command]
+    found = {k: v.format(stem=stem(values.get("geno", ""))) for k, v in paths.items()}
     found.update(case.extra)
     return found
 
@@ -518,24 +510,6 @@ def compare(kind, old, new, tolerance):
     return relative[worst], None
 
 
-def digest(lines):
-    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
-
-
-def judge(kind, old, new, entry):
-    """(gap, what is wrong, why the change is allowed) for one output. old and new are functions that give its lines."""
-    if all(a == b for a, b in zip_longest(old(), new())):
-        return 0.0, entry and "INTENDED lists a change that is not there", None
-    gap, wrong = compare(kind, old(), new(), TOLERANCE[kind])
-    if not wrong and TOLERANCE[kind] == 0:
-        wrong = "the same values, written differently"
-    if not wrong:
-        return gap, entry and "INTENDED lists a change that is not there", None
-    if entry and (gap <= entry[3] if isinstance(entry[3], float) else digest(new()) == entry[3]):
-        return gap, None, entry[2]
-    return gap, "%s%s [new output %s]" % ("not the change INTENDED allows: " if entry else "", wrong, digest(new())), None
-
-
 def self_check():
     """The comparison must reject what it exists to catch, or a pass means nothing."""
     table = ["#N\tx", "#IID\tA_AVG\tA_MISSING_PCT", "p\t0.5\t1.5", "q\t-0.25\t0.0"]
@@ -551,12 +525,6 @@ def self_check():
         assert compare(kind, a, b, TOLERANCE[kind])[1] is None, (kind, a, b)
     for kind, a, b in bad:
         assert compare(kind, a, b, TOLERANCE[kind])[1], (kind, a, b)
-    new = table[:2] + ["p\t0.75\t1.5", table[3]]
-    for changed, entry, passes in [
-            (new, None, False), (new, digest(new), True), (new, digest(table), False), (new, 0.6, True), (new, 0.4, False),
-            (table, None, True), (table, digest(table), False), (table[:2] + ["p\t0.50\t1.5", table[3]], None, False)]:
-        entry = entry and ("", "scores", "a reason", entry)
-        assert (judge("scores", lambda: table, lambda: changed, entry)[1] is None) == passes, (changed, entry)
 
 
 def averages(sscore):
@@ -583,6 +551,33 @@ def compare_truth(sscore, expected):
                 if gap >= worst:
                     worst, wrong = gap, "%s of %s is %r, not %r" % (name, person, ours[person][name], value)
     return worst, wrong
+
+
+def compare_sex(table, expected):
+    """The sex of everybody, against the one the genotypes were made for."""
+    rows = [l.split("\t") for l in as_text(table)]
+    ours = {row[0]: row[rows[0].index("Sex")] for row in rows[1:]}
+    truth = {person: ["male", "female"][int(sex) - 1] for person, sex in (l.split("\t") for l in as_text(expected) if l[0] != "#")}
+    if set(ours) != set(truth):
+        return 1.0, "other people than expected: %d against %d" % (len(ours), len(truth))
+    wrong = ["%s is %s, not %s" % (p, ours[p], truth[p]) for p in sorted(ours) if ours[p] != truth[p]]
+    return len(wrong) / float(len(truth)), "; ".join(["%d of %d people" % (len(wrong), len(truth))] + wrong[:3]) if wrong else None
+
+
+def compare_model(table, expected):
+    """The typical error of the predictions, where 1 is what the average risk for everybody would give."""
+    rows = [l.split("\t") for l in as_text(table)]
+    truth = dict(l.split("\t") for l in as_text(expected))
+    column = rows[0].index(truth.pop("sample_id"))
+    ours, truth = {row[0]: float(row[column]) for row in rows[1:]}, {k: float(v) for k, v in truth.items()}
+    if set(ours) != set(truth):
+        return 1.0, "other people than expected: %d against %d" % (len(ours), len(truth))
+    mean = sum(truth.values()) / len(truth)
+    error = (sum((ours[p] - t) ** 2 for p, t in truth.items()) / sum((t - mean) ** 2 for t in truth.values())) ** 0.5
+    return error, None if error <= MODEL_TOLERANCE else "the typical error is %.2f of how much the true risks vary" % error
+
+
+TRUTH = {"scores": compare_truth, "sex": compare_sex, "predictions": compare_model}
 
 
 def compare_plink2(sscore, plink, tolerance):
@@ -626,18 +621,6 @@ def compare_pca(pcs, eigenvectors, tolerance):
 
 # ------------------------------------------------------------------ the whole comparison
 
-def data_digest(root):
-    """Of the files parity_data.py wrote, unpacked, because compressors differ."""
-    total = hashlib.sha256()
-    for base, folders, names in os.walk(root):
-        folders.sort()
-        for name in sorted(names):
-            path = os.path.join(base, name)
-            with (gzip.open if name.endswith((".gz", ".bcf")) else open)(path, "rb") as data:
-                total.update(os.path.relpath(path, root).encode() + b"\0" + data.read())
-    return total.hexdigest()
-
-
 class Session(object):
     def __init__(self, options, work):
         self.options, self.work = options, work
@@ -654,14 +637,12 @@ class Session(object):
                 os.makedirs(root)
                 start = time.time()
                 sh([sys.executable, os.path.join(HERE, "parity_data.py"), size, root])
-                made = data_digest(root) if size == "small" else ""
                 self.convert(size, root)
                 for base, _, names in os.walk(root):
                     for name in names:
                         os.chmod(os.path.join(base, name), 0o444)
                 print("data: %s in %.0f s" % (root, time.time() - start))
-                with open(root + ".done", "w") as done:
-                    done.write(made)
+                open(root + ".done", "w").close()
             self.data[size] = root
         return self.data[size]
 
@@ -735,8 +716,8 @@ class Session(object):
                     return 1.0, "the run to compare with did not write " + paths[kind]
                 people = {line.split("\t", 1)[0] for line in as_text(os.path.join(place, path))}
                 theirs = (l for l in as_text(os.path.join(other, paths[kind])) if l[0] == "#" or l.split("\t", 1)[0] in people)
-                # As scores: the model is the same, so even the sign of a PC must be.
-                gap, wrong = compare("scores", theirs, as_text(os.path.join(place, path)), min(TOLERANCE[kind], ALONE_TOLERANCE))
+                # PCs as scores: even their signs must be the same.
+                gap, wrong = compare("scores" if kind == "pcs" else kind, theirs, as_text(os.path.join(place, path)), min(TOLERANCE[kind], ALONE_TOLERANCE))
                 worst = max(worst, gap)
         return worst, wrong
 
@@ -773,118 +754,80 @@ def unsaid(case, place):
     return [phrase for phrase in case.says if phrase not in text]
 
 
-def settle(row):
-    """Apply KNOWN to a finished case."""
-    reason = next((why for pattern, why in KNOWN if re.match("(?:%s)$" % pattern, row["case"])), None)
-    if reason and not row["failed"]:
-        row.update(failed=True, detail="KNOWN lists a fault that is gone: " + reason)
-    elif reason and row["status"] in ("identical", "NOT REFUSED", "BOTH FAIL"):
-        row.update(failed=False, status="known fault", detail=reason)
-    return row
-
-
-def one_case(session, case, programs, golden, saved):
-    options, row = session.options, {"case": case.name, "size": case.size}
+def one_case(session, case, programs):
+    options, row, checks = session.options, {"case": case.name, "size": case.size, "failed": False}, {}
     genotype = case.steps[-1][1].get("geno", "")
     data = session.data_for(case.size)
     if genotype and not os.path.exists(os.path.join(data, genotype)):
-        return dict(row, status="NOT RUN", failed=False, detail="no plink2 to write " + genotype)
+        return dict(row, status="NOT RUN", detail="no plink2 to write " + genotype)
     if case.limits[1] and platform.system() != "Linux":
-        return dict(row, status="NOT RUN", failed=False, detail="it can take all memory, and only Linux lets us cap it")
-    results, places, checks = {}, {}, {}
-    repeats = 1 if case.size == "small" else options.repeat
-    labels = [w for w in ("old", "new") if w in programs]
-    for r in range(repeats):
+        return dict(row, status="NOT RUN", detail="it can take all memory, and only Linux lets us cap it")
+    results, places = {}, {}
+    labels = sorted(programs)
+    for r in range(1 if case.size == "small" else options.repeat):
         for which in labels if r % 2 == 0 else labels[::-1]:  # alternate the order, so drift hits both
+            if which in results and results[which][-1]["code"] != 0:
+                continue
             result, cwd = session.measure(which, programs[which], case, r)
             results.setdefault(which, []).append(result)
             if r == 0:
                 places[which] = cwd
                 continue
-            for kind, path in expected_outputs(which, case).items() if result["code"] == 0 else []:
+            for kind, path in expected_outputs(which, case).items() if which == "new" and result["code"] == 0 else []:
                 first, again = os.path.join(places[which], path), os.path.join(cwd, path)
                 if os.path.exists(first) and not (os.path.exists(again) and filecmp.cmp(first, again, shallow=False)):
-                    wrong = compare(kind, as_text(first), as_text(again), TOLERANCE[kind])[1] if os.path.exists(again) \
-                        else "not written every time"
-                    if wrong:
-                        checks.setdefault("the first run", {})[which] = (1.0, "%s, run %d: %s" % (kind, r + 1, wrong))
+                    checks["the first run"] = max(checks.get("the first run", (0.0, None)), compare(
+                        kind, as_text(first), as_text(again), TOLERANCE[kind]) if os.path.exists(again)
+                        else (1.0, "%s is not written every time" % kind), key=lambda found: (found[1] is not None, found[0]))
             shutil.rmtree(cwd)
-        if any(runs[-1]["code"] != 0 for runs in results.values()):
-            break  # so the last run of each is the one that failed
+    paths = {which: {k: os.path.join(places[which], v) for k, v in expected_outputs(which, case).items()}
+             for which in labels if places[which]}
     for which, runs in results.items():
-        row[which] = {"code": runs[-1]["code"], "wall": median([x["wall"] for x in runs]),
+        last = runs[-1]
+        gone = [os.path.basename(p) for p in paths[which].values() if not os.path.exists(p)] \
+            if last["code"] == 0 and not case.refuses else []
+        row[which] = {"code": "no output" if gone else last["code"], "wall": median([x["wall"] for x in runs]),
                       "cpu": median([x["cpu"] for x in runs]), "mb": max(x["mb"] for x in runs),
-                      "walls": [round(x["wall"], 3) for x in runs], "log": runs[-1]["log"] if runs[-1]["code"] else ""}
-
+                      "walls": [round(x["wall"], 3) for x in runs],
+                      "log": "did not write " + ", ".join(gone) if gone else last["log"] if last["code"] else ""}
+    code, log = row["new"]["code"], row["new"]["log"]
+    silent = unsaid(case, places["new"]) if places["new"] else []
+    if silent:
+        checks["the message"] = 1.0, "it does not say '%s'" % "', '".join(silent)
     if case.refuses:  # an error message and exit code 1; not a crash, and not a result
-        refused = row["new"]["code"] in (1, 2)
-        silent = unsaid(case, places["new"]) if refused else []
-        return settle(dict(row, status="refused" if refused else "NOT REFUSED", failed=not refused or bool(silent),
-                           detail="; ".join(["it does not say '%s'" % phrase for phrase in silent] + [row["new"]["log"]])))
-    if golden is not None and case.name not in golden["cases"]:
-        return dict(row, status="NOT STORED", failed=True, detail="store the old results again, with --save")
-
-    def texts(which):
-        """kind -> function giving the lines of that output."""
-        if which == "old" and golden is not None:
-            entry = golden["cases"][case.name]
-            return entry and {k: (lambda s=golden["texts"][v]: s.split("\n")) for k, v in entry.items()}
-        if which not in row or row[which]["code"] != 0:
-            return None
-        paths = {k: os.path.join(places[which], v) for k, v in expected_outputs(which, case).items()}
-        gone = [v for v in paths.values() if not os.path.exists(v)]
-        if gone:
-            row[which].update(code="no output", log="did not write " + ", ".join(map(os.path.basename, gone)))
-            return None
-        return {k: (lambda p=v: as_text(p)) for k, v in paths.items()}
-
-    old, new = texts("old"), texts("new")
-    if saved is not None:
-        entry = saved["cases"][case.name] = {}
-        for kind, lines in (old or {}).items():
-            text = "\n".join(lines())
-            digest = hashlib.sha256(text.encode()).hexdigest()[:16]
-            saved["texts"][digest] = text
-            entry[kind] = digest
-    if new is None:
-        both = old is None
-        row.update(status="BOTH FAIL" if both else "NEW FAILS",
-                   detail="new: " + row.get("new", {}).get("log", "") if "new" in row else "")
-    elif old is None:
-        row.update(status="OLD FAILS", detail="old: " + (row["old"]["log"] if "old" in row else "it failed when it was stored"))
+        row.update(status="refused" if code in (1, 2) else "NOT REFUSED", detail=log)
+    elif code != 0:
+        row.update(status="FAILS", detail=log)
     else:
-        entries = {e[1]: e for e in INTENDED if re.match("(?:%s)$" % e[0], case.name)}
-        problems = ["%s: %s" % (k, "no longer written" if k in old else "INTENDED names it, but it is not an output")
-                    for k in sorted(set(old) | set(entries)) if k not in new or k not in old]
-        verdicts = {k: judge(k, old[k], new[k], entries.get(k)) for k in sorted(set(old) & set(new))}
-        problems += ["%s: %s" % (k, wrong) for k, (_, wrong, _) in verdicts.items() if wrong]
-        row["intended"] = "; ".join("%s: %s" % (k, why) for k, (_, _, why) in verdicts.items() if why)
-        row["gap"] = max(gap for gap, _, _ in verdicts.values()) if verdicts else 1.0
-        row.update(status="DIFFERENT" if problems else "intended" if row["intended"] else "same" if row["gap"] else "identical",
-                   detail="; ".join(problems))
-    worked = [w for w in labels if row[w]["code"] == 0]
-    path_of = lambda which, kind: os.path.join(places[which], expected_outputs(which, case)[kind])
-    if case.truth:
-        checks["the exact answer"] = {w: compare_truth(path_of(w, "scores"), os.path.join(data, case.truth)) for w in worked}
-    for which in worked:
-        for phrase in unsaid(case, places[which]):
-            checks.setdefault("the message", {})[which] = (1.0, "it does not say '%s'" % phrase)
-    if case.like:
-        checks["the run it must agree with"] = {w: session.compare_like(w, programs[w], case, places[w]) for w in worked}
-    if case.plink2 and session.plink2 and new is not None:
-        result, path = session.run_plink2(case)
-        row["plink2"] = {k: result[k] for k in ("code", "wall", "cpu", "mb")}
-        if result["code"] != 0:
-            checks["plink2"] = {"new": (1.0, "plink2 failed: " + result["log"])}
-        else:
+        ours = paths["new"]
+        for kind, expected in case.truth.items():
+            checks["the true " + kind] = TRUTH[kind](ours[kind], os.path.join(data, expected))
+        if case.like:
+            checks["the run it must agree with"] = session.compare_like("new", programs["new"], case, places["new"])
+        if case.plink2 and session.plink2:
+            result, path = session.run_plink2(case)
+            row["plink2"] = {k: result[k] for k in ("code", "wall", "cpu", "mb")}
             check, kind = (compare_pca, "pcs") if case.plink2[1] is None else (compare_plink2, "scores")
-            checks["plink2"] = {w: check(path_of(w, kind), path, case.plink2[3]) for w in worked}
+            checks["plink2"] = check(ours[kind], path, case.plink2[3]) if result["code"] == 0 \
+                else (1.0, "plink2 failed: " + result["log"])
+        alone = set(ours) - set(case.truth) - set(case.like and expected_outputs("new", Case("", case.size, case.like)) or ()) \
+            - {case.plink2 and session.plink2 and ("scores" if case.plink2[1] else "pcs")}
+        changed = {}
+        if "old" in row and row["old"]["code"] == 0:
+            for kind in ours:
+                wrong = compare(kind, as_text(paths["old"][kind]), as_text(ours[kind]), TOLERANCE[kind])[1] \
+                    if kind in paths["old"] else "the old version does not write it"
+                changed.update({kind: wrong} if wrong else {})
+            row["change"] = "; ".join("%s: %s" % pair for pair in sorted(changed.items()))
+        row.update(status="CHANGED" if alone & set(changed) else "right",
+                   detail="nothing independent checks: " + ", ".join(sorted(alone)) if alone else "")
+    if any(wrong for _, wrong in checks.values()) and row["status"] in ("right", "CHANGED", "refused"):
+        row["status"] = "WRONG"
+    row.update(checks=checks, failed=row["status"] in ("WRONG", "FAILS", "NOT REFUSED", "CHANGED"))
     for place in places.values():
         if place and not options.keep:
             shutil.rmtree(place)
-    row["checks"] = checks
-    row["failed"] = row["status"] in ("NEW FAILS", "BOTH FAIL", "DIFFERENT") or any(c.get("new", (0, None))[1] for c in checks.values())
-    return settle(row)
+    return row
 
 
 def report(rows, header):
@@ -893,25 +836,24 @@ def report(rows, header):
         chosen = [r for r in rows if r["size"] == size]
         if not chosen:
             continue
-        lines += ["## " + size, "", "| case | result | largest gap | against plink2 | old s | new s | old/new | "
+        lines += ["## " + size, "", "| case | result | against plink2 | old s | new s | old/new | "
                   "plink2 s | old CPU s | new CPU s | old MB | new MB | plink2 MB |",
-                  "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
+                  "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
         for r in chosen:
             show = lambda who, what, form: form % r[who][what] if who in r and r[who].get("code") == 0 else "-"
             ratio = "%.2f" % (r["old"]["wall"] / r["new"]["wall"]) if show("old", "wall", "%s") != "-" \
                 and show("new", "wall", "%s") != "-" else "-"
             lines.append("| " + " | ".join([
-                r["case"], r["status"], "%.1e" % r["gap"] if "gap" in r else "-",
-                "%.1e" % r["checks"]["plink2"]["new"][0] if "new" in r.get("checks", {}).get("plink2", {}) else "-",
+                r["case"], r["status"], "%.1e" % r["checks"]["plink2"][0] if "plink2" in r.get("checks", {}) else "-",
                 show("old", "wall", "%.2f"), show("new", "wall", "%.2f"), ratio, show("plink2", "wall", "%.2f"),
                 show("old", "cpu", "%.1f"), show("new", "cpu", "%.1f"), show("old", "mb", "%.0f"),
                 show("new", "mb", "%.0f"), show("plink2", "mb", "%.0f")]) + " |")
         lines.append("")
     notes = []
     for r in rows:
-        texts = [r.get("detail"), r.get("intended") and "intended: " + r["intended"]]
-        texts += ["%s against %s: %s" % (which, what, wrong or "%.1e" % gap) for what, found in sorted(r.get("checks", {}).items())
-                  for which, (gap, wrong) in sorted(found.items()) if wrong or gap and what != "plink2"]
+        texts = [r.get("detail"), r.get("change") and "changed: " + r["change"]]
+        texts += ["against %s: %s" % (what, wrong or "%.1e" % gap) for what, (gap, wrong) in sorted(r.get("checks", {}).items())
+                  if wrong or gap and what != "plink2"]
         notes += ["- %s%s: %s" % ("**FAILED** " if r["failed"] else "", r["case"], text) for text in texts if text]
     counts = {}
     for r in rows:
@@ -923,8 +865,8 @@ def report(rows, header):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--old", default=OLD, help="revision or binary (default: %(default).8s)")
-    parser.add_argument("--new", default=".", help="revision or binary (default: this checkout)")
+    parser.add_argument("--old", help="revision or binary to compare with (default: none)")
+    parser.add_argument("--new", default=".", help="revision or binary to check (default: this checkout)")
     parser.add_argument("--size", choices=["small", "large", "all", "huge"], default="all",
                         help="all is small and large")
     parser.add_argument("--only", default="", help="regular expression over case names")
@@ -938,63 +880,34 @@ def main():
     parser.add_argument("--work", help="working directory (default: a new one under $TMPDIR, removed at the end)")
     parser.add_argument("--keep", action="store_true", help="keep every run's directory")
     parser.add_argument("--json", help="also write every measurement here")
-    parser.add_argument("--save", help="store the old program's small results in this file")
-    parser.add_argument("--stored", help="compare with the results in this file instead of running an old program")
     parser.add_argument("--list", action="store_true")
-    parser.add_argument("--compare", nargs=2, metavar=("OLD", "NEW"), help="compare two score files, and nothing else")
     options = parser.parse_args()
     self_check()
-    if options.compare:
-        gap, wrong = compare("scores", *map(as_text, options.compare), tolerance=1e-10)
-        print(wrong or "the same people, counts and scores; largest relative difference %.1e" % gap)
-        return int(wrong is not None)
     chosen = [c for c in cases() if (c.size == options.size or options.size == "all" and c.size != "huge") and re.search(options.only, c.name)]
     if options.list:
         print("\n".join("%-6s %s" % (c.size, c.name) for c in chosen))
         return 0
     if not chosen:
         sys.exit("no case matches")
-    for entry in INTENDED + KNOWN:
-        if not any(re.match("(?:%s)$" % entry[0], c.name) for c in cases()):
-            sys.exit("INTENDED or KNOWN names no case: " + entry[0])
     work = options.work and os.path.abspath(options.work) or tempfile.mkdtemp(prefix="gnomon-parity-")
     os.makedirs(work, exist_ok=True)
-    golden = saved = None
-    if options.stored:
-        with gzip.open(options.stored, "rt") as stored:
-            golden = json.load(stored)
-    if options.save:
-        if options.old != OLD or options.size != "small" or options.only:
-            sys.exit("--save stores every small result of %.8s and nothing else; a changed result goes in INTENDED" % OLD)
-        saved = {"commit": OLD, "command": " ".join(sys.argv), "cases": {}, "texts": {}}
     try:
-        programs = {} if golden else {"old": binary("old", options.old, options.profile, work)}
-        programs["new"] = binary("new", options.new, options.profile, work)
+        programs = {which: binary(which, spec, options.profile, work)
+                    for which, spec in [("old", options.old), ("new", options.new)] if spec}
         session = Session(options, work)
-        if golden or saved:
-            with open(session.data_for("small") + ".done") as done:
-                made = done.read()
-            if golden and golden["data"] != made:
-                sys.exit("the generated data is not what the stored results were made from: store them again, with --save")
-            if saved:
-                saved["data"] = made
         rows = []
         for case in chosen:
-            row = one_case(session, case, programs, golden, saved)
+            row = one_case(session, case, programs)
             rows.append(row)
             time_of = lambda who: "%.2f s" % row[who]["wall"] if who in row else "-"
-            print("%-10s %-45s old %s  new %s  %s" % (row["status"], case.name, time_of("old"), time_of("new"),
-                                                    (row.get("detail") or "")[:200]), flush=True)
+            times = ["%s %.2f s" % (w, row[w]["wall"]) for w in ("old", "new", "plink2") if w in row]
+            print("%-11s %-45s %s  %s" % (row["status"], case.name, "  ".join(times), (row.get("detail") or "")[:200]), flush=True)
             if options.json:
                 with open(options.json, "w") as out:
                     json.dump(rows, out, indent=1)
         revision = lambda spec: spec if spec != "." else git("rev-parse", "--short", "HEAD") + " (this checkout)"
-        print(report(rows, "old %s, new %s, %d threads, %s" % (
-            "stored results of %.8s" % golden["commit"] if golden else revision(options.old), revision(options.new),
-            options.threads, platform.node())))
-        if saved:
-            with gzip.GzipFile(options.save, "wb", mtime=0) as out:
-                out.write(json.dumps(saved, sort_keys=True).encode())
+        print(report(rows, "%s%s, %d threads, %s" % (
+            "old %s, new " % revision(options.old) if options.old else "", revision(options.new), options.threads, platform.node())))
         return int(any(r["failed"] for r in rows))
     finally:
         if not options.work and not options.keep:
