@@ -111,7 +111,7 @@ pub(crate) fn unseen_alleles<'r>(
 pub(crate) fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allele: &'r str) -> Option<&'r str> {
     let differs = |allele: &&str| !allele.starts_with(known);
     if names_no_single_other_allele(other_allele) {
-        let mut candidates = other_allele.split('/').filter(|&allele| allele != UNSEEN);
+        let mut candidates = other_allele.split(BETWEEN_CANDIDATES).filter(|&allele| allele != UNSEEN);
         return if effect_allele == known {
             candidates.find(differs)
         } else {
@@ -141,7 +141,7 @@ fn row_side(
     alternate: &str,
 ) -> Option<bool> {
     let (effect, other_is_reference, other_is_alternate) = if names_no_single_other_allele(other_allele) {
-        let listed = |allele: &str| other_allele == "." || other_allele.split('/').any(|c| c == allele);
+        let listed = |allele: &str| other_allele == "." || other_allele.split(BETWEEN_CANDIDATES).any(|c| c == allele);
         (effect_allele, listed(reference), listed(alternate))
     } else {
         let (effect, other) = trimmed(effect_allele, other_allele);
@@ -156,10 +156,14 @@ fn row_side(
     }
 }
 
-/// Other-allele text that names no single allele: "." where the score file gave none, or
-/// candidates separated by '/', as harmonized PGS Catalog files infer them.
+/// What separates the candidates for an other allele that harmonized PGS Catalog files infer: "G/T",
+/// or in some files "GTT,AT".
+const BETWEEN_CANDIDATES: [char; 2] = ['/', ','];
+
+/// Other-allele text that names no single allele: "." where the score file gave none, or several
+/// candidates.
 pub(crate) fn names_no_single_other_allele(other_allele: &str) -> bool {
-    other_allele == "." || other_allele.contains('/')
+    other_allele == "." || other_allele.contains(BETWEEN_CANDIDATES)
 }
 
 /// One variant at a site: a distinct trimmed (REF, ALT), in the site's reading.
