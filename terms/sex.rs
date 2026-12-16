@@ -128,13 +128,15 @@ pub fn infer_sex_to_tsv(
     Ok(output)
 }
 
-/// The first sample's sex, or `None` when the dataset has no samples.
+/// The first sample's sex, or `None` when the dataset has no samples. The calls of records that failed
+/// a filter are missing when `failed_missing`.
 pub fn infer_first_sample_sex(
     genotype_path: &Path,
     force_build: Option<GenomeBuild>,
+    failed_missing: bool,
 ) -> Result<Option<Sex>, SexInferenceError> {
     crate::files::forget_remote_text();
-    let (_, records) = infer(&mut *open_hard_calls(genotype_path, false)?, force_build, false)?;
+    let (_, records) = infer(&mut *open_hard_calls(genotype_path, failed_missing)?, force_build, false)?;
     Ok(records.first().map(|record| record.call.sex))
 }
 
