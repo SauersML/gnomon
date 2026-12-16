@@ -19,6 +19,9 @@ Run a local score:
 ./gnomon/target/release/gnomon score "score.txt" arrays
 ```
 
+`arrays` is a prefix: its `.bed` fileset is scored, or its `.pgen` fileset when there is no `.bed`.
+Name one of the files, such as `arrays.pgen --build 38`, to choose yourself.
+
 Or use a score from PGS catalog:
 ```
 ./gnomon/target/release/gnomon score "PGS003725" arrays
