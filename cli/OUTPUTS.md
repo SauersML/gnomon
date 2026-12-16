@@ -78,8 +78,9 @@ people with the same predictors spread around that mean. `conditional_risk` is t
 between the two ages for a person free of the event at `age_entry`, and `net_risk_*` the risk up
 to each age. These are net risks: they assume that the competing event cannot occur.
 `absolute_risk` is the risk between the two ages when the competing event may come first. It is
-`NA` when the model has no fit of that event, and `infer` then says why. Every risk is `NA` when
-the two ages leave the ages the model was trained on.
+`NA` when the model has no fit of that event, and in a single row where a cumulative hazard falls
+between the two ages or the risk cannot be computed to 1e-6. Every risk is `NA` when the two ages
+leave the ages the model was trained on. `infer` warns in each case.
 
 ## `model-keys` and `correctability`
 
