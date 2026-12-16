@@ -1236,18 +1236,15 @@ mod tests {
             &fixture.project(&every).unwrap().scores,
             &fixture.project(&straight).unwrap().scores,
         );
-        // Blocks that reach over the next variant where it is one of theirs too.
+        // One block for each run of variants at which they have two references.
         let blocks = fixture.vcf("blocks.vcf", &calls, |at, _, _, own| {
             if calls[at] != 0.0 {
                 return full(at, own);
             }
-            let end = fixture.keys[at].position + 5;
-            let next = fixture
-                .keys
-                .get(at + 1)
-                .filter(|_| calls.get(at + 1) == Some(&0.0));
-            let end = next.map_or(end, |next| next.position + 5);
-            Some(format!("A\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0"))
+            let run = calls[at..].iter().take_while(|&&call| call == 0.0).count();
+            let end = fixture.keys[at + run - 1].position;
+            (at == 0 || calls[at - 1] != 0.0)
+                .then(|| format!("A\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0"))
         });
         let refusal = fixture
             .project(&blocks)
