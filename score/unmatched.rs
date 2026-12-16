@@ -190,7 +190,7 @@ impl UnmatchedRows {
 }
 
 /// The chromosome's label as the report writes it.
-fn chromosome_label(code: u8) -> String {
+pub(crate) fn chromosome_label(code: u8) -> String {
     match code {
         23 => "X".to_string(),
         24 => "Y".to_string(),

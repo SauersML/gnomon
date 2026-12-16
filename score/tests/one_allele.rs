@@ -322,31 +322,47 @@ fn a_gvcf_scores_as_the_same_persons_vcf_but_for_the_rows_its_blocks_hide() {
     let rows = [
         row(1010, "A", &["G"], &[Some(0)]),
         row(1015, "C", &["T"], &[Some(0)]),
+        row(1039, "T", &["C"], &[Some(0)]),
         row(1040, "G", &["A"], &[Some(1)]),
         row(1041, "T", &["C"], &[Some(0)]),
         row(1050, "A", &["C"], &[Some(0)]),
-        row(1060, "G", &["T"], &[Some(0)]),
+        row(1069, "G", &["T"], &[Some(0)]),
         row(1070, "C", &["A"], &[Some(2)]),
+        row(1071, "A", &["G"], &[None]),
+        row(1080, "C", &["T"], &[None]),
+        row(1081, "G", &["A"], &[None]),
+        row(1090, "T", &["C"], &[None]),
+        row(1091, "C", &["T"], &[None]),
+        row(1100, "A", &["G"], &[None]),
     ];
-    let weights = "1:1010\tA\tG\t1\n1:1015\tC\tT\t10\n1:1040\tG\tA\t100\n1:1041\tC\tT\t1000\n\
-                   1:1050\tA\tC\t10000\n1:1060\tT\tG\t100000\n1:1070\tA\tC\t1000000\n";
+    let weights = "1:1010\tA\tG\t1\n1:1015\tC\tT\t10\n1:1039\tT\tC\t100\n1:1040\tG\tA\t1000\n\
+                   1:1041\tC\tT\t10000\n1:1050\tA\tC\t100000\n1:1069\tG\tT\t1000000\n\
+                   1:1070\tA\tC\t10000000\n1:1071\tA\tG\t3\n1:1080\tC\tT\t3\n1:1081\tG\tA\t3\n\
+                   1:1090\tT\tC\t3\n1:1091\tC\tT\t3\n1:1100\tA\tG\t3\n";
     let dir = tempdir().unwrap();
     for unseen in [Unseen::Named, Unseen::Unnamed] {
         let dir = tempdir().unwrap();
         write_vcf(dir.path(), &rows, ["0/0", "0/1", "1/1"], unseen);
         let (scores, messages) = score_and_messages(dir.path(), "P.vcf", weights);
-        assert_eq!(scores, expected(7, &[("2020122.0", 0)]), "unseen alleles {unseen:?}");
-        assert!(!messages.contains("reference blocks"), "{messages}");
+        assert_eq!(scores, expected(14, &[("22201222.0", 6)]), "unseen alleles {unseen:?}");
+        assert!(!messages.contains("reference blocks") && !messages.contains("no data"), "{messages}");
     }
+    // The blocks from 1041 on: without a depth and a quality, without reads, with reads that decide
+    // nothing, and without a call.
     let gvcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n\
-                1\t1010\t.\tA\t<NON_REF>\t.\t.\tEND=1039\tGT\t0/0\n\
+                1\t1010\t.\tA\t<NON_REF>\t.\t.\tEND=1039\tGT:DP:GQ:MIN_DP\t0/0:30:81:27\n\
                 1\t1040\t.\tG\tA,<NON_REF>\t.\t.\t.\tGT\t0/1\n\
                 1\t1041\t.\tT\t<NON_REF>\t.\t.\tEND=1069\tGT\t0/0\n\
-                1\t1070\t.\tC\tA,<NON_REF>\t.\t.\t.\tGT\t1/1\n";
+                1\t1070\t.\tC\tA,<NON_REF>\t.\t.\t.\tGT\t1/1\n\
+                1\t1071\t.\tA\t<NON_REF>\t.\t.\tEND=1080\tGT:DP:GQ:MIN_DP\t0/0:0:0:0\n\
+                1\t1081\t.\tG\t<NON_REF>\t.\t.\tEND=1090\tGT:DP:GQ:MIN_DP\t0/0:8:0:6\n\
+                1\t1091\t.\tC\t<NON_REF>\t.\t.\tEND=1100\tGT:DP:GQ:MIN_DP\t./.:0:0:0\n";
     fs::write(dir.path().join("P.vcf"), gvcf).unwrap();
     let (scores, messages) = score_and_messages(dir.path(), "P.vcf", weights);
-    assert_eq!(scores, expected(4, &[("2000102.0", 0)]));
-    assert!(messages.contains("3 of 7 score rows are not scored: they lie inside reference blocks"), "{messages}");
+    assert_eq!(scores, expected(7, &[("20001002.0", 3)]));
+    assert!(messages.contains("7 of 14 score rows are not scored: they lie inside reference blocks"), "{messages}");
+    let without_data = "2 reference call(s) at 2 scored site(s) are missing because the file has no data for them";
+    assert!(messages.contains(without_data) && messages.contains("Examples: 1:1071, 1:1081"), "{messages}");
 }
 
 /// `len` made-up bases, the same on every run.
