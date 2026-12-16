@@ -3,8 +3,7 @@
 
 use super::io::{
     GenotypeDataset, GenotypeIoError, PlinkIoError, ProjectionOutputPaths, VariantLines,
-    VcfLikeDataset,
-    create_projection_matrix_sink_at, save_projection_output_manifest,
+    VcfLikeDataset, create_projection_matrix_sink_at, save_projection_output_manifest,
 };
 use super::main::MapDriverError;
 use super::matching::{
@@ -57,7 +56,10 @@ fn refused(message: impl Into<String>) -> MapDriverError {
     MapDriverError::InvalidState(message.into())
 }
 
-fn load_model(dataset: &GenotypeDataset, name: Option<&str>) -> Result<ProjectionModel, MapDriverError> {
+fn load_model(
+    dataset: &GenotypeDataset,
+    name: Option<&str>,
+) -> Result<ProjectionModel, MapDriverError> {
     let model = match name {
         Some(path) if path.ends_with(".json") => ProjectionModel::load(Path::new(path))?,
         Some(name) => prefit::load_model(name)?,
@@ -107,7 +109,10 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
 
     let start = Instant::now();
     let mut genotypes = Genotypes::open(&dataset, &model, request.genome_build)?;
-    println!("Variant selection time: {:.3}s", start.elapsed().as_secs_f64());
+    println!(
+        "Variant selection time: {:.3}s",
+        start.elapsed().as_secs_f64()
+    );
 
     let start = Instant::now();
     let (people, k) = (dataset.n_samples(), model.components());
@@ -130,7 +135,11 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
                 scores[(row, axis)] = score;
             }
         }
-        let Projection { used, noise: factors, .. } = projection;
+        let Projection {
+            used,
+            noise: factors,
+            ..
+        } = projection;
         for ((sample, used), factor) in dataset.samples()[group].iter().zip(used).zip(factors) {
             undetermined += usize::from(factor.is_infinite());
             quality.push_str(&format!(
@@ -141,7 +150,10 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
             noise.push(factor);
         }
     }
-    println!("Projection compute time: {:.3}s", start.elapsed().as_secs_f64());
+    println!(
+        "Projection compute time: {:.3}s",
+        start.elapsed().as_secs_f64()
+    );
     noise.sort_unstable_by(f64::total_cmp);
     println!(
         "Noise in the least certain coordinate, against a person with every model variant: {:.2} times at the median, {:.2} at most",
@@ -164,7 +176,10 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
     };
     println!("Scores: {}", outputs.scores.display());
     println!("Scores metadata: {}", outputs.scores_metadata.display());
-    println!("Calls and noise of each person: {}", outputs.quality.display());
+    println!(
+        "Calls and noise of each person: {}",
+        outputs.quality.display()
+    );
     if let Some(manifest) = &request.output_manifest {
         save_projection_output_manifest(manifest, &outputs)?;
         println!("Output manifest: {}", manifest.display());
@@ -264,7 +279,10 @@ impl<'a> Genotypes<'a> {
                 visited,
                 records,
             } = listing.map_err(|error| {
-                refused(format!("the variants of {}: {error}", dataset.data_path().display()))
+                refused(format!(
+                    "the variants of {}: {error}",
+                    dataset.data_path().display()
+                ))
             })?;
             if records != dataset.n_variants() as u64 {
                 return Err(refused(format!(
@@ -353,7 +371,9 @@ impl<'a> Genotypes<'a> {
         let conventions = self.conventions.unwrap_or(self.evidence.conventions());
         match conventions.strand {
             Strand::Same => {}
-            Strand::Other => println!("The genotypes read the other strand than the model, and are read accordingly"),
+            Strand::Other => println!(
+                "The genotypes read the other strand than the model, and are read accordingly"
+            ),
             Strand::Mixed => println!(
                 "The genotypes read some SNPs on the other strand than the model, so A/T and C/G SNPs, which do not show their strand, are left out"
             ),
@@ -383,7 +403,10 @@ impl<'a> Genotypes<'a> {
             .filter(|row| visited.next_if_eq(row).is_none())
             .map(|row| (row, dosage))
             .collect();
-        println!("Taken as reference in everyone: {} variants the genotypes do not list", absent.len());
+        println!(
+            "Taken as reference in everyone: {} variants the genotypes do not list",
+            absent.len()
+        );
         Ok(absent)
     }
 }
@@ -404,13 +427,20 @@ fn feed_fileset(
                 .map(|found| &bytes[offset(found) as usize..][..row_bytes])
                 .collect();
             add(matches, &Rows::Calls(rows));
-            reports.note(|| format!("variant {} of the dataset", matches[matches.len() - 1].source));
+            reports.note(|| {
+                format!(
+                    "variant {} of the dataset",
+                    matches[matches.len() - 1].source
+                )
+            });
         }
         return Ok(());
     }
     let order: Vec<u64> = matches.iter().map(|found| found.source).collect();
     let failed = |error| MapDriverError::Dataset(PlinkIoError::from(error).into());
-    let bed = bed.with_read_plan(&order, row_bytes as u64).map_err(failed)?;
+    let bed = bed
+        .with_read_plan(&order, row_bytes as u64)
+        .map_err(failed)?;
     let read = |matches: &[Match], buffer: &mut Vec<u8>| {
         let offsets: Vec<u64> = matches.iter().map(offset).collect();
         buffer.resize(matches.len() * row_bytes, 0);
@@ -425,11 +455,21 @@ fn feed_fileset(
     while let Some(matches) = current {
         current = rounds.next();
         let joined = rayon::join(
-            || add(matches, &Rows::Calls(ready.chunks_exact(row_bytes).collect())),
+            || {
+                add(
+                    matches,
+                    &Rows::Calls(ready.chunks_exact(row_bytes).collect()),
+                )
+            },
             || current.map_or(Ok(()), |matches| read(matches, &mut next)),
         );
         joined.1.map_err(failed)?;
-        reports.note(|| format!("variant {} of the dataset", matches[matches.len() - 1].source));
+        reports.note(|| {
+            format!(
+                "variant {} of the dataset",
+                matches[matches.len() - 1].source
+            )
+        });
         std::mem::swap(&mut ready, &mut next);
     }
     Ok(())
@@ -509,11 +549,15 @@ impl<'a> RecordRounds<'a> {
             }
             last = rows.clone();
             let (reference, alternates) = records.alleles().map_err(failed)?;
-            let named: Vec<Option<&[u8]>> = if alternates.iter().all(|allele| is_unspecified(allele)) {
-                vec![None]
-            } else {
-                alternates.iter().map(|allele| Some(allele.as_bytes())).collect()
-            };
+            let named: Vec<Option<&[u8]>> =
+                if alternates.iter().all(|allele| is_unspecified(allele)) {
+                    vec![None]
+                } else {
+                    alternates
+                        .iter()
+                        .map(|allele| Some(allele.as_bytes()))
+                        .collect()
+                };
             for (index, &alternate) in named.iter().enumerate() {
                 let source = (self.held.len() / self.people) as u64;
                 let before = self.candidates.len();
@@ -631,7 +675,10 @@ impl Census {
                 .par_iter()
                 .map(|codes| count_codes(codes, self.people))
                 .collect(),
-            Rows::Dosages(rows) => rows.par_iter().map(|dosages| count_dosages(dosages)).collect(),
+            Rows::Dosages(rows) => rows
+                .par_iter()
+                .map(|dosages| count_dosages(dosages))
+                .collect(),
         };
         for (found, [none, one, two]) in matches.iter().zip(counts) {
             let called = none + one + two;
@@ -757,7 +804,9 @@ mod tests {
             text: impl Fn(usize, &str, &str, &[f64]) -> Option<String>,
         ) -> PathBuf {
             let people = calls.len() / self.keys.len();
-            let mut vcf = String::from("##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT");
+            let mut vcf = String::from(
+                "##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+            );
             for person in 0..people {
                 vcf.push_str(&format!("\tP{person}"));
             }
@@ -765,7 +814,10 @@ mod tests {
             for (at, (key, calls)) in self.keys.iter().zip(calls.chunks_exact(people)).enumerate() {
                 let (reference, alternate) = key.alleles.as_ref().unwrap();
                 if let Some(fields) = text(at, reference, alternate, calls) {
-                    vcf.push_str(&format!("{}\t{}\t.\t{fields}\n", key.chromosome, key.position));
+                    vcf.push_str(&format!(
+                        "{}\t{}\t.\t{fields}\n",
+                        key.chromosome, key.position
+                    ));
                 }
             }
             let path = self.dir.path().join(name);
@@ -780,13 +832,24 @@ mod tests {
             let mut bim = String::new();
             for (row, calls) in rows.iter().zip(calls.chunks_exact(people)) {
                 let (first, second) = row.alleles.as_ref().unwrap();
-                bim.push_str(&format!("{}\tv\t0\t{}\t{first}\t{second}\n", row.chromosome, row.position));
+                bim.push_str(&format!(
+                    "{}\tv\t0\t{}\t{first}\t{second}\n",
+                    row.chromosome, row.position
+                ));
                 for calls in calls.chunks(4) {
-                    let codes = calls.iter().map(|&call| if call.is_nan() { 1 } else { [0u8, 2, 3][call as usize] });
+                    let codes = calls.iter().map(|&call| {
+                        if call.is_nan() {
+                            1
+                        } else {
+                            [0u8, 2, 3][call as usize]
+                        }
+                    });
                     bed.push(codes.rev().fold(0, |byte, code| byte << 2 | code));
                 }
             }
-            let fam: String = (0..people).map(|person| format!("F P{person} 0 0 0 -9\n")).collect();
+            let fam: String = (0..people)
+                .map(|person| format!("F P{person} 0 0 0 -9\n"))
+                .collect();
             fs::write(path.with_extension("bim"), bim).unwrap();
             fs::write(path.with_extension("fam"), fam).unwrap();
             fs::write(&path, bed).unwrap();
@@ -809,18 +872,28 @@ mod tests {
     }
 
     fn genotype(call: f64) -> &'static str {
-        if call.is_nan() { "./." } else { ["0/0", "0/1", "1/1"][call as usize] }
+        if call.is_nan() {
+            "./."
+        } else {
+            ["0/0", "0/1", "1/1"][call as usize]
+        }
     }
 
     fn diploid(_: usize, reference: &str, alternate: &str, calls: &[f64]) -> Option<String> {
-        let calls: String = calls.iter().map(|&call| format!("\t{}", genotype(call))).collect();
+        let calls: String = calls
+            .iter()
+            .map(|&call| format!("\t{}", genotype(call)))
+            .collect();
         Some(format!("{reference}\t{alternate}\t.\t.\t.\tGT{calls}"))
     }
 
     fn assert_close(found: &[f64], expected: &[f64]) {
         assert_eq!(found.len(), expected.len());
         for (found, expected) in found.iter().zip(expected) {
-            assert!((found - expected).abs() <= 1e-9 * (1.0 + expected.abs()), "{found} for {expected}");
+            assert!(
+                (found - expected).abs() <= 1e-9 * (1.0 + expected.abs()),
+                "{found} for {expected}"
+            );
         }
     }
 
@@ -839,11 +912,19 @@ mod tests {
     #[test]
     fn formats_orders_and_strands_agree() {
         let mut keys = snps(VARIANTS);
-        keys.extend([key("2", 100, "A", "T"), key("2", 200, "C", "G"), key("X", 5, "T", "TA")]);
+        keys.extend([
+            key("2", 100, "A", "T"),
+            key("2", 200, "C", "G"),
+            key("X", 5, "T", "TA"),
+        ]);
         let fixture = Fixture::new(keys.clone());
         let calls = with_gaps(cohort(7, keys.len(), 2), 0.1);
-        let vcf = fixture.project(&fixture.vcf("a.vcf", &calls, diploid)).unwrap();
-        let bed = fixture.project(&fixture.bed("a.bed", &calls, &keys)).unwrap();
+        let vcf = fixture
+            .project(&fixture.vcf("a.vcf", &calls, diploid))
+            .unwrap();
+        let bed = fixture
+            .project(&fixture.bed("a.bed", &calls, &keys))
+            .unwrap();
         assert_eq!(vcf.scores, bed.scores);
         assert_eq!(vcf.quality, bed.quality);
         assert_eq!(bed.quality[3][0], "P3");
@@ -856,7 +937,9 @@ mod tests {
                 key(&row.chromosome, row.position, &second, &first)
             })
             .collect();
-        let bed = fixture.project(&fixture.bed("b.bed", &turned, &swapped)).unwrap();
+        let bed = fixture
+            .project(&fixture.bed("b.bed", &turned, &swapped))
+            .unwrap();
         assert_eq!(vcf.scores, bed.scores);
 
         let flip = |allele: &str| -> String {
@@ -880,7 +963,9 @@ mod tests {
                 key(&row.chromosome, row.position, &flip(&first), &flip(&second))
             })
             .collect();
-        let bed = fixture.project(&fixture.bed("c.bed", &calls, &flipped)).unwrap();
+        let bed = fixture
+            .project(&fixture.bed("c.bed", &calls, &flipped))
+            .unwrap();
         assert_eq!(vcf.scores, bed.scores);
     }
 
@@ -893,10 +978,18 @@ mod tests {
             .map(|snp| key("X", snp.position, "A", "G"))
             .collect();
         let fixture = Fixture::new(keys);
-        let calls: Vec<f64> = cohort(2, VARIANTS, 2).iter().map(|&call| if call == 1.0 { 2.0 } else { call }).collect();
-        let diploid = fixture.project(&fixture.vcf("diploid.vcf", &calls, diploid)).unwrap();
+        let calls: Vec<f64> = cohort(2, VARIANTS, 2)
+            .iter()
+            .map(|&call| if call == 1.0 { 2.0 } else { call })
+            .collect();
+        let diploid = fixture
+            .project(&fixture.vcf("diploid.vcf", &calls, diploid))
+            .unwrap();
         let haploid = fixture.vcf("haploid.vcf", &calls, |_, reference, alternate, calls| {
-            let calls: String = calls.iter().map(|&call| if call == 0.0 { "\t0" } else { "\t1" }).collect();
+            let calls: String = calls
+                .iter()
+                .map(|&call| if call == 0.0 { "\t0" } else { "\t1" })
+                .collect();
             Some(format!("{reference}\t{alternate}\t.\t.\t.\tGT{calls}"))
         });
         assert_eq!(fixture.project(&haploid).unwrap().scores, diploid.scores);
@@ -908,12 +1001,18 @@ mod tests {
     fn records_of_the_reference_alone_are_calls() {
         let fixture = Fixture::new(snps(VARIANTS));
         let calls = with_gaps(cohort(1, VARIANTS, 2), 0.1);
-        let plain = fixture.project(&fixture.vcf("plain.vcf", &calls, diploid)).unwrap();
+        let plain = fixture
+            .project(&fixture.vcf("plain.vcf", &calls, diploid))
+            .unwrap();
         for unnamed in [".", "<NON_REF>"] {
-            let path = fixture.vcf("all_sites.vcf", &calls, |at, reference, alternate, calls| {
-                let alternate = if calls[0] == 0.0 { unnamed } else { alternate };
-                diploid(at, reference, alternate, calls)
-            });
+            let path = fixture.vcf(
+                "all_sites.vcf",
+                &calls,
+                |at, reference, alternate, calls| {
+                    let alternate = if calls[0] == 0.0 { unnamed } else { alternate };
+                    diploid(at, reference, alternate, calls)
+                },
+            );
             let found = fixture.project(&path).unwrap();
             assert_eq!(found.scores, plain.scores, "{unnamed}");
             assert_eq!(found.quality, plain.quality, "{unnamed}");
@@ -927,9 +1026,13 @@ mod tests {
     fn a_file_of_variant_sites_is_refused_unless_absent_means_reference() {
         let fixture = Fixture::new(snps(VARIANTS));
         let calls = cohort(1, VARIANTS, 2);
-        let full = fixture.project(&fixture.vcf("full.vcf", &calls, diploid)).unwrap();
+        let full = fixture
+            .project(&fixture.vcf("full.vcf", &calls, diploid))
+            .unwrap();
         let sites = fixture.vcf("sites.vcf", &calls, |at, reference, alternate, calls| {
-            (calls[0] != 0.0).then(|| diploid(at, reference, alternate, calls)).flatten()
+            (calls[0] != 0.0)
+                .then(|| diploid(at, reference, alternate, calls))
+                .flatten()
         });
         // The same sites as a fileset, its first allele the rarer in the file, as
         // plink 1.9 writes them, so that nobody is homozygous for the first.
@@ -957,7 +1060,9 @@ mod tests {
     fn a_person_alone_in_a_plink_fileset_is_complete() {
         let fixture = Fixture::new(snps(VARIANTS));
         let calls = cohort(1, VARIANTS, 2);
-        let full = fixture.project(&fixture.vcf("full.vcf", &calls, diploid)).unwrap();
+        let full = fixture
+            .project(&fixture.vcf("full.vcf", &calls, diploid))
+            .unwrap();
         let (rows, written): (Vec<VariantKey>, Vec<f64>) = fixture
             .keys
             .iter()
@@ -968,7 +1073,9 @@ mod tests {
                 _ => (key("1", row.position, "0", "G"), 2.0),
             })
             .unzip();
-        let found = fixture.project(&fixture.bed("alone.bed", &written, &rows)).unwrap();
+        let found = fixture
+            .project(&fixture.bed("alone.bed", &written, &rows))
+            .unwrap();
         assert_eq!(found.scores, full.scores);
     }
 
@@ -983,10 +1090,14 @@ mod tests {
         let fixture = Fixture::new(keys.clone());
         let calls = cohort(2, keys.len(), 2);
         let late = |at: usize| at >= TELLING_SNPS + 100;
-        let path = fixture.vcf("late.vcf", &calls, |at, reference, alternate, calls| match alternate {
-            "G" if late(at) => diploid(at, "T", "C", calls),
-            _ => diploid(at, reference, alternate, calls),
-        });
+        let path = fixture.vcf(
+            "late.vcf",
+            &calls,
+            |at, reference, alternate, calls| match alternate {
+                "G" if late(at) => diploid(at, "T", "C", calls),
+                _ => diploid(at, reference, alternate, calls),
+            },
+        );
         let model = ProjectionModel::load(&fixture.model).unwrap();
         let dataset = GenotypeDataset::open_to_project(&path, None).unwrap();
         let place = |round: usize| {
@@ -995,7 +1106,10 @@ mod tests {
             let mut projector = Projector::new(&model, 0..2);
             let mut census = Census::new(&dataset);
             genotypes.feed(&mut projector, Some(&mut census)).unwrap();
-            assert_eq!(genotypes.conventions.map(|found| found.strand), Some(Strand::Mixed));
+            assert_eq!(
+                genotypes.conventions.map(|found| found.strand),
+                Some(Strand::Mixed)
+            );
             (census.variants, projector.finish(&[]).unwrap().scores)
         };
         let whole = place(usize::MAX);
@@ -1030,6 +1144,9 @@ mod tests {
         let elsewhere: Vec<VariantKey> = (1..100).map(|at| key("9", at, "A", "G")).collect();
         let path = fixture.bed("elsewhere.bed", &cohort(2, 99, 2), &elsewhere);
         let refusal = fixture.project(&path).err().expect("a refusal").to_string();
-        assert!(refusal.contains("none of the model's 700 variants"), "{refusal}");
+        assert!(
+            refusal.contains("none of the model's 700 variants"),
+            "{refusal}"
+        );
     }
 }

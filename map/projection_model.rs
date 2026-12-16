@@ -36,7 +36,10 @@ const HEADER_BYTES: usize = 128;
 /// Doubles in a variant's row ahead of its loadings.
 const ROW_PREFIX: usize = 2;
 
-const _: () = assert!(cfg!(target_endian = "little"), "the file is mapped as it is");
+const _: () = assert!(
+    cfg!(target_endian = "little"),
+    "the file is mapped as it is"
+);
 
 /// What a projection file was built from. A file built from anything else is stale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,8 +285,7 @@ impl ProjectionModel {
         else {
             return Err(damaged());
         };
-        let sections =
-            Sections::new(meta, variants, alleles, components).ok_or_else(damaged)?;
+        let sections = Sections::new(meta, variants, alleles, components).ok_or_else(damaged)?;
         if sections.end != bytes.len() || components == 0 {
             return Err(damaged());
         }
@@ -304,7 +306,10 @@ impl ProjectionModel {
         })
     }
 
-    fn layout(model: &HwePcaModel, identity: SourceIdentity) -> Result<Vec<u64>, DatasetOutputError> {
+    fn layout(
+        model: &HwePcaModel,
+        identity: SourceIdentity,
+    ) -> Result<Vec<u64>, DatasetOutputError> {
         let (variants, components) = (model.n_variants(), model.components());
         let keys = model.variant_keys().unwrap_or(&[]);
         if !keys.is_empty() && keys.len() != variants {
@@ -405,7 +410,11 @@ impl ProjectionModel {
             let scale = scales[variant];
             let weight = weights.map_or(1.0, |weights| weights[variant]);
             row[0] = 2.0 * frequencies[variant];
-            row[1] = if scale > 0.0 { scale.recip() * weight } else { 0.0 };
+            row[1] = if scale > 0.0 {
+                scale.recip() * weight
+            } else {
+                0.0
+            };
             for (k, value) in row[ROW_PREFIX..].iter_mut().enumerate() {
                 *value = loadings[(variant, k)];
             }
@@ -458,7 +467,10 @@ impl ProjectionModel {
         let ends: &[u32] = view(&self.image.bytes()[self.sections.allele_ends.clone()]);
         let start = if row == 0 { 0 } else { ends[row - 1] as usize };
         let text = &self.image.bytes()[self.sections.alleles.clone()][start..ends[row] as usize];
-        let tab = text.iter().position(|&byte| byte == b'\t').unwrap_or(text.len());
+        let tab = text
+            .iter()
+            .position(|&byte| byte == b'\t')
+            .unwrap_or(text.len());
         (&text[..tab], text.get(tab + 1..).unwrap_or(&[]))
     }
 
@@ -584,7 +596,10 @@ mod tests {
         let mut gram = vec![0.0; triangle(2)];
         for (row, variant) in [2, 0, 4, 3, 1].into_iter().enumerate() {
             let stored = model.variant(row);
-            assert_eq!(stored.mean, 2.0 * fit.scaler().allele_frequencies()[variant]);
+            assert_eq!(
+                stored.mean,
+                2.0 * fit.scaler().allele_frequencies()[variant]
+            );
             assert_eq!(stored.factor, 1.0 / fit.scaler().variant_scales()[variant]);
             let loadings = [0, 1].map(|k| fit.variant_loadings()[(variant, k)]);
             assert_eq!(stored.loadings, loadings);
@@ -619,7 +634,12 @@ mod tests {
         let whole = fs::read(&cache).unwrap();
         let mut huge = whole.clone();
         huge[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
-        for damaged in [&whole[..whole.len() - 8], &whole[..40], &whole[..0], &huge[..]] {
+        for damaged in [
+            &whole[..whole.len() - 8],
+            &whole[..40],
+            &whole[..0],
+            &huge[..],
+        ] {
             fs::write(&cache, damaged).unwrap();
             assert!(ProjectionModel::open(&cache, identity).is_none());
         }

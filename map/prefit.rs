@@ -168,9 +168,15 @@ mod tests {
         for model in BUILTIN_MODELS {
             assert!(model.url.contains("/releases/download/models-v2/"));
             assert_eq!(hex::decode(model.sha256).expect("hexadecimal").len(), 32);
-            assert!(std::ptr::eq(lookup_model(model.name).expect("by name"), model));
+            assert!(std::ptr::eq(
+                lookup_model(model.name).expect("by name"),
+                model
+            ));
         }
-        assert!(matches!(load_model("no_such_model"), Err(BuiltinModelError::Unknown(_))));
+        assert!(matches!(
+            load_model("no_such_model"),
+            Err(BuiltinModelError::Unknown(_))
+        ));
     }
 
     #[test]
@@ -178,7 +184,10 @@ mod tests {
         let text = br#"{"model":1}"#.repeat(1000);
         let packed = zstd::encode_all(text.as_slice(), 3).unwrap();
         let sha256 = hex::encode(Sha256::digest(&packed));
-        assert_eq!(decompress_checked(packed.as_slice(), &sha256).unwrap(), text);
+        assert_eq!(
+            decompress_checked(packed.as_slice(), &sha256).unwrap(),
+            text
+        );
 
         let mut damaged = packed.clone();
         damaged[packed.len() / 2] ^= 1;

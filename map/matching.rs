@@ -28,6 +28,7 @@ const BUILD_RECORDS: usize = 100;
 const BUILD_PERCENT: usize = 75;
 
 /// Lengths of chromosomes 1 to 22 in GRCh37 and in GRCh38.
+#[rustfmt::skip]
 const AUTOSOMES: [[u64; 22]; 2] = [
     [
         249_250_621, 243_199_373, 198_022_430, 191_154_276, 180_915_260, 171_115_067, 159_138_663,
@@ -149,7 +150,10 @@ impl Evidence {
     /// The build whose chromosomes hold every position, when only one does.
     fn build(&self) -> Option<u32> {
         let fits = |lengths: &[u64; 22]| {
-            self.extents.iter().zip(lengths).all(|(extent, length)| extent <= length)
+            self.extents
+                .iter()
+                .zip(lengths)
+                .all(|(extent, length)| extent <= length)
         };
         match AUTOSOMES.each_ref().map(fits) {
             [true, false] => Some(37),
@@ -190,8 +194,9 @@ pub(crate) fn build_of_contigs<'a>(contigs: impl Iterator<Item = (&'a str, u64)>
         }
     }
     match equal {
-        [1.., 0] => Some(37),
-        [0, 1..] => Some(38),
+        [0, 0] => None,
+        [_, 0] => Some(37),
+        [0, _] => Some(38),
         _ => None,
     }
 }
@@ -257,9 +262,7 @@ fn is_snp(first: &[u8], second: &[u8]) -> bool {
 /// Compares a record's alleles with a model variant's.
 fn compare(record: (&[u8], &[u8]), model: (&[u8], &[u8])) -> Option<Fit> {
     let same = |a: &[u8], b: &[u8]| a.eq_ignore_ascii_case(b);
-    let other = |a: &[u8], b: &[u8]| {
-        matches!((a, b), (&[a], &[b]) if complement(a) == Some(b.to_ascii_uppercase()))
-    };
+    let other = |a: &[u8], b: &[u8]| matches!((a, b), (&[a], &[b]) if complement(a) == Some(b.to_ascii_uppercase()));
     let (swapped, flipped) = if same(record.0, model.0) && same(record.1, model.1) {
         (false, false)
     } else if same(record.0, model.1) && same(record.1, model.0) {
@@ -271,11 +274,14 @@ fn compare(record: (&[u8], &[u8]), model: (&[u8], &[u8])) -> Option<Fit> {
     } else {
         return None;
     };
-    let starts = |long: &[u8], short: &[u8]| {
-        long.len() > short.len() && same(&long[..short.len()], short)
-    };
+    let starts =
+        |long: &[u8], short: &[u8]| long.len() > short.len() && same(&long[..short.len()], short);
     let kind = if is_snp(model.0, model.1) {
-        if other(model.0, model.1) { Kind::Palindrome } else { Kind::Snp }
+        if other(model.0, model.1) {
+            Kind::Palindrome
+        } else {
+            Kind::Snp
+        }
     } else if starts(model.0, model.1) || starts(model.1, model.0) {
         Kind::Indel
     } else {
@@ -298,9 +304,14 @@ fn unnamed(known: &[u8], model: (&[u8], &[u8])) -> Option<u8> {
     let (a, b) = (a.to_ascii_uppercase(), b.to_ascii_uppercase());
     let known = known.to_ascii_uppercase();
     let (flipped_a, flipped_b) = (complement(a)?, complement(b)?);
-    [(a, b), (b, a), (flipped_a, flipped_b), (flipped_b, flipped_a)]
-        .into_iter()
-        .find_map(|(one, other)| (one == known).then_some(other))
+    [
+        (a, b),
+        (b, a),
+        (flipped_a, flipped_b),
+        (flipped_b, flipped_a),
+    ]
+    .into_iter()
+    .find_map(|(one, other)| (one == known).then_some(other))
 }
 
 /// A record's alleles, `None` for one it does not name: a `.bim` row of a site
@@ -580,7 +591,11 @@ pub(crate) struct Match {
 /// Picks one record for each model variant, in model order. Of several records that
 /// name one variant, the one in the dataset's own allele order wins, then the first.
 pub(crate) fn resolve(mut candidates: Vec<Candidate>, conventions: Conventions) -> Vec<Match> {
-    let odd = |fit: Fit| conventions.swapped.is_some_and(|swapped| fit.swapped != swapped);
+    let odd = |fit: Fit| {
+        conventions
+            .swapped
+            .is_some_and(|swapped| fit.swapped != swapped)
+    };
     candidates.sort_unstable_by_key(|found| (found.row, odd(found.fit), found.source));
     let mut matches: Vec<Match> = Vec::with_capacity(candidates.len());
     for found in candidates {
@@ -610,7 +625,10 @@ mod tests {
             .enumerate()
             .map(|(at, row)| {
                 let (first, second) = row.alleles.as_ref().expect("alleles");
-                format!("{}\tv{at}\t0\t{}\t{first}\t{second}\n", row.chromosome, row.position)
+                format!(
+                    "{}\tv{at}\t0\t{}\t{first}\t{second}\n",
+                    row.chromosome, row.position
+                )
             })
             .collect()
     }
@@ -651,7 +669,10 @@ mod tests {
         ] {
             let matches = found(&snps(100), &rewritten(100, first, second));
             assert_eq!(matches.len(), 100, "{first}/{second}");
-            assert!(matches.iter().all(|found| found.2 == swapped), "{first}/{second}");
+            assert!(
+                matches.iter().all(|found| found.2 == swapped),
+                "{first}/{second}"
+            );
         }
         assert!(found(&snps(100), &rewritten(100, "A", "C")).is_empty());
     }
@@ -662,12 +683,14 @@ mod tests {
     fn palindromes_follow_the_strand_of_the_dataset() {
         let palindrome = [key("1", 9_000, "A", "T")];
         let model = with(snps(200), &palindrome);
-        let last = |dataset: Vec<VariantKey>| {
-            found(&model, &with(dataset, &palindrome)).get(200).copied()
-        };
+        let last =
+            |dataset: Vec<VariantKey>| found(&model, &with(dataset, &palindrome)).get(200).copied();
         assert_eq!(last(rewritten(200, "A", "G")), Some((200, 200, false)));
         assert_eq!(last(rewritten(200, "T", "C")), Some((200, 200, true)));
-        let mixed = with(rewritten(200, "T", "C")[..100].to_vec(), &rewritten(200, "A", "G")[100..]);
+        let mixed = with(
+            rewritten(200, "T", "C")[..100].to_vec(),
+            &rewritten(200, "A", "G")[100..],
+        );
         assert_eq!(last(mixed), None);
     }
 
@@ -682,7 +705,10 @@ mod tests {
         let last = |dataset: Vec<VariantKey>| found(&model, &with(dataset, &pair))[100];
         assert_eq!(last(rewritten(100, "A", "G")), (100, 100, false));
         assert_eq!(last(rewritten(100, "G", "A")), (100, 101, true));
-        let mixed = with(rewritten(100, "G", "A")[..50].to_vec(), &rewritten(100, "A", "G")[50..]);
+        let mixed = with(
+            rewritten(100, "G", "A")[..50].to_vec(),
+            &rewritten(100, "A", "G")[50..],
+        );
         assert_eq!(last(mixed), (100, 100, false));
 
         // The model holds both. Each row is one of them, by the dataset's order.
@@ -692,7 +718,10 @@ mod tests {
         let same = found(&model, &with(rewritten(100, "A", "G"), &pair));
         assert_eq!(same[100..], [(100, 100, false), (101, 101, false)]);
         // Without an order, either row could be either variant.
-        let mixed = with(rewritten(100, "G", "A")[..50].to_vec(), &rewritten(100, "A", "G")[50..]);
+        let mixed = with(
+            rewritten(100, "G", "A")[..50].to_vec(),
+            &rewritten(100, "A", "G")[50..],
+        );
         assert_eq!(found(&model, &with(mixed, &pair)).len(), 100);
     }
 
@@ -711,22 +740,46 @@ mod tests {
     /// alone has many such rows, and they are calls like any other.
     #[test]
     fn a_row_that_names_one_allele_matches_the_snp_it_is_an_allele_of() {
-        let model = with(snps(100), &[key("1", 9_000, "A", "T"), key("1", 9_100, "T", "TA")]);
-        let rows = [key("1", 1_000, "0", "G"), key("1", 1_010, "0", "A"), key("1", 1_020, "0", "C"),
-            key("1", 9_000, "0", "A"), key("1", 9_100, "0", "T")];
+        let model = with(
+            snps(100),
+            &[key("1", 9_000, "A", "T"), key("1", 9_100, "T", "TA")],
+        );
+        let rows = [
+            key("1", 1_000, "0", "G"),
+            key("1", 1_010, "0", "A"),
+            key("1", 1_020, "0", "C"),
+            key("1", 9_000, "0", "A"),
+            key("1", 9_100, "0", "T"),
+        ];
         let dataset = with(rewritten(100, "A", "G")[3..].to_vec(), &rows);
         let matches = found(&model, &dataset);
         // `C` is `G` read on the other strand, which puts both strands in the file,
         // but not for one SNP in a hundred.
-        assert_eq!(matches[..3], [(0, 97, false), (1, 98, true), (2, 99, false)]);
+        assert_eq!(
+            matches[..3],
+            [(0, 97, false), (1, 98, true), (2, 99, false)]
+        );
         assert_eq!(matches[100..], [(100, 100, true)]);
     }
 
     #[test]
     fn chromosomes_match_under_all_their_names_and_rows_in_any_order() {
-        let model = [key("X", 100, "A", "G"), key("X", 200, "A", "G"), key("MT", 50, "A", "G"), key("2", 10, "A", "G")];
+        let model = [
+            key("X", 100, "A", "G"),
+            key("X", 200, "A", "G"),
+            key("MT", 50, "A", "G"),
+            key("2", 10, "A", "G"),
+        ];
         for (x, mt) in [("23", "26"), ("chrX", "chrM"), ("x", "MT"), ("25", "M")] {
-            let matches = found(&model, &[key("chr2", 10, "A", "G"), key(x, 200, "A", "G"), key(mt, 50, "A", "G"), key(x, 100, "A", "G")]);
+            let matches = found(
+                &model,
+                &[
+                    key("chr2", 10, "A", "G"),
+                    key(x, 200, "A", "G"),
+                    key(mt, 50, "A", "G"),
+                    key(x, 100, "A", "G"),
+                ],
+            );
             let sources: Vec<u64> = matches.iter().map(|found| found.1).collect();
             assert_eq!(sources, [3, 1, 2, 0], "{x} {mt}");
         }
@@ -736,7 +789,9 @@ mod tests {
     fn another_genome_build_is_refused() {
         let model = model_of(snps(400), 1);
         let evidence = |rows: &[VariantKey]| {
-            match_bim_text(bim(rows).as_bytes(), &model).unwrap().evidence
+            match_bim_text(bim(rows).as_bytes(), &model)
+                .unwrap()
+                .evidence
         };
         // Positions that agree by chance, with alleles that do not.
         let mut rows = rewritten(400, "A", "C");
@@ -769,9 +824,15 @@ mod tests {
     fn a_long_bim_is_the_same_in_pieces() {
         let model = model_of(snps(500), 1);
         let filler = "7\tfiller\t0\t12345\tA\tG\n".repeat(BIM_CHUNK / 20);
-        let text = bim(&snps(500)).replace("\tv250\t", &format!("\tv250\t0\t3510\tA\tG\n{filler}1\tx\t"));
+        let text = bim(&snps(500)).replace(
+            "\tv250\t",
+            &format!("\tv250\t0\t3510\tA\tG\n{filler}1\tx\t"),
+        );
         assert!(text.len() > BIM_CHUNK);
-        let whole = match_bim_lines(&model, |visit| text.lines().try_for_each(|line| visit(line.as_bytes()))).unwrap();
+        let whole = match_bim_lines(&model, |visit| {
+            text.lines().try_for_each(|line| visit(line.as_bytes()))
+        })
+        .unwrap();
         let pieces = match_bim_text(text.as_bytes(), &model).unwrap();
         assert_eq!(pieces.records, whole.records);
         let rows = |listing: Listing| {
@@ -785,7 +846,10 @@ mod tests {
         let Err(error) = match_bim_text(broken.as_bytes(), &model) else {
             panic!("a line of four fields was read");
         };
-        assert!(error.starts_with(&format!("line {}: ", lines + 2)), "{error}");
+        assert!(
+            error.starts_with(&format!("line {}: ", lines + 2)),
+            "{error}"
+        );
         let Err(error) = match_bim_text(b"1\tv\t0\t1x\tA\tG\n", &model) else {
             panic!("a position of 1x was read");
         };

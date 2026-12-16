@@ -136,9 +136,13 @@ impl<'m> Projector<'m> {
                             }
                             Rows::Dosages(rows) => {
                                 let rows = &rows[block];
-                                add_directly(&terms, people.clone(), k, &mut sums, |term, person| {
-                                    terms[term].value(rows[term][person])
-                                });
+                                add_directly(
+                                    &terms,
+                                    people.clone(),
+                                    k,
+                                    &mut sums,
+                                    |term, person| terms[term].value(rows[term][person]),
+                                );
                             }
                         }
                         sums
@@ -188,7 +192,9 @@ impl<'m> Projector<'m> {
                             }
                         }
                         Rows::Dosages(rows) => {
-                            for (person, dosage) in rows[index][start..start + count].iter().enumerate() {
+                            for (person, dosage) in
+                                rows[index][start..start + count].iter().enumerate()
+                            {
                                 if dosage.is_nan() {
                                     add(person, found.row);
                                 }
@@ -221,7 +227,11 @@ impl<'m> Projector<'m> {
         let best = Factor::new(whole.to_vec(), k, floor).map(|factor| factor.variances());
         let noise = |factor: &Factor| {
             best.as_ref().map_or(f64::INFINITY, |best| {
-                let ratios = factor.variances().into_iter().zip(best).map(|(own, best)| own / best);
+                let ratios = factor
+                    .variances()
+                    .into_iter()
+                    .zip(best)
+                    .map(|(own, best)| own / best);
                 ratios.fold(0.0, f64::max).sqrt()
             })
         };
@@ -249,7 +259,11 @@ impl<'m> Projector<'m> {
                     return shared_noise;
                 }
                 let gap = &self.gaps[person / GAP_PEOPLE][person % GAP_PEOPLE * size..][..size];
-                let own = information.iter().zip(gap).map(|(all, gap)| all - gap).collect();
+                let own = information
+                    .iter()
+                    .zip(gap)
+                    .map(|(all, gap)| all - gap)
+                    .collect();
                 match Factor::new(own, k, floor) {
                     Some(factor) => {
                         factor.solve(scores);
@@ -266,7 +280,11 @@ impl<'m> Projector<'m> {
         Ok(Projection {
             components: k,
             scores,
-            used: self.missing.iter().map(|&missing| used - missing as usize).collect(),
+            used: self
+                .missing
+                .iter()
+                .map(|&missing| used - missing as usize)
+                .collect(),
             noise,
         })
     }
@@ -340,7 +358,10 @@ fn add_calls(terms: &[Term<'_>], rows: &[&[u8]], people: Range<usize>, k: usize,
         let pass = start..(start + pass).min(terms.len());
         let groups = pass.len().div_ceil(VARIANTS_PER_TABLE);
         tables.resize(groups * table_len, 0.0);
-        for (group, table) in tables[..groups * table_len].chunks_exact_mut(table_len).enumerate() {
+        for (group, table) in tables[..groups * table_len]
+            .chunks_exact_mut(table_len)
+            .enumerate()
+        {
             let mut calls = vec![0.0; VARIANTS_PER_TABLE * 4 * width];
             let group = start + group * VARIANTS_PER_TABLE;
             for term in group..(group + VARIANTS_PER_TABLE).min(terms.len()) {
@@ -483,7 +504,11 @@ impl Factor {
         self.solve_transposed(b, 0);
         for axis in (0..self.k).rev() {
             let row = self.row(axis);
-            let known: f64 = row[1..].iter().zip(&b[axis + 1..]).map(|(r, x)| r * x).sum();
+            let known: f64 = row[1..]
+                .iter()
+                .zip(&b[axis + 1..])
+                .map(|(r, x)| r * x)
+                .sum();
             b[axis] = (b[axis] - known) / row[0];
         }
     }
@@ -538,7 +563,11 @@ mod tests {
             .map(|calls| {
                 let mut bytes = vec![0u8; people.div_ceil(4)];
                 for (person, &call) in calls.iter().enumerate() {
-                    let code = if call.is_nan() { 1 } else { [0, 2, 3][call as usize] };
+                    let code = if call.is_nan() {
+                        1
+                    } else {
+                        [0, 2, 3][call as usize]
+                    };
                     bytes[person / 4] |= code << (2 * (person % 4));
                 }
                 bytes
@@ -554,7 +583,13 @@ mod tests {
         for rows in [0..BLOCK, BLOCK..VARIANTS] {
             let genotypes = match &packed {
                 Some(bytes) => Rows::Calls(bytes[rows.clone()].iter().map(Vec::as_slice).collect()),
-                None => Rows::Dosages(calls.chunks_exact(people).skip(rows.start).take(rows.len()).collect()),
+                None => Rows::Dosages(
+                    calls
+                        .chunks_exact(people)
+                        .skip(rows.start)
+                        .take(rows.len())
+                        .collect(),
+                ),
             };
             projector.add(&matches[rows], &genotypes);
         }
@@ -595,7 +630,10 @@ mod tests {
             assert_eq!(found.used[person], used);
             assert!(found.noise[person] > 1.0 && found.noise[person] < 2.0);
             for sum in gradient {
-                assert!(sum.abs() <= 1e-12 * f64::sqrt(size) * VARIANTS as f64, "{sum:e}");
+                assert!(
+                    sum.abs() <= 1e-12 * f64::sqrt(size) * VARIANTS as f64,
+                    "{sum:e}"
+                );
             }
         }
     }
@@ -610,15 +648,30 @@ mod tests {
             let model = model_of(snps(VARIANTS), k);
             let together = project(&model, &calls, people, true);
             let dosages = project(&model, &calls, people, false);
-            assert_eq!(bits(&together.scores), bits(&dosages.scores), "{k} components");
-            let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            assert_eq!(
+                bits(&together.scores),
+                bits(&dosages.scores),
+                "{k} components"
+            );
+            let single = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
             let serial = single.install(|| project(&model, &calls, people, true));
-            assert_eq!(bits(&together.scores), bits(&serial.scores), "{k} components");
+            assert_eq!(
+                bits(&together.scores),
+                bits(&serial.scores),
+                "{k} components"
+            );
             for person in [0, 1, TABLE_PEOPLE, people - 1] {
                 let own: Vec<f64> = calls.iter().skip(person).step_by(people).copied().collect();
                 let alone = project(&model, &own, 1, true);
                 let row = person * k..(person + 1) * k;
-                assert_eq!(bits(&alone.scores), bits(&together.scores[row]), "person {person}, {k} components");
+                assert_eq!(
+                    bits(&alone.scores),
+                    bits(&together.scores[row]),
+                    "person {person}, {k} components"
+                );
                 assert_eq!(alone.noise[0].to_bits(), together.noise[person].to_bits());
             }
         }
@@ -649,7 +702,10 @@ mod tests {
             }
             let found = project(&model, &calls, 1, false);
             for (score, truth) in found.scores.iter().zip(truth) {
-                assert!((score - truth).abs() < 1e-9, "one call in {keep}: {score} for {truth}");
+                assert!(
+                    (score - truth).abs() < 1e-9,
+                    "one call in {keep}: {score} for {truth}"
+                );
             }
         }
     }

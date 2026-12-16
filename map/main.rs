@@ -1792,7 +1792,7 @@ mod tests {
     const TEST_COMPONENTS: usize = 8;
     const TEST_PROJECTION_MATRIX_HEADER_LEN: usize = 32;
 
-    fn project_request(genotypes: &Path) -> ProjectRequest {
+    pub(super) fn project_request(genotypes: &Path) -> ProjectRequest {
         ProjectRequest {
             genotype_path: genotypes.to_path_buf(),
             ..ProjectRequest::default()
@@ -3394,7 +3394,11 @@ mod tests {
 /// budget must never make a fit fail where the source cannot honour it.
 #[cfg(test)]
 mod ld_marker_budget_tests {
-    use super::{LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, effective_marker_budget, run};
+    use super::tests::project_request;
+    use super::{
+        LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, ProjectRequest,
+        effective_marker_budget, run, run_project,
+    };
     use crate::adapt_plink2::GenomeBuild;
     use crate::map::fit::{LdWindow, VariantBlockSource};
     use crate::map::io::{GenotypeDataset, SelectionPlan, fit_artifact_path};
