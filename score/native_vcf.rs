@@ -964,7 +964,8 @@ fn site_need(rows: usize, runs: usize) -> usize {
         allocation_bytes(runs.saturating_mul(size_of::<(usize, bool)>())),
         each(size_of::<u64>()),
         each(size_of::<&DosageColumn>()),
-        each(size_of::<(usize, usize)>()),
+        // The rows by variant, as they are found and once more as a gVCF's are added.
+        each(size_of::<(usize, bool, usize)>()).saturating_mul(3),
         grown(1, size_of::<(usize, usize)>()),
         grown(rows, size_of::<&DosageColumn>()),
     ]
@@ -2563,6 +2564,13 @@ fn site_column(
         .enumerate()
         .map(|(row, (&variant, (_, allele)))| (variant, allele.one_allele, row))
         .collect();
+    // A gVCF's last ALT stands for every allele its record does not name. Whoever has a call in a
+    // record that names none has no copy of it.
+    let any_allele = |row: usize| !alleles[row].1.one_allele && names_no_alternate(&rows[row].1);
+    if let Some(any) = (0..rows.len()).find(|&row| any_allele(row)) {
+        let variant = site.row_variants()[any];
+        by_variant.extend((0..rows.len()).filter(|&row| alleles[row].1.one_allele).map(|row| (variant, true, row)));
+    }
     by_variant.sort_unstable();
     let by_record: Vec<(usize, usize)> = rows
         .chunk_by(|a, b| a.0 == b.0)
