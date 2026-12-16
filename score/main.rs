@@ -80,7 +80,7 @@ pub struct ScoreArgs {
     #[arg(long)]
     pub reference: Option<PathBuf>,
 
-    /// Genome build (37 or 38); required for PLINK 2 PGEN input
+    /// Genome build of the genotypes (37 or 38); required for PLINK 2 PGEN input
     #[arg(long)]
     pub build: Option<String>,
 
@@ -263,6 +263,8 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         );
         let prep_start = Instant::now();
         let native_score_files = normalize_score_files(&resolved_score_files, cache_dir.as_deref())?;
+        let stated_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
+        let builds = native_vcf::Builds::read(stated_build, &resolved_score_files)?;
         let native_result = native_vcf::score_vcf_streaming_with(
             &args.input_path,
             &native_score_files,
@@ -276,6 +278,7 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
                 reference: args.reference.as_deref(),
                 unmatched_report: args.unmatched_report.as_deref(),
                 set_failed_calls_missing: args.set_failed_calls_missing,
+                builds: Some(&builds),
             },
         )?;
         eprintln!(

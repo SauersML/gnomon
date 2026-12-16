@@ -1,3 +1,5 @@
+use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::build_with_lengths;
 use crate::score::cells::{
     add_limbs, compare_limbs, limbs_of, round_decimal, round_long, shift_decimal, subtract_limbs,
 };
@@ -5,6 +7,7 @@ use crate::score::exact::{FixedPoint, shortest_decimal_hinted};
 use crate::score::pipeline::MemoryBudget;
 use crate::score::prepare::EffectOnlyMatches;
 use crate::score::reference::Reference;
+use crate::score::reformat::stated_build;
 use crate::score::site::{
     DATA_FIELDS, RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
@@ -389,6 +392,62 @@ pub fn score_vcf_streaming(
     score_vcf_streaming_with(input_path, native_score_files, keep, score_regions, NativeOptions::default())
 }
 
+/// What is known of the genome builds before the input's header is read. The input is scored where
+/// it stands, so a score on another build would take the variants that lie at its positions by chance.
+#[derive(Debug)]
+pub struct Builds {
+    /// The build the user states for the input (`--build`).
+    input: Option<u8>,
+    /// The score files that say which build they are on.
+    scores: Vec<(u8, PathBuf)>,
+}
+
+impl Builds {
+    /// `score_files` as they were given: a converted copy no longer says its build.
+    pub fn read(input: Option<GenomeBuild>, score_files: &[PathBuf]) -> io::Result<Self> {
+        let stated: Vec<Option<u8>> =
+            score_files.par_iter().map(|path| stated_build(path)).collect::<io::Result<_>>()?;
+        Ok(Self {
+            input: input.map(|build| match build {
+                GenomeBuild::Grch37 => 37,
+                GenomeBuild::Grch38 => 38,
+            }),
+            scores: stated.into_iter().zip(score_files).filter_map(|(build, path)| Some((build?, path.clone()))).collect(),
+        })
+    }
+
+    /// Refuses a score on another build than the input, which `--build` or else the contig lengths
+    /// of its `header` tell. Warns when neither does.
+    fn check(&self, header: &noodles_vcf::Header, input_path: &Path) -> Result<(), String> {
+        let lengths = header.contigs().iter().filter_map(|(name, contig)| {
+            Some((parse_chromosome_label(name).ok()?, u32::try_from(contig.length()?).ok()?))
+        });
+        let (input, source) = match (self.input, build_with_lengths(lengths)) {
+            (Some(stated), _) => (stated, "--build"),
+            (None, Some(found)) => (found, "the contig lengths in its header"),
+            (None, None) => {
+                if let Some((build, score)) = self.scores.first() {
+                    eprintln!(
+                        "Warning: the header of '{}' has no contig lengths that tell its genome build, and score file '{}' is on GRCh{build}. If the genotypes are on another build, the score is wrong.",
+                        input_path.display(),
+                        score.display()
+                    );
+                }
+                return Ok(());
+            }
+        };
+        let Some((build, score)) = self.scores.iter().find(|(build, _)| *build != input) else {
+            return Ok(());
+        };
+        let moved = if input == 37 { ", or for a file of one person --panel PANEL.vcf, which moves it to GRCh38" } else { "" };
+        Err(format!(
+            "'{}' is on GRCh{input} by {source}, but score file '{}' is on GRCh{build}: pass the score's file for GRCh{input}, which the PGS Catalog has too{moved}. If the genotypes are on GRCh{build} after all, pass --build {build}.",
+            input_path.display(),
+            score.display()
+        ))
+    }
+}
+
 /// The options of `gnomon score` for a VCF or BCF.
 #[derive(Clone, Copy, Default)]
 pub struct NativeOptions<'a> {
@@ -399,6 +458,8 @@ pub struct NativeOptions<'a> {
     pub unmatched_report: Option<&'a Path>,
     /// `--set-failed-calls-missing`.
     pub set_failed_calls_missing: bool,
+    /// The builds of the score files and of the input, which must agree.
+    pub builds: Option<&'a Builds>,
 }
 
 /// [`score_vcf_streaming`] with `options`.
@@ -409,7 +470,7 @@ pub fn score_vcf_streaming_with(
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
     options: NativeOptions<'_>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
-    let NativeOptions { reference, unmatched_report, set_failed_calls_missing } = options;
+    let NativeOptions { reference, unmatched_report, set_failed_calls_missing, builds } = options;
     let reference = reference.map(Reference::open).transpose()?;
     let (score_names, rules_by_key) =
         load_score_rules(native_score_files, score_regions, unmatched_report.is_some())?;
@@ -422,6 +483,7 @@ pub fn score_vcf_streaming_with(
         &rules_by_key,
         reference.as_ref(),
         set_failed_calls_missing,
+        builds,
         MemoryBudget::default,
     )?;
     if let (Some(path), Some(report)) = (unmatched_report, result.report.take()) {
@@ -5747,6 +5809,47 @@ mod tests {
         let bgzf = dir.join("cohort.vcf.gz");
         std::fs::write(&bgzf, bgzf_bytes(text.as_bytes(), 64)).expect("write bgzf vcf");
         [vcf, bgzf, bcf]
+    }
+
+    /// A score on another build than a VCF or BCF is refused, not scored at the positions the two
+    /// share by chance. `--build` stands over the header, and a header without lengths decides nothing.
+    #[test]
+    fn a_score_on_another_build_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let native = dir.path().join("score.gnomon.tsv");
+        std::fs::write(&native, "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t0.5\n").expect("write score");
+        let given = dir.path().join("score.txt");
+        let (on37, on38) = (Some(GenomeBuild::Grch37), Some(GenomeBuild::Grch38));
+        for (length, score, stated, refused) in [
+            (",length=249250621", "#genome_build=GRCh38\n", None, Some("cohort' is on GRCh37 by the contig lengths")),
+            (",length=249250621", "#genome_build=GRCh37\n#HmPOS_build=GRCh38\n", None, Some("' is on GRCh38: ")),
+            (",length=248956422", "#genome_build=hg19\n", None, Some("' is on GRCh37: ")),
+            (",length=248956422", "#genome_build=GRCh38\n", on37, Some("' is on GRCh37 by --build, ")),
+            (",length=249250621", "#genome_build=GRCh38\n", on38, None),
+            (",length=248956422", "#genome_build=GRCh37\n#HmPOS_build=GRCh38\n", None, None),
+            (",length=249250621", "#genome_build=NR\n", None, None),
+            ("", "#genome_build=GRCh38\n", None, None),
+        ] {
+            std::fs::write(&given, format!("{score}chr_name\tchr_position\n")).expect("write header");
+            let builds = Builds::read(stated, std::slice::from_ref(&given)).expect("builds");
+            let text = format!(
+                "##fileformat=VCFv4.2\n##contig=<ID=chr1{length}>\n\
+                 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\n\
+                 chr1\t100\ta\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
+            );
+            for path in cohort_files(dir.path(), &text) {
+                let files = std::slice::from_ref(&native);
+                let result = score_vcf_streaming_with(&path, files, None, None, NativeOptions { builds: Some(&builds), ..Default::default() });
+                match refused {
+                    None => assert_eq!(result.expect("score").sums(), [0.5], "{length} {score} {path:?}"),
+                    Some(why) => {
+                        let error = result.err().unwrap_or_else(|| panic!("scored: {length} {score} {path:?}")).to_string();
+                        assert!(error.replace(&path.display().to_string(), "cohort").contains(why), "{error}");
+                    }
+                }
+            }
+        }
     }
 
     /// Records repeating REF and ALT are measurements of one variant, from plain VCF, BGZF VCF and
