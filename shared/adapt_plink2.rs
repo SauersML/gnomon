@@ -495,6 +495,7 @@ pub(crate) struct PvarCols {
     pos: usize,
     refa: usize,
     alt: usize,
+    filter: Option<usize>,
     /// Whether no header line names the columns.
     headerless: bool,
 }
@@ -515,6 +516,7 @@ impl PvarCols {
         let mut pos = None;
         let mut refa = None;
         let mut alt = None;
+        let mut filter = None;
 
         for (i, token) in tokens.iter().enumerate() {
             let upper = token.trim().trim_start_matches('#').to_ascii_uppercase();
@@ -524,6 +526,7 @@ impl PvarCols {
                 "POS" | "BP" => pos = Some(i),
                 "REF" => refa = Some(i),
                 "ALT" => alt = Some(i),
+                "FILTER" => filter = Some(i),
                 _ => {}
             }
         }
@@ -540,6 +543,7 @@ impl PvarCols {
             pos,
             refa,
             alt,
+            filter,
             headerless: false,
         })
     }
@@ -554,6 +558,7 @@ impl PvarCols {
                 pos: 3,
                 alt: 4,
                 refa: 5,
+                filter: None,
                 headerless: true,
             })
         } else if field_count == 5 {
@@ -563,6 +568,7 @@ impl PvarCols {
                 pos: 2,
                 alt: 3,
                 refa: 4,
+                filter: None,
                 headerless: true,
             })
         } else {
@@ -871,6 +877,7 @@ pub(crate) struct PvarFields<'a> {
     pub(crate) pos: Option<&'a str>,
     pub(crate) refa: Option<&'a str>,
     pub(crate) alt: Option<&'a str>,
+    pub(crate) filter: Option<&'a str>,
 }
 
 impl<'a> PvarFields<'a> {
@@ -883,13 +890,15 @@ impl<'a> PvarFields<'a> {
             pos: None,
             refa: None,
             alt: None,
+            filter: None,
         };
         let last = cols
             .chrom
             .max(cols.id)
             .max(cols.pos)
             .max(cols.refa)
-            .max(cols.alt);
+            .max(cols.alt)
+            .max(cols.filter.unwrap_or(0));
         let mut keep = |column: usize, field: &'a str| {
             if column == cols.chrom {
                 fields.chrom = Some(field);
@@ -905,6 +914,9 @@ impl<'a> PvarFields<'a> {
             }
             if column == cols.alt {
                 fields.alt = Some(field);
+            }
+            if Some(column) == cols.filter {
+                fields.filter = Some(field);
             }
         };
         if ascii {

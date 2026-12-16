@@ -122,13 +122,12 @@ how many there are, and `--unmatched-report` names them.
 
 #### Records that failed a filter
 
-The FILTER column of a VCF or BCF says `PASS`, or which of the caller's filters a record
-failed. Calls that failed one count like any others: reference panels and imputed cohorts
-often use the column for something else than wrong calls. The run says how many of the
-scored sites failed a filter, and which. `--set-failed-calls-missing` leaves their calls
-missing, dosages too, also with `--panel`. Use it for a single genome from a sequencing
-lab, where a failed record is a call the lab does not stand behind. The FILTER column of a
-`.pvar` is not read.
+The FILTER column of a VCF, BCF or `.pvar` says `PASS`, or which of the caller's filters
+a record failed. Calls that failed one count like any others: reference panels and
+imputed cohorts often use the column for something else than wrong calls. The run says
+how many of the scored sites failed a filter, and which. `--set-failed-calls-missing`
+leaves their calls missing, dosages too, also with `--panel`. Use it for a single genome
+from a sequencing lab, where a failed record is a call the lab does not stand behind.
 
 #### Reference panels
 

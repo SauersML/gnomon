@@ -667,21 +667,32 @@ fn score_says_which_filters_its_sites_failed() -> TestResult {
     ] {
         let vcf = dir.path().join(format!("{name}.vcf"));
         let mut text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n".to_string();
+        let mut pvar = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\n".to_string();
         for (index, filter) in filters.iter().enumerate() {
-            text.push_str(&format!("1\t{}00\t.\tA\tG\t.\t{filter}\t.\tGT\t0/1\n", index + 1));
+            let record = format!("1\t{}00\t.\tA\tG\t.\t{filter}", index + 1);
+            text.push_str(&format!("{record}\t.\tGT\t0/1\n"));
+            pvar.push_str(&format!("{record}\n"));
         }
         fs::write(&vcf, text)?;
-        let out = dir.path().join(name);
-        let mut arguments = vec![score.as_os_str(), vcf.as_os_str(), OsStr::new("--emit-components"), OsStr::new("--out"), out.as_os_str()];
-        if set_missing {
-            arguments.push(OsStr::new(option));
+        // One heterozygote a record, laid out as in a .bed.
+        let pgen = dir.path().join(format!("{name}.pgen"));
+        fs::write(&pgen, [0x6c, 0x1b, 0x01, 0b10, 0b10, 0b10])?;
+        fs::write(pgen.with_extension("pvar"), pvar)?;
+        fs::write(pgen.with_extension("psam"), "#IID\tSEX\nP1\t1\n")?;
+        for (format, input) in [("vcf", vcf), ("pgen", pgen)] {
+            let out = dir.path().join(format!("{name}_{format}"));
+            let mut arguments = vec![score.as_os_str(), input.as_os_str(), OsStr::new("--out"), out.as_os_str()];
+            arguments.extend(["--build", "38", "--emit-components"].map(OsStr::new));
+            if set_missing {
+                arguments.push(OsStr::new(option));
+            }
+            let output = run(SCORE_BIN, dir.path(), &arguments);
+            assert_success(&output);
+            let messages = String::from_utf8(output.stderr)?;
+            let line = messages.lines().find(|line| line.contains("failed a filter"));
+            assert_eq!(line, said, "{name} {format}");
+            assert!(fs::read_to_string(with_suffix(&out, "sscore"))?.ends_with(row), "{name} {format}");
         }
-        let output = run(SCORE_BIN, dir.path(), &arguments);
-        assert_success(&output);
-        let messages = String::from_utf8(output.stderr)?;
-        let line = messages.lines().find(|line| line.contains("failed a filter"));
-        assert_eq!(line, said, "{name}");
-        assert!(fs::read_to_string(with_suffix(&out, "sscore"))?.ends_with(row), "{name}");
     }
     Ok(())
 }
@@ -740,7 +751,7 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     let (cohort, weights) = stage_inputs(&dir.path().join("plink"))?;
     let output = run(SCORE_BIN, dir.path(), &[weights.as_os_str(), cohort.as_os_str(), OsStr::new(option)]);
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success() && error.contains("needs a VCF or BCF"), "{error}");
+    assert!(!output.status.success() && error.contains("needs a VCF, BCF or .pgen"), "{error}");
     Ok(())
 }
 
