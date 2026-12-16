@@ -16,7 +16,7 @@ use noodles_vcf::io::Reader as VcfReader;
 use reqwest::StatusCode;
 use reqwest::Url;
 use reqwest::blocking::Client;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, LAST_MODIFIED, RANGE};
 use rustls::crypto::ring;
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -1192,7 +1192,7 @@ pub fn open_text_source(path: &Path) -> Result<Box<dyn TextSource>, PipelineErro
 }
 
 /// Remote text objects within [`remote_text_budget`] are read whole, in
-/// concurrent parts, and kept for the rest of the process. One command reads
+/// concurrent parts, and kept until [`forget_remote_text`]. One command reads
 /// the same `.bim` several times (counting, keying, matching), and every reread
 /// would otherwise repeat a length probe and a serial sweep of blocks. Larger
 /// objects, such as a sequencing `.pvar`, stream block by block.
@@ -1210,8 +1210,16 @@ fn remote_text_budget() -> u64 {
     })
 }
 
-/// Remote text objects already read whole, by location.
+/// Remote text objects already read whole in this run, by location.
 static REMOTE_TEXT_OBJECTS: OnceLock<Mutex<HashMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
+
+/// Forgets the remote text objects read so far. Every command starts with this: a process may
+/// run several, and a `.fam` uploaded again in between can list its people in another order.
+pub fn forget_remote_text() {
+    if let Some(objects) = REMOTE_TEXT_OBJECTS.get() {
+        objects.lock().unwrap().clear();
+    }
+}
 
 fn remote_text_source<F>(location: String, open: F) -> Result<Box<dyn TextSource>, PipelineError>
 where
@@ -1477,6 +1485,48 @@ fn gather_local_variant_files(dir: &Path) -> Result<Vec<PathBuf>, PipelineError>
     Ok(files)
 }
 
+/// The empty block that ends every complete BGZF file (SAM/BAM specification).
+pub(crate) const BGZF_EOF_BLOCK: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Refuses a BGZF file that was cut off between two blocks, or inside the header of one, which a
+/// decoder may take for the end. What is left of it inflates without an error, so the records past
+/// the cut would only seem absent. A cut further inside a block, and a file that goes on as plain
+/// gzip, are left to the decoder. Leaves `file` at no particular place.
+pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    let mut tail = [0u8; BGZF_EOF_BLOCK.len()];
+    if len >= tail.len() as u64 {
+        file.seek(SeekFrom::Start(len - tail.len() as u64))?;
+        file.read_exact(&mut tail)?;
+    }
+    if tail == BGZF_EOF_BLOCK {
+        return Ok(());
+    }
+    let mut header = [0u8; 18];
+    let mut offset = 0;
+    while len - offset >= header.len() as u64 {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut header)?;
+        if header[..4] != BGZF_EOF_BLOCK[..4] || header[10..16] != BGZF_EOF_BLOCK[10..16] {
+            return Ok(());
+        }
+        offset += u64::from(u16::from_le_bytes([header[16], header[17]])) + 1;
+        if offset > len {
+            return Ok(());
+        }
+    }
+    if offset == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("'{}' is truncated: the empty block that ends every BGZF file is missing", path.display()),
+    ))
+}
+
 fn open_local_variant_reader(path: &Path) -> Result<PreparedVariantReader, PipelineError> {
     let mut file = File::open(path)
         .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
@@ -1489,14 +1539,15 @@ fn open_local_variant_reader(path: &Path) -> Result<PreparedVariantReader, Pipel
     let bytes_read = file
         .read(&mut magic)
         .map_err(|e| PipelineError::Io(format!("Reading {}: {e}", path.display())))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| PipelineError::Io(format!("Seeking {}: {e}", path.display())))?;
 
     let compression = if bytes_read == 2 && is_gzip_magic(&magic) {
+        refuse_cut_bgzf(&mut file, path).map_err(|e| PipelineError::Io(e.to_string()))?;
         VariantCompression::Bgzf
     } else {
         VariantCompression::Plain
     };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| PipelineError::Io(format!("Seeking {}: {e}", path.display())))?;
 
     let reader: Box<dyn Read + Send> = Box::new(BufReader::new(file));
 
@@ -2299,6 +2350,8 @@ struct GcsSegmentFetcher {
     object: String,
     user_project: Option<String>,
     len: u64,
+    /// The upload that was opened, so that a later one is never read in its place.
+    generation: i64,
 }
 
 struct RemoteByteRangeSource {
@@ -2429,6 +2482,7 @@ impl RemoteByteRangeSource {
                 object: object.to_string(),
                 user_project,
                 len,
+                generation: metadata.generation,
             }),
             cache: Mutex::new(RemoteCache::new(cache_capacity_for(block_size))),
             block_size,
@@ -2549,7 +2603,11 @@ impl GcsSegmentFetcher {
                         ),
                     });
                 headers.and_then(|headers| {
-                    let url = requester_pays_media_url(&bucket, &object, project)?;
+                    let mut url = requester_pays_media_url(&bucket, &object, project)?;
+                    if self.generation > 0 {
+                        url.query_pairs_mut()
+                            .append_pair("generation", &self.generation.to_string());
+                    }
                     let end = start + length as u64 - 1;
                     let response = http_client
                         .get(url)
@@ -2581,9 +2639,13 @@ impl GcsSegmentFetcher {
                 })
             } else {
                 runtime.block_on(async {
-                    let mut response = storage
+                    let mut request = storage
                         .read_object(bucket_path.clone(), object.clone())
-                        .set_read_range(ReadRange::segment(start, length as u64))
+                        .set_read_range(ReadRange::segment(start, length as u64));
+                    if self.generation > 0 {
+                        request = request.set_generation(self.generation);
+                    }
+                    let mut response = request
                         .send()
                         .await
                         .map_err(|error| error.to_string())?;
@@ -2709,6 +2771,15 @@ struct HttpSegmentFetcher {
     client: Client,
     url: String,
     len: u64,
+    /// What the first answer said of when the object was uploaded.
+    upload: OnceLock<String>,
+}
+
+/// What tells one upload of an object from another in an answer's headers, if its server says.
+/// The time comes first: the servers behind one address may each make their own entity tags.
+fn upload_mark(headers: &HeaderMap) -> Option<String> {
+    let mark = headers.get(LAST_MODIFIED).or_else(|| headers.get(ETAG))?;
+    mark.to_str().ok().map(str::to_string)
 }
 
 struct HttpByteRangeSource {
@@ -2792,6 +2863,7 @@ impl HttpByteRangeSource {
                 client,
                 url: url.to_string(),
                 len,
+                upload: OnceLock::new(),
             }),
             cache: Mutex::new(RemoteCache::new(cache_capacity_for(block_size))),
             block_size,
@@ -2910,6 +2982,15 @@ impl HttpSegmentFetcher {
                 self.url,
                 self.len,
                 response.headers().get(CONTENT_RANGE)
+            ));
+            return Err((error, false));
+        }
+        if let Some(mark) = upload_mark(response.headers())
+            && *self.upload.get_or_init(|| mark.clone()) != mark
+        {
+            let error = PipelineError::Io(format!(
+                "{} was uploaded again while it was read; run the command again",
+                self.url
             ));
             return Err((error, false));
         }
@@ -3550,20 +3631,24 @@ mod tests {
     }
 
     #[test]
-    fn remote_text_objects_are_read_whole_once_per_process() {
+    fn remote_text_objects_are_read_whole_once_per_run() {
         let body = "1\trs1\t0\t10\tA\tG\r\n1\trs2\t0\t20\tC\tT";
-        let (url, server) = serve_http_responses(vec![
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            ),
-            format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len() - 1,
-                body.len(),
-                body.len()
-            ),
-        ]);
+        let uploaded_again = "1\trs2\t0\t20\tC\tT\r\n1\trs1\t0\t10\tA\tG";
+        let responses = [body, uploaded_again].into_iter().flat_map(|body| {
+            [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                ),
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len() - 1,
+                    body.len(),
+                    body.len()
+                ),
+            ]
+        });
+        let (url, server) = serve_http_responses(responses.collect());
         let read_lines = |mut source: Box<dyn TextSource>| {
             let mut lines = Vec::new();
             while let Some(line) = source.next_line().expect("line") {
@@ -3576,12 +3661,18 @@ mod tests {
             read_lines(open_text_source(Path::new(&url)).expect("remote text")),
             expected
         );
-        server.join().expect("one length probe and one whole-object range");
-        // The server has stopped accepting, so a second open must not request.
+        // A request here would be given the file uploaded again.
         assert_eq!(
             read_lines(open_text_source(Path::new(&url)).expect("cached text")),
             expected
         );
+        // The next run reads the file as it is by then.
+        forget_remote_text();
+        assert_eq!(
+            read_lines(open_text_source(Path::new(&url)).expect("text of the next run")),
+            [expected[1], expected[0]]
+        );
+        server.join().expect("a length probe and a whole-object range for each run");
     }
 
     #[test]
@@ -3849,6 +3940,39 @@ mod tests {
         assert_eq!(remote_pgen_block_size(2_000, 1_000_000), 2 * 1024 * 1024);
         assert_eq!(remote_pgen_block_size(10_000, 1_000_000), 8 * 1024 * 1024);
         assert_eq!(remote_pgen_block_size(10_000, 0), 256 * 1024);
+    }
+
+    /// Two uploads of one length differ in nothing but their marks, so a range of the second
+    /// must not be joined to a range of the first.
+    #[test]
+    fn an_object_uploaded_again_while_it_is_read_is_refused() {
+        for (first, second, replaced) in [
+            ("Last-Modified: Tue, 01 Dec 2026 10:00:00 GMT", "Last-Modified: Tue, 01 Dec 2026 10:05:00 GMT", true),
+            ("ETag: \"a\"", "ETag: \"b\"", true),
+            ("ETag: \"a\"", "ETag: \"a\"", false),
+            ("Server: plain", "Server: plain", false),
+        ] {
+            let range = |mark: &str, bytes: &str, body: &str| {
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {bytes}/8\r\nContent-Length: 4\r\n{mark}\r\nConnection: close\r\n\r\n{body}"
+                )
+            };
+            let (url, server) = serve_http_responses(vec![
+                "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n".to_string(),
+                range(first, "0-3", "abcd"),
+                range(second, "4-7", "EFGH"),
+            ]);
+            let source = HttpByteRangeSource::with_block_size(&url, 4).expect("source");
+            let mut bytes = [0u8; 4];
+            // One byte short of the block, whose end would fetch the next one ahead.
+            source.read_at(0, &mut bytes[..3]).expect("the first range");
+            let read = source.read_at(4, &mut bytes);
+            server.join().expect("HTTP server");
+            match read {
+                Ok(()) => assert!(!replaced && &bytes == b"EFGH", "{first} then {second}"),
+                Err(error) => assert!(replaced && error.to_string().contains("uploaded again"), "{error}"),
+            }
+        }
     }
 
     #[test]

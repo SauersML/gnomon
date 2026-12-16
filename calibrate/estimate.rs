@@ -482,10 +482,10 @@ mod tests {
     #[test]
     fn binary_train_anchors_on_the_training_score_law_and_replays_single_rows() {
         init_engine_test_logging();
-        let n = 64;
+        let n = 24;
         // A right-skewed score, on which the standard-normal closed form is biased.
         let score = |row: usize| ((row as f64 + 0.5) / n as f64 * 2.5).exp() - 4.0;
-        let signal = |row: usize| 0.6 * score(row) + 1.3 * (row as f64 * 2.3).sin();
+        let signal = |row: usize| 0.6 * score(row) + 4.5 * (row as f64 * 2.3).sin();
         let mut sorted: Vec<f64> = (0..n).map(signal).collect();
         sorted.sort_by(f64::total_cmp);
         let columns: Columns = vec![
@@ -510,8 +510,8 @@ mod tests {
         for (before, after) in predicted.mean.iter().zip(restored.iter()) {
             assert!((before - after).abs() < 1e-10);
         }
-        let one = to_predict(&loaded, &only(&columns, 41)).expect("one row");
-        assert!((loaded.predict(&one).expect("predict one row").mean[0] - restored[41]).abs() < 1e-10);
+        let one = to_predict(&loaded, &only(&columns, 17)).expect("one row");
+        assert!((loaded.predict(&one).expect("predict one row").mean[0] - restored[17]).abs() < 1e-10);
     }
 
     /// 48 rows with two PCs, so the joint PC smooth is fitted, saved and replayed.
