@@ -420,7 +420,7 @@ def test_cox_censoring_model_matches_r_coxph(ref, ridge):
 # The moderate planted defect's size: entry year's effect on the log censoring hazard, which a G without entry year
 # misses. Tuned so that the mutant's worst cell sits about 4-5 SE out, past the Bonferroni critical value (3.38 at
 # 60 replicates), not tens of SE like the gross ones: |z| ~17 at 0.15 (tune_gate.py, Slurm 1342276), 3.52 at 0.04
-# and 3.85 at 0.05 (acn112, 09-19).
+# and 3.85 at 0.05 (09-19).
 YEAR_EFFECT = 0.06
 
 

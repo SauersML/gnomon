@@ -101,7 +101,7 @@ Usage
 =====
     simulate.py reference --projection data.projection_scores.bin --labels kg_pop.tsv --out reference_pcs.parquet
     simulate.py generate --out DIR --n 20000 --seed 1 [--scenario realistic] [--reference reference_pcs.parquet]
-    simulate.py publish --root /scratch.global/sauer354/aou-study/sim/vN --reference ... --git-sha SHA [--append]
+    simulate.py publish --root SIMS/vN --reference ... --git-sha SHA [--append]
         [--sizes small=20000:SEED,medium=100000:SEED,...]   (the k-th size's seed defaults to 1000 (k + 1))
 The scenarios are:
 - ``realistic`` (a);
