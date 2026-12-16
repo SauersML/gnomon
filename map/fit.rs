@@ -1278,13 +1278,6 @@ pub struct HweScaler {
 }
 
 impl HweScaler {
-    fn new(frequencies: Vec<f64>, scales: Vec<f64>) -> Self {
-        Self {
-            frequencies,
-            scales,
-        }
-    }
-
     pub fn allele_frequencies(&self) -> &[f64] {
         &self.frequencies
     }
@@ -5735,7 +5728,10 @@ mod tests {
     fn ld_weights_are_applied_during_standardization() {
         use std::sync::Arc;
 
-        let scaler = HweScaler::new(vec![0.0, 0.0], vec![1.0, 1.0]);
+        let scaler = HweScaler {
+            frequencies: vec![0.0, 0.0],
+            scales: vec![1.0, 1.0],
+        };
         let weights = Arc::from(vec![0.5, 2.0].into_boxed_slice());
 
         let mut block_data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
@@ -5755,7 +5751,10 @@ mod tests {
 
     #[test]
     fn ld_weights_are_ignored_when_absent() {
-        let scaler = HweScaler::new(vec![0.0, 0.0], vec![1.0, 1.0]);
+        let scaler = HweScaler {
+            frequencies: vec![0.0, 0.0],
+            scales: vec![1.0, 1.0],
+        };
 
         let mut block_data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         {
