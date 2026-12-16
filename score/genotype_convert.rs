@@ -521,10 +521,10 @@ fn cache_params_fingerprint(
     let reference = reference
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    // convert_genome 0.3.5 replaced the panel's per-allele strand rescue with one
-    // decision per site, so a v1 panel conversion can hold calls on the wrong allele.
-    let version = if panel.is_empty() { "v1" } else { "v2" };
-    format!("{version}\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
+    // The version is raised whenever the same input converts differently than before. A v1
+    // conversion can hold a panel's calls on the wrong allele, and v1 and v2 lack the
+    // homozygous reference calls.
+    format!("v3\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
 }
 
 /// Staging directory names tried before giving up. A collision needs another
@@ -994,12 +994,12 @@ pub fn ensure_plink_format_in(
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: "sample".to_string(),
                     assembly,
                     input_build: build.map(|b| b.to_string()),
-                    include_reference_sites: false,
+                    include_reference_sites: true,
                     sex: Some(inferred_sex),
                     par_boundaries: None,
                     standardize: false,
@@ -1072,7 +1072,7 @@ pub fn ensure_plink_format_in(
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: input_path
                         .file_stem()
@@ -1080,7 +1080,7 @@ pub fn ensure_plink_format_in(
                         .unwrap_or_else(|| "sample".to_string()),
                     assembly,
                     input_build: build.map(|b| b.to_string()),
-                    include_reference_sites: false,
+                    include_reference_sites: true,
                     sex: None,
                     par_boundaries: None,
                     standardize: false,
@@ -1618,6 +1618,46 @@ mod tests {
             cache_dir.join("genotypes.bed").is_file(),
             "a legacy file was removed"
         );
+    }
+
+    /// Every call of a consumer file is converted: homozygous reference, heterozygous and
+    /// homozygous for the other allele in turn, and one no-call.
+    #[test]
+    fn a_consumer_files_homozygous_reference_calls_are_converted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (reference, input) = (dir.path().join("ref.fa"), dir.path().join("genome.txt"));
+        fs::write(&reference, format!(">chr1\n{}\n", "ACGT".repeat(600))).expect("write");
+        let mut text = String::from("rsid\tchromosome\tposition\tallele1\tallele2\n");
+        let mut expected = Vec::new();
+        for (index, (base, other)) in
+            [("A", "G"), ("C", "T"), ("G", "A"), ("T", "C")].into_iter().cycle().take(1801).enumerate()
+        {
+            let position = index + 1;
+            // The .bim alleles, REF first, and the .bed code: 0 is two REF, 2 one, 3 none.
+            let (calls, alleles, code) = match index % 3 {
+                _ if index == 1800 => (["0", "0"], [base, "0"], 1),
+                0 => ([base, base], [base, "0"], 0),
+                1 => ([base, other], [base, other], 2),
+                _ => ([other, other], [base, other], 3),
+            };
+            text.push_str(&format!("rs{position}\t1\t{position}\t{}\t{}\n", calls[0], calls[1]));
+            expected.push((position.to_string(), alleles.map(String::from), code));
+        }
+        fs::write(&input, text).expect("write");
+
+        let prefix =
+            ensure_plink_format(&input, Some(&reference), Some("GRCh38"), None).expect("convert");
+        let bim = fs::read_to_string(prefix.with_extension("bim")).expect("read .bim");
+        let bed = fs::read(prefix.with_extension("bed")).expect("read .bed");
+        let converted: Vec<_> = bim
+            .lines()
+            .zip(&bed[3..])
+            .map(|(row, &code)| {
+                let fields: Vec<&str> = row.split_whitespace().collect();
+                (fields[3].to_string(), [fields[4], fields[5]].map(String::from), code & 3)
+            })
+            .collect();
+        assert_eq!(converted, expected);
     }
 
     #[test]
