@@ -89,8 +89,10 @@ calibrator needs.
 ./gnomon/target/release/gnomon score "PGS003725" arrays --blocks ld_blocks.bed
 ```
 
-`chrom` gives one block per chromosome (ids `b0001`-`b0022`, X = `b0023`, Y = `b0024`,
-XY = `b0025`, MT = `b0026`). A BED file gives one block per row in file order
+`chrom` gives one block per chromosome, with PLINK's number as its id (`b0001`-`b0022`,
+X = `b0023`, Y = `b0024`, MT = `b0026`). The pseudoautosomal part of X, which PLINK files call
+`25`, `XY`, `PAR1` or `PAR2`, counts as X everywhere, so `b0025` is always empty.
+A BED file gives one block per row in file order
 (`chrom start end [name]`, 0-based and half-open, so a variant on a boundary belongs
 to exactly one block; rows on one chromosome must not overlap). Block `b0000` holds
 the variants outside every block, so for every person and score the block partials
