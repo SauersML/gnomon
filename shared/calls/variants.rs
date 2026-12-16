@@ -269,7 +269,9 @@ struct Block {
 #[derive(Default)]
 struct Part {
     runs: Vec<Run>,
-    /// Each row's position. What follows is empty in a pass without calls.
+    /// Where the rows lie, in a pass without calls. What follows is empty there.
+    loci: Vec<Locus>,
+    /// Each row's position.
     pos: Vec<u32>,
     alleles: Alleles,
     /// Whether each row is the first of its record.
@@ -372,6 +374,9 @@ impl<'p> PartReader<'p> {
             let named = Chrom::parse(chrom);
             self.positions = self.pass.wanted.map_or(&[][..], |wanted| wanted.on(&named));
             self.number = named.number().unwrap_or(0);
+            if !self.pass.calls {
+                extend(&mut self.part.loci, &Chrom::of_locus(chrom), &[]);
+            }
             self.label.clear();
             self.label.push_str(chrom);
             if self.part.runs.last().is_none_or(|run| run.chrom != named) {
@@ -506,8 +511,8 @@ impl<'p> PartReader<'p> {
 
     /// Adds the positions of a record's `alts` rows.
     fn add_loci(&mut self, pos: u32, alts: usize) {
-        self.part.pos.extend(std::iter::repeat_n(pos, alts));
-        self.part.runs.last_mut().expect("the record's chromosome has a run").rows += alts;
+        let (_, held) = self.part.loci.last_mut().expect("the record's chromosome has a run");
+        held.extend(std::iter::repeat_n(pos, alts));
     }
 
     /// Reads the VCF record on `line`, `offset` bytes into the part.
@@ -1634,12 +1639,7 @@ impl CallSource for VariantCalls {
             reference: None,
         };
         self.read(&pass, |part| {
-            let mut rest = &part.pos[..];
-            for run in &part.runs {
-                let (positions, after) = rest.split_at(run.rows);
-                extend(&mut loci, &run.chrom, positions);
-                rest = after;
-            }
+            part.loci.iter().for_each(|(chrom, positions)| extend(&mut loci, chrom, positions));
             Ok(())
         })?;
         Ok(loci)
