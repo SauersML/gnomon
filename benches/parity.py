@@ -76,6 +76,7 @@ TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "varia
              "predictions": 1e-4}
 PERCENT_TOLERANCE = 2e-7  # of a percentage, which is worked out and printed in single precision
 ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file or another number of threads
+FORMAT_TOLERANCE = 1e-8  # for PCs fitted from another format, which may also have the opposite sign
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
 MODEL_TOLERANCE = 0.5  # typical error of a prediction, as a share of how much the true risks vary
@@ -727,8 +728,12 @@ class Session(object):
                     return 1.0, "the run to compare with did not write " + paths[kind]
                 people = {line.split("\t", 1)[0] for line in as_text(os.path.join(place, path))}
                 theirs = (l for l in as_text(os.path.join(other, paths[kind])) if l[0] == "#" or l.split("\t", 1)[0] in people)
-                # PCs as scores: even their signs must be the same.
-                gap, wrong = compare("scores" if kind == "pcs" else kind, theirs, as_text(os.path.join(place, path)), min(TOLERANCE[kind], ALONE_TOLERANCE))
+                how, tolerance = kind, min(TOLERANCE[kind], ALONE_TOLERANCE)
+                if case.steps[0][1] != case.like[0][1]:
+                    tolerance = min(TOLERANCE[kind], FORMAT_TOLERANCE)
+                elif kind == "pcs":  # from the same file even their signs must be the same, as in scores
+                    how = "scores"
+                gap, wrong = compare(how, theirs, as_text(os.path.join(place, path)), tolerance)
                 worst = max(worst, gap)
         return worst, wrong
 

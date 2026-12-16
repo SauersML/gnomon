@@ -550,7 +550,7 @@ def small(root):
     phased(root)
     uncarried(root)
 
-    write(root + "/half.txt", "".join(p + "\n" for i, p in enumerate(people) if i // POPULATIONS % 2))
+    write(root + "/half.txt", "".join(p + "\n" for i, p in enumerate(people) if i // POPULATIONS // 2 % 2))  # of both sexes
     write(root + "/sites.txt", "".join("%s\t%d\n" % (s.chrom, s.pos) for s in biallelic[::2]))
     write(root + "/sites.ids", "".join(s.id + "\n" for s in biallelic[::2]))
     write(root + "/blocks.bed", "1\t0\t1000000\ta\n1\t1000000\t3500000\tb\n22\t500000\t3000000\tc\n")
