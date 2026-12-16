@@ -62,7 +62,6 @@ pub mod map;
 pub mod calibrate;
 
 /// The `gnomon score` orchestrator, compiled here once: the command-line
-/// programs and the in-process Python bindings both call its
-/// `run_gnomon_with_args`.
+/// programs and the in-process Python bindings both call its `run`.
 #[path = "../score/main.rs"]
 pub mod score_main;

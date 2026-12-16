@@ -1,4 +1,4 @@
-//! The prediction tables `gnomon-calibrate infer` writes, one row per sample.
+//! The prediction tables `gnomon infer` writes, one row per sample.
 
 use std::fmt::Display;
 use std::io::{self, Write};

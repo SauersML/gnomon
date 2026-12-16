@@ -58,13 +58,13 @@ caches (`gnomon_score_cache/`).
 
 Nothing is written beside the genotypes or the score files, so the inputs may sit in a
 read-only or shared directory. Concurrent runs on the same inputs are safe when their
-prefixes differ. BCF, DTC and `--panel` inputs are converted to PLINK into a
+prefixes differ. DTC and `--panel` inputs are converted to PLINK into a
 `<stem>.<key>.gnomon_cache/` directory under `gnomon_score_cache/`. One genotype-side
 intermediate still goes beside the genotypes: the re-sorted fileset written when a
 `.bim` is out of order (`<prefix>.sorted.{bed,bim,fam}`).
 
-Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input,
-and so do the results. Each conversion is written to a private temporary directory and
+Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input.
+Each conversion is written to a private temporary directory and
 renamed into place as `g-<key>/` once complete. The key covers the source file's size
 and modification time and the `--build`, `--inferred-sex`, `--panel` and `--reference` in
 use, so a run never reads a partial conversion or one made from something else. Once a newer
