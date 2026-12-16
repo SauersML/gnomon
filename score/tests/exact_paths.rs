@@ -664,7 +664,7 @@ fn lanes_flush_exactly_at_their_bound() -> TestResult {
     const WEIGHT: i128 = 1 << 52;
     let dir = tempfile::tempdir()?;
     for ds in [false, true] {
-        for names in [&["UP"][..], &["UP", "DOWN"][..]] {
+        for names in [&["RISES"][..], &["RISES", "SINKS"][..]] {
             for sites in [1023usize, 1024, 2046, 2047] {
                 let scenario = dir.path().join(format!("lanes-{ds}-{}-{sites}", names.len()));
                 fs::create_dir_all(&scenario)?;
