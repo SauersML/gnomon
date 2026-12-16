@@ -7,20 +7,13 @@ on:
         description: 'Downsampling factor applied during PCA plot generation (>=1)'
         required: false
         default: '1'
-  push:
-    # Branch filter, like every other push-triggered workflow here. Without it
-    # this fires a full fit-and-plot run on pushes to ANY branch -- including
-    # short-lived work branches -- which queues heavy jobs ahead of the test
-    # workflow on the same shared runners.
-    branches: [main]
-    paths:
-      - 'map/**/*.rs'
+  # About three machine hours, so only for a build that becomes the default download. That
+  # is when a prerelease of build-release-all.yml is turned into a full release.
+  release:
+    types: [released]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # A run takes hours and map pushes land every few minutes, so cancelling on
-  # push meant no run ever finished. A run in progress now completes, and GitHub
-  # keeps only the newest pending run behind it.
+  group: ${{ github.workflow }}
   cancel-in-progress: false
 
 env:
