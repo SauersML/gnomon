@@ -5,7 +5,8 @@
 //! positions, not for those that overlap them, and in a sorted file those lie together: after
 //! every record of a bin that ends ahead of the position's window, and ahead of every record of a
 //! bin that begins past it. Two searches per window therefore give the one stretch of the file
-//! that can hold its records.
+//! that can hold its records. It also holds a gVCF's block around the position, since no record
+//! starts inside a block.
 
 use super::bgzf;
 use super::object::Object;
@@ -401,9 +402,11 @@ pub(crate) mod tests {
                 names.push(fields[0]);
             }
             let first = fields[1].parse::<u64>().expect("position") - 1;
+            let end = fields.get(7).and_then(|info| info.strip_prefix("END="));
+            let end = end.map_or(first + fields[3].len() as u64, |end| end.parse().expect("END"));
             records.push(Indexed {
                 sequence: names.len() - 1,
-                bases: first..first + fields[3].len() as u64,
+                bases: first..end,
                 bytes,
             });
         }

@@ -1087,7 +1087,7 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
             .map_err(|error| error.to_string())
     };
     let native = |build| -> Result<Vec<u32>, String> {
-        gnomon::score::native_vcf::score_vcf_streaming_reporting(&vcf, &scores(build), None, None)
+        gnomon::score::native_vcf::score_vcf_streaming_reporting(&vcf, &scores(build), None, None, None)
             .map(|result| result.score_variant_counts)
             .map_err(|error| error.to_string())
     };

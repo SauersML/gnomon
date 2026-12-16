@@ -4948,8 +4948,8 @@ mod tests {
             for (reference, sum, count, hidden) in [(None, 262.0, 4, hidden), (Some(genome.as_path()), 346.0, 7, "")] {
                 let context = format!("{format}, genome {}", reference.is_some());
                 let report = dir.path().join(format!("{context}.tsv"));
-                let files = std::slice::from_ref(&score);
-                let result = score_vcf_streaming_reporting(path, files, None, None, reference, Some(&report)).expect("score");
+                let files = ScoreFiles::new(std::slice::from_ref(&score));
+                let result = score_vcf_streaming_reporting(path, &files, None, reference, Some(&report)).expect("score");
                 assert_eq!(result.sums(), [sum], "{context}");
                 assert_eq!(result.score_variant_counts, [count], "{context}");
                 assert_eq!(
@@ -6851,6 +6851,57 @@ mod tests {
             let of_other = index_vcf(other, &bgzf::compress(other.as_bytes(), 100), 100, Some((14, 5)));
             std::fs::write(&index_path, of_other).expect("write other index");
             assert_same_native_result(&expected, &score_of(&path).expect("whole score"), name);
+        }
+    }
+
+    /// A gVCF's block that starts index windows ahead of a scored position inside it is found
+    /// through the index, in a file whose last block, damaged here, is then not read.
+    #[test]
+    fn an_index_leads_to_the_blocks_around_scored_positions() {
+        use crate::reader::index::tests::{index_bcf, index_vcf};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut text = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP\n",
+        );
+        let mut score = String::from("variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tC\t1\n");
+        let mut hidden = String::from("#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n");
+        let mut start = 1;
+        for block in 0..3_000 {
+            let end = start + [20, 900, 40_000, 3, 200_000][block % 5];
+            text.push_str(&format!("chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0\n"));
+            if matches!(block % 700, 2 | 304) {
+                score.push_str(&format!("1:{end}\tG\tA\t1\n"));
+                hidden.push_str(&format!("S\t1:{end}\tG\tA\tin_reference_block\t.\n"));
+            }
+            start = end + 1;
+        }
+        let score_path = dir.path().join("score.tsv");
+        std::fs::write(&score_path, &score).expect("write score");
+        let [_, _, bcf] = cohort_files(dir.path(), &text);
+        let bcf_data = bgzf::inflate_all(&std::fs::read(&bcf).expect("read bcf")).expect("inflate bcf");
+        let block_len = 2_000;
+        let vcf_file = bgzf::compress(text.as_bytes(), block_len);
+        let bcf_file = bgzf::compress(&bcf_data, block_len);
+        for (name, extension, file, index) in [
+            ("a.vcf.gz", "tbi", &vcf_file, index_vcf(&text, &vcf_file, block_len, None)),
+            ("b.vcf.gz", "csi", &vcf_file, index_vcf(&text, &vcf_file, block_len, Some((14, 5)))),
+            ("c.bcf", "csi", &bcf_file, index_bcf(&bcf_data, &bcf_file, block_len)),
+        ] {
+            let path = dir.path().join(name);
+            let mut damaged = file.clone();
+            let crc = damaged.len() - bgzf::EOF_BLOCK.len() - bgzf::TRAILER_LEN;
+            damaged[crc] ^= 1;
+            std::fs::write(&path, &damaged).expect("write damaged");
+            std::fs::write(dir.path().join(format!("{name}.{extension}")), index).expect("write index");
+            let report = dir.path().join(format!("{name}.tsv"));
+            let files = ScoreFiles::new(std::slice::from_ref(&score_path));
+            let result = score_vcf_streaming_reporting(&path, &files, None, None, Some(&report)).expect("score");
+            assert_eq!(result.sums(), [2.0], "{name}");
+            assert_eq!(std::fs::read_to_string(&report).expect("report"), hidden, "{name}");
         }
     }
 
