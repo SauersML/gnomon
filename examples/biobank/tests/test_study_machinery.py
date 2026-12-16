@@ -1,5 +1,5 @@
 """study.py machinery: checkpoint resume, the fit pool, digest suppression and the
-LOGO provenance gate. MSI only (python tests/test_study_machinery.py, or pytest)."""
+LOGO provenance gate. Cluster only (python tests/test_study_machinery.py, or pytest)."""
 from __future__ import annotations
 
 import json
