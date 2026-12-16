@@ -80,7 +80,7 @@ struct Args {
     #[clap(long)]
     reference: Option<PathBuf>,
 
-    /// Genome build (37 or 38); required for PLINK 2 PGEN input
+    /// Genome build of the genotypes (37 or 38); required for PLINK 2 PGEN input
     #[clap(long)]
     build: Option<String>,
 
@@ -295,6 +295,8 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         );
         let prep_start = Instant::now();
         let native_score_files = normalize_score_files(&resolved_score_files, cache_dir.as_deref())?;
+        let stated_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
+        let builds = native_vcf::Builds::read(stated_build, &resolved_score_files)?;
         let native_result = native_vcf::score_vcf_streaming_reporting(
             &args.input_path,
             &native_score_files,
@@ -306,6 +308,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
             },
             args.reference.as_deref(),
             args.unmatched_report.as_deref(),
+            &builds,
         )?;
         eprintln!(
             "> Native VCF scoring complete in {:.2?}. Found {} individuals to score and {} overlapping score variants across {} score(s).",

@@ -185,6 +185,34 @@ fn open_score_text(path: &Path) -> io::Result<(Box<dyn Read + Send>, bool)> {
 /// no single other allele, which format 1 skipped.
 pub const CONVERSION_STAMP: &str = "#gnomon_conversion=2";
 
+/// A genome build by any of its usual names, 37 or 38.
+fn build_number(name: &str) -> Option<u8> {
+    match name.trim().to_lowercase().as_str() {
+        "grch37" | "hg19" | "37" => Some(37),
+        "grch38" | "hg38" | "38" => Some(38),
+        _ => None,
+    }
+}
+
+/// The build, 37 or 38, that a score file's header gives for the positions `reformat_pgs_file`
+/// takes from it: the harmonized ones where there are any.
+pub fn stated_build(path: &Path) -> io::Result<Option<u8>> {
+    let (mut original, mut harmonized) = (None, None);
+    for line in BufReader::new(open_score_text(path)?.0).lines() {
+        let line = line?;
+        let Some(metadata) = line.strip_prefix('#') else {
+            break;
+        };
+        let metadata = metadata.trim_start_matches('#').trim();
+        if let Some(name) = metadata.strip_prefix("genome_build=") {
+            original = build_number(name);
+        } else if let Some(name) = metadata.strip_prefix("HmPOS_build=") {
+            harmonized = build_number(name);
+        }
+    }
+    Ok(harmonized.or(original))
+}
+
 /// Whether `path` was written by this gnomon's `reformat_pgs_file`.
 pub fn conversion_is_current(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
@@ -441,14 +469,6 @@ pub fn reformat_pgs_file(
     let mut hm_build_norm: Option<u8> = None;
     let mut score_id: Option<String> = None;
 
-    let normalize_build = |build_str: &str| -> Option<u8> {
-        match build_str.trim().to_lowercase().as_str() {
-            "grch37" | "hg19" | "37" => Some(37),
-            "grch38" | "hg38" | "38" => Some(38),
-            _ => None,
-        }
-    };
-
     let mut total_lines_read = 0usize;
 
     loop {
@@ -467,9 +487,9 @@ pub fn reformat_pgs_file(
 
         let metadata = line_buffer.trim_start_matches('#').trim();
         if let Some(val) = metadata.strip_prefix("genome_build=") {
-            orig_build_norm = normalize_build(val);
+            orig_build_norm = build_number(val);
         } else if let Some(val) = metadata.strip_prefix("HmPOS_build=") {
-            hm_build_norm = normalize_build(val);
+            hm_build_norm = build_number(val);
         } else if let Some(val) = metadata.strip_prefix("pgs_id=") {
             score_id = Some(val.to_string());
         }

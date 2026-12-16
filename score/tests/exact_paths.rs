@@ -1061,6 +1061,7 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         Some(&regions),
         None,
         Some(&vcf_report),
+        &Default::default(),
     )
     .map_err(|error| error as Box<dyn Error>)?;
     assert_eq!(fs::read_to_string(&vcf_report)?, expected, "VCF");

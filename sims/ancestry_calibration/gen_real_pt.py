@@ -53,8 +53,8 @@ from sklearn.decomposition import PCA
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
 
-PLINK1 = "/common/software/install/migrated/plink/1.90b6.10/bin/plink"
-PLINK2 = "/users/0/sauer354/bin/plink2"
+PLINK1 = os.environ.get("PLINK1", "plink")
+PLINK2 = os.environ.get("PLINK2", "plink2")
 
 MU = 1.25e-8
 RECOMB = 1.0e-8
