@@ -14,6 +14,7 @@ import random
 import struct
 import sys
 import zlib
+from fractions import Fraction
 
 BASES = "ACGT"
 PAR1_END = 2781479  # GRCh38
@@ -60,7 +61,7 @@ def gt(call):
 
 
 def vcf_text(sites, chroms, people, dosage=None):
-    """dosage: None for GT alone, or a function (site, person) -> text of the DS value, or None."""
+    """dosage: None for GT alone, or (site id, person) -> DS in thousandths, or None."""
     fields = ["GT"] if dosage is None else ["GT", "DS"]
     out = [vcf_header(chroms, people, fields)]
     for s in sites:
@@ -68,7 +69,7 @@ def vcf_text(sites, chroms, people, dosage=None):
         if dosage is None:
             columns += [gt(c) for c in s.calls]
         else:
-            columns += ["%s:%s" % (gt(c), dosage(s, i) or ".") for i, c in enumerate(s.calls)]
+            columns += ["./.:." if c is None else "%s:%.3f" % (gt(c), dosage[s.id, i] / 1000.0) for i, c in enumerate(s.calls)]
         out.append("\t".join(columns) + "\n")
     return "".join(out)
 
@@ -178,7 +179,24 @@ def native_scores(path, rows, names, weights):
             out.write("\t".join([site, effect, other] + row) + "\n")
 
 
-def small_scores(root, rng, sites):
+def exact_scores(path, rows, names, weights, people, dose):
+    """The scores with exact arithmetic. dose(site id, allele, person) is in thousandths, or None if missing."""
+    unit = 10 ** 24
+    weights = [[int(Fraction(w) * unit) for w in row] for row in weights]
+    with open(path, "w") as out:
+        out.write("\t".join(["#IID"] + ["%s_%s" % (n, c) for n in names for c in ("AVG", "MISSING_PCT")]) + "\n")
+        for i, person in enumerate(people):
+            doses = [dose(site, effect, i) for site, effect, _ in rows]
+            called = sum(d is not None for d in doses)
+            cells = [person]
+            for k in range(len(names)):
+                total = sum(row[k] * d for row, d in zip(weights, doses) if d)
+                cells += [repr(total / (called * 1000 * unit) if called else 0.0),
+                          repr(100 * (len(rows) - called) / float(len(rows)))]
+            out.write("\t".join(cells) + "\n")
+
+
+def small_scores(root, rng, sites, people, dosages):
     # clean: rows whose meaning no tool can dispute, so plink2 must agree. At a multi-allelic site
     # the effect allele is always an ALT, because a REF effect depends on how other ALTs count.
     rows = []
@@ -187,11 +205,27 @@ def small_scores(root, rng, sites):
             continue
         ref, alt = s.alleles[0], rng.choice(s.alleles[1:])
         rows.append((s.id, ref, alt) if len(s.alleles) == 2 and rng.random() < 0.5 else (s.id, alt, ref))
-    native_scores(root + "/clean.tsv", rows, ["CLEAN"], [[repr(round(rng.gauss(0, 0.1), 9))] for _ in rows])
+    one = [[repr(round(rng.gauss(0, 0.1), 9))] for _ in rows]
+    native_scores(root + "/clean.tsv", rows, ["CLEAN"], one)
     names = ["W%d" % i for i in range(30)]
     weights = [[repr(round(rng.gauss(0, 10.0 ** (i % 7 - 4)), 12)) if rng.random() < 0.7 else "0" for i in range(30)]
                for _ in rows]
     native_scores(root + "/wide.tsv", rows, names, weights)
+
+    by_id = {s.id: s for s in sites}
+
+    def copies(site, allele, i):
+        call = by_id[site].calls[i]
+        return None if call is None else 1000 * call.count(by_id[site].alleles.index(allele))
+
+    def imputed(site, allele, i):
+        dosage = dosages[site, i]
+        return None if dosage is None else dosage if allele == by_id[site].alleles[1] else 2000 - dosage
+
+    exact_scores(root + "/clean.expected", rows, ["CLEAN"], one, people, copies)
+    exact_scores(root + "/wide.expected", rows, names, weights, people, copies)
+    held = [i for i, row in enumerate(rows) if (row[0], 0) in dosages]
+    exact_scores(root + "/dosage.expected", [rows[i] for i in held], ["CLEAN"], [one[i] for i in held], people, imputed)
 
     # catalog: PGS Catalog files, with the faults real ones have.
     os.mkdir(root + "/catalog")
@@ -245,6 +279,27 @@ def small_scores(root, rng, sites):
             [[s.chrom, str(s.pos), a, b, weight()] for s in multi for a in s.alleles for b in s.alleles if a != b][::3])
 
 
+def known(root):
+    """Scores worked out by hand: two files that share variants, a site split over two rows, a person with
+    half the calls, and one with three ALT copies at the split site. Its REF then has no possible dose, so
+    the variant that BOTH names through its REF is missing for that person, and so is one that lacks a call."""
+    people = ["ref", "het", "alt", "none", "half", "bad"]
+    calls = [("1", 1000, "A", "G", "00 01 11 .. 01 00"), ("1", 2000, "C", "T", "00 01 11 .. .. 00"),
+             ("1", 3000, "G", "T", "00 01 11 .. 00 00"), ("1", 50000, "A", "C", "00 01 00 .. 01 11"),
+             ("1", 50000, "A", "G", "00 00 11 .. .. 01")]
+    write_bed(root + "/known", [Site(c, pos, [ref, alt], [None if x == ".." else tuple(map(int, x)) for x in text.split()])
+                                for c, pos, ref, alt, text in calls], people, [1, 2, 1, 2, 1, 2])
+    os.mkdir(root + "/known")
+    native_scores(root + "/known/first.tsv", [("1:1000", "G", "A"), ("1:2000", "T", "C"), ("1:50000", "C", "A"),
+                                              ("1:50000", "G", "A")], ["ALT"], [["1"], ["2"], ["10"], ["-5"]])
+    native_scores(root + "/known/second.tsv", [("1:2000", "C", "T"), ("1:3000", "T", "G"), ("1:50000", "C", "A"),
+                                               ("1:50000", "A", "C"), ("1:50000", "G", "A")],
+                  ["BOTH"], [["-4"], ["-6"], ["1"], ["0.5"], ["2"]])
+    write(root + "/known.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\tBOTH_AVG\tBOTH_MISSING_PCT\n"
+          "ref\t0\t0\t-1.75\t0\nhet\t3.25\t0\t-2.125\t0\nalt\t-1\t0\t-2\t0\n"
+          "none\t0\t100\t0\t100\nhalf\t5.5\t50\t0\t75\nbad\t3.75\t0\t-2\t25\n")
+
+
 def small(root):
     rng = random.Random(20261215)
     n = 203
@@ -289,15 +344,12 @@ def small(root):
              vcf_text([s for s in sites if s.chrom == c], [c], people).encode())
 
     noise = random.Random(1)
-
-    def dosage(site, i):
-        if site.calls[i] is None:
-            return None
-        return "%.3f" % min(2.0, max(0.0, sum(site.calls[i]) + noise.choice([0, 0, -0.07, 0.049, 0.131])))
-
     biallelic = [s for s in sites if len(s.alleles) == 2 and s.chrom not in "XY"]
-    write(root + "/dosage.vcf", vcf_text(biallelic, chroms[:3], people, dosage))
-    small_scores(root, rng, sites)
+    dosages = {(s.id, i): None if call is None else min(2000, max(0, 1000 * sum(call) + noise.choice([0, 0, -70, 49, 131])))
+               for s in biallelic for i, call in enumerate(s.calls)}
+    write(root + "/dosage.vcf", vcf_text(biallelic, chroms[:3], people, dosages))
+    small_scores(root, rng, sites, people, dosages)
+    known(root)
 
     # One consumer genotype file, with the reference it needs.
     snps = [s for s in biallelic if len(s.alleles[0]) == len(s.alleles[1]) == 1]

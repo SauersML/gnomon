@@ -9,14 +9,14 @@
     python3 benches/parity.py --list               the cases
     python3 benches/parity.py --compare A.sscore B.sscore    two outputs you already have
 
-It reports differences in results, wall time, CPU time and peak memory, and checks scores against
-plink2. The exit code is 1 if the new program fails where the old one worked, gives another result,
-or disagrees with plink2, unless the case is named in INTENDED below.
+It reports differences in results, wall time, CPU time and peak memory. Scores must be the same bytes
+as before, equal the exact answers that parity_data.py works out, and agree with plink2; other results
+have the tolerances below. The exit code is 1 if anything fails.
 
 When you change the command line or an output file, change COMMANDS["new"] or OUTPUTS["new"] in the
-same commit. When you fix a bug and a result changes, add the case to INTENDED with the reason; that
-excuses another result, never a failure. An input that must be refused is a case with refuses=True.
-Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux when it is not on PATH.
+same commit. When a result changes on purpose, add it to INTENDED. An input that must be refused is a
+case with refuses=True. Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux
+when it is not on PATH.
 """
 import argparse
 import array
@@ -67,14 +67,17 @@ OUTPUTS = {"old": {
 }}
 OUTPUTS["new"] = {k: dict(v) for k, v in OUTPUTS["old"].items()}
 
-# case name pattern -> why the new result is meant to differ from the old one
-INTENDED = {
-}
+# Results that changed on purpose: (case name pattern, output, reason, what is allowed). What is allowed
+# is the digest of the new output, which the report prints; or, where the numbers depend on the
+# machine, the largest relative difference. Anything else still fails, and so does an entry for a
+# case that no longer differs. No entry excuses a crash, a wrong answer or a disagreement with plink2.
+INTENDED = [
+]
 
-# Largest difference allowed, relative to the largest magnitude in the column.
-TOLERANCE = {"scores": 1e-10, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
+# Largest difference allowed, relative to the largest magnitude in the column. Zero means the same bytes.
+TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
              "predictions": 1e-4}
-ALONE_TOLERANCE = 1e-12  # a person's result with other people in the file, or with another number of threads
+ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file or another number of threads
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
 PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's PCs; plink2's solver is approximate
@@ -83,13 +86,16 @@ PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's P
 
 
 class Case(object):
-    def __init__(self, name, size, steps, then=(), extra=None, plink2=None, refuses=False, like=None, threads=None):
+    def __init__(self, name, size, steps, then=(), extra=None, plink2=None, refuses=False, like=None, threads=None,
+                 truth=None, says=None):
         self.name, self.size, self.steps = name, size, steps  # steps: (command, values, flags); the last is timed
         self.then = list(then)        # steps after the timed one, to turn what it wrote into something to compare
         self.like = like              # steps that must give the same people the same result
         self.threads = threads        # for the timed step, when not the usual number
         self.extra = extra or {}      # further outputs: kind -> path
         self.plink2 = plink2          # (genotype flags, score file or None for a PCA, further flags, tolerance)
+        self.truth = truth            # file with the exact scores
+        self.says = says              # what the program must tell the user
         self.refuses = refuses        # the input is contradictory: a score for it would be made up
 
 
@@ -108,14 +114,15 @@ def cases():
     for geno in formats:
         for table in ["clean.tsv", "wide.tsv"]:
             add("score/%s/%s" % (geno, table[:-4]), "small", score(geno, table),
-                plink2=(joined, table, "", PLINK2_TOLERANCE))
+                plink2=(joined, table, "", PLINK2_TOLERANCE), truth=table[:-4] + ".expected")
         add("score/%s/catalog" % geno, "small", score(geno, "catalog", "--unmatched-report unmatched.tsv"),
             extra={"unmatched": "unmatched.tsv"})
         add("score/%s/catalog-keep-sums" % geno, "small",
             score(geno, "catalog", "--keep half.txt --emit-components"))
         add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")])
     add("score/dosage.vcf/clean", "small", score("dosage.vcf", "clean.tsv"),
-        plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE))
+        plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
+    add("score/known.bed", "small", score("known.bed", "known"), truth="known.expected", says="calls they need disagree")
     add("score/consumer.txt/clean", "small", score("consumer.txt", "clean.tsv", "--reference reference.fa"))
     add("score/split.bed/keep", "small", score("split.bed", "clean.tsv", "--keep half.txt"),
         plink2=(joined, "clean.tsv", "--keep half.txt", PLINK2_TOLERANCE), like=score("split.bed", "clean.tsv"))
@@ -213,50 +220,18 @@ def cache_dir():
     return path
 
 
-# The bundled OpenSSL is configured by a perl script that uses two modules many hosts leave out.
-PERL = {"IPC/Cmd.pm": r"""package IPC::Cmd; use strict; our $VERSION = '1.04';
-sub import { no strict 'refs'; *{caller() . '::can_run'} = \&can_run }
-sub can_run { my ($c) = @_; return $c if $c =~ m{/} && -x $c;
-  for (split /:/, $ENV{PATH}) { return "$_/$c" if -f "$_/$c" && -x _ } return }
-1;
-""", "Time/Piece.pm": r"""package Time::Piece; use strict; use POSIX ();
-my %M; @M{qw(jan feb mar apr may jun jul aug sep oct nov dec)} = 0 .. 11;
-sub import { no strict 'refs'; *{caller() . '::localtime'} = sub { bless [CORE::localtime()], 'Time::Piece' } }
-sub strptime { my ($c, $s, $f) = @_; die "format $f\n" unless $f eq '%d %b %Y';
-  $s =~ /^\s*(\d+)\s+([A-Za-z]{3})\s+(\d{4})\s*$/ && exists $M{lc $2} or die "date $s\n";
-  bless [0, 0, 12, $1, $M{lc $2}, $3 - 1900], $c }
-sub strftime { my ($t, $f) = @_; POSIX::strftime($f, @$t) }
-1;
-"""}
-
-
-def build_environment():
-    env = dict(os.environ)
-    if platform.system() == "Linux" and subprocess.call(["perl", "-MIPC::Cmd", "-MTime::Piece", "-e", "1"],
-                                                        stderr=subprocess.DEVNULL):
-        env["PERL5LIB"] = os.path.join(cache_dir(), "perl")
-        for name, text in PERL.items():
-            path = os.path.join(env["PERL5LIB"], name)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w") as out:
-                out.write(text)
-    if sys.version_info < (3, 7):  # PyO3 stops at a Python this old, and the program does not need one
-        env["PYO3_NO_PYTHON"] = "1"
-    return env
-
-
-def cpu_key():
-    """The build uses this machine's own instructions, so a cached binary is only for its CPU model."""
+def build_key():
+    """The build uses this machine's own instructions, so a stored binary is for one CPU model and compiler."""
     model = platform.processor() or platform.machine()
     if os.path.exists("/proc/cpuinfo"):
         with open("/proc/cpuinfo") as info:
             model = next((l.split(":", 1)[1].strip() for l in info if l.startswith("model name")), model)
-    return hashlib.sha256(model.encode()).hexdigest()[:8]
+    return hashlib.sha256(model.encode() + subprocess.check_output(["rustc", "-V"], cwd=ROOT)).hexdigest()[:8]
 
 
 def cargo_build(source, profile, target):
     command = ["cargo", "build", "--bin", "gnomon", "--profile", profile]
-    sh(command, cwd=source, env=build_environment())
+    sh(command, cwd=source)
     shutil.copy2(os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(source, "target"),
                               profile, "gnomon"), target)
 
@@ -274,7 +249,7 @@ def binary(label, spec, profile, work):
     except subprocess.CalledProcessError:
         sh(["git", "-C", ROOT, "fetch", "--depth", "1", "origin", spec])
         sha = git("rev-parse", "FETCH_HEAD")
-    stored = os.path.join(cache_dir(), "%s-%s-%s" % (sha, profile, cpu_key()), "gnomon")
+    stored = os.path.join(cache_dir(), "%s-%s-%s" % (sha, profile, build_key()), "gnomon")
     if not os.path.exists(stored):
         source = os.path.join(work, label + "-source")
         sh(["git", "-C", ROOT, "worktree", "add", "--force", "--detach", source, sha])
@@ -497,12 +472,31 @@ def compare(kind, old, new, tolerance):
     return relative[worst], None
 
 
+def digest(lines):
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+
+
+def judge(kind, old, new, entry):
+    """(gap, what is wrong, why the change is allowed) for one output. old and new are functions that give its lines."""
+    if all(a == b for a, b in zip_longest(old(), new())):
+        return 0.0, entry and "INTENDED lists a change that is not there", None
+    gap, wrong = compare(kind, old(), new(), TOLERANCE[kind])
+    if not wrong and TOLERANCE[kind] == 0:
+        wrong = "the same values, written differently"
+    if not wrong:
+        return gap, entry and "INTENDED lists a change that is not there", None
+    if entry and (gap <= entry[3] if isinstance(entry[3], float) else digest(new()) == entry[3]):
+        return gap, None, entry[2]
+    return gap, "%s%s [new output %s]" % ("not the change INTENDED allows: " if entry else "", wrong, digest(new())), None
+
+
 def self_check():
     """The comparison must reject what it exists to catch, or a pass means nothing."""
     table = ["#N\tx", "#IID\tA_AVG\tA_MISSING_PCT", "p\t0.5\t1.5", "q\t-0.25\t0.0"]
     pcs = ["#IID\tPC1", "p\t1.0", "q\t-2.0"]
     good = [("scores", table, table), ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t2.0"])]
     bad = [("scores", table, table[:2] + ["p\t0.500000001\t1.5", table[3]]),
+           ("scores", table, table[:2] + ["p\t0.5000000000000001\t1.5", table[3]]),
            ("scores", table, table[:2] + ["p\t0.5\t1.6", table[3]]), ("scores", table, table[:3]),
            ("scores", table, ["#N\ty"] + table[1:]), ("scores", table, [table[0], table[1], table[3], table[2]]),
            ("scores", table, table[:2] + ["p\tNaN\t1.5", table[3]]), ("scores", table[:2], table[:2]),
@@ -511,17 +505,40 @@ def self_check():
         assert compare(kind, a, b, TOLERANCE[kind])[1] is None, (kind, a, b)
     for kind, a, b in bad:
         assert compare(kind, a, b, TOLERANCE[kind])[1], (kind, a, b)
+    new = table[:2] + ["p\t0.75\t1.5", table[3]]
+    for changed, entry, passes in [
+            (new, None, False), (new, digest(new), True), (new, digest(table), False), (new, 0.6, True), (new, 0.4, False),
+            (table, None, True), (table, digest(table), False), (table[:2] + ["p\t0.50\t1.5", table[3]], None, False)]:
+        entry = entry and ("", "scores", "a reason", entry)
+        assert (judge("scores", lambda: table, lambda: changed, entry)[1] is None) == passes, (changed, entry)
+
+
+def averages(sscore):
+    """The columns of a score file by person."""
+    lines = [l.split("\t") for l in as_text(sscore)]
+    head = max(i for i, l in enumerate(lines) if l[0].startswith("#"))
+    return {row[0]: {name: float(value) for name, value in zip(lines[head][1:], row[1:])} for row in lines[head + 1:]}
+
+
+def compare_truth(sscore, expected):
+    """Every printed number must be the exact answer, correctly rounded."""
+    ours, truth = averages(sscore), averages(expected)
+    if set(ours) != set(truth):
+        return 1.0, "other people than expected: %d against %d" % (len(ours), len(truth))
+    worst, wrong = 0.0, None
+    for person, columns in truth.items():
+        for name, value in columns.items():
+            if ours[person][name] != value:
+                gap = abs(ours[person][name] - value) / (abs(value) or 1.0)
+                if gap >= worst:
+                    worst, wrong = gap, "%s of %s is %r, not %r" % (name, person, ours[person][name], value)
+    return worst, wrong
 
 
 def compare_plink2(sscore, plink, tolerance):
     """gnomon's average is the sum over the called sites divided by their number; plink2's count is of alleles."""
-    ours, theirs = {}, {}
-    lines = [l.split("\t") for l in as_text(sscore) if not l.startswith("##")]
-    head = max(i for i, l in enumerate(lines) if l[0].startswith("#"))
-    names = [n[:-4] for n in lines[head] if n.endswith("_AVG")]
-    for row in lines[head + 1:]:
-        record = dict(zip(lines[head], row))
-        ours[record["#IID"]] = [float(record[n + "_AVG"]) for n in names]
+    ours, theirs = averages(sscore), {}
+    names = [n[:-4] for n in next(iter(ours.values())) if n.endswith("_AVG")]
     lines = [l.split("\t") for l in as_text(plink)]
     for row in lines[1:]:
         record = dict(zip(lines[0], row))
@@ -532,10 +549,11 @@ def compare_plink2(sscore, plink, tolerance):
     worst, where = 0.0, ""
     for i, name in enumerate(names):
         size = max(abs(v[i]) for v in theirs.values()) or 1.0
+        mine = {person: columns[name + "_AVG"] for person, columns in ours.items()}
         for person, values in theirs.items():
-            gap = abs(values[i] - ours[person][i]) / size
+            gap = abs(values[i] - mine[person]) / size
             if gap > worst:
-                worst, where = gap, "%s of %s: gnomon %r, plink2 %r" % (name, person, ours[person][i], values[i])
+                worst, where = gap, "%s of %s: gnomon %r, plink2 %r" % (name, person, mine[person], values[i])
     return worst, where if worst > tolerance else None
 
 
@@ -645,7 +663,7 @@ class Session(object):
                 people = {line.split("\t", 1)[0] for line in as_text(os.path.join(place, path))}
                 theirs = (l for l in as_text(os.path.join(other, paths[kind])) if l[0] == "#" or l.split("\t", 1)[0] in people)
                 # As scores: the model is the same, so even the sign of a PC must be.
-                gap, wrong = compare("scores", theirs, as_text(os.path.join(place, path)), ALONE_TOLERANCE)
+                gap, wrong = compare("scores", theirs, as_text(os.path.join(place, path)), min(TOLERANCE[kind], ALONE_TOLERANCE))
                 worst = max(worst, gap)
         return worst, wrong
 
@@ -680,10 +698,9 @@ def one_case(session, case, programs, golden, saved):
     data = session.data_for(case.size)
     if genotype and not os.path.exists(os.path.join(data, genotype)):
         return dict(row, status="NOT RUN", failed=False, detail="no plink2 to write " + genotype)
-    results, places = {}, {}
+    results, places, checks = {}, {}, {}
     repeats = 1 if case.size == "small" else options.repeat
     labels = [w for w in ("old", "new") if w in programs]
-    varies = {}
     for r in range(repeats):
         for which in labels if r % 2 == 0 else labels[::-1]:  # alternate the order, so drift hits both
             result, cwd = session.measure(which, programs[which], case, r)
@@ -697,7 +714,7 @@ def one_case(session, case, programs, golden, saved):
                     wrong = compare(kind, as_text(first), as_text(again), TOLERANCE[kind])[1] if os.path.exists(again) \
                         else "not written every time"
                     if wrong:
-                        varies[which] = "%s, run %d against run 1: %s" % (kind, r + 1, wrong)
+                        checks.setdefault("the first run", {})[which] = (1.0, "%s, run %d: %s" % (kind, r + 1, wrong))
             shutil.rmtree(cwd)
         if any(runs[-1]["code"] != 0 for runs in results.values()):
             break  # so the last run of each is the one that failed
@@ -741,43 +758,39 @@ def one_case(session, case, programs, golden, saved):
     elif old is None:
         row.update(status="OLD FAILS", detail="old: " + (row["old"]["log"] if "old" in row else "no stored result"))
     else:
-        worst, problems, identical = 0.0, [], set(old) == set(new)
-        for kind in sorted(old):
-            if kind not in new:
-                problems.append(kind + " is no longer written")
-                continue
-            if all(a == b for a, b in zip_longest(old[kind](), new[kind]())):
-                continue
-            identical = False
-            gap, wrong = compare(kind, old[kind](), new[kind](), TOLERANCE[kind])
-            worst = max(worst, gap)
-            if wrong:
-                problems.append("%s: %s" % (kind, wrong))
-        row.update(status="DIFFERENT" if problems else "identical" if identical else "same", detail="; ".join(problems), gap=worst)
+        entries = {e[1]: e for e in INTENDED if re.match("(?:%s)$" % e[0], case.name)}
+        problems = ["%s: %s" % (k, "no longer written" if k in old else "INTENDED names it, but it is not an output")
+                    for k in sorted(set(old) | set(entries)) if k not in new or k not in old]
+        verdicts = {k: judge(k, old[k], new[k], entries.get(k)) for k in sorted(set(old) & set(new))}
+        problems += ["%s: %s" % (k, wrong) for k, (_, wrong, _) in verdicts.items() if wrong]
+        row["intended"] = "; ".join("%s: %s" % (k, why) for k, (_, _, why) in verdicts.items() if why)
+        row["gap"] = max(gap for gap, _, _ in verdicts.values()) if verdicts else 1.0
+        row.update(status="DIFFERENT" if problems else "intended" if row["intended"] else "same" if row["gap"] else "identical",
+                   detail="; ".join(problems))
+    worked = [w for w in labels if row[w]["code"] == 0]
+    path_of = lambda which, kind: os.path.join(places[which], expected_outputs(which, case)[kind])
+    if case.truth:
+        checks["the exact answer"] = {w: compare_truth(path_of(w, "scores"), os.path.join(data, case.truth)) for w in worked}
+    if case.says:
+        for which in worked:
+            with open(os.path.join(places[which], ".log"), errors="replace") as log:
+                if case.says not in log.read():
+                    checks.setdefault("the message", {})[which] = (1.0, "it does not say '%s'" % case.says)
+    if case.like:
+        checks["the run it must agree with"] = {w: session.compare_like(w, programs[w], case, places[w]) for w in worked}
     if case.plink2 and session.plink2 and new is not None:
         result, path = session.run_plink2(case)
         row["plink2"] = {k: result[k] for k in ("code", "wall", "cpu", "mb")}
         if result["code"] != 0:
-            row["plink2"]["problem"] = "plink2 failed: " + result["log"]
+            checks["plink2"] = {"new": (1.0, "plink2 failed: " + result["log"])}
         else:
             check, kind = (compare_pca, "pcs") if case.plink2[1] is None else (compare_plink2, "scores")
-            for which in labels:
-                if row[which]["code"] == 0:
-                    gap, wrong = check(os.path.join(places[which], expected_outputs(which, case)[kind]), path, case.plink2[3])
-                    row["plink2"][which] = {"gap": gap, "wrong": wrong}
-            if row["plink2"].get("new", {}).get("wrong"):
-                row["plink2"]["problem"] = "new is not plink2's: " + row["plink2"]["new"]["wrong"]
-    if case.like:
-        row["like"] = {w: session.compare_like(w, programs[w], case, places[w]) for w in labels
-                       if row[w]["code"] == 0}
+            checks["plink2"] = {w: check(path_of(w, kind), path, case.plink2[3]) for w in worked}
     for place in places.values():
         if place and not options.keep:
             shutil.rmtree(place)
-    row["varies"] = varies
-    row["intended"] = next((why for pattern, why in INTENDED.items() if re.search(pattern, case.name)), None) \
-        if row["status"] == "DIFFERENT" else None
-    row["failed"] = bool(row.get("plink2", {}).get("problem") or varies.get("new") or row.get("like", {}).get("new", (0, None))[1]
-                         or row["status"] == "NEW FAILS" or row["status"] == "DIFFERENT" and not row["intended"])
+    row["checks"] = checks
+    row["failed"] = row["status"] in ("NEW FAILS", "DIFFERENT") or any(c.get("new", (0, None))[1] for c in checks.values())
     return row
 
 
@@ -792,26 +805,21 @@ def report(rows, header):
                   "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
         for r in chosen:
             show = lambda who, what, form: form % r[who][what] if who in r and r[who].get("code") == 0 else "-"
-            plink = r.get("plink2", {})
             ratio = "%.2f" % (r["old"]["wall"] / r["new"]["wall"]) if show("old", "wall", "%s") != "-" \
                 and show("new", "wall", "%s") != "-" else "-"
             lines.append("| " + " | ".join([
-                r["case"], r["status"] + (" (intended)" if r.get("intended") else ""),
-                "%.1e" % r["gap"] if "gap" in r else "-", "%.1e" % plink["new"]["gap"] if "new" in plink else "-",
+                r["case"], r["status"], "%.1e" % r["gap"] if "gap" in r else "-",
+                "%.1e" % r["checks"]["plink2"]["new"][0] if "new" in r.get("checks", {}).get("plink2", {}) else "-",
                 show("old", "wall", "%.2f"), show("new", "wall", "%.2f"), ratio, show("plink2", "wall", "%.2f"),
                 show("old", "cpu", "%.1f"), show("new", "cpu", "%.1f"), show("old", "mb", "%.0f"),
                 show("new", "mb", "%.0f"), show("plink2", "mb", "%.0f")]) + " |")
         lines.append("")
     notes = []
     for r in rows:
-        plink = r.get("plink2", {})
-        for text in [r.get("detail"), plink.get("problem"), r.get("intended") and "intended: " + r["intended"],
-                     plink.get("old", {}).get("wrong") and "old is not plink2's: " + plink["old"]["wrong"]] + [
-                "%s gives other results from run to run: %s" % pair for pair in r.get("varies", {}).items()] + [
-                "%s: %.1e from the run it must agree with%s" % (which, gap, wrong and ": " + wrong or "")
-                for which, (gap, wrong) in sorted(r.get("like", {}).items()) if gap]:
-            if text:
-                notes.append("- %s%s: %s" % ("**FAILED** " if r["failed"] else "", r["case"], text))
+        texts = [r.get("detail"), r.get("intended") and "intended: " + r["intended"]]
+        texts += ["%s against %s: %s" % (which, what, wrong or "%.1e" % gap) for what, found in sorted(r.get("checks", {}).items())
+                  for which, (gap, wrong) in sorted(found.items()) if wrong or gap and what != "plink2"]
+        notes += ["- %s%s: %s" % ("**FAILED** " if r["failed"] else "", r["case"], text) for text in texts if text]
     counts = {}
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
@@ -844,7 +852,7 @@ def main():
     options = parser.parse_args()
     self_check()
     if options.compare:
-        gap, wrong = compare("scores", *map(as_text, options.compare), tolerance=TOLERANCE["scores"])
+        gap, wrong = compare("scores", *map(as_text, options.compare), tolerance=1e-10)
         print(wrong or "the same people, counts and scores; largest relative difference %.1e" % gap)
         return int(wrong is not None)
     chosen = [c for c in cases() if (c.size == options.size or options.size == "all" and c.size != "huge") and re.search(options.only, c.name)]
@@ -853,6 +861,9 @@ def main():
         return 0
     if not chosen:
         sys.exit("no case matches")
+    for entry in INTENDED:
+        if not any(re.match("(?:%s)$" % entry[0], c.name) for c in cases()):
+            sys.exit("INTENDED names no case: " + entry[0])
     work = options.work and os.path.abspath(options.work) or tempfile.mkdtemp(prefix="gnomon-parity-")
     os.makedirs(work, exist_ok=True)
     golden = saved = None
