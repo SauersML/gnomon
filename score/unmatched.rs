@@ -252,6 +252,21 @@ impl UnmatchedRows {
         });
     }
 
+    /// Adds the lines of `other`.
+    #[cfg(test)]
+    pub(crate) fn merge(&mut self, other: Self) {
+        let (text, seen) = (self.alleles.len(), self.seen.len() as u32 - 1);
+        let moved = |(start, end): (usize, usize)| (start + text, end + text);
+        self.alleles.push_str(&other.alleles);
+        self.seen.extend(other.seen.into_iter().skip(1));
+        self.lines.extend(other.lines.into_iter().map(|line| RowLine {
+            effect_allele: moved(line.effect_allele),
+            other_allele: moved(line.other_allele),
+            seen: if line.seen == 0 { 0 } else { line.seen + seen },
+            ..line
+        }));
+    }
+
     /// Writes the report of these weights to `path`, naming score `i` `score_names[i]`.
     pub(crate) fn write(mut self, path: &Path, score_names: &[String]) -> io::Result<()> {
         let (alleles, seen) = (std::mem::take(&mut self.alleles), std::mem::take(&mut self.seen));

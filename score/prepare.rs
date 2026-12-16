@@ -1081,6 +1081,16 @@ impl EffectOnlyMatches {
         }
     }
 
+    /// Adds what a later stretch of the genome has.
+    #[cfg(test)]
+    pub(crate) fn merge(&mut self, later: Self) {
+        self.matched += later.matched;
+        self.several_rows += later.several_rows;
+        self.no_row += later.no_row;
+        self.examples.extend(later.examples);
+        self.examples.truncate(Self::EXAMPLES);
+    }
+
     /// Whether no row needed its other allele resolved. A plan built otherwise is not
     /// cached, so every run reports these counts again.
     fn is_empty(&self) -> bool {
