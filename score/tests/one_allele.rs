@@ -281,6 +281,28 @@ fn people_stand_at_one_place_whether_or_not_the_allele_they_lack_is_named() {
     assert_every_format_places(&rows, 0);
 }
 
+/// A man's X, called in a VCF as one allele or as two copies of it.
+#[test]
+fn a_mans_x_puts_him_at_one_place_however_a_vcf_calls_it() {
+    let x = |position, reference, alternates, copies| Row {
+        chromosome: "X",
+        ..row(position, reference, alternates, copies)
+    };
+    let rows = [
+        x(5_000_000, "A", &["G"], &[Some(0)]),
+        x(5_000_100, "C", &["T"], &[Some(2)]),
+        x(5_000_200, "G", &["A"], &[Some(2)]),
+        x(5_000_300, "T", &["C"], &[Some(0)]),
+    ];
+    assert_every_format_places(&rows, 1);
+    let (model, places) = model_and_places(&rows);
+    for unseen in [Unseen::Named, Unseen::Unnamed] {
+        let dir = tempdir().unwrap();
+        write_vcf(dir.path(), &rows, ["0", "?", "1"], unseen);
+        assert_places(&dir.path().join("P.vcf"), &model, &places, &format!("one allele, unseen {unseen:?}"));
+    }
+}
+
 /// One person, with the effect allele on either side, a palindrome, two copies of the ALT, a
 /// missing call, and two rows of one score that put different alleles beside the one the person
 /// carries, which are two variants of the score.
@@ -516,7 +538,7 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             fs::read_dir(of).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_dir()).collect()
         };
         // The conversion is in a folder of its own in the cache named after the file.
-        let converted = folders(&dir.path().join("out"))
+        let converted = folders(&dir.path().join("out/gnomon_score_cache"))
             .into_iter()
             .filter(|cache| cache.file_name().unwrap().to_string_lossy().starts_with(&format!("{name}.")))
             .flat_map(|cache| folders(&cache))
