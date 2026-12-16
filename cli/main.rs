@@ -287,6 +287,11 @@ struct AllArgs {
     #[arg(long)]
     panel: Option<PathBuf>,
 
+    /// Take everyone to have two copies of the reference allele at the projection model's
+    /// variants that the genotypes do not list, as for a VCF of variant sites only.
+    #[arg(long)]
+    absent_is_reference: bool,
+
     /// Write a JSON manifest describing the exact projection outputs that were created.
     #[arg(long, value_name = "PATH")]
     output_manifest: Option<PathBuf>,
@@ -858,6 +863,7 @@ fn run_all(args: AllArgs) -> Result<(), Box<dyn std::error::Error>> {
         reference: args.reference,
         build: args.build,
         panel: args.panel,
+        absent_is_reference: args.absent_is_reference,
         output_manifest: args.output_manifest,
         out: args.out,
     })

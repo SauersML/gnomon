@@ -45,6 +45,8 @@ pub struct AllOptions {
     pub build: Option<String>,
     /// Optional strand-harmonization panel VCF forwarded to score.
     pub panel: Option<PathBuf>,
+    /// Whether project takes model variants that the genotypes do not list as reference.
+    pub absent_is_reference: bool,
     /// Optional output manifest path for project's JSON summary.
     pub output_manifest: Option<PathBuf>,
     /// Optional output prefix shared by every phase: `<PREFIX>.sscore`,
@@ -140,7 +142,7 @@ pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
                     .as_deref()
                     .map(|prefix| prefixed_path(prefix, "projection_scores.bin")),
                 output_manifest: opts.output_manifest.clone(),
-                absent_is_reference: false,
+                absent_is_reference: opts.absent_is_reference,
             })?;
             Ok(())
         })

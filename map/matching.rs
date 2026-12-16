@@ -55,6 +55,8 @@ pub(crate) struct Fit {
     /// The same record also names another variant at this position in the other
     /// order: an insertion and a deletion.
     pub ambiguous: bool,
+    /// The record names one of the two alleles, which everyone in it carries.
+    pub alone: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,7 +113,8 @@ impl Evidence {
             };
             *strand += 1;
         }
-        if !fit.ambiguous && fit.kind != Kind::Palindrome {
+        // Where a `.bim` puts a `0` depends on which allele these people carry.
+        if !fit.ambiguous && !fit.alone && fit.kind != Kind::Palindrome {
             let order = if fit.swapped {
                 &mut self.other_order
             } else {
@@ -292,6 +295,7 @@ fn compare(record: (&[u8], &[u8]), model: (&[u8], &[u8])) -> Option<Fit> {
         flipped,
         kind,
         ambiguous: false,
+        alone: false,
     })
 }
 
@@ -413,6 +417,7 @@ impl<'m> Matcher<'m> {
                         (std::slice::from_ref(&other), known)
                     };
                     if let Some(fit) = compare(pair, listed) {
+                        let fit = Fit { alone: true, ..fit };
                         self.evidence.count(fit);
                         found(row, fit);
                         fits += 1;
@@ -589,7 +594,9 @@ pub(crate) struct Match {
 }
 
 /// Picks one record for each model variant, in model order. Of several records that
-/// name one variant, the one in the dataset's own allele order wins, then the first.
+/// name one variant, one that names both its alleles wins over one that names the one
+/// everyone carries: an array may have a probe for C>G, which nobody has, beside one
+/// for C>T. Then the one in the dataset's own allele order wins, then the first.
 /// Rows that repeat a variant take its records in turn, as they came in the fit.
 pub(crate) fn resolve(
     mut candidates: Vec<Candidate>,
@@ -597,11 +604,13 @@ pub(crate) fn resolve(
     model: &ProjectionModel,
 ) -> Vec<Match> {
     let odd = |fit: Fit| {
-        conventions
-            .swapped
-            .is_some_and(|swapped| fit.swapped != swapped)
+        !fit.alone
+            && conventions
+                .swapped
+                .is_some_and(|swapped| fit.swapped != swapped)
     };
-    candidates.sort_unstable_by_key(|found| (found.row, odd(found.fit), found.source));
+    candidates
+        .sort_unstable_by_key(|found| (found.row, found.fit.alone, odd(found.fit), found.source));
     candidates
         .chunk_by(|a, b| a.row == b.row)
         .filter_map(|claims| {
@@ -766,6 +775,31 @@ mod tests {
             [(0, 97, false), (1, 98, true), (2, 99, false)]
         );
         assert_eq!(matches[100..], [(100, 100, true)]);
+    }
+
+    /// A row that names one allele gives way to one that names both, whichever comes
+    /// first and whichever way round the file lists alleles, and says nothing about
+    /// that order: it depends on the allele these people carry.
+    #[test]
+    fn a_row_that_names_both_alleles_goes_before_one_that_names_one() {
+        let model = with(snps(100), &[key("1", 9_000, "C", "T")]);
+        let (one, both) = (key("1", 9_000, "0", "C"), key("1", 9_000, "C", "T"));
+        for (first, second) in [("A", "G"), ("G", "A")] {
+            let snps = rewritten(100, first, second);
+            let named = with(snps.clone(), &[both.clone(), one.clone()]);
+            assert_eq!(found(&model, &named)[100..], [(100, 100, false)]);
+            let named = with(snps, &[one.clone(), both.clone()]);
+            assert_eq!(found(&model, &named)[100..], [(100, 101, false)]);
+        }
+
+        // The others list alleles as the model does, so TA/T is not its T/TA.
+        let model = with(snps(200), &[key("1", 9_000, "T", "TA")]);
+        let lone = with(
+            rewritten(200, "0", "A")[..100].to_vec(),
+            &rewritten(200, "A", "G")[100..],
+        );
+        let dataset = with(lone, &[key("1", 9_000, "TA", "T")]);
+        assert_eq!(found(&model, &dataset).len(), 200);
     }
 
     /// Files list some variants twice, with different calls.
