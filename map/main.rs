@@ -19,7 +19,6 @@ use super::project::{GappedProjectionSource, ProjectionOptions};
 use super::store::GenotypeStore;
 use super::variant_filter::{VariantFilter, VariantKey, VariantListError};
 use crate::adapt_plink2::GenomeBuild;
-use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
