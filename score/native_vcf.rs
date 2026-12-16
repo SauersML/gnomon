@@ -2,7 +2,7 @@ use crate::reader::VariantFile;
 use crate::score::cells::{
     add_limbs, compare_limbs, limbs_of, round_decimal, round_long, shift_decimal, subtract_limbs,
 };
-use crate::score::exact::{FixedPoint, shortest_decimal_hinted};
+use crate::score::exact::FixedPoint;
 use crate::score::pipeline::MemoryBudget;
 use crate::score::prepare::EffectOnlyMatches;
 use crate::score::site::{
@@ -3166,26 +3166,24 @@ fn load_score_rules(
         unmatched: unmatched.then(Vec::new),
         ..Default::default()
     };
-    let mut places_hint = 0usize;
     for group in &weights.groups {
         let group = weights.group(score_files, group)?;
-        for row in group.chunk_by(|a, b| (a.key, a.pair) == (b.key, b.pair)) {
+        for row in group.chunk_by(|a, b| (a.key(), a.pair) == (b.key(), b.pair)) {
             let applications_start = rules.applications.len();
             for weight in row {
-                let (digits, exponent) = shortest_decimal_hinted(weight.value, &mut places_hint);
                 rules.push_application(ScoreApplication {
                     score_index: weight.column as usize,
-                    digits,
-                    exponent,
+                    digits: weight.digits,
+                    exponent: weight.exponent.into(),
                 });
             }
             let (effect, other) = &weights.pairs()[row[0].pair as usize];
-            rules.push_row(row[0].key, effect, other, applications_start);
+            rules.push_row(row[0].key(), effect, other, applications_start);
         }
     }
     for (weight, reason) in &weights.left_out {
         let (effect, other) = &weights.pairs()[weight.pair as usize];
-        rules.push_drop(weight.key, (effect, other), weight.column as usize, *reason);
+        rules.push_drop(weight.key(), (effect, other), weight.column as usize, *reason);
     }
     let rules = ScoreRules {
         score_rows: weights.rows,

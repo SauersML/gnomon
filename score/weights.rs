@@ -12,6 +12,7 @@
 
 use crate::assembly::chromosome_length;
 use crate::adapt_plink2::GenomeBuild;
+use crate::score::exact::{nearest_f64, read_decimal};
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
 use crate::score::unmatched::{Rows, Unmatched};
 use ahash::AHashMap;
@@ -51,15 +52,18 @@ std::thread_local! {
 
 const NO_POSITION: &str = "no position on chromosomes 1-22, X, Y or MT";
 
-/// One weight of a score row.
+/// One weight of a score row: `digits * 10^exponent`, the shortest decimal of the f64 its text reads
+/// as, without trailing zeros.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Weight {
-    pub(crate) key: (u8, u32),
+    pub(crate) chromosome: u8,
+    pub(crate) exponent: i16,
+    pub(crate) position: u32,
     /// The row's alleles, by index into [`Weights::pairs`].
     pub(crate) pair: u32,
     /// The score, by index into [`Weights::names`].
     pub(crate) column: u32,
-    pub(crate) value: f64,
+    pub(crate) digits: i64,
 }
 
 /// Every weight of a run's score files.
@@ -207,7 +211,7 @@ impl Weights {
                 weights.extend(block.weights.iter().map(|weight| weight.placed(&pairs, &columns)));
             }
         }
-        weights.par_sort_by_key(|weight| weight.key);
+        weights.par_sort_by_key(Weight::key);
         Ok(weights)
     }
 
@@ -244,6 +248,14 @@ impl Weights {
 }
 
 impl Weight {
+    pub(crate) fn key(&self) -> (u8, u32) {
+        (self.chromosome, self.position)
+    }
+
+    pub(crate) fn value(&self) -> f64 {
+        nearest_f64(self.digits, self.exponent)
+    }
+
     /// This weight of a block, with the indices its pair and its column have among those of all files.
     fn placed(&self, pairs: &[u32], columns: &[u32]) -> Self {
         Self { pair: pairs[self.pair as usize], column: columns[self.column as usize], ..*self }
@@ -264,8 +276,8 @@ impl Tally {
     }
 
     fn count(&self, weights: &mut Vec<Weight>) {
-        for run in weights.chunk_by(|a, b| a.key.0 == b.key.0) {
-            self.by_chromosome[usize::from(run[0].key.0)].fetch_add(run.len() as u64, Ordering::Relaxed);
+        for run in weights.chunk_by(|a, b| a.chromosome == b.chromosome) {
+            self.by_chromosome[usize::from(run[0].chromosome)].fetch_add(run.len() as u64, Ordering::Relaxed);
         }
         let count = weights.len() as u64;
         if self.held.fetch_add(count, Ordering::Relaxed) + count > self.most {
@@ -701,22 +713,17 @@ impl Reader<'_> {
                 if text.is_empty() {
                     continue;
                 }
-                let value = match text.parse::<f64>() {
-                    Ok(value) if value.is_finite() => Ok(value),
-                    Ok(_) => Err("not a finite number".to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
-                let value = value.map_err(|problem| {
+                let (digits, exponent) = read_decimal(text).map_err(|problem| {
                     format!(
                         "Invalid weight '{text}' on line {line_number} of score file '{}': {problem}. Weights must be finite numbers; leave the field empty for a score that does not use the variant.",
                         self.path.display()
                     )
                 })?;
-                let weight = Weight { key, pair, column, value };
+                let weight = Weight { chromosome: key.0, exponent, position: key.1, pair, column, digits };
                 let why = if region.is_some_and(|region| !region.contains(key)) {
                     Unmatched::OutsideRegion
                 } else {
-                    block.rows[column as usize].add(value);
+                    block.rows[column as usize].add(weight.value());
                     if !unknown_other {
                         block.weights.push(weight);
                         continue;
@@ -837,9 +844,9 @@ mod tests {
 
     fn describe(weights: &Weights, weight: &Weight) -> String {
         let (effect, other) = &weights.pairs()[weight.pair as usize];
-        let (chromosome, position) = weight.key;
+        let (chromosome, position) = weight.key();
         let name = &weights.names[weight.column as usize];
-        format!("{chromosome}:{position} {effect} {other} {name} {}", weight.value)
+        format!("{chromosome}:{position} {effect} {other} {name} {}", weight.value())
     }
 
     fn rows(weights: &Weights) -> Vec<String> {
@@ -1083,8 +1090,9 @@ mod tests {
         text.push_str("HLA:1\tA\tG\t1\n");
         assert!(text.len() > 2 * BLOCK_BYTES);
         let plain = read("s.tsv", &text).unwrap();
-        assert_eq!(plain.weights.len(), 120_000);
-        assert!(plain.weights.windows(2).all(|pair| pair[0].key < pair[1].key));
+        let held = plain.held.as_ref().unwrap();
+        assert_eq!(held.len(), 120_000);
+        assert!(held.is_sorted_by_key(Weight::key));
         assert_eq!(skipped(&plain), [(NO_POSITION, 1, vec![120_002])]);
         for (name, bytes) in [("s.tsv.gz", gzip(text.as_bytes())), ("s.tsv", bgzf(text.as_bytes()))] {
             let read = read_with(&[(name, &bytes)], ScoreFiles::new(&[])).unwrap();

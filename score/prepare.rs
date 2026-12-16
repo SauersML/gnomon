@@ -97,7 +97,7 @@ impl<'a> Scores<'a> {
             effect_allele: effect,
             other_allele: other,
             score_column_index: ScoreColumnIndex(weight.column as usize),
-            weight: weight.value,
+            weight: weight.value(),
         }
     }
 
@@ -468,7 +468,7 @@ impl<'a> JoinOutputs<'a> {
         for weight in scores.weights {
             let record = scores.record(weight);
             let alleles = (record.effect_allele, record.other_allele);
-            report.add(record.score_column_index.0, weight.key, alleles, Unmatched::NoVariant, 0);
+            report.add(record.score_column_index.0, weight.key(), alleles, Unmatched::NoVariant, 0);
         }
     }
 
@@ -783,14 +783,14 @@ where
             }
             continue;
         };
-        match key.cmp(&score.key) {
+        match key.cmp(&score.key()) {
             Ordering::Less => {
                 diagnostics.add_bim_key(key);
                 diagnostics.total_bim_variants_processed += 1;
                 bim_iter.next();
             }
             Ordering::Greater => {
-                diagnostics.add_score_key(score.key);
+                diagnostics.add_score_key(score.key());
                 diagnostics.total_score_records_processed += 1;
                 outputs.report_absent(scores.slice(s..s + 1));
                 s += 1;
@@ -804,7 +804,7 @@ where
                 {
                     bim_group.push(row);
                 }
-                let count = leading_count(&scores.weights[s..], |weight| weight.key == key);
+                let count = leading_count(&scores.weights[s..], |weight| weight.key() == key);
                 diagnostics.total_bim_variants_processed += bim_group.len() as u64;
                 diagnostics.total_score_records_processed += count as u64;
                 join_locus(key, &bim_group, scores.slice(s..s + count), outputs, effect_only_matches)?;
@@ -893,17 +893,17 @@ fn join_sorted_rows(
     let weights = scores.weights;
     let mut b = 0;
     while b < bim.len() && s < weights.len() {
-        let (bim_key, score_key) = (bim[b].key, weights[s].key);
+        let (bim_key, score_key) = (bim[b].key, weights[s].key());
         match bim_key.cmp(&score_key) {
             Ordering::Less => b += leading_count(&bim[b..], |row| row.key < score_key),
             Ordering::Greater => {
-                let absent = leading_count(&weights[s..], |weight| weight.key < bim_key);
+                let absent = leading_count(&weights[s..], |weight| weight.key() < bim_key);
                 outputs.report_absent(scores.slice(s..s + absent));
                 s += absent;
             }
             Ordering::Equal => {
                 let bim_end = b + leading_count(&bim[b..], |row| row.key == bim_key);
-                let score_end = s + leading_count(&weights[s..], |weight| weight.key == bim_key);
+                let score_end = s + leading_count(&weights[s..], |weight| weight.key() == bim_key);
                 join_locus(bim_key, &bim[b..bim_end], scores.slice(s..score_end), outputs, effect_only_matches)?;
                 (b, s) = (bim_end, score_end);
             }
@@ -1489,7 +1489,7 @@ fn prepare_for_computation_with_retry(
     if let (Some(path), Some(mut report)) = (unmatched_report, report) {
         for (weight, reason) in &weights.left_out {
             let (effect, other) = &weights.pairs()[weight.pair as usize];
-            report.add(weight.column as usize, weight.key, (effect, other), *reason, 0);
+            report.add(weight.column as usize, weight.key(), (effect, other), *reason, 0);
         }
         report
             .write(path, &score_names)

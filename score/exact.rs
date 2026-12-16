@@ -51,6 +51,63 @@ pub(crate) fn shortest_decimal(value: f64) -> (i64, i32) {
     (if value < 0.0 { -digits } else { digits }, exponent)
 }
 
+/// The [`shortest_decimal`] of the number `text` reads as, or what is wrong with it.
+pub(crate) fn read_decimal(text: &str) -> Result<(i64, i16), String> {
+    if let Some(decimal) = short_decimal(text) {
+        return Ok(decimal);
+    }
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() => {
+            let (digits, exponent) = shortest_decimal(value);
+            Ok((digits, exponent as i16))
+        }
+        Ok(_) => Err("not a finite number".to_string()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The decimal `text` writes, if it has at most 15 digits and lies well inside the range of normal
+/// numbers: no other one that short reads as the same f64.
+fn short_decimal(text: &str) -> Option<(i64, i16)> {
+    let (number, exponent) = match text.split_once(['e', 'E']) {
+        Some((number, exponent)) => (number, i32::from(exponent.parse::<i16>().ok()?)),
+        None => (text, 0),
+    };
+    let unsigned = number.strip_prefix(['-', '+']).unwrap_or(number);
+    let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut digits = 0i64;
+    for byte in whole.bytes().chain(fraction.bytes()) {
+        if !byte.is_ascii_digit() || digits >= 100_000_000_000_000 {
+            return None;
+        }
+        digits = digits * 10 + i64::from(byte - b'0');
+    }
+    if digits == 0 {
+        return Some((0, 0));
+    }
+    let mut exponent = exponent - i32::try_from(fraction.len()).ok()?;
+    while digits % 10 == 0 {
+        digits /= 10;
+        exponent += 1;
+    }
+    let digits = if number.starts_with('-') { -digits } else { digits };
+    (-300..=290).contains(&exponent).then_some((digits, exponent as i16))
+}
+
+/// The f64 nearest to `digits * 10^exponent`.
+pub(crate) fn nearest_f64(digits: i64, exponent: i16) -> f64 {
+    let places = exponent.unsigned_abs();
+    if places <= 22 && digits.unsigned_abs() < 1 << 53 {
+        // Both are exact, so the one operation rounds correctly.
+        let (digits, power) = (digits as f64, 10u128.pow(places.into()) as f64);
+        return if exponent < 0 { digits / power } else { digits * power };
+    }
+    format!("{digits}e{exponent}").parse().expect("a decimal")
+}
+
 /// [`shortest_decimal`] for the shortest decimal that reads back as the same f32.
 pub(crate) fn shortest_decimal_f32(value: f32) -> (i64, i32) {
     if value == 0.0 {
@@ -290,6 +347,34 @@ mod tests {
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;
             self.0
+        }
+    }
+
+    #[test]
+    fn a_read_decimal_is_the_shortest_of_its_number() {
+        let fixed = [
+            "0", "-0.0", "+0", "0e5", "1", "0.50", ".5", "5.", "-1e-3", "1E+5", "100", "1e-05", "123456789012345", "0.123456789012345",
+            "1234567890123456", "1.0000000000000002", "0.1000000000000000055511151231257827", "9007199254740993", "1e-300", "1e-320",
+            "4.9e-324", "1.7976931348623157e308", "0.0000000000000000000000000001", "123456789012345e290", "1e299", "1e-400", "5e-1e",
+        ];
+        let mut rng = Rng(0x2383);
+        let drawn = (0..20_000).map(|_| {
+            let digits = rng.next() % 10u64.pow(1 + (rng.next() % 18) as u32);
+            let sign = if rng.next() % 2 == 0 { "-" } else { "" };
+            match rng.next() % 3 {
+                0 => format!("{sign}{digits}e{}", rng.next() % 620) + if rng.next() % 2 == 0 { "" } else { "0" },
+                1 => format!("{sign}0.{digits:0width$}", width = (rng.next() % 25) as usize),
+                _ => format!("{sign}{digits}e-{}", rng.next() % 330),
+            }
+        });
+        for text in fixed.map(str::to_string).into_iter().chain(drawn) {
+            let value = text.parse::<f64>().ok().filter(|value| value.is_finite());
+            let read = read_decimal(&text).ok();
+            assert_eq!(read.map(|(digits, exponent)| (digits, i32::from(exponent))), value.map(shortest_decimal), "{text}");
+            assert_eq!(read.map(|(digits, exponent)| nearest_f64(digits, exponent)), value, "{text}");
+        }
+        for text in ["", "-", ".", "e5", "1e", "1e5.0", "1_0", "inf", "NaN", "0x1", "1e400", "--1", "1 2"] {
+            assert!(read_decimal(text).is_err(), "{text}");
         }
     }
 
