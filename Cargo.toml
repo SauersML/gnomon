@@ -146,11 +146,6 @@ zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 walkdir = "2.5.0"
 grep = "0.3.2"
 
-# A program with its own main, which the default bench harness would never call.
-[[bench]]
-name = "packed_score_probe"
-harness = false
-
 [[test]]
 name = "score"
 path = "score/tests/mod.rs"
