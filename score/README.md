@@ -57,7 +57,7 @@ files and converted genotypes.
 
 Nothing is written beside the genotypes or the score files, so the inputs may sit in a
 read-only or shared directory. Concurrent runs on the same inputs are safe when their
-prefixes differ. BCF, DTC and `--panel` inputs are converted to PLINK into a
+prefixes differ. DTC and `--panel` inputs are converted to PLINK into a
 `<stem>.<key>.gnomon_cache/` directory under `gnomon_score_cache/`.
 
 Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input,
@@ -98,7 +98,9 @@ man's allele on X is two copies, and one on Y or MT is one.
 A PGS Catalog file says which genome build its positions are on. The run stops when the
 genotypes are on another one. `--build` says so, or else the conversion of a consumer file
 or of a `--panel` input (always to GRCh38 without `--build`), the contig lengths of a VCF or
-BCF header, or a `.bim` position past the end of a chromosome.
+BCF header, or a `.bim` position past the end of a chromosome. Where none of them does, a
+warning says so. A score named by its PGS ID is downloaded for GRCh38. For a file of one person
+on GRCh37, `--panel PANEL.vcf` moves the calls there.
 
 #### Sites with one allele
 

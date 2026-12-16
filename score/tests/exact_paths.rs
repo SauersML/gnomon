@@ -1068,5 +1068,12 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
     }
     // What the user states for the genotypes stands over what they show.
     assert_eq!((plink(Some(Grch38))?, variants(Some(Grch38))?), (vec![1], vec![1]));
+
+    // Both builds have these positions.
+    fs::write(cohort.with_extension("bim"), "1 a 0 100 G A\n1 b 0 200 G A\n")?;
+    let output = Command::new(SCORE_BIN).args([&score, &cohort]).output()?;
+    assert_success(&output);
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(said.contains("nothing tells the genome build of the genotypes") && said.contains("is on GRCh38"), "{said}");
     Ok(())
 }

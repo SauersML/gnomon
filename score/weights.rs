@@ -365,9 +365,17 @@ pub(crate) struct StatedBuilds(BTreeMap<u8, PathBuf>);
 
 impl StatedBuilds {
     /// Refuses a file on another build than the genotypes are known to be on, and by what. This
-    /// stands: what the genotypes themselves show is not held against the files after it.
+    /// stands: what the genotypes themselves show is not held against the files after it. Warns when
+    /// nothing is known.
     pub(crate) fn settle(&mut self, known: Option<(GenomeBuild, &str)>) -> Result<(), String> {
         let Some((known, source)) = known else {
+            if let Some((&build, path)) = self.0.first_key_value() {
+                eprintln!(
+                    "Warning: nothing tells the genome build of the genotypes, and score file '{}' is on {}. If they are on another build, the scores are wrong. State it with --build.",
+                    path.display(),
+                    build_name(build)
+                );
+            }
             return Ok(());
         };
         let build = match known {
