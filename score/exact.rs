@@ -6,11 +6,11 @@
 //! count of the accumulation.
 //! Floating point appears once, when a finished sum is rounded to f64 for output.
 
-use std::simd::{
-    Simd, StdFloat,
-    cmp::{SimdPartialEq, SimdPartialOrd},
-    num::SimdFloat,
-};
+use std::cmp::Ordering;
+
+/// The decimals to which long division carries a quotient before it notes that more follow.
+const ROUNDING_DIGITS: usize = 800;
+const BILLION: u128 = 1_000_000_000;
 
 /// One score's fixed point: a cell holding `v` means `v * 2^exp / scale`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,42 +181,6 @@ impl WeightSpan {
     }
 }
 
-/// Two carry-free i64 limbs for one score: `v = hi * 2^bits + lo`, with `lo` in `[0, 2^bits)`.
-/// A cell receives at most one term per entry, so for `terms` entries whose integers need
-/// `term_bits` bits (sign included) neither limb's running sum can overflow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Split {
-    pub(crate) bits: u32,
-}
-
-impl Split {
-    /// The middle of the feasible window, or `None` when two i64 limbs cannot hold the sums.
-    pub(crate) fn plan(term_bits: u32, terms: u64) -> Option<Self> {
-        if term_bits > 128 {
-            return None;
-        }
-        let count_bits = 64 - terms.checked_add(1)?.leading_zeros() as i32;
-        let low = (term_bits as i32 + count_bits - 62).max(1);
-        let high = 62 - count_bits;
-        (low <= high).then(|| Self {
-            bits: ((low + high) / 2) as u32,
-        })
-    }
-
-    #[inline(always)]
-    pub(crate) fn parts(self, v: i128) -> (i64, i64) {
-        (
-            (v & ((1i128 << self.bits) - 1)) as i64,
-            (v >> self.bits) as i64,
-        )
-    }
-
-    #[inline(always)]
-    pub(crate) fn join(self, lo: i64, hi: i64) -> i128 {
-        (i128::from(hi) << self.bits) + i128::from(lo)
-    }
-}
-
 /// `v * 2^exp / q` rounded to the nearest f64, ties to even, for any nonzero q.
 fn round_quotient(v: i128, exp: i32, q: u128) -> f64 {
     assert!(q >= 1);
@@ -301,81 +265,133 @@ fn scale_by_power_of_two(mut m: u64, mut e: i32) -> f64 {
     }
 }
 
-/// 10^0 through 10^15, each an exact double.
-const POWERS_OF_TEN: [f64; 16] = [
-    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
-];
-
-/// Whether some integer at `places` decimal places reads back as `value`, for an integer of
-/// magnitude below 2^50. Below that bound the product `value × 10^places` is within half of an
-/// integer's reach of its exact value, so the rounded product is the one integer that can read
-/// back as `value`, and dividing two exact doubles rounds as parsing the decimal does.
-#[inline(always)]
-fn integer_at(value: f64, places: usize) -> Option<f64> {
-    let power = POWERS_OF_TEN[places];
-    let scaled = (value * power).round();
-    (scaled.abs() < (1u64 << 50) as f64 && scaled / power == value).then_some(scaled)
-}
-
-/// `value` as a count of `10^-places`, when its shortest form has at most `places` decimal places
-/// and the count is below 2^50 in magnitude; `None` otherwise, and for every `places` past 15. Two
-/// decimals no longer than the other and reading back as one double cannot differ in places, so an
-/// integer at `places` places that reads back as `value` is the shortest form scaled: a score's
-/// weights need no search once its places are known.
-#[inline(always)]
-pub(crate) fn scaled_at_places(value: f64, places: i32) -> Option<i64> {
-    let places = usize::try_from(places).ok().filter(|&places| places < POWERS_OF_TEN.len())?;
-    integer_at(value, places).map(|scaled| scaled as i64)
-}
-
-/// [`scaled_at_places`] of four weights at once, when all four have an integer; `None` when any
-/// lacks one. Each lane takes the same rounded product and the same correctly rounded division as
-/// one weight does, so a lane's integer is the one [`scaled_at_places`] gives. Four divisions in
-/// one instruction overlap, where one weight at a time waits on each.
-#[inline(always)]
-pub(crate) fn scaled_at_places_x4(values: [f64; 4], places: [i32; 4]) -> Option<[i64; 4]> {
-    if places.iter().any(|&p| !(0..POWERS_OF_TEN.len() as i32).contains(&p)) {
-        return None;
+/// Base-10^9 digits, least significant first, without trailing zero limbs.
+pub(crate) fn limbs_of(mut value: u128) -> Vec<u32> {
+    let mut limbs = Vec::new();
+    while value > 0 {
+        limbs.push((value % BILLION) as u32);
+        value /= BILLION;
     }
-    let power = Simd::from_array(places.map(|p| POWERS_OF_TEN[p as usize]));
-    let value = Simd::from_array(values);
-    let scaled = (value * power).round();
-    let fits = scaled.abs().simd_lt(Simd::splat((1u64 << 50) as f64)) & (scaled / power).simd_eq(value);
-    fits.all().then(|| scaled.cast::<i64>().to_array())
+    limbs
 }
 
-/// [`shortest_decimal`], searching from `hint` decimal places, which becomes the places found.
-/// A decimal that reads back at some places also does at every larger number of places, so the
-/// fewest places are those that read back while one fewer does not; the fewest places give the
-/// fewest digits, which is ryu's shortest form. Values the search does not reach take ryu.
-pub(crate) fn shortest_decimal_hinted(value: f64, hint: &mut usize) -> (i64, i32) {
-    if value == 0.0 {
-        return (0, 0);
+pub(crate) fn shift_decimal(limbs: &mut Vec<u32>, digits: u32) {
+    if limbs.is_empty() {
+        return;
     }
-    let mut places = (*hint).min(POWERS_OF_TEN.len() - 1);
-    let mut scaled = integer_at(value, places);
-    if let Some(mut found) = scaled {
-        while let Some(fewer) = places.checked_sub(1).and_then(|fewer| integer_at(value, fewer)) {
-            places -= 1;
-            found = fewer;
+    let factor = 10u64.pow(digits % 9);
+    let mut carry = 0u64;
+    for limb in limbs.iter_mut() {
+        let x = u64::from(*limb) * factor + carry;
+        *limb = (x % BILLION as u64) as u32;
+        carry = x / BILLION as u64;
+    }
+    if carry > 0 {
+        limbs.push(carry as u32);
+    }
+    limbs.splice(0..0, std::iter::repeat_n(0, (digits / 9) as usize));
+}
+
+pub(crate) fn add_limbs(sum: &mut Vec<u32>, value: &[u32]) {
+    if sum.len() < value.len() {
+        sum.resize(value.len(), 0);
+    }
+    let mut carry = 0u64;
+    for (i, limb) in sum.iter_mut().enumerate() {
+        let x = u64::from(*limb) + u64::from(value.get(i).copied().unwrap_or(0)) + carry;
+        *limb = (x % BILLION as u64) as u32;
+        carry = x / BILLION as u64;
+    }
+    if carry > 0 {
+        sum.push(carry as u32);
+    }
+}
+
+fn trim(limbs: &mut Vec<u32>) {
+    while limbs.last() == Some(&0) {
+        limbs.pop();
+    }
+}
+
+pub(crate) fn compare_limbs(a: &[u32], b: &[u32]) -> Ordering {
+    a.len()
+        .cmp(&b.len())
+        .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+}
+
+/// `a - b` for `a >= b`.
+pub(crate) fn subtract_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(a.len());
+    let mut borrow = 0i64;
+    for (i, &limb) in a.iter().enumerate() {
+        let mut x = i64::from(limb) - i64::from(b.get(i).copied().unwrap_or(0)) - borrow;
+        borrow = i64::from(x < 0);
+        if x < 0 {
+            x += BILLION as i64;
         }
-        scaled = Some(found);
-    } else {
-        while scaled.is_none() && places + 1 < POWERS_OF_TEN.len() {
-            places += 1;
-            scaled = integer_at(value, places);
-        }
+        out.push(x as u32);
     }
-    let Some(scaled) = scaled else {
-        return shortest_decimal(value);
+    trim(&mut out);
+    out
+}
+
+/// `Σ value × 10^-places` over `values`, divided by `denominator` (below 2^96), correctly
+/// rounded: the quotient's decimal expansion to [`ROUNDING_DIGITS`] fraction digits, a sticky
+/// digit when more follow, parsed by `str::parse`, which rounds a decimal of any length correctly.
+pub(crate) fn round_long(values: &[(i128, i32)], denominator: u128) -> f64 {
+    let top = values.iter().map(|&(_, places)| places).max().unwrap_or(0);
+    let (mut positive, mut negative) = (Vec::new(), Vec::new());
+    for &(value, places) in values {
+        let mut limbs = limbs_of(value.unsigned_abs());
+        shift_decimal(&mut limbs, (top - places) as u32);
+        add_limbs(if value < 0 { &mut negative } else { &mut positive }, &limbs);
+    }
+    trim(&mut positive);
+    trim(&mut negative);
+    let (negative_result, magnitude) = match compare_limbs(&positive, &negative) {
+        Ordering::Less => (true, subtract_limbs(&negative, &positive)),
+        _ => (false, subtract_limbs(&positive, &negative)),
     };
-    *hint = places;
-    let (mut digits, mut exponent) = (scaled as i64, -(places as i32));
-    while digits % 10 == 0 {
-        digits /= 10;
-        exponent += 1;
+    round_decimal(negative_result, &magnitude, top, denominator)
+}
+
+/// `±magnitude × 10^-top / denominator` (below 2^96), correctly rounded, as [`round_long`] rounds.
+pub(crate) fn round_decimal(negative_result: bool, magnitude: &[u32], top: i32, denominator: u128) -> f64 {
+    if magnitude.is_empty() {
+        return 0.0;
     }
-    (digits, exponent)
+    let mut quotient = vec![0u32; magnitude.len()];
+    let mut remainder = 0u128;
+    for (i, &limb) in magnitude.iter().enumerate().rev() {
+        let current = remainder * BILLION + u128::from(limb);
+        quotient[i] = (current / denominator) as u32;
+        remainder = current % denominator;
+    }
+    trim(&mut quotient);
+    let mut text = String::with_capacity(ROUNDING_DIGITS + 64);
+    if negative_result {
+        text.push('-');
+    }
+    match quotient.split_last() {
+        None => text.push('0'),
+        Some((head, rest)) => {
+            text.push_str(&head.to_string());
+            for limb in rest.iter().rev() {
+                text.push_str(&format!("{limb:09}"));
+            }
+        }
+    }
+    text.push('.');
+    for _ in 0..ROUNDING_DIGITS {
+        remainder *= 10;
+        text.push(char::from(b'0' + (remainder / denominator) as u8));
+        remainder %= denominator;
+    }
+    if remainder != 0 {
+        text.push('1');
+    }
+    text.push_str(&format!("e{}", -top));
+    text.parse().expect("a decimal numeral")
 }
 
 #[cfg(test)]
@@ -560,38 +576,6 @@ mod tests {
     }
 
     #[test]
-    fn impossible_splits_are_rejected_without_wrapping() {
-        assert!(Split::plan(1, u64::MAX).is_none());
-        assert!(Split::plan(u32::MAX, 1).is_none());
-    }
-
-    #[test]
-    fn limb_splits_join_exactly_and_refuse_ranges_they_cannot_hold() {
-        // PGS004525: 79-bit terms over 1.07 M variants fit; a 100-bit range over 2^21 does not.
-        let split = Split::plan(79, 1_068_120).expect("fits two limbs");
-        assert!((38..=41).contains(&split.bits));
-        assert!(Split::plan(100, 1 << 21).is_none());
-        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-        let (mut lo, mut hi, mut exact) = (0i64, 0i64, 0i128);
-        for _ in 0..1_068_120 {
-            let magnitude =
-                (i128::from(rng.next()) << 16 | i128::from(rng.next() >> 48)) & ((1i128 << 78) - 1);
-            let term = if rng.next() & 1 == 1 {
-                -magnitude
-            } else {
-                magnitude
-            };
-            let (l, h) = split.parts(term);
-            assert!(l >= 0 && l < 1 << split.bits);
-            assert_eq!(split.join(l, h), term);
-            lo = lo.checked_add(l).expect("lo limb overflow");
-            hi = hi.checked_add(h).expect("hi limb overflow");
-            exact += term;
-        }
-        assert_eq!(split.join(lo, hi), exact);
-    }
-
-    #[test]
     fn negative_values_mirror_positive_ones() {
         for (v, exp, q) in [
             (12345i128, -20, 7u128),
@@ -605,86 +589,18 @@ mod tests {
     }
 
     #[test]
-    fn the_hinted_search_finds_ryus_shortest_form() {
-        let mut rng = Rng(0x2354_5eed_c0ff_ee01);
-        let mut carried = 6usize;
-        for index in 0..400_000u64 {
-            let value = match index % 5 {
-                // Six-decimal weights, some with trailing zeros.
-                0 => (rng.next() % 4_000_001) as f64 / 1e6 - 2.0,
-                // Short decimals over a wide range of magnitudes.
-                1 => format!("{}e{}", rng.next() % 99_999 + 1, (rng.next() % 50) as i32 - 30)
-                    .parse()
-                    .unwrap(),
-                // Any finite double.
-                2 => f64::from_bits(rng.next()),
-                // Integers with trailing zeros, some past 2^50.
-                3 => ((rng.next() % 1_000_000) * 10u64.pow((rng.next() % 12) as u32)) as f64,
-                _ => -((rng.next() % 1_000_000_000) as f64 / 1e4),
-            };
-            if !value.is_finite() {
-                continue;
-            }
-            let want = shortest_decimal(value);
-            for start in [0usize, 5, 6, 15, 40] {
-                let mut hint = start;
-                assert_eq!(shortest_decimal_hinted(value, &mut hint), want, "{value:e} from {start}");
-            }
-            assert_eq!(shortest_decimal_hinted(value, &mut carried), want, "{value:e} carried");
+    fn long_division_rounds_like_the_one_division_path() {
+        let fixed = FixedPoint {
+            exp: -6,
+            scale: 5u128.pow(6) * 3,
+        };
+        for (value, divisor) in [(1i128, 1u32), (-7, 3), (123_456_789, 7), (i128::MAX, 11), (5, 2)] {
+            assert_eq!(
+                round_long(&[(value, 6)], 3 * u128::from(divisor)).to_bits(),
+                fixed.quotient(value, divisor).to_bits(),
+                "{value} / {divisor}"
+            );
         }
-    }
-
-    #[test]
-    fn a_weight_at_known_places_is_its_shortest_form_scaled() {
-        let mut rng = Rng(0x2354_5ca1_ed00_0001);
-        for index in 0..200_000u64 {
-            let value: f64 = match index % 4 {
-                0 => (rng.next() % 4_000_001) as f64 / 1e6 - 2.0,
-                1 => format!("{}e{}", rng.next() % 99_999 + 1, (rng.next() % 40) as i32 - 25)
-                    .parse()
-                    .unwrap(),
-                2 => f64::from_bits(rng.next()),
-                // Integers with trailing zeros, some past 2^50.
-                _ => ((rng.next() % 1_000_000) * 10u64.pow((rng.next() % 12) as u32)) as f64,
-            };
-            if !value.is_finite() {
-                continue;
-            }
-            let (digits, exponent) = shortest_decimal(value);
-            for places in [0i32, 1, 3, 6, 9, 15, 16, 40] {
-                let want = u32::try_from(places + exponent)
-                    .ok()
-                    .and_then(|shift| i128::from(digits).checked_mul(10i128.checked_pow(shift)?))
-                    .filter(|scaled| places <= 15 && scaled.unsigned_abs() < 1 << 50);
-                assert_eq!(scaled_at_places(value, places).map(i128::from), want, "{value:e} at {places}");
-            }
-        }
-    }
-
-    #[test]
-    fn four_weights_at_once_scale_as_one_at_a_time() {
-        let mut rng = Rng(0x2354_5ca1_ed00_0004);
-        let mut every = 0usize;
-        for _ in 0..200_000u64 {
-            let draw = |rng: &mut Rng| -> (f64, i32) {
-                let value = match rng.next() % 5 {
-                    0 => (rng.next() % 4_000_001) as f64 / 1e6 - 2.0,
-                    1 => format!("{}e{}", rng.next() % 99_999 + 1, (rng.next() % 40) as i32 - 25)
-                        .parse()
-                        .unwrap(),
-                    2 => f64::from_bits(rng.next()),
-                    3 => -0.0,
-                    _ => ((rng.next() % 1_000_000) * 10u64.pow((rng.next() % 12) as u32)) as f64,
-                };
-                (value, [0i32, 1, 3, 6, 9, 15, 16, -1][(rng.next() % 8) as usize])
-            };
-            let quad: [(f64, i32); 4] = std::array::from_fn(|_| draw(&mut rng));
-            let one_at_a_time: Option<Vec<i64>> = quad.iter().map(|&(v, p)| scaled_at_places(v, p)).collect();
-            let at_once = scaled_at_places_x4(quad.map(|(v, _)| v), quad.map(|(_, p)| p));
-            assert_eq!(at_once.map(Vec::from), one_at_a_time, "{quad:?}");
-            every += usize::from(at_once.is_some());
-        }
-        // The draws reach both outcomes often.
-        assert!(every > 1_000 && every < 199_000, "{every} of 200,000 quads scaled");
+        assert_eq!(round_long(&[(5, 1), (-5, 1)], 1), 0.0);
     }
 }

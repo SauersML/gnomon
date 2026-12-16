@@ -57,11 +57,8 @@ fn filesets_in(directory: &Path) -> Result<Vec<PathBuf>, PipelineError> {
     let mut prefixes = Vec::new();
     for entry in std::fs::read_dir(directory).map_err(failed)? {
         let path = entry.map_err(failed)?.path();
-        let prefix = path.with_extension("");
-        // A score leaves `<stem>.sorted.bed` beside the fileset it sorted.
-        let sorted = prefix.extension().is_some_and(|end| end == "sorted");
-        if path.extension().is_some_and(|end| end == "bed") && path.is_file() && !sorted {
-            prefixes.push(prefix);
+        if path.extension().is_some_and(|end| end == "bed") && path.is_file() {
+            prefixes.push(path.with_extension(""));
         }
     }
     prefixes.sort_by(|a, b| natord::compare(&a.to_string_lossy(), &b.to_string_lossy()));
@@ -78,7 +75,7 @@ mod tests {
         let at = |name: &str| dir.path().join(name);
         let touch = |name: &str| std::fs::write(at(name), "").expect("write");
         let of = |path: PathBuf| named(&path).expect("named");
-        for name in ["a.chr10.bed", "a.chr2.bed", "a.chr2.sorted.bed", "b.v1.pgen", "both.bed", "both.pgen"] {
+        for name in ["a.chr10.bed", "a.chr2.bed", "b.v1.pgen", "both.bed", "both.pgen"] {
             touch(name);
         }
         let beds = |names: &[&str]| Named::Bed(names.iter().map(|name| at(name)).collect());

@@ -18,8 +18,10 @@ pub(crate) mod object;
 pub(crate) mod records;
 pub(crate) mod stream;
 
+use crate::assembly::build_with_lengths;
 use crate::files::{VariantFormat, has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths};
 use crate::pipeline_error::PipelineError;
+use crate::score::types::parse_chromosome_label;
 use crate::variant_header::{HeaderRead, read_bcf_header, read_vcf_header};
 use index::{Index, Place};
 use object::Object;
@@ -103,6 +105,7 @@ impl VariantFile {
         };
         let header = header.warned(object.path());
         text.consume(len);
+        stream.release(&mut text, bgzf::MAX_DATA_LEN);
         Ok(Self {
             object,
             format,
@@ -134,6 +137,13 @@ impl VariantFile {
     /// The sequences the header lists, each with its length if that is given.
     pub(crate) fn contigs(&self) -> impl Iterator<Item = (&str, Option<usize>)> {
         self.header.contigs().iter().map(|(name, contig)| (name.as_str(), contig.length()))
+    }
+
+    /// The genome build, 37 or 38, that has the lengths the header gives its sequences.
+    pub(crate) fn build(&self) -> Option<u8> {
+        build_with_lengths(self.contigs().filter_map(|(name, length)| {
+            Some((parse_chromosome_label(name).ok()?, u32::try_from(length?).ok()?))
+        }))
     }
 
     /// The file's header and the rest of it, which are borrowed apart: the records of a BCF are

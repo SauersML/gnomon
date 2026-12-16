@@ -1,16 +1,14 @@
 use crate::reader::VariantFile;
-use crate::score::cells::{
-    add_limbs, compare_limbs, limbs_of, round_decimal, round_long, shift_decimal, subtract_limbs,
+use crate::score::budget::MemoryBudget;
+use crate::score::exact::{
+    FixedPoint, add_limbs, compare_limbs, limbs_of, round_decimal, round_long, shift_decimal, subtract_limbs,
 };
-use crate::score::exact::FixedPoint;
-use crate::score::pipeline::MemoryBudget;
-use crate::score::prepare::EffectOnlyMatches;
 use crate::score::reference::Reference;
 use crate::score::site::{
     DATA_FIELDS, RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, chromosome_label, parse_chromosome_label, weight_per_copy};
-use crate::score::unmatched::{Coverage, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
+use crate::score::unmatched::{Coverage, EffectOnlyMatches, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
 use crate::filters::{self, FailedFilters};
 use crate::score::weights::{StatedBuilds, Weights};
 use ahash::AHashMap;
@@ -582,6 +580,13 @@ impl<'a> RecordAccumulator<'a> {
     /// Adds the terms of every allele taken so far to the sums.
     fn apply(&mut self) {
         self.totals.apply(self.rules_by_key);
+    }
+
+    /// Gives back the queues of the batches applied so far.
+    fn release(&mut self) {
+        self.totals.unapplied = Vec::new();
+        self.totals.unapplied_runs = Vec::new();
+        self.totals.unapplied_weights = Vec::new();
     }
 
     /// What the accumulator holds between batches besides [`RecordAccumulator::bytes`]: the
@@ -3061,11 +3066,14 @@ fn decode_vcf_line(
         });
     }
     let mut record = noodles_vcf::Record::default();
-    let fit = VcfReader::new(line)
+    let mut fit = VcfReader::new(line)
         .read_record(&mut record)
         .map_err(Into::into)
         .and_then(|_| decode_scored_record(&record, inside, context, decoded, share));
     share.give(read);
+    if let Ok(Fit::Beyond { need, .. }) = &mut fit {
+        *need = need.saturating_add(read);
+    }
     fit
 }
 
@@ -4826,7 +4834,7 @@ fn scan_record(line: &[u8], ascii: bool, rules_by_key: &ScoreRules) -> (bool, Op
 }
 
 /// The END that INFO, which `fields` starts with, gives its record.
-fn info_end(fields: &[u8]) -> Option<u32> {
+pub(crate) fn info_end(fields: &[u8]) -> Option<u32> {
     let info = fields.split(|&byte| byte == b'\t').next()?;
     let end = info.split(|&byte| byte == b';').find_map(|field| field.strip_prefix(b"END="))?;
     std::str::from_utf8(end).ok()?.parse().ok()
@@ -7222,7 +7230,8 @@ pub(crate) mod tests {
     }
 
     /// A gVCF's block that starts index windows ahead of a scored position inside it is found
-    /// through the index, in a file whose last block, damaged here, is then not read.
+    /// through the index, also when a shorter one starts and ends inside it, in a file whose last
+    /// block, damaged here, is then not read.
     #[test]
     fn an_index_leads_to_the_blocks_around_scored_positions() {
         use crate::reader::index::tests::{index_bcf, index_vcf};
@@ -7240,6 +7249,10 @@ pub(crate) mod tests {
         for block in 0..3_000 {
             let end = start + [20, 900, 40_000, 3, 200_000][block % 5];
             text.push_str(&format!("chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0\n"));
+            if end - start >= 40_000 {
+                let (start, end) = (start + 100, start + 200);
+                text.push_str(&format!("chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0\n"));
+            }
             if matches!(block % 700, 2 | 304) {
                 score.push_str(&format!("1:{end}\tG\tA\t1\n"));
                 hidden.push_str(&format!("S\t1:{end}\tG\tA\tin_reference_block\t.\n"));

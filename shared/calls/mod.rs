@@ -19,6 +19,7 @@ pub use pgen::PgenCalls;
 pub use variants::VariantCalls;
 
 pub use crate::adapt_plink2::GenomeBuild as Build;
+use crate::filters::FailedFilters;
 use crate::pipeline_error::PipelineError;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -192,7 +193,7 @@ pub trait CallSource {
     /// The people of every row, in the order of its calls.
     fn samples(&self) -> &[Sample];
 
-    /// The genome build the files name, if they do.
+    /// The genome build that the files' headers tell, if they do.
     fn build(&self) -> Option<Build>;
 
     /// The unit of every dosage, or whole copies where the files hold hard calls alone.
@@ -212,6 +213,26 @@ pub trait CallSource {
         budget: usize,
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError>;
+
+    /// The positions the last [`for_each_batch`](Self::for_each_batch) wanted that have no row though
+    /// a gVCF's block covers them, since no genome gives the base there. `None` for a source of files
+    /// that have no blocks.
+    fn in_blocks(&self) -> Option<&Positions> {
+        None
+    }
+
+    /// The highest position of any row on each chromosome, wanted or not, as the last
+    /// [`for_each_batch`](Self::for_each_batch) found them: one past the end of a chromosome tells
+    /// that the files are of another build. Empty for files that do not list their rows by themselves.
+    fn highest(&self) -> &[(Chrom, u32)] {
+        &[]
+    }
+
+    /// The filters that records failed whose calls the last [`for_each_batch`](Self::for_each_batch)
+    /// gave, or gave as missing. `None` for a source of files without a FILTER that it reads.
+    fn failed_filters(&self) -> Option<&FailedFilters> {
+        None
+    }
 }
 
 #[cfg(test)]

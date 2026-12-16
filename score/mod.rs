@@ -1,27 +1,18 @@
-pub mod batch;
-pub mod cells;
-pub mod complex;
-pub mod decide;
-pub mod download;
-pub mod genotype_convert;
-pub mod io;
-#[cfg(test)]
+pub mod blocks;
+pub(crate) mod budget;
 mod columns;
-#[cfg(test)]
 mod doses;
-#[cfg(test)]
+pub mod download;
 mod engine;
-#[cfg(test)]
-mod join;
-#[cfg(test)]
-mod kernel;
 pub(crate) mod exact;
-pub(crate) mod kernel_exact;
+pub mod filesets;
+pub mod genotype_convert;
+mod join;
+mod kernel;
 pub mod native_vcf;
-pub mod pipeline;
-pub mod prepare;
-pub(crate) mod site;
 pub(crate) mod reference;
-pub(crate) mod unmatched;
+pub mod run;
+pub(crate) mod site;
 pub mod types;
+pub(crate) mod unmatched;
 pub(crate) mod weights;
