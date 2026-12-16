@@ -151,7 +151,10 @@ main() {
     local assets wanted=()
     assets="$(platform_assets "$name")"
     while IFS= read -r asset; do wanted+=("$asset"); done <<< "$assets"
-    case "$assets" in *.zip) need unzip ;; *) need tar ;; esac
+    # Windows' own tar reads zip files; the one in Git Bash does not.
+    local tar=tar
+    case "$assets" in *.zip) tar="${SYSTEMROOT:-C:/Windows}/System32/tar.exe" ;; esac
+    need "$tar"
 
     # The list of releases, and the tag of main's newest commit, also give prereleases:
     # builds that have not passed the full checks. "latest" never does.
@@ -186,13 +189,9 @@ main() {
     say "SHA-256 verified: ${actual}"
 
     # Only the one expected file is extracted.
-    local member exe=""
-    case "$asset" in
-        *.zip) exe=.exe; member="${asset%.zip}.exe"
-            unzip -q "${WORK}/archive" "$member" -d "$WORK" || die "${asset} does not contain ${member}." ;;
-        *) member="${asset%.tar.gz}"
-            tar -xzf "${WORK}/archive" -C "$WORK" "$member" || die "${asset} does not contain ${member}." ;;
-    esac
+    local member="${asset%.tar.gz}" exe=""
+    case "$asset" in *.zip) exe=.exe; member="${asset%.zip}.exe" ;; esac
+    "$tar" -xzf "${WORK}/archive" -C "$WORK" "$member" || die "${asset} does not contain ${member}."
     chmod +x "${WORK}/${member}"
     local complaint
     complaint="$("${WORK}/${member}" --help 2>&1 >/dev/null)" ||
