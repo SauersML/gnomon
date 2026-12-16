@@ -15,7 +15,7 @@ use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// One cohort in one or more PLINK 2 filesets.
@@ -118,10 +118,10 @@ impl PgenCalls {
         Self { hard: true, ..self }
     }
 
-    /// The same filesets with the calls of every record missing whose FILTER in the `.pvar` is neither
+    /// The same filesets with the calls of every record `missing` whose FILTER in the `.pvar` is neither
     /// PASS nor `.`.
-    pub fn failed_calls_missing(self) -> Self {
-        Self { failed_missing: true, ..self }
+    pub fn failed_calls_missing(self, missing: bool) -> Self {
+        Self { failed_missing: missing, ..self }
     }
 
     /// The rows to `keep` of every fileset, in genome order, and what decodes each
@@ -254,6 +254,22 @@ impl PgenCalls {
     }
 }
 
+/// The rows of a `.pvar` at `wanted` positions whose records failed a filter, and those filters. A row is
+/// numbered as in the fileset's `.bim`, which has one for each ALT and one for a record without any.
+pub(crate) fn failed_rows(pvar: &Path, wanted: &Positions) -> Result<(Vec<u64>, FailedFilters), PipelineError> {
+    let mut found = Rows::default();
+    let (_, alts) = found.read(pvar, Table::pvar(), 0, Keep::At(wanted))?;
+    let mut starts = Vec::with_capacity(alts.len());
+    let mut next = 0;
+    for alts in alts {
+        starts.push(next);
+        next += u64::from(alts.max(1));
+    }
+    let failed = found.rows.iter().filter(|row| row.failed);
+    let rows = failed.map(|row| starts[row.record as usize] + u64::from(row.alt) - 1).collect();
+    Ok((rows, found.failed_filters))
+}
+
 impl CallSource for PgenCalls {
     fn samples(&self) -> &[Sample] {
         &self.samples
@@ -334,7 +350,6 @@ impl CallSource for PgenCalls {
 mod tests {
     use super::*;
     use crate::reader::tests::serve;
-    use std::path::Path;
 
     /// Six people at five records, as plink2 stores them: codes, dosages for some, codes written
     /// against the record before, two ALTs with phase, and a rare variant.
@@ -453,7 +468,7 @@ mod tests {
             let mut source = PgenCalls::open(std::slice::from_ref(&prefix)).expect("open");
             let mut expected = unfiltered[1..].to_vec();
             if missing {
-                source = source.failed_calls_missing();
+                source = source.failed_calls_missing(true);
                 [1, 3, 4].into_iter().for_each(|row| expected[row].5.fill(None));
             }
             assert_eq!(read_rows(&mut source, Some(&wanted), 1 << 20).0, expected, "{missing}");

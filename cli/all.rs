@@ -60,6 +60,7 @@ pub(super) fn run(args: AllArgs) -> CliResult {
             build: args.build,
             // Of a VCF or BCF, only the score phase reads it.
             reference: args.inputs.reference.clone().filter(|_| format == Some(InputFormat::Dtc)),
+            set_failed_calls_missing: args.inputs.set_failed_calls_missing,
         },
         model: args.model.clone(),
         absent_is_reference: args.absent_is_reference,

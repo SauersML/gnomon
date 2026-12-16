@@ -103,42 +103,29 @@ impl TermsProgress {
     }
 }
 
-/// Infers every sample's sex and writes the table beside the genotypes. Returns the
-/// table's path.
+/// Infers every sample's sex and writes the table to `output`, or else beside the genotypes. The calls
+/// of records that failed a filter are missing when `failed_missing`. Returns the table's path.
 pub fn infer_sex_to_tsv(
     genotype_path: &Path,
     force_build: Option<GenomeBuild>,
+    failed_missing: bool,
+    output: Option<&Path>,
 ) -> Result<PathBuf, SexInferenceError> {
     crate::files::forget_remote_text();
-    let mut source = open_hard_calls(genotype_path)?;
+    let mut source = open_hard_calls(genotype_path, failed_missing)?;
     // Refuse before inference when the table could not be saved, typically a
     // default location beside read-only inputs.
-    let output = default_output(genotype_path);
+    let output = output.map_or_else(|| default_output(genotype_path), Path::to_path_buf);
     crate::output::ensure_output_writable(&output)?;
     let (build, records) = infer(&mut *source, force_build, true)?;
+    if let Some(filters) = source.failed_filters() {
+        filters.report("sex-check", failed_missing);
+    }
 
     write_results(&output, &records, build)?;
     report_calls(&records);
 
     Ok(output)
-}
-
-/// Identical to [`infer_sex_to_tsv`] but writes the sex TSV at an explicit
-/// caller-provided path instead of beside the genotypes. Used by
-/// `gnomon sex --out PREFIX`, and so by `gnomon all --out PREFIX`.
-pub fn infer_sex_to_tsv_at(
-    genotype_path: &Path,
-    force_build: Option<GenomeBuild>,
-    output_path: &Path,
-) -> Result<PathBuf, SexInferenceError> {
-    // Refuse before inference when the table could not be saved.
-    crate::output::ensure_output_writable(output_path)?;
-    let (build, records) = infer(&mut *open_hard_calls(genotype_path)?, force_build, true)?;
-
-    write_results(output_path, &records, build)?;
-    report_calls(&records);
-
-    Ok(output_path.to_path_buf())
 }
 
 /// The first sample's sex, or `None` when the dataset has no samples.
@@ -147,7 +134,7 @@ pub fn infer_first_sample_sex(
     force_build: Option<GenomeBuild>,
 ) -> Result<Option<Sex>, SexInferenceError> {
     crate::files::forget_remote_text();
-    let (_, records) = infer(&mut *open_hard_calls(genotype_path)?, force_build, false)?;
+    let (_, records) = infer(&mut *open_hard_calls(genotype_path, false)?, force_build, false)?;
     Ok(records.first().map(|record| record.call.sex))
 }
 
@@ -836,7 +823,7 @@ mod tests {
     }
 
     fn infer_path(path: &Path) -> Result<(GenomeBuild, Vec<SexInferenceRecord>), SexInferenceError> {
-        infer(&mut *open_hard_calls(path)?, None, false)
+        infer(&mut *open_hard_calls(path, false)?, None, false)
     }
 
     #[test]

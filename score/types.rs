@@ -43,6 +43,8 @@ impl<'a> ScoreFiles<'a> {
 pub struct JointRows {
     pub score: String,
     pub rows: u64,
+    /// How many of them are of which kind, in words.
+    pub kinds: String,
     /// Their share of the sum of the absolute weights of all the score's rows.
     pub share: f64,
 }
