@@ -21,7 +21,7 @@ use crate::reader::index::{Place, join};
 use crate::reader::records::{Layout, bcf_record_len, line_ends, parts, read_u32};
 use crate::reader::{VariantFile, check_same_samples};
 use crate::score::reference::Reference;
-use crate::score::site::DATA_FIELDS;
+use crate::score::site::{DATA_FIELDS, names_no_alternate};
 use memchr::{memchr, memchr_iter};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -647,12 +647,6 @@ impl<'p> PartReader<'p> {
             haploid: matches!(self.number, 23 | 24 | 26),
         }
     }
-}
-
-/// Whether an ALT field names no allele: it is missing, or holds alone what a gVCF writes for
-/// whatever other allele there may be.
-fn names_no_alternate(alts: &str) -> bool {
-    matches!(alts, "" | "." | "<NON_REF>" | "<*>")
 }
 
 /// The END that an INFO gives its record.

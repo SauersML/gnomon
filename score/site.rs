@@ -75,6 +75,12 @@ pub(crate) fn trimmed<'a>(reference: &'a str, alternate: &'a str) -> (&'a str, &
 /// The text of an allele that nobody carries and a row leaves unnamed.
 pub(crate) const UNSEEN: &str = ".";
 
+/// Whether an ALT field names no allele: it is missing, or holds alone what a gVCF writes for
+/// whatever other allele there may be.
+pub(crate) fn names_no_alternate(alts: &str) -> bool {
+    matches!(alts, "" | "." | "<NON_REF>" | "<*>")
+}
+
 /// The FORMAT fields of which a 0 says that the file has no data for a person's call. Someone without
 /// reads can be written as 0/0 with 0 in these, and such a call is missing. Where a record names an
 /// ALT that holds for the DP alone. RGQ stands in for GQ where nobody has a variant.
