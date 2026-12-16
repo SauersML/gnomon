@@ -565,3 +565,30 @@ fn a_directory_of_parts_scores_as_one_file() {
     let refused = scores_of(&parts, &table).err().expect("other people");
     assert!(refused.contains("does not list the samples"), "{refused}");
 }
+
+/// Of `d` copies, `min(d, 1)` and `max(d - 1, 0)`, as plink2 counts them with `dominant` and
+/// `recessive`: of calls and of dosages, whichever allele the score counts.
+#[test]
+fn dominant_and_recessive_rows_count_as_in_plink2() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cohort, table) = (dir.path().join("cohort.vcf"), dir.path().join("scores.txt"));
+    // Each person's tenths of a copy of T.
+    for (record, tenths) in [("1 100 C T GT 0/0 0/1 1/1 ./.", [0, 10, 20]), ("1 100 C T DS 0.2 1 1.7 .", [2, 10, 17])] {
+        std::fs::write(&cohort, vcf(&[record])).unwrap();
+        for (effect, other) in [("T", "C"), ("C", "T")] {
+            for (marks, dominant) in [("TRUE\tFALSE", true), ("FALSE\tTRUE", false)] {
+                let columns = "effect_allele\tother_allele\teffect_weight\tchr_name\tchr_position\tis_dominant\tis_recessive";
+                let row = format!("{effect}\t{other}\t0.5\t1\t100\t{marks}");
+                std::fs::write(&table, format!("#pgs_id=P\n{columns}\n{row}\n")).unwrap();
+                let mut source = VariantCalls::open(&cohort).unwrap();
+                let scored = score(&mut source, &ScoreFiles::new(&[table.clone()]), &Options::default()).unwrap();
+                let counted = tenths.map(|of_t: i32| {
+                    let copies = if effect == "T" { of_t } else { 20 - of_t };
+                    f64::from(if dominant { copies.min(10) } else { (copies - 10).max(0) }) / 20.0
+                });
+                let expected = [&counted[..], &[0.0]].concat();
+                assert_eq!(numbers(&scored), (vec![1], vec![0, 0, 0, 1], expected), "{record}, {row}");
+            }
+        }
+    }
+}

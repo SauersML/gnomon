@@ -144,7 +144,7 @@ pub fn score(
     if in_blocks > 0 {
         eprintln!(
             "> Warning: {in_blocks} of {} weights are not scored: they lie inside reference blocks of this gVCF, which give the calls there but not the base the reference holds. To score them, give the genome the file was called on: --reference GENOME.fa",
-            weights.count()
+            weights.rows.iter().map(|rows| rows.count).sum::<u64>()
         );
     }
     if let (Some(path), Some(mut report)) = (unmatched_report, found.unmatched) {

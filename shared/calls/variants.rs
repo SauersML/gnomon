@@ -2007,7 +2007,7 @@ mod tests {
             let line = format!("1\t300\t.\tA\t{alts}\t.\t.\t.\t{format}\t{sound}\t{damaged}\t{sound}\t{sound}\t{sound}\n");
             let (vcf, bcf) = write_vcf_and_bcf(dir.path(), "damaged", &(header.clone() + &line));
             for path in [vcf, bcf] {
-                let err = counted(&mut VariantCalls::open(&path).expect("open"), 100).expect_err(damaged).to_string();
+                let err = counted(&mut VariantCalls::open(&path).expect("open"), None, 100).expect_err(damaged).to_string();
                 assert!(err.contains("1:300") && err.contains(UNLISTED), "{err}");
             }
         }

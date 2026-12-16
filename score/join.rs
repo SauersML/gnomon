@@ -7,13 +7,16 @@
 //! copies of one allele for the people whose variants there are all called, by rows that agree, with
 //! at most two copies in all. Anybody else has a missing call in it. A row that holds one allele
 //! alone fills in where no other row of the variant has a call.
+//!
+//! Dominant and recessive rows count `min(d, 2 - d)` of the `d` copies beside the copies themselves
+//! ([`Factor::Unlike`]), which is a made row too.
 
 use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{RowMatch, Site, SiteAllele, UNSEEN, names_no_single_other_allele, unseen_alleles};
 use crate::score::unmatched::{EffectOnlyMatches, Rows, Unmatched, UnmatchedRows, alleles_seen};
-use crate::score::weights::Weight;
+use crate::score::weights::{Factor, Weight};
 use rayon::prelude::*;
 use std::ops::Range;
 
@@ -114,7 +117,7 @@ impl Found {
         if let Some(unmatched) = &mut self.unmatched {
             unmatched.lie_in_blocks(lies);
         }
-        weights.iter().filter(|weight| lies(weight.key())).count() as u64
+        weights.iter().filter(|weight| weight.factor == Factor::Copies && lies(weight.key())).count() as u64
     }
 }
 
@@ -256,7 +259,9 @@ impl<'w> Join<'w> {
         let site = Site::new(&written, declared);
         let mut seen = None;
         let mut leave_out = |unmatched: &mut Option<UnmatchedRows>, weight: &Weight, why: Unmatched| {
-            if let Some(unmatched) = unmatched {
+            if let Some(unmatched) = unmatched
+                && weight.factor == Factor::Copies
+            {
                 let seen = *seen.get_or_insert_with(|| {
                     unmatched.add_seen(alleles_seen(written.iter().map(|&(_, first, second)| (first, second))))
                 });
@@ -283,11 +288,14 @@ impl<'w> Join<'w> {
                     decision
                 }
             };
-            if decision == RowMatch::Several || names_no_single_other_allele(other) {
+            let of_row = weight.factor == Factor::Copies;
+            if of_row && (decision == RowMatch::Several || names_no_single_other_allele(other)) {
                 found.effect_only.record(decision, weight.key());
             }
             if let RowMatch::Scores(allele) = decision {
-                counts.rows[weight.column as usize].add(weight.value());
+                if of_row {
+                    counts.rows[weight.column as usize].add(weight.value());
+                }
                 named.push((allele, weight));
             } else if let Some(why) = Unmatched::of(decision) {
                 leave_out(&mut found.unmatched, weight, why);
@@ -310,21 +318,22 @@ impl<'w> Join<'w> {
         let per_score = self.blocks.map_or(1, BlockPartition::columns_per_score) as u32;
         let block = self.blocks.map(|blocks| 1 + blocks.assign(weights[0].key()));
         let columns = |score: u32| [Some(0), block].into_iter().flatten().map(move |place| score * per_score + place);
-        // The made rows of this site: the REF's, and each variant's alone or waiting for the site.
-        let mut reference_row = None;
+        // The made rows of this site: whether each reads the whole site or one variant's rows, the
+        // variant whose ALT it counts, or the REF, and what it gives of the copies.
+        let mut made: Vec<((bool, Option<usize>, Factor), usize)> = Vec::new();
         named.sort_by_key(|(allele, weight)| (allele.variant(), weight.column));
         for of_variant in named.chunk_by(|a, b| a.0.variant() == b.0.variant()) {
             let variant = of_variant[0].0.variant();
-            let (mut alone, mut waiting) = (None, None);
             for group in of_variant.chunk_by(|a, b| a.1.column == b.1.column) {
                 let score = group[0].1.column;
                 for column in columns(score) {
                     counts.variants[column as usize] += 1;
                 }
                 if found.unmatched.is_some() && group.len() > 1 {
-                    let mut by_text: Vec<&Weight> = group.iter().map(|&(_, weight)| weight).collect();
+                    let mut by_text: Vec<&Weight> =
+                        group.iter().map(|&(_, weight)| weight).filter(|weight| weight.factor == Factor::Copies).collect();
                     by_text.sort_by_key(|weight| &pairs[weight.pair as usize]);
-                    for weight in &by_text[1..] {
+                    for weight in by_text.into_iter().skip(1) {
                         leave_out(&mut found.unmatched, weight, Unmatched::SameVariant);
                     }
                 }
@@ -332,21 +341,25 @@ impl<'w> Join<'w> {
                 for (index, &(allele, weight)) in group.iter().enumerate() {
                     let of_reference = matches!(allele, SiteAllele::Reference(_));
                     let (row, first) = match measured[variant][..] {
-                        _ if whole_site && of_reference => {
-                            let row = *reference_row
-                                .get_or_insert_with(|| plan.make(Recipe::new(measured.clone(), None, position)));
-                            (row, false)
-                        }
-                        _ if whole_site => {
-                            let row = *waiting
-                                .get_or_insert_with(|| plan.make(Recipe::new(measured.clone(), Some(variant), position)));
-                            (row, false)
-                        }
-                        [Measure { row, first, .. }] => (row, first != of_reference),
+                        [Measure { row, first, .. }] if !whole_site && weight.factor == Factor::Copies => (row, first != of_reference),
                         _ => {
-                            let rows = vec![measured[variant].clone()];
-                            let row = *alone.get_or_insert_with(|| plan.make(Recipe::new(rows, Some(0), position)));
-                            (row, of_reference)
+                            let counted = (!(whole_site && of_reference)).then_some(variant);
+                            let key = (whole_site, counted, weight.factor);
+                            let row = match made.iter().find(|(earlier, _)| *earlier == key) {
+                                Some(&(_, row)) => row,
+                                None => {
+                                    let (variants, counted) = if whole_site {
+                                        (measured.clone(), counted)
+                                    } else {
+                                        (vec![measured[variant].clone()], Some(0))
+                                    };
+                                    let row = plan.make(Recipe { variants, counted, factor: weight.factor, position, scored: Vec::new() });
+                                    made.push((key, row));
+                                    row
+                                }
+                            };
+                            // Alone, a made row counts the ALT, and its unlike copies are the REF's too.
+                            (row, !whole_site && of_reference && weight.factor == Factor::Copies)
                         }
                     };
                     let (digits, exponent) = weight.per_copy();
@@ -359,10 +372,10 @@ impl<'w> Join<'w> {
                         counts: index == 0,
                     }));
                 }
-                // A person's missing call is counted once a variant: by the REF's row, which misses
-                // the same people as the variant's waiting row.
-                let counted = if whole_site { reference_row } else { alone };
-                if let Some(row) = counted {
+                // A person's missing call is told once a variant: by the REF's row, which misses the
+                // same people as the variant's waiting row.
+                let told = (whole_site, (!whole_site).then_some(variant), Factor::Copies);
+                if let Some((_, row)) = made.iter().find(|(key, _)| *key == told) {
                     plan.recipes[row - plan.rows].scores(text(variant));
                 }
             }
@@ -413,16 +426,14 @@ struct Recipe {
     variants: Vec<Vec<Measure>>,
     /// The variant whose ALT the row counts, or `None` for the REF.
     counted: Option<usize>,
+    /// What the row gives of those copies.
+    factor: Factor,
     position: u32,
     /// The variants that a missing call here takes from a score, as text, for the warning.
     scored: Vec<String>,
 }
 
 impl Recipe {
-    fn new(variants: Vec<Vec<Measure>>, counted: Option<usize>, position: u32) -> Self {
-        Self { variants, counted, position, scored: Vec::new() }
-    }
-
     fn scores(&mut self, variant: String) {
         if !self.scored.contains(&variant) {
             self.scored.push(variant);
@@ -462,6 +473,7 @@ impl Recipe {
             }
         }
         let (low, high) = if self.counted.is_some() { counted } else { (LOW & !(one | two), LOW & !two) };
+        let (low, high) = if self.factor == Factor::Unlike { (0, high & !low) } else { (low, high) };
         let conflict = disagree | beyond & !uncalled;
         let missing = uncalled | conflict;
         (low & !missing | missing | (high & !missing) << 1, conflict)
@@ -509,7 +521,8 @@ impl Recipe {
                 return (i32::MIN, true);
             }
         }
-        (counted.unwrap_or((i64::from(two) - total).max(0) as i32), false)
+        let copies = counted.unwrap_or((i64::from(two) - total).max(0) as i32);
+        (if self.factor == Factor::Unlike { copies.min(two - copies) } else { copies }, false)
     }
 }
 
@@ -639,10 +652,10 @@ mod tests {
     const NANO: Unit = Unit::Decimal(9);
 
     /// A row of a batch: its record, its alleles and each person's copies of the second.
-    type Written<'a> = (u32, &'a str, &'a str, Vec<Option<i32>>);
+    type Row<'a> = (u32, &'a str, &'a str, Vec<Option<i32>>);
 
     /// A batch at positions on chromosome 1, with hard calls, or with dosages where a copy is `one`.
-    fn batch_of(sites: &[(u32, Vec<Written<'_>>)], declared: bool, one: Option<i32>) -> SiteBatch<'static> {
+    fn batch_of(sites: &[(u32, Vec<Row<'_>>)], declared: bool, one: Option<i32>) -> SiteBatch<'static> {
         let (mut pos, mut record, mut alleles) = (Vec::new(), Vec::new(), Alleles::default());
         let (mut bytes, mut digits, mut stride) = (Vec::new(), Vec::new(), 0);
         for (position, rows) in sites {
@@ -671,7 +684,7 @@ mod tests {
     fn weights_of(rows: &[(u32, &str, &str, u32, f64)]) -> (Vec<Weight>, Vec<(Box<str>, Box<str>)>) {
         let weights = (0..).zip(rows).map(|(pair, &(position, _, _, column, value))| {
             let (digits, exponent) = read_decimal(&value.to_string()).expect("a weight");
-            Weight { chromosome: 1, exponent, position, pair, column, digits }
+            Weight { factor: Factor::Copies, chromosome: 1, exponent, position, pair, column, digits }
         });
         (weights.collect(), rows.iter().map(|&(_, effect, other, ..)| (effect.into(), other.into())).collect())
     }
@@ -727,7 +740,7 @@ mod tests {
 
     /// Every layout of the same genotypes gives each score the copies of its effect allele: one
     /// record, split records in any order, repeated rows of which some lack calls, and .bim rows with
-    /// their alleles in any order, as hard calls and as dosages.
+    /// their alleles in any order, as hard calls and as dosages. So do weights of the unlike copies.
     #[test]
     fn every_layout_of_a_site_gives_the_true_doses() {
         const PEOPLE: usize = 37;
@@ -747,21 +760,26 @@ mod tests {
                     if below(2) == 0 { (7, alt, "C", column, value) } else { (7, "C", alt, column, value) }
                 })
                 .collect();
-            let (weights, pairs) = weights_of(&rows);
+            let (mut weights, pairs) = weights_of(&rows);
+            for weight in &mut weights {
+                weight.factor = if below(3) == 0 { Factor::Unlike } else { Factor::Copies };
+            }
             let expected: Vec<Vec<(f64, u32)>> = (0..PEOPLE)
                 .map(|person| {
                     let mut sums = vec![(0.0, 0); 3];
-                    for &(_, effect, _, column, value) in &rows {
+                    for (&(_, effect, _, column, value), weight) in rows.iter().zip(&weights) {
                         let allele = BASES.iter().position(|&base| base == effect).expect("a base");
-                        sums[column as usize].0 += value * f64::from(copies(allele).nth(person).expect("a person"));
+                        let copies = copies(allele).nth(person).expect("a person");
+                        let dose = if weight.factor == Factor::Unlike { copies.min(2 - copies) } else { copies };
+                        sums[column as usize].0 += value * f64::from(dose);
                     }
                     sums
                 })
                 .collect();
 
             let row = |record: usize, alt: usize| (record as u32, "C", BASES[alt], copies(alt).map(Some).collect::<Vec<_>>());
-            let joined: Vec<Written> = (1..=alts).map(|alt| row(0, alt)).collect();
-            let split: Vec<Written> = (1..=alts).rev().map(|alt| row(alt, alt)).collect();
+            let joined: Vec<Row> = (1..=alts).map(|alt| row(0, alt)).collect();
+            let split: Vec<Row> = (1..=alts).rev().map(|alt| row(alt, alt)).collect();
             // Each person is called by at least one of a variant's rows.
             let mut repeated = Vec::new();
             for alt in 1..=alts {
