@@ -12,13 +12,13 @@
 #![deny(dead_code)]
 #![deny(unused_imports)]
 
-use clap::{Parser, ValueEnum};
+use clap::{Args, ValueEnum};
 use gnomon::adapt_plink2::GenomeBuild;
 use gnomon::score::download;
 use gnomon::score::genotype_convert;
 use gnomon::score::genotype_convert::{EnsurePlinkOptions, InputFormat, detect_input_format};
 use gnomon::score::io::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
-use gnomon::score::native_vcf::{self, NativeVcfScoreResult};
+use gnomon::score::native_vcf::{self, NativeOptions, NativeVcfScoreResult};
 use gnomon::score::pipeline::{self, MemoryBudget, PipelineContext};
 use gnomon::score::prepare;
 use gnomon::score::prepare::blocks::BlockPartition;
@@ -53,124 +53,86 @@ pub enum InferredSexArg {
     Unknown,
 }
 
-#[derive(Parser, Debug)]
-#[clap(
-    name = "gnomon",
-    version,
-    about = "A high-performance engine for polygenic score calculation."
-)]
-struct Args {
+#[derive(Args, Debug, Default)]
+pub struct ScoreArgs {
     /// Path to a single score file or a directory containing multiple score files.
-    #[clap(value_name = "SCORE_PATH")]
-    score: PathBuf,
+    #[arg(value_name = "SCORE_PATH")]
+    pub score: PathBuf,
 
     /// Path to a file containing a list of individual IDs (IIDs) to include.
-    /// If not provided, all individuals in the .fam file will be scored.
-    #[clap(long)]
-    keep: Option<PathBuf>,
+    #[arg(long)]
+    pub keep: Option<PathBuf>,
 
     /// Path to genotype data (PLINK .bed/.bim/.fam prefix, VCF, BCF, or DTC text file)
-    #[clap(value_name = "GENOTYPE_PATH")]
-    input_path: PathBuf,
+    #[arg(value_name = "GENOTYPE_PATH")]
+    pub input_path: PathBuf,
+
+    /// Output prefix (for example, results/eur writes results/eur.sscore).
+    /// Downloaded score files and converted genotypes stay under the prefix's directory.
+    /// Defaults to <GENOTYPE>_<SCORE>.sscore beside the genotype data.
+    #[arg(long, value_name = "PREFIX")]
+    pub out: Option<PathBuf>,
 
     /// Reference genome FASTA, for DTC and --panel inputs (auto-downloaded if not provided) and for
     /// the positions inside a gVCF's reference blocks (not scored without it)
-    #[clap(long)]
-    reference: Option<PathBuf>,
+    #[arg(long)]
+    pub reference: Option<PathBuf>,
 
     /// Genome build (37 or 38); required for PLINK 2 PGEN input
-    #[clap(long)]
-    build: Option<String>,
+    #[arg(long)]
+    pub build: Option<String>,
 
-    /// Reference panel VCF whose alleles the converted SNV calls are placed on
-    #[clap(long)]
-    panel: Option<PathBuf>,
+    /// Reference panel VCF whose alleles the converted SNV calls are placed on; a
+    /// call that fits none of its site's panel alleles is left missing
+    #[arg(long)]
+    pub panel: Option<PathBuf>,
 
     /// Pre-computed sample sex (`male`, `female`, or `unknown`). When set,
-    /// skips the VCF→PLINK step's internal `infer_first_sample_sex` scan
-    /// and writes the supplied value into the FAM file. Use this to avoid
-    /// a redundant ~4min whole-VCF sex scan when sex has already been
-    /// inferred upstream (e.g. on a smaller pre-imputed VCF).
-    #[clap(long, value_enum, value_name = "SEX")]
-    inferred_sex: Option<InferredSexArg>,
+    /// skips the VCF→PLINK step's internal full-VCF sex-inference scan and
+    /// writes the supplied value into the FAM file directly. Use this to
+    /// avoid a redundant ~4min whole-VCF sex scan when sex has already
+    /// been inferred upstream (e.g. on a smaller pre-imputed VCF).
+    #[arg(long, value_enum, value_name = "SEX")]
+    pub inferred_sex: Option<InferredSexArg>,
 
-    /// Emit sufficient statistics for aggregation across scored regions.
-    #[clap(long)]
-    emit_components: bool,
+    /// Leave the calls of VCF and BCF records missing whose FILTER is neither PASS nor missing.
+    /// Without this they count, and the run says how many there were
+    #[arg(long)]
+    pub set_failed_calls_missing: bool,
 
-    /// Output prefix: write PREFIX.sscore, and keep downloaded score files and converted
-    /// genotypes under PREFIX's directory, instead of beside the inputs.
-    #[clap(long, value_name = "PREFIX")]
-    out: Option<PathBuf>,
+    /// Emit raw sums and exact counts for aggregation across scored regions.
+    #[arg(long)]
+    pub emit_components: bool,
 
     /// Also emit per-block partial scores: `chrom` splits every score by
     /// chromosome; a BED file (0-based, half-open, non-overlapping rows) names
     /// the blocks. Columns `<SCORE>_b<ID>_AVG` and `_MISSING_PCT` join the
     /// unsplit ones, and `<OUTPUT>.blocks.tsv` maps block ids to intervals.
-    #[clap(long, value_name = "chrom|BED")]
-    blocks: Option<String>,
+    #[arg(long, value_name = "chrom|BED")]
+    pub blocks: Option<String>,
 
     /// The most blocks --blocks may name; required above 500.
-    #[clap(long, value_name = "N", requires = "blocks")]
-    blocks_max: Option<usize>,
+    #[arg(long, value_name = "N", requires = "blocks")]
+    pub blocks_max: Option<usize>,
 
-    /// Write each weight of a score row that adds no variant to its score to PATH, with why and the
-    /// alleles the genotypes hold at its position.
-    #[clap(long, value_name = "PATH")]
-    unmatched_report: Option<PathBuf>,
+    /// Write each weight of a score row that adds no variant to its score to PATH, one line a
+    /// weight, with why (no variant at the position, no allele pair there, several alleles, outside
+    /// the score's region, an N other allele, or a variant another row of the score names) and the
+    /// alleles the genotypes hold there. A score's rows are its variant count and its lines, and
+    /// every genotype format gives the same file where it declares, or its alleles read as, the same
+    /// REF.
+    #[arg(long, value_name = "PATH")]
+    pub unmatched_report: Option<PathBuf>,
 
     /// Score a PGS Catalog file without its rows for an interaction, a haplotype or a diplotype
     /// instead of refusing it. The output then says how many rows and how much weight are missing.
-    #[clap(long)]
-    leave_out_joint_rows: bool,
+    #[arg(long)]
+    pub leave_out_joint_rows: bool,
 }
 
 // ========================================================================================
 //                              The main orchestration logic
 // ========================================================================================
-
-// Main function removed as it's now called through the main binary's subcommand system
-// and was causing dead_code warnings.
-
-/// Public interface for calling gnomon with explicit arguments, including a
-/// pre-computed sex to skip the internal VCF-scan sex inference. Pass `None`
-/// for `inferred_sex` to preserve the original full-scan behavior. `out` is
-/// `--out PREFIX`; `None` writes beside the inputs as before. `blocks` and
-/// `blocks_max` are `--blocks` and `--blocks-max`, `unmatched_report` is
-/// `--unmatched-report PATH`, and `leave_out_joint_rows` is that option.
-#[allow(clippy::too_many_arguments)]
-pub fn run_gnomon_with_args(
-    input_path: PathBuf,
-    score: PathBuf,
-    keep: Option<PathBuf>,
-    reference: Option<PathBuf>,
-    build: Option<String>,
-    panel: Option<PathBuf>,
-    inferred_sex: Option<InferredSexArg>,
-    emit_components: bool,
-    out: Option<PathBuf>,
-    blocks: Option<String>,
-    blocks_max: Option<usize>,
-    unmatched_report: Option<PathBuf>,
-    leave_out_joint_rows: bool,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let args = Args {
-        score,
-        keep,
-        input_path,
-        reference,
-        build,
-        panel,
-        inferred_sex,
-        emit_components,
-        out,
-        blocks,
-        blocks_max,
-        unmatched_report,
-        leave_out_joint_rows,
-    };
-    run_gnomon_impl(args)
-}
 
 fn inline_pgs_output_suffix(score_arg: &str) -> String {
     let ids: Vec<&str> = score_arg
@@ -194,11 +156,8 @@ fn fnv1a64_hex8(bytes: &[u8]) -> String {
     format!("{:08x}", (hash & 0xffff_ffff) as u32)
 }
 
-/// The primary application logic
-// Function removed to eliminate dead code warnings
-
-/// Core implementation that takes args as parameter
-fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+/// Runs `gnomon score`.
+pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
     gnomon::files::forget_remote_text();
     // Initialize the Rayon global thread pool to use all available cores.
     // Routed through the shared, idempotent helper so that the multi-phase
@@ -255,6 +214,13 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     })?;
 
     let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
+    if args.set_failed_calls_missing && !variant_file {
+        return Err(format!(
+            "--set-failed-calls-missing needs a VCF or BCF: gnomon reads no FILTER from '{}'. For a .pgen, leave out the variants that failed first, with plink2 --var-filter.",
+            args.input_path.display()
+        )
+        .into());
+    }
     let use_native_vcf = variant_file && args.panel.is_none();
     if variant_file && args.panel.is_some() {
         eprintln!(
@@ -291,7 +257,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
             resolved_score_files.len()
         );
         let prep_start = Instant::now();
-        let native_result = native_vcf::score_vcf_streaming_reporting(
+        let native_result = native_vcf::score_vcf_streaming_with(
             &args.input_path,
             &ScoreFiles {
                 paths: &resolved_score_files,
@@ -300,8 +266,11 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                 leave_out_joint_rows: args.leave_out_joint_rows,
             },
             args.keep.as_deref(),
-            args.reference.as_deref(),
-            args.unmatched_report.as_deref(),
+            NativeOptions {
+                reference: args.reference.as_deref(),
+                unmatched_report: args.unmatched_report.as_deref(),
+                set_failed_calls_missing: args.set_failed_calls_missing,
+            },
         )?;
         eprintln!(
             "> Native VCF scoring complete in {:.2?}. Found {} individuals to score and {} overlapping score variants across {} score(s).",
@@ -363,6 +332,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         EnsurePlinkOptions {
             skip_sex_inference: false,
             inferred_sex: inferred_sex_override,
+            set_failed_calls_missing: args.set_failed_calls_missing,
         },
         conversion_dir.as_deref(),
     )?;
