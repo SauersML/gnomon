@@ -12,6 +12,7 @@ mod kernel;
 pub(crate) mod reference;
 pub mod run;
 pub(crate) mod site;
+mod sscore;
 pub mod types;
 pub(crate) mod unmatched;
 pub(crate) mod weights;
