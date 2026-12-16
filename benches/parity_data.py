@@ -638,8 +638,8 @@ def calibration(root, rng, n, k):
     pcs = "".join("\tPC%d" % (i + 1) for i in range(k)) + "\n"
     tables = {"binary": ["phenotype\tscore\tsex" + pcs], "continuous": ["phenotype\tscore\tsex" + pcs],
               "predict": ["sample_id\tscore\tsex" + pcs],
-              "survival": ["sample_id\tage_entry\tage_exit\tevent_target\tevent_competing\tpgs\tsex" + pcs],
-              "survival_predict": ["sample_id\tage_entry\tage_exit\tpgs\tsex" + pcs]}
+              "survival": ["sample_id\tage_entry\tage_exit\tevent_target\tevent_competing\tscore\tsex" + pcs],
+              "survival_predict": ["sample_id\tage_entry\tage_exit\tscore\tsex" + pcs]}
     true = {"binary": ["sample_id\tprediction\n"], "continuous": ["sample_id\tprediction\n"],
             "survival": ["sample_id\tconditional_risk\n"]}
     for i in range(n):

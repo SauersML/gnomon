@@ -37,9 +37,8 @@ use crate::bcf_genotypes::GenotypeSeries;
 use crate::map::io::{ChromPositionSortState, VcfLikeDataset, read_variant_part_header};
 use crate::map::variant_filter::VariantKey;
 use crate::terms::sex::{LocusChromosome, VariantLoci, classify_chromosome};
-use crate::terms::sex_counts::{
-    EvidenceCounter, EvidenceCounts, HET_CODE, LocusClass, MISSING_CODE,
-};
+use crate::terms::sex_call::{EvidenceCounts, LocusClass};
+use crate::terms::sex_counts::{EvidenceCounter, HET_CODE, MISSING_CODE};
 
 /// Bytes per window of a plain file, as many as a BGZF block holds.
 const PLAIN_WINDOW_BYTES: usize = 1 << 16;
@@ -131,12 +130,10 @@ impl VariantScan {
     }
 
     /// The second pass: the evidence of the rows `loci`, which ascend, each with
-    /// the counter it feeds. A row that feeds none is decoded all the same, as
-    /// the record reader decodes every selected row. `None` where the record
-    /// reader must decode the rows.
+    /// the counter it feeds. `None` where the record reader must decode the rows.
     pub(super) fn count_evidence(
         &self,
-        loci: &[(usize, Option<LocusClass>)],
+        loci: &[(usize, LocusClass)],
         mut progress: impl FnMut(usize),
     ) -> Option<Vec<EvidenceCounts>> {
         let selected = self.selected_records(loci)?;
@@ -157,7 +154,7 @@ impl VariantScan {
                         .bytes
                         .chunks_exact(row_len)
                         .zip(&rows.classes)
-                        .filter(|(_, row_class)| **row_class == Some(class))
+                        .filter(|(_, row_class)| **row_class == class)
                         .map(|(row, _)| row)
                         .collect();
                     counter.add_rows(class, &class_rows);
@@ -171,10 +168,7 @@ impl VariantScan {
 
     /// The records holding the rows `loci`, which ascend, with the ALT each row
     /// reads.
-    fn selected_records(
-        &self,
-        loci: &[(usize, Option<LocusClass>)],
-    ) -> Option<Vec<SelectedRecord>> {
+    fn selected_records(&self, loci: &[(usize, LocusClass)]) -> Option<Vec<SelectedRecord>> {
         let mut selected: Vec<SelectedRecord> = Vec::new();
         let mut uneven = self.uneven.iter().peekable();
         // Rows minus records, up to the next uneven record.
@@ -220,14 +214,14 @@ impl VariantScan {
 struct SelectedRecord {
     part: usize,
     record: u64,
-    alts: Vec<(usize, Option<LocusClass>)>,
+    alts: Vec<(usize, LocusClass)>,
 }
 
 /// Packed PLINK 1 rows, `ceil(n_samples / 4)` bytes each, with each row's class.
 #[derive(Default)]
 struct PackedRows {
     bytes: Vec<u8>,
-    classes: Vec<Option<LocusClass>>,
+    classes: Vec<LocusClass>,
 }
 
 /// A second-pass task's block reader and record buffer.
@@ -460,7 +454,7 @@ fn mark_missing(packed: &mut [u8], row_len: usize, samples: Range<usize>) {
 /// would not decode from GT, or whose GT it would refuse.
 fn pack_vcf_calls(
     line: &[u8],
-    alts: &[(usize, Option<LocusClass>)],
+    alts: &[(usize, LocusClass)],
     n_samples: usize,
     rows: &mut Vec<u8>,
 ) -> Option<()> {
@@ -496,7 +490,7 @@ fn pack_vcf_calls(
 /// number of samples read.
 fn pack_leading_gt(
     rest: &[u8],
-    alts: &[(usize, Option<LocusClass>)],
+    alts: &[(usize, LocusClass)],
     n_samples: usize,
     packed: &mut [u8],
 ) -> Option<usize> {
@@ -563,7 +557,7 @@ fn pack_leading_gt_row(
 fn pack_placed_gt(
     mut rest: &[u8],
     gt_index: usize,
-    alts: &[(usize, Option<LocusClass>)],
+    alts: &[(usize, LocusClass)],
     n_samples: usize,
     packed: &mut [u8],
 ) -> Option<usize> {
@@ -639,7 +633,7 @@ fn pack_bcf_calls(
     site_len: usize,
     header: &vcf::Header,
     gt_key: Option<usize>,
-    alts: &[(usize, Option<LocusClass>)],
+    alts: &[(usize, LocusClass)],
     n_samples: usize,
     rows: &mut Vec<u8>,
 ) -> Option<()> {
@@ -667,7 +661,7 @@ fn pack_bcf_calls(
 /// [`pack_series_sample`]. `None` where the per-sample path refuses a sample.
 fn pack_series_calls(
     series: &GenotypeSeries<'_>,
-    alts: &[(usize, Option<LocusClass>)],
+    alts: &[(usize, LocusClass)],
     n_samples: usize,
     packed: &mut [u8],
 ) -> Option<()> {
@@ -707,7 +701,7 @@ fn pack_series_calls(
 fn pack_series_sample(
     series: &GenotypeSeries<'_>,
     sample: usize,
-    alts: &[(usize, Option<LocusClass>)],
+    alts: &[(usize, LocusClass)],
     row_len: usize,
     carried: &mut [usize],
     packed: &mut [u8],
@@ -1653,7 +1647,7 @@ mod tests {
             "0/0", "0/1", "1|0", "1/1", "1", "0", "2", "./.", ".", "./1", "1/.", "", "/", "0/1/1",
             "0/0/1", "1/2", "2|2", "1/01", "10/1", "1/10", "10", "./x", "1|",
         ];
-        let alts = [(1, None), (2, None)];
+        let alts = [(1, LocusClass::Autosome), (2, LocusClass::Autosome)];
         // One sample more than the lines hold, which has no call.
         let n_samples = calls.len() + 1;
         let row_len = n_samples.div_ceil(4);
@@ -1710,17 +1704,22 @@ mod tests {
             }
         }
         let wide_alts = [
-            (0, None),
-            (1, None),
-            (2, None),
-            (30, None),
-            (61, None),
-            (62, None),
-            (63, None),
-            (200, None),
+            (0, LocusClass::Autosome),
+            (1, LocusClass::Autosome),
+            (2, LocusClass::Autosome),
+            (30, LocusClass::Autosome),
+            (61, LocusClass::Autosome),
+            (62, LocusClass::Autosome),
+            (63, LocusClass::Autosome),
+            (200, LocusClass::Autosome),
         ];
-        let alts = [(1, None), (2, None), (62, None), (63, None)];
-        let mut cases: Vec<(Vec<u8>, &[(usize, Option<LocusClass>)])> = Vec::new();
+        let alts = [
+            (1, LocusClass::Autosome),
+            (2, LocusClass::Autosome),
+            (62, LocusClass::Autosome),
+            (63, LocusClass::Autosome),
+        ];
+        let mut cases: Vec<(Vec<u8>, &[(usize, LocusClass)])> = Vec::new();
         for at in 0..8 {
             for code in 2..=127u8 {
                 let mut codes = vec![2u8, 4, 6, 8, 3, 5, 0x7e, 0x7f];

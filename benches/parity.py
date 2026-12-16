@@ -56,12 +56,12 @@ COMMANDS = {
     "score": "score {score} {geno} --build 38 --out out",
     "fit": "fit {geno} --build 38",
     "project": "project {geno} --build 38",
-    "terms": "terms --sex {geno} --build 38 --out out",
+    "terms": "sex {geno} --build 38 --out out",
     "all": "all {score} {geno} --build 38 --out out",
     "train": "train {table} --num-pcs {pcs}",
     "infer": "infer {table} --model model.json",
 }
-OLD_WORDS = {}  # of a command line, that the --old version spells differently: this version's word -> the old one's
+OLD_WORDS = {"sex": "terms --sex", "--sites-window": "--sites_window", "--bp-window": "--bp_window"}  # of a command line, that the --old version spells differently: this version's word -> the old one's
 
 # Where each command leaves its results, relative to its working directory. {stem} is the genotype
 # path without its format's extension.
@@ -196,9 +196,9 @@ def cases():
     # A screen must give what the people and sites give that pass it by counting.
     for name, flags, same in [
             ("screens", "--list sites.txt --maf 0.05 --geno 0.05 --mind 0.2", "--list screened.txt --keep present.txt"),
-            ("all-sites", "", None), ("ld", "--ld", None), ("ld-sites", "--ld --sites_window 21", None), ("markers", "--markers 2000", None),
-            ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp_window 100000",
-             "--keep half.txt --list half_screened.txt --ld --bp_window 100000")]:
+            ("all-sites", "", None), ("ld", "--ld", None), ("ld-sites", "--ld --sites-window 21", None), ("markers", "--markers 2000", None),
+            ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp-window 100000",
+             "--keep half.txt --list half_screened.txt --ld --bp-window 100000")]:
         for what, then in [("fit", []), ("project", [("project", {"geno": "split.bed"}, "")])][:2 if "--ld" in flags else 1]:
             add("%s/split.bed/%s" % (what, name), "small", [fit("split.bed", flags)] + then,
                 like=[fit("split.bed", same)] + then if same else None)
