@@ -13,7 +13,7 @@ import re
 import subprocess
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 from scipy.stats import norm
@@ -131,7 +131,8 @@ def main():
     cases = [(n, effect, draw) for n in SIZES for effect in SLOPES for draw in range(1, args.draws + 1)]
     results = []
     with ThreadPoolExecutor(args.jobs) as pool:
-        for result, line in pool.map(lambda c: case(args.binary, os.path.abspath(work), args.limit, *c), cases):
+        for done in as_completed([pool.submit(case, args.binary, os.path.abspath(work), args.limit, *c) for c in cases]):
+            result, line = done.result()
             results.append(result)
             print(line, flush=True)
     for n in SIZES:
