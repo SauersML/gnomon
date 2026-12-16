@@ -1,21 +1,18 @@
-//! Exact score arithmetic along every dispatch path. Random panels with missing calls, flipped
+//! Exact score arithmetic along every way to compute. Random panels with missing calls, flipped
 //! alleles, duplicate score lines, present zero weights, split multiallelic loci, variants measured
-//! by two rows and all four PLINK codes are scored through the dense and sparse kernels, the
-//! bounded accumulator, small-keep direct scoring and split filesets. Every path must leave bit-identical cells and counts, and
-//! every sum and average must be the correctly rounded exact rational, which this file derives
-//! from the written weights with its own integer arithmetic. The same holds for VCF and BCF
-//! input scored natively, from GT calls, DS dosages and GP probabilities, and a GT panel prints
-//! the same numbers through the VCF, BCF and PLINK paths.
+//! by two rows and all four PLINK codes are scored with both kernels, both divisions of the work,
+//! some of the people and split filesets. Every sum and average must be the correctly rounded exact
+//! rational, which this file derives from the written weights with its own integer arithmetic. The
+//! same holds for VCF and BCF input, from GT calls, DS dosages and GP probabilities, and a GT panel
+//! gives the same numbers as a VCF, a BCF and a PLINK fileset.
 
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
 
-use gnomon::pipeline::{Dispatch, PipelineContext, run};
-use gnomon::prepare::prepare_for_computation;
-use gnomon::score::native_vcf::{NativeOptions, NativeVcfScoreResult, score_vcf_streaming};
+use gnomon::calls::{BedCalls, VariantCalls};
+use gnomon::score::run::{Dispatch, Options, Scored, Split, score};
 use gnomon::types::ScoreFiles;
 
 use super::cli_outputs::{SCORE_BIN, assert_success};
@@ -290,16 +287,22 @@ fn rounded_quotient(numerator: i128, denominator: u128) -> f64 {
     text.parse().expect("decimal text")
 }
 
+/// Scores filesets, with what they and the score files are asked for.
+fn score_filesets(prefixes: &[PathBuf], files: &ScoreFiles, options: &Options) -> Result<Scored, String> {
+    let mut source = BedCalls::open(prefixes).map_err(|error| error.to_string())?;
+    score(&mut source, files, options).map_err(|error| error.to_string())
+}
+
 #[test]
 fn every_dispatch_path_gives_the_correctly_rounded_exact_scores() -> TestResult {
     let dir = tempfile::tempdir()?;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let plans = [
-        (Dispatch::Decide, false),
-        (Dispatch::Dense, false),
-        (Dispatch::Sparse, false),
-        (Dispatch::Dense, true),
-        (Dispatch::Sparse, true),
+        (Dispatch::Decide, Split::Decide),
+        (Dispatch::Dense, Split::Rows),
+        (Dispatch::Sparse, Split::Rows),
+        (Dispatch::Dense, Split::People),
+        (Dispatch::Sparse, Split::People),
     ];
     for (seed, (people, scores)) in [(5usize, 1usize), (37, 3), (64, 17), (257, 70)].into_iter().enumerate() {
         let panel = Panel::random(&mut rng, people, scores);
@@ -315,62 +318,41 @@ fn every_dispatch_path_gives_the_correctly_rounded_exact_scores() -> TestResult 
         for (keep_index, keep) in keeps.iter().enumerate() {
             let keep_file = scenario.join(format!("keep{keep_index}.txt"));
             fs::write(&keep_file, keep.iter().map(|p| format!("I{p}\n")).collect::<String>())?;
-            let mut reference: Option<(Vec<i64>, Vec<u32>)> = None;
+            let mut kept = keep.clone();
+            kept.sort_unstable();
+            let people: Vec<String> = kept.iter().map(|person| format!("I{person}")).collect();
+            let (sums, variants, missing) = panel.oracle(&kept);
+            let rounded = |cell: usize, divisor: u32| match divisor {
+                0 => 0,
+                divisor => rounded_quotient(sums[cell], 1_000_000 * u128::from(divisor)).to_bits(),
+            };
+            // Each cell's sum, average and missing count.
+            let expected: Vec<(u64, u64, u32)> = (0..sums.len())
+                .map(|cell| (rounded(cell, 1), rounded(cell, variants[cell % scores] - missing[cell]), missing[cell]))
+                .collect();
             for split in [false, true] {
                 let prefixes = panel.write_filesets(&scenario, split)?;
-                let subset = (keep_index > 0).then_some(keep_file.as_path());
-                let prep = Arc::new(prepare_for_computation(&prefixes, &[score_path.clone()], subset, None)?);
-                for (dispatch, bounded) in plans {
-                    let mut context = PipelineContext::new(Arc::clone(&prep));
-                    context.dispatch = dispatch;
-                    context.force_bounded_accumulator = bounded;
-                    let (cells, counts) = run(&context)?;
-                    let label = format!(
-                        "people {people} scores {scores} keep {keep_index} split {split} {dispatch:?} bounded {bounded}"
-                    );
-                    match &reference {
-                        None => reference = Some((cells.clone(), counts.clone())),
-                        Some((want_cells, want_counts)) => {
-                            assert!(&cells == want_cells, "cells differ: {label}");
-                            assert!(&counts == want_counts, "counts differ: {label}");
-                        }
-                    }
-                    if split || dispatch != Dispatch::Decide || bounded {
-                        continue;
-                    }
-                    // The oracle, once per keep: people in output order, scores by name.
-                    let kept: Vec<usize> = prep.output_idx_to_fam_idx.iter().map(|f| f.0 as usize).collect();
-                    let (sums, variant_counts, missing) = panel.oracle(&kept);
-                    let exact = prep.exact();
-                    let stride = exact.stride();
+                for (dispatch, work) in plans {
+                    let label = format!("{scores} scores, keep {keep_index} split {split} {dispatch:?} {work:?}");
+                    let options = Options {
+                        keep: (keep_index > 0).then_some(keep_file.as_path()),
+                        dispatch,
+                        split: work,
+                        ..Options::default()
+                    };
+                    let scored = score_filesets(&prefixes, &ScoreFiles::new(std::slice::from_ref(&score_path)), &options)?;
+                    assert_eq!(scored.people, people, "{label}");
                     for score in 0..scores {
-                        let column = prep
-                            .score_names
-                            .iter()
-                            .position(|name| name == &format!("S{score:02}"))
-                            .expect("score column");
-                        assert_eq!(prep.score_variant_counts[column], variant_counts[score], "{label}");
+                        let name = format!("S{score:02}");
+                        let column = scored.columns.iter().position(|column| *column == name).expect("score column");
+                        assert_eq!(scored.variants[column], variants[score], "{label}");
                         for person in 0..kept.len() {
-                            let lanes = &cells[person * stride..(person + 1) * stride];
-                            let cell = person * scores + score;
-                            assert_eq!(counts[person * scores + column], missing[cell], "{label} person {person}");
-                            let want_sum: f64 = format!("{}e-6", sums[cell]).parse()?;
-                            assert_eq!(
-                                exact.sum(column, lanes).to_bits(),
-                                want_sum.to_bits(),
-                                "sum: {label} person {person} score {score}"
+                            let found = (
+                                scored.sum(person, column).to_bits(),
+                                scored.average(person, column).to_bits(),
+                                scored.missing[person * scores + column],
                             );
-                            let used = variant_counts[score] - missing[cell];
-                            let want_average = if used == 0 {
-                                0.0
-                            } else {
-                                rounded_quotient(sums[cell], 1_000_000 * u128::from(used))
-                            };
-                            assert_eq!(
-                                exact.average(column, lanes, used).to_bits(),
-                                want_average.to_bits(),
-                                "average: {label} person {person} score {score}"
-                            );
+                            assert_eq!(found, expected[person * scores + score], "{label} person {person} {name}");
                         }
                     }
                 }
@@ -598,19 +580,14 @@ impl NativePanel {
     }
 }
 
-/// Scores `input` natively against one score file, with every sample kept.
-fn score_natively(input: &Path, score: &Path) -> Result<NativeVcfScoreResult, Box<dyn Error>> {
-    score_vcf_streaming(input, &[score.to_path_buf()], None, None).map_err(|error| error as Box<dyn Error>)
-}
-
-/// The cell of `name` for `person`, and the score's variant count.
-fn native_cell(result: &NativeVcfScoreResult, name: &str, person: usize) -> (usize, u32) {
-    let column = result.score_names.iter().position(|n| n == name).expect("score column");
-    (person * result.score_names.len() + column, result.score_variant_counts[column])
+/// Scores the VCF or BCF at `input`.
+fn score_variants(input: &Path, files: &ScoreFiles, options: &Options) -> Result<Scored, String> {
+    let mut source = VariantCalls::open(input).map_err(|error| error.to_string())?;
+    score(&mut source, files, options).map_err(|error| error.to_string())
 }
 
 #[test]
-fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
+fn vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
     const SCALE: u128 = 1_000_000_000_000;
     let dir = tempfile::tempdir()?;
     let mut rng = Rng(0x2354_c0de_5eed_0001);
@@ -623,21 +600,24 @@ fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
             native.panel.write_scores(&score_path)?;
             let (vcf, bcf) = native.write_vcf_and_bcf(&scenario)?;
             let (sums, counts, missing) = native.oracle();
+            let files = ScoreFiles::new(std::slice::from_ref(&score_path));
             let results = [
-                ("vcf", score_natively(&vcf, &score_path)?),
-                ("bcf", score_natively(&bcf, &score_path)?),
+                ("vcf", score_variants(&vcf, &files, &Options::default())?),
+                ("bcf", score_variants(&bcf, &files, &Options::default())?),
             ];
             for (format, result) in &results {
                 let label = format!("people {people} scores {scores} {field:?} {format}");
-                assert_eq!(result.person_iids.len(), people, "{label}");
+                assert_eq!(result.people.len(), people, "{label}");
                 for score in 0..scores {
+                    let name = format!("S{score:02}");
+                    let column = result.columns.iter().position(|column| *column == name).ok_or("no column")?;
+                    let count = result.variants[column];
+                    assert_eq!(count, counts[score], "{label}");
                     for person in 0..people {
-                        let (cell, count) = native_cell(result, &format!("S{score:02}"), person);
                         let want = person * scores + score;
-                        assert_eq!(count, counts[score], "{label}");
-                        assert_eq!(result.missing_counts[cell], missing[want], "{label} person {person}");
+                        assert_eq!(result.missing[person * scores + column], missing[want], "{label} person {person}");
                         assert_eq!(
-                            result.sum(cell).to_bits(),
+                            result.sum(person, column).to_bits(),
                             rounded_quotient(sums[want], SCALE).to_bits(),
                             "sum: {label} person {person} score {score}"
                         );
@@ -648,7 +628,7 @@ fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
                             rounded_quotient(sums[want], SCALE * u128::from(used))
                         };
                         assert_eq!(
-                            result.average(cell, used).to_bits(),
+                            result.average(person, column).to_bits(),
                             want_average.to_bits(),
                             "average: {label} person {person} score {score}"
                         );
@@ -658,26 +638,17 @@ fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
             if field != Field::Gt {
                 continue;
             }
-            // The same calls as a PLINK fileset print the same numbers.
+            // The same calls as a PLINK fileset give the same numbers.
             let prefixes = native.panel.write_filesets(&scenario, false)?;
-            let prep = Arc::new(prepare_for_computation(&prefixes, &[score_path.clone()], None, None)?);
-            let (cells, plink_missing) = run(&PipelineContext::new(Arc::clone(&prep)))?;
-            let exact = prep.exact();
-            let stride = exact.stride();
-            let vcf_result = &results[0].1;
-            for (column, name) in prep.score_names.iter().enumerate() {
-                for person in 0..people {
-                    let label = format!("people {people} scores {scores} plink {name} person {person}");
-                    let lanes = &cells[person * stride..(person + 1) * stride];
-                    let (cell, count) = native_cell(vcf_result, name, person);
-                    assert_eq!(prep.score_variant_counts[column], count, "{label}");
-                    let used = count - plink_missing[person * scores + column];
-                    assert_eq!(exact.sum(column, lanes).to_bits(), vcf_result.sum(cell).to_bits(), "{label}");
-                    assert_eq!(
-                        exact.average(column, lanes, used).to_bits(),
-                        vcf_result.average(cell, used).to_bits(),
-                        "{label}"
-                    );
+            let scored = score_filesets(&prefixes, &files, &Options::default())?;
+            let from_vcf = &results[0].1;
+            let label = format!("people {people} scores {scores} plink");
+            assert_eq!((&scored.columns, &scored.variants), (&from_vcf.columns, &from_vcf.variants), "{label}");
+            assert_eq!(scored.missing, from_vcf.missing, "{label}");
+            for person in 0..people {
+                for column in 0..scores {
+                    let cell = |scored: &Scored| (scored.sum(person, column).to_bits(), scored.average(person, column).to_bits());
+                    assert_eq!(cell(&scored), cell(from_vcf), "{label} person {person} column {column}");
                 }
             }
         }
@@ -686,7 +657,7 @@ fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
 }
 
 #[test]
-fn native_lanes_flush_exactly_at_their_bound() -> TestResult {
+fn lanes_flush_exactly_at_their_bound() -> TestResult {
     // A weight of 2^52 on two copies bounds a term at 2^53, so a score's lanes take
     // k = floor((2^63 - 1) / 2^53) = 1023 alleles between flushes. The person with two copies
     // everywhere fills a lane to k × 2^53 = 2^63 - 2^53, where one more term would leave i64.
@@ -737,18 +708,20 @@ fn native_lanes_flush_exactly_at_their_bound() -> TestResult {
                 let (vcf_path, score_path) = (scenario.join("cohort.vcf"), scenario.join("weights.tsv"));
                 fs::write(&vcf_path, vcf)?;
                 fs::write(&score_path, weights)?;
-                let result = score_natively(&vcf_path, &score_path)?;
+                let files = ScoreFiles::new(std::slice::from_ref(&score_path));
+                let result = score_variants(&vcf_path, &files, &Options::default())?;
+                assert_eq!(result.columns, names);
                 for person in 0..3 {
                     for (score, name) in names.iter().enumerate() {
                         let label = format!("ds {ds} scores {} sites {sites} person {person} {name}", names.len());
                         let sum = if score == 0 { sums[person] } else { -sums[person] };
-                        let (cell, count) = native_cell(&result, name, person);
+                        let count = result.variants[score];
                         assert_eq!(count, sites as u32, "{label}");
-                        assert_eq!(result.missing_counts[cell], missing[person], "{label}");
-                        assert_eq!(result.sum(cell).to_bits(), rounded_quotient(sum, 1).to_bits(), "{label}");
+                        assert_eq!(result.missing[person * names.len() + score], missing[person], "{label}");
+                        assert_eq!(result.sum(person, score).to_bits(), rounded_quotient(sum, 1).to_bits(), "{label}");
                         let used = count - missing[person];
                         assert_eq!(
-                            result.average(cell, used).to_bits(),
+                            result.average(person, score).to_bits(),
                             rounded_quotient(sum, u128::from(used)).to_bits(),
                             "{label}"
                         );
@@ -1042,23 +1015,12 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
     let expected = format!("{header}{unscored}S2\t1:300\tA\tG\toutside_region\t.\n");
     let score_files = ScoreFiles { regions: Some(&regions), ..ScoreFiles::new(std::slice::from_ref(&score)) };
     let plink_report = dir.path().join("plink_region.tsv");
-    gnomon::prepare::prepare_for_computation_with_blocks(
-        &[dir.path().join("cohort")],
-        &score_files,
-        None,
-        None,
-        None,
-        Some(&plink_report),
-    )?;
+    let options = Options { unmatched_report: Some(&plink_report), ..Options::default() };
+    score_filesets(&[dir.path().join("cohort")], &score_files, &options)?;
     assert_eq!(fs::read_to_string(&plink_report)?, expected, "PLINK");
     let vcf_report = dir.path().join("vcf_region.tsv");
-    gnomon::score::native_vcf::score_vcf_streaming_with(
-        &dir.path().join("cohort.vcf"),
-        &score_files,
-        None,
-        NativeOptions { unmatched_report: Some(&vcf_report), ..Default::default() },
-    )
-    .map_err(|error| error as Box<dyn Error>)?;
+    let options = Options { unmatched_report: Some(&vcf_report), ..Options::default() };
+    score_variants(&dir.path().join("cohort.vcf"), &score_files, &options)?;
     assert_eq!(fs::read_to_string(&vcf_report)?, expected, "VCF");
     Ok(())
 }
@@ -1090,14 +1052,10 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
     };
     let plink = |build| -> Result<Vec<u32>, String> {
         let cohort = std::slice::from_ref(&cohort);
-        gnomon::prepare::prepare_for_computation_with_blocks(cohort, &scores(build), None, None, None, None)
-            .map(|prep| prep.score_variant_counts)
-            .map_err(|error| error.to_string())
+        score_filesets(cohort, &scores(build), &Options::default()).map(|scored| scored.variants)
     };
-    let native = |build| -> Result<Vec<u32>, String> {
-        gnomon::score::native_vcf::score_vcf_streaming_with(&vcf, &scores(build), None, NativeOptions::default())
-            .map(|result| result.score_variant_counts)
-            .map_err(|error| error.to_string())
+    let variants = |build| -> Result<Vec<u32>, String> {
+        score_variants(&vcf, &scores(build), &Options::default()).map(|scored| scored.variants)
     };
     use gnomon::adapt_plink2::GenomeBuild::{Grch37, Grch38};
     for (build, why) in [(None, "1:249000000"), (Some(Grch37), "(--build)")] {
@@ -1105,10 +1063,10 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
         assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
     }
     for (build, why) in [(None, "contig lengths"), (Some(Grch37), "(--build)")] {
-        let error = native(build).unwrap_err();
+        let error = variants(build).unwrap_err();
         assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
     }
     // What the user states for the genotypes stands over what they show.
-    assert_eq!((plink(Some(Grch38))?, native(Some(Grch38))?), (vec![1], vec![1]));
+    assert_eq!((plink(Some(Grch38))?, variants(Some(Grch38))?), (vec![1], vec![1]));
     Ok(())
 }

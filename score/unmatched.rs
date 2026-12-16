@@ -6,10 +6,10 @@
 //! `--unmatched-report PATH` writes a line for each weight of a score row that adds no variant to
 //! its score: the score, the row's variant and alleles as its score file writes them,
 //! why, and the alleles the genotypes hold at its position. So for every score, the weights its
-//! rows hold are its #SCORE_VARIANT_COUNT and its lines in the report, exactly. Both scoring
-//! paths decide a row by the one site rule of [`crate::score::site`], so the report is the same
-//! file for a joined or split VCF, a BCF or a PGEN of the same genotypes, and for a `.bed`
-//! wherever its alleles read as the REF the others declare (a `.bim` declares none).
+//! rows hold are its #SCORE_VARIANT_COUNT and its lines in the report, exactly. The one site rule of
+//! [`crate::score::site`] decides a row in every format, so the report is the same file for a joined
+//! or split VCF, a BCF or a PGEN of the same genotypes, and for a `.bed` wherever its alleles read as
+//! the REF the others declare (a `.bim` declares none).
 //!
 //! Why a row adds no variant:
 //! - `no_variant_at_position`: the genotypes hold no variant at its position.
@@ -43,6 +43,11 @@ impl Rows {
     pub(crate) fn add(&mut self, weight: f64) {
         self.count += 1;
         self.weight += weight.abs();
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.count += other.count;
+        self.weight += other.weight;
     }
 }
 
@@ -109,6 +114,71 @@ impl Coverage {
     }
 }
 
+/// Weights from score rows that name no single other allele, by how they matched the variants at
+/// their loci, and those of any row left out because its alleles are several there. Each weight is
+/// one score column of one score file row.
+#[derive(Debug, Default)]
+pub(crate) struct EffectOnlyMatches {
+    matched: u64,
+    several_rows: u64,
+    no_row: u64,
+    /// The first skipped loci, with why each was skipped.
+    examples: Vec<((u8, u32), RowMatch)>,
+}
+
+impl EffectOnlyMatches {
+    const EXAMPLES: usize = 5;
+
+    pub(crate) fn record(&mut self, decision: RowMatch, key: (u8, u32)) {
+        match decision {
+            RowMatch::Scores(_) => {
+                self.matched += 1;
+                return;
+            }
+            RowMatch::Several => self.several_rows += 1,
+            RowMatch::NoVariant => self.no_row += 1,
+        }
+        if self.examples.len() < Self::EXAMPLES {
+            self.examples.push((key, decision));
+        }
+    }
+
+    /// Adds what a later stretch of the genome has.
+    pub(crate) fn merge(&mut self, later: Self) {
+        self.matched += later.matched;
+        self.several_rows += later.several_rows;
+        self.no_row += later.no_row;
+        self.examples.extend(later.examples);
+        self.examples.truncate(Self::EXAMPLES);
+    }
+
+    pub(crate) fn report(&self) {
+        if self.matched > 0 {
+            eprintln!(
+                "> Matched {} weight(s) from score rows that name no single other allele on their effect allele, at loci where it names one allele of the variants there.",
+                self.matched
+            );
+        }
+        let skipped = self.several_rows + self.no_row;
+        if skipped == 0 {
+            return;
+        }
+        eprintln!(
+            "> Warning: Left out {skipped} weight(s) of score rows: {} whose alleles may be more than one allele of the variants at their position, and {} that name no single other allele and whose effect allele no variant there carries. To score the first kind, keep in the genotypes only the variant the row means, or score a format that writes the REF where the file is a .bim.",
+            self.several_rows, self.no_row
+        );
+        eprintln!("> Examples (first {}):", self.examples.len());
+        for ((chr, pos), decision) in &self.examples {
+            let reason = if *decision == RowMatch::Several {
+                "the row's alleles may be more than one allele of the variants there"
+            } else {
+                "no variant carries the effect allele"
+            };
+            eprintln!(">   - {}:{pos}: {reason}", chromosome_label(*chr));
+        }
+    }
+}
+
 /// Why a weight of a score row adds no variant to its score.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Unmatched {
@@ -144,19 +214,6 @@ impl Unmatched {
     }
 }
 
-/// The rows among `named` that add no variant to their score, each named by the handle `T` a
-/// caller keeps it by: of the rows naming one variant for one score, each entry `(score, variant,
-/// effect allele, other allele, handle)`, every row after the first by effect and then other
-/// allele text. Sorts `named`.
-pub(crate) fn same_variant<'n, T: Copy>(
-    named: &'n mut [(usize, usize, &str, &str, T)],
-) -> impl Iterator<Item = T> + 'n {
-    named.sort_unstable_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
-    named
-        .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
-        .flat_map(|rows| rows[1..].iter().map(|row| row.4))
-}
-
 /// The alleles a site's rows hold, as the report writes them: each row's two alleles without the
 /// trailing bases they share, in text order, and the rows in text order, comma-separated. Every
 /// representation holds one row an ALT, so a joined record and the records it splits into, and a
@@ -171,19 +228,6 @@ pub(crate) fn alleles_seen<'a>(rows: impl Iterator<Item = (&'a str, &'a str)>) -
     pairs.sort_unstable();
     let text: Vec<String> = pairs.iter().map(|(first, second)| format!("{first}/{second}")).collect();
     text.join(",").into()
-}
-
-/// One line of the report: an unscored weight's score, its row's position and alleles, why, and
-/// the alleles seen at the position. Each path keeps its own compact record of a line and gives
-/// this view of it as the report is written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Line<'a> {
-    pub(crate) score: &'a str,
-    pub(crate) key: (u8, u32),
-    pub(crate) effect_allele: &'a str,
-    pub(crate) other_allele: &'a str,
-    pub(crate) reason: Unmatched,
-    pub(crate) seen: &'a str,
 }
 
 /// The unscored weights of a run that keeps its rows' alleles as text, for `--unmatched-report`.
@@ -250,7 +294,6 @@ impl UnmatchedRows {
     }
 
     /// Adds the lines of `other`.
-    #[cfg(test)]
     pub(crate) fn merge(&mut self, other: Self) {
         let (text, seen) = (self.alleles.len(), self.seen.len() as u32 - 1);
         let moved = |(start, end): (usize, usize)| (start + text, end + text);
@@ -264,47 +307,34 @@ impl UnmatchedRows {
         }));
     }
 
-    /// Writes the report of these weights to `path`, naming score `i` `score_names[i]`.
+    /// Says of the lines whose position has no variant that a gVCF's block covers it, where it `lies` in one.
+    pub(crate) fn lie_in_blocks(&mut self, lies: impl Fn((u8, u32)) -> bool) {
+        for line in self.lines.iter_mut().filter(|line| line.reason == Unmatched::NoVariant && lies(line.key)) {
+            line.reason = Unmatched::InReferenceBlock;
+        }
+    }
+
+    /// Writes the report of these weights to `path`, naming score `i` `score_names[i]`: by score name,
+    /// position, alleles and reason, so one set of rows gives one file.
     pub(crate) fn write(mut self, path: &Path, score_names: &[String]) -> io::Result<()> {
         let (alleles, seen) = (std::mem::take(&mut self.alleles), std::mem::take(&mut self.seen));
-        let line_of = |line: &RowLine| Line {
-            score: &score_names[line.score],
-            key: line.key,
-            effect_allele: &alleles[line.effect_allele.0..line.effect_allele.1],
-            other_allele: &alleles[line.other_allele.0..line.other_allele.1],
-            reason: line.reason,
-            seen: &seen[line.seen as usize],
+        let allele = |(start, end): (usize, usize)| &alleles[start..end];
+        let written = |line: &RowLine| {
+            let RowLine { score, key, effect_allele, other_allele, reason, seen: place } = *line;
+            (score_names[score].as_str(), key, allele(effect_allele), allele(other_allele), reason, &*seen[place as usize])
         };
-        self.lines.sort_unstable_by(|a, b| line_of(a).cmp(&line_of(b)));
-        write_report(path, self.lines.iter().map(line_of))
+        self.lines.sort_unstable_by(|a, b| written(a).cmp(&written(b)));
+        crate::output::write_atomically(path, |writer| {
+            writeln!(writer, "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen")?;
+            for line in &self.lines {
+                let (score, (chromosome, position), effect_allele, other_allele, reason, seen) = written(line);
+                let (chromosome, seen) = (chromosome_label(chromosome), if seen.is_empty() { "." } else { seen });
+                let reason = reason.label();
+                writeln!(writer, "{score}\t{chromosome}:{position}\t{effect_allele}\t{other_allele}\t{reason}\t{seen}")?;
+            }
+            Ok(())
+        })
     }
-}
-
-/// Writes the report of `lines` to `path`, in the order they come. A path sorts its lines by their
-/// [`Line`] first, by score name, position, alleles and reason, so every path writes one file for
-/// one set of rows.
-pub(crate) fn write_report<'a>(path: &Path, lines: impl Iterator<Item = Line<'a>>) -> io::Result<()> {
-    crate::output::write_atomically(path, |writer| {
-        writeln!(writer, "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen")?;
-        for line in lines {
-            let Line {
-                score,
-                key: (chromosome, position),
-                effect_allele,
-                other_allele,
-                reason,
-                seen,
-            } = line;
-            let seen = if seen.is_empty() { "." } else { seen };
-            let chromosome = chromosome_label(chromosome);
-            writeln!(
-                writer,
-                "{score}\t{chromosome}:{position}\t{effect_allele}\t{other_allele}\t{}\t{seen}",
-                reason.label()
-            )?;
-        }
-        Ok(())
-    })
 }
 
 #[cfg(test)]
@@ -343,23 +373,6 @@ mod tests {
         assert_eq!(joined, split);
         assert_eq!(joined, bim);
         assert_eq!(&*alleles_seen([("A", "T"), ("A", "G")].into_iter()), "A/G,A/T");
-    }
-
-    #[test]
-    fn rows_naming_one_variant_for_one_score_count_once_first_by_allele_text() {
-        let rows = [("G", "A"), ("A", "."), ("G", "A"), ("T", "A"), ("A", ".")];
-        // (score, variant) of each row: score 0 names variant 0 three times and variant 1 once; score
-        // 1 names variant 0 once.
-        let at = [(0, 0), (0, 0), (1, 0), (0, 1), (0, 0)];
-        let mut named: Vec<_> = rows
-            .iter()
-            .zip(at)
-            .enumerate()
-            .map(|(row, (&(effect, other), (score, variant)))| (score, variant, effect, other, row))
-            .collect();
-        let mut extra: Vec<(&str, &str)> = same_variant(&mut named).map(|row| rows[row]).collect();
-        extra.sort_unstable();
-        assert_eq!(extra, [("A", "."), ("G", "A")]);
     }
 
     #[test]

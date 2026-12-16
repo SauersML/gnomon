@@ -31,16 +31,16 @@ impl FailedFilters {
     }
 
     /// Adds the sites that `other` counts.
-    pub(crate) fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: &Self) {
         self.sites += other.sites;
-        for (name, sites) in other.by_name {
-            *self.by_name.entry(name).or_default() += sites;
+        for (name, sites) in &other.by_name {
+            *self.by_name.entry(name.clone()).or_default() += sites;
         }
     }
 
     /// Says how many of the sites a run `used` failed a filter and which, and what became of their
     /// calls: `missing` with `--set-failed-calls-missing`.
-    pub(crate) fn report(&self, used: &str, missing: bool) {
+    pub fn report(&self, used: &str, missing: bool) {
         if self.sites == 0 {
             return;
         }

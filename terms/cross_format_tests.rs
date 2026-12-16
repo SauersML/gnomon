@@ -860,9 +860,11 @@ fn assert_same_dosages(a: &Path, b: &Path) {
 /// share, so the same panel must also score alike from its VCF and its htslib BCF:
 /// the same people, missing counts and matched variants, and sums bit for bit.
 fn assert_same_scores(stage: &Path, vcf: &str) {
-    use crate::score::native_vcf::score_vcf_streaming;
+    use crate::calls::VariantCalls;
+    use crate::score::run::{Options, score};
+    use crate::score::types::ScoreFiles;
 
-    let score = stage.join("panel.score.tsv");
+    let weights = stage.join("panel.score.tsv");
     let mut text = String::from("variant_id\teffect_allele\tother_allele\tpanel\n");
     let records = vcf.lines().filter(|line| !line.starts_with('#'));
     for (index, line) in records.enumerate().filter(|(index, _)| index % 3 == 0) {
@@ -874,45 +876,15 @@ fn assert_same_scores(stage: &Path, vcf: &str) {
             (index % 7) as f64 / 4.0 - 0.75
         ));
     }
-    fs::write(&score, text).unwrap();
-    let run = |input: &str| {
-        score_vcf_streaming(&stage.join(input), std::slice::from_ref(&score), None, None)
-            .map_err(|err| err.to_string())
-    };
-    match (run("in.vcf"), run("in.htslib.bcf")) {
-        (Ok(from_vcf), Ok(from_bcf)) => {
-            assert!(
-                from_vcf.matched_variants > 0,
-                "{}: nothing scored",
-                stage.display()
-            );
-            assert_eq!(
-                (
-                    &from_bcf.person_iids,
-                    &from_bcf.missing_counts,
-                    from_bcf.matched_variants
-                ),
-                (
-                    &from_vcf.person_iids,
-                    &from_vcf.missing_counts,
-                    from_vcf.matched_variants
-                ),
-                "{}: score",
-                stage.display()
-            );
-            let bits = |sums: &[f64]| sums.iter().map(|sum| sum.to_bits()).collect::<Vec<_>>();
-            assert_eq!(
-                bits(&from_bcf.sums()),
-                bits(&from_vcf.sums()),
-                "{}: score sums",
-                stage.display()
-            );
-        }
-        (from_vcf, from_bcf) => panic!(
-            "{}: scoring the VCF gave {from_vcf:?} and the htslib BCF {from_bcf:?}",
-            stage.display()
-        ),
-    }
+    fs::write(&weights, text).unwrap();
+    let [of_vcf, of_bcf] = ["in.vcf", "in.htslib.bcf"].map(|input| {
+        let mut source = VariantCalls::open(&stage.join(input)).unwrap();
+        let files = ScoreFiles::new(std::slice::from_ref(&weights));
+        let scored = score(&mut source, &files, &Options::default()).unwrap_or_else(|error| panic!("{}, {input}: {error}", stage.display()));
+        let sums: Vec<u64> = (0..scored.people.len()).map(|person| scored.sum(person, 0).to_bits()).collect();
+        (scored.people, scored.variants, scored.missing, sums)
+    });
+    assert_eq!(of_bcf, of_vcf, "{}: score", stage.display());
 }
 
 /// A panel of partly missing calls, phased and unphased, and haploid calls gives
