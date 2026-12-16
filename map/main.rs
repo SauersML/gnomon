@@ -1885,7 +1885,7 @@ fn run_project_inner(
             // Warn (never fail) on a very low overlap: it can renormalize into an
             // unstable, non-ancestry-like projection. Likely causes are a genome
             // build / allele-strand mismatch or a stale PLINK/projection cache.
-            const LOW_OVERLAP_WARN_FRACTION: f64 = 0.10;
+            const LOW_OVERLAP_WARN_FRACTION: f64 = 0.50;
             let overlap_fraction = matched as f64 / model.n_variants().max(1) as f64;
             if overlap_fraction < LOW_OVERLAP_WARN_FRACTION {
                 eprintln!(
@@ -1925,10 +1925,8 @@ fn run_project_inner(
                     "Using stored variant subset with {} matched variants for projection",
                     matched
                 );
-                let ordered_plan = SelectionPlan::Ordered(OrderedSelectionPlan::new(
-                    selection.indices,
-                    selection.match_kinds,
-                ));
+                let ordered_plan =
+                    SelectionPlan::Ordered(OrderedSelectionPlan::of_model_variants(selection));
                 let inner = dataset.block_source_with_plan(ordered_plan)?;
                 if let Some(present_mask) = present_mask {
                     Box::new(
