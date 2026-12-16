@@ -40,7 +40,8 @@ every file and column. More on each step:
 ## Training options
 
 `train` fits a survival model when the table has survival columns, and otherwise a model of
-`phenotype`; `--model-family gam|survival` decides it yourself. The PCs enter as one joint
+`phenotype`; `--model-family gam|survival` decides it yourself. The columns of the tables are
+listed in [calibrate/README.md](../calibrate/README.md#tables). The PCs enter as one joint
 smooth whose size follows `--num-pcs`. `--latent-law` says which law of the score a
 marginal-slope model is anchored on: `empirical`, the law of the training scores, or
 `standard-normal`, a declaration that the score is standard normal given the PCs.

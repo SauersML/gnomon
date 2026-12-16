@@ -456,7 +456,7 @@ pub struct NativeOptions<'a> {
     pub unmatched_report: Option<&'a Path>,
     /// `--set-failed-calls-missing`.
     pub set_failed_calls_missing: bool,
-    /// What is known of the genome builds; a score on another build than the input is refused.
+    /// What is known of the genome builds: a score on another one than the input is refused.
     pub builds: Option<&'a Builds>,
 }
 
@@ -5806,7 +5806,8 @@ mod tests {
             );
             for path in cohort_files(dir.path(), &text) {
                 let files = std::slice::from_ref(&native);
-                let result = score_vcf_streaming_with(&path, files, None, None, NativeOptions { builds: Some(&builds), ..Default::default() });
+                let options = NativeOptions { builds: Some(&builds), ..Default::default() };
+                let result = score_vcf_streaming_with(&path, files, None, None, options);
                 match refused {
                     None => assert_eq!(result.expect("score").sums(), [0.5], "{length} {score} {path:?}"),
                     Some(why) => {
