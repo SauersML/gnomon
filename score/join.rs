@@ -612,11 +612,13 @@ mod tests {
                 record.push(*number);
                 alleles.push(first, second);
                 stride = copies.len().div_ceil(4);
-                for four in copies.chunks(4) {
-                    let code = |copies: &Option<i32>| copies.map_or(1, |copies| [0, 2, 3][copies as usize]);
-                    bytes.push(four.iter().rev().fold(0u8, |byte, copies| byte << 2 | code(copies)));
+                let code = |copies: &Option<i32>| copies.map_or(1, |copies| [0, 2, 3][copies as usize]);
+                match one {
+                    None => bytes.extend(
+                        copies.chunks(4).map(|four| four.iter().rev().fold(0u8, |byte, copies| byte << 2 | code(copies))),
+                    ),
+                    Some(one) => digits.extend(copies.iter().map(|copies| copies.map_or(i32::MIN, |copies| copies * one))),
                 }
-                digits.extend(copies.iter().map(|copies| copies.map_or(i32::MIN, |copies| copies * one.unwrap_or(1))));
             }
         }
         let calls = match one {
