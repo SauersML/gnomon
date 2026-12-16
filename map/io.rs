@@ -4785,7 +4785,15 @@ impl VcfLikeVariantBlockSource {
         })?;
 
         let formats = header.formats();
-        self.prefer_ds = formats.contains_key("DS") || formats.contains_key("GP");
+        let phred = crate::variant_header::has_phred_gp(&header);
+        self.prefer_ds = formats.contains_key("DS") || (formats.contains_key("GP") && !phred);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if phred && !self.prefer_ds && !SAID.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "> Warning: the header of '{}' calls GP phred-scaled: GP is not read, and a person counts by their GT.",
+                self.parts[idx].display()
+            );
+        }
 
         let observed = header.sample_names();
         if observed.len() != self.sample_names.len()
@@ -8158,6 +8166,31 @@ mod tests {
         assert_eq!(parse_vcf_gp("0.25,0.25,0.5", 2, 2).unwrap(), Some(0.5));
         assert!(parse_vcf_dosage_field("0.2", 0, 2, 2).is_err());
         assert!(parse_vcf_dosage_field("0.8,0.8", 0, 2, 1).is_err());
+    }
+
+    /// Where the header calls GP phred-scaled and lists no DS, a person counts by their GT.
+    #[test]
+    fn a_gp_that_the_header_calls_phred_scaled_leaves_the_gt() {
+        use crate::map::fit::VariantBlockSource;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("phred.vcf");
+        fs::write(
+            &path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=1>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Phred-scaled posterior probabilities for genotypes\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3
+1\t100\tv1\tA\tG\t.\tPASS\t.\tGT:GP\t0/1:35,0.0014,40\t0/0:0,30,60\t1/1:60,3,0
+",
+        )
+        .unwrap();
+        let mut source = VcfLikeDataset::open(&path).unwrap().block_source().unwrap();
+        let mut storage = [0.0; 3];
+        assert_eq!(source.next_block_into(1, &mut storage).unwrap(), 1);
+        assert_eq!(storage, [1.0, 0.0, 2.0]);
     }
 
     #[test]

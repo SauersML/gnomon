@@ -22,6 +22,7 @@ use crate::reader::records::{Layout, bcf_record_len, line_ends, parts, read_u32}
 use crate::reader::{VariantFile, check_same_samples};
 use crate::score::reference::Reference;
 use crate::score::site::{DATA_FIELDS, names_no_alternate};
+use crate::variant_header::has_phred_gp;
 use memchr::{memchr, memchr_iter, memmem, memrchr};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -1421,7 +1422,7 @@ impl VariantCalls {
             return Err(failed(first.path(), "it lists no people"));
         }
         let names: Vec<String> = samples.iter().map(|sample| sample.iid.clone()).collect();
-        let dosed = |file: &VariantFile| file.lists_format("DS") || (file.lists_format("GP") && !file.has_phred_gp());
+        let dosed = |file: &VariantFile| file.lists_format("DS") || (file.lists_format("GP") && !has_phred_gp(file.header()));
         let build = |file: &VariantFile| file.build().map(|build| if build == 37 { Build::Grch37 } else { Build::Grch38 });
         let (mut dosages, mut told) = (dosed(&first), build(&first));
         let listed: Vec<Result<_, PipelineError>> = others
@@ -1491,7 +1492,7 @@ impl VariantCalls {
                 (None, _) => file.scan(),
             }
             let mut marks = (!pass.calls).then(Marks::default);
-            let without_gp = file.has_phred_gp();
+            let without_gp = has_phred_gp(file.header());
             phred.extend(without_gp.then(|| path.display().to_string()));
             file.for_each_batch(|layout, text, place| {
                 let ranges = parts(layout, text, tasks);
