@@ -232,8 +232,8 @@ struct Tables<const W: usize> {
     /// Each place's slot of the piece, ascending within a block.
     rows: Vec<u32>,
     terms: Vec<RowTerms<W>>,
-    /// Whether a missing call counts, 0 or 1 a lane: of a score's weights in a row only the first
-    /// counts it.
+    /// How many variants of the lane's score a missing call lacks: a row made of a site's REF stands
+    /// for each of its variants.
     counted: Vec<[i64; W]>,
     passes: Vec<Pass>,
     /// The blocks that hold rows, and the passes over each.
@@ -302,9 +302,9 @@ impl Tally {
     }
 }
 
-/// The bits a count up to `rows` takes.
-fn count_bits(rows: usize) -> u32 {
-    usize::BITS - rows.leading_zeros()
+/// The bits the largest of `counts` takes.
+fn count_bits(counts: &[u64]) -> u32 {
+    counts.iter().map(|count| u64::BITS - count.leading_zeros()).max().unwrap_or(0)
 }
 
 /// Makes `values` hold `len` times `value`, in no more room than that takes or was there.
@@ -652,28 +652,30 @@ impl<const W: usize> Tables<W> {
     /// Divides a block's places into the fewest passes in order whose sums stay clear of their
     /// counts, and packs the terms for them.
     fn pack_block(&mut self, places: Range<usize>, mut spill: impl FnMut(u32, &RowTerms<W>, &[i64; W])) {
-        let fits = |bounds: &[u64; W], rows: usize| {
-            bounds.iter().all(|bound| bound.leading_zeros() >= count_bits(rows) + 2)
+        let fits = |bounds: &[u64; W], counts: &[u64; W]| {
+            let taken = count_bits(counts) + 2;
+            bounds.iter().all(|bound| bound.leading_zeros() >= taken)
         };
         let mut start = places.start;
-        let mut bounds = [0u64; W];
+        let (mut bounds, mut counts) = ([0u64; W], [0u64; W]);
         let mut at = start;
         while at < places.end {
             let end = places.end.min(at + GROUP_ROWS);
-            let mut with = bounds;
-            for terms in &self.terms[at..end] {
-                for (lane, bound) in with.iter_mut().enumerate() {
+            let (mut with, mut with_counts) = (bounds, counts);
+            for (terms, counted) in self.terms[at..end].iter().zip(&self.counted[at..end]) {
+                for (lane, (bound, count)) in with.iter_mut().zip(&mut with_counts).enumerate() {
                     let most = (1..4).map(|code| terms[code][lane].unsigned_abs()).max().unwrap_or(0);
                     *bound = bound.saturating_add(most);
+                    *count += counted[lane].unsigned_abs();
                 }
             }
-            if fits(&with, end - start) {
-                bounds = with;
+            if fits(&with, &with_counts) {
+                (bounds, counts) = (with, with_counts);
                 at = end;
                 continue;
             }
             if start < at {
-                self.close(start..at);
+                self.close(start..at, count_bits(&counts));
             } else {
                 for place in at..end {
                     spill(self.rows[place], &self.terms[place], &self.counted[place]);
@@ -681,15 +683,14 @@ impl<const W: usize> Tables<W> {
                 at = end;
             }
             start = at;
-            bounds = [0; W];
+            (bounds, counts) = ([0; W], [0; W]);
         }
         if start < at {
-            self.close(start..at);
+            self.close(start..at, count_bits(&counts));
         }
     }
 
-    fn close(&mut self, places: Range<usize>) {
-        let count_bits = count_bits(places.len());
+    fn close(&mut self, places: Range<usize>, count_bits: u32) {
         for (terms, counted) in self.terms[places.clone()].iter_mut().zip(&self.counted[places.clone()]) {
             for (lane, &counted) in counted.iter().enumerate() {
                 for code in &mut *terms {
@@ -1338,12 +1339,12 @@ mod tests {
             let mut block = Tables::<4> {
                 rows: (0..rows as u32).collect(),
                 terms: vec![term(size); rows],
-                counted: vec![[1, 1, 0, 0]; rows],
+                counted: vec![[3, 1, 0, 0]; rows],
                 ..Tables::new(4)
             };
             let mut spills = 0;
             block.pack_block(0..rows, |_, terms, counted| {
-                assert_eq!((terms, counted), (&term(size), &[1, 1, 0, 0]));
+                assert_eq!((terms, counted), (&term(size), &[3, 1, 0, 0]));
                 spills += 1;
             });
             assert_eq!(spills, spilled);
@@ -1353,7 +1354,7 @@ mod tests {
                 assert_eq!(pass.places.start, covered);
                 covered = pass.places.end;
                 // Everyone missing everywhere, then everyone with two doses.
-                for (code, want_count) in [(1usize, pass.places.len() as u32), (3, 0)] {
+                for (code, want_count) in [(1usize, 3 * pass.places.len() as u32), (3, 0)] {
                     let lane = block.terms[pass.places.clone()].iter().fold(0i64, |sum, terms| sum + terms[code][0]);
                     assert_eq!(unpack(lane, pass.count_bits), (2 * size * pass.places.len() as i64, want_count));
                 }
