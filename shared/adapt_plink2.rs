@@ -69,10 +69,6 @@ pub struct VirtualPlink19 {
     fam_rows: Vec<FamRow>,
     n_samples: usize,
     n_variants: usize,
-    /// Shared with the decoder behind `bed`, so the counts a caller reads are
-    /// the ones the decode path is writing. `None` for mode 0x01, which *is* a
-    /// PLINK 1.9 `.bed`: it carries no dosages, so there is nothing to lose.
-    dosage: Option<Arc<DosageCoercionMeter>>,
 }
 
 /// Reopens a `.pvar` text stream. Boxed rather than a path so remote (`gs://`,
@@ -90,20 +86,6 @@ impl VirtualPlink19 {
 
     pub fn n_variants(&self) -> usize {
         self.n_variants
-    }
-
-    /// What presenting this fileset as PLINK 1.9 hard calls has cost so far.
-    ///
-    /// The counts accumulate as the virtual `.bed` is read, so exact totals
-    /// mean asking after the final pass; before that they describe the records
-    /// visited. A caller is not obliged to ask — the adapter warns on stderr by
-    /// itself, precisely because a consumer that never asks must still not be
-    /// left believing it fitted on dosages.
-    pub fn dosage_coercion_report(&self) -> DosageCoercionReport {
-        self.dosage
-            .as_ref()
-            .map(|meter| meter.report())
-            .unwrap_or_default()
     }
 
     /// A fresh forward pass over the virtual `.bim`.
@@ -154,52 +136,24 @@ pub fn open_virtual_plink19_from_paths(
     psam_path: &Path,
     build: GenomeBuild,
 ) -> Result<VirtualPlink19, PipelineError> {
-    open_paths_reading(pgen_path, pvar_path, psam_path, build, PlanBuilder::default())
-        .map(|(plink, _)| plink)
-}
-
-/// [`open_virtual_plink19_from_paths`], with the chromosome and position of every row
-/// of the virtual `.bim`, in row order, read from each `.pvar` line as the variant
-/// plan reads it, in the same pass.
-pub(crate) fn open_virtual_plink19_and_pvar_rows_from_paths(
-    pgen_path: &Path,
-    pvar_path: &Path,
-    psam_path: &Path,
-    build: GenomeBuild,
-) -> Result<(VirtualPlink19, Vec<PvarRowRun>), PipelineError> {
-    open_paths_reading(pgen_path, pvar_path, psam_path, build, PlanBuilder::reading_rows())
-}
-
-fn open_paths_reading(
-    pgen_path: &Path,
-    pvar_path: &Path,
-    psam_path: &Path,
-    build: GenomeBuild,
-    builder: PlanBuilder,
-) -> Result<(VirtualPlink19, Vec<PvarRowRun>), PipelineError> {
     let mut psam_for_plan = open_text_source(psam_path)?;
     let pgen = Arc::new(LocalFileByteRangeSource::open(pgen_path)?);
     let factory_path = pvar_path.to_path_buf();
     let pvar: PvarFactory = Arc::new(move || open_text_source(&factory_path));
 
-    open_reading(pgen, pvar, Some(pvar_path), &mut *psam_for_plan, build, builder)
+    open_virtual_plink19_with_local_pvar(pgen, pvar, Some(pvar_path), &mut *psam_for_plan, build)
 }
 
 /// Bytes of `.pvar` data one chunk of the parallel variant-plan scan takes.
 const PLAN_SCAN_CHUNK_BYTES: usize = 4 << 20;
 
 /// The variant plan of the `.pvar` that `pvar` opens, its lines read in pieces at
-/// once by `builder`: the mapped file's pieces when `local_pvar` names it, and
-/// otherwise pieces of the lines the stream gives, a batch at a time. With it come
-/// the loci of the plan's rows when `builder` reads them.
-fn plan_for(
-    pvar: &PvarFactory,
-    local_pvar: Option<&Path>,
-    builder: PlanBuilder,
-) -> Result<(VariantPlan, Vec<PvarRowRun>), PipelineError> {
+/// once: the mapped file's pieces when `local_pvar` names it, and otherwise pieces
+/// of the lines the stream gives, a batch at a time.
+fn plan_for(pvar: &PvarFactory, local_pvar: Option<&Path>) -> Result<VariantPlan, PipelineError> {
     match local_pvar {
-        Some(path) => VariantPlan::read_local_pvar(path, PLAN_SCAN_CHUNK_BYTES, builder),
-        None => VariantPlan::read_pvar_in_pieces(&mut *pvar()?, PLAN_SCAN_CHUNK_BYTES, builder),
+        Some(path) => VariantPlan::read_local_pvar(path, PLAN_SCAN_CHUNK_BYTES),
+        None => VariantPlan::read_pvar_in_pieces(&mut *pvar()?, PLAN_SCAN_CHUNK_BYTES),
     }
 }
 
@@ -248,25 +202,11 @@ pub(crate) fn open_virtual_plink19_with_local_pvar(
     pvar: PvarFactory,
     local_pvar: Option<&Path>,
     psam_for_plan: &mut dyn TextSource,
-    build: GenomeBuild,
-) -> Result<VirtualPlink19, PipelineError> {
-    open_reading(pgen, pvar, local_pvar, psam_for_plan, build, PlanBuilder::default())
-        .map(|(plink, _)| plink)
-}
-
-/// Opens the PGEN, its variant plan read by `builder`, with the loci of the plan's
-/// rows when `builder` reads them.
-fn open_reading(
-    pgen: Arc<dyn ByteRangeSource>,
-    pvar: PvarFactory,
-    local_pvar: Option<&Path>,
-    psam_for_plan: &mut dyn TextSource,
     _build: GenomeBuild,
-    builder: PlanBuilder,
-) -> Result<(VirtualPlink19, Vec<PvarRowRun>), PipelineError> {
+) -> Result<VirtualPlink19, PipelineError> {
     let header = PgenHeader::parse(&*pgen)?;
     let psam_info = PsamInfo::from_psam(psam_for_plan)?;
-    let (plan, rows) = plan_for(&pvar, local_pvar, builder)?;
+    let plan = plan_for(&pvar, local_pvar)?;
 
     if header.m_variants != 0 && header.m_variants as usize != plan.in_variants {
         return Err(PipelineError::Io(format!(
@@ -284,44 +224,35 @@ fn open_reading(
 
     let fam_rows = psam_info.fam_rows.clone();
 
-    let (bed_source, dosage): (Arc<dyn ByteRangeSource>, Option<Arc<DosageCoercionMeter>>) =
-        match header.mode {
-            PgenMode::Bed => {
-                if plan.out_variants != plan.in_variants {
-                    return Err(PipelineError::Io(
-                        "Mode 0x01 (.bed) cannot expand multiallelic variants; re-encode the input to mode 0x10/0x11"
-                            .into(),
-                    ));
-                }
-                let bed: Arc<dyn ByteRangeSource> = pgen.clone();
-                (bed, None)
+    let bed: Arc<dyn ByteRangeSource> = match header.mode {
+        PgenMode::Bed => {
+            if plan.out_variants != plan.in_variants {
+                return Err(PipelineError::Io(
+                    "Mode 0x01 (.bed) cannot expand multiallelic variants; re-encode the input to mode 0x10/0x11"
+                        .into(),
+                ));
             }
-            _ => {
-                let decoder = PgenDecoder::new(
-                    pgen.clone(),
-                    header,
-                    psam_info.n_samples,
-                    plan.in_variants,
-                    plan.alts_per_in.clone(),
-                )?;
-                // Taken before the decoder is moved into the block source: the
-                // decoder is the only writer, and this handle the only reader.
-                let meter = Arc::clone(&decoder.dosage_meter);
-                let bed: Arc<dyn ByteRangeSource> =
-                    Arc::new(VirtualBed::new(decoder, plan.clone(), psam_info.n_samples));
-                (bed, Some(meter))
-            }
-        };
+            pgen
+        }
+        _ => {
+            let decoder = PgenDecoder::new(
+                pgen,
+                header,
+                psam_info.n_samples,
+                plan.in_variants,
+                plan.alts_per_in.clone(),
+            )?;
+            Arc::new(VirtualBed::new(decoder, plan.clone(), psam_info.n_samples))
+        }
+    };
 
-    let plink = VirtualPlink19 {
-        bed: bed_source,
+    Ok(VirtualPlink19 {
+        bed,
         pvar,
         fam_rows,
         n_samples: psam_info.n_samples,
         n_variants: plan.out_variants,
-        dosage,
-    };
-    Ok((plink, rows))
+    })
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -637,14 +568,10 @@ impl PvarCols {
 }
 
 impl VariantPlan {
-    /// The plan of the `.pvar` that `pvar` streams, read by `builder` in batches of
-    /// pieces of about `piece_bytes` of lines, a batch as wide as the rayon pool, and
-    /// the loci of its rows when `builder` reads them.
-    fn read_pvar_in_pieces(
-        pvar: &mut dyn TextSource,
-        piece_bytes: usize,
-        mut builder: PlanBuilder,
-    ) -> Result<(Self, Vec<PvarRowRun>), PipelineError> {
+    /// The plan of the `.pvar` that `pvar` streams, read in batches of pieces of about
+    /// `piece_bytes` of lines, a batch as wide as the rayon pool.
+    fn read_pvar_in_pieces(pvar: &mut dyn TextSource, piece_bytes: usize) -> Result<Self, PipelineError> {
+        let mut builder = PlanBuilder::default();
         let batch = rayon::current_num_threads().max(1);
         loop {
             let mut pieces = Vec::with_capacity(batch);
@@ -677,14 +604,10 @@ impl VariantPlan {
         }
     }
 
-    /// The plan of the local `.pvar` at `pvar_path`, its lines read by `builder` at
-    /// once in newline-aligned pieces of about `chunk_bytes` of the mapped file, and
-    /// the loci of its rows when `builder` reads them.
-    fn read_local_pvar(
-        pvar_path: &Path,
-        chunk_bytes: usize,
-        mut builder: PlanBuilder,
-    ) -> Result<(Self, Vec<PvarRowRun>), PipelineError> {
+    /// The plan of the local `.pvar` at `pvar_path`, its lines read at once in
+    /// newline-aligned pieces of about `chunk_bytes` of the mapped file.
+    fn read_local_pvar(pvar_path: &Path, chunk_bytes: usize) -> Result<Self, PipelineError> {
+        let mut builder = PlanBuilder::default();
         let file = File::open(pvar_path)
             .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", pvar_path.display())))?;
         let len = file
@@ -1298,14 +1221,12 @@ pub(crate) fn render_virtual_bim_pieces<S: Default + Send>(
 }
 
 /// One piece of a `.pvar` read for the variant plan: each record's ALT count, the
-/// chromosome runs the records form, the line that ends the plan, if one does, and,
-/// when the plan reads its rows' loci too, each record's position.
+/// chromosome runs the records form, and the line that ends the plan, if one does.
 #[derive(Default)]
 struct PlanPiece {
     alts: Vec<u16>,
     runs: Vec<PlanRun>,
     end: Option<PlanEnd>,
-    positions: Vec<u64>,
 }
 
 /// Records of one chromosome in a row, positions ascending: the first and last
@@ -1328,9 +1249,8 @@ enum PlanEnd {
 
 /// Reads one piece of a `.pvar` for the variant plan, line by line from `layout`, as
 /// [`VariantPlan`] requires of every record: its columns present, a positive
-/// integer position, and positions that do not descend on a chromosome. With
-/// `positions`, each record's position is kept.
-fn plan_piece(mut layout: PvarLayout, piece: &PvarPiece<'_>, positions: bool) -> PlanPiece {
+/// integer position, and positions that do not descend on a chromosome.
+fn plan_piece(mut layout: PvarLayout, piece: &PvarPiece<'_>) -> PlanPiece {
     let mut read = PlanPiece::default();
     // The last raw label, and the label it normalizes to.
     let mut label = None;
@@ -1367,9 +1287,6 @@ fn plan_piece(mut layout: PvarLayout, piece: &PvarPiece<'_>, positions: bool) ->
             }),
         }
         read.alts.push(alt_count);
-        if positions {
-            read.positions.push(position);
-        }
     }
     read
 }
@@ -1419,30 +1336,16 @@ fn plan_record<'l>(
 /// in order applies the sort check to every record the pieces read, as a reader
 /// of one line after another applies it, and stops at the first record or line
 /// it refuses.
-///
-/// A builder made by [`PlanBuilder::reading_rows`] also keeps the loci of the virtual
-/// `.bim` rows the plan gives, from the same reading of each line.
 #[derive(Default)]
 struct PlanBuilder {
     layout: PvarLayout,
     sorted_positions: PvarPositionSortState,
     alts_per_in: Vec<u16>,
-    rows: Option<Vec<PvarRowRun>>,
 }
 
 impl PlanBuilder {
-    fn reading_rows() -> Self {
-        Self {
-            rows: Some(Vec::new()),
-            ..Self::default()
-        }
-    }
-
     fn add(&mut self, pieces: &[PvarPiece<'_>]) -> Result<(), PipelineError> {
-        let positions = self.rows.is_some();
-        let (read, layout) = for_each_pvar_piece(pieces, self.layout, |layout, piece| {
-            plan_piece(layout, piece, positions)
-        });
+        let (read, layout) = for_each_pvar_piece(pieces, self.layout, plan_piece);
         self.layout = layout;
         for piece in read {
             let before = self.alts_per_in.len();
@@ -1473,16 +1376,11 @@ impl PlanBuilder {
                 None => {}
             }
             self.alts_per_in.extend_from_slice(&piece.alts);
-            if let Some(rows) = &mut self.rows {
-                add_row_runs(rows, &piece.runs, &piece.alts, &piece.positions);
-            }
         }
         Ok(())
     }
 
-    /// The plan, and the loci of its rows when the builder read them; otherwise no
-    /// rows.
-    fn finish(self) -> Result<(VariantPlan, Vec<PvarRowRun>), PipelineError> {
+    fn finish(self) -> Result<VariantPlan, PipelineError> {
         if self.layout.cols.is_none() {
             return Err(PipelineError::Io(
                 "Missing .pvar header or inferable columns".to_string(),
@@ -1499,50 +1397,13 @@ impl PlanBuilder {
                 .map_err(|_| ioerr(".pvar holds more records than a plan can index"))?;
             out_to_in.extend((1..=count).map(|alt_ord| (in_idx, alt_ord)));
         }
-        let plan = VariantPlan {
+        Ok(VariantPlan {
             in_variants: self.alts_per_in.len(),
             out_variants: out_to_in.len(),
             out_to_in,
             alts_per_in: self.alts_per_in,
-        };
-        Ok((plan, self.rows.unwrap_or_default()))
+        })
     }
-}
-
-/// Appends the rows of one piece the plan accepted to `rows`: each record's position
-/// once per ALT, in runs of one chromosome, as the virtual `.bim` renders them.
-fn add_row_runs(
-    rows: &mut Vec<PvarRowRun>,
-    runs: &[PlanRun],
-    alts: &[u16],
-    positions: &[u64],
-) {
-    for run in runs {
-        let records = run.first_record..=run.last_record;
-        let positions = positions[records.clone()]
-            .iter()
-            .zip(&alts[records])
-            .flat_map(|(&position, &count)| std::iter::repeat_n(position, usize::from(count)));
-        match rows.last_mut() {
-            Some(last) if last.chrom == run.chrom => last.positions.extend(positions),
-            _ => {
-                let positions: Vec<u64> = positions.collect();
-                if !positions.is_empty() {
-                    rows.push(PvarRowRun {
-                        chrom: run.chrom.clone(),
-                        positions,
-                    });
-                }
-            }
-        }
-    }
-}
-
-/// The rows of the virtual `.bim` that share one chromosome label, with the
-/// label as the `.bim` writes it and each row's position.
-pub(crate) struct PvarRowRun {
-    pub(crate) chrom: String,
-    pub(crate) positions: Vec<u64>,
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -4455,90 +4316,6 @@ mod tests {
         }
     }
 
-    /// The loci a variant plan reads with its rows are the rows the streaming virtual
-    /// `.bim` renders, and the plan is the plan read without them, on any piece size,
-    /// mapped or streamed, and with or without a header: across multiallelic sites,
-    /// sites without an ALT, labels the `.bim` normalizes, blank lines and line
-    /// endings, a non-ASCII label, a vertical tab, a chromosome entered again, and a
-    /// header among the data.
-    #[test]
-    fn plan_rows_are_the_virtual_bim_rows() {
-        let with_header = concat!(
-            "##fileformat=PVARv1.0\n",
-            "#CHROM\tPOS\tID\tREF\tALT\n",
-            "chr1\t100\trs1\tA\tG\n",
-            "chr1  200 . A C,T\r\n",
-            "\n",
-            "1\t300\trs3\tA\t.\n",
-            "Chr1\t400\trs4\tA\tG,.,T\n",
-            "chrM\t10\trs5\tA\tG\n",
-            "\u{1f9ec}1\t20\trs8\tA\tG\n",
-            "chrM\u{0b}30\trs9\tA\t\u{0b}T\n",
-            "X\t155800000\trs6\tA\tG\n",
-            "PAR2\t155900000\trs7\tC\tA",
-        );
-        let headerless = concat!(
-            "chr1 rs1 0 100 A G\n",
-            "chr1 . 0 200 A C,T\n",
-            "chrX rs3 0 3000000 A G\n",
-            "Y rs4 0 4000000 A .\n",
-            "Y rs5 0 5000000 A T\n",
-        );
-        let late_header = format!("{headerless}#CHROM\tPOS\tID\tREF\tALT\nY\t6000000\trs9\tA\tG,C\n");
-        fn flat(rows: Vec<PvarRowRun>) -> Vec<(String, u64)> {
-            rows.into_iter()
-                .flat_map(|run| {
-                    run.positions
-                        .into_iter()
-                        .map(move |position| (run.chrom.clone(), position))
-                })
-                .collect()
-        }
-        fn parts(plan: &VariantPlan) -> (usize, usize, Vec<(u32, u16)>, Vec<u16>) {
-            let plan = plan.clone();
-            (
-                plan.in_variants,
-                plan.out_variants,
-                plan.out_to_in,
-                plan.alts_per_in,
-            )
-        }
-        let dir = tempfile::tempdir().unwrap();
-        for (name, text) in [
-            ("header.pvar", with_header),
-            ("headerless.pvar", headerless),
-            ("late_header.pvar", late_header.as_str()),
-        ] {
-            let path = dir.path().join(name);
-            std::fs::write(&path, text).unwrap();
-            let mut bim = open_virtual_bim(&path).unwrap();
-            let mut expected: Vec<(String, u64)> = Vec::new();
-            while let Some(line) = bim.next_line().unwrap() {
-                let fields: Vec<&str> = str::from_utf8(line).unwrap().split('\t').collect();
-                expected.push((fields[0].to_string(), fields[3].parse().unwrap()));
-            }
-            assert!(expected.len() >= 5, "{name}: {expected:?}");
-            for piece_bytes in [1, 7, 64, 1 << 20] {
-                let (plan, none) =
-                    VariantPlan::read_local_pvar(&path, piece_bytes, PlanBuilder::default()).unwrap();
-                assert!(none.is_empty(), "{name}: rows read unasked");
-                let (mapped, rows) =
-                    VariantPlan::read_local_pvar(&path, piece_bytes, PlanBuilder::reading_rows())
-                        .unwrap();
-                assert_eq!(parts(&mapped), parts(&plan), "{name}: mapped, {piece_bytes}");
-                assert_eq!(flat(rows), expected, "{name}: mapped, {piece_bytes}");
-                let (streamed, rows) = VariantPlan::read_pvar_in_pieces(
-                    &mut *open_text_source(&path).unwrap(),
-                    piece_bytes,
-                    PlanBuilder::reading_rows(),
-                )
-                .unwrap();
-                assert_eq!(parts(&streamed), parts(&plan), "{name}: streamed, {piece_bytes}");
-                assert_eq!(flat(rows), expected, "{name}: streamed, {piece_bytes}");
-            }
-        }
-    }
-
     /// A variant plan read in pieces, from a mapped `.pvar` or from the lines a
     /// stream gives, must equal the plan of one line after another, or its error
     /// word for word, on any piece size: with or without a header, across
@@ -4564,7 +4341,7 @@ mod tests {
         fn opened(path: &Path) -> Result<Parts, String> {
             let factory_path = path.to_path_buf();
             let pvar: PvarFactory = Arc::new(move || open_text_source(&factory_path));
-            words(plan_for(&pvar, Some(path), PlanBuilder::default()).map(|(plan, _)| plan))
+            words(plan_for(&pvar, Some(path)))
         }
 
         let cases = [
@@ -4667,22 +4444,15 @@ mod tests {
             }
             for piece_bytes in [1, 7, 64, 1 << 20] {
                 assert_eq!(
-                    words(
-                        VariantPlan::read_local_pvar(&path, piece_bytes, PlanBuilder::default())
-                            .map(|(plan, _)| plan)
-                    ),
+                    words(VariantPlan::read_local_pvar(&path, piece_bytes)),
                     expected,
                     "{name}: mapped file in {piece_bytes}-byte pieces"
                 );
                 assert_eq!(
-                    words(
-                        VariantPlan::read_pvar_in_pieces(
-                            &mut *open_text_source(&path).unwrap(),
-                            piece_bytes,
-                            PlanBuilder::default()
-                        )
-                        .map(|(plan, _)| plan)
-                    ),
+                    words(VariantPlan::read_pvar_in_pieces(
+                        &mut *open_text_source(&path).unwrap(),
+                        piece_bytes
+                    )),
                     expected,
                     "{name}: streamed lines in {piece_bytes}-byte pieces"
                 );
@@ -4918,9 +4688,7 @@ mod tests {
             "1\t100\tv2\tC\tT",
         ]);
 
-        let read =
-            VariantPlan::read_pvar_in_pieces(&mut pvar, PLAN_SCAN_CHUNK_BYTES, PlanBuilder::default());
-        let err = match read {
+        let err = match VariantPlan::read_pvar_in_pieces(&mut pvar, PLAN_SCAN_CHUNK_BYTES) {
             Ok(_) => panic!("expected unsorted .pvar to fail"),
             Err(err) => err,
         };
@@ -4946,10 +4714,9 @@ mod tests {
             "22\t10600000\tv2\tA\tG,*",
             "22\t10700000\tbnd1\tG\tG]22:10800000]",
         ];
-        let (plan, _) = VariantPlan::read_pvar_in_pieces(
+        let plan = VariantPlan::read_pvar_in_pieces(
             &mut LineSource::new(lines.clone()),
             PLAN_SCAN_CHUNK_BYTES,
-            PlanBuilder::default(),
         )
         .expect("symbolic ALTs are allele codes");
         assert_eq!(plan.in_variants, 3);

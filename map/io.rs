@@ -14,8 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::bcf_genotypes::{Allele, GenotypeSeries, MalformedSamples};
 use crate::adapt_plink2::{
-    GenomeBuild, PvarRowRun, VirtualPlink19, open_virtual_plink19_and_pvar_rows_from_paths,
-    open_virtual_plink19_from_paths,
+    GenomeBuild, VirtualPlink19, open_virtual_plink19_from_paths,
 };
 use crate::map::fit::{HwePcaModel, LdWeights, VariantBlockSource, for_each_packed_masked_code};
 use crate::map::project::ProjectionResult;
@@ -195,24 +194,7 @@ impl GenotypeDataset {
         path: P,
         genome_build: Option<GenomeBuild>,
     ) -> Result<Self, GenotypeIoError> {
-        Self::open_reading(path.as_ref(), genome_build, false).map(|(dataset, _)| dataset)
-    }
-
-    /// [`GenotypeDataset::open`], with the chromosome and position of every row of a
-    /// PGEN's virtual `.bim`, read from its `.pvar` in the pass that reads the variant
-    /// plan. Other formats give no rows.
-    pub(crate) fn open_with_pvar_rows<P: AsRef<Path>>(
-        path: P,
-        genome_build: Option<GenomeBuild>,
-    ) -> Result<(Self, Vec<PvarRowRun>), GenotypeIoError> {
-        Self::open_reading(path.as_ref(), genome_build, true)
-    }
-
-    fn open_reading(
-        path: &Path,
-        genome_build: Option<GenomeBuild>,
-        pvar_rows: bool,
-    ) -> Result<(Self, Vec<PvarRowRun>), GenotypeIoError> {
+        let path = path.as_ref();
         // A bare prefix names the fileset whose member exists, PLINK 1 or PLINK 2.
         let resolved = resolve_fileset_prefix(path);
         let path = resolved.as_deref().unwrap_or(path);
@@ -223,15 +205,13 @@ impl GenotypeDataset {
                         .to_string(),
                 ))
             })?;
-            let (dataset, rows) = PgenDataset::open_reading(path, genome_build, pvar_rows)?;
-            return Ok((Self::Pgen(dataset), rows));
+            return Ok(Self::Pgen(PgenDataset::open(path, genome_build)?));
         }
-        let dataset = if guess_is_variant_dataset(path) {
+        Ok(if guess_is_variant_dataset(path) {
             Self::Variants(VcfLikeDataset::open(path)?)
         } else {
             Self::Plink(PlinkDataset::open(path)?)
-        };
-        Ok((dataset, Vec::new()))
+        })
     }
 
     pub fn samples(&self) -> &[SampleRecord] {
@@ -2078,32 +2058,6 @@ impl PlinkDataset {
         Ok(keys)
     }
 
-    /// Calls `visit` with the chromosome label and position of every variant, in
-    /// `.bim` order, without building keys or owning the columns.
-    pub fn for_each_variant_position(
-        &self,
-        mut visit: impl FnMut(&str, u64),
-    ) -> Result<(), PlinkIoError> {
-        let mut iter = self.variant_records()?;
-        while let Some(result) = iter.next_with(|fields, path, line| {
-            let position = fields[3]
-                .parse::<u64>()
-                .map_err(|err| PlinkIoError::MalformedRecord {
-                    path: path.display().to_string(),
-                    line,
-                    message: format!(
-                        "invalid position '{}' for variant {}: {err}",
-                        fields[3], fields[1]
-                    ),
-                })?;
-            visit(fields[0], position);
-            Ok(())
-        }) {
-            result?;
-        }
-        Ok(())
-    }
-
     pub fn into_block_source(self) -> PlinkVariantBlockSource {
         PlinkVariantBlockSource::new(
             self.bed,
@@ -2215,29 +2169,9 @@ pub struct PgenDataset {
 
 impl PgenDataset {
     pub fn open(path: &Path, genome_build: GenomeBuild) -> Result<Self, PlinkIoError> {
-        Self::open_reading(path, genome_build, false).map(|(dataset, _)| dataset)
-    }
-
-    /// The dataset, and when `pvar_rows` is set the loci of its virtual `.bim` rows,
-    /// read with the variant plan; otherwise no rows.
-    fn open_reading(
-        path: &Path,
-        genome_build: GenomeBuild,
-        pvar_rows: bool,
-    ) -> Result<(Self, Vec<PvarRowRun>), PlinkIoError> {
         let (pgen_path, pvar_path, psam_path) = normalize_pgen_paths(path);
-        let (virtual_plink, rows) = if pvar_rows {
-            open_virtual_plink19_and_pvar_rows_from_paths(
-                &pgen_path,
-                &pvar_path,
-                &psam_path,
-                genome_build,
-            )?
-        } else {
-            let plink =
-                open_virtual_plink19_from_paths(&pgen_path, &pvar_path, &psam_path, genome_build)?;
-            (plink, Vec::new())
-        };
+        let virtual_plink =
+            open_virtual_plink19_from_paths(&pgen_path, &pvar_path, &psam_path, genome_build)?;
 
         let mut fam_source = virtual_plink.fam_source();
         let samples = read_fam_records_from_source(&psam_path, &mut *fam_source)?;
@@ -2253,15 +2187,14 @@ impl PgenDataset {
         let bytes_per_variant = n_samples.div_ceil(4).max(1);
         let n_variants = virtual_plink.n_variants();
 
-        let dataset = Self {
+        Ok(Self {
             pgen_path,
             pvar_path,
             virtual_plink,
             samples,
             n_variants,
             bytes_per_variant,
-        };
-        Ok((dataset, rows))
+        })
     }
 
     pub fn samples(&self) -> &[SampleRecord] {
@@ -4118,9 +4051,6 @@ pub struct VcfLikeVariantBlockSource {
     /// Whether a one-allele call decodes on the diploid scale, as the homozygous
     /// call PLINK imports it as. Off by default, so dosages stay allele counts.
     haploid_calls_as_homozygous: bool,
-    /// Whether a record carrying GT decodes its calls, leaving DS and GP to the
-    /// records without GT. Off by default, so a dosage wins wherever it exists.
-    calls_over_dosages: bool,
     sample_names: Arc<Vec<String>>,
     n_samples: usize,
     variant_count: Arc<VariantCountTracker>,
@@ -4792,7 +4722,6 @@ impl VcfLikeVariantBlockSource {
             current_alt_alleles: Vec::new(),
             prefer_ds: false,
             haploid_calls_as_homozygous: false,
-            calls_over_dosages: false,
             sample_names,
             n_samples,
             variant_count,
@@ -5148,14 +5077,6 @@ impl VcfLikeVariantBlockSource {
         self.haploid_calls_as_homozygous = true;
     }
 
-    /// Decodes GT wherever a record carries it, and DS or GP only in records
-    /// without GT, refusing those on X, Y and MT. A sex check counts
-    /// heterozygous calls, and an imputed heterozygote's dosage is rarely exactly
-    /// 1.0; plink2's VCF import reads the calls, and refuses the same records.
-    pub fn read_calls_over_dosages(&mut self) {
-        self.calls_over_dosages = true;
-    }
-
     fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
         if matches!(self.selection_plan, SelectionPlan::ByKeys(_)) {
             return None;
@@ -5191,7 +5112,7 @@ impl VcfLikeVariantBlockSource {
             ));
         }
 
-        let decoded_calls = match self.format {
+        match self.format {
             Some(VariantFormat::Vcf) => decode_vcf_record(
                 &self.vcf_record,
                 alt_index,
@@ -5199,9 +5120,8 @@ impl VcfLikeVariantBlockSource {
                 self.n_samples,
                 self.prefer_ds,
                 self.haploid_calls_as_homozygous,
-                self.calls_over_dosages,
                 dest,
-            )?,
+            ),
             Some(VariantFormat::Bcf) => {
                 let header = self
                     .header
@@ -5215,56 +5135,13 @@ impl VcfLikeVariantBlockSource {
                     self.n_samples,
                     self.prefer_ds,
                     self.haploid_calls_as_homozygous,
-                    self.calls_over_dosages,
                     dest,
-                )?
+                )
             }
-            None => {
-                return Err(VariantIoError::Decode(
-                    "variant stream format unknown".to_string(),
-                ));
-            }
-        };
-        if self.calls_over_dosages && !decoded_calls {
-            self.refuse_dosages_of_unknown_scale()?;
+            None => Err(VariantIoError::Decode(
+                "variant stream format unknown".to_string(),
+            )),
         }
-        Ok(())
-    }
-
-    /// Refuses a record decoded from its dosages alone on X, Y or MT, where a
-    /// male's call has one allele: nothing in the record says whether a dosage
-    /// is on the 0..1 or the 0..2 scale, so a caller counting calls cannot read
-    /// it. plink2 refuses to import such a record too.
-    fn refuse_dosages_of_unknown_scale(&self) -> Result<(), VariantIoError> {
-        let chromosome = match self.format {
-            Some(VariantFormat::Bcf) => {
-                let header = self
-                    .header
-                    .as_ref()
-                    .ok_or_else(|| VariantIoError::Decode("BCF header missing".to_string()))?;
-                self.bcf_record
-                    .reference_sequence_name(header.string_maps())
-                    .map_err(|err| {
-                        VariantIoError::Decode(format!(
-                            "failed to read BCF reference sequence: {err}"
-                        ))
-                    })?
-            }
-            _ => self.vcf_record.reference_sequence_name(),
-        };
-        let label = match chromosome.get(..3) {
-            Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &chromosome[3..],
-            _ => chromosome,
-        };
-        if ["X", "Y", "M", "MT", "23", "24", "26"]
-            .iter()
-            .any(|name| label.eq_ignore_ascii_case(name))
-        {
-            return Err(VariantIoError::Decode(format!(
-                "a record on {chromosome} carries dosages without GT, and they do not say whether a call is on the 0..1 or the 0..2 scale; add GT to the file"
-            )));
-        }
-        Ok(())
     }
 
     fn load_current_alt_alleles(&mut self) -> Result<(), VariantIoError> {
@@ -5837,12 +5714,6 @@ fn create_variant_reader_for_file(
     Ok((reader, compression, format, metrics))
 }
 
-/// The header of one variant file, read as the record reader reads it.
-pub(crate) fn read_variant_part_header(part: &Path) -> Result<vcf::Header, VariantIoError> {
-    let (mut reader, _, _, _) = create_variant_reader_for_file(part)?;
-    reader.read_header(part).map_err(VariantIoError::Io)
-}
-
 fn print_variant_diagnostics(
     path: &Path,
     compression: Option<VariantCompression>,
@@ -6075,8 +5946,7 @@ fn expected_dosage_from_gp_values(
     Ok(dosage)
 }
 
-/// Decodes one ALT's dosages into `dest`, returning false when the record has
-/// dosages but no GT.
+/// Decodes one ALT's dosages into `dest`.
 fn decode_vcf_record(
     record: &VcfRecord,
     alt_index: usize,
@@ -6084,14 +5954,13 @@ fn decode_vcf_record(
     n_samples: usize,
     prefer_ds: bool,
     haploid_calls_as_homozygous: bool,
-    calls_over_dosages: bool,
     dest: &mut [f64],
-) -> Result<bool, VariantIoError> {
+) -> Result<(), VariantIoError> {
     dest[..n_samples].fill(f64::NAN);
 
     let samples = record.samples();
     if samples.is_empty() {
-        return Ok(true);
+        return Ok(());
     }
 
     let mut ds_index = None;
@@ -6109,10 +5978,6 @@ fn decode_vcf_record(
         if gt_index.is_none() && key == key::GENOTYPE {
             gt_index = Some(idx);
         }
-    }
-    if calls_over_dosages && gt_index.is_some() {
-        ds_index = None;
-        gp_index = None;
     }
 
     let dosage_format_present = prefer_ds && (ds_index.is_some() || gp_index.is_some());
@@ -6174,7 +6039,7 @@ fn decode_vcf_record(
         }
     }
 
-    Ok(gt_idx.is_some())
+    Ok(())
 }
 
 /// [`decode_vcf_record`] for a BCF record.
@@ -6186,9 +6051,8 @@ fn decode_bcf_record(
     n_samples: usize,
     prefer_ds: bool,
     haploid_calls_as_homozygous: bool,
-    calls_over_dosages: bool,
     dest: &mut [f64],
-) -> Result<bool, VariantIoError> {
+) -> Result<(), VariantIoError> {
     dest[..n_samples].fill(f64::NAN);
 
     let samples = record
@@ -6196,7 +6060,7 @@ fn decode_bcf_record(
         .map_err(|err| VariantIoError::Decode(format!("failed to access BCF samples: {err}")))?;
 
     if samples.format_count() == 0 {
-        return Ok(true);
+        return Ok(());
     }
 
     // GT is read from the sample block's own bytes: noodles decodes only 8-bit
@@ -6231,10 +6095,6 @@ fn decode_bcf_record(
             "BCF record is missing GT, DS, or GP FORMAT fields".to_string(),
         ));
     }
-    if calls_over_dosages && gt_series.is_some() {
-        ds_series = None;
-        gp_series = None;
-    }
     if let Some(series) = &gt_series {
         decode_bcf_genotype_series(series, alt_index, dest)?;
     }
@@ -6259,7 +6119,7 @@ fn decode_bcf_record(
         }
     }
 
-    Ok(gt_series.is_some())
+    Ok(())
 }
 
 fn decode_bcf_numeric_series(

@@ -6,8 +6,8 @@
 //! positional reads on the pool, from a remote one with a request for each stretch of them.
 
 use super::fetched::Fetched;
-use super::rows::{Row, Rows, Table, agree, failed, for_each_text, next_batch, of_file};
-use super::{Build, CallSource, Calls, Positions, Sample, SiteBatch, Unit};
+use super::rows::{Keep, Row, Rows, Table, agree, failed, for_each_text, next_batch, of_file};
+use super::{Build, CallSource, Calls, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::files::ByteRangeSource;
 use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;
@@ -75,12 +75,12 @@ impl BedCalls {
         })
     }
 
-    /// The rows at `wanted` positions of every fileset, whose `.bed` must hold a row for every
+    /// The rows to `keep` of every fileset, whose `.bed` must hold a row for every
     /// line of its `.bim` and nothing more.
-    fn rows(&self, wanted: Option<&Positions>) -> Result<Rows, PipelineError> {
+    fn rows(&self, keep: Keep<'_>) -> Result<Rows, PipelineError> {
         let mut found = Rows::default();
         for (number, fileset) in self.filesets.iter().enumerate() {
-            let (variants, _) = found.read(&fileset.bim, Table::Bim, number as u32, wanted)?;
+            let (variants, _) = found.read(&fileset.bim, Table::Bim, number as u32, keep)?;
             let expected = MAGIC.len() as u64 + u64::from(variants) * self.stride as u64;
             if fileset.bed.len != expected {
                 let message = format!(
@@ -165,13 +165,17 @@ impl CallSource for BedCalls {
         Unit::Decimal(0)
     }
 
+    fn loci(&mut self) -> Result<Vec<Locus>, PipelineError> {
+        Ok(self.rows(Keep::Loci)?.loci)
+    }
+
     fn for_each_batch(
         &mut self,
         wanted: Option<&Positions>,
         budget: usize,
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
-        let found = self.rows(wanted)?;
+        let found = self.rows(wanted.into())?;
         let mut calls = Vec::new();
         let mut rest = &found.rows[..];
         while !rest.is_empty() {

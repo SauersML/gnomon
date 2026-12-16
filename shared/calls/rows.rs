@@ -1,6 +1,6 @@
 //! The variants of filesets, from their `.bim` or `.pvar` files, in genome order.
 
-use super::{Alleles, Calls, Chrom, Positions, Sample, SiteBatch};
+use super::{Alleles, Calls, Chrom, Locus, Positions, Sample, SiteBatch};
 use crate::adapt_plink2::{PvarFields, PvarLayout, PvarLine, alt_alleles};
 use crate::pipeline_error::PipelineError;
 use crate::reader::BLOCKS_PER_WORKER;
@@ -77,6 +77,32 @@ pub(super) struct Rows {
     chroms: Vec<Chrom>,
     pub(super) rows: Vec<Row>,
     alleles: String,
+    /// The loci of a pass that keeps [`Keep::Loci`].
+    pub(super) loci: Vec<Locus>,
+}
+
+/// What a pass over a table keeps of its rows.
+#[derive(Clone, Copy)]
+pub(super) enum Keep<'w> {
+    All,
+    /// Those at these positions.
+    At(&'w Positions),
+    /// Where each one that has a second allele lies, and nothing else.
+    Loci,
+}
+
+impl<'w> From<Option<&'w Positions>> for Keep<'w> {
+    fn from(wanted: Option<&'w Positions>) -> Self {
+        wanted.map_or(Self::All, Self::At)
+    }
+}
+
+/// Adds `positions` on `chrom` to the runs of `loci`.
+pub(super) fn extend(loci: &mut Vec<Locus>, chrom: &Chrom, positions: &[u32]) {
+    match loci.last_mut() {
+        Some((last, held)) if last == chrom => held.extend_from_slice(positions),
+        _ => loci.push((chrom.clone(), positions.to_vec())),
+    }
 }
 
 /// The two files that list a fileset's variants.
@@ -172,6 +198,7 @@ struct Part {
     /// Its wanted rows, numbered from its first record, with their alleles in `alleles`.
     rows: Vec<Row>,
     alleles: String,
+    loci: Vec<Locus>,
     lines: usize,
     records: u32,
     /// The ALTs of each record of a `.pvar`.
@@ -181,7 +208,7 @@ struct Part {
 }
 
 impl Part {
-    fn read(text: &[u8], table: Table, wanted: Option<&Positions>) -> Self {
+    fn read(text: &[u8], table: Table, keep: Keep<'_>) -> Self {
         let mut part = Self::default();
         // Neighbouring rows are mostly of one chromosome, spelled one way.
         let mut label = String::new();
@@ -214,7 +241,9 @@ impl Part {
             };
             if part.chroms.is_empty() || listed.chrom != label {
                 let named = Chrom::parse(listed.chrom);
-                positions = wanted.map_or(&[][..], |wanted| wanted.on(&named));
+                if let Keep::At(wanted) = keep {
+                    positions = wanted.on(&named);
+                }
                 let held = part.chroms.iter().position(|held| *held == named);
                 number = held.unwrap_or_else(|| {
                     part.chroms.push(named);
@@ -223,8 +252,18 @@ impl Part {
                 label.clear();
                 label.push_str(listed.chrom);
             }
-            if wanted.is_some() && positions.binary_search(&pos).is_err() {
-                continue;
+            match keep {
+                Keep::At(_) if positions.binary_search(&pos).is_err() => continue,
+                Keep::Loci => {
+                    let rows = part.alts.last().map_or(1, |&alts| usize::from(alts));
+                    let chrom = &part.chroms[number as usize];
+                    match part.loci.last_mut() {
+                        Some((last, held)) if last == chrom => held.extend(std::iter::repeat_n(pos, rows)),
+                        _ => part.loci.push((chrom.clone(), vec![pos; rows])),
+                    }
+                    continue;
+                }
+                Keep::All | Keep::At(_) => {}
             }
             if of_pvar {
                 for (index, alt) in alt_alleles(listed.second).enumerate() {
@@ -260,7 +299,7 @@ impl Rows {
         path: &Path,
         mut table: Table,
         fileset: u32,
-        wanted: Option<&Positions>,
+        keep: Keep<'_>,
     ) -> Result<(u32, Vec<u16>), PipelineError> {
         let mut lines = 0usize;
         let mut records = 0u32;
@@ -270,11 +309,14 @@ impl Rows {
             let ranges = parts(Layout::Vcf, text, rayon::current_num_threads().max(1) * 4);
             let found: Vec<Part> = ranges
                 .into_par_iter()
-                .map(|range| Part::read(&text[range], table, wanted))
+                .map(|range| Part::read(&text[range], table, keep))
                 .collect();
             for part in found {
                 if let Some((line, problem)) = part.bad {
                     return Err(failed(path, format!("line {}: {problem}", lines + line)));
+                }
+                for (chrom, positions) in &part.loci {
+                    extend(&mut self.loci, chrom, positions);
                 }
                 let numbers: Vec<u32> = part.chroms.into_iter().map(|chrom| self.number(chrom)).collect();
                 let start = self.alleles.len();
