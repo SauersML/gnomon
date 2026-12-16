@@ -436,7 +436,7 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
     let args = [&["all", "w.tsv", "genome.txt"][..], &convert].concat();
     assert_success(&gnomon(&dir, &args, None));
     for (named, under_prefix) in [
-        ("genome.gnomon_cache/genotypes_w.sscore", "all/x.sscore"),
+        ("genome_w.sscore", "all/x.sscore"),
         ("genome.sex.tsv", "all/x.sex.tsv"),
         ("genome.projection_scores.bin", "all/x.projection_scores.bin"),
     ] {

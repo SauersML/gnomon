@@ -11,6 +11,7 @@
 | `train` accepted `--survival-*` options for any model | Refused unless the model is a survival model |
 | `train` and `infer` wrote to fixed names | The same names, or `PREFIX.model.json` and `PREFIX.predictions.tsv` with `--out` |
 | `all` had no `--inferred-sex` | It has |
+| `score genome.txt` without `--out` wrote `genome.gnomon_cache/genotypes_<SCORES>.sscore`, and so did a VCF or BCF with `--panel` | `genome_<SCORES>.sscore`, beside the input |
 | Hidden `--max-iterations`, `--convergence-tolerance`, `--reml-*` | Gone |
 | Cargo targets `gnomon-score`, `gnomon-map`, `gnomon-terms`, `gnomon-calibrate` | Only `gnomon`. Releases still publish it under those names |
 

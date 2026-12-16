@@ -400,19 +400,6 @@ fn conversion_cache_dir(input_path: &Path, cache_root: Option<&Path>) -> PathBuf
     root.join(format!("{}.{key}.gnomon_cache", cache_stem(input_path)))
 }
 
-/// The prefix a default run names its results after when `input_path` needs conversion:
-/// `{parent}/{stem}.gnomon_cache/genotypes`, where those results have always landed. It
-/// is not the converted fileset, which sits in a generation directory below it. `None`
-/// for PLINK inputs, which name results after their own prefix.
-pub fn default_output_prefix(input_path: &Path) -> Option<PathBuf> {
-    match detect_input_format(input_path)? {
-        InputFormat::Plink => None,
-        InputFormat::Vcf | InputFormat::Bcf | InputFormat::Dtc => {
-            Some(get_cache_dir(input_path).join("genotypes"))
-        }
-    }
-}
-
 /// File recording the conversion parameters a cache was produced under.
 const CACHE_PARAMS_FILE: &str = "conversion_params.txt";
 
@@ -1477,15 +1464,6 @@ mod tests {
             conversion_cache_dir(&a, None),
             dir.path().join("a").join("sample.gnomon_cache")
         );
-    }
-
-    #[test]
-    fn converted_inputs_name_default_results_after_their_cache_directory() {
-        assert_eq!(
-            default_output_prefix(Path::new("/data/sample.bcf")),
-            Some(PathBuf::from("/data/sample.gnomon_cache/genotypes"))
-        );
-        assert_eq!(default_output_prefix(Path::new("/data/arrays.bed")), None);
     }
 
     fn staging_dir(cache_dir: &Path, name: &str) -> PathBuf {

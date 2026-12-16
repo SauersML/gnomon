@@ -194,29 +194,54 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         );
     }
 
+    if use_native_vcf && blocks.is_some() {
+        return Err(format!(
+            "--blocks scores PLINK and PGEN filesets, and VCF/BCF through --panel; convert '{}' to PLINK first (plink2 --vcf ... --make-bed).",
+            args.genotypes.display()
+        )
+        .into());
+    }
+
+    // A PLINK input names the results after its first fileset, and any other after its file.
+    let filesets = match input_format {
+        InputFormat::Plink => Some(resolve_filesets(&args.genotypes)?),
+        InputFormat::Vcf | InputFormat::Bcf | InputFormat::Dtc => None,
+    };
+    // A remote fileset is refused when it is opened.
+    if args.build.is_none()
+        && filesets.iter().flatten().any(|prefix| {
+            !fileset_member(prefix, "bed").is_file() && fileset_member(prefix, "pgen").is_file()
+        })
+    {
+        return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
+    }
+    let named_after = match &filesets {
+        Some(filesets) => filesets[0].clone(),
+        None => without_format_extension(&args.genotypes),
+    };
+    let output_path = match args.out.as_deref() {
+        Some(prefix) => gnomon::output::prefixed_path(prefix, "sscore"),
+        None => default_output_path(&named_after, &out_suffix),
+    };
+    ensure_output_absent(&output_path)?;
+    let sidecar_path = blocks
+        .as_ref()
+        .map(|_| blocks_sidecar_path(&output_path));
+    if let Some(sidecar) = sidecar_path.as_deref() {
+        ensure_output_absent(sidecar)?;
+    }
+
+    let (resolved_score_files, score_regions_map) = resolve_score_files(
+        &args.score,
+        &score_arg_str,
+        args.out.as_deref().unwrap_or(&named_after),
+    )?;
+    if resolved_score_files.is_empty() {
+        return Err("No score files were found or resolved.".into());
+    }
+    let score_regions_ref = (!score_regions_map.is_empty()).then_some(&score_regions_map);
+
     if use_native_vcf {
-        if blocks.is_some() {
-            return Err(format!(
-                "--blocks scores PLINK and PGEN filesets, and VCF/BCF through --panel; convert '{}' to PLINK first (plink2 --vcf ... --make-bed).",
-                args.genotypes.display()
-            )
-            .into());
-        }
-        let output_path = match args.out.as_deref() {
-            Some(prefix) => gnomon::output::prefixed_path(prefix, "sscore"),
-            None => score_output_path(&args.genotypes, Some(&out_suffix)),
-        };
-        ensure_output_absent(&output_path)?;
-        let (resolved_score_files, score_regions_map) = resolve_score_files(
-            &args.score,
-            &score_arg_str,
-            args.out.as_deref().unwrap_or(&args.genotypes),
-        )?;
-
-        if resolved_score_files.is_empty() {
-            return Err("No score files were found or resolved.".into());
-        }
-
         eprintln!("> Using native noodles streaming scorer for VCF/BCF input.");
         eprintln!(
             "> Normalizing and preparing {} score file(s)...",
@@ -228,11 +253,7 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
             &args.genotypes,
             &native_score_files,
             args.inputs.keep.as_deref(),
-            if score_regions_map.is_empty() {
-                None
-            } else {
-                Some(&score_regions_map)
-            },
+            score_regions_ref,
             args.unmatched_report.as_deref(),
         )?;
         eprintln!(
@@ -243,11 +264,6 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
             native_result.score_names.len()
         );
 
-        let score_regions_ref = if score_regions_map.is_empty() {
-            None
-        } else {
-            Some(&score_regions_map)
-        };
         finalize_and_write_native_output(
             &output_path,
             &native_result,
@@ -262,70 +278,19 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         return Ok(output_path);
     }
 
-    // --- Genotype Format Conversion (if needed) ---
-    // PLINK inputs continue directly; DTC inputs, and VCF/BCF inputs with --panel,
-    // use the conversion path.
-    // A converted input without --out keeps its conversion and its results in a
-    // cache directory beside the input, so refuse before converting when that
-    // location is not writable.
-    if args.out.is_none()
-        && let Some(naming_prefix) = genotype_convert::default_output_prefix(&args.genotypes)
-    {
-        gnomon::output::ensure_output_writable(&fileset_output_path(
-            &naming_prefix,
-            Some(&out_suffix),
-        ))?;
-    }
-    // Under --out the conversion cache joins the score-file caches under PREFIX's
-    // directory, so nothing is written beside the genotypes.
-    let effective_input_path = genotype_convert::ensure_plink_format(
-        &args.genotypes,
-        args.inputs.reference.as_deref(),
-        args.build,
-        args.inputs.panel.as_deref(),
-        args.inputs.inferred_sex,
-        args.out.as_deref().and(cache_dir.as_deref()),
-    )?;
-
-    let fileset_prefixes = resolve_filesets(&effective_input_path)?;
-    // Said before a score is downloaded. A remote fileset is refused when it is opened.
-    if args.build.is_none()
-        && fileset_prefixes.iter().any(|prefix| {
-            !fileset_member(prefix, "bed").is_file() && fileset_member(prefix, "pgen").is_file()
-        })
-    {
-        return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
-    }
-    // A converted input's default results and downloads keep their place in its cache
-    // directory, outside the generation directories that later conversions replace.
-    let naming_prefix = genotype_convert::default_output_prefix(&args.genotypes)
-        .unwrap_or_else(|| fileset_prefixes[0].clone());
-    let output_path = match args.out.as_deref() {
-        Some(prefix) => gnomon::output::prefixed_path(prefix, "sscore"),
-        None => fileset_output_path(&naming_prefix, Some(&out_suffix)),
-    };
-    ensure_output_absent(&output_path)?;
-    let sidecar_path = blocks
-        .as_ref()
-        .map(|_| blocks_sidecar_path(&output_path));
-    if let Some(sidecar) = sidecar_path.as_deref() {
-        ensure_output_absent(sidecar)?;
-    }
-
-    let (resolved_score_files, score_regions_map) = resolve_score_files(
-        &args.score,
-        &score_arg_str,
-        args.out.as_deref().unwrap_or(&naming_prefix),
-    )?;
-
-    if resolved_score_files.is_empty() {
-        return Err("No score files were found or resolved.".into());
-    }
-
-    let score_regions_ref = if score_regions_map.is_empty() {
-        None
-    } else {
-        Some(&score_regions_map)
+    // DTC inputs, and VCF/BCF inputs with --panel, are converted to PLINK. Under --out the
+    // conversion cache joins the score-file caches under PREFIX's directory, so nothing is
+    // written beside the genotypes.
+    let fileset_prefixes = match filesets {
+        Some(filesets) => filesets,
+        None => resolve_filesets(&genotype_convert::ensure_plink_format(
+            &args.genotypes,
+            args.inputs.reference.as_deref(),
+            args.build,
+            args.inputs.panel.as_deref(),
+            args.inputs.inferred_sex,
+            args.out.as_deref().and(cache_dir.as_deref()),
+        )?)?,
     };
 
     let prep_result = run_preparation_phase(
@@ -404,8 +369,6 @@ fn ensure_output_absent(output_path: &Path) -> Result<(), Box<dyn Error + Send +
     Ok(())
 }
 
-/// Remote inputs have no local parent directory; their outputs and caches live
-/// in the working directory.
 /// Whether anything exists at a genotype path: a file or directory, a PLINK or
 /// PGEN fileset with this prefix, or a remote location, which only its reader
 /// can check.
@@ -426,47 +389,34 @@ fn is_remote_prefix(path: &Path) -> bool {
     raw.starts_with("gs://") || raw.starts_with("http://") || raw.starts_with("https://")
 }
 
-fn score_output_path(output_prefix: &Path, name_suffix: Option<&str>) -> PathBuf {
-    let (output_dir, mut out_stem) = if is_remote_prefix(output_prefix) {
-        let stem = output_prefix
-            .file_name()
-            .map_or_else(|| OsString::from("gnomon_results"), OsString::from);
-        (Path::new(".").to_path_buf(), stem)
-    } else {
-        let parent = output_prefix.parent();
-        let dir = match parent {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => Path::new(".").to_path_buf(),
-        };
-        let stem = score_output_stem(output_prefix);
-        (dir, stem)
-    };
-
-    if let Some(suffix) = name_suffix {
-        out_stem.push("_");
-        out_stem.push(suffix);
-    }
-    let mut out_filename = out_stem;
-    out_filename.push(".sscore");
-    output_dir.join(out_filename)
+/// The directory of `path`, or the working directory when `path` is remote.
+fn local_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty() && !is_remote_prefix(path))
+        .unwrap_or_else(|| Path::new("."))
 }
 
-fn score_output_stem(path: &Path) -> OsString {
-    const COMPOUND_SUFFIXES: &[&str] = &[".vcf.bgz", ".vcf.gz", ".bcf.bgz", ".bcf.gz"];
-    const SIMPLE_SUFFIXES: &[&str] = &[".bed", ".vcf", ".bcf"];
+/// `<genotypes>_<scores>.sscore`, where a run without `--out` writes. The name is used
+/// whole, because a fileset prefix may have dots of its own.
+fn default_output_path(genotypes: &Path, scores: &str) -> PathBuf {
+    let mut name = genotypes
+        .file_name()
+        .map_or_else(|| OsString::from("gnomon_results"), OsString::from);
+    name.push(format!("_{scores}.sscore"));
+    local_dir(genotypes).join(name)
+}
 
-    let Some(file_name) = path.file_name() else {
-        return OsString::from("gnomon_results");
-    };
-    let file_name = file_name.to_string_lossy();
-    let lower = file_name.to_ascii_lowercase();
-    for suffix in COMPOUND_SUFFIXES.iter().chain(SIMPLE_SUFFIXES.iter()) {
-        if lower.ends_with(suffix) && file_name.len() > suffix.len() {
-            return OsString::from(&file_name[..file_name.len() - suffix.len()]);
-        }
-    }
-
-    file_name.as_ref().into()
+/// The path of a VCF, BCF or consumer file without the extension of its format.
+fn without_format_extension(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let lower = name.to_ascii_lowercase();
+    [".vcf.gz", ".vcf", ".bcf", ".txt", ".csv"]
+        .iter()
+        .find(|extension| lower.ends_with(**extension) && lower.len() > extension.len())
+        .map_or_else(
+            || path.to_path_buf(),
+            |extension| path.with_file_name(&name[..name.len() - extension.len()]),
+        )
 }
 
 fn resolve_score_files(
@@ -475,13 +425,7 @@ fn resolve_score_files(
     cache_anchor: &Path,
 ) -> Result<(Vec<PathBuf>, HashMap<String, GenomicRegion>), Box<dyn Error + Send + Sync>> {
     if !score_arg.exists() && score_arg_str.contains("PGS") {
-        let parent_local = is_remote_prefix(cache_anchor)
-            .then(|| Path::new(".").to_path_buf())
-            .unwrap_or_else(|| match cache_anchor.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-                _ => Path::new(".").to_path_buf(),
-            });
-        let scores_cache_dir = parent_local.join("gnomon_score_cache");
+        let scores_cache_dir = cache_dir_beside(cache_anchor);
         let resolved = download::resolve_and_download_scores(score_arg_str, &scores_cache_dir)?;
         return Ok((resolved.paths, resolved.regions));
     }
@@ -616,10 +560,9 @@ fn read_score_names_from_cached_file(
     Err(format!("Empty cached file '{}'", path.display()).into())
 }
 
-/// Where a run with `--out prefix` keeps its caches.
+/// Where a run whose files are named after `prefix` keeps its caches.
 pub fn cache_dir_beside(prefix: &Path) -> PathBuf {
-    let dir = prefix.parent().filter(|dir| !dir.as_os_str().is_empty());
-    dir.unwrap_or_else(|| Path::new(".")).join("gnomon_score_cache")
+    local_dir(prefix).join("gnomon_score_cache")
 }
 
 /// Where normalized and sorted score-file caches go. `None` keeps each beside its
@@ -1073,38 +1016,6 @@ fn finalize_and_write_native_output(
 
     eprintln!("> Final output written in {:.2?}", output_start.elapsed());
     Ok(())
-}
-
-/// Default `.sscore` path for PLINK filesets: `<prefix>_<suffix>.sscore` beside
-/// the first fileset, or in the working directory when it is remote. Unlike
-/// [`score_output_path`], the fileset name is used whole.
-fn fileset_output_path(fileset_prefix: &Path, name_suffix: Option<&str>) -> PathBuf {
-    let (output_dir, mut out_stem) = if is_remote_prefix(fileset_prefix) {
-        let stem = fileset_prefix
-            .file_name()
-            .map_or_else(|| OsString::from("gnomon_results"), OsString::from);
-        (Path::new(".").to_path_buf(), stem)
-    } else {
-        let parent = fileset_prefix.parent();
-        // Handle both None and empty parent (Path::new("arrays").parent() == Some(""))
-        let dir = match parent {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => Path::new(".").to_path_buf(),
-        };
-        let stem = fileset_prefix
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new("gnomon_results"))
-            .to_os_string();
-        (dir, stem)
-    };
-
-    if let Some(suffix) = name_suffix {
-        out_stem.push("_");
-        out_stem.push(suffix);
-    }
-    let mut out_filename = out_stem;
-    out_filename.push(".sscore");
-    output_dir.join(out_filename)
 }
 
 /// **Helper:** Handles the final file writing.
@@ -1820,6 +1731,22 @@ fn format_score_rows<V: ScoreValues>(
 mod output_tests {
     use super::{F64Sums, write_score_rows, write_scores_to_file};
     use std::fs;
+
+    #[test]
+    fn default_results_are_named_after_the_input_beside_it() {
+        for (genotypes, expected) in [
+            ("/data/person.vcf.gz", "/data/person_w.sscore"),
+            ("/data/person.chr1.BCF", "/data/person.chr1_w.sscore"),
+            ("genome.txt", "./genome_w.sscore"),
+            ("gs://bucket/person.vcf", "./person_w.sscore"),
+            ("/data/.vcf", "/data/.vcf_w.sscore"),
+            ("/data/arrays.chr22", "/data/arrays.chr22_w.sscore"),
+        ] {
+            let named_after = super::without_format_extension(genotypes.as_ref());
+            let path = super::default_output_path(&named_after, "w");
+            assert_eq!(path.to_str(), Some(expected));
+        }
+    }
 
     /// A directory scored once holds each file's `<stem>.sorted.gnomon.tsv`
     /// beside it. Scoring it again must see the same score files as the first
