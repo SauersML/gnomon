@@ -1,4 +1,7 @@
-//! The per-row account of the score rows that add no variant to their score (#2383).
+//! The account of a score's rows the genotypes hold and of those they do not (#2383).
+//!
+//! Every run writes a [`Coverage`]: for each score, how many of its rows matched, how many did not,
+//! and the share of its absolute weight these hold.
 //!
 //! `--unmatched-report PATH` writes a line for each weight of a score row that adds no variant to
 //! its score: the score, the row's variant and alleles as its normalized score file writes them,
@@ -10,9 +13,10 @@
 //!
 //! Why a row adds no variant:
 //! - `no_variant_at_position`: the genotypes hold no variant at its position.
+//! - `in_reference_block`: a gVCF's block covers its position, without the base the reference holds.
 //! - `no_allele_pair`: they hold variants there, but none carries the row's alleles.
-//! - `several_alleles`: the row names no single other allele, and its effect allele is more than
-//!   one allele of the site.
+//! - `several_alleles`: the row's alleles are more than one allele of the site, or a `.bim`, which
+//!   writes no REF, leaves open which: an insertion and a deletion of the same bases, say.
 //! - `outside_region`: its score is restricted to a region the row lies outside.
 //! - `no_other_allele`: its other allele is N, which pairs with no variant.
 //! - `same_variant`: another row of the score names the variant this row names. A variant counts
@@ -22,15 +26,101 @@
 //! A row the normalization drops before scoring, one without a position, on an unsupported
 //! contig or malformed, is named with its line in the normalization's warning instead.
 
-use crate::score::site::{RowMatch, names_no_single_other_allele, trimmed};
+use crate::score::site::{RowMatch, trimmed};
+use crate::score::types::chromosome_label;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
+
+/// Rows of a score, and the sum of their absolute weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rows {
+    pub count: u64,
+    pub weight: f64,
+}
+
+impl Rows {
+    pub(crate) fn add(&mut self, weight: f64) {
+        self.count += 1;
+        self.weight += weight.abs();
+    }
+}
+
+/// For each score, all its rows and those naming an allele the genotypes hold. A row outside the
+/// score's region is in neither.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Coverage {
+    pub all: Vec<Rows>,
+    pub matched: Vec<Rows>,
+}
+
+impl Coverage {
+    /// How many scores a run prints the account of; its file holds them all.
+    const PRINTED: usize = 5;
+
+    pub(crate) fn new(scores: usize) -> Self {
+        Self {
+            all: vec![Rows::default(); scores],
+            matched: vec![Rows::default(); scores],
+        }
+    }
+
+    /// The share of `score`'s absolute weight that its unmatched rows hold. The two sums round
+    /// apart, so the counts say when it is nothing or all.
+    fn unmatched_share(&self, score: usize) -> f64 {
+        let (all, matched) = (self.all[score], self.matched[score]);
+        if matched.count == all.count {
+            0.0
+        } else if matched.count == 0 {
+            1.0
+        } else if all.weight == 0.0 {
+            0.0
+        } else {
+            (1.0 - matched.weight / all.weight).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Writes the account of the scores `names` to `path`, and prints that of the scores that
+    /// lose the largest shares.
+    pub fn report<'n>(&self, path: &Path, names: impl Iterator<Item = &'n String>) -> io::Result<()> {
+        let mut scores: Vec<(&String, u64, u64, f64)> = names
+            .enumerate()
+            .map(|(score, name)| {
+                let matched = self.matched[score].count;
+                (name, matched, self.all[score].count - matched, self.unmatched_share(score))
+            })
+            .collect();
+        crate::output::write_atomically(path, |writer| {
+            writeln!(writer, "#score\trows_matched\trows_unmatched\tunmatched_weight_share")?;
+            for (name, matched, unmatched, share) in &scores {
+                writeln!(writer, "{name}\t{matched}\t{unmatched}\t{share:.6}")?;
+            }
+            Ok(())
+        })?;
+        scores.sort_by(|a, b| b.3.total_cmp(&a.3));
+        for (name, matched, unmatched, share) in scores.iter().take(Self::PRINTED) {
+            eprintln!(
+                "> Score '{name}': the genotypes hold {matched} of its {} rows; the other {unmatched} have {:.1}% of its absolute weight.",
+                matched + unmatched,
+                share * 100.0
+            );
+        }
+        let low = scores.iter().filter(|(_, matched, unmatched, _)| matched < unmatched).count();
+        if low > 0 {
+            eprintln!(
+                "> Warning: the genotypes hold less than half of the rows of {low} score(s). Do not compare these with the same scores of other genotypes."
+            );
+        }
+        eprintln!("> Matched and unmatched rows of {} score(s) written to {}", scores.len(), path.display());
+        Ok(())
+    }
+}
 
 /// Why a weight of a score row adds no variant to its score.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Unmatched {
     NoVariant,
+    InReferenceBlock,
     NoAllelePair,
     SeveralAlleles,
     OutsideRegion,
@@ -42,6 +132,7 @@ impl Unmatched {
     fn label(self) -> &'static str {
         match self {
             Self::NoVariant => "no_variant_at_position",
+            Self::InReferenceBlock => "in_reference_block",
             Self::NoAllelePair => "no_allele_pair",
             Self::SeveralAlleles => "several_alleles",
             Self::OutsideRegion => "outside_region",
@@ -50,17 +141,12 @@ impl Unmatched {
         }
     }
 
-    /// Why a row naming `other_allele` that meets its site as `decision` is not scored, or `None`
-    /// when it is scored or refused: a row two variants carry, or whose dose depends on how the site
-    /// is read, is not in the report, since the run refuses it. A row naming no single other allele whose effect allele the
-    /// site's readings make different alleles is dropped as one that is several alleles is.
-    pub(crate) fn of(decision: RowMatch, other_allele: &str) -> Option<Self> {
+    /// Why a row that meets its site as `decision` is not scored, if it is not.
+    pub(crate) fn of(decision: RowMatch) -> Option<Self> {
         match decision {
             RowMatch::NoVariant => Some(Self::NoAllelePair),
-            RowMatch::Several(..) | RowMatch::Unread(_) if names_no_single_other_allele(other_allele) => {
-                Some(Self::SeveralAlleles)
-            }
-            RowMatch::Several(..) | RowMatch::Unread(_) | RowMatch::Scores(_) => None,
+            RowMatch::Several => Some(Self::SeveralAlleles),
+            RowMatch::Scores(_) => None,
         }
     }
 }
@@ -186,17 +272,6 @@ impl UnmatchedRows {
     }
 }
 
-/// The chromosome's label as the report writes it.
-fn chromosome_label(code: u8) -> String {
-    match code {
-        23 => "X".to_string(),
-        24 => "Y".to_string(),
-        25 => "XY".to_string(),
-        26 => "MT".to_string(),
-        n => n.to_string(),
-    }
-}
-
 /// Writes the report of `lines` to `path`, in the order they come. A path sorts its lines by their
 /// [`Line`] first, by score name, position, alleles and reason, so every path writes one file for
 /// one set of rows.
@@ -230,6 +305,28 @@ mod tests {
     use crate::score::site::Site;
 
     #[test]
+    fn a_score_that_loses_no_row_or_every_row_loses_no_weight_or_all_of_it() {
+        let rows = |weights: &[f64]| {
+            let mut rows = Rows::default();
+            weights.iter().for_each(|&weight| rows.add(weight));
+            rows
+        };
+        let share = |all: &[f64], matched: &[f64]| {
+            Coverage {
+                all: vec![rows(all)],
+                matched: vec![rows(matched)],
+            }
+            .unmatched_share(0)
+        };
+        // These three weights sum to another f64 in the other order.
+        assert_eq!(share(&[0.1, 0.2, 0.3], &[0.3, 0.2, 0.1]), 0.0);
+        assert_eq!(share(&[0.1, 0.2, 0.3], &[]), 1.0);
+        assert_eq!(share(&[0.0, 0.0], &[0.0]), 0.0);
+        assert_eq!(share(&[-3.0, 1.0], &[1.0]), 0.75);
+        assert_eq!(share(&[], &[]), 0.0);
+    }
+
+    #[test]
     fn a_joined_record_its_split_records_and_a_bim_row_see_the_same_alleles() {
         let joined = alleles_seen([("CA", "CAA"), ("CA", "C")].into_iter());
         let split = alleles_seen([("C", "CA"), ("CA", "C")].into_iter());
@@ -261,12 +358,12 @@ mod tests {
     fn a_row_at_a_site_is_unscored_only_when_no_allele_or_several_alleles_carry_it() {
         let rows = [(0, "A", "G"), (1, "A", "T")];
         let site = Site::new(&rows, true);
-        assert_eq!(Unmatched::of(site.match_row("G", "A"), "A"), None);
-        assert_eq!(Unmatched::of(site.match_row("A", "T"), "T"), None);
-        assert_eq!(Unmatched::of(site.match_row("C", "A"), "A"), Some(Unmatched::NoAllelePair));
-        assert_eq!(Unmatched::of(site.match_row("A", "."), "."), None);
+        assert_eq!(Unmatched::of(site.match_row("G", "A")), None);
+        assert_eq!(Unmatched::of(site.match_row("A", "T")), None);
+        assert_eq!(Unmatched::of(site.match_row("C", "A")), Some(Unmatched::NoAllelePair));
+        assert_eq!(Unmatched::of(site.match_row("A", ".")), None);
         let separate = [(0, "A", "G"), (1, "C", "G")];
         let site = Site::new(&separate, true);
-        assert_eq!(Unmatched::of(site.match_row("G", "."), "."), Some(Unmatched::SeveralAlleles));
+        assert_eq!(Unmatched::of(site.match_row("G", ".")), Some(Unmatched::SeveralAlleles));
     }
 }
