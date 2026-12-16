@@ -133,7 +133,8 @@ finer-grained monitoring is needed.
 ## Fitting workflow
 1. `--keep`, `--list` and `--markers` select samples and variants, then `--mind`
    removes samples and `--geno` and `--maf` remove variants. Everything after
-   this step sees the remaining samples and variants only.
+   this step sees the remaining samples and variants only. Variants on X, Y and MT
+   are used like any other; name the autosomal ones in `--list` to leave them out.
 2. Each variant is centered on its mean and divided by √(2p(1−p)). A missing call
    does not count towards the mean and is 0 afterwards.
 3. `--ld` multiplies each variant by its weight, estimated within its window.
@@ -146,9 +147,9 @@ finer-grained monitoring is needed.
 ### Outputs written next to the genotype source
 * **`hwe.json`** – Serialized `HwePcaModel` capturing the scaler, eigenvalues,
   sample/variant counts, component loadings, optional LD weights, and the
-  chromosome, position and alleles of every fitted variant. It deliberately excludes cohort-sized sample coordinates; those
-  are stored once, with row IDs, in `hwe_scores.bin` rather than duplicated as
-  much larger decimal JSON matrices.
+  chromosome, position and alleles of every fitted variant. It deliberately
+  excludes cohort-sized sample coordinates; those are stored once, with row IDs,
+  in `hwe_scores.bin` rather than duplicated as much larger decimal JSON matrices.
 * **`samples.tsv`** – Tab-delimited manifest built from `.fam` content or the
   VCF/BCF sample list (`FID`, `IID`, `PAT`, `MAT`, `SEX`, `PHENOTYPE`), listing
   the samples the fit actually used — the whole cohort unless `--keep` narrowed
