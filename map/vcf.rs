@@ -11,7 +11,7 @@ use super::io::{
     compute_output_hint, decode_plink_variant, decode_table, output_path_from_local_input, selected_model_key,
 };
 use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
-use crate::calls::{CallSource, Calls, Locus, Positions, Progress, SiteBatch, Unit, VariantCalls};
+use crate::calls::{CallSource, Calls, Chrom, Locus, Positions, Progress, SiteBatch, Unit, VariantCalls};
 use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;
 use std::collections::HashSet;
@@ -110,6 +110,12 @@ impl VcfLikeDataset {
         Some(loci.iter().map(|(_, positions)| positions.len()).sum())
     }
 
+    /// How many variants lie on each chromosome, once a pass has counted them.
+    pub(crate) fn chromosomes(&self) -> impl Iterator<Item = (Chrom, usize)> + '_ {
+        let loci = self.files.loci.get().into_iter().flatten();
+        loci.map(|(chrom, positions)| (chrom.clone(), positions.len()))
+    }
+
     pub fn n_variants(&self) -> usize {
         self.variant_count_hint().unwrap_or(0)
     }
@@ -199,6 +205,7 @@ impl VcfLikeDataset {
             },
             files: Arc::clone(&self.files),
             plan,
+            autosomes_only: false,
             wanted: wanted.map(Arc::new),
             unit: digits_per_copy(calls.unit()),
             progress: calls.progress(),
@@ -308,6 +315,8 @@ pub struct VcfLikeVariantBlockSource {
     files: Arc<Files>,
     people: usize,
     plan: Plan,
+    /// Whether a pass over all gives only what lies on chromosomes 1 to 22.
+    autosomes_only: bool,
     wanted: Option<Arc<Positions>>,
     /// How many of a dosage's digits make one copy.
     unit: f64,
@@ -345,6 +354,16 @@ impl fmt::Debug for VcfLikeVariantBlockSource {
 }
 
 impl VcfLikeVariantBlockSource {
+    /// Leaves the variants outside chromosomes 1 to 22 out of a pass over all.
+    pub(crate) fn keep_autosomes(&mut self) {
+        self.autosomes_only = true;
+        let count = |loci: &Vec<Locus>| -> usize {
+            let autosomal = loci.iter().filter(|(chrom, _)| chrom.is_autosome());
+            autosomal.map(|(_, positions)| positions.len()).sum()
+        };
+        self.total = self.files.loci.get().map(count);
+    }
+
     /// Takes the next batch, with what the source gives of it. `false` at the end of the files.
     fn advance(&mut self) -> Result<bool, VariantIoError> {
         if self.done {
@@ -383,9 +402,12 @@ impl VcfLikeVariantBlockSource {
         let mut picks = Vec::new();
         match &self.plan {
             Plan::All => {
+                let given = !self.autosomes_only || batch.chrom.is_autosome();
                 for row in variants_of(batch) {
                     note(&mut self.loci, batch, row);
-                    picks.push(Pick { row, swapped: false, key: key_of(batch, row) });
+                    if given {
+                        picks.push(Pick { row, swapped: false, key: key_of(batch, row) });
+                    }
                 }
             }
             Plan::Rows(rows) => {

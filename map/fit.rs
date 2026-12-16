@@ -2,10 +2,10 @@ use super::blocklanczos::{
     BlockKrylovError, BlockKrylovOutcome, BlockKrylovParams, BlockOperator, block_krylov_eigen,
     orthonormalize,
 };
-use super::io::plink_standardized_code_values;
 use super::packed::{covariance_product, gram_product, serves as packed_serves};
 use super::partitioned::{
-    add_mul_rows_in_chunks, gram_rows, gram_rows_in_chunks, mul_rows, self_adjoint_eigen_seq,
+    add_gram_lower, add_mul_rows_in_chunks, gram_rows, gram_rows_in_chunks, mul_rows,
+    self_adjoint_eigen_seq,
 };
 use super::progress::{
     FitProgressObserver, FitProgressStage, NoopFitProgress, StageProgressHandle,
@@ -13,23 +13,13 @@ use super::progress::{
 use super::variant_filter::{MatchKind, VariantKey};
 use core::cmp::{Ordering, min};
 use core::fmt;
-use core::marker::PhantomData;
-use dyn_stack::{MemBuffer, MemStack, StackReq};
-use faer::col::Col;
+use dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
-use faer::linalg::matmul::matmul;
-use faer::linalg::matmul::triangular as triangular_matmul;
 #[cfg(test)]
-use faer::linalg::solvers::{Llt as FaerLlt, Solve as FaerSolve};
+use faer::linalg::solvers::Llt as FaerLlt;
 use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
-use faer::linalg::{temp_mat_scratch, temp_mat_uninit};
-use faer::mat::AsMatMut;
-use faer::matrix_free::LinOp;
-use faer::matrix_free::eigen::{
-    PartialEigenParams, partial_eigen_scratch, partial_self_adjoint_eigen,
-};
 use faer::prelude::ReborrowMut;
-use faer::{Accum, ColMut, Conj, Mat, MatMut, MatRef, Par, Side, unzip, zip};
+use faer::{Accum, ColMut, ColRef, Conj, Mat, MatMut, MatRef, Par, Side, unzip, zip};
 use rayon::prelude::*;
 use serde::de::Error as DeError;
 use serde::ser::SerializeStruct;
@@ -38,7 +28,6 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::error::Error;
 use std::ops::Range;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::simd::Simd;
 use std::simd::num::{SimdFloat, SimdUint};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -53,7 +42,7 @@ pub const EIGENVALUE_EPSILON: f64 = 1.0e-9;
 /// matched 1,024's throughput while cutting the decode-buffer working set.
 pub const DEFAULT_BLOCK_WIDTH: usize = 512;
 const DENSE_EIGEN_FALLBACK_THRESHOLD: usize = 64;
-const MAX_PARTIAL_COMPONENTS: usize = 512;
+
 /// Samples above which the dense reference is never selected, whatever the work
 /// estimate says: past this its n³ eigendecomposition is minutes to hours and
 /// its n×n allocation is hundreds of megabytes duplicating data the streaming
@@ -73,25 +62,13 @@ const ESTIMATED_KRYLOV_PASSES: f64 = 16.0;
 pub const DEFAULT_LD_WINDOW: usize = 51;
 const DEFAULT_LD_RIDGE: f64 = 1.0e-3;
 const MIN_LD_WEIGHT: f64 = 1.0e-6;
+/// How far below full coverage a marker without a share may lie, for rounding.
+const LD_COVER_TOLERANCE: f64 = 1.0e-10;
 
-/// Raised when the LD schedule and the stream disagree about what variant an
-/// index names. See [`LdResolvedConfig::range_count`] for what the two lists
-/// are and how a filter between them pulls them apart.
+/// Raised when the LD windows and the stream disagree about what variant an index
+/// names; see [`LdWindows`] for how a filter between them pulls them apart.
 const LD_RANGE_LIST_MISMATCH: &str = "LD windows were computed from a different variant list than the fit streamed: the window \
      ranges must be built from the retained, post-filter variants, in stream order";
-
-#[inline]
-fn select_top_k_desc(ordering: &mut [(usize, f64)], k: usize) -> usize {
-    let mid = k.min(ordering.len());
-    if mid == 0 {
-        return 0;
-    }
-    let desc =
-        |a: &(usize, f64), b: &(usize, f64)| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal);
-    ordering.select_nth_unstable_by(mid - 1, desc);
-    ordering[..mid].sort_by(desc);
-    mid
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CovarianceComputationMode {
@@ -102,7 +79,7 @@ enum CovarianceComputationMode {
 /// One memory pool for the whole fit, cut into named shares.
 ///
 /// Every consumer used to size itself against its own fraction of *total* RAM:
-/// the Gram matrix took 75%, the source cache another 75%, the Krylov basis an
+/// the Gram matrix took 75%, stored genotypes another 75%, the Krylov basis an
 /// eighth, the streaming tiles another eighth. Each obeyed its own budget and
 /// all four together could still exceed the machine — and none of them knew
 /// that the sample basis, the scores, the loadings, the LD ring buffer, the
@@ -112,7 +89,7 @@ enum CovarianceComputationMode {
 /// So: one pool, apportioned once, with a deliberate slice left unapportioned
 /// for everything this plan does not name.
 ///
-/// The shares differ in what they can change. The source cache and the
+/// The shares differ in what they can change. The stored genotypes and the
 /// streaming tiles buy speed and nothing else (products run over fixed chunks
 /// however many a tile holds; see [`product_chunk_width`]), so they are cut
 /// from *available* memory: what is free now is what a fit can actually spend.
@@ -131,9 +108,9 @@ enum CovarianceComputationMode {
 struct FitMemoryPlan {
     /// Dense n×n covariance. Only the small-problem reference path spends it.
     gram_bytes: usize,
-    /// Opportunistic 2-bit or dense source cache. It buys speed and nothing
-    /// else, so it takes the largest share and is the first to be denied.
-    source_cache_bytes: usize,
+    /// The genotypes of a VCF or BCF, which is read again on every pass where
+    /// they do not fit. They buy speed and nothing else.
+    genotype_store_bytes: usize,
     /// Retained block-Krylov basis before a restart is forced.
     krylov_basis_bytes: usize,
     /// The streaming operator's two decode tiles plus its projection temp.
@@ -145,7 +122,7 @@ struct FitMemoryPlan {
 const FIT_POOL_PERCENT: u64 = 70;
 // Shares of that pool, in percent, summing to 100.
 const GRAM_SHARE_PERCENT: u64 = 15;
-const SOURCE_CACHE_SHARE_PERCENT: u64 = 45;
+const GENOTYPE_STORE_SHARE_PERCENT: u64 = 45;
 const KRYLOV_BASIS_SHARE_PERCENT: u64 = 25;
 const STREAMING_TILE_SHARE_PERCENT: u64 = 15;
 
@@ -190,7 +167,7 @@ fn plan_fit_memory(total: u64, available: u64) -> (FitMemoryPlan, u32) {
 
     let plan = FitMemoryPlan {
         gram_bytes: share(steering, GRAM_SHARE_PERCENT),
-        source_cache_bytes: share(spendable, SOURCE_CACHE_SHARE_PERCENT),
+        genotype_store_bytes: share(spendable, GENOTYPE_STORE_SHARE_PERCENT),
         krylov_basis_bytes: share(steering, KRYLOV_BASIS_SHARE_PERCENT),
         streaming_tile_bytes: share(spendable, STREAMING_TILE_SHARE_PERCENT),
     };
@@ -201,8 +178,8 @@ fn gram_matrix_budget_bytes() -> usize {
     fit_memory_plan().gram_bytes
 }
 
-fn cache_budget_bytes() -> usize {
-    fit_memory_plan().source_cache_bytes
+pub(crate) fn genotype_store_budget_bytes() -> usize {
+    fit_memory_plan().genotype_store_bytes
 }
 
 /// Byte budget for the retained block-Krylov basis.
@@ -303,8 +280,8 @@ fn covariance_computation_mode(
 #[derive(Clone, Debug, Default)]
 pub struct FitOptions {
     pub ld: Option<LdConfig>,
-    pub cache_source: bool,
-    pub(crate) precomputed_variant_statistics: Option<PrecomputedVariantStatistics>,
+    /// Taken while deciding which variants the fit sees, from the same samples.
+    pub(crate) variant_statistics: Option<VariantStatistics>,
     /// Accept a fit whose eigensolver stopped short of its tolerance.
     ///
     /// The default refuses, and the default is the honest answer: an
@@ -323,51 +300,6 @@ pub struct FitOptions {
     /// Ceiling on eigensolver genome passes; `None` takes
     /// [`BlockKrylovParams::DEFAULT_MAX_PASSES`].
     pub max_passes: Option<usize>,
-}
-
-/// Variant moments already computed against the exact sample and marker stream
-/// the fit will consume. Indexed FIT QC produces these while deciding which
-/// markers survive, so carrying them into the matrix-free fit removes a
-/// redundant packed BED pass without changing any floating-point arithmetic.
-#[derive(Clone, Debug)]
-pub(crate) struct PrecomputedVariantStatistics {
-    n_samples: usize,
-    scaler: HweScaler,
-    standardized_sums_sq: Vec<f64>,
-}
-
-impl PrecomputedVariantStatistics {
-    pub(crate) fn from_moments(n_samples: usize, moments: &[(f64, f64, usize)]) -> Self {
-        let mut frequencies = Vec::with_capacity(moments.len());
-        let mut scales = Vec::with_capacity(moments.len());
-        let mut standardized_sums_sq = Vec::with_capacity(moments.len());
-        for &(sum, sum_sq, calls) in moments {
-            let (frequency, scale, standardized_sum_sq) =
-                finalize_variant_moments(sum, sum_sq, calls);
-            frequencies.push(frequency);
-            scales.push(scale);
-            standardized_sums_sq.push(standardized_sum_sq);
-        }
-        Self {
-            n_samples,
-            scaler: HweScaler::new(frequencies, scales),
-            standardized_sums_sq,
-        }
-    }
-
-    fn matches(&self, n_samples: usize, n_variants: usize) -> bool {
-        self.n_samples == n_samples
-            && self.scaler.variant_scales().len() == n_variants
-            && self.standardized_sums_sq.len() == n_variants
-    }
-
-    fn cloned_parts(&self) -> (HweScaler, Vec<f64>, usize) {
-        (
-            self.scaler.clone(),
-            self.standardized_sums_sq.clone(),
-            self.standardized_sums_sq.len(),
-        )
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -392,168 +324,132 @@ pub struct LdWeights {
     pub ridge: f64,
 }
 
-/// One variant's LD window, as a half-open range of **stream positions**.
+/// The LD window of every variant the fit streams.
 ///
-/// Both window kinds resolve to this: a base-pair span becomes the indices
-/// inside that span, a site count becomes the indices inside that count, and
-/// either way the range is clipped to the variant's own chromosome so that no
-/// window pairs the tail of one chromosome with the head of the next.
+/// `ranges[i]` holds the **stream positions** whose markers variant `i` is
+/// weighted against: those within half the window on either side of it, inside
+/// its own run of records on one chromosome, so that no window pairs the tail of
+/// one chromosome with the head of the next. A run also ends where the positions
+/// start over, as they do from code 23 to 25 in a PLINK file, both of which are X.
+/// Disorder within one code never gets here: the readers refuse it.
 ///
-/// The indices are positions in the variant list the fit will stream, which is
-/// the whole content of the invariant documented on
-/// [`LdResolvedConfig::range_count`]: a range list computed against any other
-/// ordering weights the wrong markers while every index stays in bounds.
+/// A range list cut from any other variant list weights the wrong markers while
+/// every index stays in bounds and every weight stays plausible. A MAF screen,
+/// for one, renumbers what it keeps. The lengths differ as soon as one variant
+/// is dropped, so the pass compares them.
+///
+/// Two facts about the ranges replace any bookkeeping in the streaming pass.
+/// Their starts and ends never decrease. And they are symmetric: `j` is in the
+/// window of `k` exactly when `k` is in the window of `j`.
 #[derive(Clone, Debug)]
-struct LdWindowRange {
-    start: usize,
-    end: usize,
-}
-
-#[derive(Clone, Debug)]
-enum LdResolvedWindow {
-    Sites {
-        size: usize,
-        /// One chromosome-clipped window per streamed variant.
-        ranges: Arc<[LdWindowRange]>,
-    },
-    BasePairs {
-        span_bp: u64,
-        ranges: Arc<[LdWindowRange]>,
-        capacity: usize,
-    },
-}
-
-#[derive(Clone, Debug)]
-struct LdResolvedConfig {
-    window: LdResolvedWindow,
+struct LdWindows {
+    ranges: Arc<[Range<usize>]>,
+    /// The markers a site window holds, or the most that a base-pair span holds.
+    size: usize,
+    bp_window: Option<u64>,
     ridge: f64,
 }
 
-impl LdResolvedConfig {
-    /// Ring-buffer size, and also the widest window the schedule can ask for.
-    ///
-    /// The two are the same number on purpose. A window is at most this many
-    /// markers wide and its last marker is always the newest push, so the
-    /// newest `window_capacity` markers the ring kept are exactly the ones any
-    /// ready window can name — the buffer is bounded by the window, not by the
-    /// genome, and nothing a window needs is ever evicted.
-    fn window_capacity(&self) -> usize {
-        match &self.window {
-            LdResolvedWindow::Sites { size, .. } => *size,
-            LdResolvedWindow::BasePairs { capacity, .. } => *capacity,
-        }
-    }
-
-    fn bp_window(&self) -> Option<u64> {
-        match &self.window {
-            LdResolvedWindow::Sites { .. } => None,
-            LdResolvedWindow::BasePairs { span_bp, .. } => Some(*span_bp),
-        }
-    }
-
-    /// How many variants the precomputed windows were cut from.
-    ///
-    /// This is the checkable half of the index invariant. `ranges[i]` describes
-    /// variant `i` *of the stream*, so it is only about the right marker if
-    /// position `i` of the list the ranges came from is position `i` of the
-    /// stream. Anything that drops variants between the two breaks exactly
-    /// that — a MAF screen renumbers what it keeps `0, 1, 2, …` while the list
-    /// it was numbered against still counts the rejects — and it breaks it
-    /// silently, since every index stays in bounds and every weight stays
-    /// plausible. The counts diverge the moment one variant is dropped, which
-    /// makes them the cheap, total test for it.
-    ///
-    fn range_count(&self) -> usize {
-        self.ranges().len()
-    }
-
-    /// One chromosome-clipped window per streamed variant, indexed by stream
-    /// position; see [`Self::range_count`] for what that index promises.
-    fn ranges(&self) -> &Arc<[LdWindowRange]> {
-        match &self.window {
-            LdResolvedWindow::Sites { ranges, .. } | LdResolvedWindow::BasePairs { ranges, .. } => {
-                ranges
-            }
-        }
-    }
-}
-
-impl FitOptions {
-    fn resolved_ld(
-        &self,
-        observed_variants: usize,
-    ) -> Result<Option<LdResolvedConfig>, HwePcaError> {
-        let Some(cfg) = &self.ld else {
-            return Ok(None);
-        };
-
-        if observed_variants == 0 {
-            return Ok(None);
-        }
-
-        let window_spec = cfg
-            .window
-            .clone()
-            .unwrap_or(LdWindow::Sites(DEFAULT_LD_WINDOW));
-
-        let ridge = cfg.ridge.unwrap_or(DEFAULT_LD_RIDGE);
+impl LdWindows {
+    fn new(keys: &[VariantKey], window: &LdWindow, ridge: f64) -> Result<Self, HwePcaError> {
         if !(ridge.is_finite() && ridge > 0.0) {
             return Err(HwePcaError::InvalidInput(
                 "LD weighting ridge must be positive and finite",
             ));
         }
-
-        let window = match window_spec {
-            LdWindow::Sites(mut window) => {
-                if window == 0 {
-                    return Err(HwePcaError::InvalidInput(
-                        "LD weighting window must be at least one variant",
-                    ));
-                }
-                window = window.min(observed_variants.max(1));
-                if window == 0 {
-                    window = 1;
-                }
-                if window % 2 == 0 {
-                    window = window.saturating_sub(1);
-                    if window == 0 {
-                        window = 1;
-                    }
-                }
-
-                let keys = cfg.variant_keys.as_ref().ok_or(HwePcaError::InvalidInput(
-                    "LD site window requires chromosome keys for all variants",
-                ))?;
-                if keys.len() != observed_variants {
-                    return Err(HwePcaError::InvalidInput(
-                        "LD site window requires chromosome keys for all variants",
-                    ));
-                }
-                let ranges = compute_ld_site_ranges(keys, window);
-                LdResolvedWindow::Sites {
-                    size: window,
-                    ranges,
-                }
+        // A site window has its variant in the middle, so its size is odd.
+        let window = match *window {
+            LdWindow::Sites(0) => {
+                return Err(HwePcaError::InvalidInput(
+                    "LD weighting window must be at least one variant",
+                ));
             }
-            LdWindow::BasePairs(span_bp) => {
-                let keys = cfg.variant_keys.as_ref().ok_or_else(|| {
-                    HwePcaError::InvalidInput("LD base-pair window requires variant positions")
-                })?;
-                if keys.len() != observed_variants {
-                    return Err(HwePcaError::InvalidInput(
-                        "LD base-pair window requires positions for all variants",
-                    ));
-                }
-                let (ranges, capacity) = compute_ld_bp_ranges(keys, span_bp)?;
-                LdResolvedWindow::BasePairs {
-                    span_bp,
-                    ranges,
-                    capacity,
-                }
-            }
+            LdWindow::Sites(sites) => LdWindow::Sites((sites - 1) | 1),
+            LdWindow::BasePairs(span) => LdWindow::BasePairs(span),
         };
 
-        Ok(Some(LdResolvedConfig { window, ridge }))
+        let mut ranges = Vec::with_capacity(keys.len());
+        for run in keys.chunk_by(|a, b| a.chromosome == b.chromosome && a.position <= b.position) {
+            let first = ranges.len();
+            let (mut start, mut end) = (0, 0);
+            for (centre, key) in run.iter().enumerate() {
+                let near = |other: usize| match window {
+                    LdWindow::Sites(sites) => other.abs_diff(centre) <= sites / 2,
+                    LdWindow::BasePairs(span) => {
+                        run[other].position.abs_diff(key.position) <= span / 2
+                    }
+                };
+                while !near(start) {
+                    start += 1;
+                }
+                while end < run.len() && near(end) {
+                    end += 1;
+                }
+                ranges.push(first + start..first + end);
+            }
+        }
+
+        let (size, bp_window) = match window {
+            LdWindow::Sites(sites) => (sites, None),
+            LdWindow::BasePairs(span) => {
+                (ranges.iter().map(Range::len).max().unwrap_or(1), Some(span))
+            }
+        };
+        Ok(Self {
+            ranges: ranges.into(),
+            size,
+            bp_window,
+            ridge,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// The earliest marker that some window pairs `marker` with. By symmetry the
+    /// windows that hold `marker` are those of the markers in its own window, and
+    /// the first of them starts earliest. Neither `marker` nor any later one is
+    /// paired with anything before this.
+    fn first_partner(&self, marker: usize) -> usize {
+        self.ranges
+            .get(marker)
+            .map_or(self.len(), |range| self.ranges[range.start].start)
+    }
+
+    /// The first marker that the window of `centre` or of any later one holds.
+    fn first_member(&self, centre: usize) -> usize {
+        self.ranges
+            .get(centre)
+            .map_or(self.len(), |range| range.start)
+    }
+
+    /// One past the last centre, from `next` on, whose window lies within the
+    /// first `arrived` markers. A centre waits until its right flank is there:
+    /// sizing windows by what had arrived once let a request for 51 sites
+    /// collapse to three.
+    fn ready_end(&self, next: usize, arrived: usize) -> usize {
+        next + self.ranges[next..].partition_point(|range| range.end <= arrived)
+    }
+}
+
+impl FitOptions {
+    /// The LD windows of a fit over `n_variants` variants, or over as many as
+    /// there are keys when that number is not known in advance and given as 0.
+    fn ld_windows(&self, n_variants: usize) -> Result<Option<LdWindows>, HwePcaError> {
+        let Some(config) = &self.ld else {
+            return Ok(None);
+        };
+        let keys = config
+            .variant_keys
+            .as_ref()
+            .filter(|keys| n_variants == 0 || keys.len() == n_variants)
+            .ok_or(HwePcaError::InvalidInput(
+                "LD windows require chromosome keys and positions for all variants",
+            ))?;
+        let default = LdWindow::Sites(DEFAULT_LD_WINDOW);
+        let window = config.window.as_ref().unwrap_or(&default);
+        LdWindows::new(keys, window, config.ridge.unwrap_or(DEFAULT_LD_RIDGE)).map(Some)
     }
 }
 
@@ -925,26 +821,6 @@ where
         self.inner.take_variant_keys()
     }
 
-    fn next_standardized_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-        allele_frequencies: &[f64],
-        variant_scales: &[f64],
-        ld_weights: Option<&[f64]>,
-    ) -> Result<Option<usize>, Self::Error> {
-        if self.indices.is_some() {
-            return Ok(None);
-        }
-        self.inner.next_standardized_block_into(
-            max_variants,
-            storage,
-            allele_frequencies,
-            variant_scales,
-            ld_weights,
-        )
-    }
-
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
         match self.indices.as_deref() {
             Some(indices) => self
@@ -955,138 +831,6 @@ where
         }
     }
 }
-
-/// Cuts one chromosome-clipped window per variant from a site count.
-///
-/// `window` is the number of markers a window holds, and it is odd on every
-/// path the CLI can reach, so `left` and `right` below are the same half-width:
-/// variant `i` wants `[i − h, i + h]`. Clipping is to the *contiguous run* of
-/// records sharing a chromosome rather than to a global grouping, matching
-/// [`compute_ld_bp_ranges`] — a file that returns to a chromosome later gets
-/// windows within each run, and never a window that silently joins two runs
-/// separated by half the genome.
-fn compute_ld_site_ranges(keys: &[VariantKey], window: usize) -> Arc<[LdWindowRange]> {
-    let left = window / 2;
-    let right = window.saturating_sub(1) - left;
-
-    let mut ranges = Vec::with_capacity(keys.len());
-    let mut run_start = 0usize;
-    while run_start < keys.len() {
-        let mut run_end = run_start + 1;
-        while run_end < keys.len() && keys[run_end].chromosome == keys[run_start].chromosome {
-            run_end += 1;
-        }
-
-        for idx in run_start..run_end {
-            ranges.push(LdWindowRange {
-                start: idx.saturating_sub(left).max(run_start),
-                end: idx.saturating_add(right).saturating_add(1).min(run_end),
-            });
-        }
-
-        run_start = run_end;
-    }
-
-    ranges.into_boxed_slice().into()
-}
-
-fn compute_ld_bp_ranges(
-    keys: &[VariantKey],
-    span_bp: u64,
-) -> Result<(Arc<[LdWindowRange]>, usize), HwePcaError> {
-    if keys.is_empty() {
-        return Err(HwePcaError::InvalidInput(
-            "LD base-pair window requires at least one variant",
-        ));
-    }
-
-    for pair in keys.windows(2) {
-        if pair[0].chromosome == pair[1].chromosome && pair[1].position < pair[0].position {
-            return Err(HwePcaError::InvalidInput(
-                "LD base-pair window requires nondecreasing positions within each chromosome run",
-            ));
-        }
-    }
-
-    let half_span = span_bp / 2;
-
-    let mut left_bounds = vec![0usize; keys.len()];
-    let mut start = 0usize;
-
-    for (idx, key) in keys.iter().enumerate() {
-        if idx == 0 {
-            left_bounds[idx] = 0;
-            continue;
-        }
-
-        if keys[idx - 1].chromosome != key.chromosome {
-            start = idx;
-        }
-
-        while start < idx {
-            let candidate = &keys[start];
-            if candidate.chromosome != key.chromosome {
-                start += 1;
-                continue;
-            }
-            let delta = key.position.saturating_sub(candidate.position);
-            if delta > half_span {
-                start += 1;
-                continue;
-            }
-            break;
-        }
-
-        left_bounds[idx] = start.min(idx);
-    }
-
-    let mut ranges = Vec::with_capacity(keys.len());
-    let mut capacity = 1usize;
-    let mut right = 0usize;
-
-    for (idx, key) in keys.iter().enumerate() {
-        if right < idx {
-            right = idx;
-        }
-
-        while right < keys.len() {
-            let candidate = &keys[right];
-            if candidate.chromosome != key.chromosome {
-                break;
-            }
-            let delta = candidate.position.saturating_sub(key.position);
-            if delta > half_span {
-                break;
-            }
-            right += 1;
-        }
-
-        let start_idx = left_bounds[idx].min(idx);
-        let end_idx = right.max(idx + 1);
-        let width = end_idx - start_idx;
-        capacity = capacity.max(width.max(1));
-        ranges.push(LdWindowRange {
-            start: start_idx,
-            end: end_idx,
-        });
-    }
-
-    Ok((ranges.into_boxed_slice().into(), capacity.max(1)))
-}
-
-#[derive(Clone, Copy)]
-struct SendPtr(*mut f64);
-
-// SAFETY: `SendPtr` is only ever constructed from buffers that are owned by the
-// current thread and remain alive for the entire duration of the scoped thread
-// in which the pointer is sent. We only move the raw pointer between threads to
-// avoid borrow checker restrictions; the pointed-to memory is still uniquely
-// owned, and channel coordination guarantees that at most one thread accesses a
-// given buffer at a time.
-unsafe impl Send for SendPtr {}
-
-#[derive(Debug)]
-struct OperatorError;
 
 pub trait VariantBlockSource {
     type Error;
@@ -1108,30 +852,6 @@ pub trait VariantBlockSource {
         max_variants: usize,
         storage: &mut [f64],
     ) -> Result<usize, Self::Error>;
-
-    /// Decode and standardize a block in one pass when the source has a native
-    /// representation that can apply the transform during decode.
-    ///
-    /// The statistic and optional weight slices begin at the source's current
-    /// logical cursor. `None` means the source cannot fuse this operation and
-    /// has not advanced; callers then use [`Self::next_block_into`].
-    fn next_standardized_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-        allele_frequencies: &[f64],
-        variant_scales: &[f64],
-        ld_weights: Option<&[f64]>,
-    ) -> Result<Option<usize>, Self::Error> {
-        let _ = (
-            max_variants,
-            storage,
-            allele_frequencies,
-            variant_scales,
-            ld_weights,
-        );
-        Ok(None)
-    }
 
     fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
         None
@@ -1275,740 +995,150 @@ impl<'a> HardCallPacked<'a> {
     ) -> Option<(f64, f64, usize)> {
         let bytes = self.slice(logical_variant, 1)?;
         let swapped = self.match_kind(logical_variant) == MatchKind::Swap;
-        match (self.sample_selection(), self.sample_byte_masks()) {
-            (Some(selection), Some(masks)) => {
-                packed_variant_moments_selected(bytes, masks, selection.len(), swapped)
-            }
-            (Some(_), None) => None,
-            (None, None) => Some(packed_variant_moments(bytes, n_samples, swapped)),
-            (None, Some(_)) => None,
-        }
+        let (kept, masks) = match (self.sample_selection(), self.sample_byte_masks()) {
+            (Some(selection), Some(masks)) => (selection.len(), Some(masks)),
+            (None, None) => (n_samples, None),
+            _ => return None,
+        };
+        packed_variant_moments(bytes, masks, kept, swapped)
+    }
+
+    /// `(sum, sum of squares, calls)` of every variant's dosages.
+    pub(crate) fn all_moments<P: FitProgressObserver>(
+        &self,
+        n_samples: usize,
+        progress: Option<&StageProgressHandle<P>>,
+    ) -> Option<Vec<(f64, f64, usize)>> {
+        const BATCH: usize = 1_024;
+        let n_variants = self.n_variants();
+        let batches: Option<Vec<Vec<_>>> = (0..n_variants.div_ceil(BATCH))
+            .into_par_iter()
+            .map(|batch| {
+                let variants = batch * BATCH..((batch + 1) * BATCH).min(n_variants);
+                if let Some(progress) = progress {
+                    progress.increment(variants.len());
+                }
+                variants
+                    .map(|variant| self.moments(variant, n_samples))
+                    .collect()
+            })
+            .collect();
+        Some(batches?.concat())
     }
 
     /// Count missing hard calls for every logical sample across this view.
     ///
-    /// Variant selections stay packed, and an optional sample selection is
-    /// mapped from physical BED lanes back to its logical row number. Each
-    /// Rayon worker owns one `n_samples` counter vector; reduction is linear in
-    /// the cohort size rather than the genotype matrix size.
+    /// Counts are taken for the physical rows, one array a worker, and read off
+    /// for the selected ones at the end.
     pub(crate) fn sample_missing_counts<P: FitProgressObserver>(
         &self,
         n_samples: usize,
         progress: Option<&StageProgressHandle<P>>,
     ) -> Option<Vec<usize>> {
-        let logical_by_physical = match self.sample_selection() {
-            Some(selection) => {
-                if selection.len() != n_samples {
-                    return None;
-                }
-                let physical_capacity = self.bytes_per_variant.checked_mul(4)?;
-                let mut logical = vec![usize::MAX; physical_capacity];
-                for (logical_row, &physical_row) in selection.iter().enumerate() {
-                    let slot = logical.get_mut(physical_row)?;
-                    if *slot != usize::MAX {
-                        return None;
-                    }
-                    *slot = logical_row;
-                }
-                Some(logical)
-            }
-            None => {
-                if n_samples > self.bytes_per_variant.checked_mul(4)? {
-                    return None;
-                }
-                None
-            }
-        };
-        let missing_masks = hard_call_missing_mask_table();
-
+        const BATCH: usize = 1_024;
+        let physical = self.bytes_per_variant.checked_mul(4)?;
         let n_variants = self.n_variants();
         let workers = rayon::current_num_threads().min(n_variants.max(1));
-        (0..workers)
+        let mut counts = (0..workers)
             .into_par_iter()
             .map(|worker| -> Option<Vec<usize>> {
-                let mut counts = vec![0usize; n_samples];
-                let start = worker * n_variants / workers;
+                let mut counts = vec![0usize; physical];
                 let end = (worker + 1) * n_variants / workers;
-                let mut reported = 0usize;
-                for variant in start..end {
-                    let bytes = self.slice(variant, 1)?;
-                    match logical_by_physical.as_deref() {
-                        Some(logical) => {
-                            if n_samples < bytes.len() {
-                                for (logical_row, &physical_row) in self
-                                    .sample_selection()
-                                    .expect("sample selection was mapped above")
-                                    .iter()
-                                    .enumerate()
-                                {
-                                    let byte = bytes[physical_row / 4];
-                                    let code = (byte >> ((physical_row % 4) * 2)) & 0b11;
-                                    counts[logical_row] += usize::from(code == 0b01);
-                                }
-                            } else {
-                                const LOW_BITS: u64 = 0x5555_5555_5555_5555;
-                                let (chunks, remainder) = bytes.as_chunks::<8>();
-                                for (word_idx, chunk) in chunks.iter().enumerate() {
-                                    let word = u64::from_le_bytes(*chunk);
-                                    let mut missing = word & !(word >> 1) & LOW_BITS;
-                                    while missing != 0 {
-                                        let bit = missing.trailing_zeros() as usize;
-                                        missing &= missing - 1;
-                                        let physical_row = word_idx * 32 + bit / 2;
-                                        let logical_row = logical[physical_row];
-                                        if logical_row != usize::MAX {
-                                            counts[logical_row] += 1;
-                                        }
-                                    }
-                                }
-                                let byte_offset = chunks.len() * 8;
-                                for (remainder_idx, &byte) in remainder.iter().enumerate() {
-                                    let mut mask = missing_masks[byte as usize];
-                                    while mask != 0 {
-                                        let lane = mask.trailing_zeros() as usize;
-                                        mask &= mask - 1;
-                                        let physical_row = (byte_offset + remainder_idx) * 4 + lane;
-                                        let logical_row = logical[physical_row];
-                                        if logical_row != usize::MAX {
-                                            counts[logical_row] += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        None => {
-                            const LOW_BITS: u64 = 0x5555_5555_5555_5555;
-                            let full_words = n_samples / 32;
-                            let (words, remainder) = bytes[..full_words * 8].as_chunks::<8>();
-                            debug_assert!(remainder.is_empty());
-                            for (word_idx, word_bytes) in words.iter().enumerate() {
-                                let word = u64::from_le_bytes(*word_bytes);
-                                let mut missing = word & !(word >> 1) & LOW_BITS;
-                                while missing != 0 {
-                                    let bit = missing.trailing_zeros() as usize;
-                                    missing &= missing - 1;
-                                    counts[word_idx * 32 + bit / 2] += 1;
-                                }
-                            }
-                            for sample in full_words * 32..n_samples {
-                                let byte = bytes[sample / 4];
-                                let code = (byte >> ((sample % 4) * 2)) & 0b11;
-                                counts[sample] += usize::from(code == 0b01);
+                for first in (worker * n_variants / workers..end).step_by(BATCH) {
+                    let batch = first..(first + BATCH).min(end);
+                    for variant in batch.clone() {
+                        for (index, bytes) in self.slice(variant, 1)?.chunks(8).enumerate() {
+                            let word = packed_word(bytes);
+                            let mut missing = word & !(word >> 1) & EVEN_BITS;
+                            while missing != 0 {
+                                counts[index * 32 + missing.trailing_zeros() as usize / 2] += 1;
+                                missing &= missing - 1;
                             }
                         }
                     }
-                    if variant + 1 - start - reported >= 1_024 {
-                        if let Some(progress) = progress {
-                            progress.increment(variant + 1 - start - reported);
-                        }
-                        reported = variant + 1 - start;
+                    if let Some(progress) = progress {
+                        progress.increment(batch.len());
                     }
-                }
-                if let Some(progress) = progress {
-                    progress.increment(end - start - reported);
                 }
                 Some(counts)
             })
             .try_reduce(
-                || vec![0usize; n_samples],
+                || vec![0usize; physical],
                 |mut left, right| {
                     for (total, value) in left.iter_mut().zip(right) {
                         *total += value;
                     }
                     Some(left)
                 },
-            )
-    }
-}
-
-#[derive(Debug)]
-enum CacheState {
-    Disabled,
-    BuildingHardCall {
-        packed: Vec<u8>,
-        bytes_per_variant: usize,
-        observed_variants: usize,
-    },
-    BuildingDense {
-        data: Vec<f64>,
-        observed_variants: usize,
-        max_bytes: usize,
-    },
-    ReadyHardCall {
-        packed: Vec<u8>,
-        bytes_per_variant: usize,
-        n_variants: usize,
-    },
-    ReadyDense {
-        data: Vec<f64>,
-        n_variants: usize,
-    },
-}
-
-/// A smart cache that opportunistically stores hard-call genotypes in 2-bit packed
-/// form. If any non-hard-call values are encountered, caching is disabled and the
-/// underlying source is used directly.
-struct CachedVariantBlockSource<'a, S>
-where
-    S: VariantBlockSource,
-{
-    source: &'a mut S,
-    n_samples: usize,
-    n_variants: usize,
-    cursor: usize,
-    state: CacheState,
-}
-
-impl<'a, S> CachedVariantBlockSource<'a, S>
-where
-    S: VariantBlockSource,
-{
-    fn new(source: &'a mut S, enable_cache: bool) -> Self {
-        let n_samples = source.n_samples();
-        let n_variants = source.n_variants();
-        let bytes_per_variant = bytes_per_variant(n_samples);
-        let packed_capacity = bytes_per_variant.saturating_mul(n_variants);
-        // PLINK/PGEN hard calls already live in a packed representation owned
-        // by the source. Decoding that data only to repack an identical second
-        // copy costs a complete cohort traversal and, in profiles of the
-        // 250k-sample fit, 15% of all cycles. Keep caching for streamed or dense
-        // sources that have no packed view; an existing view is the cache.
-        let source_is_packed = source.hard_call_packed().is_some();
-        let state = if !enable_cache
-            || source_is_packed
-            || n_samples == 0
-            || packed_capacity > cache_budget_bytes()
-        {
-            CacheState::Disabled
-        } else {
-            CacheState::BuildingHardCall {
-                packed: Vec::with_capacity(packed_capacity),
-                bytes_per_variant,
-                observed_variants: 0,
+            )?;
+        match self.sample_selection() {
+            Some(selection) if selection.len() == n_samples => selection
+                .iter()
+                .map(|&row| counts.get(row).copied())
+                .collect(),
+            None if n_samples <= physical => {
+                counts.truncate(n_samples);
+                Some(counts)
             }
-        };
-        Self {
-            source,
-            n_samples,
-            n_variants,
-            cursor: 0,
-            state,
-        }
-    }
-
-    fn reset_cache_build(&mut self) {
-        if self.n_samples == 0 {
-            self.state = CacheState::Disabled;
-            return;
-        }
-        let bytes_per_variant = bytes_per_variant(self.n_samples);
-        let packed_capacity = bytes_per_variant.saturating_mul(self.n_variants);
-        // The dense fallback has always had a byte budget; the 2-bit path had
-        // none, so a biobank-scale fit would ask for the whole packed genotype
-        // matrix up front -- 200k samples x 1M variants is ~50 GiB -- and die
-        // in the allocator rather than degrade. Re-reading the source is slower
-        // than caching it, but it finishes.
-        if packed_capacity > cache_budget_bytes() {
-            self.state = CacheState::Disabled;
-            return;
-        }
-        self.state = CacheState::BuildingHardCall {
-            packed: Vec::with_capacity(packed_capacity),
-            bytes_per_variant,
-            observed_variants: 0,
-        };
-    }
-
-    fn decode_from_cache(&self, start_variant: usize, filled: usize, storage: &mut [f64]) {
-        match &self.state {
-            CacheState::ReadyHardCall {
-                packed,
-                bytes_per_variant,
-                n_variants,
-            } => {
-                let total_bytes = bytes_per_variant.checked_mul(*n_variants).unwrap_or(0);
-                if packed.len() < total_bytes {
-                    return;
-                }
-
-                let table = hard_call_decode_table();
-                for variant_idx in 0..filled {
-                    let global_idx = start_variant + variant_idx;
-                    let byte_start = global_idx * bytes_per_variant;
-                    let byte_end = byte_start + bytes_per_variant;
-                    if byte_end > packed.len() {
-                        break;
-                    }
-                    let dest_offset = variant_idx * self.n_samples;
-                    let dest = &mut storage[dest_offset..dest_offset + self.n_samples];
-                    decode_packed_hard_calls(
-                        &packed[byte_start..byte_end],
-                        dest,
-                        self.n_samples,
-                        table,
-                    );
-                }
-            }
-            CacheState::ReadyDense { data, n_variants } => {
-                let total = self.n_samples.saturating_mul(*n_variants);
-                if data.len() < total {
-                    return;
-                }
-                for variant_idx in 0..filled {
-                    let global_idx = start_variant + variant_idx;
-                    let src_offset = global_idx * self.n_samples;
-                    let dest_offset = variant_idx * self.n_samples;
-                    if src_offset + self.n_samples > data.len() {
-                        break;
-                    }
-                    storage[dest_offset..dest_offset + self.n_samples]
-                        .copy_from_slice(&data[src_offset..src_offset + self.n_samples]);
-                }
-            }
-            _ => {}
+            _ => None,
         }
     }
 }
 
-impl<'a, S> VariantBlockSource for CachedVariantBlockSource<'a, S>
-where
-    S: VariantBlockSource,
-{
-    type Error = S::Error;
+/// The low bit of each of a word's 32 calls.
+pub(crate) const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
 
-    fn n_samples(&self) -> usize {
-        self.n_samples
-    }
-
-    fn n_variants(&self) -> usize {
-        self.n_variants
-    }
-
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        self.cursor = 0;
-        match self.state {
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. } => Ok(()),
-            CacheState::Disabled => self.source.reset(),
-            CacheState::BuildingHardCall { .. } | CacheState::BuildingDense { .. } => {
-                self.reset_cache_build();
-                self.source.reset()
-            }
-        }
-    }
-
-    fn next_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Self::Error> {
-        if max_variants == 0 {
-            return Ok(0);
-        }
-
-        if matches!(
-            self.state,
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. }
-        ) {
-            let remaining = self.n_variants.saturating_sub(self.cursor);
-            if remaining == 0 {
-                return Ok(0);
-            }
-            let filled = remaining.min(max_variants);
-            self.decode_from_cache(self.cursor, filled, storage);
-            self.cursor += filled;
-            return Ok(filled);
-        }
-
-        let filled = self.source.next_block_into(max_variants, storage)?;
-        if filled == 0 {
-            match &mut self.state {
-                CacheState::BuildingHardCall {
-                    packed,
-                    bytes_per_variant,
-                    observed_variants,
-                } => {
-                    if *observed_variants > 0 {
-                        let packed = std::mem::take(packed);
-                        let n_variants = *observed_variants;
-                        self.n_variants = n_variants;
-                        self.state = CacheState::ReadyHardCall {
-                            packed,
-                            bytes_per_variant: *bytes_per_variant,
-                            n_variants,
-                        };
-                    } else {
-                        self.state = CacheState::Disabled;
-                    }
-                }
-                CacheState::BuildingDense {
-                    data,
-                    observed_variants,
-                    ..
-                } => {
-                    if *observed_variants > 0 {
-                        let data = std::mem::take(data);
-                        let n_variants = *observed_variants;
-                        self.n_variants = n_variants;
-                        self.state = CacheState::ReadyDense { data, n_variants };
-                    } else {
-                        self.state = CacheState::Disabled;
-                    }
-                }
-                _ => {}
-            }
-            return Ok(0);
-        }
-
-        match &mut self.state {
-            CacheState::BuildingHardCall {
-                packed,
-                bytes_per_variant,
-                observed_variants,
-            } => {
-                let base_observed = *observed_variants;
-                let mut scratch = vec![0u8; *bytes_per_variant];
-                let mut packed_count = 0usize;
-                let mut hard_call_only = true;
-                for variant_idx in 0..filled {
-                    let src_offset = variant_idx * self.n_samples;
-                    let src = &storage[src_offset..src_offset + self.n_samples];
-                    if !pack_hard_calls_into(&mut scratch, src, self.n_samples) {
-                        hard_call_only = false;
-                        break;
-                    }
-                    packed.extend_from_slice(&scratch);
-                    packed_count += 1;
-                }
-                *observed_variants = base_observed.saturating_add(packed_count);
-                if !hard_call_only {
-                    let packed_snapshot = std::mem::take(packed);
-                    if let Some(mut dense) = DenseCacheBuilder::from_packed(
-                        packed_snapshot,
-                        *bytes_per_variant,
-                        self.n_samples,
-                        *observed_variants,
-                    ) {
-                        if packed_count < filled {
-                            dense.push_block_range(storage, packed_count, filled, self.n_samples);
-                            *observed_variants = base_observed.saturating_add(filled);
-                        }
-                        self.state = CacheState::BuildingDense {
-                            data: dense.data,
-                            observed_variants: *observed_variants,
-                            max_bytes: dense.max_bytes,
-                        };
-                    } else {
-                        self.state = CacheState::Disabled;
-                    }
-                } else {
-                    *observed_variants = base_observed.saturating_add(filled);
-                }
-            }
-            CacheState::BuildingDense {
-                data,
-                observed_variants,
-                max_bytes,
-            } => {
-                let start = data.len();
-                let needed = self.n_samples.saturating_mul(filled);
-                data.resize(start + needed, 0.0);
-                let src = &storage[..self.n_samples * filled];
-                data[start..start + needed].copy_from_slice(src);
-                *observed_variants = observed_variants.saturating_add(filled);
-                if data.len().saturating_mul(std::mem::size_of::<f64>()) > *max_bytes {
-                    self.state = CacheState::Disabled;
-                }
-            }
-            CacheState::Disabled => {}
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. } => {}
-        }
-
-        self.cursor += filled;
-        Ok(filled)
-    }
-
-    fn next_standardized_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-        allele_frequencies: &[f64],
-        variant_scales: &[f64],
-        ld_weights: Option<&[f64]>,
-    ) -> Result<Option<usize>, Self::Error> {
-        if !matches!(self.state, CacheState::Disabled) {
-            return Ok(None);
-        }
-        let filled = self.source.next_standardized_block_into(
-            max_variants,
-            storage,
-            allele_frequencies,
-            variant_scales,
-            ld_weights,
-        )?;
-        if let Some(filled) = filled {
-            self.cursor += filled;
-        }
-        Ok(filled)
-    }
-
-    fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
-        match self.state {
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. } => None,
-            _ => self.source.progress_bytes(),
-        }
-    }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        match self.state {
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. } => {
-                Some((self.cursor.min(self.n_variants), Some(self.n_variants)))
-            }
-            _ => self.source.progress_variants(),
-        }
-    }
-
-    fn block_variant_keys(&self) -> Option<&[VariantKey]> {
-        self.source.block_variant_keys()
-    }
-
-    fn take_variant_keys(&mut self) -> Option<Vec<VariantKey>> {
-        self.source.take_variant_keys()
-    }
-
-    fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
-        match &self.state {
-            CacheState::ReadyHardCall {
-                packed,
-                bytes_per_variant,
-                n_variants,
-            } => Some(HardCallPacked {
-                data: packed,
-                bytes_per_variant: *bytes_per_variant,
-                physical_n_variants: *n_variants,
-                selection: None,
-                match_kinds: None,
-                sample_selection: None,
-                sample_byte_masks: None,
-            }),
-            CacheState::Disabled => self.source.hard_call_packed(),
-            CacheState::BuildingHardCall { .. } | CacheState::BuildingDense { .. } => None,
-            CacheState::ReadyDense { .. } => None,
-        }
-    }
+/// Up to eight packed bytes as a word, call 0 lowest and zeros past the end.
+fn packed_word(bytes: &[u8]) -> u64 {
+    let mut word = [0u8; 8];
+    word[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(word)
 }
 
-fn bytes_per_variant(n_samples: usize) -> usize {
-    (n_samples + 3) / 4
-}
-
-fn pack_hard_calls_into(dst: &mut [u8], src: &[f64], n_samples: usize) -> bool {
-    for (byte_idx, out) in dst.iter_mut().enumerate() {
-        let base = byte_idx * 4;
-        let mut byte = 0u8;
-        for offset in 0..4 {
-            let sample_idx = base + offset;
-            if sample_idx >= n_samples {
-                break;
-            }
-            let val = src[sample_idx];
-            let code = if val.is_nan() {
-                1u8
-            } else if val == 0.0 {
-                0u8
-            } else if val == 1.0 {
-                2u8
-            } else if val == 2.0 {
-                3u8
-            } else {
-                return false;
-            };
-            byte |= code << (offset * 2);
-        }
-        *out = byte;
-    }
-    true
-}
-
-fn decode_packed_hard_calls(
+/// `(sum, sum of squares, calls)` of one variant's dosages over its first
+/// `n_samples` rows, or over the `n_samples` rows whose lanes are set in `masks`,
+/// four to a byte. `swap` counts the other allele.
+fn packed_variant_moments(
     bytes: &[u8],
-    dest: &mut [f64],
-    n_samples: usize,
-    table: &[[f64; 4]; 256],
-) {
-    let mut sample_idx = 0usize;
-    for &byte in bytes {
-        if sample_idx >= n_samples {
-            break;
-        }
-        let decoded = &table[byte as usize];
-        let remaining = n_samples - sample_idx;
-        let take = remaining.min(4);
-        dest[sample_idx..sample_idx + take].copy_from_slice(&decoded[..take]);
-        sample_idx += take;
-    }
-}
-
-fn hard_call_decode_table() -> &'static [[f64; 4]; 256] {
-    static TABLE: OnceLock<[[f64; 4]; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [[0.0f64; 4]; 256];
-        for byte in 0u16..256 {
-            for offset in 0..4 {
-                let code = ((byte >> (offset * 2)) & 0b11) as u8;
-                table[byte as usize][offset] = match code {
-                    0 => 0.0,
-                    1 => f64::NAN,
-                    2 => 1.0,
-                    3 => 2.0,
-                    _ => unreachable!(),
-                };
-            }
-        }
-        table
-    })
-}
-
-fn hard_call_moment_table() -> &'static [[u8; 3]; 256] {
-    static TABLE: OnceLock<[[u8; 3]; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [[0u8; 3]; 256];
-        for byte in 0u16..256 {
-            let mut ones = 0u8;
-            let mut twos = 0u8;
-            let mut calls = 0u8;
-            for offset in 0..4 {
-                match ((byte >> (offset * 2)) & 0b11) as u8 {
-                    0 => calls += 1,
-                    1 => {}
-                    2 => {
-                        ones += 1;
-                        calls += 1;
-                    }
-                    3 => {
-                        twos += 1;
-                        calls += 1;
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            table[byte as usize] = [ones, twos, calls];
-        }
-        table
-    })
-}
-
-fn hard_call_missing_mask_table() -> &'static [u8; 256] {
-    static TABLE: OnceLock<[u8; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [0u8; 256];
-        for byte in 0u16..256 {
-            let mut mask = 0u8;
-            for lane in 0..4 {
-                if ((byte >> (lane * 2)) & 0b11) == 0b01 {
-                    mask |= 1 << lane;
-                }
-            }
-            table[byte as usize] = mask;
-        }
-        table
-    })
-}
-
-fn packed_variant_moments(bytes: &[u8], n_samples: usize, swap: bool) -> (f64, f64, usize) {
-    debug_assert!(bytes.len() >= n_samples.div_ceil(4));
-
-    let full_bytes = n_samples / 4;
-    let table = hard_call_moment_table();
-    let mut ones = 0usize;
-    let mut twos = 0usize;
-    let mut calls = 0usize;
-    for &byte in &bytes[..full_bytes] {
-        let [byte_ones, byte_twos, byte_calls] = table[byte as usize];
-        ones += byte_ones as usize;
-        twos += byte_twos as usize;
-        calls += byte_calls as usize;
-    }
-
-    let tail = n_samples % 4;
-    if tail > 0 {
-        let byte = bytes[full_bytes];
-        for offset in 0..tail {
-            match (byte >> (offset * 2)) & 0b11 {
-                0 => calls += 1,
-                1 => {}
-                2 => {
-                    ones += 1;
-                    calls += 1;
-                }
-                3 => {
-                    twos += 1;
-                    calls += 1;
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    if swap {
-        twos = calls - ones - twos;
-    }
-    let sum = ones + 2 * twos;
-    let sum_sq = ones + 4 * twos;
-    (sum as f64, sum_sq as f64, calls)
-}
-
-fn packed_variant_moments_selected(
-    bytes: &[u8],
-    sample_byte_masks: &[u8],
+    masks: Option<&[u8]>,
     n_samples: usize,
     swap: bool,
 ) -> Option<(f64, f64, usize)> {
-    let mut ones = 0usize;
-    let mut twos = 0usize;
-    let mut calls = 0usize;
-    let mut selected = 0usize;
-    let moment_table = hard_call_moment_table();
-    if sample_byte_masks.len() < bytes.len() {
+    if masks.map_or(bytes.len() < n_samples.div_ceil(4), |masks| {
+        masks.len() < bytes.len()
+    }) {
         return None;
     }
-    for (&byte, &selection_mask) in bytes.iter().zip(sample_byte_masks) {
-        selected += selection_mask.count_ones() as usize;
-        if selection_mask == 0b1111 {
-            let [byte_ones, byte_twos, byte_calls] = moment_table[byte as usize];
-            ones += byte_ones as usize;
-            twos += byte_twos as usize;
-            calls += byte_calls as usize;
-        } else {
-            let mut retained = selection_mask;
-            while retained != 0 {
-                let lane = retained.trailing_zeros() as usize;
-                retained &= retained - 1;
-                match (byte >> (lane * 2)) & 0b11 {
-                    0 => calls += 1,
-                    1 => {}
-                    2 => {
-                        ones += 1;
-                        calls += 1;
-                    }
-                    3 => {
-                        twos += 1;
-                        calls += 1;
-                    }
-                    _ => unreachable!(),
-                }
+    let (mut rows, mut ones, mut twos, mut missing) = (0u32, 0u32, 0u32, 0u32);
+    for (index, chunk) in bytes.chunks(8).enumerate() {
+        let kept = match masks {
+            // Lanes 0 to 3 of a byte move to its bits 0, 2, 4 and 6.
+            Some(masks) => {
+                let lanes = packed_word(&masks[8 * index..][..chunk.len()]);
+                let pairs = (lanes | (lanes << 2)) & 0x3333_3333_3333_3333;
+                (pairs | (pairs << 1)) & EVEN_BITS
             }
-        }
+            None => match n_samples.saturating_sub(32 * index) {
+                calls if calls >= 32 => EVEN_BITS,
+                calls => EVEN_BITS & ((1u64 << (2 * calls)) - 1),
+            },
+        };
+        let low = packed_word(chunk);
+        let high = low >> 1;
+        rows += kept.count_ones();
+        ones += (high & !low & kept).count_ones();
+        twos += (high & low & kept).count_ones();
+        missing += (low & !high & kept).count_ones();
     }
-    if selected != n_samples {
+    if rows as usize != n_samples {
         return None;
     }
-
+    let calls = rows - missing;
     if swap {
         twos = calls - ones - twos;
     }
-    let sum = ones + 2 * twos;
-    let sum_sq = ones + 4 * twos;
-    Some((sum as f64, sum_sq as f64, calls))
+    let (ones, twos) = (f64::from(ones), f64::from(twos));
+    Some((ones + 2.0 * twos, ones + 4.0 * twos, calls as usize))
 }
 
 fn build_sample_byte_masks(bytes_per_variant: usize, selection: &[usize]) -> Option<Vec<u8>> {
@@ -2049,71 +1179,6 @@ pub(crate) fn for_each_packed_masked_code(
         }
     }
     (logical == n_samples).then_some(())
-}
-
-struct DenseCacheBuilder {
-    data: Vec<f64>,
-    max_bytes: usize,
-}
-
-impl DenseCacheBuilder {
-    fn from_packed(
-        packed: Vec<u8>,
-        bytes_per_variant: usize,
-        n_samples: usize,
-        observed_variants: usize,
-    ) -> Option<Self> {
-        if n_samples == 0 {
-            return None;
-        }
-        let max_bytes = cache_budget_bytes();
-        if max_bytes == 0 {
-            return None;
-        }
-        let needed = n_samples
-            .checked_mul(observed_variants)?
-            .checked_mul(std::mem::size_of::<f64>())?;
-        if needed > max_bytes {
-            return None;
-        }
-        let mut data = Vec::with_capacity(n_samples.saturating_mul(observed_variants));
-        data.resize(n_samples.saturating_mul(observed_variants), 0.0);
-        if observed_variants > 0 {
-            let table = hard_call_decode_table();
-            for variant_idx in 0..observed_variants {
-                let byte_start = variant_idx * bytes_per_variant;
-                let byte_end = byte_start + bytes_per_variant;
-                if byte_end > packed.len() {
-                    break;
-                }
-                let dest_offset = variant_idx * n_samples;
-                let dest = &mut data[dest_offset..dest_offset + n_samples];
-                decode_packed_hard_calls(&packed[byte_start..byte_end], dest, n_samples, table);
-            }
-        }
-        Some(Self { data, max_bytes })
-    }
-
-    fn push_block_range(
-        &mut self,
-        storage: &[f64],
-        start_variant: usize,
-        end_variant: usize,
-        n_samples: usize,
-    ) {
-        if end_variant <= start_variant {
-            return;
-        }
-        let variant_count = end_variant - start_variant;
-        let needed = n_samples.saturating_mul(variant_count);
-        let offset = data_offset(start_variant, n_samples);
-        let src = &storage[offset..offset + needed];
-        self.data.extend_from_slice(src);
-    }
-}
-
-fn data_offset(variant_idx: usize, n_samples: usize) -> usize {
-    variant_idx.saturating_mul(n_samples)
 }
 
 pub struct DenseBlockSource<'a> {
@@ -2208,20 +1273,13 @@ impl fmt::Display for HwePcaError {
 
 impl Error for HwePcaError {}
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HweScaler {
     frequencies: Vec<f64>,
     scales: Vec<f64>,
 }
 
 impl HweScaler {
-    fn new(frequencies: Vec<f64>, scales: Vec<f64>) -> Self {
-        Self {
-            frequencies,
-            scales,
-        }
-    }
-
     pub fn allele_frequencies(&self) -> &[f64] {
         &self.frequencies
     }
@@ -2236,56 +1294,32 @@ impl HweScaler {
         variant_range: Range<usize>,
         par: Par,
     ) {
-        let start = variant_range.start;
-        let end = variant_range.end;
-        let freqs = &self.frequencies[start..end];
-        let scales = &self.scales[start..end];
-        standardize_block_impl(block, freqs, scales, par);
-    }
-}
-
-fn standardize_block_impl(block: MatMut<'_, f64>, freqs: &[f64], scales: &[f64], par: Par) {
-    let filled = freqs.len();
-
-    debug_assert_eq!(filled, block.ncols());
-    debug_assert_eq!(filled, scales.len());
-    let block = block.subcols_mut(0, filled);
-
-    let apply_standardization = |mut column: ColMut<'_, f64>, mean: f64, inv: f64| {
-        if inv == 0.0 {
-            column.fill(0.0);
-            return;
-        }
-
-        let contiguous = column
-            .try_as_col_major_mut()
-            .expect("projection block column must be contiguous");
-        let values = contiguous.as_slice_mut();
-        standardize_column_simd(values, mean, inv);
-    };
-
-    let use_parallel = filled >= 32 && par.degree() > 1;
-
-    if use_parallel {
-        block
-            .par_col_iter_mut()
-            .enumerate()
-            .for_each(|(idx, column)| {
-                let freq = freqs[idx];
-                let scale = scales[idx];
-                let mean = 2.0 * freq;
-                let denom = scale.max(HWE_SCALE_FLOOR);
-                let inv = if denom > 0.0 { denom.recip() } else { 0.0 };
-                apply_standardization(column, mean, inv);
-            });
-    } else {
-        for (idx, column) in block.col_iter_mut().enumerate() {
-            let freq = freqs[idx];
-            let scale = scales[idx];
-            let mean = 2.0 * freq;
-            let denom = scale.max(HWE_SCALE_FLOOR);
-            let inv = if denom > 0.0 { denom.recip() } else { 0.0 };
-            apply_standardization(column, mean, inv);
+        let freqs = &self.frequencies[variant_range.clone()];
+        let scales = &self.scales[variant_range];
+        let standardize = |variant: usize, column: ColMut<'_, f64>| {
+            let mean = 2.0 * freqs[variant];
+            let inv = scales[variant].max(HWE_SCALE_FLOOR).recip();
+            let column = column
+                .try_as_col_major_mut()
+                .expect("a genotype block's columns are contiguous");
+            for value in column.as_slice_mut() {
+                *value = if value.is_finite() {
+                    (*value - mean) * inv
+                } else {
+                    0.0
+                };
+            }
+        };
+        let block = block.subcols_mut(0, freqs.len());
+        if freqs.len() >= 32 && par.degree() > 1 {
+            block
+                .par_col_iter_mut()
+                .enumerate()
+                .for_each(|(variant, column)| standardize(variant, column));
+        } else {
+            for (variant, column) in block.col_iter_mut().enumerate() {
+                standardize(variant, column);
+            }
         }
     }
 }
@@ -2312,15 +1346,11 @@ pub(crate) fn apply_ld_weights(
     }
 }
 
-struct VariantStatsCache {
-    frequencies: Vec<f64>,
-    scales: Vec<f64>,
+/// What the fit keeps of every variant's own distribution, in stream order.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VariantStatistics {
+    scaler: HweScaler,
     standardized_sums_sq: Vec<f64>,
-    block_sums: Vec<f64>,
-    block_sums_sq: Vec<f64>,
-    block_calls: Vec<usize>,
-    finalized_len: Option<usize>,
-    write_pos: usize,
 }
 
 fn finalize_variant_moments(sum: f64, sum_sq: f64, calls: usize) -> (f64, f64, f64) {
@@ -2337,562 +1367,51 @@ fn finalize_variant_moments(sum: f64, sum_sq: f64, calls: usize) -> (f64, f64, f
     (allele_freq, scale, standardized_sum_sq)
 }
 
-impl VariantStatsCache {
-    fn new(block_capacity: usize, variant_capacity_hint: usize) -> Self {
-        let frequencies = Vec::with_capacity(variant_capacity_hint);
-        let scales = Vec::with_capacity(variant_capacity_hint);
-        let standardized_sums_sq = Vec::with_capacity(variant_capacity_hint);
-        Self {
-            frequencies,
-            scales,
-            standardized_sums_sq,
-            block_sums: vec![0.0; block_capacity],
-            block_sums_sq: vec![0.0; block_capacity],
-            block_calls: vec![0usize; block_capacity],
-            finalized_len: None,
-            write_pos: 0,
+/// `(sum, sum of squares, calls)` over the non-missing values of a column.
+fn finite_moments(column: ColRef<'_, f64>) -> (f64, f64, usize) {
+    let column = column
+        .try_as_col_major()
+        .expect("a genotype block's columns are contiguous");
+    let (mut sum, mut sum_sq, mut calls) = (0.0, 0.0, 0);
+    for value in column.as_slice() {
+        if value.is_finite() {
+            sum += value;
+            sum_sq += value * value;
+            calls += 1;
         }
     }
+    (sum, sum_sq, calls)
+}
 
-    fn is_finalized(&self) -> bool {
-        self.finalized_len.is_some()
+impl VariantStatistics {
+    pub(crate) fn from_moments(moments: &[(f64, f64, usize)]) -> Self {
+        let mut statistics = Self::default();
+        statistics.push_moments(moments);
+        statistics
     }
 
-    fn ensure_statistics(&mut self, block: MatRef<'_, f64>, variant_range: Range<usize>, par: Par) {
-        if self.is_finalized() {
-            return;
-        }
+    fn len(&self) -> usize {
+        self.standardized_sums_sq.len()
+    }
 
-        assert!(variant_range.start == self.write_pos);
-
-        let filled = block.ncols();
-        {
-            let sums_slice = &mut self.block_sums[..filled];
-            let sums_sq_slice = &mut self.block_sums_sq[..filled];
-            let calls_slice = &mut self.block_calls[..filled];
-
-            let use_parallel = filled >= 32 && par.degree() > 1;
-
-            if use_parallel {
-                sums_slice
-                    .par_iter_mut()
-                    .zip(sums_sq_slice.par_iter_mut())
-                    .zip(calls_slice.par_iter_mut())
-                    .zip(block.par_col_iter())
-                    .for_each(|(((sum_slot, sum_sq_slot), calls_slot), column)| {
-                        let contiguous = column
-                            .try_as_col_major()
-                            .expect("variant block column must be contiguous");
-                        let (sum, sum_sq, calls) =
-                            sum_sum_sq_and_count_finite(contiguous.as_slice());
-                        *sum_slot = sum;
-                        *sum_sq_slot = sum_sq;
-                        *calls_slot = calls;
-                    });
-            } else {
-                sums_slice
-                    .iter_mut()
-                    .zip(sums_sq_slice.iter_mut())
-                    .zip(calls_slice.iter_mut())
-                    .zip(block.col_iter())
-                    .for_each(|(((sum_slot, sum_sq_slot), calls_slot), column)| {
-                        let contiguous = column
-                            .try_as_col_major()
-                            .expect("variant block column must be contiguous");
-                        let (sum, sum_sq, calls) =
-                            sum_sum_sq_and_count_finite(contiguous.as_slice());
-                        *sum_slot = sum;
-                        *sum_sq_slot = sum_sq;
-                        *calls_slot = calls;
-                    });
-            }
-        }
-
-        let end = variant_range.end;
-        self.ensure_capacity(end);
-
-        let freq_slice = &mut self.frequencies[variant_range.clone()];
-        let scale_slice = &mut self.scales[variant_range.clone()];
-        let standardized_sums_sq_slice = &mut self.standardized_sums_sq[variant_range.clone()];
-        let sums_slice = &self.block_sums[..filled];
-        let sums_sq_slice = &self.block_sums_sq[..filled];
-        let calls_slice = &self.block_calls[..filled];
-
-        for idx in 0..filled {
-            let sum = sums_slice[idx];
-            let sum_sq = sums_sq_slice[idx];
-            let calls = calls_slice[idx];
+    fn push_moments(&mut self, moments: &[(f64, f64, usize)]) {
+        for &(sum, sum_sq, calls) in moments {
             let (frequency, scale, standardized_sum_sq) =
                 finalize_variant_moments(sum, sum_sq, calls);
-            freq_slice[idx] = frequency;
-            scale_slice[idx] = scale;
-            standardized_sums_sq_slice[idx] = standardized_sum_sq;
+            self.scaler.frequencies.push(frequency);
+            self.scaler.scales.push(scale);
+            self.standardized_sums_sq.push(standardized_sum_sq);
         }
-
-        self.write_pos = end;
-
-        assert!(self.frequencies.len() >= end);
-        assert!(self.scales.len() >= end);
     }
 
-    fn finalize(&mut self) {
-        self.frequencies.truncate(self.write_pos);
-        self.scales.truncate(self.write_pos);
-        self.standardized_sums_sq.truncate(self.write_pos);
-        self.finalized_len = Some(self.write_pos);
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.finalized_len.unwrap_or(self.write_pos)
-    }
-
-    fn into_parts(self) -> Option<(HweScaler, Vec<f64>)> {
-        if self.finalized_len.is_some() {
-            Some((
-                HweScaler::new(self.frequencies, self.scales),
-                self.standardized_sums_sq,
-            ))
+    fn push_block(&mut self, block: MatRef<'_, f64>, par: Par) {
+        let moments: Vec<_> = if block.ncols() >= 32 && par.degree() > 1 {
+            block.par_col_iter().map(finite_moments).collect()
         } else {
-            None
-        }
-    }
-
-    fn ensure_capacity(&mut self, required: usize) {
-        if self.frequencies.len() >= required {
-            return;
-        }
-
-        let freq_capacity = self.frequencies.capacity();
-        if freq_capacity < required {
-            let block_capacity = self.block_sums.len();
-            let growth_from_capacity = freq_capacity + freq_capacity / 2;
-            let growth_from_block = self.write_pos.saturating_add(block_capacity);
-            let mut target = required
-                .max(growth_from_capacity)
-                .max(growth_from_block)
-                .max(1);
-
-            if target <= freq_capacity {
-                target = required;
-            }
-
-            let additional_capacity = target - freq_capacity;
-            self.frequencies.reserve_exact(additional_capacity);
-            self.scales.reserve_exact(additional_capacity);
-            self.standardized_sums_sq.reserve_exact(additional_capacity);
-        }
-
-        let additional = required - self.frequencies.len();
-        self.frequencies
-            .extend(std::iter::repeat_n(0.0, additional));
-        self.scales.extend(std::iter::repeat_n(0.0, additional));
-        self.standardized_sums_sq
-            .extend(std::iter::repeat_n(0.0, additional));
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SimdLaneSelection {
-    Lanes4,
-    Lanes2,
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-const _: () = {
-    // Ensure the two-lane variant stays in use on targets that never select it at runtime.
-    let _ = SimdLaneSelection::Lanes2;
-};
-
-#[inline(always)]
-fn record_simd_lane_diagnostic(
-    stage: &'static str,
-    selection: SimdLaneSelection,
-) -> SimdLaneSelection {
-    log::debug!("SIMD lane selection stage {stage} -> {selection:?}");
-    selection
-}
-
-fn detected_simd_lane_selection() -> SimdLaneSelection {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        static DETECTED: OnceLock<SimdLaneSelection> = OnceLock::new();
-        return *DETECTED.get_or_init(|| {
-            let selection =
-                if cfg!(target_feature = "avx") && std::arch::is_x86_feature_detected!("avx") {
-                    SimdLaneSelection::Lanes4
-                } else {
-                    SimdLaneSelection::Lanes2
-                };
-            record_simd_lane_diagnostic("x86 runtime detection", selection)
-        });
-    }
-
-    #[cfg(all(
-        not(any(target_arch = "x86", target_arch = "x86_64")),
-        any(target_arch = "aarch64", target_arch = "wasm32")
-    ))]
-    {
-        record_simd_lane_diagnostic("default lanes4 architecture", SimdLaneSelection::Lanes4)
-    }
-
-    #[cfg(not(any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "wasm32"
-    )))]
-    {
-        return record_simd_lane_diagnostic("portable fallback", SimdLaneSelection::Lanes2);
-    }
-}
-
-#[inline(always)]
-fn standardize_column_simd(values: &mut [f64], mean: f64, inv: f64) {
-    match detected_simd_lane_selection() {
-        #[cfg(any(
-            target_feature = "avx",
-            target_arch = "aarch64",
-            target_arch = "wasm32"
-        ))]
-        SimdLaneSelection::Lanes4 => {
-            standardize_column_simd_lanes4(values, mean, inv);
-        }
-        _ => standardize_column_simd_impl_lanes2(values, mean, inv),
-    }
-}
-
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn standardize_column_simd_lanes4(values: &mut [f64], mean: f64, inv: f64) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    // SAFETY: The AVX-specific implementation is only compiled on x86 targets
-    // and this branch is taken after `detected_simd_lane_selection` confirmed
-    // that the CPU supports the required feature set.
-    unsafe {
-        standardize_column_simd_avx(values, mean, inv);
-    }
-
-    #[cfg(all(
-        not(any(target_arch = "x86", target_arch = "x86_64")),
-        any(target_arch = "aarch64", target_arch = "wasm32")
-    ))]
-    {
-        standardize_column_simd_impl_lanes4(values, mean, inv);
-    }
-}
-
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx")]
-/// # Safety
-/// The caller must ensure the current CPU supports AVX instructions. All call
-/// sites guard this by checking `std::arch::is_x86_feature_detected!("avx")` or
-/// by only invoking it in configurations where AVX is guaranteed to be present.
-unsafe fn standardize_column_simd_avx(values: &mut [f64], mean: f64, inv: f64) {
-    standardize_column_simd_impl_lanes4(values, mean, inv);
-}
-
-#[inline(always)]
-fn standardize_column_simd_impl_lanes2(values: &mut [f64], mean: f64, inv: f64) {
-    let (chunks, remainder) = values.as_chunks_mut::<2>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 2>::from_array(*chunk);
-        let lane_values = lane.to_array();
-        let mut result = [0.0; 2];
-        if lane_values[0].is_finite() {
-            result[0] = (lane_values[0] - mean) * inv;
-        }
-        if lane_values[1].is_finite() {
-            result[1] = (lane_values[1] - mean) * inv;
-        }
-        *chunk = result;
-    }
-
-    for value in remainder {
-        let raw = *value;
-        *value = if raw.is_finite() {
-            (raw - mean) * inv
-        } else {
-            0.0
+            block.col_iter().map(finite_moments).collect()
         };
+        self.push_moments(&moments);
     }
-}
-
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn standardize_column_simd_impl_lanes4(values: &mut [f64], mean: f64, inv: f64) {
-    let (chunks, remainder) = values.as_chunks_mut::<4>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 4>::from_array(*chunk);
-        let lane_values = lane.to_array();
-        let mut result = [0.0; 4];
-        if lane_values[0].is_finite() {
-            result[0] = (lane_values[0] - mean) * inv;
-        }
-        if lane_values[1].is_finite() {
-            result[1] = (lane_values[1] - mean) * inv;
-        }
-        if lane_values[2].is_finite() {
-            result[2] = (lane_values[2] - mean) * inv;
-        }
-        if lane_values[3].is_finite() {
-            result[3] = (lane_values[3] - mean) * inv;
-        }
-        *chunk = result;
-    }
-
-    for value in remainder {
-        let raw = *value;
-        *value = if raw.is_finite() {
-            (raw - mean) * inv
-        } else {
-            0.0
-        };
-    }
-}
-
-#[cfg(test)]
-#[inline(always)]
-fn standardize_column_simd_full(values: &mut [f64], mean: f64, inv: f64) {
-    match detected_simd_lane_selection() {
-        #[cfg(any(
-            target_feature = "avx",
-            target_arch = "aarch64",
-            target_arch = "wasm32"
-        ))]
-        SimdLaneSelection::Lanes4 => {
-            standardize_column_simd_full_lanes4(values, mean, inv);
-        }
-        _ => standardize_column_simd_full_impl_lanes2(values, mean, inv),
-    }
-}
-
-#[cfg(test)]
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn standardize_column_simd_full_lanes4(values: &mut [f64], mean: f64, inv: f64) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    // SAFETY: The AVX path is only taken on x86 targets when the runtime lane
-    // selection confirmed AVX support.
-    unsafe {
-        standardize_column_simd_full_avx(values, mean, inv);
-    }
-
-    #[cfg(all(
-        not(any(target_arch = "x86", target_arch = "x86_64")),
-        any(target_arch = "aarch64", target_arch = "wasm32")
-    ))]
-    {
-        standardize_column_simd_full_impl_lanes4(values, mean, inv);
-    }
-}
-
-#[cfg(test)]
-#[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "avx"
-))]
-#[target_feature(enable = "avx")]
-/// # Safety
-/// Callers must guarantee AVX availability; runtime dispatch ensures that the
-/// function is only invoked when the CPU advertises the capability.
-unsafe fn standardize_column_simd_full_avx(values: &mut [f64], mean: f64, inv: f64) {
-    standardize_column_simd_full_impl_lanes4(values, mean, inv);
-}
-
-#[cfg(test)]
-#[inline(always)]
-fn standardize_column_simd_full_impl_lanes2(values: &mut [f64], mean: f64, inv: f64) {
-    let mean_simd = Simd::<f64, 2>::splat(mean);
-    let inv_simd = Simd::<f64, 2>::splat(inv);
-
-    let (chunks, remainder) = values.as_chunks_mut::<2>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 2>::from_array(*chunk);
-        let standardized = (lane - mean_simd) * inv_simd;
-        *chunk = standardized.to_array();
-    }
-
-    for value in remainder {
-        *value = (*value - mean) * inv;
-    }
-}
-
-#[cfg(test)]
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn standardize_column_simd_full_impl_lanes4(values: &mut [f64], mean: f64, inv: f64) {
-    let mean_simd = Simd::<f64, 4>::splat(mean);
-    let inv_simd = Simd::<f64, 4>::splat(inv);
-
-    let (chunks, remainder) = values.as_chunks_mut::<4>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 4>::from_array(*chunk);
-        let standardized = (lane - mean_simd) * inv_simd;
-        *chunk = standardized.to_array();
-    }
-
-    for value in remainder {
-        *value = (*value - mean) * inv;
-    }
-}
-
-#[inline(always)]
-fn sum_sum_sq_and_count_finite(values: &[f64]) -> (f64, f64, usize) {
-    match detected_simd_lane_selection() {
-        #[cfg(any(
-            target_feature = "avx",
-            target_arch = "aarch64",
-            target_arch = "wasm32"
-        ))]
-        SimdLaneSelection::Lanes4 => {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: Runtime detection guaranteed AVX is present before
-            // dispatching to the specialized implementation.
-            unsafe {
-                return sum_sum_sq_and_count_finite_avx(values);
-            }
-
-            #[cfg(all(
-                not(any(target_arch = "x86", target_arch = "x86_64")),
-                any(target_arch = "aarch64", target_arch = "wasm32")
-            ))]
-            {
-                log::debug!(
-                    "Using generic four-lane moment implementation for non-x86 architecture"
-                );
-                sum_sum_sq_and_count_finite_impl_lanes4(values)
-            }
-
-            #[cfg(not(any(
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "aarch64",
-                target_arch = "wasm32"
-            )))]
-            {
-                log::warn!(
-                    "Falling back to two-lane moment implementation despite four-lane selection"
-                );
-                return sum_sum_sq_and_count_finite_impl_lanes2(values);
-            }
-        }
-        _ => sum_sum_sq_and_count_finite_impl_lanes2(values),
-    }
-}
-
-#[inline(always)]
-fn sum_sum_sq_and_count_finite_impl_lanes2(values: &[f64]) -> (f64, f64, usize) {
-    let mut sum = 0.0;
-    let mut sum_sq = 0.0;
-    let mut count = 0usize;
-
-    let (chunks, remainder) = values.as_chunks::<2>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 2>::from_array(*chunk);
-        let lane_values = lane.to_array();
-        if lane_values[0].is_finite() {
-            sum += lane_values[0];
-            sum_sq = lane_values[0].mul_add(lane_values[0], sum_sq);
-            count += 1;
-        }
-        if lane_values[1].is_finite() {
-            sum += lane_values[1];
-            sum_sq = lane_values[1].mul_add(lane_values[1], sum_sq);
-            count += 1;
-        }
-    }
-
-    for &value in remainder {
-        if value.is_finite() {
-            sum += value;
-            sum_sq = value.mul_add(value, sum_sq);
-            count += 1;
-        }
-    }
-
-    (sum, sum_sq, count)
-}
-
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn sum_sum_sq_and_count_finite_impl_lanes4(values: &[f64]) -> (f64, f64, usize) {
-    let mut sum = 0.0;
-    let mut sum_sq = 0.0;
-    let mut count = 0usize;
-
-    let (chunks, remainder) = values.as_chunks::<4>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 4>::from_array(*chunk);
-        let lane_values = lane.to_array();
-        if lane_values[0].is_finite() {
-            sum += lane_values[0];
-            sum_sq = lane_values[0].mul_add(lane_values[0], sum_sq);
-            count += 1;
-        }
-        if lane_values[1].is_finite() {
-            sum += lane_values[1];
-            sum_sq = lane_values[1].mul_add(lane_values[1], sum_sq);
-            count += 1;
-        }
-        if lane_values[2].is_finite() {
-            sum += lane_values[2];
-            sum_sq = lane_values[2].mul_add(lane_values[2], sum_sq);
-            count += 1;
-        }
-        if lane_values[3].is_finite() {
-            sum += lane_values[3];
-            sum_sq = lane_values[3].mul_add(lane_values[3], sum_sq);
-            count += 1;
-        }
-    }
-
-    for &value in remainder {
-        if value.is_finite() {
-            sum += value;
-            sum_sq = value.mul_add(value, sum_sq);
-            count += 1;
-        }
-    }
-
-    (sum, sum_sq, count)
-}
-
-#[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "avx"
-))]
-#[target_feature(enable = "avx")]
-/// # Safety
-/// Callers must ensure AVX is supported by the running CPU. Runtime feature
-/// checks protect all invocations of this function.
-unsafe fn sum_sum_sq_and_count_finite_avx(values: &[f64]) -> (f64, f64, usize) {
-    sum_sum_sq_and_count_finite_impl_lanes4(values)
 }
 
 /// Which route produced the eigenpairs.
@@ -2953,17 +1472,6 @@ impl FitDiagnostics {
             subspace_delta: None,
             boundary_gap: None,
             restarts: 0,
-        }
-    }
-
-    /// The in-core partial solve over an already-formed Gram: still one genome
-    /// pass, but the eigenpairs themselves come from an iteration that can stop
-    /// short of the requested count.
-    fn dense_partial(converged: bool) -> Self {
-        Self {
-            solver: FitSolver::Dense,
-            converged,
-            ..Self::exact_dense()
         }
     }
 }
@@ -3047,19 +1555,6 @@ impl HwePcaModel {
         Self::fit_k_with_options_and_progress(source, components, &FitOptions::default(), &progress)
     }
 
-    pub fn fit_k_with_progress<S, P>(
-        source: &mut S,
-        components: usize,
-        progress: &Arc<P>,
-    ) -> Result<Self, HwePcaError>
-    where
-        S: VariantBlockSource + Send,
-        S::Error: Error + Send + Sync + 'static,
-        P: FitProgressObserver + Send + Sync + 'static,
-    {
-        Self::fit_k_with_options_and_progress(source, components, &FitOptions::default(), progress)
-    }
-
     pub fn fit_k_with_options_and_progress<S, P>(
         source: &mut S,
         components: usize,
@@ -3109,19 +1604,7 @@ impl HwePcaModel {
         let block_capacity =
             adaptive_block_capacity(source.block_storage_samples(), n_variants_hint);
         let product_chunk = product_chunk_width(source.block_storage_samples());
-        let ld_hint = if n_variants_hint > 0 {
-            n_variants_hint
-        } else if let Some(keys) = options
-            .ld
-            .as_ref()
-            .and_then(|cfg| cfg.variant_keys.as_ref())
-        {
-            keys.len()
-        } else {
-            0
-        };
-
-        let ld_config = options.resolved_ld(ld_hint)?;
+        let ld_windows = options.ld_windows(n_variants_hint)?;
 
         // Dense or matrix-free is a question about work, not about whether an
         // n×n allocation happens to fit; see `covariance_computation_mode`.
@@ -3130,123 +1613,56 @@ impl HwePcaModel {
         let gram_mode =
             covariance_computation_mode(n_samples, n_variants_hint, target_components, gram_budget);
 
-        let mut cached_source = CachedVariantBlockSource::new(
-            source,
-            matches!(gram_mode, CovarianceComputationMode::Partial) || options.cache_source,
-        );
-        let source = &mut cached_source;
-
-        // Compute LD weights first if requested (applies to both paths).
-        //
-        // That pass streams every variant through a `VariantStatsCache`, so it
-        // ends holding exactly the scaler and observed-variant count the fit
-        // needs next — same source, same block width, same variant order, same
-        // `ensure_statistics` arithmetic, and the source cache it warmed serves
-        // both. Recomputing them costs a second full traversal of the genome to
-        // arrive at a bit-identical answer, which at 500k variants is not a
-        // micro-optimization but a whole redundant read of the dataset.
-        let (ld_weights_arc, ld_weights, ld_pass_stats) = if let Some(ld_cfg) = ld_config {
-            let (ld_scaler, ld_standardized_sums_sq, ld_observed_variants, ld_weights_computed) =
-                compute_stats_and_ld_weights(
+        // The LD pass comes first and takes every variant's statistics on the
+        // way: the scaler and the variant count the fit needs next, which would
+        // cost another traversal to compute again to the same bits.
+        let (ld_statistics, ld_weights) = match ld_windows {
+            Some(windows) => {
+                let (statistics, weights) = compute_stats_and_ld_weights(
                     source,
                     block_capacity,
-                    ld_cfg,
+                    windows,
                     n_variants_hint,
                     progress,
                     par,
                 )?;
-            let ld_arc = Arc::<[f64]>::from(ld_weights_computed.weights.clone().into_boxed_slice());
-            (
-                Some(ld_arc),
-                Some(ld_weights_computed),
-                Some((ld_scaler, ld_standardized_sums_sq, ld_observed_variants)),
-            )
-        } else {
-            (None, None, None)
+                (Some(statistics), Some(weights))
+            }
+            None => (None, None),
         };
-
-        // Reset source after LD computation
-        if ld_weights_arc.is_some() {
-            source
-                .reset()
-                .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-        }
+        let ld_weights_arc = ld_weights
+            .as_ref()
+            .map(|ld| Arc::<[f64]>::from(ld.weights.as_slice()));
 
         // Choose between dense and matrix-free paths
-        let (mut decomposition, scaler, standardized_sums_sq, observed_variants) = match gram_mode {
+        let (mut decomposition, statistics) = match gram_mode {
             CovarianceComputationMode::Dense => {
                 // PATH A: Dense - the exact reference solve, for problems small
                 // enough that forming C is the cheaper way to get it.
                 //
-                // This path does not reuse `ld_pass_stats`: it recomputes the
+                // This path does not reuse the LD pass's: it recomputes the
                 // statistics inside the traversal it has to make anyway to
                 // accumulate the covariance, so there is no pass to save, and
                 // the fused loop stays a single self-contained pass.
-                let (scaler, standardized_sums_sq, observed_variants, covariance) =
-                    compute_stats_and_covariance_blockwise(
-                        source,
-                        block_capacity,
-                        par,
-                        progress,
-                        n_variants_hint,
-                        ld_weights_arc.clone(),
-                    )?;
+                let (statistics, covariance) = compute_stats_and_covariance_blockwise(
+                    source,
+                    block_capacity,
+                    par,
+                    progress,
+                    n_variants_hint,
+                    ld_weights_arc.clone(),
+                )?;
 
-                // Decompose the dense covariance matrix
-                let eig_result = self_adjoint_eigen_seq(covariance.as_ref(), Side::Upper);
-                let decomposition = match eig_result {
-                    Ok((eigenvalues, eigenvectors)) => {
-                        let eigenvalues_diag = eigenvalues.as_ref();
-                        let eigenvectors_mat = eigenvectors.as_ref();
-                        let n_eig = eigenvalues_diag.dim();
-
-                        // Only retain genuinely positive eigenvalues. Rank-deficient
-                        // data yields zero or tiny-negative numerical artifacts that
-                        // are not real principal components; the matrix-free and
-                        // dense-operator paths apply the same `EIGENVALUE_EPSILON`
-                        // filter, so the normal dense path must agree.
-                        let positive = (0..n_eig)
-                            .filter(|&i| eigenvalues_diag[i] > EIGENVALUE_EPSILON)
-                            .count();
-                        let keep = positive.min(target_components);
-
-                        // Create index-value pairs for sorting (descending by eigenvalue)
-                        let mut indexed_values: Vec<(usize, f64)> =
-                            (0..n_eig).map(|i| (i, eigenvalues_diag[i])).collect();
-
-                        // Select top `keep` positive components by eigenvalue magnitude
-                        let kept = select_top_k_desc(&mut indexed_values, keep);
-
-                        // Extract selected values and vectors
-                        let selected_values: Vec<f64> =
-                            indexed_values[..kept].iter().map(|(_, val)| *val).collect();
-                        let selected_vectors =
-                            Mat::from_fn(eigenvectors_mat.nrows(), kept, |row, col| {
-                                let original_col = indexed_values[col].0;
-                                eigenvectors_mat[(row, original_col)]
-                            });
-
-                        Eigenpairs {
-                            values: selected_values,
-                            vectors: selected_vectors,
-                            diagnostics: Some(FitDiagnostics::exact_dense()),
-                            factor_products: None,
-                        }
-                    }
-                    Err(e) => {
-                        return Err(HwePcaError::Eigen(format!(
-                            "Eigendecomposition failed: {:?}",
-                            e
-                        )));
-                    }
+                let (values, vectors) =
+                    leading_eigenpairs(covariance.as_ref(), 1.0, target_components)?;
+                let decomposition = Eigenpairs {
+                    values,
+                    vectors,
+                    diagnostics: Some(FitDiagnostics::exact_dense()),
+                    factor_products: None,
                 };
 
-                (
-                    decomposition,
-                    scaler,
-                    standardized_sums_sq,
-                    observed_variants,
-                )
+                (decomposition, statistics)
             }
             CovarianceComputationMode::Partial => {
                 // PATH B: Matrix-free - For biobank-scale datasets
@@ -3256,47 +1672,37 @@ impl HwePcaModel {
                     gram_bytes.unwrap_or(usize::MAX)
                 );
 
-                // Statistics: reused from the LD pass when there was one,
-                // computed in a pass of their own when there was not.
-                let (scaler, standardized_sums_sq, observed_variants) = match (
-                    ld_pass_stats,
-                    options.precomputed_variant_statistics.as_ref(),
-                ) {
-                    (Some(stats), _) => stats,
-                    (None, Some(stats)) if stats.matches(n_samples, n_variants_hint) => {
+                // Statistics: reused from the LD pass or from the variant
+                // filters, computed in a pass of their own when there was neither.
+                let stats_progress = StageProgressHandle::new(
+                    Arc::clone(progress),
+                    FitProgressStage::AlleleStatistics,
+                );
+                let statistics = match (ld_statistics, &options.variant_statistics) {
+                    (Some(statistics), _) => statistics,
+                    (None, Some(statistics)) => {
+                        if statistics.len() != n_variants_hint {
+                            return Err(HwePcaError::InvalidInput(
+                                "precomputed variant statistics do not match the fit source",
+                            ));
+                        }
                         progress
                             .on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
-                        progress
-                            .on_stage_advance(FitProgressStage::AlleleStatistics, n_variants_hint);
-                        progress.on_stage_finish(FitProgressStage::AlleleStatistics);
-                        stats.cloned_parts()
-                    }
-                    (None, Some(_)) => {
-                        return Err(HwePcaError::InvalidInput(
-                            "precomputed variant statistics do not match the fit source",
-                        ));
+                        stats_progress.advance(n_variants_hint);
+                        stats_progress.finish();
+                        statistics.clone()
                     }
                     (None, None) => {
                         progress
                             .on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
-                        let stats_progress = StageProgressHandle::new(
-                            Arc::clone(progress),
-                            FitProgressStage::AlleleStatistics,
-                        );
-                        compute_variant_statistics(
-                            source,
-                            block_capacity,
-                            par,
-                            stats_progress,
-                            n_variants_hint,
-                        )?
+                        compute_variant_statistics(source, block_capacity, par, stats_progress)?
                     }
                 };
 
                 // Every adaptive solver application is one complete genome
                 // pass. The handle lives in the operator so decoded-block
                 // completion, rather than mere reads, drives the pass ETA.
-                progress.on_stage_start(FitProgressStage::GramMatrix, observed_variants);
+                progress.on_stage_start(FitProgressStage::GramMatrix, statistics.len());
                 let gram_progress_handle = Some(StageProgressHandle::new(
                     Arc::clone(progress),
                     FitProgressStage::GramMatrix,
@@ -3305,45 +1711,30 @@ impl HwePcaModel {
                     source,
                     block_capacity,
                     product_chunk,
-                    n_variants_hint,
-                    observed_variants,
-                    scaler.clone(),
+                    statistics.scaler.clone(),
                     ld_weights_arc.clone(),
-                    gram_progress_handle.clone(),
+                    gram_progress_handle,
                 );
 
                 // Run matrix-free eigensolver
                 let decomposition_result = compute_covariance_eigenpairs(
                     &operator,
                     par,
-                    CovarianceComputationMode::Partial,
                     target_components,
                     options.max_passes,
-                    gram_progress_handle.as_ref(),
                 );
-
-                // Extract source and scaler from operator (ownership handled)
-                operator.into_parts();
 
                 progress.on_stage_finish(FitProgressStage::GramMatrix);
 
-                (
-                    decomposition_result?,
-                    scaler,
-                    standardized_sums_sq,
-                    observed_variants,
-                )
+                (decomposition_result?, statistics)
             }
         };
 
-        let variant_count = scaler.variant_scales().len();
-        debug_assert_eq!(variant_count, observed_variants);
-        if variant_count == 0 {
-            return Err(HwePcaError::InvalidInput(
-                "HWE PCA requires at least one variant",
-            ));
-        }
-
+        let VariantStatistics {
+            scaler,
+            standardized_sums_sq,
+        } = statistics;
+        let variant_count = standardized_sums_sq.len();
         log::info!("Observed {} variants during PCA fitting", variant_count);
 
         if decomposition.values.is_empty() {
@@ -3377,33 +1768,44 @@ impl HwePcaModel {
         // standardized matrix to recompute it to roundoff. Only the dense route,
         // or a basis whose images did not fit the Krylov budget, still costs a
         // traversal, which forms `B` and — out of the same blocks — `BᵀB`.
-        let (mut loadings, restricted_gram) = match decomposition.factor_products.take() {
+        progress.on_stage_start(FitProgressStage::Loadings, variant_count);
+        let mut loadings = match decomposition.factor_products.take() {
             Some(cross_products) => {
                 debug_assert_eq!(cross_products.nrows(), variant_count);
-                progress.on_stage_start(FitProgressStage::Loadings, variant_count);
-                let width = cross_products.ncols();
-                let mut restricted_gram = Mat::zeros(width, width);
-                gram_rows(
-                    restricted_gram.as_mut(),
-                    cross_products.as_ref(),
-                    cross_products.as_ref(),
-                );
                 progress.on_stage_advance(FitProgressStage::Loadings, variant_count);
-                progress.on_stage_finish(FitProgressStage::Loadings);
-                (cross_products, restricted_gram)
+                cross_products
             }
-            None => compute_loading_cross_products(
-                source,
-                &scaler,
-                variant_count,
-                block_capacity,
-                product_chunk,
-                decomposition.vectors.as_ref(),
-                ld_weights_arc.as_deref(),
-                progress,
-                par,
-            )?,
+            None => {
+                let width = decomposition.vectors.ncols();
+                let operator = StandardizedCovarianceOp::new(
+                    source,
+                    block_capacity,
+                    product_chunk,
+                    scaler.clone(),
+                    ld_weights_arc.clone(),
+                    Some(StageProgressHandle::new(
+                        Arc::clone(progress),
+                        FitProgressStage::Loadings,
+                    )),
+                );
+                let mut image = Mat::zeros(n_samples, width);
+                let mut cross_products = Mat::zeros(variant_count, width);
+                operator.apply_with_factor(
+                    image.as_mut(),
+                    Some(cross_products.as_mut()),
+                    decomposition.vectors.as_ref(),
+                    par,
+                )?;
+                cross_products
+            }
         };
+        progress.on_stage_finish(FitProgressStage::Loadings);
+        let mut restricted_gram = Mat::zeros(loadings.ncols(), loadings.ncols());
+        gram_rows(
+            restricted_gram.as_mut(),
+            loadings.as_ref(),
+            loadings.as_ref(),
+        );
 
         // Total variance = trace(covariance) = ‖X‖²_F / (n−1), where X is the
         // standardized (optionally LD-weighted) genotype matrix. Its per-variant
@@ -3425,7 +1827,11 @@ impl HwePcaModel {
         // annihilates that mass against the genotypes `B` was formed from, so the
         // eigenvalues, singular values, scores and loadings assembled below all
         // describe one and the same matrix instead of three nearby ones.
-        let (eigenvalues, rotation) = rayleigh_ritz_rotation(restricted_gram.as_ref(), n_samples)?;
+        let (eigenvalues, rotation) = leading_eigenpairs(
+            restricted_gram.as_ref(),
+            ((n_samples - 1) as f64).recip(),
+            restricted_gram.ncols(),
+        )?;
         if eigenvalues.is_empty() {
             return Err(HwePcaError::Eigen(
                 "No component survived the final refinement against the streamed genotypes; \
@@ -3597,7 +2003,6 @@ impl HwePcaModel {
     pub fn set_genome_build(&mut self, build: Option<String>) {
         self.genome_build = build;
     }
-
 }
 
 struct StandardizedCovarianceOp<'a, S, P>
@@ -3606,10 +2011,8 @@ where
     S::Error: Error + Send + Sync + 'static,
     P: FitProgressObserver + Send + Sync + 'static,
 {
-    apply_lock: Mutex<()>,
     source: Mutex<&'a mut S>,
     n_samples: usize,
-    n_variants_hint: usize,
     block_capacity: usize,
     /// Variants each product takes at a time; see [`product_chunk_width`].
     product_chunk: usize,
@@ -3618,8 +2021,6 @@ where
     observed_variants: usize,
     ld_weights: Option<Arc<[f64]>>,
     progress: Option<StageProgressHandle<P>>,
-    error: Mutex<Option<HwePcaError>>,
-    marker: PhantomData<P>,
 }
 
 impl<'a, S, P> StandardizedCovarianceOp<'a, S, P>
@@ -3632,8 +2033,6 @@ where
         source: &'a mut S,
         block_capacity: usize,
         product_chunk: usize,
-        n_variants_hint: usize,
-        observed_variants: usize,
         scaler: HweScaler,
         ld_weights: Option<Arc<[f64]>>,
         progress: Option<StageProgressHandle<P>>,
@@ -3641,141 +2040,30 @@ where
         let n_samples = source.n_samples();
         let scale = 1.0 / ((n_samples - 1) as f64);
         Self {
-            apply_lock: Mutex::new(()),
             source: Mutex::new(source),
             n_samples,
-            n_variants_hint,
             block_capacity,
             product_chunk,
             scale,
+            observed_variants: scaler.scales.len(),
             scaler,
-            observed_variants,
             ld_weights,
             progress,
-            error: Mutex::new(None),
-            marker: PhantomData,
         }
-    }
-
-    fn into_parts(self) -> (&'a mut S, HweScaler) {
-        let Self {
-            apply_lock: _,
-            source,
-            n_samples: _,
-            n_variants_hint: _,
-            block_capacity: _,
-            product_chunk: _,
-            scale: _,
-            scaler,
-            observed_variants: _,
-            ld_weights: _,
-            progress: _,
-            error: _,
-            marker: _,
-        } = self;
-        (
-            source
-                .into_inner()
-                .expect("covariance source mutex poisoned during teardown"),
-            scaler,
-        )
-    }
-
-    fn take_error(&self) -> Option<HwePcaError> {
-        self.error
-            .lock()
-            .expect("operator error mutex poisoned")
-            .take()
-    }
-
-    fn fail_invalid(&self, msg: &'static str) -> ! {
-        self.record_error(HwePcaError::InvalidInput(msg))
-    }
-
-    fn record_error(&self, err: HwePcaError) -> ! {
-        let mut slot = self.error.lock().expect("operator error mutex poisoned");
-        if slot.is_none() {
-            *slot = Some(err);
-        }
-        std::panic::panic_any(OperatorError);
     }
 
     fn n_samples(&self) -> usize {
         self.n_samples
     }
 
-    fn standardize_block_in_place(
-        &self,
-        mut block: MatMut<'_, f64>,
-        variant_range: Range<usize>,
-        par: Par,
-    ) {
-        self.scaler
-            .standardize_block(block.as_mut(), variant_range.clone(), par);
-        if let Some(weights) = &self.ld_weights {
-            apply_ld_weights(block, variant_range, weights);
+    /// Counts one more pass and tells the progress display.
+    fn begin_pass(&self, passes: &AtomicUsize, max_passes: usize) {
+        let pass = passes.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        if let Some(progress) = self.progress.as_ref() {
+            progress.begin_pass(pass, max_passes);
         }
     }
-}
 
-impl<'a, S, P> fmt::Debug for StandardizedCovarianceOp<'a, S, P>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StandardizedCovarianceOp")
-            .field("n_samples", &self.n_samples)
-            .field("n_variants_hint", &self.n_variants_hint)
-            .field("observed_variants", &self.observed_variants)
-            .field("block_capacity", &self.block_capacity)
-            .finish()
-    }
-}
-
-impl<'a, S, P> LinOp<f64> for StandardizedCovarianceOp<'a, S, P>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    fn apply_scratch(&self, rhs_ncols: usize, _: Par) -> StackReq {
-        let block_len = self.n_samples * self.block_capacity;
-        let block_req = StackReq::new::<f64>(block_len);
-        let proj_req = temp_mat_scratch::<f64>(self.block_capacity, rhs_ncols);
-        block_req.and(block_req).and(proj_req)
-    }
-
-    fn nrows(&self) -> usize {
-        self.n_samples
-    }
-
-    fn ncols(&self) -> usize {
-        self.n_samples
-    }
-
-    fn apply(&self, out: MatMut<'_, f64>, rhs: MatRef<'_, f64>, par: Par, stack: &mut MemStack) {
-        self.apply_with_factor(out, None, rhs, par, stack);
-    }
-
-    fn conj_apply(
-        &self,
-        out: MatMut<'_, f64>,
-        rhs: MatRef<'_, f64>,
-        par: Par,
-        stack: &mut MemStack,
-    ) {
-        self.apply(out, rhs, par, stack);
-    }
-}
-
-impl<'a, S, P> StandardizedCovarianceOp<'a, S, P>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
     /// `out ← C·rhs`, and, when `factor` is given, `factor ← Xᵀ·rhs` for the
     /// standardized (and LD-weighted) genotypes `X` with `C = XXᵀ/(n−1)`.
     ///
@@ -3789,14 +2077,7 @@ where
         mut factor: Option<MatMut<'_, f64>>,
         rhs: MatRef<'_, f64>,
         par: Par,
-        stack: &mut MemStack,
-    ) {
-        let apply_guard = self
-            .apply_lock
-            .lock()
-            .expect("covariance apply lock poisoned");
-        let _ = &apply_guard;
-
+    ) -> Result<(), HwePcaError> {
         debug_assert_eq!(out.nrows(), self.n_samples);
         debug_assert_eq!(rhs.nrows(), self.n_samples);
         debug_assert!(factor.as_ref().is_none_or(|factor| {
@@ -3804,251 +2085,139 @@ where
         }));
 
         out.fill(0.0);
-
         if rhs.ncols() == 0 {
-            return;
+            return Ok(());
         }
 
         // A source that hands out its 2-bit codes takes the whole product from
-        // them, at any width and with the factor image, on row leaves across
-        // every core; see `super::packed`. Every other source decodes f64
-        // tiles below.
+        // them; see `super::packed`. Every other source decodes f64 tiles.
         if self.try_apply_hardcall_packed(
             out.rb_mut(),
             factor.as_mut().map(|factor| factor.rb_mut()),
             rhs,
         ) {
-            return;
+            return Ok(());
         }
 
-        let block_len = self.n_samples * self.block_capacity;
-        let (buf0_uninit, stack) = stack.make_uninit::<f64>(block_len);
-        // SAFETY: `buf0_uninit` was allocated with capacity `block_len` and lives
-        // for the entire scope of `apply`. We immediately coerce it to
-        // `&mut [f64]` so it can be passed to `VariantBlockSource::next_block_into`,
-        // which writes the first `n_samples * filled` entries before we read
-        // them. Any remaining slots stay uninitialized but are never observed.
-        let buf0 = unsafe {
-            std::slice::from_raw_parts_mut(buf0_uninit.as_mut_ptr() as *mut f64, block_len)
-        };
-        let (buf1_uninit, stack) = stack.make_uninit::<f64>(block_len);
-        // SAFETY: Same reasoning as above for `buf0`; the buffer lives long
-        // enough and only the initialized prefix is observed.
-        let buf1 = unsafe {
-            std::slice::from_raw_parts_mut(buf1_uninit.as_mut_ptr() as *mut f64, block_len)
-        };
-        let mut buffer_slices = [buf0, buf1];
-        let [first_slice, second_slice] = &mut buffer_slices;
-        let buffer_ptrs = [
-            SendPtr(first_slice.as_mut_ptr()),
-            SendPtr(second_slice.as_mut_ptr()),
-        ];
-
-        let (mut proj_uninit, _) =
-            // SAFETY: `temp_mat_uninit` returns an uninitialized matrix view that
-            // must not be read before being written. We only use it as the
-            // destination of GEMM calls with `Accum::Replace`, which overwrite
-            // every element touched. The stack capacity was sized by
-            // `apply_scratch`, so the backing storage stays live for the entire
-            // duration of `apply`.
-            unsafe { temp_mat_uninit::<f64, _, _>(self.block_capacity, rhs.ncols(), stack) };
-        let mut proj_storage = proj_uninit.as_mat_mut();
-
-        enum PrefetchMessage {
-            Data {
-                id: usize,
-                filled: usize,
-                start: usize,
-                standardized: bool,
+        let mut guard = self
+            .source
+            .lock()
+            .expect("covariance source mutex poisoned");
+        let source: &mut S = &mut guard;
+        let mut projections = Mat::<f64>::zeros(self.block_capacity, rhs.ncols());
+        for_each_standardized_tile(
+            source,
+            &self.scaler,
+            self.ld_weights.as_deref(),
+            self.observed_variants,
+            self.block_capacity,
+            par,
+            |start, block| {
+                let filled = block.ncols();
+                let mut projection = projections.as_mut().subrows_mut(0, filled);
+                // Both products take the tile a chunk at a time: its width
+                // follows the memory budget and must not decide how any sum is
+                // grouped.
+                gram_rows_in_chunks(projection.as_mut(), block, rhs, self.product_chunk);
+                if let Some(factor) = factor.as_mut() {
+                    factor
+                        .rb_mut()
+                        .submatrix_mut(start, 0, filled, rhs.ncols())
+                        .copy_from(projection.as_ref());
+                }
+                add_mul_rows_in_chunks(
+                    out.rb_mut(),
+                    block,
+                    projection.as_ref(),
+                    self.scale,
+                    self.product_chunk,
+                    DEFAULT_BLOCK_WIDTH,
+                );
+                if let Some(progress) = self.progress.as_ref() {
+                    progress.advance(start + filled);
+                }
             },
-            End,
-            Error(HwePcaError),
-        }
+        )
+    }
+}
 
-        let buffer_count = buffer_ptrs.len();
-        let (filled_tx, filled_rx) = sync_channel::<PrefetchMessage>(buffer_count);
-        let (free_tx, free_rx) = sync_channel::<usize>(buffer_count);
-        for id in 0..buffer_count {
-            free_tx.send(id).expect("failed to seed prefetch buffers");
-        }
+/// Runs `consume(first_variant, tile)` over every standardized, LD-weighted
+/// tile of `source`, from its first variant on.
+///
+/// Two buffers alternate: a second thread decodes the next tile while the
+/// caller multiplies the current one. The stream must hold exactly
+/// `expected_variants`, the count the statistics were computed from.
+fn for_each_standardized_tile<S>(
+    source: &mut S,
+    scaler: &HweScaler,
+    ld_weights: Option<&[f64]>,
+    expected_variants: usize,
+    block_capacity: usize,
+    par: Par,
+    mut consume: impl FnMut(usize, MatRef<'_, f64>),
+) -> Result<(), HwePcaError>
+where
+    S: VariantBlockSource + Send,
+    S::Error: Error + Send + Sync + 'static,
+{
+    const BUFFERS: usize = 2;
+    let n_samples = source.n_samples();
+    // A buffer, and how many variants of it are filled.
+    let (tile_sender, tiles) = sync_channel::<Result<(Vec<f64>, usize), HwePcaError>>(BUFFERS);
+    let (free_sender, free) = sync_channel::<Vec<f64>>(BUFFERS);
+    for _ in 0..BUFFERS {
+        free_sender
+            .send(vec![0.0f64; n_samples * block_capacity])
+            .expect("the receiver is alive");
+    }
 
-        let source_mutex = &self.source;
-        let n_samples = self.n_samples;
-        let block_capacity = self.block_capacity;
-        let observed_total = self.observed_variants;
-        let scale = self.scale;
-        let block_len = block_len;
-        let allele_frequencies = self.scaler.allele_frequencies();
-        let variant_scales = self.scaler.variant_scales();
-        let ld_weights = self.ld_weights.as_deref();
-
-        let processed = thread::scope(|scope| {
-            let buffer_ptrs_prefetch = buffer_ptrs;
-            let filled_sender = filled_tx;
-            let free_receiver = free_rx;
-            scope.spawn(move || {
-                if let Err(err) = {
-                    let mut guard = source_mutex
-                        .lock()
-                        .expect("covariance source mutex poisoned");
-                    let source: &mut S = &mut guard;
-                    source.reset().map_err(|e| HwePcaError::Source(Box::new(e)))
-                } {
-                    let _ = filled_sender.send(PrefetchMessage::Error(err));
+    source
+        .reset()
+        .map_err(|err| HwePcaError::Source(Box::new(err)))?;
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            while let Ok(mut storage) = free.recv() {
+                let tile = match source.next_block_into(block_capacity, &mut storage) {
+                    // Dropping the sender is what ends the consumer's loop.
+                    Ok(0) => return,
+                    Ok(filled) => Ok((storage, filled)),
+                    Err(error) => Err(HwePcaError::Source(Box::new(error))),
+                };
+                let failed = tile.is_err();
+                if tile_sender.send(tile).is_err() || failed {
                     return;
                 }
-
-                let mut start = 0usize;
-                while let Ok(id) = free_receiver.recv() {
-                    // SAFETY: The raw pointer originated from a mutable slice
-                    // in `buffer_slices` and remains valid until the scoped
-                    // thread exits. Channel ownership ensures each `id`
-                    // corresponds to a single borrower, so the reconstructed
-                    // slice is never aliased. Only the prefix written by
-                    // `next_block_into` is observed after this call.
-                    let buffer_slice = unsafe {
-                        std::slice::from_raw_parts_mut(buffer_ptrs_prefetch[id].0, block_len)
-                    };
-                    let filled_res = {
-                        let mut guard = source_mutex
-                            .lock()
-                            .expect("covariance source mutex poisoned");
-                        let source: &mut S = &mut guard;
-                        match source.next_standardized_block_into(
-                            block_capacity,
-                            buffer_slice,
-                            &allele_frequencies[start..],
-                            &variant_scales[start..],
-                            ld_weights.map(|weights| &weights[start..]),
-                        ) {
-                            Ok(Some(filled)) => Ok((filled, true)),
-                            Ok(None) => source
-                                .next_block_into(block_capacity, buffer_slice)
-                                .map(|filled| (filled, false)),
-                            Err(error) => Err(error),
-                        }
-                    };
-
-                    match filled_res {
-                        Ok((filled, standardized)) => {
-                            if filled == 0 {
-                                let _ = filled_sender.send(PrefetchMessage::End);
-                                break;
-                            }
-
-                            let _ = filled_sender.send(PrefetchMessage::Data {
-                                id,
-                                filled,
-                                start,
-                                standardized,
-                            });
-                            start += filled;
-                        }
-                        Err(err) => {
-                            let _ = filled_sender
-                                .send(PrefetchMessage::Error(HwePcaError::Source(Box::new(err))));
-                            break;
-                        }
-                    }
-                }
-            });
-
-            let free_sender = free_tx;
-            let mut processed = 0usize;
-            let buffer_ptrs_compute = buffer_ptrs;
-            while let Ok(message) = filled_rx.recv() {
-                match message {
-                    PrefetchMessage::Data {
-                        id,
-                        filled,
-                        start,
-                        standardized,
-                    } => {
-                        if start != processed {
-                            self.fail_invalid("prefetch produced out-of-order variant ranges");
-                        }
-                        if start + filled > observed_total {
-                            self.fail_invalid(
-                                "VariantBlockSource returned more variants than observed",
-                            );
-                        }
-
-                        // SAFETY: `buffer_ptrs_compute[id]` points to the same
-                        // uniquely-owned buffer handed to the prefetch thread.
-                        // Scoped threads guarantee the memory outlives this use,
-                        // channel coordination prevents concurrent access, and we
-                        // restrict all reads to the portion initialized by the
-                        // source.
-                        let block_slice = unsafe {
-                            std::slice::from_raw_parts_mut(buffer_ptrs_compute[id].0, block_len)
-                        };
-                        let mut block = MatMut::from_column_major_slice_mut(
-                            &mut block_slice[..n_samples * filled],
-                            n_samples,
-                            filled,
-                        );
-                        let variant_range = start..start + filled;
-                        if !standardized {
-                            self.standardize_block_in_place(
-                                block.rb_mut(),
-                                variant_range.clone(),
-                                par,
-                            );
-                        }
-
-                        let mut proj_block = proj_storage.rb_mut().subrows_mut(0, filled);
-
-                        // Both products take the tile a chunk at a time: the
-                        // tile's width follows the memory budget, and it must
-                        // not decide how any sum is grouped.
-                        gram_rows_in_chunks(
-                            proj_block.as_mut(),
-                            block.as_ref(),
-                            rhs,
-                            self.product_chunk,
-                        );
-
-                        if let Some(factor) = factor.as_mut() {
-                            factor
-                                .rb_mut()
-                                .submatrix_mut(start, 0, filled, rhs.ncols())
-                                .copy_from(proj_block.as_ref());
-                        }
-
-                        add_mul_rows_in_chunks(
-                            out.rb_mut(),
-                            block.as_ref(),
-                            proj_block.as_ref(),
-                            scale,
-                            self.product_chunk,
-                            DEFAULT_BLOCK_WIDTH,
-                        );
-
-                        processed = start + filled;
-                        if let Some(progress) = self.progress.as_ref() {
-                            progress.advance(processed);
-                        }
-
-                        if free_sender.send(id).is_err() {
-                            break;
-                        }
-                    }
-                    PrefetchMessage::End => {
-                        break;
-                    }
-                    PrefetchMessage::Error(err) => {
-                        self.record_error(err);
-                    }
-                }
             }
-
-            processed
         });
 
-        if processed != self.observed_variants {
-            self.fail_invalid("VariantBlockSource terminated early during covariance accumulation");
+        // Owned here, so that returning early hangs up on the reading thread.
+        let (tiles, free_sender) = (tiles, free_sender);
+        let mut processed = 0usize;
+        for tile in tiles.iter() {
+            let (mut storage, filled) = tile?;
+            let variants = processed..processed + filled;
+            if variants.end > expected_variants {
+                return Err(HwePcaError::InvalidInput(
+                    "VariantBlockSource returned more variants than observed",
+                ));
+            }
+            let mut block = as_columns(&mut storage[..n_samples * filled], n_samples);
+            scaler.standardize_block(block.rb_mut(), variants.clone(), par);
+            if let Some(weights) = ld_weights {
+                apply_ld_weights(block.rb_mut(), variants.clone(), weights);
+            }
+            consume(processed, block.as_ref());
+            processed = variants.end;
+            // The reading thread is gone once the stream has ended.
+            let _ = free_sender.send(storage);
         }
-    }
+        if processed != expected_variants {
+            return Err(HwePcaError::InvalidInput(
+                "VariantBlockSource terminated early",
+            ));
+        }
+        Ok(())
+    })
 }
 
 struct Eigenpairs {
@@ -4063,37 +2232,14 @@ struct Eigenpairs {
     factor_products: Option<Mat<f64>>,
 }
 
-#[derive(Debug)]
-struct DenseSymmetricOp<'a> {
-    matrix: MatRef<'a, f64>,
-}
-
-impl<'a> LinOp<f64> for DenseSymmetricOp<'a> {
-    fn apply_scratch(&self, rhs_ncols: usize, par: Par) -> StackReq {
-        let _ = (rhs_ncols, par);
-        StackReq::empty()
-    }
-
-    fn nrows(&self) -> usize {
-        self.matrix.nrows()
-    }
-
-    fn ncols(&self) -> usize {
-        self.matrix.ncols()
-    }
-
-    fn apply(&self, mut out: MatMut<'_, f64>, rhs: MatRef<'_, f64>, _: Par, _: &mut MemStack) {
-        mul_rows(out.rb_mut(), Accum::Replace, self.matrix, rhs, 1.0);
-    }
-
-    fn conj_apply(
-        &self,
-        out: MatMut<'_, f64>,
-        rhs: MatRef<'_, f64>,
-        par: Par,
-        stack: &mut MemStack,
-    ) {
-        self.apply(out, rhs, par, stack);
+impl Eigenpairs {
+    fn none(n_samples: usize, diagnostics: Option<FitDiagnostics>) -> Self {
+        Self {
+            values: Vec::new(),
+            vectors: Mat::zeros(n_samples, 0),
+            diagnostics,
+            factor_products: None,
+        }
     }
 }
 
@@ -4166,11 +2312,6 @@ fn adaptive_block_capacity(n_samples: usize, n_variants_hint: usize) -> usize {
 }
 
 /// Adapts the streaming covariance operator to the block-Krylov solver.
-///
-/// `LinOp::apply` cannot return a `Result` (faer's signature has no room for
-/// one), so the streaming operator signals failure by panicking with
-/// [`OperatorError`] and stashing the real error. This adapter is where that
-/// convention is converted back into a `Result` for the solver.
 struct StreamingBlockOperator<'a, 'b, S, P>
 where
     S: VariantBlockSource + Send,
@@ -4205,42 +2346,16 @@ where
         factor: Option<MatMut<'_, f64>>,
         q: MatRef<'_, f64>,
     ) -> Result<(), Self::Error> {
-        let pass = self.pass.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        if let Some(progress) = self.inner.progress.as_ref() {
-            progress.begin_pass(pass, self.max_passes);
-        }
-        let scratch = self.inner.apply_scratch(q.ncols(), self.par);
-        let mut mem = MemBuffer::new(scratch);
-
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let stack = MemStack::new(&mut mem);
-            self.inner
-                .apply_with_factor(out, factor, q, self.par, stack);
-        }));
-
-        match result {
-            Ok(()) => Ok(()),
-            Err(payload) => {
-                if payload.downcast_ref::<OperatorError>().is_some() {
-                    return Err(self.inner.take_error().unwrap_or_else(|| {
-                        HwePcaError::Eigen(
-                            "covariance operator aborted with an internal error".into(),
-                        )
-                    }));
-                }
-                std::panic::resume_unwind(payload);
-            }
-        }
+        self.inner.begin_pass(&self.pass, self.max_passes);
+        self.inner.apply_with_factor(out, factor, q, self.par)
     }
 }
 
 fn compute_covariance_eigenpairs<S, P>(
     operator: &StandardizedCovarianceOp<'_, S, P>,
     par: Par,
-    mode: CovarianceComputationMode,
     top_k: usize,
     max_passes: Option<usize>,
-    progress: Option<&StageProgressHandle<P>>,
 ) -> Result<Eigenpairs, HwePcaError>
 where
     S: VariantBlockSource + Send,
@@ -4248,42 +2363,9 @@ where
     P: FitProgressObserver + Send + Sync + 'static,
 {
     let n = operator.n_samples();
-    if n == 0 || top_k == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(0, 0),
-            diagnostics: None,
-            factor_products: None,
-        });
-    }
-
-    let max_rank = n.saturating_sub(1);
-    if max_rank == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics: None,
-            factor_products: None,
-        });
-    }
-
-    let desired = top_k.min(max_rank);
-    if desired == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics: None,
-            factor_products: None,
-        });
-    }
-
-    if matches!(mode, CovarianceComputationMode::Dense) {
-        return compute_covariance_eigenpairs_dense(operator, par, desired, progress);
-    }
-
-    let upper_target = max_rank.min(MAX_PARTIAL_COMPONENTS.max(desired));
-    if upper_target == 0 {
-        return compute_covariance_eigenpairs_dense(operator, par, desired, progress);
+    let requested = top_k.min(n.saturating_sub(1));
+    if requested == 0 {
+        return Ok(Eigenpairs::none(n, None));
     }
 
     // Block Krylov: one genome pass advances every requested component at once.
@@ -4293,19 +2375,13 @@ where
     // Krylov space by one column per pass — which is what a vector-at-a-time
     // Arnoldi does — spends the expensive resource (a genome traversal) to buy
     // the cheap one (a matrix-vector product). See `super::blocklanczos`.
-    let requested = desired.min(upper_target).max(1);
 
     // More samples than variants: solve on the variant side, whose Krylov basis
     // is `p × b` a pass where the sample side's is `n × b`. At 500,000 samples
     // and 10,000 variants that is 23 MiB of basis in place of 1.1 GiB.
     let variants = operator.observed_variants;
     if variants < n && operator.packed_gram_available() {
-        return compute_variant_side_eigenpairs(
-            operator,
-            requested.min(variants),
-            desired,
-            max_passes,
-        );
+        return compute_variant_side_eigenpairs(operator, requested.min(variants), max_passes);
     }
 
     let mut params = BlockKrylovParams::auto(requested, n, krylov_basis_budget_bytes());
@@ -4333,14 +2409,9 @@ where
         .iter()
         .take_while(|value| **value > EIGENVALUE_EPSILON)
         .count();
-    let keep = positive.min(desired);
+    let keep = positive.min(requested);
     if keep == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics,
-            factor_products: None,
-        });
+        return Ok(Eigenpairs::none(n, diagnostics));
     }
 
     let values = outcome.values[..keep].to_vec();
@@ -4442,10 +2513,7 @@ where
         _factor: Option<MatMut<'_, f64>>,
         q: MatRef<'_, f64>,
     ) -> Result<(), Self::Error> {
-        let pass = self.pass.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        if let Some(progress) = self.inner.progress.as_ref() {
-            progress.begin_pass(pass, self.max_passes);
-        }
+        self.inner.begin_pass(&self.pass, self.max_passes);
         let mut image = self
             .image
             .lock()
@@ -4459,12 +2527,14 @@ where
         {
             Ok(())
         } else {
-            Err(HwePcaError::Eigen(
-                "the packed genotype view stopped serving the variant-side covariance product"
-                    .into(),
-            ))
+            Err(packed_view_lost())
         }
     }
+}
+
+/// The error of a source that served 2-bit products and then stopped.
+fn packed_view_lost() -> HwePcaError {
+    HwePcaError::Eigen("the packed genotype view stopped serving covariance products".into())
 }
 
 /// Top eigenpairs of the sample covariance, solved on the variant side.
@@ -4485,7 +2555,6 @@ where
 fn compute_variant_side_eigenpairs<S, P>(
     operator: &StandardizedCovarianceOp<'_, S, P>,
     requested: usize,
-    desired: usize,
     max_passes: Option<usize>,
 ) -> Result<Eigenpairs, HwePcaError>
 where
@@ -4519,14 +2588,9 @@ where
         .iter()
         .take_while(|value| **value > EIGENVALUE_EPSILON)
         .count();
-    let keep = positive.min(desired);
+    let keep = positive.min(requested);
     if keep == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics,
-            factor_products: None,
-        });
+        return Ok(Eigenpairs::none(n, diagnostics));
     }
 
     let values = outcome.values[..keep].to_vec();
@@ -4539,9 +2603,7 @@ where
     let mut images = Mat::<f64>::zeros(variants, keep);
     for _ in 0..2 {
         if !operator.try_apply_gram_packed(vectors.as_mut(), Some(images.as_mut()), rhs.as_ref()) {
-            return Err(HwePcaError::Eigen(
-                "the packed genotype view stopped serving the variant-side lift".into(),
-            ));
+            return Err(packed_view_lost());
         }
         std::mem::swap(&mut rhs, &mut images);
     }
@@ -4588,418 +2650,6 @@ where
         diagnostics,
         factor_products: Some(cross_products),
     })
-}
-
-fn compute_covariance_eigenpairs_dense<S, P>(
-    operator: &StandardizedCovarianceOp<'_, S, P>,
-    par: Par,
-    top_k: usize,
-    progress: Option<&StageProgressHandle<P>>,
-) -> Result<Eigenpairs, HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    let mut covariance = accumulate_covariance_matrix(operator, par, progress)?;
-    let n = covariance.nrows();
-
-    if n == 0 || top_k == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics: None,
-            factor_products: None,
-        });
-    }
-
-    if n <= DENSE_EIGEN_FALLBACK_THRESHOLD || top_k + 8 >= n {
-        let (values, vectors) =
-            self_adjoint_eigen_seq(covariance.as_ref(), Side::Lower).map_err(|err| {
-                HwePcaError::Eigen(format!("dense eigendecomposition failed: {err:?}"))
-            })?;
-
-        let diag = values.as_ref();
-        let basis = vectors.as_ref();
-
-        let positive = (0..n).filter(|&i| diag[i] > EIGENVALUE_EPSILON).count();
-
-        let keep = positive.min(top_k);
-        if keep == 0 {
-            return Ok(Eigenpairs {
-                values: Vec::new(),
-                vectors: Mat::zeros(n, 0),
-                diagnostics: Some(FitDiagnostics::exact_dense()),
-                factor_products: None,
-            });
-        }
-
-        let mut ordering = Vec::with_capacity(n);
-        for idx in 0..n {
-            ordering.push((idx, diag[idx]));
-        }
-
-        let mid = select_top_k_desc(&mut ordering, keep);
-
-        let mut values = Vec::with_capacity(mid);
-        let mut vectors = Mat::zeros(n, mid);
-        for (out_idx, (src_idx, value)) in ordering[..mid].iter().copied().enumerate() {
-            values.push(value);
-            for row in 0..n {
-                vectors[(row, out_idx)] = basis[(row, src_idx)];
-            }
-        }
-
-        return Ok(Eigenpairs {
-            values,
-            vectors,
-            diagnostics: Some(FitDiagnostics::exact_dense()),
-            factor_products: None,
-        });
-    }
-
-    mirror_lower_to_upper(&mut covariance);
-
-    let gram = covariance.as_ref();
-    let upper_target = n.min(MAX_PARTIAL_COMPONENTS.max(top_k));
-    let mut target = top_k.min(upper_target).max(1);
-
-    let v0 = krylov_seed_vector(n);
-    let op = DenseSymmetricOp { matrix: gram };
-
-    loop {
-        let params = partial_solver_params(n, target);
-        let mut eigvecs = Mat::zeros(n, target);
-        let mut eigvals = vec![0.0f64; target];
-        let scratch = partial_eigen_scratch(&op, params.max_dim, Par::Seq, params);
-        let mut mem = MemBuffer::new(scratch);
-        let info = {
-            let stack = MemStack::new(&mut mem);
-            partial_self_adjoint_eigen(
-                eigvecs.as_mut(),
-                &mut eigvals,
-                &op,
-                v0.as_ref(),
-                f64::EPSILON * 128.0,
-                Par::Seq,
-                stack,
-                params,
-            )
-        };
-
-        let n_converged = info.n_converged_eigen.min(target);
-
-        let positive = (0..n_converged)
-            .filter(|&i| eigvals[i] > EIGENVALUE_EPSILON)
-            .count();
-
-        if positive == 0 {
-            return Ok(Eigenpairs {
-                values: Vec::new(),
-                vectors: Mat::zeros(n, 0),
-                diagnostics: Some(FitDiagnostics::dense_partial(false)),
-                factor_products: None,
-            });
-        }
-
-        let keep = positive.min(top_k);
-        let mut ordering = Vec::with_capacity(n_converged);
-        for idx in 0..n_converged {
-            ordering.push((idx, eigvals[idx]));
-        }
-
-        let mid = select_top_k_desc(&mut ordering, keep);
-
-        let mut values = Vec::with_capacity(mid);
-        let mut vectors = Mat::zeros(n, mid);
-        for (out_idx, (src_idx, value)) in ordering[..mid].iter().copied().enumerate() {
-            values.push(value);
-            for row in 0..n {
-                vectors[(row, out_idx)] = eigvecs[(row, src_idx)];
-            }
-        }
-
-        // Retrying with a wider target is what the loop is for; giving up
-        // because the ceiling was reached is a fit that returned fewer
-        // components than were asked for, and the model must say so.
-        let diagnostics = Some(FitDiagnostics::dense_partial(keep >= top_k));
-
-        if keep >= top_k || target >= upper_target {
-            return Ok(Eigenpairs {
-                values,
-                vectors,
-                diagnostics,
-                factor_products: None,
-            });
-        }
-
-        let next_target = (target * 2).min(upper_target);
-        if next_target == target {
-            return Ok(Eigenpairs {
-                values,
-                vectors,
-                diagnostics,
-                factor_products: None,
-            });
-        }
-
-        target = next_target;
-    }
-}
-
-fn accumulate_covariance_matrix<S, P>(
-    operator: &StandardizedCovarianceOp<'_, S, P>,
-    par: Par,
-    progress: Option<&StageProgressHandle<P>>,
-) -> Result<Mat<f64>, HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    let apply_guard = operator
-        .apply_lock
-        .lock()
-        .expect("covariance apply lock poisoned");
-    let _ = &apply_guard;
-
-    let n_samples = operator.n_samples;
-    let cross_products = Mat::zeros(n_samples, n_samples);
-
-    if n_samples == 0 {
-        return Ok(Mat::zeros(n_samples, n_samples));
-    }
-
-    let block_capacity = operator.block_capacity;
-    let block_len = n_samples * block_capacity;
-    let buffer_req = StackReq::new::<f64>(block_len).and(StackReq::new::<f64>(block_len));
-    let mut mem = MemBuffer::new(buffer_req);
-    let stack = MemStack::new(&mut mem);
-    let (buf0_uninit, stack) = stack.make_uninit::<f64>(block_len);
-    let buf0 =
-        // SAFETY: `buf0_uninit` owns `block_len` contiguous `f64`s that live for
-        // the duration of this function. We immediately coerce it to
-        // `&mut [f64]` so `VariantBlockSource::next_block_into` can stream data
-        // into the prefix `n_samples * filled`. That prefix is fully written
-        // before being read; any trailing capacity remains untouched.
-        unsafe { std::slice::from_raw_parts_mut(buf0_uninit.as_mut_ptr() as *mut f64, block_len) };
-    let (buf1_uninit, _) = stack.make_uninit::<f64>(block_len);
-    let buf1 =
-        // SAFETY: Mirroring the reasoning for `buf0`, the allocation stays alive
-        // for the entire call and only the written prefix is ever read.
-        unsafe { std::slice::from_raw_parts_mut(buf1_uninit.as_mut_ptr() as *mut f64, block_len) };
-    let mut buffer_slices = [buf0, buf1];
-    let [first_slice, second_slice] = &mut buffer_slices;
-    let buffer_ptrs = [
-        SendPtr(first_slice.as_mut_ptr()),
-        SendPtr(second_slice.as_mut_ptr()),
-    ];
-
-    enum PrefetchMessage {
-        Data {
-            id: usize,
-            filled: usize,
-            start: usize,
-        },
-        End,
-        Error(HwePcaError),
-    }
-
-    let buffer_count = buffer_ptrs.len();
-    let (filled_tx, filled_rx) = sync_channel::<PrefetchMessage>(buffer_count);
-    let (free_tx, free_rx) = sync_channel::<usize>(buffer_count);
-    for id in 0..buffer_count {
-        free_tx.send(id).expect("failed to seed covariance buffers");
-    }
-
-    let source_mutex = &operator.source;
-    let n_variants_hint = operator.n_variants_hint;
-    let observed_total = operator.observed_variants;
-    let block_capacity = operator.block_capacity;
-    let block_len = block_len;
-    let progress_handle = progress;
-
-    let result = thread::scope(|scope| {
-        let buffer_ptrs_prefetch = buffer_ptrs;
-        let filled_sender = filled_tx;
-        let free_receiver = free_rx;
-        let progress_handle = progress_handle;
-        scope.spawn(move || {
-            if let Err(err) = {
-                let mut guard = source_mutex
-                    .lock()
-                    .expect("covariance source mutex poisoned");
-                let source: &mut S = &mut guard;
-                source.reset().map_err(|e| HwePcaError::Source(Box::new(e)))
-            } {
-                let _ = filled_sender.send(PrefetchMessage::Error(err));
-                return;
-            }
-
-            let mut start = 0usize;
-            let mut used_source_progress = false;
-            while let Ok(id) = free_receiver.recv() {
-                // SAFETY: The pointer was derived from a uniquely-owned slice
-                // stored in `buffer_slices` and the scoped threads ensure the
-                // backing storage outlives this reconstruction. Channel
-                // ownership gives each `id` a single borrower, and we only
-                // consume the prefix populated by `next_block_into`.
-                let buffer_slice = unsafe {
-                    std::slice::from_raw_parts_mut(buffer_ptrs_prefetch[id].0, block_len)
-                };
-                let (filled_res, progress_bytes, progress_variants) = {
-                    let mut guard = source_mutex
-                        .lock()
-                        .expect("covariance source mutex poisoned");
-                    let source: &mut S = &mut guard;
-                    let filled = source.next_block_into(block_capacity, buffer_slice);
-                    let bytes = source.progress_bytes();
-                    let variants = source.progress_variants();
-                    (filled, bytes, variants)
-                };
-
-                match filled_res {
-                    Ok(filled) => {
-                        if filled == 0 {
-                            if let Some(handle) = progress_handle {
-                                if let Some((_, Some(total))) = progress_variants {
-                                    handle.set_total(total);
-                                } else if !used_source_progress {
-                                    handle.set_total(start);
-                                }
-                            }
-                            let _ = filled_sender.send(PrefetchMessage::End);
-                            break;
-                        }
-
-                        if let Some(handle) = progress_handle {
-                            if let Some((bytes_read, total_bytes)) = progress_bytes {
-                                used_source_progress = true;
-                                handle.advance_bytes(bytes_read, total_bytes);
-                            } else if let Some((work_done, total_work)) = progress_variants {
-                                used_source_progress = true;
-                                if let Some(total) = total_work {
-                                    handle.set_total(total);
-                                } else if n_variants_hint > 0 {
-                                    handle.estimate(n_variants_hint);
-                                }
-                                handle.advance(work_done);
-                            } else {
-                                handle.advance(start + filled);
-                            }
-                        }
-
-                        let _ = filled_sender.send(PrefetchMessage::Data { id, filled, start });
-                        start += filled;
-                    }
-                    Err(err) => {
-                        let _ = filled_sender
-                            .send(PrefetchMessage::Error(HwePcaError::Source(Box::new(err))));
-                        break;
-                    }
-                }
-            }
-        });
-
-        let free_sender = free_tx;
-        let mut processed = 0usize;
-        let buffer_ptrs_compute = buffer_ptrs;
-        let mut cross_products = cross_products;
-        while let Ok(message) = filled_rx.recv() {
-            match message {
-                PrefetchMessage::Data { id, filled, start } => {
-                    if start != processed {
-                        return Err(HwePcaError::InvalidInput(
-                            "prefetch produced out-of-order variant ranges",
-                        ));
-                    }
-                    if start + filled > observed_total {
-                        return Err(HwePcaError::InvalidInput(
-                            "VariantBlockSource returned more variants than observed",
-                        ));
-                    }
-
-                    // SAFETY: Each `id` corresponds to a single buffer whose
-                    // ownership is passed through the channel. The pointer
-                    // remains valid and uniquely borrowed until we send `id`
-                    // back on the free list, and all reads stay within the
-                    // initialized prefix.
-                    let block_slice = unsafe {
-                        std::slice::from_raw_parts_mut(buffer_ptrs_compute[id].0, block_len)
-                    };
-                    let mut block = MatMut::from_column_major_slice_mut(
-                        &mut block_slice[..n_samples * filled],
-                        n_samples,
-                        filled,
-                    );
-                    let variant_range = start..start + filled;
-                    operator.standardize_block_in_place(block.rb_mut(), variant_range.clone(), par);
-
-                    let block_ref = block.as_ref();
-
-                    triangular_matmul::matmul(
-                        cross_products.as_mut(),
-                        triangular_matmul::BlockStructure::TriangularLower,
-                        Accum::Add,
-                        block_ref,
-                        triangular_matmul::BlockStructure::Rectangular,
-                        block_ref.transpose(),
-                        triangular_matmul::BlockStructure::Rectangular,
-                        1.0,
-                        Par::Seq,
-                    );
-
-                    processed = start + filled;
-
-                    if free_sender.send(id).is_err() {
-                        break;
-                    }
-                }
-                PrefetchMessage::End => {
-                    break;
-                }
-                PrefetchMessage::Error(err) => {
-                    return Err(err);
-                }
-            }
-        }
-
-        if processed == 0 {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource yielded no variants",
-            ));
-        }
-
-        if processed != observed_total {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource terminated early during covariance accumulation",
-            ));
-        }
-
-        Ok(cross_products)
-    });
-
-    let mut covariance = result?;
-    let scale = operator.scale;
-    for col in 0..n_samples {
-        for row in col..n_samples {
-            covariance[(row, col)] *= scale;
-        }
-    }
-    mirror_lower_to_upper(&mut covariance);
-
-    Ok(covariance)
-}
-
-fn mirror_lower_to_upper(matrix: &mut Mat<f64>) {
-    debug_assert_eq!(matrix.nrows(), matrix.ncols());
-    let n = matrix.nrows();
-    for col in 0..n {
-        for row in 0..col {
-            let value = matrix[(col, row)];
-            matrix[(row, col)] = value;
-        }
-    }
 }
 
 impl<'a, S, P> StandardizedCovarianceOp<'a, S, P>
@@ -5122,90 +2772,84 @@ where
         Some(
             (0..variants)
                 .map(|variant| {
-                    let denom = scales[variant].max(HWE_SCALE_FLOOR);
-                    let inv = if denom > 0.0 { denom.recip() } else { 0.0 };
+                    let mean = 2.0 * freqs[variant];
+                    let inv = scales[variant].max(HWE_SCALE_FLOOR).recip();
                     let weight = self
                         .ld_weights
                         .as_deref()
-                        .and_then(|weights| weights.get(variant))
-                        .copied()
-                        .unwrap_or(1.0);
-                    plink_standardized_code_values(
-                        2.0 * freqs[variant],
-                        inv,
-                        weight,
-                        packed.match_kind(variant) == MatchKind::Swap,
-                    )
+                        .map_or(1.0, |weights| weights[variant]);
+                    let value = |dosage: f64| (dosage - mean) * inv * weight;
+                    let (zero, one, two) = (value(0.0), value(1.0), value(2.0));
+                    // Codes 0 to 3: no copy, missing, one copy, two copies.
+                    match packed.match_kind(variant) {
+                        MatchKind::Swap => [two, 0.0, one, zero],
+                        _ => [zero, 0.0, one, two],
+                    }
                 })
                 .collect(),
         )
     }
 }
 
-/// Deterministic starting vector for the Krylov eigensolvers.
-///
-/// The all-ones vector is **not** a usable seed here. Every variant column is
-/// centered on its own observed mean (`allele_freq = mean(non-missing)/2`, with
-/// missing calls landing on zero after centering), so each standardized column
-/// sums to zero: `Xᵀ1 = 0`, and therefore `C·1 = X(Xᵀ1)/(n-1) = 0` exactly. The
-/// all-ones vector is precisely the sample covariance's null direction, so in
-/// exact arithmetic the Krylov sequence `1, C1, C²1, …` is identically zero and
-/// carries no information about the leading eigenspace at all. Seeding with it
-/// only ever worked because rounding leaves ~ε of noise for the first operator
-/// application to amplify into a generic direction — a property of the floating
-/// point error, not of the algorithm.
-///
-/// Instead: a fixed-stream pseudo-random vector with its mean removed, so the
-/// known null direction is excluded by construction and the first application
-/// does real work. The stream is an inline SplitMix64 rather than `rand`, so a
-/// fit stays bit-for-bit reproducible across runs, machines and dependency
-/// bumps — reproducibility is why this is not simply seeded from entropy.
-fn krylov_seed_vector(n: usize) -> Col<f64> {
-    let mut state: u64 = 0x243F_6A88_85A3_08D3; // fixed seed: reproducible fits
-    let mut values = Vec::with_capacity(n);
-    for _ in 0..n {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        // Top 53 bits -> [0, 1) exactly representable, then shifted to [-1, 1).
-        let unit = (z >> 11) as f64 / (1u64 << 53) as f64;
-        values.push(unit.mul_add(2.0, -1.0));
-    }
+const NO_VARIANTS: &str = "the selection and the filters left no variant to fit";
+const MORE_THAN_HINTED: &str = "VariantBlockSource returned more variants than reported hint";
 
-    if n > 0 {
-        let mean = values.iter().sum::<f64>() / n as f64;
-        for value in values.iter_mut() {
-            *value -= mean;
+/// Reads `source`, which the caller has just reset, to its end and hands every
+/// decoded block to `consume` with the position of its first variant. Returns the
+/// number of variants. Progress is told in bytes where the source can, else in
+/// variants.
+pub(crate) fn for_each_block<S, P>(
+    source: &mut S,
+    block_capacity: usize,
+    progress: &StageProgressHandle<P>,
+    mut consume: impl FnMut(usize, &mut [f64]) -> Result<(), HwePcaError>,
+) -> Result<usize, HwePcaError>
+where
+    S: VariantBlockSource,
+    S::Error: Error + Send + Sync + 'static,
+    P: FitProgressObserver + Send + Sync,
+{
+    let (n_samples, hint) = (source.n_samples(), source.n_variants());
+    if n_samples == 0 {
+        return Err(HwePcaError::InvalidInput("the genotypes have no samples"));
+    }
+    let mut storage = vec![0.0f64; n_samples * block_capacity];
+    let mut processed = 0usize;
+    loop {
+        let filled = source
+            .next_block_into(block_capacity, &mut storage)
+            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
+        if filled == 0 {
+            break;
+        }
+        consume(processed, &mut storage[..n_samples * filled])?;
+        processed += filled;
+        if let Some((read, total)) = source.progress_bytes() {
+            progress.advance_bytes(read, total);
+        } else if let Some((done, total)) = source.progress_variants() {
+            if let Some(total) = total {
+                progress.set_total(total);
+            } else if hint > 0 {
+                progress.estimate(hint);
+            }
+            progress.advance(done);
+        } else {
+            progress.advance(processed);
         }
     }
-
-    let norm_sq: f64 = values.iter().map(|v| v * v).sum();
-    if norm_sq > 0.0 {
-        let inv = norm_sq.sqrt().recip();
-        for value in values.iter_mut() {
-            *value *= inv;
-        }
-    } else if let Some(first) = values.first_mut() {
-        // n == 1: mean removal zeroes the only entry. Any unit vector will do,
-        // and this case never reaches a partial solve (max_rank is 0).
-        *first = 1.0;
+    if let Some((_, Some(total))) = source.progress_variants() {
+        progress.set_total(total);
+    } else if source.progress_bytes().is_none() {
+        progress.set_total(processed);
     }
-
-    Col::from_fn(n, |idx| values[idx])
+    progress.finish();
+    Ok(processed)
 }
 
-fn partial_solver_params(n: usize, target: usize) -> PartialEigenParams {
-    let mut params = PartialEigenParams::default();
-    let max_available = n.saturating_sub(1);
-    params.min_dim = target.max(64).min(max_available); // let Faer clamp internally
-    params.max_dim = (2 * target).max(128).min(max_available);
-    if params.max_dim < params.min_dim {
-        params.max_dim = params.min_dim;
-    }
-    params.max_restarts = 2048;
-    params
+/// The variants `values` holds one after the other, as columns of a matrix.
+fn as_columns(values: &mut [f64], n_samples: usize) -> MatMut<'_, f64> {
+    let variants = values.len() / n_samples;
+    MatMut::from_column_major_slice_mut(values, n_samples, variants)
 }
 
 fn compute_variant_statistics<S, P>(
@@ -5213,152 +2857,36 @@ fn compute_variant_statistics<S, P>(
     block_capacity: usize,
     par: Par,
     progress: StageProgressHandle<P>,
-    n_variants_hint: usize,
-) -> Result<(HweScaler, Vec<f64>, usize), HwePcaError>
+) -> Result<VariantStatistics, HwePcaError>
 where
     S: VariantBlockSource,
     S::Error: Error + Send + Sync + 'static,
     P: FitProgressObserver + Send + Sync,
 {
     let n_samples = source.n_samples();
-
+    let mut statistics = VariantStatistics::default();
     source
         .reset()
         .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
     if let Some(packed) = source.hard_call_packed() {
-        let n_variants = packed.n_variants();
-        if n_variants == 0 {
-            progress.finish();
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource yielded no variants",
-            ));
-        }
-
-        let compute = |variant: usize| packed.moments(variant, n_samples);
-        let moments: Option<Vec<_>> = if n_variants >= 32 && par.degree() > 1 {
-            const BATCH: usize = 1_024;
-            let batches = n_variants.div_ceil(BATCH);
-            let chunks: Option<Vec<Vec<_>>> = (0..batches)
-                .into_par_iter()
-                .map(|batch| {
-                    let start = batch * BATCH;
-                    let end = (start + BATCH).min(n_variants);
-                    let values: Option<Vec<_>> = (start..end).map(compute).collect();
-                    if values.is_some() {
-                        progress.increment(end - start);
-                    }
-                    values
-                })
-                .collect();
-            chunks.map(|chunks| chunks.into_iter().flatten().collect())
-        } else {
-            let mut values = Vec::with_capacity(n_variants);
-            for variant in 0..n_variants {
-                let Some(moment) = compute(variant) else {
-                    return Err(HwePcaError::InvalidInput(
-                        "packed hard-call source contains an invalid variant selection",
-                    ));
-                };
-                values.push(moment);
-                if (variant + 1) % 1_024 == 0 || variant + 1 == n_variants {
-                    progress.advance(variant + 1);
-                }
-            }
-            Some(values)
-        };
-        let moments = moments.ok_or(HwePcaError::InvalidInput(
-            "packed hard-call source contains an invalid variant selection",
-        ))?;
-
-        let mut frequencies = Vec::with_capacity(n_variants);
-        let mut scales = Vec::with_capacity(n_variants);
-        let mut standardized_sums_sq = Vec::with_capacity(n_variants);
-        for (sum, sum_sq, calls) in moments {
-            let (frequency, scale, standardized_sum_sq) =
-                finalize_variant_moments(sum, sum_sq, calls);
-            frequencies.push(frequency);
-            scales.push(scale);
-            standardized_sums_sq.push(standardized_sum_sq);
-        }
-
-        progress.set_total(n_variants);
+        let moments =
+            packed
+                .all_moments(n_samples, Some(&progress))
+                .ok_or(HwePcaError::InvalidInput(
+                    "packed hard-call source contains an invalid variant selection",
+                ))?;
+        statistics.push_moments(&moments);
         progress.finish();
-        return Ok((
-            HweScaler::new(frequencies, scales),
-            standardized_sums_sq,
-            n_variants,
-        ));
+    } else {
+        for_each_block(source, block_capacity, &progress, |_, values| {
+            statistics.push_block(as_columns(values, n_samples).as_ref(), par);
+            Ok(())
+        })?;
     }
-
-    let mut stats = VariantStatsCache::new(block_capacity, n_variants_hint);
-    let mut block_storage = vec![0.0f64; n_samples * block_capacity];
-
-    let mut processed = 0usize;
-    let mut used_source_progress = false;
-
-    loop {
-        let filled = source
-            .next_block_into(block_capacity, &mut block_storage[..])
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-        if filled == 0 {
-            break;
-        }
-
-        let end = processed
-            .checked_add(filled)
-            .ok_or(HwePcaError::InvalidInput(
-                "variant count overflow during statistics computation",
-            ))?;
-
-        let block = MatMut::from_column_major_slice_mut(
-            &mut block_storage[..n_samples * filled],
-            n_samples,
-            filled,
-        );
-
-        let variant_range = processed..end;
-        stats.ensure_statistics(block.as_ref(), variant_range.clone(), par);
-
-        processed = end;
-
-        if let Some((bytes_read, total_bytes)) = source.progress_bytes() {
-            used_source_progress = true;
-            progress.advance_bytes(bytes_read, total_bytes);
-        } else if let Some((work_done, total_work)) = source.progress_variants() {
-            used_source_progress = true;
-            if let Some(total) = total_work {
-                progress.set_total(total);
-            } else if n_variants_hint > 0 {
-                progress.estimate(n_variants_hint);
-            }
-            progress.advance(work_done);
-        } else {
-            progress.advance(processed);
-        }
+    if statistics.len() == 0 {
+        return Err(HwePcaError::InvalidInput(NO_VARIANTS));
     }
-
-    if processed == 0 {
-        progress.finish();
-        return Err(HwePcaError::InvalidInput(
-            "VariantBlockSource yielded no variants",
-        ));
-    }
-
-    if let Some((_, Some(total))) = source.progress_variants() {
-        progress.set_total(total);
-    } else if !used_source_progress {
-        progress.set_total(processed);
-    }
-
-    stats.finalize();
-    let (scaler, standardized_sums_sq) = stats
-        .into_parts()
-        .expect("finalized statistics must produce a scaler");
-    progress.finish();
-
-    Ok((scaler, standardized_sums_sq, processed))
+    Ok(statistics)
 }
 
 fn build_sample_scores(n_samples: usize, decomposition: &Eigenpairs) -> (Vec<f64>, Mat<f64>) {
@@ -5381,12 +2909,8 @@ fn build_sample_scores(n_samples: usize, decomposition: &Eigenpairs) -> (Vec<f64
     (singular_values, sample_scores)
 }
 
-/// Computes both variant statistics and the covariance matrix in a single pass.
-/// This is a mathematically exact optimization that eliminates the need for separate passes.
-///
-/// Note: LD weights require a sliding window buffer for proper computation across blocks.
-/// The simple LD weight application here assumes weights are pre-computed or that blocks
-/// are large enough to contain the full LD window.
+/// The variant statistics and the lower triangle of the sample covariance
+/// `X·Xᵀ/(n−1)`, from one read of the source.
 fn compute_stats_and_covariance_blockwise<S, P>(
     source: &mut S,
     block_capacity: usize,
@@ -5394,164 +2918,66 @@ fn compute_stats_and_covariance_blockwise<S, P>(
     progress: &Arc<P>,
     n_variants_hint: usize,
     ld_weights: Option<Arc<[f64]>>,
-) -> Result<(HweScaler, Vec<f64>, usize, Mat<f64>), HwePcaError>
+) -> Result<(VariantStatistics, Mat<f64>), HwePcaError>
 where
     S: VariantBlockSource,
     S::Error: Error + Send + Sync + 'static,
     P: FitProgressObserver + Send + Sync,
 {
     let n_samples = source.n_samples();
-
-    // Initialize statistics accumulator
-    let mut stats = VariantStatsCache::new(block_capacity, n_variants_hint);
-
-    // Initialize covariance matrix accumulator
+    let mut statistics = VariantStatistics::default();
     let mut covariance = Mat::<f64>::zeros(n_samples, n_samples);
-
-    // Block storage - reused for each block
-    let mut block_storage = vec![0.0f64; n_samples * block_capacity];
-
-    // Start progress tracking for combined pass
-    progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
-    let stats_progress =
-        StageProgressHandle::new(Arc::clone(progress), FitProgressStage::AlleleStatistics);
-
     source
         .reset()
         .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-    let mut processed = 0usize;
-    let mut used_source_progress = false;
-
-    // Single pass over all variants
-    loop {
-        let filled = source
-            .next_block_into(block_capacity, &mut block_storage[..])
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-        if filled == 0 {
-            break;
+    progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
+    let stats_progress =
+        StageProgressHandle::new(Arc::clone(progress), FitProgressStage::AlleleStatistics);
+    for_each_block(source, block_capacity, &stats_progress, |start, values| {
+        let mut block = as_columns(values, n_samples);
+        let variants = start..start + block.ncols();
+        if n_variants_hint > 0 && variants.end > n_variants_hint {
+            return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
         }
-
-        if n_variants_hint > 0 && processed + filled > n_variants_hint {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource returned more variants than reported hint",
-            ));
-        }
-
-        let mut block = MatMut::from_column_major_slice_mut(
-            &mut block_storage[..n_samples * filled],
-            n_samples,
-            filled,
-        );
-
-        let variant_range = processed..processed + filled;
-
-        // Step 1: Compute statistics for this block (handles NaN counting)
-        stats.ensure_statistics(block.as_ref(), variant_range.clone(), par);
-
-        // Step 2: Standardize block in-place using computed statistics
-        // This transforms raw genotypes (0,1,2,NaN) to standardized values
-        // The standardize_block_impl already handles NaN via SIMD masks (zeroing non-finite values)
-        let freqs = &stats.frequencies[variant_range.clone()];
-        let scales = &stats.scales[variant_range.clone()];
-        standardize_block_impl(block.rb_mut(), freqs, scales, par);
-
-        // Step 3: Apply LD weights if available (pre-computed weights used directly)
+        statistics.push_block(block.as_ref(), par);
+        statistics
+            .scaler
+            .standardize_block(block.rb_mut(), variants.clone(), par);
         if let Some(weights) = &ld_weights {
-            apply_ld_weights(block.rb_mut(), variant_range.clone(), weights);
+            apply_ld_weights(block.rb_mut(), variants, weights);
         }
-
-        // Step 5: Accumulate covariance using optimized GEMM
-        // Cov += Block × Block^T
-        mul_rows(
-            covariance.as_mut(),
-            Accum::Add,
-            block.as_ref(),
-            block.as_ref().transpose(),
-            1.0,
-        );
-
-        processed += filled;
-
-        // Update progress
-        if let Some((bytes_read, total_bytes)) = source.progress_bytes() {
-            used_source_progress = true;
-            stats_progress.advance_bytes(bytes_read, total_bytes);
-        } else if let Some((work_done, total_work)) = source.progress_variants() {
-            used_source_progress = true;
-            if let Some(total) = total_work {
-                stats_progress.set_total(total);
-            } else if n_variants_hint > 0 {
-                stats_progress.estimate(n_variants_hint);
-            }
-            stats_progress.advance(work_done);
-        } else {
-            stats_progress.advance(processed);
+        add_gram_lower(covariance.as_mut(), block.as_ref());
+        Ok(())
+    })?;
+    if statistics.len() == 0 {
+        return Err(HwePcaError::InvalidInput(NO_VARIANTS));
+    }
+    let scale = 1.0 / (n_samples as f64 - 1.0);
+    for col in 0..n_samples {
+        for row in col..n_samples {
+            covariance[(row, col)] *= scale;
         }
     }
-
-    if processed == 0 {
-        stats_progress.finish();
-        return Err(HwePcaError::InvalidInput(
-            "VariantBlockSource yielded no variants",
-        ));
-    }
-
-    // Finalize progress
-    if let Some((_, Some(total))) = source.progress_variants() {
-        stats_progress.set_total(total);
-    } else if !used_source_progress {
-        stats_progress.set_total(processed);
-    }
-    stats_progress.finish();
-
-    // Finalize statistics
-    stats.finalize();
-    let (scaler, standardized_sums_sq) = stats
-        .into_parts()
-        .expect("finalized statistics must produce a scaler");
-
-    // Convert the accumulated Gram matrix (X·Xᵀ) into the sample covariance
-    // (X·Xᵀ / (n−1)). Without this, downstream eigenvalues would be inflated by
-    // a factor of (n−1) and disagree with the matrix-free and dense-operator
-    // paths, which scale via `operator.scale`.
-    let covariance_scale = if n_samples > 1 {
-        1.0 / ((n_samples - 1) as f64)
-    } else {
-        1.0
-    };
-    if covariance_scale != 1.0 {
-        for col in 0..n_samples {
-            for row in 0..n_samples {
-                covariance[(row, col)] *= covariance_scale;
-            }
-        }
-    }
-
-    // Mark Gram matrix stage as complete (it was done during the combined pass)
     progress.on_stage_start(FitProgressStage::GramMatrix, 0);
     progress.on_stage_finish(FitProgressStage::GramMatrix);
-
-    Ok((scaler, standardized_sums_sq, processed, covariance))
+    Ok((statistics, covariance))
 }
 
 fn compute_stats_and_ld_weights<S, P>(
     source: &mut S,
     block_capacity: usize,
-    config: LdResolvedConfig,
+    windows: LdWindows,
     n_variants_hint: usize,
     progress: &Arc<P>,
     par: Par,
-) -> Result<(HweScaler, Vec<f64>, usize, LdWeights), HwePcaError>
+) -> Result<(VariantStatistics, LdWeights), HwePcaError>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
     P: FitProgressObserver + Send + Sync + 'static,
 {
     let n_samples = source.n_samples();
-    let mut stats = VariantStatsCache::new(block_capacity, n_variants_hint);
-    let mut block_storage = vec![0.0f64; n_samples * block_capacity];
+    let mut statistics = VariantStatistics::default();
 
     progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
     let stats_progress =
@@ -5560,7 +2986,7 @@ where
     progress.on_stage_start(FitProgressStage::LdWeights, n_variants_hint);
     let ld_progress = StageProgressHandle::new(Arc::clone(progress), FitProgressStage::LdWeights);
 
-    let mut stream = LdWeightStream::new(n_samples, &config)?;
+    let mut stream = LdWeightStream::new(n_samples, windows.clone());
 
     source
         .reset()
@@ -5572,29 +2998,18 @@ where
     // again was most of the pass at biobank cohort sizes. The integers are the
     // same either way, so both routes finalize to the same bits. Row-subset
     // views keep the decoding path.
-    if let Some(packed) = source
+    let processed = if let Some(packed) = source
         .hard_call_packed()
         .filter(|packed| packed.sample_selection().is_none())
     {
         let processed = packed.n_variants();
         if n_variants_hint > 0 && processed > n_variants_hint {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource returned more variants than reported hint",
-            ));
+            return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
         }
-        if processed != config.range_count() {
+        if processed != windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
-        if processed == 0 {
-            stats_progress.finish();
-            ld_progress.finish();
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource yielded no variants",
-            ));
-        }
-
         let parallel = par.degree() > 1;
-        let mut moments = Vec::with_capacity(processed);
         let mut chunk_start = 0usize;
         while chunk_start < processed {
             let chunk_end = (chunk_start + LD_PUSH_CHUNK).min(processed);
@@ -5619,249 +3034,52 @@ where
                     .map(encode)
                     .collect::<Result<_, _>>()?
             };
-            moments.extend(chunk_moments);
+            statistics.push_moments(&chunk_moments);
             stream.push_encoded(entries, &ld_progress, parallel)?;
             stats_progress.advance(chunk_end);
             chunk_start = chunk_end;
         }
 
-        let weights = stream.finish()?;
-        let PrecomputedVariantStatistics {
-            scaler,
-            standardized_sums_sq,
-            ..
-        } = PrecomputedVariantStatistics::from_moments(n_samples, &moments);
         stats_progress.set_total(processed);
         stats_progress.finish();
-        ld_progress.set_total(processed);
-        ld_progress.finish();
-
-        let weights = LdWeights {
-            weights,
-            window: config.window_capacity().max(1),
-            bp_window: config.bp_window(),
-            ridge: config.ridge,
-        };
-        return Ok((scaler, standardized_sums_sq, processed, weights));
-    }
-
-    let mut processed = 0usize;
-    let mut used_source_progress = false;
-
-    loop {
-        let filled = source
-            .next_block_into(block_capacity, &mut block_storage[..])
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-        if filled == 0 {
-            break;
-        }
-
-        if n_variants_hint > 0 && processed + filled > n_variants_hint {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource returned more variants than reported hint",
-            ));
-        }
-
-        let expected = config.range_count();
-        if processed + filled > expected {
-            return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-        }
-
-        let block = MatRef::from_column_major_slice(
-            &block_storage[..n_samples * filled],
-            n_samples,
-            filled,
-        );
-
-        let variant_range = processed..processed + filled;
-        stats.ensure_statistics(block, variant_range.clone(), par);
-
-        let freqs = &stats.frequencies[variant_range.clone()];
-        stream.push_block(block, freqs, &ld_progress, par)?;
-
-        processed += filled;
-
-        if let Some((bytes_read, total_bytes)) = source.progress_bytes() {
-            used_source_progress = true;
-            stats_progress.advance_bytes(bytes_read, total_bytes);
-        } else if let Some((work_done, total_work)) = source.progress_variants() {
-            used_source_progress = true;
-            if let Some(total) = total_work {
-                stats_progress.set_total(total);
-            } else if n_variants_hint > 0 {
-                stats_progress.estimate(n_variants_hint);
+        processed
+    } else {
+        for_each_block(source, block_capacity, &stats_progress, |start, values| {
+            let block = as_columns(values, n_samples);
+            let variants = start..start + block.ncols();
+            if n_variants_hint > 0 && variants.end > n_variants_hint {
+                return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
             }
-            stats_progress.advance(work_done);
-        } else {
-            stats_progress.advance(processed);
-        }
-    }
-
-    if processed != config.range_count() {
+            if variants.end > windows.len() {
+                return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
+            }
+            statistics.push_block(block.as_ref(), par);
+            let frequencies = &statistics.scaler.frequencies[variants];
+            stream.push_block(block.as_ref(), frequencies, &ld_progress, par)
+        })?
+    };
+    if processed != windows.len() {
         return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
     }
-
     if processed == 0 {
-        stats_progress.finish();
-        ld_progress.finish();
-        return Err(HwePcaError::InvalidInput(
-            "VariantBlockSource yielded no variants",
-        ));
+        return Err(HwePcaError::InvalidInput(NO_VARIANTS));
     }
-
-    let weights = stream.finish()?;
-
-    if let Some((_, Some(total))) = source.progress_variants() {
-        stats_progress.set_total(total);
-    } else if !used_source_progress {
-        stats_progress.set_total(processed);
-    }
-
-    stats.finalize();
-    let (scaler, standardized_sums_sq) = stats
-        .into_parts()
-        .expect("finalized statistics must produce a scaler");
-    stats_progress.finish();
-
-    ld_progress.set_total(processed);
-    ld_progress.finish();
 
     let weights = LdWeights {
-        weights,
-        window: config.window_capacity().max(1),
-        bp_window: config.bp_window(),
-        ridge: config.ridge,
+        weights: stream.finish()?,
+        window: windows.size,
+        bp_window: windows.bp_window,
+        ridge: windows.ridge,
     };
-
-    Ok((scaler, standardized_sums_sq, processed, weights))
+    ld_progress.set_total(processed);
+    ld_progress.finish();
+    Ok((statistics, weights))
 }
 
 /// Variants are pushed into the LD stream this many at a time, so that the
 /// conversion, pairing and solving of a chunk each fan out across threads
 /// while the raw-code ring stays bounded by the pair span plus one chunk.
 const LD_PUSH_CHUNK: usize = 128;
-
-/// Everything the LD schedule knows about the variant list before a single
-/// genotype has been read, derived once from the chromosome-clipped windows.
-///
-/// The windows themselves say which markers each *centre* is solved from. What
-/// the streaming pass needs on top of that is the transpose of that relation:
-/// for each marker `k`, which earlier markers it must be paired with, and how
-/// long its raw codes and its pair statistics have to be kept. Those are
-/// precomputed here, so the pass itself never searches a ring for an index.
-struct LdPairSchedule {
-    ranges: Arc<[LdWindowRange]>,
-    /// `pair_start[k]..k` are the earlier markers some window pairs `k` with:
-    /// the leftmost start among the windows that contain `k`.
-    pair_start: Vec<usize>,
-    /// Suffix minimum of `pair_start`, indexed `0..=n`: when marker `k` is
-    /// about to be paired, no marker below `data_retain_from[k]` is needed by
-    /// `k` or by anything after it.
-    data_retain_from: Vec<usize>,
-    /// Suffix minimum of the window starts, indexed `0..=n`: while `c` is the
-    /// next centre to solve, no pair row below `rows_retain_from[c]` is needed
-    /// by `c` or by any later centre.
-    rows_retain_from: Vec<usize>,
-}
-
-impl LdPairSchedule {
-    fn new(config: &LdResolvedConfig) -> Result<Self, HwePcaError> {
-        let ranges = Arc::clone(config.ranges());
-        let n = ranges.len();
-
-        for (centre, range) in ranges.iter().enumerate() {
-            if range.end <= range.start || range.start > centre || centre >= range.end {
-                return Err(HwePcaError::InvalidInput(
-                    "LD window does not contain its own centre",
-                ));
-            }
-            if range.end > n {
-                return Err(HwePcaError::InvalidInput(
-                    "LD window extends past the end of the variant list",
-                ));
-            }
-        }
-
-        // Both range builders emit starts and ends that never decrease along
-        // the stream, which makes the leftmost window containing `k` the first
-        // one whose end is past `k`. The quadratic sweep below it is the
-        // definition itself, kept for any range list that breaks that shape.
-        let monotone = ranges
-            .windows(2)
-            .all(|pair| pair[0].start <= pair[1].start && pair[0].end <= pair[1].end);
-        let mut pair_start = vec![usize::MAX; n];
-        if monotone {
-            let mut centre = 0usize;
-            for (k, slot) in pair_start.iter_mut().enumerate() {
-                while ranges[centre].end <= k {
-                    centre += 1;
-                }
-                *slot = ranges[centre].start;
-            }
-        } else {
-            for range in ranges.iter() {
-                for slot in &mut pair_start[range.start..range.end] {
-                    *slot = (*slot).min(range.start);
-                }
-            }
-        }
-
-        let mut data_retain_from = vec![n; n + 1];
-        for k in (0..n).rev() {
-            data_retain_from[k] = pair_start[k].min(data_retain_from[k + 1]);
-        }
-        let mut rows_retain_from = vec![n; n + 1];
-        for centre in (0..n).rev() {
-            rows_retain_from[centre] = ranges[centre].start.min(rows_retain_from[centre + 1]);
-        }
-
-        Ok(Self {
-            ranges,
-            pair_start,
-            data_retain_from,
-            rows_retain_from,
-        })
-    }
-
-    fn len(&self) -> usize {
-        self.ranges.len()
-    }
-
-    /// The markers centre `c` is solved from, as stream positions.
-    fn window(&self, centre: usize) -> Range<usize> {
-        self.ranges[centre].start..self.ranges[centre].end
-    }
-
-    /// The earlier markers `k` is paired with when it arrives.
-    fn partners(&self, k: usize) -> Range<usize> {
-        self.pair_start[k]..k
-    }
-
-    fn data_retain_from(&self, k: usize) -> usize {
-        self.data_retain_from[k]
-    }
-
-    fn rows_retain_from(&self, centre: usize) -> usize {
-        self.rows_retain_from[centre]
-    }
-
-    /// One past the last centre, from `next` on, whose every marker has
-    /// arrived once `newest` is the highest stream index pushed.
-    ///
-    /// A centre waits until its right flank exists; sizing the window against
-    /// whatever happened to have arrived is what once let a 51-site request
-    /// collapse to three markers. The ranges are clipped to the chromosome, so
-    /// the end of the stream needs no special case: the last window ends at
-    /// the last marker.
-    fn ready_end(&self, next: usize, newest: usize) -> usize {
-        let mut centre = next;
-        while centre < self.ranges.len() && self.ranges[centre].end <= newest + 1 {
-            centre += 1;
-        }
-        centre
-    }
-}
 
 /// One variant's genotypes in the form the pair kernels consume.
 enum LdVariantCodes {
@@ -6017,8 +3235,8 @@ impl LdBitplanes {
 
 /// Gathers bits 0, 2, 4, … 62 of `word` into bits 0 … 31.
 #[inline(always)]
-fn even_bits(word: u64) -> u64 {
-    let mut bits = word & 0x5555_5555_5555_5555;
+pub(crate) fn even_bits(word: u64) -> u64 {
+    let mut bits = word & EVEN_BITS;
     bits = (bits | (bits >> 1)) & 0x3333_3333_3333_3333;
     bits = (bits | (bits >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
     bits = (bits | (bits >> 4)) & 0x00ff_00ff_00ff_00ff;
@@ -6342,91 +3560,143 @@ fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
     (numerator / denominator).max(0.0).min(1.0)
 }
 
-/// The multiplier of a marker whose window's system gives it `solution`.
+/// Weights the markers of one window by their shares of its independent signal, and
+/// writes the weight of every centre that has this window: `weights[t]` is the centre
+/// at row `first_center + t`.
 ///
-/// The solution is the marker's share of the window's independent signal, and
-/// it turns negative when the neighbours already cover the marker more than
-/// once: r² = 0.3 with each of five mutually independent markers gives the
-/// tagged one −0.90. Such a marker adds nothing, so it takes the floor, not the
-/// weight 1 of a marker in linkage equilibrium with everything around it.
-fn ld_weight_from_solution(solution: f64) -> f64 {
-    solution.max(0.0).sqrt().max(MIN_LD_WEIGHT)
-}
-
-/// Solves the ridge-regularized LD system of one window and writes the weight
-/// of every centre that shares it: `weights[t]` is the centre at row
-/// `first_center + t`.
+/// With r² off the diagonal of `R` and the ridged 1 on it, the shares are the one
+/// `x ≥ 0` that covers every marker, `R·x ≥ 1`, and none more than once that has a
+/// share itself. No r² is negative, so no share exceeds 1. A marker that the others
+/// cover without it has none, and takes the smallest weight. The solution of
+/// `R·x = 1` alone would give it a negative share and its neighbours too much: with
+/// r² = 0.7 between a marker and two that are independent, −18, 13.7 and 13.7.
 ///
-/// A window is a function of its range alone, so centres whose ranges agree
-/// solve the identical system, and the one factorization serves all of them.
+/// `fill_pairs` writes the strictly lower triangle into a zeroed matrix.
 ///
-/// `fill_pairs` writes the strictly lower triangle into a zeroed matrix, which
-/// with the ridged diagonal is exactly the factor `Llt::new(system,
-/// Side::Lower)` copies out of a symmetric system before factoring it, so the
-/// symmetric system is never assembled or copied.
-///
-/// The factorization and both triangular solves run sequentially, whatever the
-/// fit's parallelism. Windows are already solved concurrently, a task each, and
-/// a parallel factorization nested faer's scheduler inside that one: on a
-/// 562k-marker array a third of the stage's cycles went to threads coordinating
-/// with nothing to do. It also tied the weights to the thread count, because a
-/// blocked Cholesky splits its trailing updates by `Par`. Solved sequentially,
-/// every window runs the same arithmetic however many threads the fit has.
-///
-/// Missing calls make each r² an estimate over different people, and together
-/// those need not form a positive definite system. The ridge then grows tenfold
-/// until they do. That ends: no r² exceeds 1, so a ridge of `size` is enough.
-/// The right-hand side grows with the diagonal, so that a marker linked to none
-/// of the others keeps its weight.
+/// Missing calls make each r² an estimate over different people, and together those
+/// need not form a positive definite system, which is what makes the shares unique.
+/// The ridge then grows tenfold until they do. That ends: no r² exceeds 1, so a ridge
+/// of `size` is enough. The right-hand side grows with the diagonal, so that a marker
+/// linked to none of the others keeps its weight.
 fn solve_ld_system(
     size: usize,
     first_center: usize,
     weights: &mut [f64],
     ridge: f64,
-    fill_pairs: impl Fn(MatMut<'_, f64>) -> Result<(), HwePcaError>,
-) -> Result<(), HwePcaError> {
-    let par = Par::Seq;
+    fill_pairs: impl Fn(MatMut<'_, f64>),
+) {
+    let mut pairs = Mat::<f64>::zeros(size, size);
+    fill_pairs(pairs.as_mut());
+
+    let mut sharing: Vec<usize> = (0..size).collect();
     let mut grown = ridge;
-    let factor = loop {
-        // A failed factorization has overwritten what it read, so each attempt
-        // starts again from a zeroed matrix.
-        let mut factor = Mat::<f64>::zeros(size, size);
-        fill_pairs(factor.as_mut())?;
-        for i in 0..size {
-            factor[(i, i)] = 1.0 + grown;
+    let mut solved = loop {
+        match solve_shares(pairs.as_ref(), &sharing, grown, ridge) {
+            Some(solved) => break solved,
+            None => grown *= 10.0,
         }
-
-        let mut memory = MemBuffer::new(llt_factor::cholesky_in_place_scratch::<f64>(
-            size,
-            par,
-            Default::default(),
-        ));
-        let factored = llt_factor::cholesky_in_place(
-            factor.as_mut(),
-            Default::default(),
-            par,
-            MemStack::new(&mut memory),
-            Default::default(),
-        );
-        if factored.is_ok() {
-            break factor;
-        }
-        grown *= 10.0;
     };
+    let full = (1.0 + grown) / (1.0 + ridge);
 
-    let mut solution = Mat::<f64>::from_fn(size, 1, |_, _| (1.0 + grown) / (1.0 + ridge));
+    // Kim and Park's block pivoting: every marker on the wrong side changes it at once,
+    // and only the last of them where that has stopped helping, so that it ends.
+    let mut shares = vec![0.0; size];
+    let (mut fewest, mut patience) = (usize::MAX, 3);
+    loop {
+        shares.fill(0.0);
+        for (&marker, &share) in sharing.iter().zip(&solved) {
+            shares[marker] = share;
+        }
+        let mut has_share = vec![false; size];
+        for &marker in &sharing {
+            has_share[marker] = true;
+        }
+        let covered = |marker: usize| -> f64 {
+            sharing
+                .iter()
+                .zip(&solved)
+                .map(|(&other, share)| pairs[(marker.max(other), marker.min(other))] * share)
+                .sum()
+        };
+        let mut wrong: Vec<usize> = (0..size)
+            .filter(|&marker| {
+                if has_share[marker] {
+                    shares[marker] < 0.0
+                } else {
+                    covered(marker) < full * (1.0 - LD_COVER_TOLERANCE)
+                }
+            })
+            .collect();
+        if wrong.is_empty() {
+            break;
+        }
+        if wrong.len() < fewest {
+            (fewest, patience) = (wrong.len(), 3);
+        } else if patience > 0 {
+            patience -= 1;
+        } else {
+            wrong.drain(..wrong.len() - 1);
+        }
+        for &marker in &wrong {
+            has_share[marker] = !has_share[marker];
+        }
+        sharing = (0..size).filter(|&marker| has_share[marker]).collect();
+        solved = solve_shares(pairs.as_ref(), &sharing, grown, ridge)
+            .expect("a part of a positive definite system is one");
+    }
+
+    for (weight, share) in weights.iter_mut().zip(&shares[first_center..]) {
+        *weight = share.sqrt().max(MIN_LD_WEIGHT);
+    }
+}
+
+/// The shares of the markers `sharing` when the others have none, or `None` where
+/// their system is not positive definite with the ridge `grown`. `pairs` holds r² below
+/// its diagonal.
+///
+/// The factorization and both triangular solves run sequentially, whatever the fit's
+/// parallelism. Windows are already solved concurrently, a task each, and a parallel
+/// factorization nested faer's scheduler inside that one: on a 562k-marker array a
+/// third of the stage's cycles went to threads coordinating with nothing to do. It also
+/// tied the weights to the thread count, because a blocked Cholesky splits its trailing
+/// updates by `Par`. Solved sequentially, every window runs the same arithmetic however
+/// many threads the fit has.
+fn solve_shares(
+    pairs: MatRef<'_, f64>,
+    sharing: &[usize],
+    grown: f64,
+    ridge: f64,
+) -> Option<Vec<f64>> {
+    let (size, par) = (sharing.len(), Par::Seq);
+    let mut factor = Mat::<f64>::from_fn(size, size, |i, j| match i.cmp(&j) {
+        Ordering::Less => 0.0,
+        Ordering::Equal => 1.0 + grown,
+        Ordering::Greater => pairs[(sharing[i], sharing[j])],
+    });
+    let mut memory = MemBuffer::new(llt_factor::cholesky_in_place_scratch::<f64>(
+        size,
+        par,
+        Default::default(),
+    ));
+    llt_factor::cholesky_in_place(
+        factor.as_mut(),
+        Default::default(),
+        par,
+        MemStack::new(&mut memory),
+        Default::default(),
+    )
+    .ok()?;
+
+    let mut shares = Mat::<f64>::from_fn(size, 1, |_, _| (1.0 + grown) / (1.0 + ridge));
     let mut memory = MemBuffer::new(llt_solve::solve_in_place_scratch::<f64>(size, 1, par));
     llt_solve::solve_in_place_with_conj(
         factor.as_ref(),
         Conj::No,
-        solution.as_mut(),
+        shares.as_mut(),
         par,
         MemStack::new(&mut memory),
     );
-    for (offset, weight) in weights.iter_mut().enumerate() {
-        *weight = ld_weight_from_solution(solution[(first_center + offset, 0)]);
-    }
-    Ok(())
+    Some((0..size).map(|i| shares[(i, 0)]).collect())
 }
 
 /// The streaming LD-weight pass.
@@ -6435,15 +3705,10 @@ fn solve_ld_system(
 /// complete-pairs statistics computed exactly once, when the later of the two
 /// arrives, and reduced to its r² estimate there. A window's system is then
 /// assembled from those cached estimates instead of from a fresh traversal of
-/// the cohort, and factored once for every centre it is the window of. The
-/// previous design
-/// recomputed four `n × w × w` products per centre — the same pairs, `w` times
-/// over, against every sample — and at 220k samples that was the whole cost of
-/// the fit.
+/// the cohort, and factored once for every centre it is the window of.
 struct LdWeightStream {
     n_samples: usize,
-    schedule: LdPairSchedule,
-    ridge: f64,
+    windows: LdWindows,
     /// Raw codes of the markers some later marker still pairs with;
     /// `ring[0]` is marker `ring_base`, and the ring covers `ring_base..pushed`.
     ring: VecDeque<LdVariantCodes>,
@@ -6460,22 +3725,19 @@ struct LdWeightStream {
 }
 
 impl LdWeightStream {
-    fn new(n_samples: usize, config: &LdResolvedConfig) -> Result<Self, HwePcaError> {
-        let schedule = LdPairSchedule::new(config)?;
-        let n_variants = schedule.len();
-        Ok(Self {
+    fn new(n_samples: usize, windows: LdWindows) -> Self {
+        Self {
             n_samples,
-            schedule,
-            ridge: config.ridge,
             ring: VecDeque::new(),
             ring_base: 0,
             pool: Vec::new(),
             rows: VecDeque::new(),
             rows_base: 0,
-            weights: vec![1.0; n_variants],
+            weights: vec![1.0; windows.len()],
             next_weight: 0,
             pushed: 0,
-        })
+            windows,
+        }
     }
 
     /// Streams the next `block.ncols()` raw genotype columns, whose allele
@@ -6490,7 +3752,7 @@ impl LdWeightStream {
         let filled = block.ncols();
         debug_assert_eq!(block.nrows(), self.n_samples);
         debug_assert_eq!(freqs.len(), filled);
-        if self.pushed + filled > self.schedule.len() {
+        if self.pushed + filled > self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
         let parallel = par.degree() > 1;
@@ -6533,10 +3795,10 @@ impl LdWeightStream {
     /// Code slots for the next `count` markers, recycled from ring entries that
     /// no later marker pairs with.
     fn take_slots(&mut self, count: usize) -> Result<Vec<LdVariantCodes>, HwePcaError> {
-        if self.pushed + count > self.schedule.len() {
+        if self.pushed + count > self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
-        self.evict_ring(self.schedule.data_retain_from(self.pushed));
+        self.evict_ring(self.windows.first_partner(self.pushed));
         Ok((0..count)
             .map(|_| self.pool.pop().unwrap_or(LdVariantCodes::Empty))
             .collect())
@@ -6552,28 +3814,24 @@ impl LdWeightStream {
     ) -> Result<(), HwePcaError> {
         let first = self.pushed;
         let last = first + entries.len();
-        if last > self.schedule.len() {
+        if last > self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
         self.ring.extend(entries);
 
         let ring = &self.ring;
         let ring_base = self.ring_base;
-        let schedule = &self.schedule;
+        let windows = &self.windows;
         let n_samples = self.n_samples;
         let pair_row = |k: usize| {
-            let partners = schedule.partners(k);
+            let first_partner = windows.first_partner(k);
             let codes = &ring[k - ring_base];
-            let r2 = partners
-                .clone()
+            let r2 = (first_partner..k)
                 .map(|j| {
                     ld_pair_r2_estimate(&ld_pair_stats(codes, &ring[j - ring_base], n_samples))
                 })
                 .collect();
-            LdPairRow {
-                first_partner: partners.start,
-                r2,
-            }
+            LdPairRow { first_partner, r2 }
         };
         let rows: Vec<LdPairRow> = if parallel {
             (first..last).into_par_iter().map(pair_row).collect()
@@ -6582,8 +3840,8 @@ impl LdWeightStream {
         };
         self.rows.extend(rows);
         self.pushed = last;
-
-        self.solve_ready(progress, parallel)
+        self.solve_ready(progress, parallel);
+        Ok(())
     }
 
     fn evict_ring(&mut self, keep_from: usize) {
@@ -6610,179 +3868,56 @@ impl LdWeightStream {
         &mut self,
         progress: &StageProgressHandle<P>,
         parallel: bool,
-    ) -> Result<(), HwePcaError> {
-        let Some(newest) = self.pushed.checked_sub(1) else {
-            return Ok(());
-        };
+    ) {
         let next = self.next_weight;
-        let ready_end = self.schedule.ready_end(next, newest);
-        if ready_end <= next {
-            return Ok(());
-        }
-
-        let schedule = &self.schedule;
+        let ready_end = self.windows.ready_end(next, self.pushed);
+        let ridge = self.windows.ridge;
         let rows = &self.rows;
         let rows_base = self.rows_base;
-        let ridge = self.ridge;
 
         // Base-pair windows move only when a marker enters or leaves the span,
         // so runs of consecutive centres share one range; on a 562k-marker
-        // microarray at 500 kbp that is two centres in five. Ranges never
-        // decrease along the stream, which makes every shared range one run.
-        let mut groups: Vec<(Range<usize>, &mut [f64])> = Vec::new();
+        // microarray at 500 kbp that is two centres in five.
+        let mut groups: Vec<(usize, &Range<usize>, &mut [f64])> = Vec::new();
         let mut unsolved = &mut self.weights[next..ready_end];
-        let mut group_start = next;
-        while group_start < ready_end {
-            let window = schedule.window(group_start);
-            let mut group_end = group_start + 1;
-            while group_end < ready_end && schedule.window(group_end) == window {
-                group_end += 1;
-            }
-            let (group_weights, rest) =
-                std::mem::take(&mut unsolved).split_at_mut(group_end - group_start);
-            groups.push((group_start..group_end, group_weights));
+        let mut centre = next;
+        for run in self.windows.ranges[next..ready_end].chunk_by(|a, b| a == b) {
+            let (weights, rest) = std::mem::take(&mut unsolved).split_at_mut(run.len());
+            groups.push((centre, &run[0], weights));
             unsolved = rest;
-            group_start = group_end;
+            centre += run.len();
         }
 
-        let solve_group = |(centres, weights): (Range<usize>, &mut [f64])| {
-            let window = schedule.window(centres.start);
-            let size = window.len();
-            solve_ld_system(
-                size,
-                centres.start - window.start,
-                weights,
-                ridge,
-                |mut factor| {
-                    for i in 0..size {
-                        let marker_i = window.start + i;
-                        let row = marker_i
-                            .checked_sub(rows_base)
-                            .and_then(|offset| rows.get(offset))
-                            .ok_or(HwePcaError::InvalidInput(
-                                "LD pair cache no longer holds a marker its window needs",
-                            ))?;
-                        for j in 0..i {
-                            let marker_j = window.start + j;
-                            factor[(i, j)] = *marker_j
-                                .checked_sub(row.first_partner)
-                                .and_then(|offset| row.r2.get(offset))
-                                .ok_or(HwePcaError::InvalidInput(
-                                    "LD pair cache holds no statistics for a pair its window needs",
-                                ))?;
-                        }
+        let solve_group = |(centre, window, weights): (usize, &Range<usize>, &mut [f64])| {
+            let first_center = centre - window.start;
+            solve_ld_system(window.len(), first_center, weights, ridge, |mut factor| {
+                for i in 1..window.len() {
+                    let row = &rows[window.start + i - rows_base];
+                    let r2 = &row.r2[window.start - row.first_partner..];
+                    for (j, &r2) in r2.iter().enumerate() {
+                        factor[(i, j)] = r2;
                     }
-                    Ok(())
-                },
-            )
+                }
+            });
         };
-
         if parallel {
-            groups.into_par_iter().try_for_each(solve_group)?;
+            groups.into_par_iter().for_each(solve_group);
         } else {
-            groups.into_iter().try_for_each(solve_group)?;
+            groups.into_iter().for_each(solve_group);
         }
         progress.increment(ready_end - next);
         self.next_weight = ready_end;
-
-        self.evict_rows(self.schedule.rows_retain_from(ready_end));
-        Ok(())
+        self.evict_rows(self.windows.first_member(ready_end));
     }
 
     /// Hands back the weights once the stream has delivered every marker the
-    /// schedule was cut for.
+    /// windows were cut for.
     fn finish(self) -> Result<Vec<f64>, HwePcaError> {
-        if self.pushed != self.schedule.len() || self.next_weight != self.schedule.len() {
+        if self.pushed != self.windows.len() || self.next_weight != self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
         Ok(self.weights)
     }
-}
-
-#[cfg(test)]
-fn compute_ld_weights<S, P>(
-    source: &mut S,
-    scaler: &HweScaler,
-    observed_variants: usize,
-    block_capacity: usize,
-    config: LdResolvedConfig,
-    n_variants_hint: usize,
-    progress: &Arc<P>,
-    par: Par,
-) -> Result<LdWeights, HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    progress.on_stage_start(FitProgressStage::LdWeights, observed_variants);
-    let stage_progress =
-        StageProgressHandle::new(Arc::clone(progress), FitProgressStage::LdWeights);
-
-    if observed_variants == 0 {
-        stage_progress.finish();
-        return Ok(LdWeights {
-            weights: Vec::new(),
-            window: config.window_capacity().max(1),
-            bp_window: config.bp_window(),
-            ridge: config.ridge,
-        });
-    }
-
-    let n_samples = source.n_samples();
-    let mut block_storage = vec![0.0f64; n_samples * block_capacity];
-    let mut stream = LdWeightStream::new(n_samples, &config)?;
-
-    source
-        .reset()
-        .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-    let mut processed = 0usize;
-    loop {
-        let filled = source
-            .next_block_into(block_capacity, &mut block_storage[..])
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-        if filled == 0 {
-            break;
-        }
-
-        if n_variants_hint > 0 && processed + filled > n_variants_hint {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource returned more variants than reported hint",
-            ));
-        }
-        if processed + filled > config.range_count() {
-            return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-        }
-
-        let block = MatRef::from_column_major_slice(
-            &block_storage[..n_samples * filled],
-            n_samples,
-            filled,
-        );
-        let variant_range = processed..processed + filled;
-        let freqs = &scaler.allele_frequencies()[variant_range];
-        stream.push_block(block, freqs, &stage_progress, par)?;
-
-        processed += filled;
-    }
-
-    if processed != config.range_count() {
-        return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-    }
-
-    let weights = stream.finish()?;
-
-    stage_progress.set_total(observed_variants);
-    stage_progress.finish();
-
-    Ok(LdWeights {
-        weights,
-        window: config.window_capacity().max(1),
-        bp_window: config.bp_window(),
-        ridge: config.ridge,
-    })
 }
 
 /// Negates every component whose largest-magnitude loading is negative (the
@@ -6839,58 +3974,30 @@ fn compute_component_norms_sq(loadings: MatRef<'_, f64>) -> Vec<f64> {
     norms_sq
 }
 
-/// Diagonalizes the covariance restricted to the fitted subspace, returning its
-/// eigenvalues and the rotation that carries the solver's basis onto them.
+/// The eigenpairs of `matrix`, given by its lower triangle, whose eigenvalues
+/// times `scale` are largest: at most `limit` of them, in descending order.
 ///
-/// `restricted_gram` is `BᵀB` for `B = Xᵀ·U`, which is `(n−1)·Uᵀ·C·U`. Its
-/// eigenvectors are the Ritz vectors of `C` within the subspace `U` spans, and
-/// its eigenvalues are `(n−1)·λ`. Scaling a matrix by a positive constant moves
-/// no eigenvector, so the Gram is decomposed exactly as accumulated and only the
-/// *reported* eigenvalues are divided down: one multiply per component instead
-/// of a `k×k` rescale, and no rounding inserted ahead of the decomposition.
-///
-/// Ordering and filtering follow the eigensolvers upstream exactly — descending,
-/// keeping only components whose covariance eigenvalue clears
-/// `EIGENVALUE_EPSILON`. A returned subspace really can be rank-deficient: more
-/// components can be requested than the data has, and a Ritz value that was
-/// positive against one pass's covariance can fail against this one. Such a
-/// component has no variance behind it and therefore no singular value to divide
-/// its loadings by, so it is dropped here rather than carried as a column of
-/// noise scaled up by an arbitrarily small σ.
-fn rayleigh_ritz_rotation(
-    restricted_gram: MatRef<'_, f64>,
-    n_samples: usize,
+/// Only values above `EIGENVALUE_EPSILON` count. A cohort can have fewer
+/// components than were asked for, and what rounding leaves in place of the rest
+/// has no variance behind it and no singular value to divide loadings by.
+fn leading_eigenpairs(
+    matrix: MatRef<'_, f64>,
+    scale: f64,
+    limit: usize,
 ) -> Result<(Vec<f64>, Mat<f64>), HwePcaError> {
-    let width = restricted_gram.ncols();
-    let (values, vectors) =
-        self_adjoint_eigen_seq(restricted_gram, Side::Lower).map_err(|err| {
-            HwePcaError::Eigen(format!("Rayleigh-Ritz eigendecomposition failed: {err:?}"))
-        })?;
-    let diag = values.as_ref();
-    let basis = vectors.as_ref();
-
-    // The fit rejects cohorts smaller than two samples long before this runs;
-    // the floor is here only so the reciprocal is always defined.
-    let inverse_scale = (n_samples.saturating_sub(1).max(1) as f64).recip();
-    let mut ordering: Vec<(usize, f64)> = (0..width)
-        .map(|idx| (idx, diag[idx] * inverse_scale))
+    let (values, vectors) = self_adjoint_eigen_seq(matrix, Side::Lower)
+        .map_err(|err| HwePcaError::Eigen(format!("eigendecomposition failed: {err:?}")))?;
+    let values = values.as_ref();
+    let mut leading: Vec<(usize, f64)> = (0..matrix.ncols())
+        .map(|column| (column, values[column] * scale))
+        .filter(|&(_, value)| value > EIGENVALUE_EPSILON)
         .collect();
-    let keep = ordering
-        .iter()
-        .filter(|entry| entry.1 > EIGENVALUE_EPSILON)
-        .count();
-    let mid = select_top_k_desc(&mut ordering, keep);
-
-    let mut values = Vec::with_capacity(mid);
-    let mut rotation = Mat::zeros(width, mid);
-    for (out_idx, (src_idx, value)) in ordering[..mid].iter().copied().enumerate() {
-        values.push(value);
-        for row in 0..width {
-            rotation[(row, out_idx)] = basis[(row, src_idx)];
-        }
-    }
-
-    Ok((values, rotation))
+    leading.sort_by(|a, b| b.1.total_cmp(&a.1));
+    leading.truncate(limit);
+    let vectors = Mat::from_fn(matrix.nrows(), leading.len(), |row, rank| {
+        vectors[(row, leading[rank].0)]
+    });
+    Ok((leading.iter().map(|&(_, value)| value).collect(), vectors))
 }
 
 /// Applies `matrix ← matrix·rotation` in place, one row block at a time.
@@ -6962,258 +4069,6 @@ fn weighted_standardized_frobenius_sq(
         total = next;
     }
     total
-}
-
-/// Streams the genotypes once to form `B = Xᵀ·U` and, from the same blocks,
-/// `BᵀB`.
-///
-/// `B` is not yet the variant loadings: dividing its columns by σ is deferred
-/// until after the Rayleigh-Ritz rotation, because the σ that makes the division
-/// exact — the one for which `‖B_i‖ = σ_i` — is the one the rotation produces,
-/// not the one the eigensolver arrived with. Scaling here and correcting later
-/// is what forced the model to carry two different sets of singular values.
-///
-/// `BᵀB` accumulates block by block out of the chunk already computed for the
-/// loadings, so the restricted covariance costs one `k`-wide GEMM per block and
-/// not one additional read of the genome.
-fn compute_loading_cross_products<S, P>(
-    source: &mut S,
-    scaler: &HweScaler,
-    expected_variants: usize,
-    block_capacity: usize,
-    product_chunk: usize,
-    sample_basis: MatRef<'_, f64>,
-    ld_weights: Option<&[f64]>,
-    progress: &Arc<P>,
-    par: Par,
-) -> Result<(Mat<f64>, Mat<f64>), HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    let n_samples = source.n_samples();
-    let n_components = sample_basis.ncols();
-    let loadings = Mat::zeros(expected_variants, n_components);
-    let mut chunk_storage = vec![0.0f64; block_capacity * n_components];
-
-    progress.on_stage_start(FitProgressStage::Loadings, expected_variants);
-
-    let block_len = n_samples * block_capacity;
-    let buffer_req = StackReq::new::<f64>(block_len).and(StackReq::new::<f64>(block_len));
-    let mut mem = MemBuffer::new(buffer_req);
-    let stack = MemStack::new(&mut mem);
-    let (buf0_uninit, stack) = stack.make_uninit::<f64>(block_len);
-    let buf0 =
-        // SAFETY: `buf0_uninit` was allocated with exactly `block_len` elements
-        // and lives until the end of this function. We convert it to `&mut [f64]`
-        // solely to let `VariantBlockSource::next_block_into` fill the
-        // `n_samples * filled` prefix before it is observed.
-        unsafe { std::slice::from_raw_parts_mut(buf0_uninit.as_mut_ptr() as *mut f64, block_len) };
-    let (buf1_uninit, _) = stack.make_uninit::<f64>(block_len);
-    let buf1 =
-        // SAFETY: Identical justification as for `buf0`; only the filled prefix
-        // is ever accessed after writing.
-        unsafe { std::slice::from_raw_parts_mut(buf1_uninit.as_mut_ptr() as *mut f64, block_len) };
-    let mut buffer_slices = [buf0, buf1];
-    let [first_slice, second_slice] = &mut buffer_slices;
-    let buffer_ptrs = [
-        SendPtr(first_slice.as_mut_ptr()),
-        SendPtr(second_slice.as_mut_ptr()),
-    ];
-
-    enum PrefetchMessage {
-        Data {
-            id: usize,
-            filled: usize,
-            start: usize,
-            standardized: bool,
-        },
-        End,
-        Error(HwePcaError),
-    }
-
-    let buffer_count = buffer_ptrs.len();
-    let (filled_tx, filled_rx) = sync_channel::<PrefetchMessage>(buffer_count);
-    let (free_tx, free_rx) = sync_channel::<usize>(buffer_count);
-    for id in 0..buffer_count {
-        free_tx.send(id).expect("failed to seed loading buffers");
-    }
-
-    let block_capacity = block_capacity;
-    let block_len = block_len;
-    let expected_variants = expected_variants;
-    let allele_frequencies = scaler.allele_frequencies();
-    let variant_scales = scaler.variant_scales();
-
-    thread::scope(|scope| {
-        let buffer_ptrs_prefetch = buffer_ptrs;
-        let filled_sender = filled_tx;
-        let free_receiver = free_rx;
-        scope.spawn(move || {
-            if let Err(err) = source.reset().map_err(|e| HwePcaError::Source(Box::new(e))) {
-                let _ = filled_sender.send(PrefetchMessage::Error(err));
-                return;
-            }
-
-            let mut start = 0usize;
-            while let Ok(id) = free_receiver.recv() {
-                // SAFETY: Each pointer came from a mutable slice backed by the
-                // stack allocation above and remains valid throughout the
-                // scoped thread. Distinct `id`s ensure no concurrent aliasing,
-                // and we only consume the portion that `next_block_into`
-                // initialized.
-                let buffer_slice = unsafe {
-                    std::slice::from_raw_parts_mut(buffer_ptrs_prefetch[id].0, block_len)
-                };
-                let (filled, standardized) = match source.next_standardized_block_into(
-                    block_capacity,
-                    buffer_slice,
-                    &allele_frequencies[start..],
-                    &variant_scales[start..],
-                    ld_weights.map(|weights| &weights[start..]),
-                ) {
-                    Ok(Some(filled)) => (filled, true),
-                    Ok(None) => match source.next_block_into(block_capacity, buffer_slice) {
-                        Ok(filled) => (filled, false),
-                        Err(err) => {
-                            let _ = filled_sender
-                                .send(PrefetchMessage::Error(HwePcaError::Source(Box::new(err))));
-                            break;
-                        }
-                    },
-                    Err(err) => {
-                        let _ = filled_sender
-                            .send(PrefetchMessage::Error(HwePcaError::Source(Box::new(err))));
-                        break;
-                    }
-                };
-
-                if filled == 0 {
-                    let _ = filled_sender.send(PrefetchMessage::End);
-                    break;
-                }
-
-                if filled_sender
-                    .send(PrefetchMessage::Data {
-                        id,
-                        filled,
-                        start,
-                        standardized,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                start += filled;
-            }
-        });
-
-        let free_sender = free_tx;
-        let mut processed = 0usize;
-        let buffer_ptrs_compute = buffer_ptrs;
-        let mut loadings = loadings;
-        // Accumulates BᵀB = (n−1)·Uᵀ·C·U, the covariance restricted to the
-        // subspace the eigensolver returned.
-        let mut restricted_gram = Mat::zeros(n_components, n_components);
-        while let Ok(message) = filled_rx.recv() {
-            match message {
-                PrefetchMessage::Data {
-                    id,
-                    filled,
-                    start,
-                    standardized,
-                } => {
-                    if start != processed {
-                        return Err(HwePcaError::InvalidInput(
-                            "prefetch produced out-of-order variant ranges",
-                        ));
-                    }
-                    if start + filled > expected_variants {
-                        return Err(HwePcaError::InvalidInput(
-                            "VariantBlockSource returned more variants than reported",
-                        ));
-                    }
-
-                    // SAFETY: The pointer corresponds to a unique buffer owned
-                    // by this worker. It stays valid until the `id` is returned
-                    // via `free_sender`, preventing simultaneous mutable
-                    // borrows, and we only touch the prefix filled with new
-                    // samples.
-                    let block_slice = unsafe {
-                        std::slice::from_raw_parts_mut(buffer_ptrs_compute[id].0, block_len)
-                    };
-                    let mut block = MatMut::from_column_major_slice_mut(
-                        &mut block_slice[..n_samples * filled],
-                        n_samples,
-                        filled,
-                    );
-                    if !standardized {
-                        scaler.standardize_block(block.as_mut(), start..start + filled, par);
-                        if let Some(weights) = ld_weights {
-                            apply_ld_weights(block.as_mut(), start..start + filled, weights);
-                        }
-                    }
-
-                    let block_ref = block.as_ref();
-
-                    let mut chunk = MatMut::from_column_major_slice_mut(
-                        &mut chunk_storage[..filled * n_components],
-                        filled,
-                        n_components,
-                    );
-
-                    gram_rows_in_chunks(chunk.as_mut(), block_ref, sample_basis, product_chunk);
-
-                    // Fold this block's contribution to BᵀB in while the chunk is
-                    // still in cache, before it is copied out to `loadings`. It
-                    // goes in one product chunk at a time, so the sum is grouped
-                    // by chunks and not by the budget's tile.
-                    let mut first = 0usize;
-                    while first < filled {
-                        let width = product_chunk.clamp(1, filled - first);
-                        let rows = chunk.as_ref().subrows(first, width);
-                        matmul(
-                            restricted_gram.as_mut(),
-                            Accum::Add,
-                            rows.transpose(),
-                            rows,
-                            1.0,
-                            Par::Seq,
-                        );
-                        first += width;
-                    }
-
-                    loadings
-                        .submatrix_mut(start, 0, filled, n_components)
-                        .copy_from(chunk.as_ref());
-
-                    processed = start + filled;
-                    progress.on_stage_advance(FitProgressStage::Loadings, processed);
-
-                    if free_sender.send(id).is_err() {
-                        break;
-                    }
-                }
-                PrefetchMessage::End => {
-                    break;
-                }
-                PrefetchMessage::Error(err) => {
-                    return Err(err);
-                }
-            }
-        }
-
-        if processed != expected_variants {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource terminated early while computing loadings",
-            ));
-        }
-
-        progress.on_stage_finish(FitProgressStage::Loadings);
-
-        Ok((loadings, restricted_gram))
-    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -7414,26 +4269,60 @@ impl<'de> Deserialize<'de> for HwePcaModel {
 
 #[cfg(test)]
 mod tests {
+    use super::super::store::pack_calls;
     use super::*;
     use crate::map::io::GenotypeDataset;
+    use crate::map::store::GenotypeStore;
     use std::path::Path;
     use std::sync::Arc;
 
-    /// The weight of the marker at row `center` straight from the definition.
-    /// `system` holds the window's r² on both sides of its diagonal.
+    /// The weight of the marker at row `center`, once the whole window's are checked
+    /// against the definition: shares `x ≥ 0` with `R·x ≥ 1`, and `R·x = 1` at every
+    /// marker that has one. A positive definite `R` allows no other. `system` holds the
+    /// window's r² on both sides of its diagonal.
     fn reference_weight(mut system: Mat<f64>, center: usize, ridge: f64) -> f64 {
         let size = system.nrows();
+        let mut weights = vec![0.0; size];
+        solve_ld_system(size, 0, &mut weights, ridge, |mut lower| {
+            for i in 0..size {
+                for j in 0..i {
+                    lower[(i, j)] = system[(i, j)];
+                }
+            }
+        });
         let mut grown = ridge;
         loop {
             for i in 0..size {
                 system[(i, i)] = 1.0 + grown;
             }
-            let rhs = Mat::<f64>::from_fn(size, 1, |_, _| (1.0 + grown) / (1.0 + ridge));
-            if let Ok(factor) = FaerLlt::new(system.as_ref(), Side::Lower) {
-                return ld_weight_from_solution(factor.solve(rhs.as_ref())[(center, 0)]);
+            if FaerLlt::new(system.as_ref(), Side::Lower).is_ok() {
+                break;
             }
             grown *= 10.0;
         }
+        let shares: Vec<f64> = weights
+            .iter()
+            .map(|&weight| {
+                if weight > MIN_LD_WEIGHT {
+                    weight * weight
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        for i in 0..size {
+            let covered: f64 = (0..size).map(|j| system[(i, j)] * shares[j]).sum();
+            let covered = covered * (1.0 + ridge) / (1.0 + grown);
+            assert!(
+                covered > 1.0 - 1.0e-9,
+                "marker {i} is covered {covered} times"
+            );
+            assert!(
+                shares[i] == 0.0 || covered < 1.0 + 1.0e-9,
+                "marker {i} is covered {covered} times and has a share"
+            );
+        }
+        weights[center]
     }
 
     /// Naive complete-pairs LD weights for every variant of a raw genotype
@@ -7446,35 +4335,56 @@ mod tests {
         data: &[f64],
         n_samples: usize,
         scaler: &HweScaler,
-        config: &LdResolvedConfig,
+        windows: &LdWindows,
     ) -> Vec<f64> {
-        assert_eq!(config.range_count() * n_samples, data.len());
+        assert_eq!(windows.len() * n_samples, data.len());
         let (standardized, observed) = standardize_with_mask(data, n_samples, scaler);
-        let weight = |(centre, range): (usize, &LdWindowRange)| {
-            let window: Vec<usize> = (range.start..range.end).collect();
+        let weight = |(centre, range): (usize, &Range<usize>)| {
+            let window: Vec<usize> = range.clone().collect();
             let system = reference_complete_pairs_system(&standardized, &observed, &window);
-            reference_weight(system, centre - range.start, config.ridge)
+            reference_weight(system, centre - range.start, windows.ridge)
         };
-        config.ranges().iter().enumerate().map(weight).collect()
+        windows.ranges.iter().enumerate().map(weight).collect()
     }
 
-    fn make_simple_scaler(data: &[f64], n_samples: usize) -> HweScaler {
-        let observed_variants = data.len() / n_samples;
-        let mut freqs = Vec::with_capacity(observed_variants);
-        let mut scales = Vec::with_capacity(observed_variants);
-        for variant in 0..observed_variants {
-            let mut sum = 0.0;
-            for sample in 0..n_samples {
-                sum += data[variant * n_samples + sample];
-            }
-            let mean = sum / (n_samples as f64);
-            let freq = (mean / 2.0).clamp(0.0, 1.0);
-            let variance = (2.0 * freq * (1.0 - freq)).max(HWE_VARIANCE_EPSILON);
-            let scale = variance.sqrt().max(HWE_SCALE_FLOOR);
-            freqs.push(freq);
-            scales.push(scale);
-        }
-        HweScaler::new(freqs, scales)
+    /// What the fit's own LD pass computes from `data`.
+    fn ld_weights(
+        data: &[f64],
+        n_samples: usize,
+        windows: &LdWindows,
+        block_capacity: usize,
+        par: Par,
+    ) -> (HweScaler, Vec<f64>) {
+        let n_variants = data.len() / n_samples;
+        let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("dense source");
+        let (statistics, weights) = compute_stats_and_ld_weights(
+            &mut source,
+            block_capacity,
+            windows.clone(),
+            n_variants,
+            &Arc::new(NoopFitProgress),
+            par,
+        )
+        .expect("ld weights");
+        assert_eq!(statistics.len(), n_variants);
+        (statistics.scaler, weights.weights)
+    }
+
+    fn assert_ld_weights_match_reference(data: &[f64], n_samples: usize, windows: &LdWindows) {
+        let (scaler, weights) =
+            ld_weights(data, n_samples, windows, data.len() / n_samples, Par::Seq);
+        let reference = compute_reference_ld_weights(data, n_samples, &scaler, windows);
+        assert_eq!(weights.len(), reference.len());
+        let max_diff = weights
+            .iter()
+            .zip(&reference)
+            .map(|(lhs, rhs)| (lhs - rhs).abs())
+            .fold(0.0, f64::max);
+        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+    }
+
+    fn ld_windows(keys: &[VariantKey], window: LdWindow) -> LdWindows {
+        LdWindows::new(keys, &window, DEFAULT_LD_RIDGE).expect("windows")
     }
 
     fn single_chromosome_keys(n_variants: usize) -> Vec<VariantKey> {
@@ -7497,40 +4407,12 @@ mod tests {
         ];
         assert_eq!(data.len(), n_samples * observed_variants);
 
-        let scaler = make_simple_scaler(&data, n_samples);
-        let mut source =
-            DenseBlockSource::new(&data, n_samples, observed_variants).expect("dense source");
-        let progress = Arc::new(NoopFitProgress);
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: 3,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(observed_variants), 3),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(
+            &single_chromosome_keys(observed_variants),
+            LdWindow::Sites(3),
+        );
 
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            observed_variants,
-            observed_variants,
-            config.clone(),
-            observed_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
-
-        let reference = compute_reference_ld_weights(&data, n_samples, &scaler, &config);
-
-        assert_eq!(weights.len(), reference.len());
-        let max_diff = weights
-            .iter()
-            .zip(reference.iter())
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .fold(0.0, f64::max);
-        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+        assert_ld_weights_match_reference(&data, n_samples, &config);
     }
 
     #[test]
@@ -7545,9 +4427,13 @@ mod tests {
         };
 
         let err = options
-            .resolved_ld(4)
+            .ld_windows(4)
             .expect_err("chromosome-blind site windows must not be constructed");
         assert!(err.to_string().contains("chromosome keys"));
+        assert!(
+            options.ld_windows(0).is_err(),
+            "an unknown variant count must not turn the weighting off"
+        );
     }
 
     #[test]
@@ -7570,44 +4456,9 @@ mod tests {
             VariantKey::new("1", 260),
             VariantKey::new("1", 320),
         ];
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 120).expect("ranges");
-        let window = LdResolvedWindow::BasePairs {
-            span_bp: 120,
-            ranges: Arc::clone(&ranges),
-            capacity,
-        };
-        let config = LdResolvedConfig {
-            window,
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(&keys, LdWindow::BasePairs(120));
 
-        let scaler = make_simple_scaler(&data, n_samples);
-        let mut source =
-            DenseBlockSource::new(&data, n_samples, observed_variants).expect("dense source");
-        let progress = Arc::new(NoopFitProgress);
-
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            observed_variants,
-            observed_variants,
-            config.clone(),
-            observed_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
-
-        let reference = compute_reference_ld_weights(&data, n_samples, &scaler, &config);
-
-        assert_eq!(weights.len(), reference.len());
-        let max_diff = weights
-            .iter()
-            .zip(reference.iter())
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .fold(0.0, f64::max);
-        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+        assert_ld_weights_match_reference(&data, n_samples, &config);
     }
 
     #[test]
@@ -7622,40 +4473,12 @@ mod tests {
             }
         }
 
-        let scaler = make_simple_scaler(&data, n_samples);
-        let mut source =
-            DenseBlockSource::new(&data, n_samples, observed_variants).expect("dense source");
-        let progress = Arc::new(NoopFitProgress);
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: 17,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(observed_variants), 17),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(
+            &single_chromosome_keys(observed_variants),
+            LdWindow::Sites(17),
+        );
 
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            observed_variants,
-            observed_variants,
-            config.clone(),
-            observed_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
-
-        let reference = compute_reference_ld_weights(&data, n_samples, &scaler, &config);
-
-        assert_eq!(weights.len(), reference.len());
-        let max_diff = weights
-            .iter()
-            .zip(reference.iter())
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .fold(0.0, f64::max);
-        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+        assert_ld_weights_match_reference(&data, n_samples, &config);
     }
 
     #[test]
@@ -7674,44 +4497,9 @@ mod tests {
             .map(|idx| VariantKey::new("1", 10 + (idx as u64) * 37))
             .collect::<Vec<_>>();
         let span_bp = 240;
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, span_bp).expect("ranges");
-        let window = LdResolvedWindow::BasePairs {
-            span_bp,
-            ranges: Arc::clone(&ranges),
-            capacity,
-        };
-        let config = LdResolvedConfig {
-            window,
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(&keys, LdWindow::BasePairs(span_bp));
 
-        let scaler = make_simple_scaler(&data, n_samples);
-        let mut source =
-            DenseBlockSource::new(&data, n_samples, observed_variants).expect("dense source");
-        let progress = Arc::new(NoopFitProgress);
-
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            observed_variants,
-            observed_variants,
-            config.clone(),
-            observed_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
-
-        let reference = compute_reference_ld_weights(&data, n_samples, &scaler, &config);
-
-        assert_eq!(weights.len(), reference.len());
-        let max_diff = weights
-            .iter()
-            .zip(reference.iter())
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .fold(0.0, f64::max);
-        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+        assert_ld_weights_match_reference(&data, n_samples, &config);
     }
 
     #[test]
@@ -7740,36 +4528,16 @@ mod tests {
             }
         }
 
-        let scaler = make_simple_scaler(&data, n_samples);
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: window,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(observed_variants), window),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(
+            &single_chromosome_keys(observed_variants),
+            LdWindow::Sites(window),
+        );
         let weights_with = |threads: usize| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .expect("thread pool")
-                .install(|| {
-                    let mut source = DenseBlockSource::new(&data, n_samples, observed_variants)
-                        .expect("dense source");
-                    let progress = Arc::new(NoopFitProgress);
-                    compute_ld_weights(
-                        &mut source,
-                        &scaler,
-                        observed_variants,
-                        64,
-                        config.clone(),
-                        observed_variants,
-                        &progress,
-                        Par::rayon(threads),
-                    )
-                    .expect("ld weights")
-                    .weights
-                })
+                .install(|| ld_weights(&data, n_samples, &config, 64, Par::rayon(threads)).1)
         };
 
         let serial = weights_with(1);
@@ -8059,7 +4827,7 @@ mod tests {
         system
     }
 
-    /// Runs `compute_ld_weights` over `data` and checks every weight against the
+    /// Runs the LD pass over `data` and checks every weight against the
     /// complete-pairs reference, given the windows the streaming schedule
     /// produces.
     ///
@@ -8079,41 +4847,11 @@ mod tests {
         let n_variants = data.len() / n_samples;
         assert_eq!(windows.len(), n_variants);
 
-        let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("dense source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
+        let config = ld_windows(
+            &single_chromosome_keys(n_variants),
+            LdWindow::Sites(window_size),
         );
-        let (scaler, _, observed_variants) = compute_variant_statistics(
-            &mut source,
-            n_variants,
-            Par::Seq,
-            stats_progress,
-            n_variants,
-        )
-        .expect("variant statistics");
-        assert_eq!(observed_variants, n_variants);
-
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: window_size,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(n_variants), window_size),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
-        let progress = Arc::new(NoopFitProgress);
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            n_variants,
-            n_variants,
-            config,
-            n_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
+        let (scaler, weights) = ld_weights(data, n_samples, &config, n_variants, Par::Seq);
 
         let (standardized, observed) = standardize_with_mask(data, n_samples, &scaler);
 
@@ -8144,43 +4882,66 @@ mod tests {
     }
 
     #[test]
-    fn a_marker_its_neighbours_cover_takes_the_floor_and_not_full_weight() {
-        // Marker 0 has r² = 0.3 with five markers independent of each other.
-        const R2: f64 = 0.3;
-        let mut weights = [0.0f64; 6];
-        solve_ld_system(6, 0, &mut weights, DEFAULT_LD_RIDGE, |mut lower| {
-            for row in 1..6 {
-                lower[(row, 0)] = R2;
+    fn a_marker_its_neighbours_cover_takes_the_floor_and_leaves_them_their_weight() {
+        // Marker 0 has the same r² with each of some markers that are independent.
+        // Without a share of its own, these are as if it were not there.
+        let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
+        for (r2, neighbours) in [(0.7, 2), (0.3, 5)] {
+            let mut weights = vec![0.0f64; neighbours + 1];
+            solve_ld_system(
+                neighbours + 1,
+                0,
+                &mut weights,
+                DEFAULT_LD_RIDGE,
+                |mut lower| {
+                    for row in 1..=neighbours {
+                        lower[(row, 0)] = r2;
+                    }
+                },
+            );
+            assert_eq!(weights[0], MIN_LD_WEIGHT);
+            for &weight in &weights[1..] {
+                assert!((weight - unlinked).abs() < 1.0e-12, "{weights:?}");
             }
-            Ok(())
-        })
-        .expect("the pairs are at hand");
-        // w₀ = (d − 5r)/(d² − 5r²) and w_i = (1 − r·w₀)/d on the ridged diagonal d.
-        let d = 1.0 + DEFAULT_LD_RIDGE;
-        let center = (d - 5.0 * R2) / (d * d - 5.0 * R2 * R2);
-        assert!(center < -0.8);
-        assert_eq!(weights[0], MIN_LD_WEIGHT);
-        for &weight in &weights[1..] {
-            assert!((weight - ((1.0 - R2 * center) / d).sqrt()).abs() < 1.0e-12);
+        }
+    }
+
+    /// Strongly linked markers, of which most windows leave several without a share,
+    /// against the definition in `reference_weight`.
+    #[test]
+    fn no_weight_exceeds_that_of_an_unlinked_marker() {
+        let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
+        for size in [2, 3, 10, 60] {
+            // r² of a Gaussian field over uneven positions, some of them the same.
+            let place = |i: usize| ((i * i * 7) % (3 * size)) as f64 / 4.0;
+            let system = Mat::<f64>::from_fn(size, size, |i, j| {
+                (-(place(i) - place(j)).powi(2) / 8.0).exp()
+            });
+            let mut without = 0;
+            for center in 0..size {
+                let weight = reference_weight(system.clone(), center, DEFAULT_LD_RIDGE);
+                assert!(weight <= unlinked + 1.0e-12, "{size}, {center}: {weight}");
+                without += usize::from(weight == MIN_LD_WEIGHT);
+            }
+            assert!(size < 60 || without > 10, "only {without} without a share");
         }
     }
 
     #[test]
     fn a_window_without_a_positive_definite_system_is_still_weighted() {
-        // Twelve people, `.` missing:
-        //     marker 0   0121 .... 0121
-        //     marker 1   0121 0121 ....
-        //     marker 2   .... 0121 1012
-        //     marker 3   1012 1012 1111
-        // Marker 1 equals markers 0 and 2 where both are called, and no other
-        // two are correlated. The system has the eigenvalue 1 − √2.
-        let mut weights = [0.0f64; 4];
-        solve_ld_system(4, 0, &mut weights, DEFAULT_LD_RIDGE, |mut lower| {
-            lower[(1, 0)] = 1.0;
-            lower[(2, 1)] = 1.0;
-            Ok(())
-        })
-        .expect("the pairs are at hand");
+        // Marker 1 equals marker 0 over the first four people and marker 2 over
+        // the next four, and markers 0 and 2 are uncorrelated over the last
+        // four: r² of 1, 1 and 0, whose system has the eigenvalue 1 − √2.
+        // Marker 3 is uncorrelated with all of them.
+        const NAN: f64 = f64::NAN;
+        let data = [
+            [0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0],
+            [0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN],
+            [NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0, 1.0, 0.0, 1.0, 2.0],
+            [1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0],
+        ];
+        let windows = ld_windows(&single_chromosome_keys(4), LdWindow::BasePairs(1_000));
+        let weights = ld_weights(data.as_flattened(), 12, &windows, 4, Par::Seq).1;
 
         // Its neighbours cover marker 1 twice over, and nothing covers them.
         let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
@@ -8188,6 +4949,70 @@ mod tests {
         for marker in [0, 2, 3] {
             assert!((weights[marker] - unlinked).abs() < 1.0e-9, "{weights:?}");
         }
+    }
+
+    /// Serves a matrix once, then fails in the middle of the next traversal.
+    struct FailingSource<'a> {
+        inner: DenseBlockSource<'a>,
+        traversals: usize,
+    }
+
+    impl VariantBlockSource for FailingSource<'_> {
+        type Error = std::io::Error;
+
+        fn n_samples(&self) -> usize {
+            self.inner.n_samples()
+        }
+
+        fn n_variants(&self) -> usize {
+            self.inner.n_variants()
+        }
+
+        fn reset(&mut self) -> Result<(), Self::Error> {
+            self.traversals += 1;
+            let Ok(()) = self.inner.reset();
+            Ok(())
+        }
+
+        fn next_block_into(
+            &mut self,
+            max_variants: usize,
+            storage: &mut [f64],
+        ) -> Result<usize, Self::Error> {
+            let Ok(filled) = self.inner.next_block_into(max_variants.min(3), storage);
+            if self.traversals > 1 && filled == 0 {
+                return Err(std::io::Error::other("the disk went away"));
+            }
+            Ok(filled)
+        }
+    }
+
+    /// Release builds abort on panic, so a read that fails inside a covariance
+    /// pass has to come back as an error or it takes the process down.
+    #[test]
+    fn a_read_error_inside_a_pass_is_an_error_and_not_a_panic() {
+        const N_SAMPLES: usize = 80;
+        const N_VARIANTS: usize = 30;
+        let data = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
+        let mut source = FailingSource {
+            inner: DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source"),
+            traversals: 0,
+        };
+        let progress = StageProgressHandle::new(
+            Arc::new(NoopFitProgress),
+            FitProgressStage::AlleleStatistics,
+        );
+        let statistics = compute_variant_statistics(&mut source, 8, Par::Seq, progress)
+            .expect("the first traversal succeeds");
+        let operator = covariance_operator(&mut source, 8, statistics.scaler);
+        let error = compute_covariance_eigenpairs(&operator, Par::Seq, 3, None)
+            .err()
+            .expect("the second traversal fails");
+        assert!(
+            matches!(&error, HwePcaError::Source(_))
+                && error.to_string().contains("the disk went away"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -8206,16 +5031,16 @@ mod tests {
         let data: Vec<f64> = vec![
             nan, nan, 0.0, 1.0, 2.0, 1.0, 0.0, 2.0, 1.0, 0.0, // variant 0
             2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 2.0, nan, nan, // variant 1
-            0.0, 1.0, 2.0, 2.0, nan, 0.0, 1.0, 1.0, 2.0, 0.0, // variant 2
-            1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, // variant 3
+            1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, // variant 2
+            0.0, 1.0, 2.0, 2.0, nan, 0.0, 1.0, 1.0, 2.0, 0.0, // variant 3
         ];
         assert_eq!(data.len(), N_SAMPLES * 4);
 
-        // A two-site window keeps every solved system 2×2 — trivially positive
-        // definite for any correlation, so the reference never has to guess at
-        // a factorization failure. The ring holds two variants and slides.
-        let windows: [&[usize]; 4] = [&[0], &[0, 1], &[1, 2], &[2, 3]];
-        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 2, &windows);
+        // Correlations over different sets of people need not form a positive
+        // definite system. In this order of the markers all four do, so every
+        // weight is taken at the default ridge.
+        let windows: [&[usize]; 4] = [&[0, 1], &[0, 1, 2], &[1, 2, 3], &[2, 3]];
+        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 3, &windows);
     }
 
     #[test]
@@ -8234,8 +5059,8 @@ mod tests {
         ];
         assert_eq!(data.len(), N_SAMPLES * 3);
 
-        let windows: [&[usize]; 3] = [&[0], &[0, 1], &[1, 2]];
-        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 2, &windows);
+        let windows: [&[usize]; 3] = [&[0, 1], &[0, 1, 2], &[1, 2]];
+        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 3, &windows);
     }
 
     #[test]
@@ -8325,26 +5150,16 @@ mod tests {
             }
         }
 
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 700).expect("ranges");
+        let config = ld_windows(&keys, LdWindow::BasePairs(700));
         assert!(
-            ranges
-                .windows(2)
-                .any(|pair| (pair[0].start, pair[0].end) == (pair[1].start, pair[1].end)),
+            config.ranges.windows(2).any(|pair| pair[0] == pair[1]),
             "no two centres share a window, so nothing here is solved jointly"
         );
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::BasePairs {
-                span_bp: 700,
-                ranges: Arc::clone(&ranges),
-                capacity,
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
 
         for par in [Par::Seq, Par::rayon(4)] {
             let mut source =
                 DenseBlockSource::new(&data, N_SAMPLES, n_variants).expect("dense source");
-            let (scaler, _, _, weights) = compute_stats_and_ld_weights(
+            let (VariantStatistics { scaler, .. }, weights) = compute_stats_and_ld_weights(
                 &mut source,
                 4,
                 config.clone(),
@@ -8365,8 +5180,8 @@ mod tests {
                 })
                 .collect();
 
-            for (centre, range) in ranges.iter().enumerate() {
-                let size = range.end - range.start;
+            for (centre, range) in config.ranges.iter().enumerate() {
+                let size = range.len();
                 let mut system = Mat::<f64>::zeros(size, size);
                 for i in 0..size {
                     for j in 0..i {
@@ -8452,23 +5267,9 @@ mod tests {
                 VariantKey::new(chromosome, 1_000 + (variant / 2) as u64 * 150)
             })
             .collect();
-        let (bp_ranges, capacity) = compute_ld_bp_ranges(&keys, 600).expect("ranges");
         let configs = [
-            LdResolvedConfig {
-                window: LdResolvedWindow::Sites {
-                    size: 5,
-                    ranges: compute_ld_site_ranges(&keys, 5),
-                },
-                ridge: DEFAULT_LD_RIDGE,
-            },
-            LdResolvedConfig {
-                window: LdResolvedWindow::BasePairs {
-                    span_bp: 600,
-                    ranges: bp_ranges,
-                    capacity,
-                },
-                ridge: DEFAULT_LD_RIDGE,
-            },
+            ld_windows(&keys, LdWindow::Sites(5)),
+            ld_windows(&keys, LdWindow::BasePairs(600)),
         ];
 
         let bits = |values: &[f64]| {
@@ -8483,43 +5284,40 @@ mod tests {
                 let progress = Arc::new(NoopFitProgress);
                 let mut decoded =
                     DenseBlockSource::new(&logical, N_SAMPLES, N_VARIANTS).expect("dense source");
-                let (decoded_scaler, decoded_sums, decoded_count, decoded_weights) =
-                    compute_stats_and_ld_weights(
-                        &mut decoded,
-                        8,
-                        config.clone(),
-                        N_VARIANTS,
-                        &progress,
-                        par,
-                    )
-                    .expect("decoded pass");
+                let (decoded_statistics, decoded_weights) = compute_stats_and_ld_weights(
+                    &mut decoded,
+                    8,
+                    config.clone(),
+                    N_VARIANTS,
+                    &progress,
+                    par,
+                )
+                .expect("decoded pass");
                 let mut packed = DirectPackedSource::new(&physical, N_SAMPLES, N_VARIANTS)
                     .with_match_kinds(kinds.clone());
-                let (packed_scaler, packed_sums, packed_count, packed_weights) =
-                    compute_stats_and_ld_weights(
-                        &mut packed,
-                        8,
-                        config.clone(),
-                        N_VARIANTS,
-                        &progress,
-                        par,
-                    )
-                    .expect("packed pass");
+                let (packed_statistics, packed_weights) = compute_stats_and_ld_weights(
+                    &mut packed,
+                    8,
+                    config.clone(),
+                    N_VARIANTS,
+                    &progress,
+                    par,
+                )
+                .expect("packed pass");
 
-                assert_eq!(decoded_count, packed_count);
                 assert_eq!(
                     bits(&decoded_weights.weights),
                     bits(&packed_weights.weights)
                 );
-                assert_eq!(
-                    bits(decoded_scaler.allele_frequencies()),
-                    bits(packed_scaler.allele_frequencies())
-                );
-                assert_eq!(
-                    bits(decoded_scaler.variant_scales()),
-                    bits(packed_scaler.variant_scales())
-                );
-                assert_eq!(bits(&decoded_sums), bits(&packed_sums));
+                let [decoded, packed] =
+                    [&decoded_statistics, &packed_statistics].map(|statistics| {
+                        [
+                            bits(&statistics.scaler.frequencies),
+                            bits(&statistics.scaler.scales),
+                            bits(&statistics.standardized_sums_sq),
+                        ]
+                    });
+                assert_eq!(decoded, packed);
                 assert!(
                     decoded_weights
                         .weights
@@ -8540,9 +5338,9 @@ mod tests {
             VariantKey::new("1", 220),
         ];
 
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 100).expect("ranges");
+        let LdWindows { ranges, size, .. } = ld_windows(&keys, LdWindow::BasePairs(100));
 
-        assert_eq!(capacity, 3);
+        assert_eq!(size, 3);
         assert_eq!(ranges.len(), keys.len());
 
         assert_eq!((ranges[1].start, ranges[1].end), (0, 3));
@@ -8553,50 +5351,45 @@ mod tests {
     fn bp_window_uses_total_span_for_odds() {
         let keys = vec![VariantKey::new("1", 1), VariantKey::new("1", 52)];
 
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 101).expect("ranges");
+        let LdWindows { ranges, size, .. } = ld_windows(&keys, LdWindow::BasePairs(101));
 
-        assert_eq!(capacity, 1);
+        assert_eq!(size, 1);
         assert_eq!(ranges.len(), keys.len());
 
         assert_eq!((ranges[0].start, ranges[0].end), (0, 1));
         assert_eq!((ranges[1].start, ranges[1].end), (1, 2));
     }
 
-    /// Replays the streaming schedule and records, for each variant, the stream
-    /// indices its window covers.
-    ///
-    /// Drives the production [`LdPairSchedule`] exactly as the streaming pass
-    /// does — one marker arrives per turn, and every centre the schedule then
-    /// declares ready is recorded — so it measures the schedule rather than
-    /// restating it. Genotypes are never involved, because window *geometry*
-    /// is what these tests are about.
-    fn replay_ld_windows(config: &LdResolvedConfig, n_variants: usize) -> Vec<Vec<usize>> {
-        let schedule = LdPairSchedule::new(config).expect("schedule");
-        let mut windows: Vec<Vec<usize>> = vec![Vec::new(); n_variants];
-        let mut next = 0usize;
-
-        for newest in 0..n_variants {
-            let ready_end = schedule.ready_end(next, newest);
-            for centre in next..ready_end {
-                let window = schedule.window(centre);
-                assert!(
-                    window.contains(&centre),
-                    "the window solved for variant {centre} does not contain it"
-                );
-                assert!(
-                    window.end <= newest + 1,
-                    "variant {centre} was solved before its last marker arrived"
-                );
-                windows[centre] = window.collect();
+    /// The window each variant is solved from, taken in the order the streaming
+    /// pass solves them, with what the pass keeps checked against what every
+    /// window needs.
+    fn replay_ld_windows(windows: &LdWindows, n_variants: usize) -> Vec<Vec<usize>> {
+        assert_eq!(windows.len(), n_variants);
+        let mut solved = Vec::new();
+        for arrived in 1..=n_variants {
+            let next = solved.len();
+            for centre in next..windows.ready_end(next, arrived) {
+                let window = windows.ranges[centre].clone();
+                assert!(window.contains(&centre) && window.end <= arrived);
+                assert!(window.start >= windows.first_member(next));
+                for marker in window.clone() {
+                    assert!(windows.first_partner(marker) <= window.start);
+                }
+                solved.push(window.collect());
             }
-            next = ready_end;
         }
-
-        assert_eq!(
-            next, n_variants,
-            "the schedule weighted {next} of {n_variants} variants"
-        );
-        windows
+        assert_eq!(solved.len(), n_variants, "some variants were not weighted");
+        for marker in 0..n_variants {
+            let holders = windows
+                .ranges
+                .iter()
+                .filter(|range| range.contains(&marker));
+            assert_eq!(
+                Some(windows.first_partner(marker)),
+                holders.map(|range| range.start).min(),
+            );
+        }
+        solved
     }
 
     #[test]
@@ -8611,13 +5404,7 @@ mod tests {
         const WINDOW: usize = 11;
         let half = WINDOW / 2;
 
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: WINDOW,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(N_VARIANTS), WINDOW),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(&single_chromosome_keys(N_VARIANTS), LdWindow::Sites(WINDOW));
         let windows = replay_ld_windows(&config, N_VARIANTS);
 
         for centre in 0..N_VARIANTS {
@@ -8637,6 +5424,12 @@ mod tests {
     }
 
     #[test]
+    fn a_site_window_wider_than_the_file_holds_every_marker() {
+        let config = ld_windows(&single_chromosome_keys(4), LdWindow::Sites(51));
+        assert_eq!(config.ranges[..], [0..4, 0..4, 0..4, 0..4]);
+    }
+
+    #[test]
     fn sites_window_never_spans_two_chromosomes() {
         // Twelve markers on chr1 followed by twelve on chr2, adjacent in the
         // stream and nowhere near each other in the genome. Cut from stream
@@ -8649,13 +5442,7 @@ mod tests {
             .chain((0..PER_CHROMOSOME).map(|idx| VariantKey::new("2", 1_000 + idx as u64 * 100)))
             .collect();
 
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: WINDOW,
-                ranges: compute_ld_site_ranges(&keys, WINDOW),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(&keys, LdWindow::Sites(WINDOW));
         let windows = replay_ld_windows(&config, keys.len());
 
         for (centre, window) in windows.iter().enumerate() {
@@ -8695,9 +5482,9 @@ mod tests {
             VariantKey::new("2", 140),
         ];
 
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 200).expect("ranges");
+        let LdWindows { ranges, size, .. } = ld_windows(&keys, LdWindow::BasePairs(200));
 
-        assert_eq!(capacity, 2);
+        assert_eq!(size, 2);
         assert_eq!((ranges[0].start, ranges[0].end), (0, 2));
         assert_eq!((ranges[1].start, ranges[1].end), (0, 2));
         assert_eq!((ranges[2].start, ranges[2].end), (2, 4));
@@ -8705,15 +5492,21 @@ mod tests {
     }
 
     #[test]
-    fn bp_window_rejects_decreasing_positions_within_a_chromosome() {
-        let keys = vec![
-            VariantKey::new("1", 100),
-            VariantKey::new("1", 90),
-            VariantKey::new("2", 10),
-        ];
-        let err = compute_ld_bp_ranges(&keys, 100)
-            .expect_err("a distance window over decreasing positions is undefined");
-        assert!(err.to_string().contains("nondecreasing positions"));
+    fn a_window_ends_where_positions_start_over() {
+        // PLINK writes the pseudoautosomal rows of X as 25, after all of 23.
+        for (body, pseudoautosomal) in [("23", "25"), ("X", "X")] {
+            let keys: Vec<VariantKey> = [100, 200, 300]
+                .map(|position| VariantKey::new(body, position))
+                .into_iter()
+                .chain([50, 150].map(|position| VariantKey::new(pseudoautosomal, position)))
+                .collect();
+            let ranges = |window| ld_windows(&keys, window).ranges.to_vec();
+            assert_eq!(
+                ranges(LdWindow::BasePairs(1_000)),
+                [0..3, 0..3, 0..3, 3..5, 3..5]
+            );
+            assert_eq!(ranges(LdWindow::Sites(3)), [0..2, 0..3, 1..3, 3..5, 3..5]);
+        }
     }
 
     #[test]
@@ -8734,13 +5527,7 @@ mod tests {
             let keys: Vec<VariantKey> = (0..keyed)
                 .map(|idx| VariantKey::new("1", 1_000 + idx as u64 * 50))
                 .collect();
-            let config = LdResolvedConfig {
-                window: LdResolvedWindow::Sites {
-                    size: WINDOW,
-                    ranges: compute_ld_site_ranges(&keys, WINDOW),
-                },
-                ridge: DEFAULT_LD_RIDGE,
-            };
+            let config = ld_windows(&keys, LdWindow::Sites(WINDOW));
 
             let mut source =
                 DenseBlockSource::new(&data, N_SAMPLES, streamed).expect("dense source");
@@ -8811,23 +5598,6 @@ mod tests {
     }
 
     #[test]
-    fn fast_path_matches_masked_when_no_missingness() {
-        let mut masked = (0..128)
-            .map(|i| f64::from(i % 7) * 0.25)
-            .collect::<Vec<_>>();
-        let mut fast = masked.clone();
-        let mean = 0.75;
-        let inv = 0.5;
-
-        standardize_column_simd(masked.as_mut_slice(), mean, inv);
-        standardize_column_simd_full(fast.as_mut_slice(), mean, inv);
-
-        for (lhs, rhs) in masked.iter().zip(fast.iter()) {
-            assert!((lhs - rhs).abs() < 1e-15);
-        }
-    }
-
-    #[test]
     fn negative_eigenvalues_do_not_produce_nan_scores() {
         let n_samples = 3;
         let eigenpairs = Eigenpairs {
@@ -8853,50 +5623,38 @@ mod tests {
         }
     }
 
+    /// Statistics do not depend on how the stream was cut into blocks or on
+    /// whether a block's columns were taken by several threads.
     #[test]
-    fn variant_stats_cache_grows_lazily() {
-        let block_capacity = 8;
-        let hint = 1 << 15;
-        let mut cache = VariantStatsCache::new(block_capacity, hint);
-        let par = Par::rayon(rayon::current_num_threads());
-        let n_samples = 4;
-
-        assert_eq!(cache.frequencies.len(), 0);
-        assert_eq!(cache.scales.len(), 0);
-
-        let first_block = Mat::from_fn(n_samples, 3, |row, col| (row + col) as f64);
-        cache.ensure_statistics(first_block.as_ref(), 0..3, par);
-        assert_eq!(cache.frequencies.len(), 3);
-        assert_eq!(cache.scales.len(), 3);
-        assert_eq!(cache.len(), 3);
-
-        let second_block = Mat::from_fn(n_samples, 2, |row, col| (row + col + 1) as f64);
-        cache.ensure_statistics(second_block.as_ref(), 3..5, par);
-        assert_eq!(cache.frequencies.len(), 5);
-        assert_eq!(cache.scales.len(), 5);
-        assert_eq!(cache.len(), 5);
-
-        cache.finalize();
-        assert_eq!(cache.len(), 5);
-        assert_eq!(cache.frequencies.len(), 5);
-        assert_eq!(cache.scales.len(), 5);
-    }
-
-    #[test]
-    fn variant_stats_cache_handles_zero_hint() {
-        let block_capacity = 4;
-        let mut cache = VariantStatsCache::new(block_capacity, 0);
-        let par = Par::rayon(rayon::current_num_threads());
-        let n_samples = 3;
-        let block = Mat::from_fn(n_samples, 2, |row, col| (row * 2 + col) as f64);
-
-        cache.ensure_statistics(block.as_ref(), 0..2, par);
-        assert_eq!(cache.frequencies.len(), 2);
-        assert_eq!(cache.scales.len(), 2);
-
-        cache.ensure_statistics(block.as_ref(), 2..4, par);
-        assert_eq!(cache.frequencies.len(), 4);
-        assert_eq!(cache.scales.len(), 4);
+    fn variant_statistics_do_not_depend_on_the_blocks() {
+        const N_SAMPLES: usize = 5;
+        const N_VARIANTS: usize = 70;
+        let data: Vec<f64> = (0..N_SAMPLES * N_VARIANTS)
+            .map(|index| match index * 7 % 13 {
+                12 => f64::NAN,
+                value => value as f64 / 6.0,
+            })
+            .collect();
+        let parts = |block: usize, par: Par| {
+            let mut statistics = VariantStatistics::default();
+            for columns in data.chunks(block * N_SAMPLES) {
+                let width = columns.len() / N_SAMPLES;
+                statistics.push_block(
+                    MatRef::from_column_major_slice(columns, N_SAMPLES, width),
+                    par,
+                );
+            }
+            let HweScaler {
+                frequencies,
+                scales,
+            } = statistics.scaler;
+            (frequencies, scales, statistics.standardized_sums_sq)
+        };
+        let whole = parts(N_VARIANTS, Par::Seq);
+        assert_eq!(whole.0.len(), N_VARIANTS);
+        for block in [1, 3, 40] {
+            assert_eq!(parts(block, Par::rayon(4)), whole);
+        }
     }
 
     #[test]
@@ -8933,11 +5691,13 @@ mod tests {
             f64::NAN,
             f64::NAN,
         ];
-        let mut cache = VariantStatsCache::new(n_variants, n_variants);
+        let mut statistics = VariantStatistics::default();
         let block = MatRef::from_column_major_slice(&data, n_samples, n_variants);
-        cache.ensure_statistics(block, 0..n_variants, Par::Seq);
-        cache.finalize();
-        let (scaler, standardized_sums_sq) = cache.into_parts().expect("finalized statistics");
+        statistics.push_block(block, Par::Seq);
+        let VariantStatistics {
+            scaler,
+            standardized_sums_sq,
+        } = statistics;
 
         let mut standardized =
             MatMut::from_column_major_slice_mut(&mut data, n_samples, n_variants);
@@ -8969,16 +5729,24 @@ mod tests {
     }
 
     #[test]
-    fn packed_hard_call_moments_match_decoded_values_for_every_tail() {
-        let values = [0.0, 1.0, 2.0, f64::NAN, 2.0, 0.0, f64::NAN, 1.0, 2.0];
+    fn packed_hard_call_counts_match_decoded_values_for_every_tail() {
+        let pattern = [0.0, 1.0, 2.0, f64::NAN, 2.0, 0.0, f64::NAN, 1.0, 2.0];
+        let values: Vec<f64> = pattern.into_iter().cycle().take(70).collect();
 
-        for n_samples in 0..=values.len() {
+        // Calls come 4 to a byte and 32 to a word.
+        for n_samples in (0..=9usize).chain([31, 32, 33, 63, 64, 65, 70]) {
             let mut packed = vec![0u8; n_samples.div_ceil(4)];
-            assert!(pack_hard_calls_into(
-                &mut packed,
-                &values[..n_samples],
-                n_samples,
-            ));
+            assert!(pack_calls(&mut packed, &values[..n_samples]));
+            let view = HardCallPacked::new(&packed, packed.len(), 1);
+            assert_eq!(
+                view.sample_missing_counts::<NoopFitProgress>(n_samples, None),
+                Some(
+                    values[..n_samples]
+                        .iter()
+                        .map(|value| usize::from(value.is_nan()))
+                        .collect()
+                )
+            );
 
             for swap in [false, true] {
                 let expected: Vec<f64> = values[..n_samples]
@@ -8989,8 +5757,10 @@ mod tests {
                     .collect();
                 let expected_sum = expected.iter().sum::<f64>();
                 let expected_sum_sq = expected.iter().map(|value| value * value).sum::<f64>();
-                let actual = packed_variant_moments(&packed, n_samples, swap);
-                assert_eq!(actual, (expected_sum, expected_sum_sq, expected.len()));
+                assert_eq!(
+                    packed_variant_moments(&packed, None, n_samples, swap),
+                    Some((expected_sum, expected_sum_sq, expected.len()))
+                );
 
                 let selection: Vec<usize> =
                     (0..n_samples).filter(|sample| sample % 3 != 1).collect();
@@ -9004,7 +5774,7 @@ mod tests {
                 let selected_sum_sq = selected.iter().map(|value| value * value).sum::<f64>();
                 let masks = build_sample_byte_masks(packed.len(), &selection).unwrap();
                 assert_eq!(
-                    packed_variant_moments_selected(&packed, &masks, selection.len(), swap),
+                    packed_variant_moments(&packed, Some(&masks), selection.len(), swap),
                     Some((selected_sum, selected_sum_sq, selected.len()))
                 );
             }
@@ -9050,7 +5820,7 @@ mod tests {
         for variant in 0..VARIANTS {
             let source = &data[variant * SAMPLES..(variant + 1) * SAMPLES];
             let packed = &mut bytes[variant * bytes_per_variant..(variant + 1) * bytes_per_variant];
-            assert!(pack_hard_calls_into(packed, source, SAMPLES));
+            assert!(pack_calls(packed, source));
         }
 
         let packed = HardCallPacked::new(&bytes, bytes_per_variant, VARIANTS);
@@ -9068,28 +5838,13 @@ mod tests {
     }
 
     #[test]
-    fn precomputed_variant_statistics_preserve_exact_moment_finalization() {
-        let moments = [(3.0, 5.0, 2), (0.0, 0.0, 0), (4.0, 6.0, 3)];
-        let statistics = PrecomputedVariantStatistics::from_moments(7, &moments);
-        assert!(statistics.matches(7, moments.len()));
-        assert!(!statistics.matches(8, moments.len()));
-
-        let (scaler, standardized_sums_sq, observed) = statistics.cloned_parts();
-        assert_eq!(observed, moments.len());
-        for (variant, &(sum, sum_sq, calls)) in moments.iter().enumerate() {
-            let (frequency, scale, standardized_sum_sq) =
-                finalize_variant_moments(sum, sum_sq, calls);
-            assert_eq!(scaler.allele_frequencies()[variant], frequency);
-            assert_eq!(scaler.variant_scales()[variant], scale);
-            assert_eq!(standardized_sums_sq[variant], standardized_sum_sq);
-        }
-    }
-
-    #[test]
     fn ld_weights_are_applied_during_standardization() {
         use std::sync::Arc;
 
-        let scaler = HweScaler::new(vec![0.0, 0.0], vec![1.0, 1.0]);
+        let scaler = HweScaler {
+            frequencies: vec![0.0, 0.0],
+            scales: vec![1.0, 1.0],
+        };
         let weights = Arc::from(vec![0.5, 2.0].into_boxed_slice());
 
         let mut block_data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
@@ -9109,7 +5864,10 @@ mod tests {
 
     #[test]
     fn ld_weights_are_ignored_when_absent() {
-        let scaler = HweScaler::new(vec![0.0, 0.0], vec![1.0, 1.0]);
+        let scaler = HweScaler {
+            frequencies: vec![0.0, 0.0],
+            scales: vec![1.0, 1.0],
+        };
 
         let mut block_data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
         {
@@ -9172,13 +5930,13 @@ mod tests {
     impl<'a> DirectPackedSource<'a> {
         fn new(data: &'a [f64], n_samples: usize, n_variants: usize) -> Self {
             let inner = DenseBlockSource::new(data, n_samples, n_variants).expect("dense source");
-            let bytes_per_variant = bytes_per_variant(n_samples);
+            let bytes_per_variant = n_samples.div_ceil(4);
             let mut packed = vec![0u8; bytes_per_variant * n_variants];
             for variant in 0..n_variants {
                 let src = &data[variant * n_samples..(variant + 1) * n_samples];
                 let dst =
                     &mut packed[variant * bytes_per_variant..(variant + 1) * bytes_per_variant];
-                assert!(pack_hard_calls_into(dst, src, n_samples));
+                assert!(pack_calls(dst, src));
             }
             Self {
                 inner,
@@ -9258,23 +6016,6 @@ mod tests {
     }
 
     #[test]
-    fn packed_sources_are_not_decoded_and_repacked_into_a_second_cache() {
-        const N_SAMPLES: usize = 17;
-        const N_VARIANTS: usize = 11;
-        let data = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
-        let mut source = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
-        let mut cached = CachedVariantBlockSource::new(&mut source, true);
-
-        assert!(matches!(cached.state, CacheState::Disabled));
-        assert!(
-            cached.hard_call_packed().is_some(),
-            "the original packed view must pass through the disabled cache"
-        );
-        assert_eq!(drain_source(&mut cached, 4), data);
-        assert!(matches!(cached.state, CacheState::Disabled));
-    }
-
-    #[test]
     fn direct_packed_operator_applies_selected_allele_swaps() {
         const N_SAMPLES: usize = 17;
         const N_VARIANTS: usize = 5;
@@ -9285,44 +6026,25 @@ mod tests {
             *value = 2.0 - *value;
         }
 
-        let mut stats_source =
-            DenseBlockSource::new(&oriented, N_SAMPLES, N_VARIANTS).expect("stats source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed) = compute_variant_statistics(
-            &mut stats_source,
-            N_VARIANTS,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
+        let scaler = scaler_of(&oriented, N_SAMPLES);
 
         let mut general_source =
             DenseBlockSource::new(&oriented, N_SAMPLES, N_VARIANTS).expect("general source");
-        let general =
-            covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+        let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
 
         let mut kinds = vec![MatchKind::Exact; N_VARIANTS];
         kinds[SWAPPED] = MatchKind::Swap;
         let mut direct =
             DirectPackedSource::new(&physical, N_SAMPLES, N_VARIANTS).with_match_kinds(kinds);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, true);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+        let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
 
         let rhs = Mat::<f64>::from_fn(N_SAMPLES, 5, |row, col| {
             ((row * 11 + col * 7) % 13) as f64 - 6.0
         });
         let mut expected = Mat::<f64>::zeros(N_SAMPLES, 5);
-        let mut mem = MemBuffer::new(general.apply_scratch(rhs.ncols(), Par::Seq));
-        general.apply(
-            expected.as_mut(),
-            rhs.as_ref(),
-            Par::Seq,
-            MemStack::new(&mut mem),
-        );
+        general
+            .apply_with_factor(expected.as_mut(), None, rhs.as_ref(), Par::Seq)
+            .expect("tile product");
 
         let mut actual = Mat::<f64>::zeros(N_SAMPLES, 5);
         assert!(packed.try_apply_hardcall_packed(actual.as_mut(), None, rhs.as_ref()));
@@ -9356,42 +6078,23 @@ mod tests {
             }
         }
 
-        let mut stats_source =
-            DenseBlockSource::new(&selected, n_samples, N_VARIANTS).expect("stats source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed) = compute_variant_statistics(
-            &mut stats_source,
-            N_VARIANTS,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
+        let scaler = scaler_of(&selected, n_samples);
 
         let mut general_source =
             DenseBlockSource::new(&selected, n_samples, N_VARIANTS).expect("general source");
-        let general =
-            covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+        let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
 
         let mut direct = DirectPackedSource::new(&physical, PHYSICAL_SAMPLES, N_VARIANTS)
             .with_sample_selection(sample_selection);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, true);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+        let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
 
         let rhs = Mat::<f64>::from_fn(n_samples, 5, |row, col| {
             ((row * 11 + col * 7) % 13) as f64 - 6.0
         });
         let mut expected = Mat::<f64>::zeros(n_samples, 5);
-        let mut mem = MemBuffer::new(general.apply_scratch(rhs.ncols(), Par::Seq));
-        general.apply(
-            expected.as_mut(),
-            rhs.as_ref(),
-            Par::Seq,
-            MemStack::new(&mut mem),
-        );
+        general
+            .apply_with_factor(expected.as_mut(), None, rhs.as_ref(), Par::Seq)
+            .expect("tile product");
 
         let mut actual = Mat::<f64>::zeros(n_samples, 5);
         assert!(packed.try_apply_hardcall_packed(actual.as_mut(), None, rhs.as_ref()));
@@ -9409,28 +6112,31 @@ mod tests {
         );
     }
 
+    /// What a fit standardizes the variants of `data` with.
+    fn scaler_of(data: &[f64], n_samples: usize) -> HweScaler {
+        let n_variants = data.len() / n_samples;
+        let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("source");
+        let progress = StageProgressHandle::new(
+            Arc::new(NoopFitProgress),
+            FitProgressStage::AlleleStatistics,
+        );
+        compute_variant_statistics(&mut source, n_variants, Par::Seq, progress)
+            .expect("variant statistics")
+            .scaler
+    }
+
     /// Builds a streaming covariance operator over `source`, pinning the
     /// progress-observer type parameter for a test with no progress output.
     fn covariance_operator<S>(
         source: &mut S,
         block_capacity: usize,
-        observed_variants: usize,
         scaler: HweScaler,
     ) -> StandardizedCovarianceOp<'_, S, NoopFitProgress>
     where
         S: VariantBlockSource + Send,
         S::Error: Error + Send + Sync + 'static,
     {
-        StandardizedCovarianceOp::new(
-            source,
-            block_capacity,
-            block_capacity,
-            observed_variants,
-            observed_variants,
-            scaler,
-            None,
-            None,
-        )
+        StandardizedCovarianceOp::new(source, block_capacity, block_capacity, scaler, None, None)
     }
 
     /// The packed 2-bit kernel must compute the same operator application as
@@ -9458,45 +6164,18 @@ mod tests {
             }
         }
 
-        let mut stats_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed_variants) = compute_variant_statistics(
-            &mut stats_source,
-            BLOCK_CAPACITY,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
-        assert_eq!(observed_variants, N_VARIANTS);
+        let scaler = scaler_of(&data, N_SAMPLES);
 
         // General path: a source with no packed view at all, so the operator
         // decodes f64 tiles and multiplies them with faer.
         let mut general_source =
             DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
-        let general = covariance_operator(
-            &mut general_source,
-            BLOCK_CAPACITY,
-            observed_variants,
-            scaler.clone(),
-        );
+        let general = covariance_operator(&mut general_source, BLOCK_CAPACITY, scaler.clone());
 
-        // Packed path: the same genotypes behind the 2-bit cache, warmed by one
-        // full traversal so `hard_call_packed` has something to hand out.
-        let mut packed_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
-        let mut packed_cache = CachedVariantBlockSource::new(&mut packed_source, true);
-        let _ = drain_source(&mut packed_cache, BLOCK_CAPACITY);
-        assert!(
-            packed_cache.hard_call_packed().is_some(),
-            "the 2-bit cache must be warm, or this test compares the general path with itself"
-        );
-        let packed =
-            covariance_operator(&mut packed_cache, BLOCK_CAPACITY, observed_variants, scaler);
+        // Packed path: the same genotypes at 2 bits a call.
+        let mut store = GenotypeStore::new(N_SAMPLES, N_VARIANTS, usize::MAX).expect("no limit");
+        assert!(store.push(&data) && store.hard_call_packed().is_some());
+        let packed = covariance_operator(&mut store, BLOCK_CAPACITY, scaler);
 
         for &ncols in &[1usize, 3, 4, 5, 8, 31, 32, 33, 40, 48, 49, 53] {
             let rhs = Mat::<f64>::from_fn(N_SAMPLES, ncols, |row, col| {
@@ -9504,11 +6183,9 @@ mod tests {
             });
 
             let mut general_out = Mat::<f64>::zeros(N_SAMPLES, ncols);
-            let mut mem = MemBuffer::new(general.apply_scratch(ncols, Par::Seq));
-            {
-                let stack = MemStack::new(&mut mem);
-                general.apply(general_out.as_mut(), rhs.as_ref(), Par::Seq, stack);
-            }
+            general
+                .apply_with_factor(general_out.as_mut(), None, rhs.as_ref(), Par::Seq)
+                .expect("tile product");
 
             // `apply` zeroes `out` before dispatching and the kernel only ever
             // accumulates, so the caller owns the zeroing either way.
@@ -9570,20 +6247,7 @@ mod tests {
                 }
             }
 
-            let mut stats_source =
-                DenseBlockSource::new(&logical, n_samples, N_VARIANTS).expect("stats source");
-            let stats_progress = StageProgressHandle::new(
-                Arc::new(NoopFitProgress),
-                FitProgressStage::AlleleStatistics,
-            );
-            let (scaler, _, observed) = compute_variant_statistics(
-                &mut stats_source,
-                N_VARIANTS,
-                Par::Seq,
-                stats_progress,
-                N_VARIANTS,
-            )
-            .expect("variant statistics");
+            let scaler = scaler_of(&logical, n_samples);
 
             let rhs = Mat::<f64>::from_fn(n_samples, WIDTH, |row, col| {
                 (((row * 31 + col * 17) % 29) as f64 - 14.0) / 7.0
@@ -9591,25 +6255,23 @@ mod tests {
 
             let mut general_source =
                 DenseBlockSource::new(&logical, n_samples, N_VARIANTS).expect("general source");
-            let general =
-                covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+            let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
             let mut expected_out = Mat::<f64>::zeros(n_samples, WIDTH);
-            let mut expected_factor = Mat::<f64>::zeros(observed, WIDTH);
-            let mut mem = MemBuffer::new(general.apply_scratch(WIDTH, Par::Seq));
-            general.apply_with_factor(
-                expected_out.as_mut(),
-                Some(expected_factor.as_mut()),
-                rhs.as_ref(),
-                Par::Seq,
-                MemStack::new(&mut mem),
-            );
+            let mut expected_factor = Mat::<f64>::zeros(N_VARIANTS, WIDTH);
+            general
+                .apply_with_factor(
+                    expected_out.as_mut(),
+                    Some(expected_factor.as_mut()),
+                    rhs.as_ref(),
+                    Par::Seq,
+                )
+                .expect("tile product");
 
             let mut direct = DirectPackedSource::new(&physical, PHYSICAL_SAMPLES, N_VARIANTS);
             if let Some(rows) = &selection {
                 direct = direct.with_sample_selection(rows.clone());
             }
-            let mut cached = CachedVariantBlockSource::new(&mut direct, true);
-            let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+            let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
             let packed_products = |threads: usize| {
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
@@ -9617,7 +6279,7 @@ mod tests {
                     .expect("thread pool")
                     .install(|| {
                         let mut out = Mat::<f64>::zeros(n_samples, WIDTH);
-                        let mut factor = Mat::<f64>::zeros(observed, WIDTH);
+                        let mut factor = Mat::<f64>::zeros(N_VARIANTS, WIDTH);
                         assert!(
                             packed.try_apply_hardcall_packed(
                                 out.as_mut(),
@@ -9668,6 +6330,87 @@ mod tests {
         }
     }
 
+    /// Over several tiles of variants the packed product must match the decoded
+    /// one to roundoff.
+    #[test]
+    fn packed_products_span_tiles() {
+        const N_SAMPLES: usize = 2_107;
+        const N_VARIANTS: usize = 2_125;
+        const WIDTH: usize = 35;
+
+        let mut genotypes = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
+        for (index, value) in genotypes.iter_mut().enumerate() {
+            if index % 101 == 7 {
+                *value = f64::NAN;
+            }
+        }
+        let scaler = scaler_of(&genotypes, N_SAMPLES);
+
+        let mut general_source =
+            DenseBlockSource::new(&genotypes, N_SAMPLES, N_VARIANTS).expect("general source");
+        let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
+        let mut direct = DirectPackedSource::new(&genotypes, N_SAMPLES, N_VARIANTS);
+        let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
+
+        let column_norm = |matrix: &Mat<f64>, col: usize| {
+            (0..matrix.nrows())
+                .map(|row| matrix[(row, col)].powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let worst = |lhs: &Mat<f64>, rhs: &Mat<f64>| {
+            let difference = Mat::from_fn(lhs.nrows(), lhs.ncols(), |row, col| {
+                lhs[(row, col)] - rhs[(row, col)]
+            });
+            (0..WIDTH)
+                .map(|col| column_norm(&difference, col))
+                .fold(0.0f64, f64::max)
+        };
+
+        // The second block is an image of the first, so it leans on the leading
+        // axes, where running sums are largest.
+        let mut rhs = Mat::<f64>::from_fn(N_SAMPLES, WIDTH, |row, col| {
+            (((row * 31 + col * 17 + row * col) % 29) as f64 - 14.0) / 7.0
+        });
+        for _ in 0..2 {
+            for col in 0..WIDTH {
+                let norm = column_norm(&rhs, col);
+                for row in 0..N_SAMPLES {
+                    rhs[(row, col)] /= norm;
+                }
+            }
+            let mut decoded = Mat::<f64>::zeros(N_SAMPLES, WIDTH);
+            let mut decoded_factor = Mat::<f64>::zeros(N_VARIANTS, WIDTH);
+            general
+                .apply_with_factor(
+                    decoded.as_mut(),
+                    Some(decoded_factor.as_mut()),
+                    rhs.as_ref(),
+                    Par::Seq,
+                )
+                .expect("tile product");
+            // Unit columns, so each is a lower bound on the operator's norm.
+            let norm = (0..WIDTH)
+                .map(|col| column_norm(&decoded, col))
+                .fold(0.0f64, f64::max);
+            let factor_norm = (norm * (N_SAMPLES - 1) as f64).sqrt();
+            let mut image = Mat::<f64>::zeros(N_SAMPLES, WIDTH);
+            let mut factor = Mat::<f64>::zeros(N_VARIANTS, WIDTH);
+            assert!(packed.try_apply_hardcall_packed(
+                image.as_mut(),
+                Some(factor.as_mut()),
+                rhs.as_ref()
+            ));
+            let error = worst(&image, &decoded) / norm;
+            let factor_error = worst(&factor, &decoded_factor) / factor_norm;
+            assert!(
+                error <= 1.0e-13 && factor_error <= 1.0e-13,
+                "image off by {error:e}, factor by {factor_error:e}, relative to the operator"
+            );
+            rhs = decoded;
+        }
+    }
+
     /// The variant-side product, `X·q` and then `XᵀX·q/(n−1)` for a block with
     /// a row per variant, must match the same products of the standardized
     /// matrix the tile path decodes, across leaves, with and without a sample
@@ -9700,41 +6443,27 @@ mod tests {
                 }
             }
 
-            let mut stats_source =
-                DenseBlockSource::new(&logical, n_samples, N_VARIANTS).expect("stats source");
-            let stats_progress = StageProgressHandle::new(
-                Arc::new(NoopFitProgress),
-                FitProgressStage::AlleleStatistics,
-            );
-            let (scaler, _, observed) = compute_variant_statistics(
-                &mut stats_source,
-                N_VARIANTS,
-                Par::Seq,
-                stats_progress,
-                N_VARIANTS,
-            )
-            .expect("variant statistics");
+            let scaler = scaler_of(&logical, n_samples);
 
             // Xᵀ, from the tile path's factor image of the identity.
             let mut general_source =
                 DenseBlockSource::new(&logical, n_samples, N_VARIANTS).expect("general source");
-            let general =
-                covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+            let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
             let identity = Mat::<f64>::identity(n_samples, n_samples);
             let mut discarded = Mat::<f64>::zeros(n_samples, n_samples);
-            let mut transpose = Mat::<f64>::zeros(observed, n_samples);
-            let mut mem = MemBuffer::new(general.apply_scratch(n_samples, Par::Seq));
-            general.apply_with_factor(
-                discarded.as_mut(),
-                Some(transpose.as_mut()),
-                identity.as_ref(),
-                Par::Seq,
-                MemStack::new(&mut mem),
-            );
+            let mut transpose = Mat::<f64>::zeros(N_VARIANTS, n_samples);
+            general
+                .apply_with_factor(
+                    discarded.as_mut(),
+                    Some(transpose.as_mut()),
+                    identity.as_ref(),
+                    Par::Seq,
+                )
+                .expect("tile product");
             let scale = 1.0 / (n_samples as f64 - 1.0);
 
             for width in [1usize, 5, 13] {
-                let rhs = Mat::<f64>::from_fn(observed, width, |row, col| {
+                let rhs = Mat::<f64>::from_fn(N_VARIANTS, width, |row, col| {
                     (((row * 13 + col * 7) % 17) as f64 - 8.0) / 5.0
                 });
                 let mut expected_image = Mat::<f64>::zeros(n_samples, width);
@@ -9745,7 +6474,7 @@ mod tests {
                     rhs.as_ref(),
                     1.0,
                 );
-                let mut expected_out = Mat::<f64>::zeros(observed, width);
+                let mut expected_out = Mat::<f64>::zeros(N_VARIANTS, width);
                 mul_rows(
                     expected_out.as_mut(),
                     Accum::Replace,
@@ -9758,8 +6487,7 @@ mod tests {
                 if let Some(rows) = &selection {
                     direct = direct.with_sample_selection(rows.clone());
                 }
-                let mut cached = CachedVariantBlockSource::new(&mut direct, true);
-                let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler.clone());
+                let packed = covariance_operator(&mut direct, N_VARIANTS, scaler.clone());
                 assert!(
                     packed.packed_gram_available(),
                     "the packed view must serve the variant side"
@@ -9771,7 +6499,7 @@ mod tests {
                         .expect("thread pool")
                         .install(|| {
                             let mut image = Mat::<f64>::zeros(n_samples, width);
-                            let mut out = Mat::<f64>::zeros(observed, width);
+                            let mut out = Mat::<f64>::zeros(N_VARIANTS, width);
                             assert!(
                                 packed.try_apply_gram_packed(
                                     image.as_mut(),
@@ -9841,50 +6569,20 @@ mod tests {
                 *value = f64::NAN;
             }
         }
-        let mut stats_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("stats source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed) = compute_variant_statistics(
-            &mut stats_source,
-            N_VARIANTS,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
+        let scaler = scaler_of(&data, N_SAMPLES);
 
         let mut general_source =
             DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("general source");
-        let general =
-            covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+        let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
         let mut direct = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, true);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+        let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
         assert!(!general.packed_gram_available());
         assert!(packed.packed_gram_available());
 
-        let progress: Option<&StageProgressHandle<NoopFitProgress>> = None;
-        let sample_side = compute_covariance_eigenpairs(
-            &general,
-            Par::Seq,
-            CovarianceComputationMode::Partial,
-            COMPONENTS,
-            None,
-            progress,
-        )
-        .expect("sample-side solve");
-        let variant_side = compute_covariance_eigenpairs(
-            &packed,
-            Par::Seq,
-            CovarianceComputationMode::Partial,
-            COMPONENTS,
-            None,
-            progress,
-        )
-        .expect("variant-side solve");
+        let sample_side = compute_covariance_eigenpairs(&general, Par::Seq, COMPONENTS, None)
+            .expect("sample-side solve");
+        let variant_side = compute_covariance_eigenpairs(&packed, Par::Seq, COMPONENTS, None)
+            .expect("variant-side solve");
 
         assert_eq!(sample_side.values.len(), COMPONENTS);
         assert_eq!(variant_side.values.len(), COMPONENTS);
@@ -9925,19 +6623,19 @@ mod tests {
             .as_ref()
             .expect("the variant side lifts its cross-products");
         let mut discarded = Mat::<f64>::zeros(N_SAMPLES, COMPONENTS);
-        let mut expected = Mat::<f64>::zeros(observed, COMPONENTS);
-        let mut mem = MemBuffer::new(general.apply_scratch(COMPONENTS, Par::Seq));
-        general.apply_with_factor(
-            discarded.as_mut(),
-            Some(expected.as_mut()),
-            variant_side.vectors.as_ref(),
-            Par::Seq,
-            MemStack::new(&mut mem),
-        );
+        let mut expected = Mat::<f64>::zeros(N_VARIANTS, COMPONENTS);
+        general
+            .apply_with_factor(
+                discarded.as_mut(),
+                Some(expected.as_mut()),
+                variant_side.vectors.as_ref(),
+                Par::Seq,
+            )
+            .expect("tile product");
         let mut magnitude = 0.0f64;
         let mut max_diff = 0.0f64;
         for col in 0..COMPONENTS {
-            for row in 0..observed {
+            for row in 0..N_VARIANTS {
                 magnitude = magnitude.max(expected[(row, col)].abs());
                 max_diff = max_diff.max((expected[(row, col)] - cross_products[(row, col)]).abs());
             }
@@ -10007,7 +6705,7 @@ mod tests {
         assert_eq!(roomy.krylov_basis_bytes, busier.krylov_basis_bytes);
         assert_eq!(roomy.gram_bytes, busier.gram_bytes);
         assert!(busier.streaming_tile_bytes < roomy.streaming_tile_bytes);
-        assert!(busier.source_cache_bytes < roomy.source_cache_bytes);
+        assert!(busier.genotype_store_bytes < roomy.genotype_store_bytes);
 
         // Under real pressure the steering shares halve in whole steps until
         // they fit: 11.2 GiB, then 5.6, then 2.8, which fits in 5 GiB free, and
@@ -10030,13 +6728,12 @@ mod tests {
         // Nothing free means no budget, not an overflow or an endless loop.
         let (starved, _) = plan_fit_memory(16 * GIB, 0);
         assert_eq!(
-            (starved.krylov_basis_bytes, starved.source_cache_bytes),
+            (starved.krylov_basis_bytes, starved.genotype_store_bytes),
             (0, 0)
         );
     }
 
-    /// The operator, its factor image and the loadings pass give the same bits
-    /// whatever tile width the memory budget picks, for one product chunk.
+    /// The operator and its factor image give the same bits whatever tile width the memory budget picks, for one product chunk.
     #[test]
     fn covariance_products_do_not_depend_on_the_tile_width() {
         // 10,000 samples take their products sixteen variants at a time. 203
@@ -10047,67 +6744,31 @@ mod tests {
         const CHUNK: usize = 16;
 
         let data = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
-        let mut stats_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed_variants) = compute_variant_statistics(
-            &mut stats_source,
-            CHUNK,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
-        assert_eq!(observed_variants, N_VARIANTS);
+        let scaler = scaler_of(&data, N_SAMPLES);
 
         let rhs = Mat::<f64>::from_fn(N_SAMPLES, 12, |row, col| {
             ((row * 31 + col * 17) % 29) as f64 - 14.0
-        });
-        let basis = Mat::<f64>::from_fn(N_SAMPLES, 4, |row, col| {
-            ((row * 13 + col * 7) % 23) as f64 - 11.0
         });
         let par = Par::rayon(3);
         let products = |capacity: usize| {
             let mut source =
                 DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
             let mut image = Mat::<f64>::zeros(N_SAMPLES, rhs.ncols());
-            let mut factor = Mat::<f64>::zeros(observed_variants, rhs.ncols());
+            let mut factor = Mat::<f64>::zeros(N_VARIANTS, rhs.ncols());
             {
                 let operator = StandardizedCovarianceOp::<_, NoopFitProgress>::new(
                     &mut source,
                     capacity,
                     CHUNK,
-                    N_VARIANTS,
-                    observed_variants,
                     scaler.clone(),
                     None,
                     None,
                 );
-                let mut mem = MemBuffer::new(operator.apply_scratch(rhs.ncols(), par));
-                operator.apply_with_factor(
-                    image.as_mut(),
-                    Some(factor.as_mut()),
-                    rhs.as_ref(),
-                    par,
-                    MemStack::new(&mut mem),
-                );
+                operator
+                    .apply_with_factor(image.as_mut(), Some(factor.as_mut()), rhs.as_ref(), par)
+                    .expect("tile product");
             }
-            let (loadings, restricted_gram) = compute_loading_cross_products(
-                &mut source,
-                &scaler,
-                observed_variants,
-                capacity,
-                CHUNK,
-                basis.as_ref(),
-                None,
-                &Arc::new(NoopFitProgress),
-                par,
-            )
-            .expect("loadings pass");
-            [image, factor, loadings, restricted_gram]
+            [image, factor]
         };
         let same_bits = |expected: &Mat<f64>, actual: &Mat<f64>| {
             expected.nrows() == actual.nrows()
@@ -10121,12 +6782,7 @@ mod tests {
         let whole = products(DEFAULT_BLOCK_WIDTH);
         for capacity in [CHUNK, 3 * CHUNK, 4 * CHUNK] {
             let tiled = products(capacity);
-            let names = [
-                "operator image",
-                "factor image",
-                "loadings",
-                "restricted Gram",
-            ];
+            let names = ["operator image", "factor image"];
             for (name, (expected, actual)) in names.into_iter().zip(whole.iter().zip(&tiled)) {
                 assert!(
                     same_bits(expected, actual),
@@ -10851,6 +7507,59 @@ mod tests {
                 .is_err()
             {
                 return;
+            }
+        }
+    }
+
+    /// PLINK 2's exact components of the same fileset are the answer both solvers must give:
+    /// three components of these people come from passes over the genotypes, six from the
+    /// dense solve. PLINK divides its matrix by the variants, a fit by the people less one,
+    /// and PLINK prints six digits. A residual of 1e-6 of the eigenvalue, where a fit may
+    /// stop, allows these axes a cosine of 1 - 4e-10.
+    #[test]
+    fn components_are_those_of_plink2() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata/pca.bed");
+        let numbers = |extension: &str, skipped: usize| -> Vec<Vec<f64>> {
+            std::fs::read_to_string(fixture.with_extension(extension))
+                .expect("PLINK's output")
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .map(|line| {
+                    let fields = line.split_whitespace().skip(skipped);
+                    fields
+                        .map(|field| field.parse().expect("a number"))
+                        .collect()
+                })
+                .collect()
+        };
+        let vectors = numbers("eigenvec", 2);
+        let values = numbers("eigenval", 0);
+        assert_eq!((vectors.len(), values.len()), (240, 3));
+
+        let dataset = GenotypeDataset::open(&fixture, None).expect("the fileset");
+        for (components, solver) in [(3, FitSolver::BlockKrylov), (6, FitSolver::Dense)] {
+            let mut source = dataset.block_source().expect("its genotypes");
+            let model = HwePcaModel::fit_k(&mut source, components).expect("a fit");
+            assert_eq!(model.fit_diagnostics().expect("diagnostics").solver, solver);
+            let rescale = model.n_variants() as f64 / (model.n_samples() - 1) as f64;
+            for axis in 0..3 {
+                let (mut product, mut plinks, mut ours) = (0.0, 0.0, 0.0);
+                for (person, plink) in vectors.iter().enumerate() {
+                    let score = model.sample_basis()[(person, axis)];
+                    product += plink[axis] * score;
+                    plinks += plink[axis] * plink[axis];
+                    ours += score * score;
+                }
+                let cosine = product.abs() / (plinks * ours).sqrt();
+                assert!(
+                    cosine > 1.0 - 1.0e-9,
+                    "{solver:?}, axis {axis}: cosine {cosine} with PLINK's"
+                );
+                let (ours, plink) = (model.explained_variance()[axis], values[axis][0] * rescale);
+                assert!(
+                    (ours / plink - 1.0).abs() < 1.0e-5,
+                    "{solver:?}, axis {axis}: eigenvalue {ours}, PLINK's {plink}"
+                );
             }
         }
     }

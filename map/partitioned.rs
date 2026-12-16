@@ -94,6 +94,34 @@ fn mul_rows_in_leaves(
         });
 }
 
+/// `lower ← lower + a·aᵀ` on and below the diagonal, one row leaf at a time.
+///
+/// A leaf ending at row `r` multiplies into columns `0..r` alone, half the work
+/// of the whole square. What it leaves above the diagonal is unspecified.
+pub(crate) fn add_gram_lower(lower: MatMut<'_, f64>, a: MatRef<'_, f64>) {
+    debug_assert_eq!(lower.nrows(), a.nrows());
+    debug_assert_eq!(lower.ncols(), a.nrows());
+    if a.nrows() == 0 || a.ncols() == 0 {
+        return;
+    }
+    let leaf = leaf_rows(a.nrows(), a.ncols().saturating_mul(a.nrows()) / 2);
+    lower
+        .par_row_chunks_mut(leaf)
+        .enumerate()
+        .for_each(|(index, rows)| {
+            let first = index * leaf;
+            let end = first + rows.nrows();
+            matmul(
+                rows.subcols_mut(0, end),
+                Accum::Add,
+                a.subrows(first, end - first),
+                a.subrows(0, end).transpose(),
+                1.0,
+                Par::Seq,
+            );
+        });
+}
+
 /// `out ← aᵀ·b`, summed over row leaves along a fixed binary tree.
 ///
 /// Every entry of the product sums over every row, so leaves cannot write
@@ -122,12 +150,7 @@ pub(crate) fn gram_leaf_rows(rows: usize, flops_per_row: usize) -> usize {
         .min(rows.max(1))
 }
 
-fn gram_rows_in_leaves(
-    out: MatMut<'_, f64>,
-    a: MatRef<'_, f64>,
-    b: MatRef<'_, f64>,
-    leaf: usize,
-) {
+fn gram_rows_in_leaves(out: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>, leaf: usize) {
     debug_assert_eq!(a.nrows(), b.nrows());
     debug_assert_eq!(out.nrows(), a.ncols());
     debug_assert_eq!(out.ncols(), b.ncols());
