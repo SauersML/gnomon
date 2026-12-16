@@ -698,8 +698,9 @@ impl<'a> Sections<'a> {
         for rule in &prep.complex_rules {
             strings.push(&rule.locus_chr_pos.0);
             rule_positions.push(rule.locus_chr_pos.1);
-            for (row, allele1, allele2) in &rule.possible_contexts {
-                context_rows.push(row.0);
+            let naming = rule.possible_contexts.len() - rule.one_allele;
+            for (context, (row, allele1, allele2)) in rule.possible_contexts.iter().enumerate() {
+                context_rows.push(row.0 << 1 | u64::from(context >= naming));
                 strings.push(allele1);
                 strings.push(allele2);
             }
@@ -785,10 +786,11 @@ impl<'a> Sections<'a> {
         {
             let chromosome = strings.next()?;
             let (context_end, application_end) = (context_end as usize, application_end as usize);
-            let possible_contexts = self.context_rows[context..context_end]
+            let contexts = &self.context_rows[context..context_end];
+            let possible_contexts = contexts
                 .iter()
                 .map(|&row| -> io::Result<_> {
-                    Ok((BimRowIndex(row), strings.next()?, strings.next()?))
+                    Ok((BimRowIndex(row >> 1), strings.next()?, strings.next()?))
                 })
                 .collect::<io::Result<Vec<_>>>()?;
             let score_applications = (application..application_end)
@@ -807,6 +809,7 @@ impl<'a> Sections<'a> {
             complex.push(GroupedComplexRule {
                 locus_chr_pos: (chromosome, position),
                 possible_contexts,
+                one_allele: contexts.iter().filter(|&row| row & 1 == 1).count(),
                 score_applications,
                 reference_declared: declared == 1,
             });
@@ -1180,6 +1183,7 @@ mod tests {
         for (loaded, compiled) in plan.complex.iter().zip(&prep.complex_rules) {
             assert_eq!(loaded.locus_chr_pos, compiled.locus_chr_pos);
             assert_eq!(loaded.possible_contexts, compiled.possible_contexts);
+            assert_eq!(loaded.one_allele, compiled.one_allele);
             assert_eq!(
                 loaded.score_applications.len(),
                 compiled.score_applications.len()

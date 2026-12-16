@@ -646,6 +646,29 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
     Ok(())
 }
 
+/// `cohort.bed` is scored as named, although a directory `cohort` holds a fileset of other calls.
+#[test]
+fn a_named_bed_is_scored_beside_a_directory_of_its_name() -> TestResult {
+    let tmp = tempdir()?;
+    let (genotypes, score) = stage_inputs(tmp.path())?;
+    let score_of = |genotypes: &Path, out: &str| {
+        let out = tmp.path().join("results").join(out);
+        let args = [score.as_os_str(), genotypes.as_os_str(), OsStr::new("--out"), out.as_os_str()];
+        assert_success(&run(SCORE_BIN, tmp.path(), &args));
+        fs::read_to_string(with_suffix(&out, "sscore"))
+    };
+    let bed = with_suffix(&genotypes, "bed");
+    let expected = score_of(&bed, "alone")?;
+
+    stage_inputs(&genotypes)?;
+    let mut others = fs::read(&bed)?;
+    others[3..].iter_mut().for_each(|calls| *calls = !*calls);
+    fs::write(genotypes.join("cohort.bed"), others)?;
+    assert_eq!(score_of(&bed, "beside")?, expected);
+    assert_ne!(score_of(&genotypes, "directory")?, expected);
+    Ok(())
+}
+
 #[test]
 fn score_names_a_missing_genotype_path_as_missing() -> TestResult {
     let tmp = tempdir()?;

@@ -486,6 +486,7 @@ pub(super) fn expand_plan(
         complex.push(GroupedComplexRule {
             locus_chr_pos: rule.locus_chr_pos,
             possible_contexts: rule.possible_contexts,
+            one_allele: rule.one_allele,
             score_applications: applications,
             reference_declared: rule.reference_declared,
         });
@@ -651,6 +652,7 @@ mod tests {
             complex: vec![GroupedComplexRule {
                 locus_chr_pos: ("1".to_string(), 150),
                 possible_contexts: vec![(BimRowIndex(1), "A".to_string(), "C".to_string())],
+                one_allele: 0,
                 score_applications: vec![ScoreInfo {
                     effect_allele: "A".to_string(),
                     other_allele: "C".to_string(),

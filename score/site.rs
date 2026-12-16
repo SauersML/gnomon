@@ -33,7 +33,9 @@
 //! One allele alone. Where nobody carries a second allele, a row may leave it unnamed: `0` in a
 //! `.bim`, an ALT of `.` in a VCF, BCF or `.pvar`. Such a row stands for one row for each allele the
 //! score rows at its position put beside the one it holds ([`unseen_alleles`]), so a person's calls
-//! count as they do on a row that names both. Alleles are taken as written here as everywhere.
+//! count as they do on a row that names both. Where another row names a variant's two alleles, its
+//! call goes first: an array may have a probe for C>G, which nobody here carries, beside one for
+//! C>T, and only the second sees the T. Alleles are taken as written here as everywhere.
 //!
 //! Score rows. A row naming its other allele names the variant whose trimmed alleles are its own
 //! two, trimmed, on the side its effect allele is on; two variants carrying them (C>CA and CA>C)
