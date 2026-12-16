@@ -2142,6 +2142,11 @@ impl PgenHeader {
             .is_some_and(|kind| kind & 0b0110_0000 != 0)
     }
 
+    /// Whether any record stores dosages.
+    pub(crate) fn holds_any_dosages(&self) -> bool {
+        self.rec_types.iter().any(|kind| kind & 0b0110_0000 != 0)
+    }
+
     pub(crate) fn parse(src: &dyn ByteRangeSource) -> Result<Self, PipelineError> {
         if src.len() < 3 {
             return Err(ioerr("PGEN file too small"));

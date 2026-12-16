@@ -155,9 +155,8 @@ pub enum Calls<'a> {
     /// 0 for none, 2 for one, 3 for two and 1 for a missing call. A row takes `stride` bytes, and
     /// the codes past its last person are 0.
     Hard { bytes: Cow<'a, [u8]>, stride: usize },
-    /// Copies of the second allele: each person's count of the row's unit, exactly, and
-    /// `i32::MIN` for a missing dosage. None is negative, and a `.pgen` gives none above two
-    /// copies: it is refused where it stores one.
+    /// Copies of the second allele, exactly: each person's count of the row's unit, from 0 to two
+    /// copies, or `i32::MIN` for a missing dosage. No source gives any other.
     Dosed { digits: Vec<i32>, units: Vec<Unit> },
 }
 
@@ -187,6 +186,12 @@ pub trait CallSource {
 
     /// The genome build the files name, if they do.
     fn build(&self) -> Option<Build>;
+
+    /// The unit of every row of dosages, where that is known before a pass. `None` also where the
+    /// files hold hard calls alone.
+    fn unit(&self) -> Option<Unit> {
+        None
+    }
 
     /// Gives `visit` every row at a wanted position, or every row for `None`, in genome order:
     /// chromosomes by number and then by name, positions ascending, and the rows of one position

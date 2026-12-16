@@ -18,6 +18,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+/// A `.pgen` counts dosages in 16,384ths of a copy.
+const DOSAGE_UNIT: Unit = Unit::Binary(14);
+
 /// One cohort in one or more PLINK 2 filesets.
 pub struct PgenCalls {
     samples: Vec<Sample>,
@@ -308,6 +311,11 @@ impl CallSource for PgenCalls {
         None
     }
 
+    fn unit(&self) -> Option<Unit> {
+        let dosages = self.filesets.iter().any(|fileset| fileset.header.holds_any_dosages());
+        dosages.then_some(DOSAGE_UNIT)
+    }
+
     fn for_each_batch(
         &mut self,
         wanted: Option<&Positions>,
@@ -332,7 +340,7 @@ impl CallSource for PgenCalls {
                 })?;
                 Calls::Dosed {
                     digits,
-                    units: vec![Unit::Binary(14); taken],
+                    units: vec![DOSAGE_UNIT; taken],
                 }
             } else {
                 codes.resize(taken * self.stride, 0);
@@ -427,6 +435,7 @@ mod tests {
         write_fileset(&prefix);
         let mut source = PgenCalls::open(&[prefix]).expect("open");
         assert_eq!(source.samples()[2], Sample { fid: "p2".into(), iid: "p2".into(), sex: 2 });
+        assert_eq!(source.unit(), Some(Unit::Binary(14)));
         let whole = |copies: [i32; 6]| copies.map(|copies| (copies >= 0).then_some(copies << 14)).to_vec();
         let row = |chrom: &str, pos, first: &str, second: &str, copies| (chrom.to_string(), pos, first.to_string(), second.to_string(), copies);
         let mut dosages = whole([0, 1, -1, 2, 0, 0]);
