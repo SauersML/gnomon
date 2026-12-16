@@ -544,6 +544,7 @@ pub(super) fn write_copies(batch: &SiteBatch<'_>, row: usize, swapped: bool, uni
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::written::write_vcf_and_bcf;
     use crate::map::io::{GenotypeDataset, GenotypeIoError, OrderedSelectionPlan};
     use crate::reader::bgzf::{EOF_BLOCK, compress};
     use std::fs;
@@ -568,19 +569,9 @@ mod tests {
         path
     }
 
-    /// The BCF beside `path` that holds the same records.
-    fn as_bcf(path: &Path) -> PathBuf {
-        use noodles_vcf::variant::io::Write as _;
-        let mut reader = noodles_vcf::io::Reader::new(std::io::Cursor::new(fs::read(path).expect("read the VCF")));
-        let header = reader.read_header().expect("header");
-        let bcf = path.with_extension("bcf");
-        let mut writer = noodles_bcf::io::Writer::new(fs::File::create(&bcf).expect("create"));
-        writer.write_header(&header).expect("header");
-        for record in reader.records() {
-            writer.write_variant_record(&header, &record.expect("record")).expect("write");
-        }
-        writer.try_finish().expect("finish");
-        bcf
+    /// The files of `text` as a VCF and as a BCF.
+    fn both(dir: &Path, stem: &str, text: &str) -> [PathBuf; 2] {
+        write_vcf_and_bcf(dir, stem, text).into()
     }
 
     fn key(position: u64, first: &str, second: &str) -> VariantKey {
@@ -612,12 +603,16 @@ mod tests {
         drain(&mut VcfLikeDataset::open(path).expect("open").block_source_with_plan(plan).expect("plan"), 2)
     }
 
-    /// Compares copies, of which a missing one is `NaN`.
+    /// Whether these are the same copies, of which a missing one is `NaN`.
+    fn alike(given: &[f64], expected: &[f64]) -> bool {
+        let same = |(given, expected): (&f64, &f64)| given == expected || (given.is_nan() && expected.is_nan());
+        given.len() == expected.len() && given.iter().zip(expected).all(same)
+    }
+
     fn assert_copies(given: &[(VariantKey, Vec<f64>)], expected: &[&[f64]]) {
         assert_eq!(given.len(), expected.len());
         for ((key, given), expected) in given.iter().zip(expected) {
-            let same = |(given, expected): (&f64, &f64)| given == expected || (given.is_nan() && expected.is_nan());
-            assert!(given.len() == expected.len() && given.iter().zip(*expected).all(same), "{key:?}: {given:?}, not {expected:?}");
+            assert!(alike(given, expected), "{key:?}: {given:?}, not {expected:?}");
         }
     }
 
@@ -646,8 +641,7 @@ mod tests {
             // A record without an ALT holds no variant.
             ("one_allele", "1\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\t0/0\t0/0\n1\t200\t.\tA\tG\t.\t.\t.\tGT\t./.\t0/1\t1|1\n", vec![&[nan, 1.0, 2.0]]),
         ] {
-            let path = write(dir.path(), &format!("{name}.vcf"), &vcf(3, records));
-            for path in [as_bcf(&path), path] {
+            for path in both(dir.path(), name, &vcf(3, records)) {
                 assert_copies(&read(&path, SelectionPlan::All), &expected);
             }
         }
@@ -690,7 +684,7 @@ mod tests {
     #[test]
     fn a_swapped_variant_counts_all_but_its_alt() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = write(dir.path(), "reference.vcf", &vcf(2, "\
+        let paths = both(dir.path(), "reference", &vcf(2, "\
 1\t100\t.\tA\tG,T\t.\t.\t.\tGT\t1/2\t2/2
 1\t200\t.\tA\tG,T\t.\t.\t.\tGT:DS\t1/2:0.8,1.1\t1:0.2,0.6
 1\t300\t.\tA\tG,T\t.\t.\t.\tGP\t0,0,0,0,1,0\t0.25,0.25,0.5
@@ -701,7 +695,7 @@ mod tests {
         // The GP of three values are of one allele, which counts twice.
         let expected: [&[f64]; 5] = [&[1.0, 2.0], &[1.2, 1.6], &[1.0, 1.5], &[2.0, f64::NAN], &[1.0, 2.0]];
         let keys = [100, 200, 300, 400, 500].map(|position| key(position, "G", "A"));
-        for path in [as_bcf(&path), path] {
+        for path in paths {
             let ordered = OrderedSelectionPlan::new(vec![0, 2, 4, 6, 7], vec![MatchKind::Swap; 5]);
             for plan in [SelectionPlan::Ordered(ordered), by_keys(keys.clone())] {
                 let given = read(&path, plan);
@@ -764,8 +758,7 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = write(dir.path(), "cohort.vcf", &vcf(PEOPLE, &records));
-        for path in [as_bcf(&path), path] {
+        for path in both(dir.path(), "cohort", &vcf(PEOPLE, &records)) {
             let whole = read(&path, SelectionPlan::All);
             assert!(whole.iter().map(|(key, _)| key).eq(&keys));
             let dataset = VcfLikeDataset::open(&path).expect("open");
@@ -777,7 +770,10 @@ mod tests {
                 assert_eq!(source.n_variants(), part.len());
                 for width in [1, 7, 5_000] {
                     source.reset().expect("reset");
-                    assert!(drain(&mut source, width) == part, "every {step}th, {width} at a time");
+                    let given = drain(&mut source, width);
+                    assert!(given.iter().map(|(key, _)| key).eq(part.iter().map(|(key, _)| key)));
+                    let same = given.iter().zip(&part).all(|((_, given), (_, expected))| alike(given, expected));
+                    assert!(same, "every {step}th, {width} at a time");
                     source.reset().expect("reset");
                     source.next_block_into(1, &mut [0.0; PEOPLE]).expect("read a block");
                 }

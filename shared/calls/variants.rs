@@ -2243,7 +2243,7 @@ mod tests {
                 let expected = records.iter().flat_map(|(_, dosages, calls)| calls.as_ref().filter(|_| hard).unwrap_or(dosages));
                 assert_eq!(given, expected.map(|row| row.to_vec()).collect::<Vec<_>>(), "{}, calls alone: {hard}", path.display());
                 let said = source.said.lock().expect("no pass failed").clone();
-                assert!(said.len() == 1 && said[0].starts_with("7 call(s) of 5 person(s) at 4 site(s)"), "{said:?}");
+                assert!(said.len() == 1 && said[0].starts_with("11 call(s) of 5 person(s) at 6 site(s)"), "{said:?}");
             }
         }
         // Whose calls they are is told once each, whichever part of the file has them.
