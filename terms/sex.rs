@@ -173,8 +173,9 @@ fn default_output(path: &Path) -> PathBuf {
         &*text
     };
     // A name that no file has is a fileset's prefix, whose last part is no extension.
-    let listed = [".bed", ".bim", ".fam", ".vcf", ".bcf", ".gz", ".bgz"];
-    let known = text.ends_with(['/', '*']) || listed.iter().any(|end| name.to_ascii_lowercase().ends_with(end));
+    let lower = name.to_ascii_lowercase();
+    let listed = ["bed", "bim", "fam", "pgen", "pvar", "psam", "vcf", "bcf", "gz", "bgz"];
+    let known = text.ends_with(['/', '*']) || lower.rsplit_once('.').is_some_and(|(_, end)| listed.contains(&end));
     if known || (!remote && path.exists()) {
         derive_local_output_path(Path::new(name), TABLE)
     } else {
@@ -1372,6 +1373,7 @@ mod tests {
         for (input, table) in [
             ("gs://bucket/a.chr1.bed", "a.chr1.sex.tsv"),
             ("gs://bucket/a.chr1", "a.chr1.sex.tsv"),
+            ("gs://bucket/a.chr1.pgen", "a.chr1.sex.tsv"),
             ("gs://bucket/cohort/*", "cohort.sex.tsv"),
             ("https://host/a.chr1.vcf.gz", "a.chr1.sex.tsv"),
         ] {
