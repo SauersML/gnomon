@@ -291,6 +291,8 @@ def small_scores(root, rng, sites, people, dosages):
                 records.append((c, s.pos, s.alleles[0][0], "<NON_REF>", "END=%d" % s.pos, "0/0:0:0") if call is None else
                                (c, s.pos, s.alleles[0], ",".join(s.alleles[1:] + ["<NON_REF>"]), ".", gt(call) + ":60:30"))
                 start = s.pos + 1
+            if c not in "XY":
+                records.append((c, start, chr(contig[start - 1]), "<NON_REF>", "END=%d" % len(contig), "0/0:60:30"))
             out.write(b">" + c.encode() + b"\n")
             out.write(b"".join(contig[i:i + 60] + b"\n" for i in range(0, len(contig), 60)))
     with open(root + "/reference.fa", "rb") as text, gzip.GzipFile(root + "/reference.fa.gz", "wb", 1, mtime=0) as out:
