@@ -20,7 +20,7 @@ use crate::calibrate::construction::{
 use crate::calibrate::data::TrainingData;
 use crate::calibrate::model::{
     CompetingFit, LatentLaw, MODEL_BUNDLE_VERSION, ModelConfig, ModelFamily, TrainedModel,
-    predictor_headers,
+    check_fit, predictor_headers,
 };
 use crate::calibrate::runtime::on_gam_pool;
 use crate::calibrate::survival::validate_survival_training;
@@ -289,6 +289,7 @@ fn fit_payload(
     let mut payload =
         fit_formula_to_payload(formula, dataset, &fit_config).map_err(EstimationError::from)?;
     record_training_metadata(&mut payload, dataset, num_predictors);
+    check_fit(&payload).map_err(EstimationError::Gam)?;
     Ok(payload)
 }
 
@@ -620,22 +621,6 @@ mod tests {
         });
     }
 
-    /// gam#2945's refusal, as a dominated certified plateau whose terminal certificate cannot certify a stationary
-    /// optimum because the criterion declares no outer curvature.
-    fn refused_for_missing_outer_curvature(error: &EstimationError) -> bool {
-        let EstimationError::DominatedCertifiedPlateau(WorkflowError::Fit(failure)) = error else {
-            return false;
-        };
-        let Some(GamEstimationError::DominatedCertifiedPlateau { terminal_refusal, .. }) =
-            failure.estimation_error()
-        else {
-            return false;
-        };
-        let refusal = terminal_refusal.to_string();
-        refusal.contains("did not certify a stationary optimum")
-            && refusal.contains("curvature_source=unavailable")
-    }
-
     /// The saved latent law must be the law of the training scores as given.
     /// gam stores the equal-mass compression of the weighted scores, standardized
     /// to weighted mean 0 and sd 1; with unit weights and no more rows than its
@@ -922,7 +907,8 @@ mod tests {
     #[test]
     fn survival_public_train_save_load_predict_preserves_time_and_latent_score() {
         init_engine_test_logging();
-        let n = 32;
+        // Enough people for gam to fit both events. At 32 it may refuse one: see cli/tests/calibrate.rs.
+        let n = 64;
         let bundle = survival_bundle(n);
         let config = survival_config(None);
         let mut invalid_bundle = SurvivalTrainingBundle { data: bundle.data.clone() };
@@ -931,19 +917,7 @@ mod tests {
             train_survival_model(&invalid_bundle, &config),
             Err(EstimationError::Domain(_))
         ));
-        // gam refuses this fit by name: its outer search cannot certify a stationary optimum because the survival
-        // marginal-slope criterion declares no exact outer ψψ/ρψ curvature yet (gam#2945). Since gam#2954 stage 1 that
-        // refusal arrives as the terminal certificate of a dominated certified plateau: gam declines the certified
-        // optimum a railed checkpoint beats, and the checkpoint cannot certify without that curvature. Any other error
-        // fails the test; once gam certifies the fit, every check below runs.
-        let model = match train_survival_model(&bundle, &config) {
-            Ok(model) => model,
-            Err(error) if refused_for_missing_outer_curvature(&error) => {
-                eprintln!("survival fit refused by name (gam#2945): {error}");
-                return;
-            }
-            Err(error) => panic!("train survival model: {error}"),
-        };
+        let model = train_survival_model(&bundle, &config).expect("train survival model");
         assert_eq!(model.absolute_risk_obstacle(), None);
         let data = &bundle.data;
         assert_eq!(model.saved.survival_entry.as_deref(), Some(AGE_ENTRY_COLUMN));
