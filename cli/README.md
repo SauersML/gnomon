@@ -40,7 +40,7 @@ budget. `--out` isolates all fit artifacts from the genotype directory.
 ### `project`
 Project samples into an existing HWE PCA space.
 
-Usage: `gnomon project <GENOTYPE_PATH> [--model <MODEL_NAME>]`
+Usage: `gnomon project <GENOTYPE_PATH> [--model <MODEL_NAME|PATH.json>]`
 
 ### `train`
 Train a generalized additive model used for calibration and save its complete inference bundle to `model.json`.
