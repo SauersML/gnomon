@@ -44,6 +44,11 @@ impl Rows {
         self.count += 1;
         self.weight += weight.abs();
     }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.count += other.count;
+        self.weight += other.weight;
+    }
 }
 
 /// For each score, all its rows and those naming an allele the genotypes hold. A row outside the
@@ -250,7 +255,6 @@ impl UnmatchedRows {
     }
 
     /// Adds the lines of `other`.
-    #[cfg(test)]
     pub(crate) fn merge(&mut self, other: Self) {
         let (text, seen) = (self.alleles.len(), self.seen.len() as u32 - 1);
         let moved = |(start, end): (usize, usize)| (start + text, end + text);

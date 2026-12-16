@@ -69,7 +69,7 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    fn new(scores: usize, columns: usize, unmatched: bool) -> Self {
+    pub(crate) fn new(scores: usize, columns: usize, unmatched: bool) -> Self {
         Self {
             weights: Vec::new(),
             matched: vec![0; columns],
@@ -77,6 +77,19 @@ impl Found {
             effect_only: EffectOnlyMatches::default(),
             conflicts: Conflicts::default(),
             unmatched: unmatched.then(UnmatchedRows::new),
+        }
+    }
+
+    /// Adds what another stretch of the genotypes, or the weights of other chromosomes, have. The
+    /// warnings give their examples in the order these come.
+    pub(crate) fn merge(&mut self, found: Self) {
+        self.weights.extend(found.weights);
+        self.matched.iter_mut().zip(found.matched).for_each(|(all, matched)| *all += matched);
+        self.rows.iter_mut().zip(&found.rows).for_each(|(all, rows)| all.merge(rows));
+        self.effect_only.merge(found.effect_only);
+        self.conflicts.merge(found.conflicts);
+        if let (Some(all), Some(unmatched)) = (&mut self.unmatched, found.unmatched) {
+            all.merge(unmatched);
         }
     }
 }
@@ -153,20 +166,8 @@ impl<'w> Join<'w> {
     }
 
     /// Adds what a stretch of the genotypes has, in any order: a VCF may keep chromosome 10 ahead of 2.
-    /// The warnings give their examples in the order the stretches come.
     pub(crate) fn take(&mut self, found: Found) {
-        let all = &mut self.found;
-        all.weights.extend(found.weights);
-        all.matched.iter_mut().zip(found.matched).for_each(|(all, matched)| *all += matched);
-        for (all, rows) in all.rows.iter_mut().zip(found.rows) {
-            all.count += rows.count;
-            all.weight += rows.weight;
-        }
-        all.effect_only.merge(found.effect_only);
-        all.conflicts.merge(found.conflicts);
-        if let (Some(all), Some(unmatched)) = (&mut all.unmatched, found.unmatched) {
-            all.merge(unmatched);
-        }
+        self.found.merge(found);
     }
 
     /// What all stretches found, with the weights that lie in none of them.

@@ -1080,7 +1080,6 @@ impl EffectOnlyMatches {
     }
 
     /// Adds what a later stretch of the genome has.
-    #[cfg(test)]
     pub(crate) fn merge(&mut self, later: Self) {
         self.matched += later.matched;
         self.several_rows += later.several_rows;

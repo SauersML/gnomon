@@ -14,15 +14,17 @@
 
 use clap::{Args, ValueEnum};
 use gnomon::adapt_plink2::GenomeBuild;
+use gnomon::calls::{BedCalls, CallSource, PgenCalls};
+use gnomon::pipeline_error::PipelineError;
 use gnomon::score::download;
 use gnomon::score::genotype_convert;
 use gnomon::score::genotype_convert::{EnsurePlinkOptions, InputFormat, detect_input_format};
 use gnomon::score::io::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
 use gnomon::score::native_vcf::{self, NativeOptions, NativeVcfScoreResult};
-use gnomon::score::pipeline::{self, MemoryBudget, PipelineContext};
 use gnomon::score::prepare;
 use gnomon::score::prepare::blocks::BlockPartition;
-use gnomon::score::types::{GenomicRegion, JointRows, PreparationResult, ScoreFiles};
+use gnomon::score::run::{self, Options, Scored};
+use gnomon::score::types::{GenomicRegion, JointRows, ScoreFiles};
 use natord::compare;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -31,7 +33,6 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Instant;
 
 // ========================================================================================
@@ -380,56 +381,43 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         Some(&score_regions_map)
     };
 
-    let prep_result = run_preparation_phase(
-        &filesets,
+    eprintln!(
+        "> Scoring {} fileset(s), starting with {}, with {} score file(s)...",
+        filesets.len(),
+        filesets[0].display(),
+        resolved_score_files.len()
+    );
+    let started = Instant::now();
+    let scored = run::score(
+        &mut *open_filesets(&filesets)?,
         &ScoreFiles {
             paths: &resolved_score_files,
             regions: score_regions_ref,
             genome_build,
             leave_out_joint_rows: args.leave_out_joint_rows,
         },
-        args.keep.as_deref(),
-        blocks.as_ref(),
-        args.blocks_max,
-        args.unmatched_report.as_deref(),
+        &Options {
+            keep: args.keep.as_deref(),
+            blocks: blocks.as_ref(),
+            blocks_max: args.blocks_max,
+            unmatched_report: args.unmatched_report.as_deref(),
+            ..Options::default()
+        },
     )?;
-    let memory_budget = MemoryBudget::default();
-    pipeline::preflight_memory(&prep_result, memory_budget)?;
-
-    // --- Phase 2: Resource Allocation ---
-    // A read-only context is created, which allocates all necessary memory pools
-    // for the pipeline to use.
-    let context =
-        PipelineContext::with_budget(Arc::clone(&prep_result), memory_budget, stated_build);
-    eprintln!("> Resource allocation complete.");
-
-    // --- Phase 3: Pipeline Execution ---
-    // This is the primary compute phase. It is a synchronous, blocking call that
-    // returns the final, aggregated results upon completion.
-    let computation_start = Instant::now();
-    let (final_scores, final_counts) = pipeline::run(&context)?;
-    eprintln!(
-        "> Computation finished. Total pipeline time: {:.2?}",
-        computation_start.elapsed()
-    );
-
-    // --- Phase 4: Finalization & Output ---
-    // After all computation is complete, this synchronous phase writes the
-    // final scores to the output path chosen before preparation.
-    finalize_and_write_output(
+    eprintln!("> Scored {} people in {:.2?}.", scored.people.len(), started.elapsed());
+    write_scores_to_file(
         &output_path,
-        &prep_result,
-        &final_scores,
-        &final_counts,
+        &scored.people,
+        &scored.columns,
+        &scored.variants,
+        &scored,
+        &scored.missing,
         score_regions_ref,
+        &scored.joint_rows,
         args.emit_components,
     )?;
-    // With --blocks, a score's blocks follow it.
-    let names = prep_result
-        .score_names
-        .iter()
-        .step_by(blocks.as_ref().map_or(1, BlockPartition::columns_per_score));
-    prep_result.coverage.report(&output_path.with_extension("matched.tsv"), names)?;
+    eprintln!("> {} columns written to {}", scored.columns.len(), output_path.display());
+    scored.coverage.report(&output_path.with_extension("matched.tsv"), scored.scores.iter())?;
     if let (Some(partition), Some(sidecar)) = (&blocks, sidecar_path.as_deref()) {
         gnomon::output::write_atomically(sidecar, |writer| partition.write_sidecar(writer))?;
         eprintln!("> Block intervals written to {}", sidecar.display());
@@ -574,46 +562,13 @@ fn score_files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-/// Compiles the score files and the filesets' variants into a plan, and says what it found.
-fn run_preparation_phase(
-    filesets: &[PathBuf],
-    score_files: &ScoreFiles,
-    keep: Option<&Path>,
-    blocks: Option<&BlockPartition>,
-    blocks_max: Option<usize>,
-    unmatched_report: Option<&Path>,
-) -> Result<Arc<PreparationResult>, Box<dyn Error + Send + Sync>> {
-    if filesets.len() > 1 {
-        eprintln!(
-            "> Found {} PLINK filesets, starting with: {}",
-            filesets.len(),
-            filesets[0].display()
-        );
+/// Opens the genotype tables of one cohort, all `.bed` or all `.pgen`.
+fn open_filesets(tables: &[PathBuf]) -> Result<Box<dyn CallSource>, PipelineError> {
+    Ok(if gnomon::files::is_pgen_path(&tables[0]) {
+        Box::new(PgenCalls::open(tables)?)
     } else {
-        eprintln!("> Using PLINK fileset: {}", filesets[0].display());
-    }
-
-    eprintln!("> Preparing {} score file(s)...", score_files.paths.len());
-    let prep_phase_start = Instant::now();
-    let prep = prepare::prepare_for_computation_with_blocks(
-        filesets,
-        score_files,
-        keep,
-        blocks,
-        blocks_max,
-        unmatched_report,
-    )
-    .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
-
-    eprintln!(
-        "> Preparation complete in {:.2?}. Found {} individuals to score and {} overlapping variants across {} score(s).",
-        prep_phase_start.elapsed(),
-        prep.num_people_to_score,
-        prep.num_reconciled_variants,
-        prep.score_names.len()
-    );
-
-    Ok(Arc::new(prep))
+        Box::new(BedCalls::open(tables)?)
+    })
 }
 
 fn finalize_and_write_native_output(
@@ -675,44 +630,6 @@ fn fileset_output_path(fileset_prefix: &Path, name_suffix: Option<&str>) -> Path
     let mut out_filename = out_stem;
     out_filename.push(".sscore");
     output_dir.join(out_filename)
-}
-
-/// **Helper:** Handles the final file writing.
-///
-/// This function is synchronous and takes the final results directly.
-fn finalize_and_write_output(
-    out_path: &Path,
-    prep_result: &Arc<PreparationResult>,
-    final_scores: &[i64],
-    final_counts: &[u32],
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
-    emit_components: bool,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    eprintln!(
-        "> Writing {} scores per person to {}",
-        prep_result.score_names.len(),
-        out_path.display()
-    );
-    let output_start = Instant::now();
-
-    write_scores_to_file(
-        out_path,
-        &prep_result.final_person_iids,
-        &prep_result.score_names,
-        &prep_result.score_variant_counts,
-        &ExactCells {
-            exact: prep_result.exact(),
-            lanes: final_scores,
-            num_scores: prep_result.score_names.len(),
-        },
-        final_counts,
-        score_regions,
-        &prep_result.joint_rows,
-        emit_components,
-    )?;
-
-    eprintln!("> Final output written in {:.2?}", output_start.elapsed());
-    Ok(())
 }
 
 // ========================================================================================
@@ -1157,39 +1074,19 @@ trait ScoreValues: Sync {
     fn average(&self, cell: usize, variants_used: u32) -> f64;
 }
 
-/// A compiled plan's exact integer cells: every value is the exact rational sum or average,
-/// rounded once.
-struct ExactCells<'a> {
-    exact: &'a gnomon::score::cells::ExactPlan,
-    lanes: &'a [i64],
-    num_scores: usize,
-}
-
-impl ExactCells<'_> {
-    #[inline]
-    fn score_and_lanes(&self, cell: usize) -> (usize, &[i64]) {
-        let stride = self.exact.stride();
-        let person = cell / self.num_scores;
-        (
-            cell % self.num_scores,
-            &self.lanes[person * stride..(person + 1) * stride],
-        )
-    }
-}
-
-impl ScoreValues for ExactCells<'_> {
+impl ScoreValues for Scored {
     fn cells(&self) -> usize {
-        self.lanes.len() / self.exact.stride() * self.num_scores
+        self.people.len() * self.columns.len()
     }
 
     fn sum(&self, cell: usize) -> f64 {
-        let (score, lanes) = self.score_and_lanes(cell);
-        self.exact.sum(score, lanes)
+        let columns = self.columns.len();
+        Scored::sum(self, cell / columns, cell % columns)
     }
 
-    fn average(&self, cell: usize, variants_used: u32) -> f64 {
-        let (score, lanes) = self.score_and_lanes(cell);
-        self.exact.average(score, lanes, variants_used)
+    fn average(&self, cell: usize, _: u32) -> f64 {
+        let columns = self.columns.len();
+        Scored::average(self, cell / columns, cell % columns)
     }
 }
 

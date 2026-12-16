@@ -12,7 +12,7 @@
 
 use crate::assembly::chromosome_length;
 use crate::adapt_plink2::GenomeBuild;
-use crate::score::exact::{nearest_f64, read_decimal};
+use crate::score::exact::{WeightSpan, nearest_f64, read_decimal};
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
 use crate::score::unmatched::{Rows, Unmatched};
 use ahash::AHashMap;
@@ -83,6 +83,8 @@ pub(crate) struct Weights {
     by_chromosome: Vec<u64>,
     /// All the rows of each score within its region.
     pub(crate) rows: Vec<Rows>,
+    /// What the arithmetic of each score has to hold of its weights, a copy each.
+    pub(crate) spans: Vec<WeightSpan>,
     /// For `--unmatched-report`, the weights left out here that have a position.
     pub(crate) left_out: Vec<(Weight, Unmatched)>,
     /// The scores whose region holds none of their weights.
@@ -135,7 +137,11 @@ impl Weights {
         let names: Vec<String> = owners.into_iter().map(|(name, _)| name.clone()).collect();
         let columns: AHashMap<&str, u32> = names.iter().map(String::as_str).zip(0..).collect();
 
-        let mut all = Self { rows: vec![Rows::default(); names.len()], ..Self::default() };
+        let mut all = Self {
+            rows: vec![Rows::default(); names.len()],
+            spans: vec![WeightSpan::default(); names.len()],
+            ..Self::default()
+        };
         for (path, table) in &mut tables {
             if let Some(build) = table.build {
                 all.builds.0.entry(build).or_insert_with(|| path.clone());
@@ -150,10 +156,9 @@ impl Weights {
                 for (reason, (count, examples)) in std::mem::take(&mut block.skipped.0) {
                     all.skipped.add(reason, count, &examples);
                 }
-                for (&column, rows) in columns.iter().zip(&block.rows) {
-                    let all = &mut all.rows[column as usize];
-                    all.count += rows.count;
-                    all.weight += rows.weight;
+                for ((&column, rows), span) in columns.iter().zip(&block.rows).zip(&block.spans) {
+                    all.rows[column as usize].merge(rows);
+                    all.spans[column as usize].merge(span);
                 }
             }
         }
@@ -217,6 +222,11 @@ impl Weights {
         }
         weights.par_sort_by_key(Weight::key);
         Ok(weights)
+    }
+
+    /// How many weights there are to score.
+    pub(crate) fn count(&self) -> u64 {
+        self.by_chromosome.iter().sum()
     }
 
     /// The chromosomes that have weights.
@@ -336,6 +346,11 @@ impl StatedBuilds {
         Ok(())
     }
 
+    /// Whether no build is left to check.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Refuses a file on another build than `genotypes`, which `source` tells.
     pub(crate) fn check(&self, genotypes: u8, source: &str) -> Result<(), String> {
         self.0.iter().find(|(build, _)| **build != genotypes).map_or(Ok(()), |(build, path)| {
@@ -422,6 +437,8 @@ struct Block {
     weights: Vec<Weight>,
     /// All the rows each of the file's scores has here, within its region.
     rows: Vec<Rows>,
+    /// What each of their weights here takes.
+    spans: Vec<WeightSpan>,
     left_out: Vec<(Weight, Unmatched)>,
     pairs: Pairs,
     skipped: Skipped,
@@ -683,7 +700,11 @@ impl Reader<'_> {
             let before = memchr::memchr_iter(b'\n', &bytes[..error.valid_up_to()]).count() as u64;
             format!("Score file '{}' line {}: not UTF-8 text.", self.path.display(), first_line + before)
         })?;
-        let mut block = Block { rows: vec![Rows::default(); self.regions.len()], ..Block::default() };
+        let mut block = Block {
+            rows: vec![Rows::default(); self.regions.len()],
+            spans: vec![WeightSpan::default(); self.regions.len()],
+            ..Block::default()
+        };
         let mut fields = Vec::new();
         for (line_number, line) in (first_line..).zip(text.split('\n')) {
             if line.starts_with('#') || line.trim().is_empty() {
@@ -740,6 +761,8 @@ impl Reader<'_> {
                 } else {
                     block.rows[column as usize].add(weight.value());
                     if !unknown_other {
+                        let (digits, exponent) = weight.per_copy();
+                        block.spans[column as usize].add(digits, exponent);
                         block.weights.push(weight);
                         continue;
                     }
