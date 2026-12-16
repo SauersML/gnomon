@@ -454,6 +454,43 @@ pub(crate) mod tests {
         assert!(VariantFile::open(&PathBuf::from(format!("{address}/absent.vcf.gz"))).is_err());
     }
 
+    /// A file that ends between two blocks, or inside the header of one, is an error and not a
+    /// shorter file: on this machine, on a server that gives ranges and on one that does not, whether
+    /// the request that opens it gives all of it or not.
+    #[test]
+    fn a_file_cut_between_two_blocks_is_an_error() {
+        let read = |path: &Path| -> Result<usize, String> {
+            let mut file = VariantFile::open(path).map_err(|err| err.to_string())?;
+            file.scan();
+            let VariantFile { stream, text, .. } = &mut file;
+            while stream.fill(text, 7).map_err(|err| err.to_string())? {}
+            Ok(text.filled().len())
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("calls.vcf.gz");
+        for text in [vcf(100), vcf(20_000)] {
+            let whole = bgzf::compress(text.as_bytes(), 60_000);
+            let last = whole.len() - bgzf::EOF_BLOCK.len();
+            for end in [whole.len(), last, last + 1, last + 17] {
+                let file = whole[..end].to_vec();
+                std::fs::write(&path, &file).expect("write");
+                let remote = [true, false].map(|ranges| {
+                    let (address, _) = serve(vec![("/calls.vcf.gz", file.clone())], ranges);
+                    PathBuf::from(format!("{address}/calls.vcf.gz"))
+                });
+                for path in std::iter::once(&path).chain(&remote) {
+                    let given = read(path);
+                    if end == whole.len() {
+                        assert_eq!(given.expect("a whole file"), records(&text).len());
+                    } else {
+                        let refused = given.expect_err("a cut file");
+                        assert!(end > last || refused.contains("truncated"), "{end} of {}: {refused}", whole.len());
+                    }
+                }
+            }
+        }
+    }
+
     /// What a file holds says what it is, not its name.
     #[test]
     fn a_file_is_read_by_what_it_holds() {
