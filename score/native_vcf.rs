@@ -1356,6 +1356,14 @@ impl DosageColumn {
         }
     }
 
+    /// Leaves person `person` without a call.
+    fn drop_call(&mut self, person: usize) {
+        match self {
+            Self::Calls(codes) => codes[person] = MISSING_CALL,
+            Self::Dosages(doses) => (doses.digits[person], doses.places[person]) = ([0; 2], [u8::MAX; 2]),
+        }
+    }
+
     /// Brings every dose to the column's most decimal places and gives its scale. Runs where the
     /// column was decoded, so the accumulating thread only reads the result.
     fn normalize(&mut self) -> ColumnScale {
@@ -3149,12 +3157,69 @@ fn decode_scored_fields(
         .map_err(|err| at_site(fields.chromosome, pos, err))?;
         if one_allele {
             allele.column.drop_unnamed_copies();
+            drop_unsupported_vcf_calls(fields.samples, context.kept_indices, &mut allele.column);
         }
         allele.scale = Some(allele.column.normalize());
         allele.one_allele = one_allele;
         decoded.allele_count += 1;
     }
     Ok(Fit::Decoded)
+}
+
+/// The FORMAT fields that say whether a call of two reference copies rests on anything, the first a
+/// person has a number for. GATK writes a stretch without reads as 0/0 with 0 in all of them, and
+/// gives RGQ in place of GQ where nobody has a variant.
+const SUPPORT: [&str; 3] = ["GQ", "RGQ", "DP"];
+
+/// Leaves missing everyone whose call in a record that names no ALT has no support.
+fn drop_unsupported_vcf_calls(samples: &str, kept_indices: &[usize], column: &mut DosageColumn) {
+    let fields = SUPPORT.map(|name| vcf_format_keys(samples).position(|key| key == name));
+    if fields.iter().all(Option::is_none) {
+        return;
+    }
+    let mut kept = kept_indices.iter().enumerate().peekable();
+    for (index, sample) in vcf_sample_columns(samples).enumerate() {
+        let Some(&(person, &wanted)) = kept.peek() else {
+            break;
+        };
+        if index != wanted {
+            continue;
+        }
+        kept.next();
+        let number = |field: &usize| sample.split(':').nth(*field)?.parse::<f64>().ok();
+        if fields.iter().flatten().find_map(number) == Some(0.0) {
+            column.drop_call(person);
+        }
+    }
+}
+
+/// [`drop_unsupported_vcf_calls`] for a BCF record.
+fn drop_unsupported_bcf_calls(
+    record: &noodles_bcf::Record,
+    header: &noodles_vcf::Header,
+    kept_indices: &[usize],
+    column: &mut DosageColumn,
+) -> io::Result<()> {
+    let samples = record.samples()?;
+    let mut fields = [None; 3];
+    for_each_bcf_series(samples.as_ref(), samples.format_count(), samples.len(), header, |name, series| {
+        if series.width > 0
+            && series.ty != BcfType::Character
+            && let Some(field) = SUPPORT.iter().position(|&support| support == name)
+        {
+            fields[field].get_or_insert(series);
+        }
+    })?;
+    for (person, &sample) in kept_indices.iter().enumerate().filter(|(_, sample)| **sample < samples.len()) {
+        let number = |series: &BcfSeries<'_>| match series.value(sample, 0) {
+            BcfValue::Value(number) => Some(number),
+            _ => None,
+        };
+        if fields.iter().flatten().find_map(number) == Some(0.0) {
+            column.drop_call(person);
+        }
+    }
+    Ok(())
 }
 
 /// The ALT of a record whose dosages a column holds.
@@ -3340,6 +3405,7 @@ fn decode_scored_bcf_record(
         .map_err(|err| at_site(chromosome, pos, err))?;
         if one_allele {
             allele.column.drop_unnamed_copies();
+            drop_unsupported_bcf_calls(record, header, context.kept_indices, &mut allele.column)?;
         }
         allele.scale = Some(allele.column.normalize());
         allele.one_allele = one_allele;
@@ -4126,53 +4192,61 @@ struct BcfDosageFields<'r> {
     gp: Option<BcfSeries<'r>>,
 }
 
+/// Visits the name and values of each of the `format_count` FORMAT fields in `src`, the samples
+/// section of a record holding `sample_count` samples.
+#[inline]
+fn for_each_bcf_series<'r>(
+    mut src: &'r [u8],
+    format_count: usize,
+    sample_count: usize,
+    header: &noodles_vcf::Header,
+    mut visit: impl FnMut(&str, BcfSeries<'r>),
+) -> io::Result<()> {
+    for _ in 0..format_count {
+        let id = usize::try_from(read_bcf_int(&mut src)?).map_err(|_| invalid_bcf_samples())?;
+        let (Some(ty), width) = read_bcf_type(&mut src)? else {
+            return Err(invalid_bcf_samples());
+        };
+        let len = ty
+            .size()
+            .checked_mul(width)
+            .and_then(|len| len.checked_mul(sample_count))
+            .filter(|&len| len <= src.len())
+            .ok_or_else(invalid_bcf_samples)?;
+        let (values, rest) = src.split_at(len);
+        src = rest;
+        let name = header
+            .string_maps()
+            .strings()
+            .get_index(id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid string map ID"))?;
+        let scalar = header
+            .formats()
+            .get(name)
+            .is_some_and(|format| format.number() == FormatNumber::Count(1));
+        visit(name, BcfSeries { ty, width, src: values, scalar });
+    }
+    Ok(())
+}
+
 impl<'r> BcfDosageFields<'r> {
-    /// Reads the `format_count` FORMAT fields in `src`, the samples section of a
-    /// record holding `sample_count` samples, keeping the first GT, DS and GP.
+    /// Reads the FORMAT fields that [`for_each_bcf_series`] visits, keeping the first GT, DS and GP.
     fn read(
-        mut src: &'r [u8],
+        src: &'r [u8],
         format_count: usize,
         sample_count: usize,
         header: &noodles_vcf::Header,
     ) -> io::Result<Self> {
         let mut fields = Self::default();
-        for _ in 0..format_count {
-            let id = usize::try_from(read_bcf_int(&mut src)?).map_err(|_| invalid_bcf_samples())?;
-            let (Some(ty), width) = read_bcf_type(&mut src)? else {
-                return Err(invalid_bcf_samples());
-            };
-            let len = ty
-                .size()
-                .checked_mul(width)
-                .and_then(|len| len.checked_mul(sample_count))
-                .filter(|&len| len <= src.len())
-                .ok_or_else(invalid_bcf_samples)?;
-            let (values, rest) = src.split_at(len);
-            src = rest;
-            let name = header
-                .string_maps()
-                .strings()
-                .get_index(id)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid string map ID")
-                })?;
-            let series = Some(BcfSeries {
-                ty,
-                width,
-                src: values,
-                scalar: header
-                    .formats()
-                    .get(name)
-                    .is_some_and(|format| format.number() == FormatNumber::Count(1)),
-            });
+        for_each_bcf_series(src, format_count, sample_count, header, |name, series| {
             if fields.ds.is_none() && name == "DS" {
-                fields.ds = series;
+                fields.ds = Some(series);
             } else if fields.gp.is_none() && name == "GP" {
-                fields.gp = series;
+                fields.gp = Some(series);
             } else if fields.gt.is_none() && name == key::GENOTYPE {
-                fields.gt = series;
+                fields.gt = Some(series);
             }
-        }
+        })?;
         Ok(fields)
     }
 
@@ -4917,18 +4991,20 @@ mod tests {
              ##contig=<ID=2>\n\
              ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP\n\
              1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=199\tGT\t0/0\n\
              1\t150\t.\tC\tT,<NON_REF>\t.\t.\t.\tGT\t0/1\n\
              1\t200\t.\tG\tA,<NON_REF>\t.\t.\t.\tGT\t1/1\n\
              1\t201\t.\tT\t<*>\t.\t.\tEND=300\tGT\t0/0\n\
-             2\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\n",
+             2\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\n\
+             2\t200\t.\tT\t<NON_REF>\t.\t.\tEND=210\tGT:DP\t0/0:0\n",
         );
         let score = dir.path().join("score.gnomon.tsv");
         std::fs::write(
             &score,
             "variant_id\teffect_allele\tother_allele\tS\n1:100\tA\tG\t1\n1:120\tC\tT\t2\n1:150\tT\tC\t4\n\
-             1:199\tG\tA\t8\n1:200\tG\tA\t16\n1:300\tG\tA\t32\n1:301\tG\tA\t64\n2:100\tA\tC\t128\n2:120\tA\tC\t256\n",
+             1:199\tG\tA\t8\n1:200\tG\tA\t16\n1:300\tG\tA\t32\n1:301\tG\tA\t64\n2:100\tA\tC\t128\n2:120\tA\tC\t256\n2:205\tT\tA\t512\n",
         )
         .expect("write score");
         let bases = |known: &[(usize, u8)]| {
@@ -4945,23 +5021,70 @@ mod tests {
                       S\t1:199\tG\tA\tin_reference_block\t.\n\
                       S\t1:300\tG\tA\tin_reference_block\t.\n";
         for (path, format) in [(&vcf, "vcf"), (&bcf, "bcf")] {
-            for (reference, sum, count, hidden) in [(None, 262.0, 4, hidden), (Some(genome.as_path()), 346.0, 7, "")] {
+            // Nobody has reads at 2:205.
+            let unread = "S\t2:205\tT\tA\tin_reference_block\t.\n";
+            for (reference, sum, count, missing, hidden, unread) in
+                [(None, 262.0, 4, 0, hidden, unread), (Some(genome.as_path()), 346.0, 8, 1, "", "")]
+            {
                 let context = format!("{format}, genome {}", reference.is_some());
                 let report = dir.path().join(format!("{context}.tsv"));
                 let files = ScoreFiles::new(std::slice::from_ref(&score));
                 let result = score_vcf_streaming_reporting(path, &files, None, reference, Some(&report)).expect("score");
                 assert_eq!(result.sums(), [sum], "{context}");
                 assert_eq!(result.score_variant_counts, [count], "{context}");
+                assert_eq!(result.missing_counts, [missing], "{context}");
                 assert_eq!(
                     std::fs::read_to_string(&report).expect("report"),
                     format!(
                         "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n{hidden}\
                          S\t1:301\tG\tA\tno_variant_at_position\t.\n\
-                         S\t2:120\tA\tC\tno_variant_at_position\t.\n"
+                         S\t2:120\tA\tC\tno_variant_at_position\t.\n{unread}"
                     ),
                     "{context}"
                 );
             }
+        }
+    }
+
+    /// In a record that names no ALT, a reference call with a genotype quality of 0, or without one
+    /// and with no reads, says nothing. Where an ALT is named the call counts as written.
+    #[test]
+    fn reference_calls_without_support_are_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (vcf, bcf) = write_vcf_and_bcf(
+            dir.path(),
+            "people",
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Reads by allele\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">\n\
+             ##FORMAT=<ID=RGQ,Number=1,Type=Integer,Description=\"Reference genotype quality\">\n\
+             ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Fewest reads\">\n\
+             ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Likelihoods\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\tP3\n\
+             1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=199\tGT:DP:GQ:MIN_DP:PL\t0/0:0:0:0:0,0,0\t0/0:30:81:27:0,81,1215\t0/0:7:.:5:.\n\
+             1\t200\t.\tC\t.\t.\t.\t.\tGT:AD:DP:RGQ\t0/0:0:0:0\t0/0:9:9:27\t0/0:7:7:0\n\
+             1\t300\t.\tG\t<*>\t.\t.\t.\tGT:DP\t0/0:0\t0/0:4\t0/0:.\n\
+             1\t400\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT:DP:GQ\t0/0:0:0\t0/0:12:30\t0/0:0:0\n",
+        );
+        let score = dir.path().join("score.gnomon.tsv");
+        std::fs::write(
+            &score,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tA\tG\t1\n1:200\tC\tT\t10\n1:300\tG\tA\t100\n1:400\tT\tC\t1000\n",
+        )
+        .expect("write score");
+        let keep = dir.path().join("keep.txt");
+        std::fs::write(&keep, "P3\n").expect("write keep");
+        for path in [vcf, bcf] {
+            let score_of = |keep| score_vcf_streaming(&path, std::slice::from_ref(&score), keep, None).expect("score");
+            let everyone = score_of(None);
+            assert_eq!(everyone.sums(), [2000.0, 2222.0, 2202.0], "{}", path.display());
+            assert_eq!(everyone.missing_counts, [3, 0, 1], "{}", path.display());
+            let one = score_of(Some(keep.as_path()));
+            assert_eq!((one.sums(), one.missing_counts), (vec![2202.0], vec![1]), "{}", path.display());
         }
     }
 
