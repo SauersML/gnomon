@@ -10,7 +10,7 @@ use std::path::Path;
 
 use tempfile::tempdir;
 
-use super::cli_outputs::{assert_success, command, run, stage_inputs};
+use super::cli_outputs::{assert_success, run, stage_inputs};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
