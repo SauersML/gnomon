@@ -188,11 +188,10 @@ writes `<results>.matched.tsv`:
 S1	812	188	0.123400
 ```
 
-The share is that of the score's total absolute weight, to which a dominant or recessive row
-gives half. The run also prints it for the five scores that lose most, and warns when less
-than half of a score's rows match: people scored on different parts of a score cannot be
-compared. Rows outside a score's region are in neither count, nor are rows that name no
-variant.
+The share is that of the score's total absolute weight. The run also prints it for the five
+scores that lose most, and warns when less than half of a score's rows match: people scored
+on different parts of a score cannot be compared. Rows outside a score's region are in
+neither count, nor are rows that name no variant.
 
 #### Unmatched score rows
 

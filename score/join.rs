@@ -8,8 +8,8 @@
 //! at most two copies in all. Anybody else has a missing call in it. A row that holds one allele
 //! alone fills in where no other row of the variant has a call.
 //!
-//! Dominant and recessive rows count `min(d, 2 - d)` of the `d` copies beside the copies themselves
-//! ([`Factor::Unlike`]), which is a made row too.
+//! Dominant and recessive rows count half of `min(d, 2 - d)` of the `d` copies beside half of the
+//! copies themselves ([`Factor::Unlike`]). The row that holds `min(d, 2 - d)` is a made one too.
 
 use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
@@ -117,7 +117,7 @@ impl Found {
         if let Some(unmatched) = &mut self.unmatched {
             unmatched.lie_in_blocks(lies);
         }
-        weights.iter().filter(|weight| weight.factor == Factor::Copies && lies(weight.key())).count() as u64
+        weights.iter().filter(|weight| weight.of_row() && lies(weight.key())).count() as u64
     }
 }
 
@@ -260,7 +260,7 @@ impl<'w> Join<'w> {
         let mut seen = None;
         let mut leave_out = |unmatched: &mut Option<UnmatchedRows>, weight: &Weight, why: Unmatched| {
             if let Some(unmatched) = unmatched
-                && weight.factor == Factor::Copies
+                && weight.of_row()
             {
                 let seen = *seen.get_or_insert_with(|| {
                     unmatched.add_seen(alleles_seen(written.iter().map(|&(_, first, second)| (first, second))))
@@ -288,12 +288,11 @@ impl<'w> Join<'w> {
                     decision
                 }
             };
-            let of_row = weight.factor == Factor::Copies;
-            if of_row && (decision == RowMatch::Several || names_no_single_other_allele(other)) {
+            if weight.of_row() && (decision == RowMatch::Several || names_no_single_other_allele(other)) {
                 found.effect_only.record(decision, weight.key());
             }
             if let RowMatch::Scores(allele) = decision {
-                if of_row {
+                if weight.of_row() {
                     counts.rows[weight.column as usize].add(weight.value());
                 }
                 named.push((allele, weight));
@@ -319,8 +318,8 @@ impl<'w> Join<'w> {
         let block = self.blocks.map(|blocks| 1 + blocks.assign(weights[0].key()));
         let columns = |score: u32| [Some(0), block].into_iter().flatten().map(move |place| score * per_score + place);
         // The made rows of this site: whether each reads the whole site or one variant's rows, the
-        // variant whose ALT it counts, or the REF, and what it gives of the copies.
-        let mut made: Vec<((bool, Option<usize>, Factor), usize)> = Vec::new();
+        // variant whose ALT it counts, or the REF, and whether it gives the unlike copies.
+        let mut made: Vec<((bool, Option<usize>, bool), usize)> = Vec::new();
         named.sort_by_key(|(allele, weight)| (allele.variant(), weight.column));
         for of_variant in named.chunk_by(|a, b| a.0.variant() == b.0.variant()) {
             let variant = of_variant[0].0.variant();
@@ -331,7 +330,7 @@ impl<'w> Join<'w> {
                 }
                 if found.unmatched.is_some() && group.len() > 1 {
                     let mut by_text: Vec<&Weight> =
-                        group.iter().map(|&(_, weight)| weight).filter(|weight| weight.factor == Factor::Copies).collect();
+                        group.iter().map(|&(_, weight)| weight).filter(|weight| weight.of_row()).collect();
                     by_text.sort_by_key(|weight| &pairs[weight.pair as usize]);
                     for weight in by_text.into_iter().skip(1) {
                         leave_out(&mut found.unmatched, weight, Unmatched::SameVariant);
@@ -340,11 +339,12 @@ impl<'w> Join<'w> {
                 let whole_site = group.iter().any(|&(allele, _)| site.reads_whole_site(allele));
                 for (index, &(allele, weight)) in group.iter().enumerate() {
                     let of_reference = matches!(allele, SiteAllele::Reference(_));
+                    let unlike = weight.factor == Factor::Unlike;
                     let (row, first) = match measured[variant][..] {
-                        [Measure { row, first, .. }] if !whole_site && weight.factor == Factor::Copies => (row, first != of_reference),
+                        [Measure { row, first, .. }] if !whole_site && !unlike => (row, first != of_reference),
                         _ => {
                             let counted = (!(whole_site && of_reference)).then_some(variant);
-                            let key = (whole_site, counted, weight.factor);
+                            let key = (whole_site, counted, unlike);
                             let row = match made.iter().find(|(earlier, _)| *earlier == key) {
                                 Some(&(_, row)) => row,
                                 None => {
@@ -353,13 +353,13 @@ impl<'w> Join<'w> {
                                     } else {
                                         (vec![measured[variant].clone()], Some(0))
                                     };
-                                    let row = plan.make(Recipe { variants, counted, factor: weight.factor, position, scored: Vec::new() });
+                                    let row = plan.make(Recipe { variants, counted, unlike, position, scored: Vec::new() });
                                     made.push((key, row));
                                     row
                                 }
                             };
                             // Alone, a made row counts the ALT, and its unlike copies are the REF's too.
-                            (row, !whole_site && of_reference && weight.factor == Factor::Copies)
+                            (row, !whole_site && of_reference && !unlike)
                         }
                     };
                     let (digits, exponent) = weight.per_copy();
@@ -374,7 +374,7 @@ impl<'w> Join<'w> {
                 }
                 // A person's missing call is told once a variant: by the REF's row, which misses the
                 // same people as the variant's waiting row.
-                let told = (whole_site, (!whole_site).then_some(variant), Factor::Copies);
+                let told = (whole_site, (!whole_site).then_some(variant), false);
                 if let Some((_, row)) = made.iter().find(|(key, _)| *key == told) {
                     plan.recipes[row - plan.rows].scores(text(variant));
                 }
@@ -426,8 +426,8 @@ struct Recipe {
     variants: Vec<Vec<Measure>>,
     /// The variant whose ALT the row counts, or `None` for the REF.
     counted: Option<usize>,
-    /// What the row gives of those copies.
-    factor: Factor,
+    /// Whether the row gives `min(d, 2 - d)` of those `d` copies.
+    unlike: bool,
     position: u32,
     /// The variants that a missing call here takes from a score, as text, for the warning.
     scored: Vec<String>,
@@ -473,7 +473,7 @@ impl Recipe {
             }
         }
         let (low, high) = if self.counted.is_some() { counted } else { (LOW & !(one | two), LOW & !two) };
-        let (low, high) = if self.factor == Factor::Unlike { (0, high & !low) } else { (low, high) };
+        let (low, high) = if self.unlike { (0, high & !low) } else { (low, high) };
         let conflict = disagree | beyond & !uncalled;
         let missing = uncalled | conflict;
         (low & !missing | missing | (high & !missing) << 1, conflict)
@@ -522,7 +522,7 @@ impl Recipe {
             }
         }
         let copies = counted.unwrap_or((i64::from(two) - total).max(0) as i32);
-        (if self.factor == Factor::Unlike { copies.min(two - copies) } else { copies }, false)
+        (if self.unlike { copies.min(two - copies) } else { copies }, false)
     }
 }
 
@@ -770,8 +770,8 @@ mod tests {
                     for (&(_, effect, _, column, value), weight) in rows.iter().zip(&weights) {
                         let allele = BASES.iter().position(|&base| base == effect).expect("a base");
                         let copies = copies(allele).nth(person).expect("a person");
-                        let dose = if weight.factor == Factor::Unlike { copies.min(2 - copies) } else { copies };
-                        sums[column as usize].0 += value * f64::from(dose);
+                        let dose = f64::from(copies);
+                        sums[column as usize].0 += value * if weight.of_row() { dose } else { dose.min(2.0 - dose) / 2.0 };
                     }
                     sums
                 })

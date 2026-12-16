@@ -6,6 +6,7 @@ use crate::calls::written::{bcf_bytes, cohort_files, write_vcf_and_bcf};
 use crate::filters::FailedFilters;
 use crate::reader::bgzf::{EOF_BLOCK, TRAILER_LEN, compress};
 use crate::score::types::ScoreFiles;
+use crate::score::unmatched::{Coverage, Rows};
 use std::path::{Path, PathBuf};
 
 /// The VCF of `records`, each written `chromosome position REF ALT FORMAT` and the calls of P1, P2 and
@@ -564,6 +565,24 @@ fn a_directory_of_parts_scores_as_one_file() {
     std::fs::write(&last, format!("{renamed}{}", &text[second..])).unwrap();
     let refused = scores_of(&parts, &table).err().expect("other people");
     assert!(refused.contains("does not list the samples"), "{refused}");
+}
+
+/// The account of matched rows takes a row's weight as its file gives it, also of a recessive row on
+/// MT, which adds nothing to anybody.
+#[test]
+fn a_row_has_its_whole_weight_in_the_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cohort, table) = (dir.path().join("cohort.vcf"), dir.path().join("scores.txt"));
+    std::fs::write(&cohort, vcf(&["1 100 C T GT 0/1", "MT 100 C T GT 1"])).unwrap();
+    let columns = "effect_allele\tother_allele\teffect_weight\tchr_name\tchr_position\tis_dominant\tis_recessive";
+    let rows = "T\tC\t2\t1\t100\tTRUE\tFALSE\nT\tC\t4\tMT\t100\tFALSE\tTRUE\n\
+                T\tC\t3\t1\t200\tFALSE\tFALSE\nT\tC\t8\tY\t100\tFALSE\tTRUE\n";
+    std::fs::write(&table, format!("#pgs_id=P\n{columns}\n{rows}")).unwrap();
+    let mut source = VariantCalls::open(&cohort).unwrap();
+    let scored = score(&mut source, &ScoreFiles::new(&[table]), &Options::default()).unwrap();
+    assert_eq!(numbers(&scored), (vec![2], vec![0], vec![2.0]));
+    let rows = |count, weight| vec![Rows { count, weight }];
+    assert_eq!(scored.coverage, Coverage { all: rows(4, 17.0), matched: rows(2, 6.0) });
 }
 
 /// Of `d` copies, `min(d, 1)` and `max(d - 1, 0)`, as plink2 counts them with `dominant` and
