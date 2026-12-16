@@ -1033,10 +1033,11 @@ mod tests {
     }
 
     fn compile(dir: &Path, scores: &[PathBuf]) -> PreparationResult {
+        let score_files = crate::score::types::ScoreFiles::new(scores);
         super::super::prepare_for_computation_with_retry(
             &[dir.join("panel")],
-            &crate::score::weights::Weights::read(&crate::score::types::ScoreFiles::new(scores), false).unwrap(),
-            None,
+            &crate::score::weights::Weights::read(&score_files, false).unwrap(),
+            &score_files,
             None,
             None,
             None,

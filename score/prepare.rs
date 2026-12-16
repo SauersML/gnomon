@@ -18,11 +18,12 @@ use crate::score::types::{
 };
 use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
 use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
-use crate::score::weights::{self, Weights};
+use crate::score::weights::{self, Weight, Weights};
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs::File;
@@ -70,41 +71,37 @@ struct KeyedBimRecord {
     reference_declared: bool,
 }
 
-/// One weight of a score row.
-#[derive(Debug, Clone)]
-struct KeyedScoreRecord {
-    key: VariantKey,
-    effect_allele: Allele,
-    other_allele: Allele,
+/// One weight of a score row, with its row's alleles as they are written.
+#[derive(Debug, Clone, Copy)]
+struct ScoreRecord<'a> {
+    effect_allele: &'a str,
+    other_allele: &'a str,
     score_column_index: ScoreColumnIndex,
     weight: f64,
 }
 
-impl KeyedScoreRecord {
-    /// The record's effect and other allele, as its row writes them.
-    fn alleles(&self) -> (&str, &str) {
-        (self.effect_allele.as_str(), self.other_allele.as_str())
-    }
+/// Weights by position, and the allele pairs they name.
+#[derive(Clone, Copy)]
+struct Scores<'a> {
+    weights: &'a [Weight],
+    pairs: &'a [(Box<str>, Box<str>)],
 }
 
-/// Every weight of the score files, in their order.
-fn score_records(weights: &Weights) -> Vec<KeyedScoreRecord> {
-    let pairs: Vec<(Allele, Allele)> =
-        weights.pairs().iter().map(|(effect, other)| (Allele::new(effect), Allele::new(other))).collect();
-    weights
-        .weights
-        .par_iter()
-        .map(|weight| {
-            let (effect_allele, other_allele) = pairs[weight.pair as usize].clone();
-            KeyedScoreRecord {
-                key: weight.key,
-                effect_allele,
-                other_allele,
-                score_column_index: ScoreColumnIndex(weight.column as usize),
-                weight: weight.value,
-            }
-        })
-        .collect()
+impl<'a> Scores<'a> {
+    fn record(self, weight: &Weight) -> ScoreRecord<'a> {
+        let (effect, other) = &self.pairs[weight.pair as usize];
+        ScoreRecord {
+            effect_allele: effect,
+            other_allele: other,
+            score_column_index: ScoreColumnIndex(weight.column as usize),
+            weight: weight.value,
+        }
+    }
+
+    /// The weights in `range`.
+    fn slice(self, range: Range<usize>) -> Self {
+        Self { weights: &self.weights[range], ..self }
+    }
 }
 
 /// Most genome rows contain one of a handful of literal alleles. Borrow those
@@ -457,19 +454,15 @@ impl<'a> JoinOutputs<'a> {
         self.report = Some(UnmatchedRows::new());
     }
 
-    /// Records each weight of `records`, at positions no `.bim` row holds, as unscored.
-    fn report_absent(&mut self, records: &[KeyedScoreRecord]) {
+    /// Records each weight of `scores`, at positions no `.bim` row holds, as unscored.
+    fn report_absent(&mut self, scores: Scores) {
         let Some(report) = self.report.as_mut() else {
             return;
         };
-        for record in records {
-            report.add(
-                record.score_column_index.0,
-                record.key,
-                (record.effect_allele.as_str(), record.other_allele.as_str()),
-                Unmatched::NoVariant,
-                0,
-            );
+        for weight in scores.weights {
+            let record = scores.record(weight);
+            let alleles = (record.effect_allele, record.other_allele);
+            report.add(record.score_column_index.0, weight.key, alleles, Unmatched::NoVariant, 0);
         }
     }
 
@@ -477,7 +470,7 @@ impl<'a> JoinOutputs<'a> {
     /// decides it over the `.bim` rows sharing its position `key` before any record is resolved:
     /// a record the site does not score, and one naming a variant another record of its score
     /// names, after the first of them by allele text.
-    fn report_locus(&mut self, key: VariantKey, bim_group: &[KeyedBimRecord], score_group: &[KeyedScoreRecord]) {
+    fn report_locus(&mut self, key: VariantKey, bim_group: &[KeyedBimRecord], score_group: &[ScoreRecord]) {
         let Some(report) = self.report.as_mut() else {
             return;
         };
@@ -490,7 +483,7 @@ impl<'a> JoinOutputs<'a> {
         };
         let mut named = Vec::new();
         for (index, record) in score_group.iter().enumerate() {
-            let (effect, other) = record.alleles();
+            let (effect, other) = (record.effect_allele, record.other_allele);
             let decision = site.match_row(effect, other);
             if let Some(reason) = Unmatched::of(decision, other) {
                 let seen = seen_at(report);
@@ -502,7 +495,8 @@ impl<'a> JoinOutputs<'a> {
         for index in same_variant(&mut named) {
             let record = &score_group[index];
             let seen = seen_at(report);
-            report.add(record.score_column_index.0, key, record.alleles(), Unmatched::SameVariant, seen);
+            let alleles = (record.effect_allele, record.other_allele);
+            report.add(record.score_column_index.0, key, alleles, Unmatched::SameVariant, seen);
         }
     }
 
@@ -520,7 +514,7 @@ impl<'a> JoinOutputs<'a> {
         &mut self,
         key: VariantKey,
         bim_group: &[KeyedBimRecord],
-        score_group: &[KeyedScoreRecord],
+        score_group: &[ScoreRecord],
     ) -> Result<(), PrepError> {
         let block = self.counts.block(key);
         // A single marker and a single weight need no temporary trees,
@@ -528,8 +522,8 @@ impl<'a> JoinOutputs<'a> {
         // exactly the same arithmetic and record order as grouped loci.
         if let ([bim], [score]) = (bim_group, score_group) {
             if let Some(effect_is_ref) = row_side(
-                score.effect_allele.as_str(),
-                score.other_allele.as_str(),
+                score.effect_allele,
+                score.other_allele,
                 bim.allele2.as_str(),
                 bim.allele1.as_str(),
             ) {
@@ -558,8 +552,8 @@ impl<'a> JoinOutputs<'a> {
             self.row_entries.clear();
             for score in score_group {
                 let Some(effect_is_ref) = row_side(
-                    score.effect_allele.as_str(),
-                    score.other_allele.as_str(),
+                    score.effect_allele,
+                    score.other_allele,
                     bim.allele2.as_str(),
                     bim.allele1.as_str(),
                 ) else {
@@ -600,9 +594,9 @@ impl<'a> JoinOutputs<'a> {
         let site = bim_site(bim_group);
         let chromosome = chromosome_label(key.0);
         // Every scored record with its site allele, in input order.
-        let mut scored: Vec<(SiteAllele, &KeyedScoreRecord)> = Vec::new();
+        let mut scored: Vec<(SiteAllele, &ScoreRecord)> = Vec::new();
         for score in score_group {
-            let (effect, other) = (score.effect_allele.as_str(), score.other_allele.as_str());
+            let (effect, other) = (score.effect_allele, score.other_allele);
             match site.match_row(effect, other) {
                 RowMatch::NoVariant => {}
                 RowMatch::Several(first, second) => {
@@ -720,12 +714,42 @@ fn skip_bim_row(error: PrepError, seen_invalid_chrs: &mut AHashSet<String>) -> R
     Ok(())
 }
 
-/// The merge-join over `.bim` rows streamed in key order. Unparsable rows are reported as
-/// the join meets them, and what it walks past is kept for the diagnostics of a
-/// join that matches nothing.
+/// The merge-join over `.bim` rows streamed in key order, one group of weights after another.
+/// Unparsable rows are reported as the join meets them, and what it walks past is kept for the
+/// diagnostics of a join that matches nothing.
 fn join_streams<B>(
     bim_iter: &mut std::iter::Peekable<B>,
-    scores: &[KeyedScoreRecord],
+    weights: &Weights,
+    score_files: &ScoreFiles,
+    outputs: &mut JoinOutputs,
+    diagnostics: &mut MergeDiagnosticInfo,
+    seen_invalid_bim_chrs: &mut AHashSet<String>,
+    effect_only_matches: &mut EffectOnlyMatches,
+) -> Result<(), PrepError>
+where
+    B: Iterator<Item = Result<KeyedBimRecord, PrepError>>,
+{
+    for group in &weights.groups {
+        let group = weights.group(score_files, group).map_err(PrepError::Parse)?;
+        let scores = Scores { weights: &group, pairs: weights.pairs() };
+        join_stream(bim_iter, scores, outputs, diagnostics, seen_invalid_bim_chrs, effect_only_matches)?;
+    }
+    for result in bim_iter {
+        match result {
+            Ok(record) => {
+                diagnostics.add_bim_key(record.key);
+                diagnostics.total_bim_variants_processed += 1;
+            }
+            Err(error) => skip_bim_row(error, seen_invalid_bim_chrs)?,
+        }
+    }
+    Ok(())
+}
+
+/// Joins `.bim` rows with `scores` until either ends.
+fn join_stream<B>(
+    bim_iter: &mut std::iter::Peekable<B>,
+    scores: Scores,
     outputs: &mut JoinOutputs,
     diagnostics: &mut MergeDiagnosticInfo,
     seen_invalid_bim_chrs: &mut AHashSet<String>,
@@ -736,7 +760,7 @@ where
 {
     let mut bim_group = Vec::new();
     let mut s = 0;
-    while let (Some(row), Some(score)) = (bim_iter.peek(), scores.get(s)) {
+    while let (Some(row), Some(score)) = (bim_iter.peek(), scores.weights.get(s)) {
         let Ok(key) = row.as_ref().map(|row| row.key) else {
             if let Some(Err(error)) = bim_iter.next() {
                 skip_bim_row(error, seen_invalid_bim_chrs)?;
@@ -752,7 +776,7 @@ where
             Ordering::Greater => {
                 diagnostics.add_score_key(score.key);
                 diagnostics.total_score_records_processed += 1;
-                outputs.report_absent(&scores[s..=s]);
+                outputs.report_absent(scores.slice(s..s + 1));
                 s += 1;
             }
             Ordering::Equal => {
@@ -764,24 +788,15 @@ where
                 {
                     bim_group.push(row);
                 }
-                let score_group = &scores[s..s + leading_count(&scores[s..], |record| record.key == key)];
-                s += score_group.len();
+                let count = leading_count(&scores.weights[s..], |weight| weight.key == key);
                 diagnostics.total_bim_variants_processed += bim_group.len() as u64;
-                diagnostics.total_score_records_processed += score_group.len() as u64;
-                join_locus(key, &bim_group, score_group, outputs, effect_only_matches)?;
+                diagnostics.total_score_records_processed += count as u64;
+                join_locus(key, &bim_group, scores.slice(s..s + count), outputs, effect_only_matches)?;
+                s += count;
             }
         }
     }
-    outputs.report_absent(&scores[s..]);
-    for result in bim_iter.by_ref() {
-        match result {
-            Ok(record) => {
-                diagnostics.add_bim_key(record.key);
-                diagnostics.total_bim_variants_processed += 1;
-            }
-            Err(error) => skip_bim_row(error, seen_invalid_bim_chrs)?,
-        }
-    }
+    outputs.report_absent(scores.slice(s..scores.weights.len()));
     Ok(())
 }
 
@@ -789,12 +804,21 @@ where
 fn join_locus(
     key: VariantKey,
     bim_group: &[KeyedBimRecord],
-    score_group: &[KeyedScoreRecord],
+    scores: Scores,
     outputs: &mut JoinOutputs,
     effect_only_matches: &mut EffectOnlyMatches,
 ) -> Result<(), PrepError> {
+    // Most positions have one weight, which needs no allocation.
+    let (one, several);
+    let score_group: &[ScoreRecord] = if let [weight] = scores.weights {
+        one = [scores.record(weight)];
+        &one
+    } else {
+        several = scores.weights.iter().map(|weight| scores.record(weight)).collect::<Vec<_>>();
+        &several
+    };
     outputs.report_locus(key, bim_group, score_group);
-    if !score_group.iter().any(|record| names_no_single_other_allele(record.other_allele.as_str())) {
+    if !score_group.iter().any(|record| names_no_single_other_allele(record.other_allele)) {
         return outputs.reconcile_locus(key, bim_group, score_group);
     }
     let mut resolved = score_group.to_vec();
@@ -812,7 +836,7 @@ fn join_locus(
 /// a time, from where the score records stopped, joins what the rows end to end join.
 fn join_sorted_slices(
     bim: &[&[KeyedBimRecord]],
-    scores: &[KeyedScoreRecord],
+    scores: Scores,
     outputs: &mut JoinOutputs,
     effect_only_matches: &mut EffectOnlyMatches,
 ) -> Result<(), PrepError> {
@@ -840,7 +864,7 @@ fn join_sorted_slices(
         group.extend_from_slice(end);
     }
     s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches)?;
-    outputs.report_absent(&scores[s..]);
+    outputs.report_absent(scores.slice(s..scores.weights.len()));
     Ok(())
 }
 
@@ -848,25 +872,26 @@ fn join_sorted_slices(
 /// where the score records stop.
 fn join_sorted_rows(
     bim: &[KeyedBimRecord],
-    scores: &[KeyedScoreRecord],
+    scores: Scores,
     mut s: usize,
     outputs: &mut JoinOutputs,
     effect_only_matches: &mut EffectOnlyMatches,
 ) -> Result<usize, PrepError> {
+    let weights = scores.weights;
     let mut b = 0;
-    while b < bim.len() && s < scores.len() {
-        let (bim_key, score_key) = (bim[b].key, scores[s].key);
+    while b < bim.len() && s < weights.len() {
+        let (bim_key, score_key) = (bim[b].key, weights[s].key);
         match bim_key.cmp(&score_key) {
             Ordering::Less => b += leading_count(&bim[b..], |row| row.key < score_key),
             Ordering::Greater => {
-                let absent = leading_count(&scores[s..], |record| record.key < bim_key);
-                outputs.report_absent(&scores[s..s + absent]);
+                let absent = leading_count(&weights[s..], |weight| weight.key < bim_key);
+                outputs.report_absent(scores.slice(s..s + absent));
                 s += absent;
             }
             Ordering::Equal => {
                 let bim_end = b + leading_count(&bim[b..], |row| row.key == bim_key);
-                let score_end = s + leading_count(&scores[s..], |record| record.key == bim_key);
-                join_locus(bim_key, &bim[b..bim_end], &scores[s..score_end], outputs, effect_only_matches)?;
+                let score_end = s + leading_count(&weights[s..], |weight| weight.key == bim_key);
+                join_locus(bim_key, &bim[b..bim_end], scores.slice(s..score_end), outputs, effect_only_matches)?;
                 (b, s) = (bim_end, score_end);
             }
         }
@@ -877,27 +902,27 @@ fn join_sorted_rows(
 /// A record that names no single other allele becomes the pair of the one allele of its site
 /// that its effect allele names, or is counted and dropped. Records naming their other allele go
 /// on unchanged.
-fn resolve_effect_only_records(
+fn resolve_effect_only_records<'a>(
     key: VariantKey,
-    bim_group: &[KeyedBimRecord],
-    score_group: &mut Vec<KeyedScoreRecord>,
+    bim_group: &'a [KeyedBimRecord],
+    score_group: &mut Vec<ScoreRecord<'a>>,
     effect_only_matches: &mut EffectOnlyMatches,
 ) {
     let site = bim_site(bim_group);
     score_group.retain_mut(|record| {
-        if !names_no_single_other_allele(record.other_allele.as_str()) {
+        if !names_no_single_other_allele(record.other_allele) {
             return true;
         }
-        let decision = site.match_row(record.effect_allele.as_str(), record.other_allele.as_str());
+        let decision = site.match_row(record.effect_allele, record.other_allele);
         effect_only_matches.record(decision, key);
         let RowMatch::Scores(allele) = decision else {
             return false;
         };
         let variant = site.variants()[allele.variant()];
-        record.other_allele = Allele::new(match allele {
+        record.other_allele = match allele {
             SiteAllele::Alternate(_) => variant.reference,
             SiteAllele::Reference(_) => variant.alternate,
-        });
+        };
         true
     });
 }
@@ -1163,7 +1188,7 @@ pub fn prepare_for_computation_with_blocks(
     // Each score's own column comes before those of its blocks.
     let report_matched = |counts: &[u32]| {
         let own = counts.iter().step_by(blocks.map_or(1, |partition| partition.columns_per_score()));
-        weights::report_matched(&weights.names, &weights.totals(), own);
+        weights::report_matched(&weights.names, &weights.totals, own);
     };
     // The plan cache only saves time. A plan that cannot be hashed, read, trusted or
     // held within this machine's memory budget is compiled again instead.
@@ -1207,8 +1232,8 @@ pub fn prepare_for_computation_with_blocks(
     let (mut prep, clean) = prepare_for_computation_with_retry(
         fileset_prefixes,
         &weights,
+        score_files,
         keep_file,
-        score_files.regions,
         blocks,
         blocks_max,
         BimRowOrder::Streamed,
@@ -1243,8 +1268,8 @@ pub fn prepare_for_computation_with_blocks(
 fn prepare_for_computation_with_retry(
     fileset_prefixes: &[PathBuf],
     weights: &Weights,
+    score_files: &ScoreFiles,
     keep_file: Option<&Path>,
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
     blocks: Option<&blocks::BlockPartition>,
     blocks_max: Option<usize>,
     bim_row_order: BimRowOrder,
@@ -1271,7 +1296,7 @@ fn prepare_for_computation_with_retry(
 
     let mut diagnostics = MergeDiagnosticInfo::default();
     let mut effect_only_matches = EffectOnlyMatches::default();
-    if let Some(regions) = score_regions {
+    if let Some(regions) = score_files.regions {
         diagnostics.record_region_filters(regions);
         diagnostics.region_filters_without_hits = weights.empty_regions.clone();
     }
@@ -1300,7 +1325,6 @@ fn prepare_for_computation_with_retry(
             }
         }
     };
-    let scores = score_records(weights);
 
     let rows_sorted_by_key = matches!(bim_rows, BimRows::Sorted(_));
 
@@ -1321,7 +1345,16 @@ fn prepare_for_computation_with_retry(
         {
             return Err(PrepError::OtherBuild(error));
         }
-        join_sorted_slices(&bim, &scores, &mut outputs, &mut effect_only_matches)?;
+        for group in &weights.groups {
+            let on_group = |run: &&'_ [KeyedBimRecord]| {
+                let start = run.partition_point(|row| row.key.0 < *group.start());
+                start..run.partition_point(|row| row.key.0 <= *group.end())
+            };
+            let bim: Vec<&[KeyedBimRecord]> = bim.iter().map(|run| &run[on_group(run)]).collect();
+            let group = weights.group(score_files, group).map_err(PrepError::Parse)?;
+            let scores = Scores { weights: &group, pairs: weights.pairs() };
+            join_sorted_slices(&bim, scores, &mut outputs, &mut effect_only_matches)?;
+        }
         if outputs.required_bim_indices.is_empty() {
             // Only a join that matched nothing reports what it walked past, so
             // walk the same rows the streaming way to describe them, counting
@@ -1338,7 +1371,8 @@ fn prepare_for_computation_with_retry(
                     .cloned()
                     .map(Ok::<_, PrepError>)
                     .peekable(),
-                &scores,
+                weights,
+                score_files,
                 &mut outputs,
                 &mut diagnostics,
                 &mut seen_invalid_bim_chrs,
@@ -1357,7 +1391,8 @@ fn prepare_for_computation_with_retry(
         let mut bim_iter = bim_rows.by_ref().map(|row| row.and_then(on_build)).peekable();
         join_streams(
             &mut bim_iter,
-            &scores,
+            weights,
+            score_files,
             &mut outputs,
             &mut diagnostics,
             &mut seen_invalid_bim_chrs,
@@ -1375,8 +1410,8 @@ fn prepare_for_computation_with_retry(
             return prepare_for_computation_with_retry(
                 fileset_prefixes,
                 weights,
+                score_files,
                 keep_file,
-                score_regions,
                 blocks,
                 blocks_max,
                 BimRowOrder::Sorted,
@@ -1431,7 +1466,7 @@ fn prepare_for_computation_with_retry(
     eprintln!("> Stage 4: Verifying data and building final matrices...");
 
     if required_bim_indices.is_empty() {
-        return Err(why_nothing_matched(&fileset_paths, &scores, diagnostics)?);
+        return Err(why_nothing_matched(&fileset_paths, weights, diagnostics)?);
     }
 
     let num_reconciled_variants = required_bim_indices.len();
@@ -2014,17 +2049,22 @@ mod tests {
             write_bim_fileset(&prefix, rows, 4);
             let weights = dir.path().join(format!("{name}.tsv"));
             std::fs::write(&weights, weights_text).unwrap();
-            let weights = Weights::read(&ScoreFiles::new(&[weights]), false).unwrap();
+            let score_files = [weights];
+            let score_files = ScoreFiles::new(&score_files);
+            let weights = Weights::read(&score_files, false).unwrap();
+            weights::MOST_WEIGHTS.set(Some(0));
+            let by_chromosome = Weights::read(&score_files, false).unwrap();
+            weights::MOST_WEIGHTS.set(None);
             // The retry entry point compiles without the plan cache. A block of about a
             // line parses every row on its own, so the slice join takes one run per row
             // and joins each split locus across the runs that hold it.
-            let describe = |forced: bool, block_bytes: usize| {
+            let describe = |weights: &Weights, forced: bool, block_bytes: usize| {
                 FORCE_STREAMING_JOIN.with(|force| force.set(forced));
                 parse::TEST_MIN_BLOCK_BYTES.with(|bytes| bytes.set(block_bytes));
                 let result = prepare_for_computation_with_retry(
                     std::slice::from_ref(&prefix),
-                    &weights,
-                    None,
+                    weights,
+                    &score_files,
                     None,
                     None,
                     None,
@@ -2038,9 +2078,12 @@ mod tests {
                     Err(error) => format!("error {error}"),
                 }
             };
-            let sliced = describe(false, parse::MIN_BLOCK_BYTES);
-            assert_eq!(sliced, describe(true, parse::MIN_BLOCK_BYTES), "{name}");
-            assert_eq!(sliced, describe(false, 1), "{name}: a block a line");
+            let sliced = describe(&weights, false, parse::MIN_BLOCK_BYTES);
+            assert_eq!(sliced, describe(&weights, true, parse::MIN_BLOCK_BYTES), "{name}");
+            // Weights read one chromosome at a time make the same plan either way.
+            assert_eq!(sliced, describe(&by_chromosome, false, parse::MIN_BLOCK_BYTES), "{name}");
+            assert_eq!(sliced, describe(&by_chromosome, true, parse::MIN_BLOCK_BYTES), "{name}");
+            assert_eq!(sliced, describe(&weights, false, 1), "{name}: a block a line");
             let expect_plan = matches!(
                 name,
                 "mixed" | "unsorted_bim" | "descending_scores" | "effect_only"
@@ -2598,10 +2641,12 @@ mod tests {
             "variant_id\teffect_allele\tother_allele\tM\n1:100\tA\tG\t0.25\n1:200\tT\tC\t4\n",
         )
         .unwrap();
+        let score_files = [first, second];
+        let score_files = ScoreFiles::new(&score_files);
         let (prep, clean) = prepare_for_computation_with_retry(
             &[prefix],
-            &[first, second],
-            None,
+            &Weights::read(&score_files, false).unwrap(),
+            &score_files,
             None,
             None,
             None,
@@ -2843,10 +2888,10 @@ fn parse_key(chr_str: &str, pos_str: &str) -> Result<(u8, u32), PrepError> {
 /// Why a run matched no variant, where the chromosomes of the two sides tell.
 fn why_nothing_matched(
     fileset_paths: &[FilesetPaths],
-    scores: &[KeyedScoreRecord],
+    weights: &Weights,
     diagnostics: MergeDiagnosticInfo,
 ) -> Result<PrepError, PrepError> {
-    let score_chromosomes: AHashSet<u8> = scores.iter().map(|record| record.key.0).collect();
+    let score_chromosomes: AHashSet<u8> = weights.chromosomes().collect();
     let mut bim_chromosomes: AHashSet<u8> = AHashSet::new();
     for row in BimIterator::new(fileset_paths)? {
         match row {

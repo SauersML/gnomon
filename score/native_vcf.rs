@@ -3019,25 +3019,28 @@ fn load_score_rules(
         ..Default::default()
     };
     let mut places_hint = 0usize;
-    for row in weights.weights.chunk_by(|a, b| (a.key, a.pair) == (b.key, b.pair)) {
-        let applications_start = rules.applications.len();
-        for weight in row {
-            let (digits, exponent) = shortest_decimal_hinted(weight.value, &mut places_hint);
-            rules.push_application(ScoreApplication {
-                score_index: weight.column as usize,
-                digits,
-                exponent,
-            });
+    for group in &weights.groups {
+        let group = weights.group(score_files, group)?;
+        for row in group.chunk_by(|a, b| (a.key, a.pair) == (b.key, b.pair)) {
+            let applications_start = rules.applications.len();
+            for weight in row {
+                let (digits, exponent) = shortest_decimal_hinted(weight.value, &mut places_hint);
+                rules.push_application(ScoreApplication {
+                    score_index: weight.column as usize,
+                    digits,
+                    exponent,
+                });
+            }
+            let (effect, other) = &weights.pairs()[row[0].pair as usize];
+            rules.push_row(row[0].key, effect, other, applications_start);
         }
-        let (effect, other) = &weights.pairs()[row[0].pair as usize];
-        rules.push_row(row[0].key, effect, other, applications_start);
     }
     for (weight, reason) in &weights.left_out {
         let (effect, other) = &weights.pairs()[weight.pair as usize];
         rules.push_drop(weight.key, (effect, other), weight.column as usize, *reason);
     }
     let rules = ScoreRules {
-        totals: weights.totals(),
+        totals: weights.totals,
         builds: weights.builds,
         joint_rows: weights.joint_rows,
         ..rules.finish()
