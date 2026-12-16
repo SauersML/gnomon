@@ -59,7 +59,11 @@ Optional arguments:
   well. Without it a fit uses chromosomes 1 to 22 only, also where `--list` names
   others, and says how many variants it left out. On X and Y people differ by sex,
   and on MT by maternal line, and those differences would take up components.
-  Projection has no such rule: it uses the variants its model holds.
+  Projection has no such rule: it uses the variants its model holds. Three of the
+  published models were fitted with variants on X, and a new fit on their sites leaves
+  those out: 22,699 of 583,240 in `hwe_1kg_hgdp_gsa_v2`, 21,522 of 570,709 in
+  `hwe_1kg_hgdp_gsa_v3` and 47,346 of 1,461,734 in `hwe_1kg_hgdp_gda_v1`.
+  `hwe_1kg_hgdp_intersection` has none.
 * `--keep <PATH>` – Restrict fitting to a sample subset. The file holds one
   individual ID (`IID`) per line, the same format `gnomon score --keep` takes;
   blank lines are ignored and an ID that is not in the dataset is an error, not
