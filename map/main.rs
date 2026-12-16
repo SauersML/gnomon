@@ -5,7 +5,7 @@ use super::fit::{
 };
 use super::io::{
     DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
-    SampleRecord, SelectionPlan, fit_artifact_path, save_fit_scores, save_fit_scores_at,
+    SampleRecord, SelectionPlan, save_fit_scores, save_fit_scores_at,
     save_fit_summary, save_fit_summary_at, save_hwe_model, save_hwe_model_at,
     save_sample_manifest, save_sample_manifest_at,
 };
@@ -17,6 +17,7 @@ use super::project_command::{ProjectRequest, run_project};
 use super::variant_filter::{VariantFilter, VariantKey, VariantListError};
 use crate::adapt_plink2::GenomeBuild;
 use crate::keep::kept_people;
+use crate::output::prefixed_path;
 use rayon::prelude::*;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -138,8 +139,9 @@ impl From<BuiltinModelError> for MapDriverError {
     }
 }
 
-/// Execute the provided [`MapCommand`].
-pub fn run(command: MapCommand) -> Result<(), MapDriverError> {
+/// Execute the provided [`MapCommand`], and return the path of the model it fitted
+/// or of the scores it projected.
+pub fn run(command: MapCommand) -> Result<PathBuf, MapDriverError> {
     crate::files::forget_remote_text();
     match command {
         MapCommand::Fit {
@@ -196,7 +198,7 @@ pub fn run(command: MapCommand) -> Result<(), MapDriverError> {
                 }
             }
         }
-        MapCommand::Project(request) => run_project(&request).map(|_| ()),
+        MapCommand::Project(request) => run_project(&request).map(|outputs| outputs.scores),
     }
 }
 
@@ -216,7 +218,7 @@ struct FitRequest<'a> {
     ld: Option<LdWindow>,
 }
 
-fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
+fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
     let FitRequest {
         genotype_path,
         genome_build,
@@ -247,18 +249,18 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
             "--mind must be a finite value between 0 and 1".into(),
         ));
     }
-    println!("=== HWE PCA model fitting ===");
-    println!("Input genotype location: {}", genotype_path.display());
+    eprintln!("=== HWE PCA model fitting ===");
+    eprintln!("Input genotype location: {}", genotype_path.display());
 
     let dataset = open_dataset(genotype_path, genome_build)?;
     // Refuse before any pass over the genotypes when the model could not be saved,
     // typically a default location beside read-only inputs.
     let model_destination = output_prefix.map_or_else(
         || dataset.output_path("hwe.json"),
-        |prefix| fit_artifact_path(prefix, "hwe.json"),
+        |prefix| prefixed_path(prefix, "hwe.json"),
     );
     crate::output::ensure_output_writable(&model_destination).map_err(MapDriverError::Io)?;
-    println!(
+    eprintln!(
         "Resolved genotype data file: {}",
         dataset.data_path().display()
     );
@@ -267,7 +269,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         Some(count) if count > 0 => count.to_string(),
         _ => String::from("unknown"),
     };
-    println!(
+    eprintln!(
         "Dataset dimensions: {} samples × {} variants",
         dataset.n_samples(),
         variant_display
@@ -281,7 +283,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         || "no CPU quota".to_string(),
         |cpus| format!("quota {cpus} CPUs"),
     );
-    println!(
+    eprintln!(
         "Fit worker threads: {} ({affinity}, {quota}, NUMA nodes {:?})",
         rayon::current_num_threads(),
         limits.numa_nodes
@@ -295,7 +297,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         Some(keep_path) => {
             let iids = dataset.samples().iter().map(|sample| sample.individual_id.as_str());
             let indices = kept_people(Some(keep_path), iids).map_err(MapDriverError::InvalidState)?;
-            println!(
+            eprintln!(
                 "Sample keep list {}: retaining {} of {} samples for the fit.",
                 keep_path.display(),
                 indices.len(),
@@ -305,35 +307,35 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         }
         None => None,
     };
-    println!("Requested principal components: {components}");
+    eprintln!("Requested principal components: {components}");
     match &ld {
         Some(LdWindow::Sites(window)) => {
-            println!("LD flattening enabled via --ld flag (sites window={window}).");
+            eprintln!("LD flattening enabled via --ld flag (sites window={window}).");
         }
         Some(LdWindow::BasePairs(bp)) => {
-            println!("LD flattening enabled via --ld flag (bp window={bp}).");
+            eprintln!("LD flattening enabled via --ld flag (bp window={bp}).");
         }
-        None => println!("LD flattening disabled (default)."),
+        None => eprintln!("LD flattening disabled (default)."),
     }
     match maf {
         Some(min_maf) => {
-            println!(
+            eprintln!(
                 "MAF filtering enabled: retaining variants with MAF >= {min_maf:.6} during the PCA stream."
             )
         }
-        None => println!("MAF filtering disabled (default)."),
+        None => eprintln!("MAF filtering disabled (default)."),
     }
     match geno {
-        Some(max_missing_rate) => println!(
+        Some(max_missing_rate) => eprintln!(
             "Call-rate filtering enabled: retaining variants with missing-call rate <= {max_missing_rate:.6} during the PCA stream."
         ),
-        None => println!("Call-rate filtering disabled (default)."),
+        None => eprintln!("Call-rate filtering disabled (default)."),
     }
     match mind {
-        Some(max_missing_rate) => println!(
+        Some(max_missing_rate) => eprintln!(
             "Sample call-rate filtering enabled: retaining samples with missing-call rate <= {max_missing_rate:.6}."
         ),
-        None => println!("Sample call-rate filtering disabled (default)."),
+        None => eprintln!("Sample call-rate filtering disabled (default)."),
     }
 
     let mut variant_keys: Option<Arc<Vec<VariantKey>>> = None;
@@ -362,7 +364,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
 
                 let matched = selection.matched_unique();
                 let missing = selection.requested_unique.saturating_sub(matched);
-                println!(
+                eprintln!(
                     "Variant list matched {matched} of {} requested variants{}",
                     selection.requested_unique,
                     if missing > 0 {
@@ -380,7 +382,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
             }
             GenotypeDataset::Variants(_) => {
                 let requested = filter.requested_unique();
-                println!(
+                eprintln!(
                     "Variant list contains {requested} unique variants; streaming match will be reported during fit",
                 );
                 // Each requested key is emitted at most once (the streaming
@@ -445,7 +447,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         }
         keep_indices =
             compose_sample_selection(keep_indices.take(), &scan.retained, dataset.n_samples())?;
-        println!(
+        eprintln!(
             "Sample missingness QC retained {} of {before} samples across {} selected variants.",
             scan.retained.len(),
             scan.variants
@@ -507,7 +509,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         let post_filter_keys = retain_variant_keys_by_logical_indices(pre_filter_keys, &retained)?;
         selection_plan = retain_selection_plan_by_logical_indices(selection_plan, &retained)?;
         variant_keys = Some(Arc::new(post_filter_keys));
-        println!(
+        eprintln!(
             "Variant QC retained {} variants in the indexed PCA stream.",
             retained.len()
         );
@@ -525,12 +527,12 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         ..FitOptions::default()
     };
     if allow_unconverged {
-        println!(
+        eprintln!(
             "Best-effort eigensolver output enabled; convergence diagnostics remain attached to the model."
         );
     }
     if let Some(window_spec) = ld.clone() {
-        println!("Computing LD normalization weights (local best-diagonal).");
+        eprintln!("Computing LD normalization weights (local best-diagonal).");
         let mut ld_config = LdConfig {
             window: Some(window_spec.clone()),
             ridge: None,
@@ -622,7 +624,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         if outcome.requested_unique > 0 {
             let matched = outcome.matched_keys.len();
             let missing = outcome.missing_keys.len();
-            println!(
+            eprintln!(
                 "Variant list matched {matched} of {} requested variants{}",
                 outcome.requested_unique,
                 if missing > 0 {
@@ -649,7 +651,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
     }
 
     if variant_keys.is_none() {
-        println!("Extracting variant keys from dataset to ensure model portability...");
+        eprintln!("Extracting variant keys from dataset to ensure model portability...");
         let keys = dataset.variant_keys_for_plan(&selection_plan)?;
         variant_keys = Some(Arc::new(keys));
     }
@@ -658,7 +660,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         let mut keys = Arc::try_unwrap(keys_arc).unwrap_or_else(|arc| (*arc).clone());
         if let Some(retained) = retained_indices.as_deref() {
             keys = retain_variant_keys_by_logical_indices(keys, retained)?;
-            println!(
+            eprintln!(
                 "Variant QC retained {} variants in the PCA stream.",
                 retained.len()
             );
@@ -668,7 +670,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
 
     if let Some(ld) = model.ld() {
         if let Some(bp) = ld.bp_window {
-            println!(
+            eprintln!(
                 "LD weighting summary: {} variants, sites_window={} bp_window_total_bp={} ridge={:.3e}",
                 ld.weights.len(),
                 ld.window,
@@ -676,7 +678,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
                 ld.ridge
             );
         } else {
-            println!(
+            eprintln!(
                 "LD weighting summary: {} variants, window={} ridge={:.3e}",
                 ld.weights.len(),
                 ld.window,
@@ -687,18 +689,18 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
 
     let retained = model.components();
     if retained == components {
-        println!(
+        eprintln!(
             "Retained {retained} principal components across {} samples ({} variants)",
             model.n_samples(),
             model.n_variants()
         );
     } else {
-        println!(
+        eprintln!(
             "Retained {retained} principal components (requested {components}) across {} samples ({} variants)",
             model.n_samples(),
             model.n_variants()
         );
-        println!("Note: dataset provides only {retained} positive principal components.");
+        eprintln!("Note: dataset provides only {retained} positive principal components.");
     }
 
     if model.n_samples() != fit_n_samples {
@@ -710,15 +712,15 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
 
     let (model_path, manifest_path, summary_path, scores_path, scores_metadata_path) =
         if let Some(prefix) = output_prefix {
-            let model_path = save_hwe_model_at(&fit_artifact_path(prefix, "hwe.json"), &model)?;
+            let model_path = save_hwe_model_at(&prefixed_path(prefix, "hwe.json"), &model)?;
             let manifest_path = save_sample_manifest_at(
-                &fit_artifact_path(prefix, "samples.tsv"),
+                &prefixed_path(prefix, "samples.tsv"),
                 retained_samples,
             )?;
             let summary_path =
-                save_fit_summary_at(&fit_artifact_path(prefix, "hwe_summary.tsv"), &model)?;
+                save_fit_summary_at(&prefixed_path(prefix, "hwe_summary.tsv"), &model)?;
             let (scores_path, metadata_path) = save_fit_scores_at(
-                &fit_artifact_path(prefix, "hwe_scores.bin"),
+                &prefixed_path(prefix, "hwe_scores.bin"),
                 &model,
                 retained_samples,
             )?;
@@ -743,14 +745,14 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
             )
         };
 
-    println!("Generated output artifacts:");
-    println!("  • Model JSON      : {}", model_path.display());
-    println!("  • Sample manifest : {}", manifest_path.display());
-    println!("  • Fit summary     : {}", summary_path.display());
-    println!("  • Sample scores   : {}", scores_path.display());
-    println!("  • Score metadata  : {}", scores_metadata_path.display());
+    eprintln!("Generated output artifacts:");
+    eprintln!("  • Model JSON      : {}", model_path.display());
+    eprintln!("  • Sample manifest : {}", manifest_path.display());
+    eprintln!("  • Fit summary     : {}", summary_path.display());
+    eprintln!("  • Sample scores   : {}", scores_path.display());
+    eprintln!("  • Score metadata  : {}", scores_metadata_path.display());
 
-    Ok(())
+    Ok(model_path)
 }
 
 /// The `--markers` budget `--ld` falls back to when none is given. LD weighting
@@ -777,7 +779,7 @@ fn effective_marker_budget(
         return markers;
     }
     if indexed {
-        println!(
+        eprintln!(
             "LD safety budget: using {LD_DEFAULT_MARKER_BUDGET} evenly spaced markers; pass --markers explicitly to override."
         );
         return Some(LD_DEFAULT_MARKER_BUDGET);
@@ -789,7 +791,7 @@ fn effective_marker_budget(
         ),
         _ => "the fit keeps every variant it streams".to_string(),
     };
-    println!(
+    eprintln!(
         "LD safety budget not applied: a streamed VCF/BCF cannot be thinned before it is read, so {bound}. Pass a shorter --list to fit on fewer markers."
     );
     None
@@ -813,9 +815,9 @@ fn stride_indices(available: usize, budget: usize) -> Vec<usize> {
 ///
 /// Two interactions are worth stating. With `--list`, thinning applies to the
 /// already-selected set, so the budget is honoured rather than fought over. With
-/// `--ld --sites_window`, thinned variants are no longer genomic neighbours, so
+/// `--ld --sites-window`, thinned variants are no longer genomic neighbours, so
 /// a window counted in *sites* spans a far larger stretch of sequence than it
-/// appears to; `--bp_window` keeps its meaning and is the right pairing.
+/// appears to; `--bp-window` keeps its meaning and is the right pairing.
 fn thin_selection_plan(
     dataset: &GenotypeDataset,
     plan: SelectionPlan,
@@ -843,19 +845,19 @@ fn thin_selection_plan(
         SelectionPlan::All => {
             let available = dataset.n_variants();
             if available == 0 || available <= budget {
-                println!(
+                eprintln!(
                     "Marker budget {budget} is at or above the {available} available variants; using all of them."
                 );
                 return Ok(SelectionPlan::All);
             }
-            println!("Marker budget: fitting on {budget} of {available} variants.");
+            eprintln!("Marker budget: fitting on {budget} of {available} variants.");
             Ok(SelectionPlan::ByIndices(stride_indices(available, budget)))
         }
         SelectionPlan::ByIndices(indices) => {
             if indices.len() <= budget {
                 return Ok(SelectionPlan::ByIndices(indices));
             }
-            println!(
+            eprintln!(
                 "Marker budget: fitting on {budget} of {} selected variants.",
                 indices.len()
             );
@@ -869,7 +871,7 @@ fn thin_selection_plan(
             if selection.indices.len() <= budget {
                 return Ok(SelectionPlan::Ordered(selection));
             }
-            println!(
+            eprintln!(
                 "Marker budget: fitting on {budget} of {} matched variants.",
                 selection.indices.len()
             );
@@ -1292,7 +1294,7 @@ fn format_gib(bytes: u128) -> String {
 /// was written to serve. A user who is never told why a run takes longer will
 /// eventually go looking for the OOM instead.
 fn announce_streaming_fallback() {
-    println!(
+    eprintln!(
         "Streaming the VCF for every solver pass instead. Memory stays bounded, but the fit is slower: the solver takes several whole-genome passes and each one re-reads and re-decodes the input."
     );
 }
@@ -1483,12 +1485,12 @@ where
     S::Error: std::error::Error + Send + Sync + 'static,
 {
     if plan.attempt {
-        println!(
+        eprintln!(
             "Materializing retained VCF variants in RAM for single-pass fitting (budget {}).",
             format_gib(plan.budget_bytes)
         );
     } else if plan.scan_anyway {
-        println!(
+        eprintln!(
             "Scanning the VCF once for the variant keys its chromosome-safe LD windows need; genotypes are not held in RAM."
         );
     }
@@ -1538,7 +1540,7 @@ where
             keys,
             required_bytes,
         }) => {
-            println!(
+            eprintln!(
                 "Retained VCF genotypes would need {} in RAM ({n_samples} samples × {n_variants} variants × 8 B), above the {} materialization budget.",
                 format_gib(required_bytes),
                 format_gib(plan.budget_bytes)
@@ -1548,7 +1550,7 @@ where
         }
         None => {
             let bound = plan.variant_upper_bound.unwrap_or(0);
-            println!(
+            eprintln!(
                 "Retained VCF genotypes would need up to {} in RAM ({n_samples} samples × at most {bound} variants × 8 B), above the {} materialization budget.",
                 format_gib(materialized_matrix_bytes(n_samples, bound)),
                 format_gib(plan.budget_bytes)
@@ -2778,11 +2780,11 @@ mod ld_marker_budget_tests {
     use super::tests::project_request;
     use super::{
         LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, ProjectRequest,
-        effective_marker_budget, run, run_project,
+        effective_marker_budget, prefixed_path, run, run_project,
     };
     use crate::adapt_plink2::GenomeBuild;
     use crate::map::fit::{LdWindow, VariantBlockSource};
-    use crate::map::io::{GenotypeDataset, SelectionPlan, fit_artifact_path};
+    use crate::map::io::{GenotypeDataset, SelectionPlan};
     use crate::map::variant_filter::{VariantFilter, VariantKey};
     use std::fmt::Write as _;
     use std::fs;
@@ -2882,7 +2884,7 @@ mod ld_marker_budget_tests {
         prefix.with_extension("bed")
     }
 
-    /// Runs `gnomon fit --ld --bp_window <window_bp> --components 2` and returns the
+    /// Runs `gnomon fit --ld --bp-window <window_bp> --components 2` and returns the
     /// model path.
     fn ld_fit(
         genotype_path: PathBuf,
@@ -2909,7 +2911,7 @@ mod ld_marker_budget_tests {
             mind: None,
             ld: Some(LdWindow::BasePairs(window_bp)),
         })?;
-        Ok(fit_artifact_path(&prefix, "hwe.json"))
+        Ok(prefixed_path(&prefix, "hwe.json"))
     }
 
     /// Serves `object` at `/name`: HEAD, a whole-object GET, and a `Range: bytes=`
@@ -3084,8 +3086,8 @@ mod ld_marker_budget_tests {
             .expect("project");
             fs::read(scores).unwrap()
         };
-        let from_bed = project(&bed, "bed.projection_scores.bin");
-        let from_pgen = project(&pgen, "pgen.projection_scores.bin");
+        let from_bed = project(&bed, "from_bed");
+        let from_pgen = project(&pgen, "from_pgen");
         assert_eq!(from_pgen, from_bed);
     }
 
@@ -3107,7 +3109,7 @@ mod ld_marker_budget_tests {
     fn plain_fit(
         genotype_path: PathBuf,
         output_prefix: Option<PathBuf>,
-    ) -> Result<(), MapDriverError> {
+    ) -> Result<PathBuf, MapDriverError> {
         run(MapCommand::Fit {
             genotype_path,
             genome_build: None,

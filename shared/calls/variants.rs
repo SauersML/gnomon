@@ -1434,7 +1434,7 @@ impl VariantCalls {
     /// scores do. Every header is read now, so files of other people are refused before the first
     /// is read through, as are files of two genome builds, and the unit is one for all of them.
     pub fn open(path: &Path) -> Result<Self, PipelineError> {
-        let (first, others) = VariantFile::open_parts(path).map_err(|err| failed(path, err))?;
+        let (first, others) = VariantFile::open_parts(path).map_err(|err| PipelineError::Io(err.to_string()))?;
         let samples: Vec<Sample> = first
             .sample_names()
             .map(|name| Sample {
@@ -1536,7 +1536,7 @@ impl VariantCalls {
         let mut order = Order::default();
         let mut before = 0u64;
         for (path, kept) in &mut self.files {
-            let mut file = VariantFile::open(path).map_err(|err| failed(path, err))?;
+            let mut file = VariantFile::open(path).map_err(|err| PipelineError::Io(err.to_string()))?;
             check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
             match (pass.wanted, &*kept) {
                 (Some(wanted), Some(marks)) => file.read_only(marks.stretches(wanted, file.end())),

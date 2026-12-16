@@ -692,9 +692,9 @@ impl FitProgressObserver for CiFitProgress {
         // Emit initial log line
         let stage_name = ConsoleFitProgress::stage_message(stage);
         if total_variants > 0 {
-            println!("[PCA] {}... (0 / {} variants)", stage_name, total_variants);
+            eprintln!("[PCA] {}... (0 / {} variants)", stage_name, total_variants);
         } else {
-            println!("[PCA] {}...", stage_name);
+            eprintln!("[PCA] {}...", stage_name);
         }
     }
 
@@ -720,7 +720,7 @@ impl FitProgressObserver for CiFitProgress {
         if let Some(state) = inner.get_mut(&stage) {
             state.processed = processed_variants;
             if state.should_log() {
-                println!("{}", state.format_progress(stage));
+                eprintln!("{}", state.format_progress(stage));
                 state.mark_logged();
             }
         }
@@ -731,7 +731,7 @@ impl FitProgressObserver for CiFitProgress {
         if let Some(state) = inner.get_mut(&stage) {
             state.processed = state.processed.saturating_add(delta);
             if state.should_log() {
-                println!("{}", state.format_progress(stage));
+                eprintln!("{}", state.format_progress(stage));
                 state.mark_logged();
             }
         }
@@ -741,7 +741,7 @@ impl FitProgressObserver for CiFitProgress {
         let mut inner = self.inner.lock().unwrap();
         if let Some(state) = inner.get_mut(&stage) {
             state.begin_pass(pass, max_passes);
-            println!(
+            eprintln!(
                 "[PCA] {} • pass {pass}/{max_passes} • 0% (0 / {} variants)",
                 ConsoleFitProgress::stage_message(stage),
                 state.total.unwrap_or(0)
@@ -776,7 +776,7 @@ impl FitProgressObserver for CiFitProgress {
                     HumanBytes(processed_bytes),
                     HumanBytes(total)
                 );
-                println!("{}", msg);
+                eprintln!("{}", msg);
                 state.mark_logged();
             }
         }
@@ -785,7 +785,7 @@ impl FitProgressObserver for CiFitProgress {
     fn on_stage_finish(&self, stage: FitProgressStage) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(state) = inner.remove(&stage) {
-            println!("{}", state.format_complete(stage));
+            eprintln!("{}", state.format_complete(stage));
         }
     }
 }

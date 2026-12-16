@@ -69,8 +69,8 @@ read-only or shared directory. Concurrent runs on the same inputs are safe when 
 prefixes differ. DTC and `--panel` inputs are converted to PLINK into a
 `<stem>.<key>.gnomon_cache/` directory under `gnomon_score_cache/`.
 
-Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input,
-and so do the results. Each conversion is written to a private temporary directory and
+Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input.
+Each conversion is written to a private temporary directory and
 renamed into place as `g-<key>/` once complete. The key covers the source file's size
 and modification time and the `--build`, `--inferred-sex`, `--set-failed-calls-missing`,
 `--panel` and `--reference` in use, so a run never reads a partial conversion or one made
@@ -161,7 +161,9 @@ probability that a site is reported on the other strand. From 0.01, a call that 
 once complemented is complemented; above 0, an A/T or C/G homozygote is kept, complemented
 or left missing by the panel's allele frequency. `##pgsAbsentGenotypes=HomRef` says the
 input is a complete call set, so the panel sites it does not mention are homozygous
-reference.
+reference. Such a file, and a gVCF, cannot be moved to GRCh38 and placed on a panel in one
+run: the two builds have different bases at some of the sites it leaves out. The run stops
+and asks for `--build GRCh37`, with a panel and score files on GRCh37.
 
 #### Per-block partial scores
 

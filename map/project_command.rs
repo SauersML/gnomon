@@ -3,7 +3,7 @@
 
 use super::io::{
     GenotypeDataset, PlinkIoError, ProjectionOutputPaths, VariantIoError, VariantLines,
-    create_projection_matrix_sink_at, save_projection_output_manifest,
+    create_projection_matrix_sink, save_projection_output_manifest,
 };
 use super::main::MapDriverError;
 use super::matching::{
@@ -86,7 +86,7 @@ fn load_model(
 /// Projects everyone in a dataset, and returns the files written.
 pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, MapDriverError> {
     crate::files::forget_remote_text();
-    println!("=== Sample projection into PCA space ===");
+    eprintln!("=== Sample projection into PCA space ===");
     crate::parallel::init_global_thread_pool();
     let dataset = GenotypeDataset::open_to_project(&request.genotype_path, request.genome_build)?;
     if dataset.n_samples() == 0 {
@@ -102,7 +102,7 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
     if let Some(manifest) = &request.output_manifest {
         ensure_output_writable(manifest)?;
     }
-    println!(
+    eprintln!(
         "Genotypes: {} samples in {}",
         dataset.n_samples(),
         dataset.data_path().display()
@@ -110,24 +110,24 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
 
     let start = Instant::now();
     let model = load_model(&dataset, request.model.as_deref())?;
-    println!(
+    eprintln!(
         "Model: {} components, {} variants, {}",
         model.components(),
         model.n_variants(),
         model.genome_build().unwrap_or("genome build not recorded")
     );
-    println!("Model load time: {:.3}s", start.elapsed().as_secs_f64());
+    eprintln!("Model load time: {:.3}s", start.elapsed().as_secs_f64());
 
     let start = Instant::now();
     let mut genotypes = Genotypes::open(&dataset, &model, request.genome_build)?;
-    println!(
+    eprintln!(
         "Variant selection time: {:.3}s",
         start.elapsed().as_secs_f64()
     );
 
     let start = Instant::now();
     let (people, k) = (dataset.n_samples(), model.components());
-    let mut sink = create_projection_matrix_sink_at(&dataset, &scores_path, people, k, "scores")?;
+    let mut sink = create_projection_matrix_sink(&dataset, &scores_path, people, k, "scores")?;
     let mut quality = String::from("IID\tvariants_used\tmodel_variants\tnoise_factor\n");
     let mut constant = Vec::new();
     let mut undetermined = 0;
@@ -161,12 +161,12 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
             noise.push(factor);
         }
     }
-    println!(
+    eprintln!(
         "Projection compute time: {:.3}s",
         start.elapsed().as_secs_f64()
     );
     noise.sort_unstable_by(f64::total_cmp);
-    println!(
+    eprintln!(
         "Noise in the least certain coordinate, against a person with every model variant: {:.2} times at the median, {:.2} at most",
         noise[people / 2],
         noise[people - 1]
@@ -185,15 +185,15 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
         scores_metadata,
         quality: quality_path,
     };
-    println!("Scores: {}", outputs.scores.display());
-    println!("Scores metadata: {}", outputs.scores_metadata.display());
-    println!(
+    eprintln!("Scores: {}", outputs.scores.display());
+    eprintln!("Scores metadata: {}", outputs.scores_metadata.display());
+    eprintln!(
         "Calls and noise of each person: {}",
         outputs.quality.display()
     );
     if let Some(manifest) = &request.output_manifest {
         save_projection_output_manifest(manifest, &outputs)?;
-        println!("Output manifest: {}", manifest.display());
+        eprintln!("Output manifest: {}", manifest.display());
     }
     Ok(outputs)
 }
@@ -380,17 +380,17 @@ impl<'a> Genotypes<'a> {
                 "none of the model's {total} variants is in the genotypes; check that both are on the same genome build"
             )));
         }
-        println!(
+        eprintln!(
             "Model-key overlap: {} of {total} variants, {} with the alleles listed the other way round",
             census.variants, census.swapped
         );
         let conventions = self.conventions.unwrap_or(self.evidence.conventions());
         match conventions.strand {
             Strand::Same => {}
-            Strand::Other => println!(
+            Strand::Other => eprintln!(
                 "The genotypes read the other strand than the model, and are read accordingly"
             ),
-            Strand::Mixed => println!(
+            Strand::Mixed => eprintln!(
                 "The genotypes read some SNPs on the other strand than the model, so A/T and C/G SNPs, which do not show their strand, are left out"
             ),
         }
@@ -430,7 +430,7 @@ impl<'a> Genotypes<'a> {
             .filter(|row| visited.next_if_eq(row).is_none())
             .map(|row| (row, dosage))
             .collect();
-        println!(
+        eprintln!(
             "Taken as reference in everyone: {} variants the genotypes do not list",
             absent.len()
         );

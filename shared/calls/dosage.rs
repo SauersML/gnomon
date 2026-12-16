@@ -231,7 +231,7 @@ impl Rule {
             return Err(self.wrong_count("GP", values));
         }
         if known.clone().any(|value| pass([value].into_iter(), 1)) {
-            return Err("a GP value is more than 1, so GP does not hold probabilities: VCF 4.2 and older define it as phred-scaled; remove GP from the file to score its GT".to_string());
+            return Err("a GP value is more than 1, so GP does not hold probabilities: VCF 4.2 and older define it as phred-scaled; remove GP from the file to use its GT".to_string());
         }
         if values.contains(&None) {
             return Ok(Given::Nothing);

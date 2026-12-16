@@ -649,7 +649,7 @@ pub fn save_projection_output_manifest(
 
 /// Opens the matrix file at `output_path`, for its values to be filled in place. Its
 /// `.metadata.json` is written beside it when it is finished.
-pub fn create_projection_matrix_sink_at(
+pub fn create_projection_matrix_sink(
     dataset: &GenotypeDataset,
     output_path: &Path,
     rows: usize,
@@ -1303,15 +1303,6 @@ pub fn save_fit_summary_at(
 
     writer.flush()?;
     Ok(summary_path.to_path_buf())
-}
-
-/// Appends a fit-artifact suffix to a user-selected output prefix without
-/// interpreting dots in the prefix as a file extension.
-pub fn fit_artifact_path(prefix: &Path, suffix: &str) -> PathBuf {
-    let mut path = OsString::from(prefix.as_os_str());
-    path.push(".");
-    path.push(suffix);
-    PathBuf::from(path)
 }
 
 fn prepare_output_path(path: &Path) -> Result<(), io::Error> {
@@ -3134,14 +3125,6 @@ mod tests {
     use std::path::Path;
     use tempfile::tempdir;
 
-    #[test]
-    fn fit_artifacts_append_to_the_full_user_prefix() {
-        assert_eq!(
-            fit_artifact_path(Path::new("results/pop.eur"), "hwe_scores.bin"),
-            PathBuf::from("results/pop.eur.hwe_scores.bin")
-        );
-    }
-
     fn pack_plink_codes(codes: &[u8]) -> Vec<u8> {
         codes
             .chunks(4)
@@ -3887,15 +3870,9 @@ mod tests {
         fs::write(dir.path().join("input.bed"), [0x6c, 0x1b, 0x01, 0x00]).unwrap();
         let dataset = GenotypeDataset::open(dir.path().join("input.bed"), None).unwrap();
 
+        let output = dataset.output_path("projection_scores.bin");
         let mut sink =
-            create_projection_matrix_sink_at(
-                &dataset,
-                &dataset.output_path("projection_scores.bin"),
-                2,
-                3,
-                "scores",
-            )
-            .expect("create sink");
+            create_projection_matrix_sink(&dataset, &output, 2, 3, "scores").expect("create sink");
         {
             let mut matrix = sink.as_mat_mut().expect("matrix view");
             matrix[(0, 0)] = 1.25;

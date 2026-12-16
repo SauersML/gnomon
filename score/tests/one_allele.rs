@@ -3,12 +3,10 @@
 //! score the same, and stand at the same place on a model's principal components, whether or not
 //! the file names the allele they lack.
 
-use super::cli_outputs::{SCORE_BIN, assert_success, run, with_suffix};
+use super::cli_outputs::{assert_success, command, with_suffix};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
-use std::process::Command;
 use std::process::Output;
 use tempfile::tempdir;
 
@@ -149,18 +147,17 @@ fn score_with(dir: &Path, genotypes: &str, weights: &str, options: &[&OsStr]) ->
     fs::write(dir.join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
     let out = dir.join("out").join(genotypes);
     let (weights, genotypes) = (dir.join("w.tsv"), dir.join(genotypes));
-    let mut arguments = vec![
-        weights.as_os_str(),
-        genotypes.as_os_str(),
-        OsStr::new("--emit-components"),
-        OsStr::new("--out"),
-        out.as_os_str(),
-    ];
-    if genotypes.extension() == Some(OsStr::new("pgen")) {
-        arguments.extend(["--build", "38"].map(OsStr::new));
+    let mut command = command("score");
+    command
+        .current_dir(dir)
+        .args([&weights, &genotypes])
+        .args(["--emit-components", "--out"])
+        .arg(&out);
+    if genotypes.extension().is_some_and(|ext| ext == "pgen") {
+        command.args(["--build", "38"]);
     }
-    arguments.extend(options);
-    (run(SCORE_BIN, dir, &arguments), with_suffix(&out, "sscore"))
+    command.args(options);
+    (command.output().unwrap(), with_suffix(&out, "sscore"))
 }
 
 /// The output for a score with `count` variants and each person's sum and missing count.
@@ -304,11 +301,12 @@ fn model_and_places(rows: &[Row]) -> (String, Vec<[f64; 2]>) {
 /// Checks that `gnomon project` puts the people of `genotypes` at `places` on `model`.
 fn assert_places(genotypes: &Path, model: &str, places: &[[f64; 2]], what: &str) {
     fs::write(genotypes.with_extension("hwe.json"), model).unwrap();
-    let mut args = vec![OsStr::new("project"), genotypes.as_os_str()];
+    let mut command = command("project");
+    command.arg(genotypes);
     if genotypes.extension() == Some(OsStr::new("pgen")) {
-        args.extend(["--build", "38"].map(OsStr::new));
+        command.args(["--build", "38"]);
     }
-    let output = run(env!("CARGO_BIN_EXE_gnomon"), genotypes.parent().unwrap(), &args);
+    let output = command.output().unwrap();
     assert_success(&output);
     let matrix = fs::read(genotypes.with_extension("projection_scores.bin")).unwrap();
     let word = |at: usize| <[u8; 8]>::try_from(&matrix[at..at + 8]).unwrap();
@@ -716,7 +714,7 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
         let file = dir.path().join(format!("{name}.txt"));
         fs::write(&file, calls).unwrap();
         let out = dir.path().join("out").join(name);
-        let mut command = Command::new(SCORE_BIN);
+        let mut command = command("score");
         command
             .current_dir(dir.path())
             .env("XDG_CACHE_HOME", &cache)
