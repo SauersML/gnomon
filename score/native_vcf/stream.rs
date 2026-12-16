@@ -819,9 +819,10 @@ mod tests {
         )
         .expect("write score");
         let (_, rules) = load_score_rules(std::slice::from_ref(&score_path), None, false).expect("rules");
-        let (samples, held, threads) = (10, 4096, 2);
+        let (samples, held, fetched, threads) = (10, 4096, 700, 2);
         let charge = |max| {
-            super::MemoryCharge::new(MemoryBudget::of(max, held), Layout::Vcf, true, samples, samples, 1, &rules, threads)
+            let budget = MemoryBudget::of(max, held);
+            super::MemoryCharge::new(budget, Layout::Vcf, true, fetched, samples, samples, 1, &rules, threads)
         };
         // The terms, stated apart from the code.
         let shortest = 17 + 2 * samples;
@@ -829,9 +830,9 @@ mod tests {
         assert!(least < most, "the effect-only position needs less than the two-rule one");
         let parts = threads * 4;
         let planned = |text: usize| text / shortest * most + 4 * text + parts * part_need();
-        let compressed = |blocks: usize| (blocks + 1) * (65_536 + 128) + 2 * (1 << 20) + threads * (32 << 10);
+        let compressed = |blocks: usize| (blocks + 1) * (65_536 + 128) + 2 * (1 << 20) + threads * ((32 << 10) + 65_536);
         let fixed = |between: usize| {
-            held + RecordAccumulator::bytes(samples, 1, &rules) + threads * crate::score::pipeline::thread_stack_bytes() + between
+            held + fetched + RecordAccumulator::bytes(samples, 1, &rules) + threads * crate::score::pipeline::thread_stack_bytes() + between
         };
         let required = |text: usize, blocks: usize, between: usize| fixed(between) + text + compressed(blocks) + planned(text);
         assert_eq!(charge(usize::MAX).required(100_000, 2, EMPTY, 500), required(100_000, 2, 500));
