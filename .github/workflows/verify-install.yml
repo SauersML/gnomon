@@ -22,7 +22,7 @@ jobs:
           - ubuntu-latest        # Linux x64
           - ubuntu-24.04-arm     # Linux ARM64 (Native)
           - macos-15-intel       # macOS Intel
-          - macos-14             # macOS ARM (M1)
+          - macos-15             # macOS ARM (M1)
           - windows-latest       # Windows x64
           - windows-11-arm       # Windows ARM64 (Native)
 
