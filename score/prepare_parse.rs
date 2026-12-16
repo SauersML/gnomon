@@ -4,6 +4,7 @@
 //! readers yield them: in file order, numbered across filesets, with each unparsable
 //! row kept as the same error at the same place.
 use super::{Allele, FilesetPaths, KeyedBimRecord, PrepError, parse_key};
+use crate::score::site::UNSEEN;
 use crate::score::types::{BimRowIndex, FilesetBoundary};
 use rayon::prelude::*;
 use std::path::Path;
@@ -291,11 +292,16 @@ pub(super) fn parse_bim_row(
     }
     // The virtual `.bim` rows of a `.pgen` carry each `.pvar` record's REF as allele 2.
     let reference_declared = path.extension().is_some_and(|extension| extension == "pvar");
+    // PLINK 1 writes an allele nobody carries as `0`.
+    let allele = |text: &str| Allele::new(if text == "0" { UNSEEN } else { text });
+    let (allele1, allele2) = (allele(fields[4]), allele(fields[5]));
+    let one_allele = (allele1.as_str() == UNSEEN) != (allele2.as_str() == UNSEEN);
     Some(parse_key(fields[0], fields[3]).map(|key| KeyedBimRecord {
         key,
         bim_row_index: row,
-        allele1: Allele::new(fields[4]),
-        allele2: Allele::new(fields[5]),
+        allele1,
+        allele2,
+        one_allele,
         reference_declared,
     }))
 }

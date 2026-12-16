@@ -11,7 +11,9 @@
 use crate::pipeline_error::PipelineError;
 use crate::score::cells::{ExactPlan, PlanError};
 use crate::score::io::{TextSource, open_plink_text_source, open_text_source};
-use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side};
+use crate::score::site::{
+    RowMatch, Site, SiteAllele, UNSEEN, names_no_single_other_allele, row_side, unseen_alleles,
+};
 use crate::score::types::{
     BimRowIndex, FilesetBoundary, GenomicRegion, GroupedComplexRule, PersonSubset, PipelineKind,
     PreparationResult, ScoreColumnIndex, ScoreInfo, parse_chromosome_label,
@@ -20,6 +22,7 @@ use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
 use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, BinaryHeap, HashMap};
 use std::error::Error;
@@ -69,6 +72,8 @@ struct KeyedBimRecord {
     bim_row_index: BimRowIndex,
     allele1: Allele,
     allele2: Allele,
+    /// Whether the row holds one allele alone, and the other is [`UNSEEN`] or stands for it.
+    one_allele: bool,
     /// Whether allele 2 is the REF as the genotypes write it: a `.pvar` does, and the virtual
     /// `.bim` rows of a `.pgen` carry it there; a `.bim` writes no REF.
     reference_declared: bool,
@@ -541,6 +546,20 @@ impl JoinOutputs {
         }
     }
 
+    /// Joins the `.bim` rows and the score records that share `key`.
+    fn join_locus(
+        &mut self,
+        key: VariantKey,
+        bim_group: &[KeyedBimRecord],
+        score_group: &[KeyedScoreRecord],
+        effect_only_matches: &mut EffectOnlyMatches,
+    ) -> Result<(), PrepError> {
+        let bim_group = &name_unseen_alleles(bim_group, score_group);
+        self.report_locus(key, bim_group, score_group);
+        let score_group = &resolve_effect_only_records(key, bim_group, score_group, effect_only_matches);
+        self.reconcile_locus(key, bim_group, score_group)
+    }
+
     /// Builds the plan rows of one locus from the `.bim` rows and score records that share `key`,
     /// each group in input order, by the site rule of [`crate::score::site`]: a `.bim` row's
     /// allele 2 is its REF and allele 1 its ALT, as plink2 reads a `.bim`.
@@ -654,12 +673,18 @@ impl JoinOutputs {
         // A (variant, score) pair is one matched variant of the score. It adds from its variant's
         // own row alone when one row measures the variant and the pair does not name the site's
         // REF. Otherwise it is resolved per person from the site's rows: several rows of a variant
-        // are measurements that must agree, and the site's REF dose is the ploidy less every
-        // ALT's copies.
+        // are measurements that must agree, but for those holding one allele alone, which count
+        // where the others have no call, and the site's REF dose is the ploidy less every
+        // ALT's copies. So is a variant whose genotypes are another's too, which the plan, holding
+        // one row for them, would count as one missing call.
         scored.sort_by_key(|(allele, score)| (allele.variant(), score.score_column_index));
         let mut simple: Vec<Vec<(ScoreColumnIndex, SimpleScoreAssignment)>> =
             vec![Vec::new(); bim_group.len()];
         let mut complex = Vec::new();
+        let shared = |row: usize| {
+            let index = bim_group[row].bim_row_index;
+            bim_group.iter().filter(|other| other.bim_row_index == index).count() > 1
+        };
         for group in scored.chunk_by(|(a, x), (b, y)| {
             (a.variant(), x.score_column_index) == (b.variant(), y.score_column_index)
         }) {
@@ -668,7 +693,7 @@ impl JoinOutputs {
             let whole_site = group.iter().any(|(allele, _)| site.reads_whole_site(*allele));
             let mut rows = (0..bim_group.len()).filter(|&row| site.row_variants()[row] == variant);
             match (rows.next(), rows.next()) {
-                (Some(row), None) if !whole_site => {
+                (Some(row), None) if !whole_site && !shared(row) => {
                     for (allele, score) in group {
                         let mut assignment = SimpleScoreAssignment {
                             dosage_weight: 0.0,
@@ -692,19 +717,24 @@ impl JoinOutputs {
         }
         let has_complex = !complex.is_empty();
         if has_complex {
+            let (naming, one_allele): (Vec<_>, Vec<_>) = bim_group.iter().partition(|bim| !bim.one_allele);
             self.final_complex_rules.push(GroupedComplexRule {
                 locus_chr_pos: (chromosome, key.1),
-                possible_contexts: bim_group
+                possible_contexts: naming
                     .iter()
+                    .chain(&one_allele)
                     .map(|bim| (bim.bim_row_index, bim.allele1.to_string(), bim.allele2.to_string()))
                     .collect(),
+                one_allele: one_allele.len(),
                 score_applications: complex,
                 reference_declared: reference_declared(bim_group),
             });
         }
         // Every row of a site resolved per person is spooled for the complex pass.
-        for (bim, mut entries) in bim_group.iter().zip(simple) {
-            if entries.is_empty() && !has_complex {
+        for (row, mut entries) in simple.into_iter().enumerate() {
+            let bim = &bim_group[row];
+            let repeated = row > 0 && bim_group[row - 1].bim_row_index == bim.bim_row_index;
+            if repeated || (entries.is_empty() && !has_complex) {
                 continue;
             }
             entries.sort_by_key(|&(column, _)| column);
@@ -850,19 +880,7 @@ where
                 }
                 diagnostics.total_score_records_processed += score_group.len() as u64;
 
-                outputs.report_locus(key, &bim_group, &score_group);
-                if score_group
-                    .iter()
-                    .any(|record| names_no_single_other_allele(record.other_allele.as_str()))
-                {
-                    resolve_effect_only_records(
-                        key,
-                        &bim_group,
-                        &mut score_group,
-                        effect_only_matches,
-                    );
-                }
-                outputs.reconcile_locus(key, &bim_group, &score_group)?;
+                outputs.join_locus(key, &bim_group, &score_group, effect_only_matches)?;
             }
         }
     }
@@ -923,8 +941,6 @@ fn join_sorted_slices(
     outputs: &mut JoinOutputs,
     effect_only_matches: &mut EffectOnlyMatches,
 ) -> Result<(), PrepError> {
-    // Records are borrowed; only a locus with a record to resolve is copied.
-    let mut resolved = Vec::new();
     let mut s = 0;
     // The rows of the key that ended the last run, and those of it that go on.
     let mut group: Vec<KeyedBimRecord> = Vec::new();
@@ -937,7 +953,7 @@ fn join_sorted_slices(
             if run.is_empty() {
                 continue;
             }
-            s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches, &mut resolved)?;
+            s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches)?;
             group.clear();
         }
         let Some(last) = run.last().map(|row| row.key) else {
@@ -945,10 +961,10 @@ fn join_sorted_slices(
         };
         let ends = run.iter().rev().take_while(|row| row.key == last).count();
         let (rows, end) = run.split_at(run.len() - ends);
-        s = join_sorted_rows(rows, scores, s, outputs, effect_only_matches, &mut resolved)?;
+        s = join_sorted_rows(rows, scores, s, outputs, effect_only_matches)?;
         group.extend_from_slice(end);
     }
-    s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches, &mut resolved)?;
+    s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches)?;
     outputs.report_absent(&scores[s..]);
     Ok(())
 }
@@ -961,7 +977,6 @@ fn join_sorted_rows(
     mut s: usize,
     outputs: &mut JoinOutputs,
     effect_only_matches: &mut EffectOnlyMatches,
-    resolved: &mut Vec<KeyedScoreRecord>,
 ) -> Result<usize, PrepError> {
     let mut b = 0;
     while b < bim.len() && s < scores.len() {
@@ -976,24 +991,7 @@ fn join_sorted_rows(
             Ordering::Equal => {
                 let bim_end = b + leading_count(&bim[b..], |row| row.key == bim_key);
                 let score_end = s + leading_count(&scores[s..], |record| record.key == bim_key);
-                let (bim_group, score_group) = (&bim[b..bim_end], &scores[s..score_end]);
-                outputs.report_locus(bim_key, bim_group, score_group);
-                if score_group
-                    .iter()
-                    .any(|record| names_no_single_other_allele(record.other_allele.as_str()))
-                {
-                    resolved.clear();
-                    resolved.extend_from_slice(score_group);
-                    resolve_effect_only_records(
-                        bim_key,
-                        bim_group,
-                        resolved,
-                        effect_only_matches,
-                    );
-                    outputs.reconcile_locus(bim_key, bim_group, resolved)?;
-                } else {
-                    outputs.reconcile_locus(bim_key, bim_group, score_group)?;
-                }
+                outputs.join_locus(bim_key, &bim[b..bim_end], &scores[s..score_end], effect_only_matches)?;
                 (b, s) = (bim_end, score_end);
             }
         }
@@ -1001,18 +999,52 @@ fn join_sorted_rows(
     Ok(s)
 }
 
-/// A record that names no single other allele becomes the pair of the one allele of its site
-/// that its effect allele names, or is counted and dropped. Records naming their other allele go
-/// on unchanged.
-fn resolve_effect_only_records(
+/// `bim_group` with each row holding one allele alone as the rows it stands for beside
+/// `score_group` ([`unseen_alleles`]), which share its genotypes and so its index.
+fn name_unseen_alleles<'g>(
+    bim_group: &'g [KeyedBimRecord],
+    score_group: &[KeyedScoreRecord],
+) -> Cow<'g, [KeyedBimRecord]> {
+    if !bim_group.iter().any(|row| row.one_allele) {
+        return Cow::Borrowed(bim_group);
+    }
+    let mut rows = Vec::with_capacity(bim_group.len());
+    for row in bim_group {
+        if !row.one_allele {
+            rows.push(row.clone());
+            continue;
+        }
+        let first_is_unseen = row.allele1.as_str() == UNSEEN;
+        let known = if first_is_unseen { &row.allele2 } else { &row.allele1 };
+        for allele in unseen_alleles(known.as_str(), score_group.iter().map(KeyedScoreRecord::alleles)) {
+            let mut named = row.clone();
+            if first_is_unseen {
+                named.allele1 = Allele::new(allele);
+            } else {
+                named.allele2 = Allele::new(allele);
+            }
+            rows.push(named);
+        }
+    }
+    Cow::Owned(rows)
+}
+
+/// `score_group` with each record that names no single other allele as the pair of the one allele
+/// of its site that its effect allele names, or counted and dropped.
+fn resolve_effect_only_records<'s>(
     key: VariantKey,
     bim_group: &[KeyedBimRecord],
-    score_group: &mut Vec<KeyedScoreRecord>,
+    score_group: &'s [KeyedScoreRecord],
     effect_only_matches: &mut EffectOnlyMatches,
-) {
+) -> Cow<'s, [KeyedScoreRecord]> {
+    let effect_only = |record: &KeyedScoreRecord| names_no_single_other_allele(record.other_allele.as_str());
+    if !score_group.iter().any(effect_only) {
+        return Cow::Borrowed(score_group);
+    }
     let site = bim_site(bim_group);
-    score_group.retain_mut(|record| {
-        if !names_no_single_other_allele(record.other_allele.as_str()) {
+    let mut resolved = score_group.to_vec();
+    resolved.retain_mut(|record| {
+        if !effect_only(&*record) {
             return true;
         }
         let decision = site.match_row(record.effect_allele.as_str(), record.other_allele.as_str());
@@ -1027,6 +1059,7 @@ fn resolve_effect_only_records(
         });
         true
     });
+    Cow::Owned(resolved)
 }
 
 /// How many leading `items` satisfy `before`, given that it holds for the first item
