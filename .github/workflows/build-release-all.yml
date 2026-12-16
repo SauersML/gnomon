@@ -9,7 +9,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '**/*.rs'
-      - 'install.sh'
       - '.github/workflows/build-release-all.yml'
   workflow_dispatch:
 
@@ -22,8 +21,7 @@ concurrency:
   # One group per branch, and a build in progress is never cancelled: a
   # push to main must not kill the in-flight release build for the
   # previous commit, or a fast push cadence leaves no commit with a
-  # published release and install.sh keeps falling back to a much older
-  # binary. GitHub keeps only the newest pending run in a group, so main
+  # published release. GitHub keeps only the newest pending run in a group, so main
   # has at most one release build running and one waiting, and the one
   # waiting is always the newest commit. Grouping by SHA instead started
   # a separate 7-leg build for every push, and those piled up without
@@ -278,4 +276,8 @@ jobs:
           tag_name: ${{ steps.tag.outputs.release_tag }}
           name: Release ${{ steps.tag.outputs.release_tag }}
           files: artifacts/**/*
+          # install.sh gives new users the latest release, which a prerelease never is.
+          # Once this commit has passed the test suite and the parity harness:
+          #   gh release edit main-<sha> --prerelease=false --latest
+          prerelease: true
           fail_on_unmatched_files: true
