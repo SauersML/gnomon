@@ -50,7 +50,7 @@ impl Row {
 }
 
 /// How a file writes the allele nobody carries.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Unseen {
     Named,
     Unnamed,
@@ -166,15 +166,18 @@ fn expected(count: u32, people: &[(&str, u32)]) -> String {
 /// Every way to write `rows`, scored with `weights`, gives `want`.
 fn assert_every_format_scores(rows: &[Row], sex: u8, weights: &str, want: &str) {
     for unseen in [Unseen::Named, Unseen::Unnamed] {
-        let dir = tempdir().unwrap();
-        write_plink(dir.path(), rows, sex, unseen);
-        let name = if unseen == Unseen::Named { "named" } else { "unnamed" };
-        assert_eq!(score(dir.path(), "P.bed", weights), want, "PLINK, unseen alleles {name}");
-        write_pgen(dir.path(), rows, sex, unseen);
-        assert_eq!(score(dir.path(), "Q.pgen", weights), want, "PLINK 2, unseen alleles {name}");
-        write_vcf(dir.path(), rows, ["0/0", "0/1", "1/1"], unseen);
-        assert_eq!(score(dir.path(), "P.vcf", weights), want, "VCF, unseen alleles {name}");
+        assert_formats_score(rows, sex, unseen, weights, want);
     }
+}
+
+fn assert_formats_score(rows: &[Row], sex: u8, unseen: Unseen, weights: &str, want: &str) {
+    let dir = tempdir().unwrap();
+    write_plink(dir.path(), rows, sex, unseen);
+    assert_eq!(score(dir.path(), "P.bed", weights), want, "PLINK, unseen alleles {unseen:?}");
+    write_pgen(dir.path(), rows, sex, unseen);
+    assert_eq!(score(dir.path(), "Q.pgen", weights), want, "PLINK 2, unseen alleles {unseen:?}");
+    write_vcf(dir.path(), rows, ["0/0", "0/1", "1/1"], unseen);
+    assert_eq!(score(dir.path(), "P.vcf", weights), want, "VCF, unseen alleles {unseen:?}");
 }
 
 /// One person, with the effect allele on either side, a palindrome, two copies of the ALT, a
@@ -214,20 +217,39 @@ fn people_score_alike_where_some_sites_hold_one_allele() {
     assert_every_format_scores(&rows, 0, weights, &want);
 }
 
-/// Two records of one variant, where the first names one allele: a call beside a missing one counts,
-/// calls that agree count once, and calls that disagree leave the person missing.
+/// Two records of one variant: calls that disagree leave the person missing, a call beside a missing
+/// one counts, and calls that agree count once.
 #[test]
 fn records_repeating_a_variant_score_alike_whether_or_not_each_names_both_alleles() {
     let rows = [
-        row(1010, "A", &["G"], &[Some(0)]),
-        row(1010, "A", &["G"], &[Some(1)]),
-        row(1040, "C", &["T"], &[None]),
-        row(1040, "C", &["T"], &[Some(1)]),
-        row(1070, "G", &["A"], &[Some(0)]),
-        row(1070, "G", &["A"], &[Some(0)]),
+        row(1010, "A", &["G"], &[Some(0), Some(1)]),
+        row(1010, "A", &["G"], &[Some(1), Some(1)]),
+        row(1040, "C", &["T"], &[None, Some(0)]),
+        row(1040, "C", &["T"], &[Some(1), Some(0)]),
+        row(1070, "G", &["A"], &[Some(0), Some(0)]),
+        row(1070, "G", &["A"], &[Some(0), Some(0)]),
     ];
     let weights = "1:1010\tG\tA\t1\n1:1040\tT\tC\t10\n1:1070\tG\tA\t100\n";
-    assert_every_format_scores(&rows, 0, weights, &expected(3, &[("210.0", 1)]));
+    assert_every_format_scores(&rows, 0, weights, &expected(3, &[("210.0", 1), ("201.0", 0)]));
+}
+
+/// A row of one allele beside rows that name both, as of an array's probe for an ALT nobody carries:
+/// it misses the ALT a person has, so its call counts only where the other rows have none.
+#[test]
+fn a_call_of_both_alleles_goes_before_one_of_a_row_that_holds_one() {
+    let rows = [
+        row(1010, "A", &["G"], &[Some(0), Some(0), None]),
+        row(1010, "A", &["G"], &[Some(1), None, Some(2)]),
+        row(1040, "C", &["T"], &[Some(1), None, None]),
+        row(1040, "C", &["T"], &[Some(0), Some(0), None]),
+        // The REF beside T waits on the calls of A too.
+        row(1070, "G", &["A"], &[Some(0), Some(0), None]),
+        row(1070, "G", &["A"], &[Some(1), Some(0), None]),
+        row(1070, "G", &["T"], &[Some(0), Some(1), None]),
+    ];
+    let weights = "1:1010\tG\tA\t1\n1:1040\tC\tT\t10\n1:1070\tA\tG\t100\n1:1070\tG\tT\t1000\n";
+    let want = expected(4, &[("1111.0", 0), ("1020.0", 0), ("2.0", 3)]);
+    assert_formats_score(&rows, 0, Unseen::Unnamed, weights, &want);
 }
 
 /// A man's X, called as one allele or as two copies of it.
