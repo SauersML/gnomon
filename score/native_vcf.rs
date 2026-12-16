@@ -9,7 +9,7 @@ use crate::score::reference::Reference;
 use crate::score::site::{
     RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
-use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label, weight_per_copy};
+use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, chromosome_label, parse_chromosome_label, weight_per_copy};
 use crate::score::unmatched::{Coverage, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
 use crate::score::weights::{StatedBuilds, Weights};
 use ahash::{AHashMap, AHashSet};
@@ -484,6 +484,7 @@ struct RecordAccumulator<'a> {
     inside_need: usize,
     effect_only_matches: EffectOnlyMatches,
     conflicts: MeasurementConflicts,
+    without_data: CallsWithoutData,
     /// With `--unmatched-report`, the weights not scored so far.
     report: Option<NativeReport>,
 }
@@ -499,6 +500,7 @@ impl<'a> RecordAccumulator<'a> {
             inside_need: 0,
             effect_only_matches: EffectOnlyMatches::default(),
             conflicts: MeasurementConflicts::default(),
+            without_data: CallsWithoutData::default(),
             report: rules_by_key.unmatched.as_ref().map(|_| NativeReport::new()),
         }
     }
@@ -545,6 +547,7 @@ impl<'a> RecordAccumulator<'a> {
             self.pending
                 .open(key, std::mem::take(&mut decoded.chromosome), self.rules_by_key)?;
         }
+        self.without_data.record(key, decoded.without_data);
         self.pending.push(decoded);
         Ok(())
     }
@@ -663,6 +666,7 @@ impl<'a> RecordAccumulator<'a> {
         self.totals.finish(self.rules_by_key);
         self.effect_only_matches.report();
         self.conflicts.report();
+        self.without_data.report();
         let rules_by_key = self.rules_by_key;
         let mut rows_in_blocks = 0usize;
         for (&key, in_block) in rules_by_key.positions.iter().zip(in_block) {
@@ -777,6 +781,8 @@ struct DecodedRecord {
     /// `allele_count` belong to this record; the rest keep their buffers.
     alleles: Vec<DecodedAllele>,
     allele_count: usize,
+    /// How many people's calls were left missing because the record has no data for them.
+    without_data: usize,
     /// The first error scoring this record raises.
     error: Option<Box<dyn Error + Send + Sync>>,
     /// The bytes counted for decoding and adding this record, before any of it was allocated.
@@ -1356,11 +1362,14 @@ impl DosageColumn {
         }
     }
 
-    /// Leaves person `person` without a call.
-    fn drop_call(&mut self, person: usize) {
+    /// Leaves person `person` without a call, returning whether they had one.
+    fn drop_call(&mut self, person: usize) -> bool {
         match self {
-            Self::Calls(codes) => codes[person] = MISSING_CALL,
-            Self::Dosages(doses) => (doses.digits[person], doses.places[person]) = ([0; 2], [u8::MAX; 2]),
+            Self::Calls(codes) => std::mem::replace(&mut codes[person], MISSING_CALL) != MISSING_CALL,
+            Self::Dosages(doses) => {
+                doses.digits[person] = [0; 2];
+                std::mem::replace(&mut doses.places[person], [u8::MAX; 2])[0] != u8::MAX
+            }
         }
     }
 
@@ -2881,6 +2890,44 @@ impl MeasurementConflicts {
     }
 }
 
+/// The reference calls left missing because the file says that there was no data for them.
+#[derive(Debug, Default)]
+struct CallsWithoutData {
+    calls: usize,
+    sites: usize,
+    examples: Vec<VariantKey>,
+}
+
+impl CallsWithoutData {
+    fn record(&mut self, site: VariantKey, calls: usize) {
+        if calls == 0 {
+            return;
+        }
+        self.calls += calls;
+        self.sites += 1;
+        if self.examples.len() < MeasurementConflicts::EXAMPLES {
+            self.examples.push(site);
+        }
+    }
+
+    fn report(&self) {
+        if self.calls == 0 {
+            return;
+        }
+        let examples: Vec<String> = self
+            .examples
+            .iter()
+            .map(|&(chromosome, position)| format!("{}:{position}", chromosome_label(chromosome)))
+            .collect();
+        eprintln!(
+            "> Warning: {} reference call(s) at {} scored site(s) are missing because the file has no data for them: a DP, MIN_DP, GQ or RGQ of 0. Examples: {}",
+            self.calls,
+            self.sites,
+            examples.join(", ")
+        );
+    }
+}
+
 /// The weights a native run does not score, for `--unmatched-report`.
 #[derive(Debug)]
 struct NativeReport {
@@ -3131,6 +3178,7 @@ fn decode_scored_fields(
     let alt_count = listed().count();
     decode_rows(fields.reference_bases, &alt_alleles, decoded);
     let every_alt = may_name_reference(rules_by_key, score_rules, fields.reference_bases);
+    let mut without_data = 0;
     for (alt_offset, alt_allele) in alt_alleles.iter().enumerate() {
         let Some(reading) = allele_reading(
             rules_by_key,
@@ -3157,26 +3205,29 @@ fn decode_scored_fields(
         .map_err(|err| at_site(fields.chromosome, pos, err))?;
         if one_allele {
             allele.column.drop_unnamed_copies();
-            drop_unsupported_vcf_calls(fields.samples, context.kept_indices, &mut allele.column);
+            without_data = drop_vcf_calls_without_data(fields.samples, context.kept_indices, &mut allele.column);
         }
         allele.scale = Some(allele.column.normalize());
         allele.one_allele = one_allele;
         decoded.allele_count += 1;
     }
+    decoded.without_data = without_data;
     Ok(Fit::Decoded)
 }
 
-/// The FORMAT fields that say whether a call of two reference copies rests on anything, the first a
-/// person has a number for. GATK writes a stretch without reads as 0/0 with 0 in all of them, and
-/// gives RGQ in place of GQ where nobody has a variant.
-const SUPPORT: [&str; 3] = ["GQ", "RGQ", "DP"];
+/// The FORMAT fields of which a 0 says that there was no data for a person's call. GATK writes a
+/// stretch without reads as 0/0 with 0 in all of them, and gives RGQ in place of GQ where nobody has
+/// a variant.
+const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
 
-/// Leaves missing everyone whose call in a record that names no ALT has no support.
-fn drop_unsupported_vcf_calls(samples: &str, kept_indices: &[usize], column: &mut DosageColumn) {
-    let fields = SUPPORT.map(|name| vcf_format_keys(samples).position(|key| key == name));
+/// Leaves missing everyone whose call in a record that names no ALT has no data, returning how many
+/// had a call.
+fn drop_vcf_calls_without_data(samples: &str, kept_indices: &[usize], column: &mut DosageColumn) -> usize {
+    let fields = DATA_FIELDS.map(|name| vcf_format_keys(samples).position(|key| key == name));
     if fields.iter().all(Option::is_none) {
-        return;
+        return 0;
     }
+    let mut dropped = 0;
     let mut kept = kept_indices.iter().enumerate().peekable();
     for (index, sample) in vcf_sample_columns(samples).enumerate() {
         let Some(&(person, &wanted)) = kept.peek() else {
@@ -3186,40 +3237,39 @@ fn drop_unsupported_vcf_calls(samples: &str, kept_indices: &[usize], column: &mu
             continue;
         }
         kept.next();
-        let number = |field: &usize| sample.split(':').nth(*field)?.parse::<f64>().ok();
-        if fields.iter().flatten().find_map(number) == Some(0.0) {
-            column.drop_call(person);
+        let number = |field: usize| sample.split(':').nth(field)?.parse::<f64>().ok();
+        if fields.iter().flatten().any(|&field| number(field) == Some(0.0)) {
+            dropped += usize::from(column.drop_call(person));
         }
     }
+    dropped
 }
 
-/// [`drop_unsupported_vcf_calls`] for a BCF record.
-fn drop_unsupported_bcf_calls(
+/// [`drop_vcf_calls_without_data`] for a BCF record.
+fn drop_bcf_calls_without_data(
     record: &noodles_bcf::Record,
     header: &noodles_vcf::Header,
     kept_indices: &[usize],
     column: &mut DosageColumn,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let samples = record.samples()?;
-    let mut fields = [None; 3];
+    let mut fields = [None; DATA_FIELDS.len()];
     for_each_bcf_series(samples.as_ref(), samples.format_count(), samples.len(), header, |name, series| {
         if series.width > 0
             && series.ty != BcfType::Character
-            && let Some(field) = SUPPORT.iter().position(|&support| support == name)
+            && let Some(field) = DATA_FIELDS.iter().position(|&field| field == name)
         {
             fields[field].get_or_insert(series);
         }
     })?;
+    let mut dropped = 0;
     for (person, &sample) in kept_indices.iter().enumerate().filter(|(_, sample)| **sample < samples.len()) {
-        let number = |series: &BcfSeries<'_>| match series.value(sample, 0) {
-            BcfValue::Value(number) => Some(number),
-            _ => None,
-        };
-        if fields.iter().flatten().find_map(number) == Some(0.0) {
-            column.drop_call(person);
+        let is_zero = |series: &BcfSeries<'_>| matches!(series.value(sample, 0), BcfValue::Value(number) if number == 0.0);
+        if fields.iter().flatten().any(is_zero) {
+            dropped += usize::from(column.drop_call(person));
         }
     }
-    Ok(())
+    Ok(dropped)
 }
 
 /// The ALT of a record whose dosages a column holds.
@@ -3383,6 +3433,7 @@ fn decode_scored_bcf_record(
     let alt_count = listed().count();
     decode_rows(ref_allele, &alt_alleles, decoded);
     let every_alt = may_name_reference(rules_by_key, score_rules, ref_allele);
+    let mut without_data = 0;
     for (alt_offset, alt_allele) in alt_alleles.iter().enumerate() {
         let Some(reading) =
             allele_reading(rules_by_key, rules_start, score_rules, ref_allele, alt_allele, every_alt)
@@ -3405,12 +3456,13 @@ fn decode_scored_bcf_record(
         .map_err(|err| at_site(chromosome, pos, err))?;
         if one_allele {
             allele.column.drop_unnamed_copies();
-            drop_unsupported_bcf_calls(record, header, context.kept_indices, &mut allele.column)?;
+            without_data = drop_bcf_calls_without_data(record, header, context.kept_indices, &mut allele.column)?;
         }
         allele.scale = Some(allele.column.normalize());
         allele.one_allele = one_allele;
         decoded.allele_count += 1;
     }
+    decoded.without_data = without_data;
     Ok(Fit::Decoded)
 }
 
@@ -5046,16 +5098,18 @@ mod tests {
         }
     }
 
-    /// In a record that names no ALT, a reference call with a genotype quality of 0, or without one
-    /// and with no reads, says nothing. Where an ALT is named the call counts as written.
+    /// In a record that names no ALT, a reference call says nothing where the file gives no data for
+    /// it: 0 for the depth, the fewest reads or the genotype quality. A field that is not there
+    /// decides nothing, and where an ALT is named the call counts as written.
     #[test]
-    fn reference_calls_without_support_are_missing() {
+    fn reference_calls_without_data_are_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (vcf, bcf) = write_vcf_and_bcf(
             dir.path(),
             "people",
             "##fileformat=VCFv4.2\n\
              ##contig=<ID=1>\n\
+             ##contig=<ID=X>\n\
              ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
              ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Reads by allele\">\n\
@@ -5065,15 +5119,20 @@ mod tests {
              ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Fewest reads\">\n\
              ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Likelihoods\">\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\tP3\n\
-             1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=199\tGT:DP:GQ:MIN_DP:PL\t0/0:0:0:0:0,0,0\t0/0:30:81:27:0,81,1215\t0/0:7:.:5:.\n\
+             1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=199\tGT:DP:GQ:MIN_DP:PL\t0/0:0:0:0:0,0,0\t0/0:30:81:27:0,81,1215\t0/0:7:0:5:0,0,200\n\
              1\t200\t.\tC\t.\t.\t.\t.\tGT:AD:DP:RGQ\t0/0:0:0:0\t0/0:9:9:27\t0/0:7:7:0\n\
-             1\t300\t.\tG\t<*>\t.\t.\t.\tGT:DP\t0/0:0\t0/0:4\t0/0:.\n\
-             1\t400\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT:DP:GQ\t0/0:0:0\t0/0:12:30\t0/0:0:0\n",
+             1\t300\t.\tG\t<*>\t.\t.\t.\tGT:DP\t./.:5\t0/0:4\t0/0:.\n\
+             1\t400\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT:DP:GQ\t0/0:0:0\t0/0:12:30\t0/0:0:0\n\
+             1\t500\t.\tA\t<NON_REF>\t.\t.\t.\tGT:GQ:MIN_DP\t0/0:12:0\t0/0:.:.\t0/0:12:3\n\
+             1\t600\t.\tA\t<NON_REF>\t.\t.\tEND=650\tGT\t0/0\t0/0\t0/0\n\
+             X\t5000000\t.\tC\t<NON_REF>\t.\t.\tEND=5000100\tGT:DP:GQ\t0:0:0\t0/0:9:30\t0:9:0\n\
+             X\t6000000\t.\tC\t<NON_REF>\t.\t.\tEND=6000100\tGT:DP:GQ\t0:9:40\t0/0:9:40\t0:8:30\n",
         );
         let score = dir.path().join("score.gnomon.tsv");
         std::fs::write(
             &score,
-            "variant_id\teffect_allele\tother_allele\tS\n1:100\tA\tG\t1\n1:200\tC\tT\t10\n1:300\tG\tA\t100\n1:400\tT\tC\t1000\n",
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tA\tG\t1\n1:200\tC\tT\t10\n1:300\tG\tA\t100\n\
+             1:400\tT\tC\t1000\n1:500\tA\tG\t10000\n1:600\tA\tG\t100000\nX:5000000\tC\tT\t1000000\nX:6000000\tC\tT\t10000000\n",
         )
         .expect("write score");
         let keep = dir.path().join("keep.txt");
@@ -5081,10 +5140,10 @@ mod tests {
         for path in [vcf, bcf] {
             let score_of = |keep| score_vcf_streaming(&path, std::slice::from_ref(&score), keep, None).expect("score");
             let everyone = score_of(None);
-            assert_eq!(everyone.sums(), [2000.0, 2222.0, 2202.0], "{}", path.display());
-            assert_eq!(everyone.missing_counts, [3, 0, 1], "{}", path.display());
+            assert_eq!(everyone.sums(), [20_202_000.0, 22_222_222.0, 20_222_200.0], "{}", path.display());
+            assert_eq!(everyone.missing_counts, [5, 0, 3], "{}", path.display());
             let one = score_of(Some(keep.as_path()));
-            assert_eq!((one.sums(), one.missing_counts), (vec![2202.0], vec![1]), "{}", path.display());
+            assert_eq!((one.sums(), one.missing_counts), (vec![20_222_200.0], vec![3]), "{}", path.display());
         }
     }
 
