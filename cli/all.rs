@@ -2,22 +2,19 @@
 //!
 //! Every phase is its own command, run on the original input, so each output is the
 //! file that command writes, at the path it uses by default or under `--out PREFIX`.
-//! Only a consumer DNA text file is converted first, once for all three, because
-//! `project` and `sex` read none. An input a phase cannot read fails that phase, as it
-//! fails the command, while the other phases still run and write their outputs.
+//! Only a consumer DNA text file is converted first, once for all three. An input a
+//! phase cannot read fails that phase, as it fails the command, while the other phases
+//! still run and write their outputs.
 
-use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::thread::{self, ScopedJoinHandle};
 use std::time::Instant;
 
-use gnomon::adapt_plink2::GenomeBuild;
 use gnomon::map::prefit;
 use gnomon::output::prefixed_path;
-use gnomon::score::genotype_convert::{InputFormat, detect_input_format, ensure_plink_format};
-use gnomon::score_main::{ScoreArgs, score_cache_dir};
+use gnomon::score_main::ScoreArgs;
 
-use super::{AllArgs, CliResult, ProjectArgs, SexArgs};
+use super::{AllArgs, CliResult, GenotypeArgs, ProjectArgs};
 
 /// How one phase ended, and how many seconds it ran.
 struct PhaseOutcome {
@@ -47,32 +44,19 @@ pub(super) fn run(args: AllArgs) -> CliResult {
     // another is already using it.
     gnomon::parallel::init_global_thread_pool();
 
-    // What project and sex are given. For a consumer file that is its conversion,
-    // which the score phase then finds stored under the same key.
-    let (mut genotypes, mut out) = (args.genotypes.clone(), args.out.clone());
-    let (mut build, mut model) = (args.build, args.model.clone());
-    if genotypes.is_file() && detect_input_format(&genotypes) == Some(InputFormat::Dtc) {
-        let cache_root = args
-            .out
-            .as_deref()
-            .and_then(|out| score_cache_dir(Some(out), &args.score));
-        // Their results and the model keep the names they have for any other input.
-        let beside = genotypes.with_extension("");
-        genotypes = ensure_plink_format(
-            &genotypes,
-            args.inputs.reference.as_deref(),
-            build,
-            args.inputs.panel.as_deref(),
-            args.inputs.inferred_sex,
-            cache_root.as_deref(),
-        )
-        .map_err(|err| err as Box<dyn Error>)?;
-        // A file whose build is not stated is converted to GRCh38.
-        build.get_or_insert(GenomeBuild::Grch38);
-        let beside_model = prefixed_path(&beside, "hwe.json");
-        model.get_or_insert_with(|| beside_model.to_string_lossy().into_owned());
-        out.get_or_insert(beside);
-    }
+    // A consumer file is converted here, once, and the score phase finds the result
+    // stored under the same key.
+    let mut project_args = ProjectArgs {
+        input: GenotypeArgs {
+            genotypes: args.genotypes.clone(),
+            out: args.out.clone(),
+            build: args.build,
+            reference: args.inputs.reference.clone(),
+        },
+        model: args.model.clone(),
+        output_manifest: args.output_manifest.clone(),
+    };
+    project_args.convert_consumer_file(args.inputs.panel.as_deref())?;
 
     let score = || {
         run_phase("score", || {
@@ -89,26 +73,8 @@ pub(super) fn run(args: AllArgs) -> CliResult {
             })
         })
     };
-    let project = || {
-        run_phase("project", || {
-            super::run_project(ProjectArgs {
-                genotypes: genotypes.clone(),
-                out: out.clone(),
-                build,
-                model: model.clone(),
-                output_manifest: args.output_manifest.clone(),
-            })
-        })
-    };
-    let sex = || {
-        run_phase("sex", || {
-            super::run_sex(SexArgs {
-                genotypes: genotypes.clone(),
-                out: out.clone(),
-                build,
-            })
-        })
-    };
+    let project = || run_phase("project", || super::run_project(project_args.clone()));
+    let sex = || run_phase("sex", || super::run_sex(project_args.input.clone()));
 
     let outcomes = match phase_overlap(&args.genotypes, args.model.as_deref()) {
         Ok(threads) => {

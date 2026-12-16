@@ -6,7 +6,7 @@ gnomon sex GENOTYPES [--build 37|38] [--out PREFIX]
 
 Reads each sample's sex from its X and Y genotypes and writes `PREFIX.sex.tsv`
 ([columns](../cli/OUTPUTS.md#sex)). The input is a PLINK 1 or PLINK 2 fileset, a VCF or BCF,
-or a directory of per-chromosome files, local or remote.
+a directory of per-chromosome files, local or remote, or a consumer DNA text file.
 
 ## The call
 

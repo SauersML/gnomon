@@ -392,80 +392,56 @@ fn coordinates(scores: &Path) -> Result<[f64; 2], Box<dyn Error>> {
     Ok([f64::from_bits(number(HEADER)?), f64::from_bits(number(HEADER + 8)?)])
 }
 
-/// `gnomon all` converts a consumer DNA file once and gives all three phases the
-/// result, so it writes what the subcommands write on the converted fileset. The
-/// person's VCF, which names both alleles everywhere, gives the same place on the
-/// model's axes and the same counts of calls.
+/// `gnomon all` converts a consumer DNA file once and writes what the three commands
+/// write. The person's VCF, which names both alleles everywhere, gives the same place on
+/// the model's axes and the same counts of calls.
 #[test]
-fn all_reads_a_consumer_file_as_the_three_subcommands_read_its_conversion() -> TestResult {
+fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
     let tmp = tempdir()?;
     let dir = tmp.path().join("inputs");
     stage_consumer(&dir)?;
     let convert = ["--reference", "reference.fa", "--build", "38"];
-    let mut args = vec!["all", "w.tsv", "genome.txt", "--out", "out/all"];
-    args.extend(["--model", "cohort.hwe.json"]);
-    args.extend(convert);
-    let output = gnomon(&dir, &args, None);
-    assert_success(&output);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(stderr.matches("> Converting ").count(), 1, "{stderr}");
+    let model = ["--model", "cohort.hwe.json"];
+    let run = |command: &[&str], options: &[&str], out: &str| {
+        let args = [command, &convert, options, &["--out", out]].concat();
+        let output = gnomon(&dir, &args, None);
+        assert_success(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let progress = run(&["all", "w.tsv", "genome.txt"], &model, "all/x");
+    assert_eq!(progress.matches("> Converting ").count(), 1, "{progress}");
+    run(&["score", "w.tsv", "genome.txt"], &[], "score/x");
+    run(&["project", "genome.txt"], &model, "project/x");
+    run(&["sex", "genome.txt"], &[], "sex/x");
+    run(&["project", "person.vcf"], &model, "vcf/x");
+    run(&["sex", "person.vcf"], &[], "vcf/x");
 
-    let mut args = vec!["score", "w.tsv", "genome.txt", "--out", "out/one"];
-    args.extend(convert);
-    assert_success(&gnomon(&dir, &args, None));
-    let bed = only_file_ending_with(&dir.join("out"), "genotypes.bed");
-    let converted = bed.with_extension("").to_string_lossy().into_owned();
-    for (genotypes, out) in [(converted.as_str(), "out/one"), ("person.vcf", "out/vcf")] {
-        assert_success(&gnomon(
-            &dir,
-            &["sex", genotypes, "--build", "38", "--out", out],
-            None,
-        ));
-        assert_success(&gnomon(
-            &dir,
-            &["project", genotypes, "--build", "38", "--model", "cohort.hwe.json"],
-            None,
-        ));
-    }
-
-    let out = dir.join("out");
-    let scores = bed.with_extension("projection_scores.bin");
     for (ours, theirs) in [
-        ("all.sscore", out.join("one.sscore")),
-        ("all.sex.tsv", out.join("one.sex.tsv")),
-        ("all.sex.tsv", out.join("vcf.sex.tsv")),
-        ("all.projection_scores.bin", scores),
+        ("all/x.sscore", "score/x.sscore"),
+        ("all/x.projection_scores.bin", "project/x.projection_scores.bin"),
+        ("all/x.sex.tsv", "sex/x.sex.tsv"),
+        ("all/x.sex.tsv", "vcf/x.sex.tsv"),
     ] {
-        let ours = out.join(ours);
-        assert_eq!(
-            fs::read(&ours)?,
-            fs::read(&theirs)?,
-            "{} and {} differ",
-            ours.display(),
-            theirs.display()
-        );
+        let same = fs::read(dir.join(ours))? == fs::read(dir.join(theirs))?;
+        assert!(same, "{ours} and {theirs} differ");
     }
-    let ours = coordinates(&out.join("all.projection_scores.bin"))?;
-    let theirs = coordinates(&dir.join("person.projection_scores.bin"))?;
+    let ours = coordinates(&dir.join("all/x.projection_scores.bin"))?;
+    let theirs = coordinates(&dir.join("vcf/x.projection_scores.bin"))?;
     for (ours, theirs) in ours.iter().zip(theirs) {
         assert!((ours - theirs).abs() < 1e-9, "{ours} against {theirs}");
     }
 
     // Without --out and --model, the names follow the consumer file's.
     fs::copy(dir.join("cohort.hwe.json"), dir.join("genome.hwe.json"))?;
-    let mut args = vec!["all", "w.tsv", "genome.txt"];
-    args.extend(convert);
+    let args = [&["all", "w.tsv", "genome.txt"][..], &convert].concat();
     assert_success(&gnomon(&dir, &args, None));
     for (named, under_prefix) in [
-        ("genome.gnomon_cache/genotypes_w.sscore", "all.sscore"),
-        ("genome.sex.tsv", "all.sex.tsv"),
-        ("genome.projection_scores.bin", "all.projection_scores.bin"),
+        ("genome.gnomon_cache/genotypes_w.sscore", "all/x.sscore"),
+        ("genome.sex.tsv", "all/x.sex.tsv"),
+        ("genome.projection_scores.bin", "all/x.projection_scores.bin"),
     ] {
-        assert_eq!(
-            fs::read(dir.join(named))?,
-            fs::read(out.join(under_prefix))?,
-            "{named}"
-        );
+        let same = fs::read(dir.join(named))? == fs::read(dir.join(under_prefix))?;
+        assert!(same, "{named} and {under_prefix} differ");
     }
     Ok(())
 }

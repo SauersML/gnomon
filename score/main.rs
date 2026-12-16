@@ -616,17 +616,19 @@ fn read_score_names_from_cached_file(
     Err(format!("Empty cached file '{}'", path.display()).into())
 }
 
+/// Where a run with `--out prefix` keeps its caches.
+pub fn cache_dir_beside(prefix: &Path) -> PathBuf {
+    let dir = prefix.parent().filter(|dir| !dir.as_os_str().is_empty());
+    dir.unwrap_or_else(|| Path::new(".")).join("gnomon_score_cache")
+}
+
 /// Where normalized and sorted score-file caches go. `None` keeps each beside its
 /// score file, as always. `--out` moves them under the prefix's directory, and a
 /// score directory this process cannot write sends them to the user's cache
 /// directory, so neither case writes beside the score files.
-pub fn score_cache_dir(out: Option<&Path>, score_arg: &Path) -> Option<PathBuf> {
+fn score_cache_dir(out: Option<&Path>, score_arg: &Path) -> Option<PathBuf> {
     if let Some(prefix) = out {
-        let out_dir = prefix
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        return Some(out_dir.join("gnomon_score_cache"));
+        return Some(cache_dir_beside(prefix));
     }
     // PGS Catalog IDs download into a cache directory gnomon creates itself.
     if !score_arg.exists() {

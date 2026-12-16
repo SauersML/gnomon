@@ -26,6 +26,7 @@ use gnomon::calibrate::survival_data::{
 use gnomon::map::LdWindow;
 use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
+use gnomon::score::genotype_convert::{InputFormat, detect_input_format, ensure_plink_format};
 use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
 use gnomon::terms::{infer_sex_to_tsv, infer_sex_to_tsv_at};
 use ndarray::ArrayView1;
@@ -69,7 +70,7 @@ enum Command {
     /// Project samples onto the axes of a PCA model: writes PREFIX.projection_scores.bin
     Project(ProjectArgs),
     /// Infer each sample's sex from its X and Y genotypes: writes PREFIX.sex.tsv
-    Sex(SexArgs),
+    Sex(GenotypeArgs),
     /// Run score, project and sex on one genotype input
     All(AllArgs),
     /// Fit a PCA model: writes PREFIX.hwe.json and its companions
@@ -84,19 +85,58 @@ enum Command {
     Correctability(CorrectabilityArgs),
 }
 
-#[derive(Args)]
-struct ProjectArgs {
-    /// PLINK 1 or PLINK 2 fileset, VCF or BCF, or a directory of VCF/BCF parts
+/// What `project` and `sex` read, and where their results go.
+#[derive(Args, Clone)]
+struct GenotypeArgs {
+    /// PLINK 1 or PLINK 2 fileset, VCF or BCF, a directory of VCF/BCF parts, or a consumer (DTC)
+    /// text file
     #[arg(value_name = "GENOTYPES")]
     genotypes: PathBuf,
 
-    /// Write PREFIX.projection_scores.bin [default: beside the genotypes]
+    /// Prefix of the outputs [default: beside the genotypes]
     #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     out: Option<PathBuf>,
 
-    /// Genome build: 37 or 38. Required for PLINK 2 (.pgen) input
+    /// Genome build: 37 or 38 [default: found in the input]. Required for PLINK 2 (.pgen) input
     #[arg(long, value_parser = GenomeBuild::parse)]
     build: Option<GenomeBuild>,
+
+    /// Reference genome FASTA for consumer (DTC) text input [default: downloaded]
+    #[arg(long, value_name = "FASTA")]
+    reference: Option<PathBuf>,
+}
+
+impl GenotypeArgs {
+    /// Replaces a consumer text file by the fileset that `gnomon score` makes of it and keeps,
+    /// and says whether it did. The results keep the names they have for any other input.
+    fn convert_consumer_file(&mut self, panel: Option<&Path>) -> Result<bool, Box<dyn Error>> {
+        if !self.genotypes.is_file()
+            || detect_input_format(&self.genotypes) != Some(InputFormat::Dtc)
+        {
+            return Ok(false);
+        }
+        let cache_root = self.out.as_deref().map(score_main::cache_dir_beside);
+        let fileset = ensure_plink_format(
+            &self.genotypes,
+            self.reference.as_deref(),
+            self.build,
+            panel,
+            None,
+            cache_root.as_deref(),
+        )
+        .map_err(|err| err as Box<dyn Error>)?;
+        let file = std::mem::replace(&mut self.genotypes, fileset);
+        self.out.get_or_insert(file.with_extension(""));
+        // Without a stated build the positions were lifted to GRCh38.
+        self.build.get_or_insert(GenomeBuild::Grch38);
+        Ok(true)
+    }
+}
+
+#[derive(Args, Clone)]
+struct ProjectArgs {
+    #[command(flatten)]
+    input: GenotypeArgs,
 
     /// Built-in model, downloaded once, or the path of a .json model [default: <GENOTYPES>.hwe.json]
     #[arg(long, value_name = "MODEL")]
@@ -107,19 +147,16 @@ struct ProjectArgs {
     output_manifest: Option<PathBuf>,
 }
 
-#[derive(Args)]
-struct SexArgs {
-    /// PLINK 1 or PLINK 2 fileset, VCF or BCF, or a directory of per-chromosome files
-    #[arg(value_name = "GENOTYPES")]
-    genotypes: PathBuf,
-
-    /// Write PREFIX.sex.tsv [default: beside the genotypes]
-    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
-    out: Option<PathBuf>,
-
-    /// Genome build: 37 or 38 [default: read from the X and Y positions]. Required for .pgen input
-    #[arg(long, value_parser = GenomeBuild::parse)]
-    build: Option<GenomeBuild>,
+impl ProjectArgs {
+    /// [`GenotypeArgs::convert_consumer_file`], with the model still sought beside the file.
+    fn convert_consumer_file(&mut self, panel: Option<&Path>) -> CliResult {
+        let model = self.input.genotypes.with_extension("hwe.json");
+        if self.input.convert_consumer_file(panel)? {
+            self.model
+                .get_or_insert_with(|| model.to_string_lossy().into_owned());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Args)]
@@ -425,11 +462,12 @@ fn run_score(args: ScoreArgs) -> CliResult {
     Ok(())
 }
 
-fn run_project(args: ProjectArgs) -> CliResult {
+fn run_project(mut args: ProjectArgs) -> CliResult {
+    args.convert_consumer_file(None)?;
     let scores = map_cli::run(map_cli::MapCommand::Project {
-        genotype_path: args.genotypes,
-        genome_build: args.build,
-        output_prefix: args.out,
+        genotype_path: args.input.genotypes,
+        genome_build: args.input.build,
+        output_prefix: args.input.out,
         model: args.model,
         output_manifest: args.output_manifest,
     })?;
@@ -437,7 +475,8 @@ fn run_project(args: ProjectArgs) -> CliResult {
     Ok(())
 }
 
-fn run_sex(args: SexArgs) -> CliResult {
+fn run_sex(mut args: GenotypeArgs) -> CliResult {
+    args.convert_consumer_file(None)?;
     let table = match args.out {
         Some(prefix) => infer_sex_to_tsv_at(
             &args.genotypes,
