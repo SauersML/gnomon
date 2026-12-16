@@ -11,8 +11,6 @@ use google_cloud_storage::model_ext::ReadRange;
 use log::{debug, warn};
 use memmap2::Mmap;
 use natord::compare;
-use noodles_bgzf::io::Reader as BgzfReader;
-use noodles_vcf::io::Reader as VcfReader;
 use reqwest::StatusCode;
 use reqwest::Url;
 use reqwest::blocking::Client;
@@ -81,19 +79,17 @@ fn requester_pays_media_url(
     Ok(url)
 }
 
-const UNKNOWN_TOTAL_BYTES: u64 = u64::MAX;
-
 #[derive(Debug)]
 pub struct ReadMetrics {
     bytes_read: AtomicU64,
-    total_bytes: AtomicU64,
+    total_bytes: Option<u64>,
 }
 
 impl ReadMetrics {
     pub fn new(total_bytes: Option<u64>) -> Self {
         Self {
             bytes_read: AtomicU64::new(0),
-            total_bytes: AtomicU64::new(total_bytes.unwrap_or(UNKNOWN_TOTAL_BYTES)),
+            total_bytes,
         }
     }
 
@@ -104,19 +100,7 @@ impl ReadMetrics {
     }
 
     pub fn snapshot(&self) -> (u64, Option<u64>) {
-        let read = self.bytes_read.load(Ordering::Relaxed);
-        let total = self.total_bytes.load(Ordering::Relaxed);
-        let total_opt = if total == UNKNOWN_TOTAL_BYTES {
-            None
-        } else {
-            Some(total)
-        };
-        (read, total_opt)
-    }
-
-    pub fn set_total(&self, total: Option<u64>) {
-        let value = total.unwrap_or(UNKNOWN_TOTAL_BYTES);
-        self.total_bytes.store(value, Ordering::Relaxed);
+        (self.bytes_read.load(Ordering::Relaxed), self.total_bytes)
     }
 
     pub fn reset(&self) {
@@ -442,6 +426,10 @@ impl std::fmt::Debug for BedSource {
     }
 }
 
+/// Why a `.pgen` without a genome build is refused.
+pub const PGEN_NEEDS_BUILD: &str =
+    "PLINK 2 PGEN input requires an explicit genome build (--build 37 or --build 38)";
+
 /// Creates a `BedSource` for the provided `.bed` path. Local paths are
 /// memory-mapped, while remote locations stream data directly from their
 /// backing storage.
@@ -450,12 +438,8 @@ pub fn open_bed_source(
     genome_build: Option<GenomeBuild>,
 ) -> Result<BedSource, PipelineError> {
     if is_pgen_path(path) {
-        let genome_build = genome_build.ok_or_else(|| {
-            PipelineError::Io(
-                "PLINK 2 PGEN input requires an explicit genome build (--build 37 or --build 38)"
-                    .to_string(),
-            )
-        })?;
+        let genome_build =
+            genome_build.ok_or_else(|| PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))?;
         return open_pgen_as_bed_source(path, genome_build, REMOTE_SPARSE_BLOCK_SIZE);
     }
     if is_gcs_path(path) {
@@ -631,12 +615,8 @@ pub fn open_bed_source_for_scoring(
         let reader = planned_reader(fetch, source.len(), required_rows, bytes_per_variant)?;
         return Ok(source.with_reader(reader));
     }
-    let genome_build = genome_build.ok_or_else(|| {
-        PipelineError::Io(
-            "PLINK 2 PGEN input requires an explicit genome build (--build 37 or --build 38)"
-                .to_string(),
-        )
-    })?;
+    let genome_build =
+        genome_build.ok_or_else(|| PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))?;
     let matched_variants = required_rows.len();
     let block_size = remote_pgen_block_size(matched_variants, total_variants);
     eprintln!(
@@ -896,131 +876,18 @@ pub enum VariantFormat {
     Vcf,
 }
 
-struct PreparedVariantReader {
-    reader: Box<dyn Read + Send>,
-    len: u64,
-    skip_header: bool,
-    compression: VariantCompression,
-    format: VariantFormat,
-}
-
-/// Provides sequential access to one or more variant streams. The data is
-/// transparently decompressed when the underlying files are BGZF-compressed.
+/// The bytes of one VCF or BCF file, as they are stored.
 pub struct VariantSource {
-    readers: VecDeque<PreparedVariantReader>,
-    current: Option<Box<dyn Read + Send>>,
-    total_len: Option<u64>,
+    reader: Box<dyn Read + Send>,
     compression: VariantCompression,
     format: VariantFormat,
     metrics: Arc<ReadMetrics>,
 }
 
 impl VariantSource {
-    fn from_readers(mut readers: Vec<PreparedVariantReader>) -> Result<Self, PipelineError> {
-        if readers.is_empty() {
-            return Err(PipelineError::Io(
-                "No variant files were discovered for the requested input".to_string(),
-            ));
-        }
-
-        let compression = readers
-            .first()
-            .map(|reader| reader.compression)
-            .ok_or_else(|| PipelineError::Io("Missing variant reader compression".to_string()))?;
-
-        let format = readers
-            .first()
-            .map(|reader| reader.format)
-            .ok_or_else(|| PipelineError::Io("Missing variant format".to_string()))?;
-
-        if readers
-            .iter()
-            .any(|reader| reader.compression != compression || reader.format != format)
-        {
-            return Err(PipelineError::Io(
-                "Mixed variant compression modes detected; expected all BGZF or all plain"
-                    .to_string(),
-            ));
-        }
-
-        let total_len = readers.iter().try_fold(0u64, |acc, r| {
-            acc.checked_add(r.len).ok_or_else(|| {
-                PipelineError::Io("Combined variant length exceeds u64::MAX".to_string())
-            })
-        })?;
-
-        let metrics = Arc::new(ReadMetrics::new(Some(total_len)));
-
-        let mut queue = VecDeque::with_capacity(readers.len());
-        for (idx, mut reader) in readers.drain(..).enumerate() {
-            reader.skip_header = idx > 0;
-            queue.push_back(reader);
-        }
-
-        Ok(Self {
-            readers: queue,
-            current: None,
-            total_len: Some(total_len),
-            compression,
-            format,
-            metrics,
-        })
-    }
-
-    fn read_internal(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-
-        loop {
-            if !self.ensure_current_reader()? {
-                return Ok(0);
-            }
-
-            if let Some(reader) = self.current.as_mut() {
-                match reader.read(buf) {
-                    Ok(0) => {
-                        self.current = None;
-                        continue;
-                    }
-                    Ok(bytes) => {
-                        self.metrics.record(bytes);
-                        return Ok(bytes);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-    }
-
-    fn ensure_current_reader(&mut self) -> io::Result<bool> {
-        while self.current.is_none() {
-            let prepared = match self.readers.pop_front() {
-                Some(reader) => reader,
-                None => return Ok(false),
-            };
-
-            let mut reader = prepared.reader;
-            if prepared.skip_header {
-                skip_variant_header(reader.as_mut(), prepared.compression, prepared.format)?;
-                self.total_len = None;
-                self.metrics.set_total(None);
-            }
-
-            self.current = Some(reader);
-        }
-
-        Ok(true)
-    }
-
-    /// Returns the combined compressed length of the underlying variant objects
-    /// when known.
-    pub fn len(&self) -> Option<u64> {
-        self.total_len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total_len.is_none_or(|l| l == 0)
+    fn new(reader: Box<dyn Read + Send>, len: u64, compression: VariantCompression, format: VariantFormat) -> Self {
+        let metrics = Arc::new(ReadMetrics::new(Some(len)));
+        Self { reader, compression, format, metrics }
     }
 
     pub fn metrics(&self) -> Arc<ReadMetrics> {
@@ -1034,132 +901,14 @@ impl VariantSource {
     pub fn format(&self) -> VariantFormat {
         self.format
     }
-
-    /// Reads decompressed bytes from the concatenated variant streams into `buf`.
-    pub fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, PipelineError> {
-        self.read_internal(buf)
-            .map_err(|e| PipelineError::Io(format!("Error reading variant stream: {e}")))
-    }
 }
 
 impl Read for VariantSource {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.read_internal(buf)
+        let bytes = self.reader.read(buf)?;
+        self.metrics.record(bytes);
+        Ok(bytes)
     }
-}
-
-fn skip_variant_header(
-    reader: &mut dyn Read,
-    compression: VariantCompression,
-    format: VariantFormat,
-) -> io::Result<u64> {
-    match format {
-        VariantFormat::Bcf => skip_bcf_header(reader, compression),
-        VariantFormat::Vcf => skip_vcf_header(reader, compression),
-    }
-}
-
-fn skip_bcf_header(reader: &mut dyn Read, compression: VariantCompression) -> io::Result<u64> {
-    use noodles_bcf::io::Reader as BcfReader;
-    use noodles_bgzf::io::Reader as BgzfReader;
-
-    struct CountingReader<'a> {
-        inner: &'a mut dyn Read,
-        count: u64,
-    }
-
-    impl<'a> CountingReader<'a> {
-        fn new(inner: &'a mut dyn Read) -> Self {
-            Self { inner, count: 0 }
-        }
-
-        fn into_inner(self) -> (&'a mut dyn Read, u64) {
-            (self.inner, self.count)
-        }
-    }
-
-    impl Read for CountingReader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            self.count += n as u64;
-            Ok(n)
-        }
-    }
-
-    let counting_reader = CountingReader::new(reader);
-
-    let consumed = match compression {
-        VariantCompression::Plain => {
-            let mut bcf_reader = BcfReader::from(counting_reader);
-            bcf_reader.read_header()?;
-            let counting_reader = bcf_reader.into_inner();
-            let (_, consumed) = counting_reader.into_inner();
-            consumed
-        }
-        VariantCompression::Bgzf => {
-            let bgzf_reader = BgzfReader::new(counting_reader);
-            let mut bcf_reader = BcfReader::from(bgzf_reader);
-            bcf_reader.read_header()?;
-            let bgzf_reader = bcf_reader.into_inner();
-            let counting_reader = bgzf_reader.into_inner();
-            let (_, consumed) = counting_reader.into_inner();
-            consumed
-        }
-    };
-
-    Ok(consumed)
-}
-
-fn skip_vcf_header(reader: &mut dyn Read, compression: VariantCompression) -> io::Result<u64> {
-    struct CountingReader<'a> {
-        inner: &'a mut dyn Read,
-        count: u64,
-    }
-
-    impl<'a> CountingReader<'a> {
-        fn new(inner: &'a mut dyn Read) -> Self {
-            Self { inner, count: 0 }
-        }
-
-        fn into_inner(self) -> (&'a mut dyn Read, u64) {
-            (self.inner, self.count)
-        }
-    }
-
-    impl Read for CountingReader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            self.count += n as u64;
-            Ok(n)
-        }
-    }
-
-    let counting_reader = CountingReader::new(reader);
-
-    let consumed = match compression {
-        VariantCompression::Plain => {
-            let buf_reader = BufReader::new(counting_reader);
-            let mut vcf_reader = VcfReader::new(buf_reader);
-            vcf_reader.read_header()?;
-            let buf_reader = vcf_reader.into_inner();
-            let counting_reader = buf_reader.into_inner();
-            let (_, consumed) = counting_reader.into_inner();
-            consumed
-        }
-        VariantCompression::Bgzf => {
-            let buf_reader = BufReader::new(counting_reader);
-            let bgzf_reader = BgzfReader::new(buf_reader);
-            let mut vcf_reader = VcfReader::new(bgzf_reader);
-            vcf_reader.read_header()?;
-            let bgzf_reader = vcf_reader.into_inner();
-            let buf_reader = bgzf_reader.into_inner();
-            let counting_reader = buf_reader.into_inner();
-            let (_, consumed) = counting_reader.into_inner();
-            consumed
-        }
-    };
-
-    Ok(consumed)
 }
 
 pub fn open_text_source(path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
@@ -1345,6 +1094,7 @@ pub fn list_variant_paths(path: &Path) -> Result<Vec<PathBuf>, PipelineError> {
     }
 }
 
+/// Opens the one VCF or BCF file at `path`.
 pub fn open_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
     if is_gcs_path(path) {
         return open_remote_variant_source(path);
@@ -1354,12 +1104,19 @@ pub fn open_variant_source(path: &Path) -> Result<VariantSource, PipelineError> 
         return open_http_variant_source(path);
     }
 
-    let entries = list_variant_paths(path)?;
-    let readers = entries
-        .into_iter()
-        .map(|p| open_local_variant_reader(&p))
-        .collect::<Result<Vec<_>, _>>()?;
-    VariantSource::from_readers(readers)
+    open_local_variant_source(&only_file(path, list_variant_paths(path)?)?)
+}
+
+/// The one of `files` that `path` names. Several are refused: nothing here reads past the first.
+fn only_file<T>(path: &Path, mut files: Vec<T>) -> Result<T, PipelineError> {
+    if files.len() == 1 {
+        return Ok(files.remove(0));
+    }
+    Err(PipelineError::Io(format!(
+        "'{}' holds {} variant files, and only one can be read here. Join them first, for example with `bcftools concat`.",
+        path.display(),
+        files.len()
+    )))
 }
 
 fn is_gcs_path(path: &Path) -> bool {
@@ -1485,7 +1242,120 @@ fn gather_local_variant_files(dir: &Path) -> Result<Vec<PathBuf>, PipelineError>
     Ok(files)
 }
 
-fn open_local_variant_reader(path: &Path) -> Result<PreparedVariantReader, PipelineError> {
+/// The empty block that ends every complete BGZF file (SAM/BAM specification).
+pub(crate) const BGZF_EOF_BLOCK: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Bytes of a BGZF block ahead of its data; the last two are its length less one.
+const BGZF_HEADER_LEN: usize = 18;
+
+/// The length of the BGZF block that starts with `header`, or `None` where none starts.
+fn bgzf_block_len(header: &[u8; BGZF_HEADER_LEN]) -> Option<u64> {
+    let len = u64::from(u16::from_le_bytes([header[16], header[17]])) + 1;
+    let starts = header[..4] == BGZF_EOF_BLOCK[..4] && header[10..16] == BGZF_EOF_BLOCK[10..16];
+    // The checksum and the length of the data follow it.
+    (starts && len >= BGZF_HEADER_LEN as u64 + 8).then_some(len)
+}
+
+/// The error of a BGZF file without its end. Not `UnexpectedEof`, which noodles takes for the end
+/// of the file where it reads a block's header.
+fn cut_bgzf(name: impl std::fmt::Display) -> io::Error {
+    let message = format!("'{name}' is truncated: the empty block that ends every BGZF file is missing");
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+/// Refuses a BGZF file that was cut off between two blocks, or inside the header of one, which a
+/// decoder may take for the end. What is left of it inflates without an error, so the records past
+/// the cut would only seem absent. A cut further inside a block, and a file that goes on as plain
+/// gzip, are left to the decoder. Leaves `file` at no particular place.
+pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    let mut tail = [0u8; BGZF_EOF_BLOCK.len()];
+    if len >= tail.len() as u64 {
+        file.seek(SeekFrom::Start(len - tail.len() as u64))?;
+        file.read_exact(&mut tail)?;
+    }
+    if tail == BGZF_EOF_BLOCK {
+        return Ok(());
+    }
+    let mut header = [0u8; BGZF_HEADER_LEN];
+    let mut offset = 0;
+    while len - offset >= header.len() as u64 {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut header)?;
+        let Some(block) = bgzf_block_len(&header) else {
+            return Ok(());
+        };
+        offset += block;
+        if offset > len {
+            return Ok(());
+        }
+    }
+    if offset == 0 {
+        return Ok(());
+    }
+    Err(cut_bgzf(path.display()))
+}
+
+/// A remote BGZF file, whose end is seen only once it is read: gives an error there where
+/// [`refuse_cut_bgzf`] refuses a local one.
+struct WholeBgzf {
+    reader: Box<dyn Read + Send>,
+    name: String,
+    /// Whether all that was read is BGZF.
+    bgzf: bool,
+    /// The length of the last block that began, and how much of it is still to come.
+    block: u64,
+    rest: u64,
+    /// The first `held` bytes of the next block's header.
+    header: [u8; BGZF_HEADER_LEN],
+    held: usize,
+}
+
+impl WholeBgzf {
+    fn new(reader: Box<dyn Read + Send>, name: String) -> Self {
+        Self { reader, name, bgzf: true, block: 0, rest: 0, header: [0; BGZF_HEADER_LEN], held: 0 }
+    }
+
+    fn follow(&mut self, mut bytes: &[u8]) {
+        while self.bgzf && !bytes.is_empty() {
+            let passed = self.rest.min(bytes.len() as u64);
+            self.rest -= passed;
+            bytes = &bytes[passed as usize..];
+            let (taken, later) = bytes.split_at(bytes.len().min(BGZF_HEADER_LEN - self.held));
+            self.header[self.held..][..taken.len()].copy_from_slice(taken);
+            self.held += taken.len();
+            bytes = later;
+            if self.held == BGZF_HEADER_LEN {
+                self.held = 0;
+                self.block = bgzf_block_len(&self.header).unwrap_or(0);
+                self.bgzf = self.block > 0;
+                self.rest = self.block.saturating_sub(BGZF_HEADER_LEN as u64);
+            }
+        }
+    }
+
+    /// Whether the file ends here without its last block. No block that holds data is as short.
+    fn is_cut(&self) -> bool {
+        let whole = self.held == 0 && self.block == BGZF_EOF_BLOCK.len() as u64;
+        self.bgzf && self.block > 0 && self.rest == 0 && !whole
+    }
+}
+
+impl Read for WholeBgzf {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.read(buf)?;
+        if read == 0 && !buf.is_empty() && self.is_cut() {
+            return Err(cut_bgzf(&self.name));
+        }
+        self.follow(&buf[..read]);
+        Ok(read)
+    }
+}
+
+fn open_local_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
     let mut file = File::open(path)
         .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
     let metadata = file
@@ -1497,26 +1367,21 @@ fn open_local_variant_reader(path: &Path) -> Result<PreparedVariantReader, Pipel
     let bytes_read = file
         .read(&mut magic)
         .map_err(|e| PipelineError::Io(format!("Reading {}: {e}", path.display())))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| PipelineError::Io(format!("Seeking {}: {e}", path.display())))?;
 
     let compression = if bytes_read == 2 && is_gzip_magic(&magic) {
+        refuse_cut_bgzf(&mut file, path).map_err(|e| PipelineError::Io(e.to_string()))?;
         VariantCompression::Bgzf
     } else {
         VariantCompression::Plain
     };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| PipelineError::Io(format!("Seeking {}: {e}", path.display())))?;
 
     let reader: Box<dyn Read + Send> = Box::new(BufReader::new(file));
 
     let format = infer_variant_format_from_path(&path.to_string_lossy());
 
-    Ok(PreparedVariantReader {
-        reader,
-        len,
-        skip_header: false,
-        compression,
-        format,
-    })
+    Ok(VariantSource::new(reader, len, compression, format))
 }
 
 fn is_gzip_magic(magic: &[u8; 2]) -> bool {
@@ -1758,25 +1623,18 @@ fn no_remote_variant_objects_error(bucket: &str, prefix: &str) -> PipelineError 
 
 fn open_remote_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
     let (bucket, objects) = resolve_remote_variant_objects(path)?;
-    let mut readers = Vec::with_capacity(objects.len());
-    for object in objects {
-        let path_display = format!("gs://{bucket}/{object}");
-        let (runtime, storage, len, user_project) =
-            create_remote_streaming_context(&bucket, &object)?;
-        let reader = GcsStreamingReader::new(
-            Arc::clone(&runtime),
-            storage,
-            format!("projects/_/buckets/{bucket}"),
-            object.clone(),
-            user_project,
-        );
-        readers.push(prepare_sequential_variant_reader(
-            path_display,
-            Box::new(reader),
-            len,
-        )?);
-    }
-    VariantSource::from_readers(readers)
+    let object = only_file(path, objects)?;
+    let path_display = format!("gs://{bucket}/{object}");
+    let (runtime, storage, len, user_project) =
+        create_remote_streaming_context(&bucket, &object)?;
+    let reader = GcsStreamingReader::new(
+        runtime,
+        storage,
+        format!("projects/_/buckets/{bucket}"),
+        object,
+        user_project,
+    );
+    open_sequential_variant_source(path_display, Box::new(reader), len)
 }
 
 fn open_http_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
@@ -1790,8 +1648,7 @@ fn open_http_variant_source(path: &Path) -> Result<VariantSource, PipelineError>
         .map_err(|e| PipelineError::Io(format!("Failed to build HTTP client: {e}")))?;
     let len = fetch_http_length(&client, url)?;
     let reader = HttpStreamingReader::new(client, url.to_string());
-    let reader = prepare_sequential_variant_reader(url.to_string(), Box::new(reader), len)?;
-    VariantSource::from_readers(vec![reader])
+    open_sequential_variant_source(url.to_string(), Box::new(reader), len)
 }
 
 fn create_remote_streaming_context(
@@ -3080,21 +2937,19 @@ impl<R: Read + Send> Read for PrefixReader<R> {
     }
 }
 
-fn prepare_sequential_variant_reader(
+fn open_sequential_variant_source(
     path_display: String,
     reader: Box<dyn Read + Send>,
     len: u64,
-) -> Result<PreparedVariantReader, PipelineError> {
+) -> Result<VariantSource, PipelineError> {
     let (reader, compression) = detect_compression_from_prefix(reader)
         .map_err(|e| PipelineError::Io(format!("Error reading {path_display}: {e}")))?;
     let format = infer_variant_format_from_path(&path_display);
-    Ok(PreparedVariantReader {
-        reader,
-        len,
-        skip_header: false,
-        compression,
-        format,
-    })
+    let reader: Box<dyn Read + Send> = match compression {
+        VariantCompression::Bgzf => Box::new(WholeBgzf::new(reader, path_display)),
+        VariantCompression::Plain => reader,
+    };
+    Ok(VariantSource::new(reader, len, compression, format))
 }
 
 fn detect_compression_from_prefix(
@@ -3412,6 +3267,7 @@ mod tests {
         assert!(planned.byte_source().read_at(offset, &mut row).is_err());
     }
     use super::*;
+    use noodles_bgzf::io::Writer as BgzfWriter;
     use std::io::{BufRead, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -3847,6 +3703,59 @@ mod tests {
                 .expect("length"),
             8_589_934_592
         );
+    }
+
+    /// A stream that began a second file lost what it had read of it along with the header.
+    #[test]
+    fn a_folder_of_several_files_is_not_read_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+        fs::write(dir.path().join("chr1.vcf"), text).unwrap();
+        let mut read = String::new();
+        open_variant_source(dir.path()).unwrap().read_to_string(&mut read).unwrap();
+        assert_eq!(read, text);
+        fs::write(dir.path().join("chr2.vcf"), text).unwrap();
+        let refused = open_variant_source(dir.path()).err().expect("two files").to_string();
+        assert!(refused.contains("holds 2 variant files"), "{refused}");
+    }
+
+    /// Of a remote file that was cut off, the end is an error by its name, however little is read
+    /// at once.
+    #[test]
+    fn a_remote_part_cut_between_two_blocks_is_an_error() {
+        let mut whole = Vec::new();
+        let mut writer = BgzfWriter::new(&mut whole);
+        for text in ["##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n", "1\t100\t.\tA\tG\t.\t.\t.\n"] {
+            writer.write_all(text.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
+        drop(writer);
+        let last = whole.len() - BGZF_EOF_BLOCK.len();
+        let read = |file: &[u8], step: usize| {
+            let (name, len) = ("gs://bucket/chr1.vcf.gz".to_string(), file.len() as u64);
+            let mut source = open_sequential_variant_source(name, Box::new(io::Cursor::new(file.to_vec())), len).unwrap();
+            let mut buffer = vec![0; step];
+            loop {
+                match source.read(&mut buffer) {
+                    Ok(0) => return None,
+                    Ok(_) => {}
+                    Err(error) => return Some(error.to_string()),
+                }
+            }
+        };
+        let mut gzip = flate2::write::GzEncoder::new(whole[..last].to_vec(), flate2::Compression::default());
+        gzip.write_all(b"1\t200\t.\tA\tG\t.\t.\t.\n").unwrap();
+        let goes_on_as_gzip = gzip.finish().unwrap();
+        for step in [1, 7, 4096] {
+            // What a decoder refuses, or reads to its end, is left to it.
+            for file in [&whole[..], &whole[..last - 1], &whole[..last + 18], &goes_on_as_gzip] {
+                assert_eq!(read(file, step), None);
+            }
+            for cut in [last, last + 1, last + 17] {
+                let error = read(&whole[..cut], step).expect("a cut file");
+                assert!(error.contains("gs://bucket/chr1.vcf.gz' is truncated"), "{cut}, {step}: {error}");
+            }
+        }
     }
 
     fn should_skip_remote_test(err: &PipelineError) -> bool {

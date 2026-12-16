@@ -20,9 +20,13 @@ pub mod pipeline_error;
 /// The stderr logger the command-line programs install, so library warnings print.
 pub mod logging;
 
+pub(crate) mod assembly;
+
 pub(crate) mod genotype_table;
 
 pub mod files;
+pub(crate) mod filters;
+pub(crate) mod keep;
 pub mod bcf_genotypes;
 pub mod variant_header;
 
@@ -62,7 +66,6 @@ pub mod map;
 pub mod calibrate;
 
 /// The `gnomon score` orchestrator, compiled here once: the command-line
-/// programs and the in-process Python bindings both call its
-/// `run_gnomon_with_args`.
+/// programs and the in-process Python bindings both call its `run_gnomon`.
 #[path = "../score/main.rs"]
 pub mod score_main;

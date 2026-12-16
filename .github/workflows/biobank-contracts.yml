@@ -37,7 +37,7 @@ jobs:
       # evaluation and the simulator. The fits in test_study_models_binary.py and
       # test_study_models_survival.py need the study's gamfit wheel and
       # test_study_evaluate_reference.py needs R with the survival packages, so
-      # those three run on MSI.
+      # those three run on the cluster.
       - name: Validate study contracts
         working-directory: examples/biobank
         run: |

@@ -9,6 +9,7 @@
 // algorithm to handle genome-scale data.
 
 use crate::files::is_pgen_path;
+use crate::keep::kept_people;
 use crate::pipeline_error::PipelineError;
 use crate::score::cells::{ExactPlan, PlanError};
 use crate::score::io::{TextSource, open_plink_text_source, open_text_source};
@@ -2803,40 +2804,18 @@ mod tests {
     }
 
     #[test]
-    fn keep_files_name_people_by_iid_or_by_plink_fid_iid_rows() {
+    fn a_keep_file_leaves_people_in_the_order_of_the_fam() {
         let dir = tempfile::tempdir().unwrap();
-        let iids: Vec<String> = ["I0", "I1", "I2", "I3"].map(String::from).to_vec();
-        let keep = |text: &str| {
-            let path = dir.path().join("keep.txt");
-            std::fs::write(&path, text).unwrap();
-            resolve_person_subset(Some(&path), iids.clone())
-        };
-        let indices = |subset: PersonSubset| match subset {
-            PersonSubset::Indices(indices) => indices,
-            PersonSubset::All => panic!("a keep file selects a subset"),
-        };
+        let path = dir.path().join("keep.txt");
+        std::fs::write(&path, "I2\nI0\n").unwrap();
+        let iids: Vec<String> = ["I0", "I1", "I2"].map(String::from).to_vec();
+        let (subset, names, rows) = resolve_person_subset(Some(&path), iids.clone()).unwrap();
+        assert!(matches!(subset, PersonSubset::Indices(kept) if kept == [0, 2]));
+        assert_eq!((names, rows), (vec!["I0".to_string(), "I2".to_string()], vec![OriginalPersonIndex(0), OriginalPersonIndex(2)]));
 
-        let (by_iid, by_iid_names, by_iid_rows) = keep("I2\nI0\n").unwrap();
-        assert_eq!(indices(by_iid), vec![0, 2]);
-        assert_eq!(by_iid_names, vec!["I0", "I2"]);
-        assert_eq!(
-            by_iid_rows,
-            vec![OriginalPersonIndex(0), OriginalPersonIndex(2)]
-        );
-
-        // plink2's header, tab- and space-separated FID IID rows, and one person twice.
-        let (plink, plink_names, _) = keep("#FID\tIID\nF2\tI2\nF0 I0\nI2\n").unwrap();
-        assert_eq!(indices(plink), vec![0, 2]);
-        assert_eq!(plink_names, vec!["I0", "I2"]);
-
-        let error = keep("F9\tI9\n").unwrap_err().to_string();
-        assert!(error.contains("I9"), "the unmatched row is named: {error}");
-
-        // Without a keep file everyone is scored in .fam order.
         let (everyone, names, rows) = resolve_person_subset(None, iids.clone()).unwrap();
         assert!(matches!(everyone, PersonSubset::All));
-        assert_eq!(names, iids);
-        assert_eq!(rows, (0..4).map(OriginalPersonIndex).collect::<Vec<_>>());
+        assert_eq!((names, rows), (iids, (0..3).map(OriginalPersonIndex).collect::<Vec<_>>()));
     }
 
     #[test]
@@ -4159,84 +4138,18 @@ fn resolve_person_subset(
     keep_file: Option<&Path>,
     all_person_iids: Vec<String>,
 ) -> Result<(PersonSubset, Vec<String>, Vec<OriginalPersonIndex>), PrepError> {
-    if let Some(path) = keep_file {
-        eprintln!(
-            "> Subsetting individuals based on keep file: {}",
-            path.display()
-        );
-        let file = File::open(path).map_err(|e| PrepError::Io(e, path.to_path_buf()))?;
-        let reader = BufReader::new(file);
-        let lines_to_keep: AHashSet<String> = reader
-            .lines()
-            .filter_map(Result::ok)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !is_keep_header(s))
-            .collect();
-        // index_people has checked that every row index fits u32.
-        let iid_to_original_idx: AHashMap<&str, u32> = all_person_iids
-            .iter()
-            .enumerate()
-            .map(|(idx, iid)| (iid.as_str(), idx as u32))
-            .collect();
-
-        let mut found_people = Vec::with_capacity(lines_to_keep.len());
-        let mut missing_ids = Vec::new();
-
-        for line in lines_to_keep {
-            match resolve_keep_line(&line, &iid_to_original_idx) {
-                Some((original_idx, iid)) => found_people.push((original_idx, iid.to_string())),
-                None => missing_ids.push(line),
-            }
-        }
-
-        if !missing_ids.is_empty() {
-            return Err(PrepError::InconsistentKeepId(format_missing_ids_error(
-                missing_ids,
-            )));
-        }
-
-        found_people.sort_unstable_by_key(|(idx, _)| *idx);
-        // Someone listed both by IID and as `FID IID` is still one person.
-        found_people.dedup_by_key(|(idx, _)| *idx);
-        let final_person_iids = found_people.iter().map(|(_, iid)| iid.clone()).collect();
-        let output_to_fam = found_people
-            .iter()
-            .map(|&(idx, _)| OriginalPersonIndex(idx))
-            .collect();
-        let subset_indices = found_people.into_iter().map(|(idx, _)| idx).collect();
-        Ok((
-            PersonSubset::Indices(subset_indices),
-            final_person_iids,
-            output_to_fam,
-        ))
-    } else {
-        // index_people has checked that every row index fits u32.
-        let output_to_fam = (0..all_person_iids.len())
-            .map(|idx| OriginalPersonIndex(idx as u32))
-            .collect();
-        Ok((PersonSubset::All, all_person_iids, output_to_fam))
-    }
-}
-
-/// Resolves one keep-file line to a person. A line that is itself an IID is taken
-/// as always. Any other line of two or more fields is read as PLINK's
-/// `FID IID ...`, the layout `plink2 --keep` files use, and matched by its IID.
-fn resolve_keep_line<'a>(
-    line: &'a str,
-    iid_to_original_idx: &AHashMap<&str, u32>,
-) -> Option<(u32, &'a str)> {
-    if let Some(&idx) = iid_to_original_idx.get(line) {
-        return Some((idx, line));
-    }
-    let mut fields = line.split_whitespace();
-    fields.next()?;
-    let iid = fields.next()?;
-    iid_to_original_idx.get(iid).map(|&idx| (idx, iid))
-}
-
-/// The `#FID IID` or `#IID` header line plink2 writes above sample lists.
-fn is_keep_header(line: &str) -> bool {
-    line.starts_with("#FID") || line.starts_with("#IID")
+    // index_people has checked that every row index fits u32.
+    let Some(path) = keep_file else {
+        let rows = (0..all_person_iids.len()).map(|row| OriginalPersonIndex(row as u32)).collect();
+        return Ok((PersonSubset::All, all_person_iids, rows));
+    };
+    eprintln!("> Subsetting individuals based on keep file: {}", path.display());
+    let kept = kept_people(Some(path), all_person_iids.iter().map(String::as_str))
+        .map_err(PrepError::InconsistentKeepId)?;
+    let iids = kept.iter().map(|&row| all_person_iids[row].clone()).collect();
+    let kept: Vec<u32> = kept.into_iter().map(|row| row as u32).collect();
+    let rows = kept.iter().copied().map(OriginalPersonIndex).collect();
+    Ok((PersonSubset::Indices(kept), iids, rows))
 }
 
 /// Every IID of the filesets' shared `.fam`, in file order. Filesets must agree on
@@ -4319,29 +4232,6 @@ fn stream_fam_file(path: &Path) -> Result<Vec<String>, PrepError> {
     }
 
     Ok(iids)
-}
-
-fn format_missing_ids_error(missing_ids: Vec<String>) -> String {
-    let sample_size = 5;
-    let sample: Vec<_> = missing_ids.iter().take(sample_size).collect();
-    let sample_str = sample
-        .iter()
-        .map(|s| s.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if missing_ids.len() > sample_size {
-        format!(
-            "{} individuals from keep file not found. Sample: [{}...]",
-            missing_ids.len(),
-            sample_str
-        )
-    } else {
-        format!(
-            "{} individuals from keep file not found: [{}]",
-            missing_ids.len(),
-            sample_str
-        )
-    }
 }
 
 /// Parses only the headers of multiple score files to quickly build a complete,

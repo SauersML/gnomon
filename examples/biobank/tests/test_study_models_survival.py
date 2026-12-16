@@ -1,6 +1,6 @@
 """study/models/survival.py: every variant fits, persists and replays; CIFs are proper; refusals hold.
 
-Runs on MSI only (gamfit fits). The data are an age-scale world with delayed
+Runs on the cluster only (gamfit fits). The data are an age-scale world with delayed
 entry, a skewed score and competing death.
 """
 from __future__ import annotations

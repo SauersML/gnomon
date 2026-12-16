@@ -1,4 +1,4 @@
-"""Truth-math gates for study/simulate.py (MSI only; needs numpy, scipy, pandas and pyarrow).
+"""Truth-math gates for study/simulate.py (cluster only; needs numpy, scipy, pandas and pyarrow).
 
     pytest examples/biobank/tests/test_study_simulate.py
     python examples/biobank/tests/test_study_simulate.py --n 400000 --json report.json

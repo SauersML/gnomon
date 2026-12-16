@@ -2642,6 +2642,11 @@ mod tests {
         assert!(VariantScan::read(variants).is_none());
         assert!(infer_records(&cut, None, false).is_err());
 
+        // Cut between two blocks, every record left reads well: refused when it is opened.
+        std::fs::write(&cut, &compressed[..compressed.len() - crate::files::BGZF_EOF_BLOCK.len()])?;
+        let refused = infer_records(&cut, None, false).err().expect("a cut file").to_string();
+        assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
+
         // A BCF whose sample blocks hold bytes past their series, as noodles'
         // writer leaves after a triploid call: the second pass refuses it, and
         // the record reader reports the bytes it cannot read.
