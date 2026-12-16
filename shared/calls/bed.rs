@@ -5,29 +5,21 @@
 //! rows lie anywhere in them. Then each batch reads its own rows: from a local `.bed` with
 //! positional reads on the pool, from a remote one ahead of the caller.
 
-use super::{Alleles, Build, CallSource, Calls, Chrom, Positions, Sample, SiteBatch};
+use super::rows::{Row, Rows, Table, agree, failed, for_each_text, next_batch};
+use super::{Build, CallSource, Calls, Positions, Sample, SiteBatch};
 use crate::pipeline_error::PipelineError;
 use crate::range_fetch::PlannedReader;
-use crate::reader::BLOCKS_PER_WORKER;
 use crate::reader::object::{Object, join_near};
-use crate::reader::records::{Layout, complete_records, parts};
-use crate::reader::stream::{Bytes, InflatedStream};
 use rayon::prelude::*;
 use std::borrow::Cow;
-use std::fmt::Display;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// The first bytes of a `.bed` that keeps a variant's calls together.
-const MAGIC: [u8; 3] = [0x6c, 0x1b, 0x01];
+pub(super) const MAGIC: [u8; 3] = [0x6c, 0x1b, 0x01];
 /// Bytes of rows one task of a local read fills.
 const TASK_LEN: usize = 1 << 20;
 /// Unwanted bytes a local read takes in to reach its next row, instead of ending there.
 const LOCAL_GAP: u64 = 16 << 10;
-
-fn failed(path: &Path, message: impl Display) -> PipelineError {
-    PipelineError::Io(format!("'{}': {message}", path.display()))
-}
 
 /// One cohort in one or more PLINK 1 filesets.
 pub struct BedCalls {
@@ -42,30 +34,11 @@ struct Fileset {
     bed: Object,
 }
 
-/// A wanted row, by where it lies in the genome and in the files.
-struct Row {
-    /// Its chromosome's place among those the files name, in genome order.
-    chrom: u32,
-    pos: u32,
-    fileset: u32,
-    row: u64,
-    /// Where its alleles start in the text that holds all rows', and the length of each.
-    alleles: usize,
-    lengths: (u32, u32),
-}
-
-/// The wanted rows of a pass, in genome order.
-struct Rows {
-    chroms: Vec<Chrom>,
-    rows: Vec<Row>,
-    alleles: String,
-}
-
 impl BedCalls {
     /// Opens the filesets at `prefixes`, local or remote, each given without an extension or by
     /// its `.bed`. Every `.fam` must list the same people in the same order.
     pub fn open(prefixes: &[PathBuf]) -> Result<Self, PipelineError> {
-        let mut samples: Option<(PathBuf, Vec<Sample>)> = None;
+        let mut samples = None;
         let mut filesets = Vec::with_capacity(prefixes.len());
         for prefix in prefixes {
             let member = |extension: &str| {
@@ -74,14 +47,7 @@ impl BedCalls {
             };
             let fam = member("fam");
             let people = read_fam(&fam)?;
-            match &samples {
-                Some((first, listed)) if *listed != people => {
-                    let message = format!("it does not list the people of '{}', in its order", first.display());
-                    return Err(failed(&fam, message));
-                }
-                Some(_) => {}
-                None => samples = Some((fam, people)),
-            }
+            agree(&mut samples, fam, people)?;
             let bed = Object::open(&member("bed"))?;
             let mut magic = [0u8; MAGIC.len()];
             bed.read_at(0, &mut magic).map_err(|err| failed(bed.path(), err))?;
@@ -111,17 +77,13 @@ impl BedCalls {
     /// The rows at `wanted` positions of every fileset, whose `.bed` must hold a row for every
     /// line of its `.bim` and nothing more.
     fn rows(&self, wanted: Option<&Positions>) -> Result<Rows, PipelineError> {
-        let mut found = Rows {
-            chroms: Vec::new(),
-            rows: Vec::new(),
-            alleles: String::new(),
-        };
+        let mut found = Rows::default();
         for (number, fileset) in self.filesets.iter().enumerate() {
-            let lines = found.read_bim(&fileset.bim, number as u32, wanted)?;
-            let expected = MAGIC.len() as u64 + lines * self.stride as u64;
+            let (variants, _) = found.read(&fileset.bim, Table::Bim, number as u32, wanted)?;
+            let expected = MAGIC.len() as u64 + u64::from(variants) * self.stride as u64;
             if let Some(len) = fileset.bed.len().filter(|&len| len != expected) {
                 let message = format!(
-                    "it holds {len} bytes, not the {expected} of {lines} variants and {} people: it is truncated, or of another .bim or .fam",
+                    "it holds {len} bytes, not the {expected} of {variants} variants and {} people: it is truncated, or of another .bim or .fam",
                     self.samples.len()
                 );
                 return Err(failed(fileset.bed.path(), message));
@@ -133,7 +95,7 @@ impl BedCalls {
 
     /// Where `row` starts in its `.bed`.
     fn offset(&self, row: &Row) -> u64 {
-        MAGIC.len() as u64 + row.row * self.stride as u64
+        MAGIC.len() as u64 + u64::from(row.record) * self.stride as u64
     }
 
     /// The remote filesets' readers, each of which fetches the `rows` of its `.bed` ahead. There
@@ -172,13 +134,8 @@ impl BedCalls {
                 .zip(calls.par_chunks_mut(per_task * stride))
                 .try_for_each_init(Vec::new, |span, (rows, calls)| self.read_task(rows, calls, span))?;
         }
-        // Bits past the last person are padding, which a file may fill with anything.
-        let used = self.samples.len() % 4;
-        if used > 0 {
-            let mask = (1u8 << (2 * used)) - 1;
-            for calls in calls.chunks_exact_mut(stride) {
-                calls[stride - 1] &= mask;
-            }
+        for calls in calls.chunks_exact_mut(stride) {
+            clear_padding(calls, self.samples.len());
         }
         Ok(())
     }
@@ -187,15 +144,15 @@ impl BedCalls {
     fn read_task(&self, rows: &[Row], calls: &mut [u8], span: &mut Vec<u8>) -> Result<(), PipelineError> {
         let stride = self.stride;
         let near = |a: &Row, b: &Row| {
-            a.fileset == b.fileset && b.row > a.row && (b.row - a.row - 1) * stride as u64 <= LOCAL_GAP
+            a.fileset == b.fileset && b.record > a.record && u64::from(b.record - a.record - 1) * stride as u64 <= LOCAL_GAP
         };
         let mut rest = calls;
         for run in rows.chunk_by(near) {
             let (calls, tail) = std::mem::take(&mut rest).split_at_mut(run.len() * stride);
             rest = tail;
             let bed = &self.filesets[run[0].fileset as usize].bed;
-            let first = run[0].row;
-            let rows_spanned = (run[run.len() - 1].row - first + 1) as usize;
+            let first = run[0].record;
+            let rows_spanned = (run[run.len() - 1].record - first + 1) as usize;
             if rows_spanned == run.len() {
                 bed.read_at(self.offset(&run[0]), calls)
                     .map_err(|err| failed(bed.path(), err))?;
@@ -205,7 +162,7 @@ impl BedCalls {
             bed.read_at(self.offset(&run[0]), span)
                 .map_err(|err| failed(bed.path(), err))?;
             for (row, calls) in run.iter().zip(calls.chunks_exact_mut(stride)) {
-                let start = (row.row - first) as usize * stride;
+                let start = (row.record - first) as usize * stride;
                 calls.copy_from_slice(&span[start..start + stride]);
             }
         }
@@ -228,209 +185,32 @@ impl CallSource for BedCalls {
         budget: usize,
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
-        let Rows { chroms, rows, alleles } = self.rows(wanted)?;
-        let ahead = self.read_ahead(&rows);
-        let most = (budget / self.stride.max(1)).max(1);
+        let found = self.rows(wanted)?;
+        let ahead = self.read_ahead(&found.rows);
         let mut calls = Vec::new();
-        let mut rest = &rows[..];
-        while let Some(first) = rest.first() {
-            // As many whole positions of one chromosome as fit, or one that does not.
-            let mut len = 0;
-            for site in rest.chunk_by(|a, b| (a.chrom, a.pos) == (b.chrom, b.pos)) {
-                if site[0].chrom != first.chrom || (len > 0 && len + site.len() > most) {
-                    break;
-                }
-                len += site.len();
-            }
-            let (batch, tail) = rest.split_at(len);
+        let mut rest = &found.rows[..];
+        while !rest.is_empty() {
+            let (len, _) = next_batch(rest, budget, |_| false, |_| self.stride);
+            let (rows, tail) = rest.split_at(len);
             rest = tail;
             calls.resize(len * self.stride, 0);
-            self.read(batch, &ahead, &mut calls)?;
-            let mut named = Alleles::default();
-            for row in batch {
-                let (first, second) = (row.lengths.0 as usize, row.lengths.1 as usize);
-                let text = &alleles[row.alleles..row.alleles + first + second];
-                named.push(&text[..first], &text[first..]);
-            }
-            visit(SiteBatch {
-                chrom: chroms[first.chrom as usize].clone(),
-                pos: batch.iter().map(|row| row.pos).collect(),
-                alleles: named,
-                record: (0..len as u32).collect(),
-                declared: vec![false; len],
-                calls: Calls::Hard {
-                    bytes: Cow::Borrowed(&calls[..]),
-                    stride: self.stride,
-                },
-            })?;
+            self.read(rows, &ahead, &mut calls)?;
+            let calls = Calls::Hard {
+                bytes: Cow::Borrowed(&calls[..]),
+                stride: self.stride,
+            };
+            visit(found.batch(rows, false, calls))?;
         }
         Ok(())
     }
 }
 
-/// What one part of a `.bim` holds.
-struct BimPart {
-    /// The chromosomes of its rows, by the number its rows give.
-    chroms: Vec<Chrom>,
-    /// Its wanted rows, numbered from its first line, with their alleles in `alleles`.
-    rows: Vec<Row>,
-    alleles: String,
-    lines: u64,
-    /// The first line that is not a `.bim` row, with what is wrong with it.
-    bad: Option<(u64, String)>,
-}
-
-impl BimPart {
-    fn parse(text: &[u8], wanted: Option<&Positions>) -> Self {
-        let mut part = Self {
-            chroms: Vec::new(),
-            rows: Vec::new(),
-            alleles: String::new(),
-            lines: 0,
-            bad: None,
-        };
-        // Neighbouring rows are mostly of one chromosome, spelled one way.
-        let mut label = String::new();
-        let mut number = 0u32;
-        let mut positions: &[u32] = &[];
-        for line in text.split_inclusive(|&byte| byte == b'\n') {
-            let row = part.lines;
-            part.lines += 1;
-            let (chrom, pos, first, second) = match bim_fields(line) {
-                Ok(fields) => fields,
-                Err(problem) => {
-                    part.bad = Some((row, problem));
-                    break;
-                }
-            };
-            let Some(pos) = pos else {
-                continue;
-            };
-            if part.chroms.is_empty() || chrom != label {
-                let named = Chrom::parse(chrom);
-                positions = wanted.map_or(&[][..], |wanted| wanted.on(&named));
-                number = part.chroms.iter().position(|held| *held == named).unwrap_or_else(|| {
-                    part.chroms.push(named);
-                    part.chroms.len() - 1
-                }) as u32;
-                label.clear();
-                label.push_str(chrom);
-            }
-            if wanted.is_some() && positions.binary_search(&pos).is_err() {
-                continue;
-            }
-            part.rows.push(Row {
-                chrom: number,
-                pos,
-                fileset: 0,
-                row,
-                alleles: part.alleles.len(),
-                lengths: (first.len() as u32, second.len() as u32),
-            });
-            part.alleles.push_str(first);
-            part.alleles.push_str(second);
-        }
-        part
+/// Zeroes what follows the last of `people` in a row of 2-bit codes: a file may write any bits
+/// there.
+pub(super) fn clear_padding(row: &mut [u8], people: usize) {
+    if let (Some(last), used @ 1..) = (row.last_mut(), people % 4) {
+        *last &= (1u8 << (2 * used)) - 1;
     }
-}
-
-/// The chromosome, position and two alleles of a `.bim` line. PLINK passes over a row whose
-/// position is negative, which has none here.
-fn bim_fields(line: &[u8]) -> Result<(&str, Option<u32>, &str, &str), String> {
-    let text = std::str::from_utf8(line).map_err(|err| err.to_string())?;
-    let mut fields = text.split_ascii_whitespace();
-    let mut next = || {
-        fields
-            .next()
-            .ok_or_else(|| "it has fewer than the six columns of a .bim row".to_string())
-    };
-    let chrom = next()?;
-    next()?;
-    next()?;
-    let pos = next()?;
-    let ignored = pos.parse::<i64>().is_ok_and(|pos| pos < 0);
-    let pos = match pos.parse::<u32>() {
-        Ok(pos) => Some(pos),
-        Err(_) if ignored => None,
-        Err(_) => return Err(format!("'{pos}' is not a position")),
-    };
-    Ok((chrom, pos, next()?, next()?))
-}
-
-impl Rows {
-    /// Adds the wanted rows of the `.bim` at `path`, and gives how many lines it holds.
-    fn read_bim(&mut self, path: &Path, fileset: u32, wanted: Option<&Positions>) -> Result<u64, PipelineError> {
-        let mut lines = 0u64;
-        for_each_text(path, |text| {
-            let ranges = parts(Layout::Vcf, text, rayon::current_num_threads().max(1) * 4);
-            let found: Vec<BimPart> = ranges
-                .into_par_iter()
-                .map(|range| BimPart::parse(&text[range], wanted))
-                .collect();
-            for part in found {
-                if let Some((line, problem)) = part.bad {
-                    return Err(failed(path, format!("line {}: {problem}", lines + line + 1)));
-                }
-                let numbers: Vec<u32> = part.chroms.into_iter().map(|chrom| self.number(chrom)).collect();
-                let start = self.alleles.len();
-                self.alleles.push_str(&part.alleles);
-                self.rows.extend(part.rows.into_iter().map(|row| Row {
-                    chrom: numbers[row.chrom as usize],
-                    fileset,
-                    row: lines + row.row,
-                    alleles: start + row.alleles,
-                    ..row
-                }));
-                lines += part.lines;
-            }
-            Ok(())
-        })?;
-        Ok(lines)
-    }
-
-    fn number(&mut self, chrom: Chrom) -> u32 {
-        let held = self.chroms.iter().position(|held| *held == chrom);
-        held.unwrap_or_else(|| {
-            self.chroms.push(chrom);
-            self.chroms.len() - 1
-        }) as u32
-    }
-
-    /// Puts the chromosomes and the rows in genome order.
-    fn sort(&mut self) {
-        let mut order: Vec<usize> = (0..self.chroms.len()).collect();
-        order.sort_by(|&a, &b| self.chroms[a].cmp(&self.chroms[b]));
-        let mut place = vec![0u32; order.len()];
-        for (index, &chrom) in order.iter().enumerate() {
-            place[chrom] = index as u32;
-        }
-        self.chroms = order.iter().map(|&chrom| self.chroms[chrom].clone()).collect();
-        self.rows.par_iter_mut().for_each(|row| row.chrom = place[row.chrom as usize]);
-        let key = |row: &Row| (row.chrom, row.pos, row.fileset, row.row);
-        if !self.rows.is_sorted_by_key(key) {
-            self.rows.par_sort_unstable_by_key(key);
-        }
-    }
-}
-
-/// Gives `visit` the text of the file at `path`, compressed or not, in pieces of whole lines.
-fn for_each_text(
-    path: &Path,
-    mut visit: impl FnMut(&[u8]) -> Result<(), PipelineError>,
-) -> Result<(), PipelineError> {
-    let unread = |err: std::io::Error| failed(path, err);
-    let mut stream = InflatedStream::whole(Arc::new(Object::open(path)?)).map_err(unread)?;
-    stream.read_ahead();
-    let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER;
-    let mut text = Bytes::default();
-    let mut more = true;
-    while more {
-        more = stream.fill(&mut text, blocks).map_err(unread)?;
-        let (whole, _) = complete_records(Layout::Vcf, text.filled(), !more);
-        visit(&text.filled()[..whole])?;
-        text.consume(whole);
-    }
-    Ok(())
 }
 
 /// The people a `.fam` lists.
@@ -460,14 +240,12 @@ fn read_fam(path: &Path) -> Result<Vec<Sample>, PipelineError> {
         }
         Ok(())
     })?;
-    if samples.is_empty() {
-        return Err(failed(path, "it lists no people"));
-    }
     Ok(samples)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::Chrom;
     use super::*;
     use crate::reader::tests::serve;
 

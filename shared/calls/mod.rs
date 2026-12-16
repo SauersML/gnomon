@@ -6,8 +6,11 @@
 //! at a position come in one batch, so a caller can settle a site from its batch alone.
 
 mod bed;
+mod pgen;
+mod rows;
 
 pub use bed::BedCalls;
+pub use pgen::PgenCalls;
 
 pub use crate::adapt_plink2::GenomeBuild as Build;
 use crate::pipeline_error::PipelineError;
@@ -152,15 +155,24 @@ pub enum Calls<'a> {
     /// 0 for none, 2 for one, 3 for two and 1 for a missing call. A row takes `stride` bytes, and
     /// the codes past its last person are 0.
     Hard { bytes: Cow<'a, [u8]>, stride: usize },
-    /// Copies of the second allele, a digit count a person: `digits * 10^-places` with one
-    /// `places` a row, and `i32::MIN` for a missing dosage.
-    Dosed { digits: Vec<i32>, places: Vec<u8> },
+    /// Copies of the second allele: each person's count of the row's unit, exactly, and
+    /// `i32::MIN` for a missing dosage.
+    Dosed { digits: Vec<i32>, units: Vec<Unit> },
+}
+
+/// The part of a copy that a row of dosages counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// 10 to the power of minus this, as a VCF writes a dosage.
+    Decimal(u8),
+    /// 2 to the power of minus this: a `.pgen` stores 16,384ths, `Binary(14)`.
+    Binary(u8),
 }
 
 /// One person of a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sample {
-    /// The family a `.fam` or `.psam` names; `0` where the file names none.
+    /// The family a `.fam` or `.psam` names; the IID where a `.psam` names none.
     pub fid: String,
     pub iid: String,
     /// 1 for male, 2 for female and 0 where the file does not say.

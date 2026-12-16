@@ -329,9 +329,9 @@ fn open_reading(
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #[derive(Clone)]
-struct PsamInfo {
+pub(crate) struct PsamInfo {
     n_samples: usize,
-    fam_rows: Vec<FamRow>,
+    pub(crate) fam_rows: Vec<FamRow>,
 }
 
 #[derive(Clone, Default)]
@@ -347,12 +347,12 @@ struct PsamColumns {
 }
 
 #[derive(Clone, Default)]
-struct FamRow {
-    fid: String,
-    iid: String,
+pub(crate) struct FamRow {
+    pub(crate) fid: String,
+    pub(crate) iid: String,
     pat: String,
     mat: String,
-    sex: String,
+    pub(crate) sex: String,
     phe: String,
 }
 
@@ -366,7 +366,7 @@ impl FamRow {
 }
 
 impl PsamInfo {
-    fn from_psam(source: &mut dyn TextSource) -> Result<Self, PipelineError> {
+    pub(crate) fn from_psam(source: &mut dyn TextSource) -> Result<Self, PipelineError> {
         let mut header_tokens: Option<Vec<String>> = None;
         let mut columns: Option<PsamColumns> = None;
         let mut fam_rows: Vec<FamRow> = Vec::new();
@@ -559,7 +559,7 @@ struct VariantPlan {
 }
 
 #[derive(Clone, Copy)]
-struct PvarCols {
+pub(crate) struct PvarCols {
     chrom: usize,
     id: usize,
     pos: usize,
@@ -908,24 +908,24 @@ fn trim_text(text: &str) -> (&str, bool) {
 
 /// The ALT alleles of a `.pvar` ALT field, in order: its comma-separated parts but
 /// the empty ones and `.`. A field holds no whitespace, so no part needs trimming.
-fn alt_alleles(alt: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn alt_alleles(alt: &str) -> impl Iterator<Item = &str> {
     alt.split(',').filter(|a| !a.is_empty() && *a != ".")
 }
 
 /// The columns of one `.pvar` data line that a plan or a virtual `.bim` row
 /// needs, split without collecting every field.
-struct PvarFields<'a> {
-    chrom: Option<&'a str>,
+pub(crate) struct PvarFields<'a> {
+    pub(crate) chrom: Option<&'a str>,
     id: Option<&'a str>,
-    pos: Option<&'a str>,
-    refa: Option<&'a str>,
-    alt: Option<&'a str>,
+    pub(crate) pos: Option<&'a str>,
+    pub(crate) refa: Option<&'a str>,
+    pub(crate) alt: Option<&'a str>,
 }
 
 impl<'a> PvarFields<'a> {
     /// `line`'s fields, split as `split_whitespace` splits it; `ascii` says `line` is
     /// known to be ASCII, which lets it be split on bytes.
-    fn split(line: &'a str, cols: PvarCols, ascii: bool) -> Self {
+    pub(crate) fn split(line: &'a str, cols: PvarCols, ascii: bool) -> Self {
         let mut fields = Self {
             chrom: None,
             id: None,
@@ -1038,7 +1038,7 @@ pub(crate) struct PvarLayout {
 }
 
 /// A `.pvar` line as every reader of the file reads it.
-enum PvarLine<'l> {
+pub(crate) enum PvarLine<'l> {
     /// A data line, trimmed, with the columns that read it and whether it is known to
     /// be ASCII.
     Data(&'l str, PvarCols, bool),
@@ -1051,7 +1051,7 @@ enum PvarLine<'l> {
 impl PvarLayout {
     /// Reads one line, without its line ending, in this layout, which a header line
     /// replaces and a first data line sets.
-    fn read<'l>(&mut self, line: &'l [u8]) -> Result<PvarLine<'l>, PipelineError> {
+    pub(crate) fn read<'l>(&mut self, line: &'l [u8]) -> Result<PvarLine<'l>, PipelineError> {
         let s = str::from_utf8(line)
             .map_err(|e| PipelineError::Io(format!("Invalid UTF-8 in .pvar: {e}")))?;
         let (trimmed, ascii) = trim_text(s);
@@ -1596,9 +1596,44 @@ struct VirtualBed {
 }
 
 /// A decoder and the hard-call scratch it decodes into.
-struct Decoding {
+pub(crate) struct Decoding {
     decoder: PgenDecoder,
     hard_buf: Vec<u8>,
+}
+
+impl Decoding {
+    /// Writes each person's copies of `record`'s ALT number `alt`, from 1, into `row` as PLINK
+    /// 2-bit codes.
+    pub(crate) fn hard_calls(&mut self, record: u32, alt: u16, row: &mut [u8]) -> Result<(), PipelineError> {
+        let one_alt = self.decoder.alt_counts.get(record as usize) == Some(&1);
+        if !(one_alt && self.decoder.try_decode_packed_block(record, row)) {
+            self.hard_buf.clear();
+            self.hard_buf.resize(self.decoder.n, 255);
+            self.decoder
+                .decode_variant_hardcalls(record, alt, &mut self.hard_buf, None)?;
+            VirtualBed::pack_to_block(row, &self.hard_buf);
+        }
+        count_other_allele(row);
+        Ok(())
+    }
+
+    /// Writes each person's copies of `record`'s ALT number `alt`, from 1, into `row`, in 16,384ths
+    /// of a copy, and `i32::MIN` for a missing call. A stored dosage stands before the hard call
+    /// beside it, as in plink2.
+    pub(crate) fn dosages(&mut self, record: u32, alt: u16, row: &mut [i32]) -> Result<(), PipelineError> {
+        self.hard_buf.clear();
+        self.hard_buf.resize(self.decoder.n, 255);
+        self.decoder
+            .decode_variant(record, alt, &mut self.hard_buf, None, Some(row))
+    }
+}
+
+/// Makes 2-bit codes that count one of two alleles count the other: 0 and 3 trade places.
+pub(crate) fn count_other_allele(row: &mut [u8]) {
+    for codes in row {
+        let homozygous = !(*codes ^ (*codes >> 1)) & 0x55;
+        *codes ^= homozygous | (homozygous << 1);
+    }
 }
 
 /// The decoders no read holds, in a lock-free queue. A read takes one for the blocks it
@@ -1607,26 +1642,26 @@ struct Decoding {
 /// never more than reads ever ran at once. A decoder keeps the LD anchor it decoded last,
 /// which serves the records after it in its variant block. Which decoder serves a block
 /// decides nothing about its bytes.
-struct DecoderPool {
+pub(crate) struct DecoderPool {
     template: PgenDecoder,
     idle: SegQueue<Decoding>,
 }
 
 /// A decoder taken from a [`DecoderPool`], given back when this is dropped.
-struct TakenDecoding<'a> {
+pub(crate) struct TakenDecoding<'a> {
     pool: &'a DecoderPool,
     decoding: Option<Decoding>,
 }
 
 impl DecoderPool {
-    fn new(template: PgenDecoder) -> Self {
+    pub(crate) fn new(template: PgenDecoder) -> Self {
         Self {
             template,
             idle: SegQueue::new(),
         }
     }
 
-    fn take(&self) -> TakenDecoding<'_> {
+    pub(crate) fn take(&self) -> TakenDecoding<'_> {
         let decoding = self.idle.pop().unwrap_or_else(|| Decoding {
             decoder: self.template.fork(),
             hard_buf: Vec::new(),
@@ -1636,10 +1671,16 @@ impl DecoderPool {
             decoding: Some(decoding),
         }
     }
+
+    /// Where `record` lies in the file, and where the record does that it is written against, or
+    /// an empty range.
+    pub(crate) fn record_ranges(&self, record: u32) -> Result<[std::ops::Range<u64>; 2], PipelineError> {
+        self.template.record_ranges(record as usize)
+    }
 }
 
 impl TakenDecoding<'_> {
-    fn decoding(&mut self) -> &mut Decoding {
+    pub(crate) fn decoding(&mut self) -> &mut Decoding {
         self.decoding
             .as_mut()
             .expect("a taken decoder is held until it is given back")
@@ -2031,7 +2072,7 @@ impl ByteRangeSource for LocalFileByteRangeSource {
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PgenMode {
+pub(crate) enum PgenMode {
     Bed = 0x01,
     FixHard = 0x02,
     FixDosage = 0x03,
@@ -2078,7 +2119,7 @@ fn read_varint_from_source(
 }
 
 #[derive(Debug, Clone)]
-struct PgenHeader {
+pub(crate) struct PgenHeader {
     mode: PgenMode,
     m_variants: u32,
     n_samples: u32,
@@ -2089,7 +2130,19 @@ struct PgenHeader {
 }
 
 impl PgenHeader {
-    fn parse(src: &dyn ByteRangeSource) -> Result<Self, PipelineError> {
+    /// Whether the file is a `.bed` under another name.
+    pub(crate) fn is_bed(&self) -> bool {
+        self.mode == PgenMode::Bed
+    }
+
+    /// Whether `record` stores dosages beside its hard calls.
+    pub(crate) fn holds_dosages(&self, record: u32) -> bool {
+        self.rec_types
+            .get(record as usize)
+            .is_some_and(|kind| kind & 0b0110_0000 != 0)
+    }
+
+    pub(crate) fn parse(src: &dyn ByteRangeSource) -> Result<Self, PipelineError> {
         if src.len() < 3 {
             return Err(ioerr("PGEN file too small"));
         }
@@ -2683,7 +2736,7 @@ fn build_stride_offsets(hdr: &PgenHeader, n_samples: usize) -> Result<Vec<u64>, 
     }
 }
 
-struct PgenDecoder {
+pub(crate) struct PgenDecoder {
     src: Arc<dyn ByteRangeSource>,
     hdr: Arc<PgenHeader>,
     n: usize,
@@ -2711,7 +2764,7 @@ struct PgenDecoder {
 }
 
 impl PgenDecoder {
-    fn new(
+    pub(crate) fn new(
         src: Arc<dyn ByteRangeSource>,
         hdr: PgenHeader,
         n_samples_from_psam: usize,
@@ -2818,6 +2871,21 @@ impl PgenDecoder {
         }
     }
 
+    /// As [`DecoderPool::record_ranges`].
+    fn record_ranges(&self, idx: usize) -> Result<[std::ops::Range<u64>; 2], PipelineError> {
+        let range = |idx| {
+            self.record_offset_len(idx)
+                .map(|(offset, len, _)| offset..offset + len as u64)
+        };
+        let (_, _, kind) = self.record_offset_len(idx)?;
+        let anchor = if matches!(kind & 0x07, 2 | 3) {
+            range(self.ld_anchor_index(idx)?)?
+        } else {
+            0..0
+        };
+        Ok([range(idx)?, anchor])
+    }
+
     /// Reads record `idx` into `self.scratch`, returning its byte length and
     /// record type.
     fn load_record(&mut self, idx: usize) -> Result<(usize, u8), PipelineError> {
@@ -2897,6 +2965,19 @@ impl PgenDecoder {
         alt_ord_1b: u16,
         dst: &mut [u8],
         sample_ploidy: Option<&[u8]>,
+    ) -> Result<(), PipelineError> {
+        self.decode_variant(in_idx, alt_ord_1b, dst, sample_ploidy, None)
+    }
+
+    /// Decodes a record's hard calls into `dst`. A stored dosage is rounded into a missing one, or,
+    /// with `kept`, every person's copies of the ALT are written there, dosages first.
+    fn decode_variant(
+        &mut self,
+        in_idx: u32,
+        alt_ord_1b: u16,
+        dst: &mut [u8],
+        sample_ploidy: Option<&[u8]>,
+        mut kept: Option<&mut [i32]>,
     ) -> Result<(), PipelineError> {
         if dst.len() != self.n {
             return Err(ioerr("Hardcall buffer length must equal sample count"));
@@ -3026,6 +3107,19 @@ impl PgenDecoder {
         }
 
         let has_dosage = (rec_ty & 0b0110_0000) != 0;
+        if let Some(kept) = kept.as_deref_mut() {
+            if kept.len() != n {
+                return Err(ioerr("Dosage buffer length must equal sample count"));
+            }
+            if has_dosage && alt_count > 1 {
+                return Err(ioerr(
+                    "it stores dosages of several ALT alleles, which plink2 does not read either; split it by allele",
+                ));
+            }
+            for (copies, &call) in kept.iter_mut().zip(&a1dosage) {
+                *copies = if call == 255 { i32::MIN } else { i32::from(call) << 14 };
+            }
+        }
 
         // Multiallelic dosage tracks (#5-#10) are intentionally ignored for
         // alternate alleles beyond the first; keep hard-call derived values
@@ -3040,7 +3134,7 @@ impl PgenDecoder {
         // the dosage track leaves the variant unclaimed, so a later
         // representative visit can still count it.
         let meter: &DosageCoercionMeter = &**dosage_meter;
-        let accounting = (!has_dosage || decode_dosage) && meter.claim(idx);
+        let accounting = kept.is_none() && (!has_dosage || decode_dosage) && meter.claim(idx);
         if accounting {
             meter.note_variant(has_dosage);
         }
@@ -3063,13 +3157,11 @@ impl PgenDecoder {
                 if decode_dosage {
                     for (i, &sid) in ids.iter().enumerate() {
                         let v = u16::from_le_bytes([buf[cursor + 2 * i], buf[cursor + 2 * i + 1]]);
-                        absorb_dosage_entry(
-                            &mut a1dosage,
-                            sid as usize,
-                            v,
-                            sample_ploidy,
-                            entry_meter,
-                        );
+                        let s = sid as usize;
+                        match kept.as_deref_mut() {
+                            Some(kept) => keep_dosage(kept, s, v)?,
+                            None => absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter),
+                        }
                     }
                 }
                 cursor += need;
@@ -3084,7 +3176,10 @@ impl PgenDecoder {
                 if decode_dosage {
                     for s in 0..n {
                         let v = u16::from_le_bytes([buf[cursor + 2 * s], buf[cursor + 2 * s + 1]]);
-                        absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter);
+                        match kept.as_deref_mut() {
+                            Some(kept) => keep_dosage(kept, s, v)?,
+                            None => absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter),
+                        }
                     }
                 }
                 cursor += need;
@@ -3101,7 +3196,10 @@ impl PgenDecoder {
                 if decode_dosage {
                     for (i, &s) in present.iter().enumerate() {
                         let v = u16::from_le_bytes([buf[cursor + 2 * i], buf[cursor + 2 * i + 1]]);
-                        absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter);
+                        match kept.as_deref_mut() {
+                            Some(kept) => keep_dosage(kept, s, v)?,
+                            None => absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter),
+                        }
                     }
                 }
                 cursor += need;
@@ -4129,6 +4227,18 @@ fn format_dosage_alarm(report: &DosageCoercionReport, n_samples: usize) -> Strin
     );
     let _ = writeln!(out, "{rule}\n");
     out
+}
+
+/// Writes the stored dosage `v` of person `s`, in 16,384ths of a copy, unless it is missing.
+fn keep_dosage(kept: &mut [i32], s: usize, v: u16) -> Result<(), PipelineError> {
+    match (kept.get_mut(s), v) {
+        (Some(_), 65535) => Ok(()),
+        (Some(copies), 0..=32768) => {
+            *copies = i32::from(v);
+            Ok(())
+        }
+        _ => Err(ioerr("it holds a dosage above two copies, or of a person past the last")),
+    }
 }
 
 /// Applies one PGEN dosage entry to the hard-call vector, and records what that
