@@ -1991,35 +1991,6 @@ fn run_project_inner(
         projection_start.elapsed().as_secs_f64()
     );
 
-    // Compact per-PC score distribution. Computed for free from the scores
-    // already in the sink (no extra allocation). An inflated standard deviation
-    // is the clearest signal of a degenerate projection (e.g. solved on too few
-    // shared variants), so surfacing it by default makes such runs obvious.
-    {
-        let score_matrix = score_sink.as_mat_mut()?;
-        let n = score_matrix.nrows();
-        if n > 0 {
-            println!("Per-PC projection score distribution (n={n}):");
-            for k in 0..score_matrix.ncols() {
-                let (mut sum, mut sum_sq) = (0.0f64, 0.0f64);
-                let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-                for i in 0..n {
-                    let v = score_matrix[(i, k)];
-                    sum += v;
-                    sum_sq += v * v;
-                    min = min.min(v);
-                    max = max.max(v);
-                }
-                let mean = sum / n as f64;
-                let std = (sum_sq / n as f64 - mean * mean).max(0.0).sqrt();
-                println!(
-                    "  PC{:<2} mean={mean:+.4} std={std:.4} min={min:+.4} max={max:+.4}",
-                    k + 1
-                );
-            }
-        }
-    }
-
     let finalize_start = Instant::now();
     let scores = score_sink.path().to_path_buf();
     let scores_metadata = score_sink.finalize()?;
