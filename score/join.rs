@@ -97,7 +97,7 @@ impl<'w> Join<'w> {
         batch: &SiteBatch<'_>,
         rows: Range<usize>,
         unit: Unit,
-    ) -> Result<(Joined, Found), String> {
+    ) -> (Joined, Found) {
         let mut plan = Plan { rows: batch.len(), terms: Vec::new(), recipes: Vec::new() };
         let mut found = Found::new(self.found.matched.len(), self.found.unmatched.is_some());
         if let Some(chromosome) = batch.chrom.number()
@@ -114,7 +114,7 @@ impl<'w> Join<'w> {
                 next += absent;
                 let here = self.weights[next..].iter().take_while(|weight| weight.key() == key).count();
                 if here > 0 {
-                    self.site(batch, rows, &self.weights[next..next + here], &mut plan, &mut found)?;
+                    self.site(batch, rows, &self.weights[next..next + here], &mut plan, &mut found);
                 }
                 next += here;
             }
@@ -136,7 +136,7 @@ impl<'w> Join<'w> {
         for (position, variant, doses) in doses {
             found.conflicts.add(doses, || format!("{}:{position} {variant}", batch.chrom));
         }
-        Ok((Joined { made, terms }, found))
+        (Joined { made, terms }, found)
     }
 
     /// Adds what a stretch of the genotypes has. The stretches come in genome order.
@@ -172,7 +172,7 @@ impl<'w> Join<'w> {
         weights: &[Weight],
         plan: &mut Plan,
         found: &mut Found,
-    ) -> Result<(), String> {
+    ) {
         let pairs = self.pairs;
         let declared = batch.declared[rows.clone()].iter().all(|&declared| declared);
         // The rows as the site rule reads them, and for each, the batch's row and whether it holds one
@@ -221,37 +221,26 @@ impl<'w> Join<'w> {
             let decision = match decisions.iter().find(|(pair, _)| *pair == weight.pair) {
                 Some(&(_, decision)) => decision,
                 None => {
-                    let decision = site.match_row(effect, other);
+                    let decision = match (site.match_row(effect, other), site.listed_twice()) {
+                        // A record that lists an ALT twice leaves its copies unknown, and so the REF's.
+                        (RowMatch::Scores(SiteAllele::Reference(_)), Some(_)) => RowMatch::Several,
+                        (RowMatch::Scores(allele), Some(twice)) if allele.variant() == twice => RowMatch::Several,
+                        (decision, _) => decision,
+                    };
                     decisions.push((weight.pair, decision));
                     decision
                 }
             };
-            if names_no_single_other_allele(other) {
+            if decision == RowMatch::Several || names_no_single_other_allele(other) {
                 found.effect_only.record(decision, weight.key());
             }
-            match (decision, Unmatched::of(decision, other)) {
-                (RowMatch::Scores(allele), _) => {
-                    found.rows[weight.column as usize].add(weight.value());
-                    named.push((allele, weight));
-                }
-                (_, Some(why)) => leave_out(&mut found.unmatched, weight, why),
-                (_, None) => {
-                    return Err(refusal(&site, decision, declared, (&batch.chrom.to_string(), weight.position), (effect, other)));
-                }
+            if let RowMatch::Scores(allele) = decision {
+                found.rows[weight.column as usize].add(weight.value());
+                named.push((allele, weight));
+            } else if let Some(why) = Unmatched::of(decision) {
+                leave_out(&mut found.unmatched, weight, why);
             }
         }
-        if let Some(twice) = site.listed_twice()
-            && let Some((_, weight)) = named
-                .iter()
-                .find(|(allele, _)| allele.variant() == twice || matches!(allele, SiteAllele::Reference(_)))
-        {
-            let (reference, alternate) = site.variants()[twice].written;
-            return Err(format!(
-                "A record at {}:{} lists the ALT {alternate} of REF {reference} twice, so the copies of {alternate} that a score row there needs are unknown. List each ALT of a record once.",
-                batch.chrom, weight.position
-            ));
-        }
-
         let mut measured: Vec<Vec<Measure>> = vec![Vec::new(); site.variants().len()];
         for (((row, one_allele), &variant), first_is_reference) in
             sources.into_iter().zip(site.row_variants()).zip(site.first_is_reference())
@@ -314,7 +303,6 @@ impl<'w> Join<'w> {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -327,42 +315,6 @@ fn pass(weights: &[Weight], range: Range<usize>, pairs: &[(Box<str>, Box<str>)],
         let (effect, other) = &pairs[weight.pair as usize];
         unmatched.add(weight.column as usize, weight.key(), (effect, other), Unmatched::NoVariant, 0);
     }
-}
-
-/// The error for a row naming `effect` and `other` that the site refuses.
-fn refusal(
-    site: &Site<'_>,
-    decision: RowMatch,
-    declared: bool,
-    (chromosome, position): (&str, u32),
-    (effect, other): (&str, &str),
-) -> String {
-    let RowMatch::Several(first, second) = decision else {
-        let rows = if declared { "records" } else { ".bim rows" };
-        let unread = site.unread_error(chromosome, position, effect, other, rows);
-        return if declared {
-            unread
-        } else {
-            format!(
-                "{unread} Score genotypes that declare their REF instead, a .pgen fileset or a VCF or BCF file, or remove the variant the row does not mean."
-            )
-        };
-    };
-    let several = |rows| site.several_error(chromosome, position, effect, other, (first, second), rows);
-    if !declared {
-        return format!(
-            "{}: remove the other's .bim row from the genotypes, or the row from the score file.",
-            several(".bim row")
-        );
-    }
-    // Unsplit, a filter on REF and ALT drops a whole multiallelic record with every ALT it carries,
-    // so the example splits first.
-    let second = site.variants()[second];
-    let (reference, alternate) = (second.reference, second.alternate);
-    format!(
-        "{}, for example splitting multiallelic records and dropping the one with REF {reference} and ALT {alternate}: bcftools norm -m -any INPUT | bcftools view -e 'CHROM==\"{chromosome}\" && POS=={position} && REF==\"{reference}\" && ALT==\"{alternate}\"'.",
-        several("record")
-    )
 }
 
 /// What a batch's weights count, before the made rows have calls.
@@ -661,7 +613,7 @@ mod tests {
 
     /// Joins a batch's rows at once.
     fn whole(join: &mut Join<'_>, batch: &SiteBatch<'_>, unit: Unit) -> Joined {
-        let (joined, found) = join.rows(batch, 0..batch.len(), unit).expect("a join");
+        let (joined, found) = join.rows(batch, 0..batch.len(), unit);
         join.take(found);
         joined
     }
@@ -894,7 +846,7 @@ mod tests {
         for parts in [vec![0..3], vec![0..1, 1..3], vec![0..2, 2..3], vec![0..1, 1..2, 2..2, 2..3]] {
             let mut join = Join::new(&weights, &pairs, 1, 1, true);
             let found: Vec<(Joined, Found)> =
-                parts.iter().rev().map(|rows| join.rows(&batch, rows.clone(), Unit::Decimal(0)).expect("a join")).collect();
+                parts.iter().rev().map(|rows| join.rows(&batch, rows.clone(), Unit::Decimal(0))).collect();
             let mut terms = Vec::new();
             for (joined, found) in found.into_iter().rev() {
                 terms.extend(joined.terms.iter().map(|term| (term.row, term.first, term.counts)));

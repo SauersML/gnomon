@@ -15,8 +15,8 @@
 //! - `no_variant_at_position`: the genotypes hold no variant at its position.
 //! - `in_reference_block`: a gVCF's block covers its position, without the base the reference holds.
 //! - `no_allele_pair`: they hold variants there, but none carries the row's alleles.
-//! - `several_alleles`: the row names no single other allele, and its effect allele is more than
-//!   one allele of the site.
+//! - `several_alleles`: the row's alleles are more than one allele of the site, or a `.bim`, which
+//!   writes no REF, leaves open which: an insertion and a deletion of the same bases, say.
 //! - `outside_region`: its score is restricted to a region the row lies outside.
 //! - `no_other_allele`: its other allele is N, which pairs with no variant.
 //! - `same_variant`: another row of the score names the variant this row names. A variant counts
@@ -26,7 +26,7 @@
 //! A row [`crate::score::weights`] leaves out for want of a position or an additive weight is in
 //! its warning instead.
 
-use crate::score::site::{RowMatch, names_no_single_other_allele, trimmed};
+use crate::score::site::{RowMatch, trimmed};
 use crate::score::types::chromosome_label;
 use std::io::{self, Write};
 use std::path::Path;
@@ -141,17 +141,12 @@ impl Unmatched {
         }
     }
 
-    /// Why a row naming `other_allele` that meets its site as `decision` is not scored, or `None`
-    /// when it is scored or refused: a row two variants carry, or whose dose depends on how the site
-    /// is read, is not in the report, since the run refuses it. A row naming no single other allele whose effect allele the
-    /// site's readings make different alleles is dropped as one that is several alleles is.
-    pub(crate) fn of(decision: RowMatch, other_allele: &str) -> Option<Self> {
+    /// Why a row that meets its site as `decision` is not scored, if it is not.
+    pub(crate) fn of(decision: RowMatch) -> Option<Self> {
         match decision {
             RowMatch::NoVariant => Some(Self::NoAllelePair),
-            RowMatch::Several(..) | RowMatch::Unread(_) if names_no_single_other_allele(other_allele) => {
-                Some(Self::SeveralAlleles)
-            }
-            RowMatch::Several(..) | RowMatch::Unread(_) | RowMatch::Scores(_) => None,
+            RowMatch::Several => Some(Self::SeveralAlleles),
+            RowMatch::Scores(_) => None,
         }
     }
 }
@@ -378,12 +373,12 @@ mod tests {
     fn a_row_at_a_site_is_unscored_only_when_no_allele_or_several_alleles_carry_it() {
         let rows = [(0, "A", "G"), (1, "A", "T")];
         let site = Site::new(&rows, true);
-        assert_eq!(Unmatched::of(site.match_row("G", "A"), "A"), None);
-        assert_eq!(Unmatched::of(site.match_row("A", "T"), "T"), None);
-        assert_eq!(Unmatched::of(site.match_row("C", "A"), "A"), Some(Unmatched::NoAllelePair));
-        assert_eq!(Unmatched::of(site.match_row("A", "."), "."), None);
+        assert_eq!(Unmatched::of(site.match_row("G", "A")), None);
+        assert_eq!(Unmatched::of(site.match_row("A", "T")), None);
+        assert_eq!(Unmatched::of(site.match_row("C", "A")), Some(Unmatched::NoAllelePair));
+        assert_eq!(Unmatched::of(site.match_row("A", ".")), None);
         let separate = [(0, "A", "G"), (1, "C", "G")];
         let site = Site::new(&separate, true);
-        assert_eq!(Unmatched::of(site.match_row("G", "."), "."), Some(Unmatched::SeveralAlleles));
+        assert_eq!(Unmatched::of(site.match_row("G", ".")), Some(Unmatched::SeveralAlleles));
     }
 }

@@ -496,7 +496,7 @@ impl<'a> JoinOutputs<'a> {
         for (index, record) in score_group.iter().enumerate() {
             let (effect, other) = (record.effect_allele, record.other_allele);
             let decision = site.match_row(effect, other);
-            if let Some(reason) = Unmatched::of(decision, other) {
+            if let Some(reason) = Unmatched::of(decision) {
                 let seen = seen_at(report);
                 report.add(record.score_column_index.0, key, (effect, other), reason, seen);
             } else if let RowMatch::Scores(allele) = decision {
@@ -526,6 +526,7 @@ impl<'a> JoinOutputs<'a> {
         key: VariantKey,
         bim_group: &[KeyedBimRecord],
         score_group: &[ScoreRecord],
+        effect_only_matches: &mut EffectOnlyMatches,
     ) -> Result<(), PrepError> {
         let block = self.counts.block(key);
         // A single marker and a single weight need no temporary trees,
@@ -612,18 +613,7 @@ impl<'a> JoinOutputs<'a> {
             let (effect, other) = (score.effect_allele, score.other_allele);
             match site.match_row(effect, other) {
                 RowMatch::NoVariant => {}
-                RowMatch::Several(first, second) => {
-                    return Err(PrepError::AmbiguousReconciliation(format!(
-                        "{}: remove the other's .bim row from the genotypes, or the row from the score file.",
-                        site.several_error(&chromosome, key.1, effect, other, (first, second), ".bim row")
-                    )));
-                }
-                RowMatch::Unread(_) => {
-                    return Err(PrepError::AmbiguousReconciliation(format!(
-                        "{} Score genotypes that declare their REF instead, a .pgen fileset or a VCF or BCF file, or remove the variant the row does not mean.",
-                        site.unread_error(&chromosome, key.1, effect, other, ".bim rows")
-                    )));
-                }
+                RowMatch::Several => effect_only_matches.record(RowMatch::Several, key),
                 RowMatch::Scores(allele) => {
                     self.matched[score.score_column_index.0].add(score.weight);
                     scored.push((allele, score));
@@ -845,7 +835,7 @@ fn join_locus(
     let bim_group = &name_unseen_alleles(bim_group, score_group);
     outputs.report_locus(key, bim_group, score_group);
     let score_group = &resolve_effect_only_records(key, bim_group, score_group, effect_only_matches);
-    outputs.reconcile_locus(key, bim_group, score_group)
+    outputs.reconcile_locus(key, bim_group, score_group, effect_only_matches)
 }
 
 /// The merge-join over rows already in memory, each side sorted by key with no row
@@ -1059,8 +1049,9 @@ fn reference_declared(bim_group: &[KeyedBimRecord]) -> bool {
     bim_group.iter().all(|bim| bim.reference_declared)
 }
 
-/// Weights from score rows that name no single other allele, by how they matched the
-/// variants at their loci. Each weight is one score column of one score file row.
+/// Weights from score rows that name no single other allele, by how they matched the variants at
+/// their loci, and those of any row left out because its alleles are several there. Each weight is
+/// one score column of one score file row.
 #[derive(Debug, Default)]
 pub(crate) struct EffectOnlyMatches {
     matched: u64,
@@ -1079,7 +1070,7 @@ impl EffectOnlyMatches {
                 self.matched += 1;
                 return;
             }
-            RowMatch::Several(..) | RowMatch::Unread(_) => self.several_rows += 1,
+            RowMatch::Several => self.several_rows += 1,
             RowMatch::NoVariant => self.no_row += 1,
         }
         if self.examples.len() < Self::EXAMPLES {
@@ -1097,7 +1088,7 @@ impl EffectOnlyMatches {
         self.examples.truncate(Self::EXAMPLES);
     }
 
-    /// Whether no row needed its other allele resolved. A plan built otherwise is not
+    /// Whether there are none. A plan built otherwise is not
     /// cached, so every run reports these counts again.
     fn is_empty(&self) -> bool {
         self.matched + self.several_rows + self.no_row == 0
@@ -1115,13 +1106,13 @@ impl EffectOnlyMatches {
             return;
         }
         eprintln!(
-            "> Warning: Skipped {skipped} weight(s) from score rows that name no single other allele: {} at loci where the effect allele may name more than one allele of the variants there, {} where no variant carries it with a listed other allele. They contribute nothing to any score.",
+            "> Warning: Left out {skipped} weight(s) of score rows: {} whose alleles may be more than one allele of the variants at their position, and {} that name no single other allele and whose effect allele no variant there carries. To score the first kind, keep in the genotypes only the variant the row means, or score a format that writes the REF where the file is a .bim.",
             self.several_rows, self.no_row
         );
         eprintln!("> Examples (first {}):", self.examples.len());
         for ((chr, pos), decision) in &self.examples {
-            let reason = if matches!(decision, RowMatch::Several(..) | RowMatch::Unread(_)) {
-                "the effect allele may name more than one allele of the variants there"
+            let reason = if *decision == RowMatch::Several {
+                "the row's alleles may be more than one allele of the variants there"
             } else {
                 "no variant carries the effect allele"
             };
@@ -1210,7 +1201,6 @@ pub enum PrepError {
     /// A score file is on another genome build than the genotypes.
     OtherBuild(String),
     DisjointChromosomes,
-    AmbiguousReconciliation(String),
     /// `--blocks` names a partition the run cannot use.
     Blocks(String),
     Invariant(String),
@@ -2329,8 +2319,8 @@ mod tests {
         // Two rows carry the effect allele: ambiguous. The candidates pick the second, whose REF a
         // `.bim` does not write: A is its ALT if AT is its REF, and the site's REF otherwise.
         let site = site_of(&[("A", "G"), ("A", "AT")]);
-        assert_eq!(site.match_row("A", "."), RowMatch::Several(0, 1));
-        assert_eq!(site.match_row("A", "AT/C"), RowMatch::Unread(1));
+        assert_eq!(site.match_row("A", "."), RowMatch::Several);
+        assert_eq!(site.match_row("A", "AT/C"), RowMatch::Several);
         // Both carry it as the REF, the one REF of the site.
         let site = site_of(&[("G", "A"), ("T", "A")]);
         assert_eq!(
@@ -3571,7 +3561,7 @@ impl Display for PrepError {
                     "\nTIP: Please check for inconsistencies between your files."
                 )
             }
-            PrepError::AmbiguousReconciliation(s) | PrepError::OtherBuild(s) => write!(f, "{s}"),
+            PrepError::OtherBuild(s) => write!(f, "{s}"),
             PrepError::Blocks(s) => write!(f, "--blocks: {s}"),
             PrepError::Invariant(s) => write!(f, "Internal invariant violation: {s}"),
         }
