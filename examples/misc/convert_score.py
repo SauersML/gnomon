@@ -27,10 +27,11 @@ import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import BinaryIO, Iterator
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.request import urlopen
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -169,15 +170,21 @@ def stream_download(url: str, destination: Path) -> None:
         debug(f"Using cached {destination.name}")
         return
 
-    debug(f"Downloading {url}")
-    try:
-        with urlopen(url, timeout=30) as response, atomic_output(destination) as handle:
-            shutil.copyfileobj(response, handle)
-            expected = response.headers.get("Content-Length")
-            if expected is not None and handle.tell() != int(expected):
-                raise RuntimeError(f"Incomplete download from {url}: expected {expected} bytes, received {handle.tell()}")
-    except (HTTPError, URLError, OSError) as exc:
-        raise RuntimeError(f"Download failed: {exc}") from exc
+    for wait in (5, 20, None):
+        debug(f"Downloading {url}")
+        try:
+            with urlopen(url, timeout=30) as response, atomic_output(destination) as handle:
+                shutil.copyfileobj(response, handle)
+                expected = response.headers.get("Content-Length")
+                if expected is not None and handle.tell() != int(expected):
+                    raise OSError(f"Incomplete download from {url}: expected {expected} bytes, received {handle.tell()}")
+            return
+        except (HTTPException, OSError) as exc:
+            # A client error (a missing file) stays; a server or network one may pass.
+            if wait is None or (isinstance(exc, HTTPError) and exc.code < 500):
+                raise RuntimeError(f"Download failed: {exc}") from exc
+            debug(f"Download failed: {exc}. Trying again in {wait} s")
+            time.sleep(wait)
 
 
 def require_binary(name: str, install_hint: str, preferred: tuple[Path, ...] = ()) -> Path:
@@ -207,7 +214,7 @@ def download_pgs_score(pgs_id: str, cache_dir: Path, assembly: str) -> Path:
         stream_download(url, gz_path)
     except RuntimeError as exc:
         raise RuntimeError(
-            f"Could not download harmonized score for {pgs_id} ({assembly})."
+            f"Could not download harmonized score for {pgs_id} ({assembly}). {exc}"
         ) from exc
 
     debug(f"Decompressing {gz_path.name}")
