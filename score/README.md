@@ -98,14 +98,22 @@ BCF header, or a `.bim` position past the end of a chromosome.
 #### Sites with one allele
 
 A file whose people all carry one allele at a site may leave the other unnamed: `0` in a
-`.bim`, an ALT of `.` in a VCF, BCF or `.pvar`. Such a site is scored like any other when
+`.bim`, an ALT of `.` in a VCF, BCF or `.pvar`, and in a gVCF an ALT of `<NON_REF>` or
+`<*>` alone. Such a site is scored like any other when
 the allele it holds is one of the score row's two. A person's copies of it are known, and
 they have none of the other. Alleles are taken as written, so an A/T or C/G site counts as
 it would with both alleles named. When the score's other allele goes on from the one the
 file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
 row does not match. Where another row at the position names both alleles, as a second probe
 of an array does, a person's call there goes first, and the row with one allele fills in
-where that call is missing.
+where that call is missing. A call with a copy of an allele its record does not name is
+missing.
+
+A gVCF writes a stretch without variants as one record, a block, with the reference's base
+at the first position alone. `--reference GENOME.fa`, the genome the file was called on,
+gives the others, and the score rows inside blocks are scored like the rest. Without it they
+are not, since the file does not say which of their alleles the reference is: the run says
+how many there are, and `--unmatched-report` names them.
 
 #### Reference panels
 
@@ -183,7 +191,8 @@ S1	1:100	C	A	no_allele_pair	A/G,A/T
 S1	1:300	A	G	no_variant_at_position	.
 ```
 
-The reasons are `no_variant_at_position`, `no_allele_pair`, `several_alleles` (a row
+The reasons are `no_variant_at_position`, `in_reference_block` (a gVCF's block covers the
+position without giving its base), `no_allele_pair`, `several_alleles` (a row
 naming no single other allele whose effect allele is more than one allele there),
 `outside_region`, `no_other_allele` (an N other allele) and `same_variant`: a variant
 counts once in its score however many rows name it, every row's weight adding to its
@@ -197,7 +206,9 @@ a position or an additive weight, are in that warning instead.
 
 Every format counts copies as `plink2 --score` does by default. A call of one allele, such as
 `1` on a man's X, is two copies of it, as `1/1` is; a man's heterozygous calls on X stay one
-copy of each. Two copies on Y or MT count as one. The sex in a `.fam` or `.psam` is not used.
+copy of each. Two copies on Y or MT count as one. The sex in a `.fam` or `.psam` is not used,
+so a woman's calls on Y count as the file writes them. `_AVG` divides by the variants a person
+has calls at, on Y and MT too; plink2's divides by their alleles.
 
 #### VCF and BCF dosages
 

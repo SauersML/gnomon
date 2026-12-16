@@ -13,6 +13,7 @@ pub mod native_vcf;
 pub mod pipeline;
 pub mod prepare;
 pub(crate) mod site;
+pub(crate) mod reference;
 pub(crate) mod unmatched;
 pub mod types;
 pub(crate) mod weights;

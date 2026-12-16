@@ -1047,6 +1047,7 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         &dir.path().join("cohort.vcf"),
         &score_files,
         None,
+        None,
         Some(&vcf_report),
     )
     .map_err(|error| error as Box<dyn Error>)?;

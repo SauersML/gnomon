@@ -73,7 +73,8 @@ struct Args {
     #[clap(value_name = "GENOTYPE_PATH")]
     input_path: PathBuf,
 
-    /// Reference genome FASTA for DTC and --panel inputs (auto-downloaded if not provided)
+    /// Reference genome FASTA, for DTC and --panel inputs (auto-downloaded if not provided) and for
+    /// the positions inside a gVCF's reference blocks (not scored without it)
     #[clap(long)]
     reference: Option<PathBuf>,
 
@@ -299,6 +300,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                 leave_out_joint_rows: args.leave_out_joint_rows,
             },
             args.keep.as_deref(),
+            args.reference.as_deref(),
             args.unmatched_report.as_deref(),
         )?;
         eprintln!(

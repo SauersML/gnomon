@@ -13,6 +13,7 @@ use convert_genome::conversion::{
     DEFAULT_MAX_PARSE_ERROR_RATIO, DEFAULT_MIN_BUILD_CONFIDENCE, DEFAULT_MIN_EMITTED_VARIANTS,
 };
 use convert_genome::input::InputFormat as ConvertInputFormat;
+use convert_genome::reference::ParBoundaries;
 use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 
 // Re-export the underlying Sex enum so callers (e.g. `score/main.rs`) can
@@ -447,7 +448,9 @@ fn cache_params_fingerprint(
         },
         None => String::new(),
     };
-    format!("v4\nbuild={build}\nsex={sex}\npanel={}\nreference={}\n", named(panel), named(reference))
+    // A v1 conversion can hold a panel's calls on the wrong allele, v1 and v2 lack the
+    // homozygous reference calls, and v3 and v4 lack calls on X, Y or the mitochondrial genome.
+    format!("v5\nbuild={build}\nsex={sex}\npanel={}\nreference={}\n", named(panel), named(reference))
 }
 
 /// A file's size and modification time in nanoseconds, which tell it from an edited one.
@@ -996,6 +999,8 @@ pub fn ensure_plink_format_in(
             eprintln!("> Converting {} to PLINK format...", input_path.display());
 
             publish_generation(&generation, &cache_fingerprint, |staging| {
+                // A man has two copies of the pseudoautosomal regions of X.
+                let par_boundaries = ParBoundaries::new(&assembly);
                 let config = ConversionConfig {
                     input: input_path.to_path_buf(),
                     input_format: ConvertInputFormat::Dtc,
@@ -1015,7 +1020,7 @@ pub fn ensure_plink_format_in(
                     input_build: build.map(|b| b.to_string()),
                     include_reference_sites: true,
                     sex: None,
-                    par_boundaries: None,
+                    par_boundaries,
                     standardize: false,
                     panel: panel.map(|p| p.to_path_buf()),
                     // Clinical-safety gates: reject a conversion that silently
