@@ -441,8 +441,8 @@ impl NativePanel {
                         Field::Gt => (gt.to_string(), call),
                         Field::GtDs => match rng.below(16) {
                             0..=3 => (format!("{gt}:."), call),
-                            // 2 - 2.000001 = -1e-6 is inside the DS tolerance, so REF clamps to zero.
-                            4 => (format!("{gt}:2.000001"), Some((2_000_001, 0))),
+                            // Past two copies by its rounding, so it is two.
+                            4 => (format!("{gt}:2.000001"), Some((2_000_000, 0))),
                             _ => {
                                 let (ds, alt) = random_decimal(rng, 2);
                                 (format!("{gt}:{ds}"), Some((alt, 2_000_000 - alt)))
@@ -451,8 +451,17 @@ impl NativePanel {
                         Field::Gp => match rng.below(6) {
                             0 => (".".to_string(), None),
                             _ => {
-                                let [(p0, q0), (p1, q1), (p2, q2)] = std::array::from_fn(|_| random_decimal(rng, 1));
-                                (format!("{p0},{p1},{p2}"), Some((q1 + 2 * q2, 2 * q0 + q1)))
+                                // Two cuts of one into three probabilities, some without their trailing zeros.
+                                let [(_, a), (_, b)] = std::array::from_fn(|_| random_decimal(rng, 1));
+                                let parts = [a.min(b), (a - b).abs(), 1_000_000 - a.max(b)];
+                                let texts = parts.map(|part| {
+                                    let (mut digits, mut places) = (part as i64, 6);
+                                    while places > 0 && digits % 10 == 0 && rng.below(4) != 0 {
+                                        (digits, places) = (digits / 10, places - 1);
+                                    }
+                                    decimal_text(digits, places)
+                                });
+                                (texts.join(","), Some((parts[1] + 2 * parts[2], 2 * parts[0] + parts[1])))
                             }
                         },
                     };

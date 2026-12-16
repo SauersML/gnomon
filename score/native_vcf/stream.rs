@@ -2151,7 +2151,7 @@ mod tests {
         }
     }
 
-    /// A plain decimal the fast path reads is the number `str::parse` reads.
+    /// A plain decimal of at most nine places is read as the number `str::parse` reads.
     #[test]
     fn plain_decimals_read_as_str_parse_reads_them() {
         let mut draws = Draws(0xdec1);
@@ -2162,7 +2162,7 @@ mod tests {
                 text.push(char::from(b"0123456789"[draws.below(10)]));
             }
             if draws.below(3) > 0 {
-                text.insert(draws.below(text.len() + 1), '.');
+                text.insert(text.len() - draws.below(text.len().min(9) + 1), '.');
             }
             if let Some(dose) = plain_decimal(text.as_bytes()) {
                 let value: f64 = format!("{}e-{}", dose.digits, dose.places).parse().unwrap();
