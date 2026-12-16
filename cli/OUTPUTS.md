@@ -69,15 +69,18 @@ writes a JSON object with the paths of the two files, `scores` and `scores_metad
 
 | Model | Columns |
 | --- | --- |
-| Binary phenotype | `sample_id`, `hull_signed_distance`, `probit_index`, `standard_error_probit_index`, `prediction`, `probability_lower_95`, `probability_upper_95` |
-| Continuous phenotype | `sample_id`, `hull_signed_distance`, `prediction`, `standard_error_mean`, `mean_lower_95`, `mean_upper_95` |
-| Survival | `sample_id`, `age_entry`, `age_exit`, `cumulative_hazard_entry`, `cumulative_hazard_exit`, `net_risk_entry`, `net_risk_exit`, `conditional_risk`, `logit_risk`, `logit_risk_standard_error`, `absolute_risk` |
+| Binary phenotype | `sample_id`, `probit_index`, `standard_error_probit_index`, `prediction`, `probability_lower_95`, `probability_upper_95` |
+| Continuous phenotype | `sample_id`, `prediction`, `standard_error_mean`, `mean_lower_95`, `mean_upper_95`, `standard_deviation` |
+| Survival | `sample_id`, `age_entry`, `age_exit`, `cumulative_hazard_entry`, `cumulative_hazard_exit`, `net_risk_entry`, `net_risk_exit`, `conditional_risk`, `logit_risk`, `absolute_risk` |
 
-`prediction` is the probability or the mean of the phenotype. `conditional_risk` is the risk
+`prediction` is the probability or the mean of the phenotype, and `standard_deviation` how far
+people with the same predictors spread around that mean. `conditional_risk` is the risk
 between the two ages for a person free of the event at `age_entry`, and `net_risk_*` the risk up
 to each age. These are net risks: they assume that the competing event cannot occur.
 `absolute_risk` is the risk between the two ages when the competing event may come first. It is
-`NA` when the model has no fit of that event, and `infer` then says why.
+`NA` when the model has no fit of that event, and in a single row where a cumulative hazard falls
+between the two ages or the risk cannot be computed to 1e-6. Every risk is `NA` when the two ages
+leave the ages the model was trained on. `infer` warns in each case.
 
 ## `model-keys` and `correctability`
 

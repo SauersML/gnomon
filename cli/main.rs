@@ -603,10 +603,10 @@ fn run_infer(args: InferArgs) -> CliResult {
     let table = load_prediction_table(&args.table, &model)?;
     eprintln!("Predicting {} samples", table.sample_ids.len());
     match &model.config.model_family {
-        ModelFamily::Gam(link) => {
+        ModelFamily::Gam(_) => {
             let prediction = model.predict(&table)?;
             write_atomically(&output, |writer| {
-                write_predictions(writer, &table.sample_ids, &prediction, *link)
+                write_predictions(writer, &table.sample_ids, &prediction)
             })?;
         }
         ModelFamily::Survival => {
