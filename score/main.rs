@@ -65,7 +65,7 @@ impl ScoreInputs {
     pub fn refuse_unused(&self, genotypes: &Path, format: InputFormat) -> Result<(), String> {
         let variant_file = matches!(format, InputFormat::Vcf | InputFormat::Bcf);
         let plink = format == InputFormat::Plink;
-        let genotypes = genotypes.display();
+        let (path, genotypes) = (genotypes, genotypes.display());
         if self.panel.is_some() && plink {
             return Err(format!(
                 "--panel places the calls of a consumer (DTC) text file, or of a VCF or BCF of one person, on the panel's alleles. '{genotypes}' is a PLINK fileset, which is scored with the alleles it has: leave --panel out."
@@ -81,7 +81,13 @@ impl ScoreInputs {
                 "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel. It is not used for '{genotypes}': leave --inferred-sex out."
             ));
         }
-        if self.set_failed_calls_missing && format == InputFormat::Dtc {
+        // A fileset that cannot be found gets its own error later.
+        let has_filter = || match format {
+            InputFormat::Vcf | InputFormat::Bcf => true,
+            InputFormat::Plink => resolve_filesets(path).map_or(true, |tables| gnomon::files::is_pgen_path(&tables[0])),
+            InputFormat::Dtc => false,
+        };
+        if self.set_failed_calls_missing && !has_filter() {
             return Err(format!(
                 "--set-failed-calls-missing needs a VCF, BCF or .pgen: '{genotypes}' has no FILTER."
             ));
@@ -222,13 +228,6 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
     }
     let failed_missing = args.inputs.set_failed_calls_missing;
-    if failed_missing && !variant_file && !pgen {
-        return Err(format!(
-            "--set-failed-calls-missing needs a VCF, BCF or .pgen: '{}' has no FILTER.",
-            args.genotypes.display()
-        )
-        .into());
-    }
     let named_after = match &filesets {
         Some(filesets) => fileset_prefix(&filesets[0]),
         None => without_format_extension(&args.genotypes),
@@ -438,10 +437,6 @@ fn open_filesets(tables: &[PathBuf], failed_missing: bool) -> Result<Box<dyn Cal
     Ok(Box::new(if failed_missing { source.failed_calls_missing() } else { source }))
 }
 
-//                                  Helper functions
-// ========================================================================================
-
-=======
 /// The genotype tables, `.bed` or `.pgen`, of the PLINK filesets that `path` means, each checked
 /// to have its other two files.
 ///
