@@ -75,8 +75,7 @@ OLD_OUTPUTS = {}
 TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
              "predictions": 1e-4}
 PERCENT_TOLERANCE = 2e-7  # of a percentage, which is worked out and printed in single precision
-ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file or another number of threads
-FORMAT_TOLERANCE = 1e-8  # for PCs fitted from another format, which may also have the opposite sign
+ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file, in another format or with another number of threads
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
 MODEL_TOLERANCE = 0.5  # typical error of a prediction, as a share of how much the true risks vary
@@ -170,8 +169,8 @@ def cases():
     add("score/split.bed/unmatched", "small", score("split.bed", "catalog", "--unmatched-report unmatched.tsv"),
         extra={"unmatched": "unmatched.tsv"}, like=score("split.bed", "catalog"))
     for blocks in ["chrom", "blocks.bed"]:
-        add("score/split.bed/blocks-" + blocks, "small", score("split.bed", "catalog", "--blocks " + blocks),
-            extra={"blocks": "out.blocks.tsv"}, like=score("split.bed", "catalog"))
+        add("score/split.bed/blocks-" + blocks, "small", score("split.bed", "clean.tsv", "--blocks " + blocks),
+            truth=stem(blocks) + "_blocks.expected")
 
     fit = lambda geno, flags="": ("fit", {"geno": geno}, "--components 4 " + flags)
     for geno in ["split.bed", "joined.pgen", "joined.vcf", "joined_bgz.vcf.gz", "joined_gz.vcf.gz", "joined.bcf", "vcfs"]:
@@ -749,12 +748,9 @@ class Session(object):
                     return 1.0, "the run to compare with did not write " + paths[kind]
                 people = {line.split("\t", 1)[0] for line in as_text(os.path.join(place, path))}
                 theirs = (l for l in as_text(os.path.join(other, paths[kind])) if l[0] == "#" or l.split("\t", 1)[0] in people)
-                how, tolerance = kind, min(TOLERANCE[kind], ALONE_TOLERANCE)
-                if case.steps[0][1] != case.like[0][1]:
-                    tolerance = min(TOLERANCE[kind], FORMAT_TOLERANCE)
-                elif kind == "pcs":  # from the same file even their signs must be the same, as in scores
-                    how = "scores"
-                gap, wrong = compare(how, theirs, as_text(os.path.join(place, path)), tolerance)
+                # A PC fitted from another format may have the opposite sign. From the same file it may not: as a score.
+                how = "scores" if kind == "pcs" and case.steps[0][1] == case.like[0][1] else kind
+                gap, wrong = compare(how, theirs, as_text(os.path.join(place, path)), min(TOLERANCE[kind], ALONE_TOLERANCE))
                 worst = max(worst, gap)
         return worst, wrong
 

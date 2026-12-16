@@ -180,19 +180,19 @@ def native_scores(path, rows, names, weights):
 
 
 def exact_scores(path, rows, names, weights, people, dose):
-    """The scores with exact arithmetic. dose(site id, allele, person) is in thousandths, or None if missing."""
+    """The scores with exact arithmetic. dose(site id, allele, person) is in thousandths, or None if missing. A row
+    whose weight is None is not in that score."""
     unit = 10 ** 24
-    weights = [[int(Fraction(w) * unit) for w in row] for row in weights]
+    columns = [[(j, int(Fraction(row[k]) * unit)) for j, row in enumerate(weights) if row[k] is not None] for k in range(len(names))]
     with open(path, "w") as out:
         out.write("\t".join(["#IID"] + ["%s_%s" % (n, c) for n in names for c in ("AVG", "MISSING_PCT")]) + "\n")
         for i, person in enumerate(people):
             doses = [dose(site, effect, i) for site, effect, _ in rows]
-            called = sum(d is not None for d in doses)
             cells = [person]
-            for k in range(len(names)):
-                total = sum(row[k] * d for row, d in zip(weights, doses) if d)
-                cells += [repr(total / (called * 1000 * unit) if called else 0.0),
-                          repr(100 * (len(rows) - called) / float(len(rows)))]
+            for column in columns:
+                held = [w * doses[j] for j, w in column if doses[j] is not None]
+                cells += [repr(sum(held) / (len(held) * 1000 * unit) if held else 0.0),
+                          repr(100 * (len(column) - len(held)) / float(len(column)) if column else 100.0)]
             out.write("\t".join(cells) + "\n")
 
 
@@ -225,6 +225,14 @@ def small_scores(root, rng, sites, people, dosages):
 
     exact_scores(root + "/clean.expected", rows, ["CLEAN"], one, people, copies)
     exact_scores(root + "/conflict.expected", rows, ["CLEAN"], one, people, lambda *at: None if at[2] == 5 else copies(*at))
+    # The same score by block: a block's column is the score of its rows alone, and b0000 has the rows of no block.
+    bed = [("1", 0, 1000000), ("1", 1000000, 3500000), ("22", 500000, 3000000)]
+    write(root + "/blocks.bed", "".join("%s\t%d\t%d\tblock%d\n" % (b + (i,)) for i, b in enumerate(bed)))
+    at = [(by_id[site].chrom, by_id[site].pos) for site, _, _ in rows]
+    in_bed = [next((i for i, b in enumerate(bed, 1) if b[0] == c and b[1] < pos <= b[2]), 0) for c, pos in at]
+    for name, block_of, count in [("chrom", [int(c) for c, _ in at], 26), ("blocks", in_bed, len(bed))]:
+        exact_scores("%s/%s_blocks.expected" % (root, name), rows, ["CLEAN"] + ["CLEAN_b%04d" % b for b in range(count + 1)],
+                     [w + [w[0] if b == block else None for b in range(count + 1)] for w, block in zip(one, block_of)], people, copies)
     few = [0, 1, len(rows) // 2, len(rows) - 1]
     native_scores(root + "/few.tsv", [rows[i] for i in few], ["FEW"], [one[i] for i in few])
     exact_scores(root + "/few.expected", [rows[i] for i in few], ["FEW"], [one[i] for i in few], people, copies)
@@ -565,7 +573,6 @@ def small(root):
     write(root + "/half.txt", "".join(p + "\n" for i, p in enumerate(people) if i // POPULATIONS // 2 % 2))  # of both sexes
     write(root + "/sites.txt", "".join("%s\t%d\n" % (s.chrom, s.pos) for s in biallelic[::2]))
     write(root + "/sites.ids", "".join(s.id + "\n" for s in biallelic[::2]))
-    write(root + "/blocks.bed", "1\t0\t1000000\ta\n1\t1000000\t3500000\tb\n22\t500000\t3000000\tc\n")
     calibration(root, rng, 1200, 2)
 
 
