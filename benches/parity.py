@@ -10,7 +10,8 @@
     python3 benches/parity.py --list               the cases
     python3 benches/parity.py --compare A.sscore B.sscore    two outputs you already have
 
-Scores must equal the exact answers that parity_data.py works out, and agree with plink2. Other
+Scores must equal the exact answers that parity_data.py works out, and agree with plink2. So must the PCs
+of some small fits, with --ld and --markers too, as far as the solver promises. Other
 results are held to plink2, to what the data was made from, or to another run that must give the same:
 another format, one thread, one person alone. Projections must be the least squares over the calls of
 each person, worked out again here from the model file. Nothing excuses a case. The exit code is 1 if one fails.
@@ -87,6 +88,7 @@ LEAST_SQUARES_TOLERANCE = 1e-9  # for projected PCs, against the least squares w
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
 MODEL_TOLERANCE = 0.5  # typical error of a prediction, as a share of how much the true risks vary
+AXIS_TOLERANCE = 1e-8  # share of a PC's variance off the true axis; the solver stops at a residual of 1e-6
 PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's PCs; plink2's solver is approximate
 
 # ------------------------------------------------------------------ the cases
@@ -209,8 +211,10 @@ def cases():
             ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp-window 100000",
              "--keep half.txt --list half_screened.txt --ld --bp-window 100000")]:
         for what, then in [("fit", []), ("project", [("project", {"geno": "split.bed"}, "")])][:2 if "--ld" in flags else 1]:
+            exact = what == "fit" and name in ("all-sites", "ld-sites", "markers", "everything")
             add("%s/split.bed/%s" % (what, name), "small", [fit("split.bed", flags)] + then,
-                like=[fit("split.bed", same)] + then if same else None)
+                like=[fit("split.bed", same)] + then if same else None,
+                truth={"pcs": name + ".axes", "variance": name + ".variance"} if exact else None)
 
     # The last fit is on 100 markers, where one person lacks more calls than people do on average.
     project = lambda geno: ("project", {"geno": geno}, "")
@@ -625,7 +629,7 @@ def self_check():
         vector = table_file(pc, [["p", "%r" % (0.5 / 0.3125 ** 0.5)], ["q", "%r" % (-0.25 / 0.3125 ** 0.5)]])
         right = [["p", "0.5"], ["q", "-0.25"]]
         for check, head, against in [(compare_truth, score, table_file(score, right)), (lambda a, b: compare_plink2(a, b, PLINK2_TOLERANCE), score, plink2),
-                                     (lambda a, b: compare_pca(a, b, PCA_TOLERANCE), pc, vector)]:
+                                     (lambda a, b: compare_pca(a, b, PCA_TOLERANCE), pc, vector), (TRUTH["pcs"], pc, vector)]:
             assert check(table_file(head, right), against)[1] is None, (head, right)
             for rows in [right[:1], [["p", "0.6"], right[1]]] + [[["p", x], y] for x in ("NaN", "inf") for y in (right[1], ["q", x])]:
                 assert check(table_file(head, rows), against)[1], (head, rows)
@@ -775,7 +779,12 @@ def compare_lines(table, expected):
     return compare("unmatched", as_text(expected), as_text(table), 0.0)
 
 
-TRUTH = {"scores": compare_truth, "sex": compare_sex, "predictions": compare_model, "unmatched": compare_lines}
+def compare_variance(summary, expected):
+    return compare("variance", as_text(expected), as_text(summary), TOLERANCE["variance"])
+
+
+TRUTH = {"scores": compare_truth, "sex": compare_sex, "predictions": compare_model, "unmatched": compare_lines,
+         "pcs": lambda pcs, axes: compare_pca(pcs, axes, AXIS_TOLERANCE, each=True), "variance": compare_variance}
 
 
 def compare_plink2(sscore, plink, tolerance):
@@ -803,23 +812,23 @@ def compare_plink2(sscore, plink, tolerance):
     return worst, where if worst > tolerance else None
 
 
-def compare_pca(pcs, eigenvectors, tolerance):
-    """The share of each PC that plink2's PCs do not span. Its eigenvectors are orthonormal."""
+def compare_pca(pcs, eigenvectors, tolerance, each=False):
+    """The share of each PC that the reference's PCs do not span, or with each, its own. Those are orthonormal."""
     ours = {l[0]: list(map(float, l[1:])) for l in (t.split("\t") for t in as_text(pcs)) if l[0] != "#IID"}
     rows = [l.split("\t") for l in as_text(eigenvectors)]
     first = rows[0].index("PC1")
     theirs = {r[rows[0].index("IID") if "IID" in rows[0] else 0]: list(map(float, r[first:])) for r in rows[1:]}
     if set(ours) != set(theirs):
-        return 1.0, "other people than plink2: %d against %d" % (len(ours), len(theirs))
+        return 1.0, "other people than the reference: %d against %d" % (len(ours), len(theirs))
     people, outside = sorted(ours), []
     for c in range(len(ours[people[0]])):
         column = [ours[p][c] for p in people]
         if not all(map(math.isfinite, column)) or not any(column):
             return 1.0, "PC%d is zero for everybody, or not a number for somebody" % (c + 1)
-        inside = sum(sum(x * theirs[p][k] for x, p in zip(column, people)) ** 2 for k in range(len(rows[1]) - first))
+        inside = sum(sum(x * theirs[p][k] for x, p in zip(column, people)) ** 2 for k in ([c] if each else range(len(rows[1]) - first)))
         outside.append(max(0.0, 1.0 - inside / sum(x * x for x in column)))
     worst = max(outside)
-    return worst, "%.2g of PC%d lies outside plink2's PCs" % (worst, outside.index(worst) + 1) if worst > tolerance else None
+    return worst, "%.2g of PC%d lies outside the reference's PCs" % (worst, outside.index(worst) + 1) if worst > tolerance else None
 
 
 # ------------------------------------------------------------------ the whole comparison

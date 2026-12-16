@@ -42,6 +42,10 @@ impl VariantKey {
             alleles: Some((normalize_allele(ref_allele), normalize_allele(alt_allele))),
         }
     }
+
+    pub(crate) fn chrom(&self) -> Chrom {
+        Chrom::parse(&self.chromosome)
+    }
 }
 
 /// Normalizes an allele for hashing/comparison: trims surrounding whitespace and
@@ -202,8 +206,17 @@ impl VariantFilter {
 
     /// Where the variants lie.
     pub(crate) fn positions(&self) -> Positions {
-        let position = |key: &VariantKey| Some((Chrom::parse(&key.chromosome), u32::try_from(key.position).ok()?));
+        let position = |key: &VariantKey| Some((key.chrom(), u32::try_from(key.position).ok()?));
         self.unique.iter().filter_map(position).collect()
+    }
+
+    pub(crate) fn chromosomes(&self) -> impl Iterator<Item = Chrom> + '_ {
+        self.unique.iter().map(VariantKey::chrom)
+    }
+
+    /// Drops the variants outside chromosomes 1 to 22.
+    pub(crate) fn retain_autosomes(&mut self) {
+        self.unique.retain(|key| key.chrom().is_autosome());
     }
 
     pub fn requested_unique(&self) -> usize {
@@ -274,6 +287,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn autosomes_are_the_chromosomes_1_to_22() {
+        for name in ["1", "22", "chr7", "CHR07", " 10 "] {
+            assert!(VariantKey::new(name, 1).chrom().is_autosome(), "{name}");
+        }
+        for name in [
+            "0", "23", "25", "X", "chrXY", "PAR1", "Y", "MT", "chrM", "1_alt", "chr", "",
+        ] {
+            assert!(!VariantKey::new(name, 1).chrom().is_autosome(), "{name}");
+        }
+        let mut filter = parse_list("chr1 5\nX 5\nchrM 9\n22 7\n").expect("list");
+        filter.retain_autosomes();
+        assert_eq!(filter.requested_unique(), 2);
+        assert!(filter.contains(&VariantKey::new("22", 7)));
     }
 
     #[test]
