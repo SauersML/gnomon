@@ -800,11 +800,11 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     sample.push_str("1\t15100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/0:0\n");
     panel.push_str("1\t15100\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n");
     score.push_str("1:15100\tG\tA\t1\n");
-    // No heterozygous call on X tells a man.
+    // No heterozygous call on X tells a man. Calls close to one another count as one.
     for index in 0..200 {
-        sample.push_str(&format!("X\t{}\t.\tA\tG\t50\tPASS\t.\tGT\t1/1\n", 3_000_000 + 10 * index));
+        sample.push_str(&format!("X\t{}\t.\tA\tG\t50\tPASS\t.\tGT\t1/1\n", 3_000_000 + 50_000 * index));
     }
-    let reference = format!(">1\n{}\n>X\n{}\n", "A".repeat(20_000), "A".repeat(3_010_000));
+    let reference = format!(">1\n{}\n>X\n{}\n", "A".repeat(20_000), "A".repeat(13_000_000));
     for (name, text) in [("sample.vcf", sample), ("panel.vcf", panel), ("S.tsv", score), ("genome.fa", reference)] {
         fs::write(dir.path().join(name), text)?;
     }
@@ -838,7 +838,9 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             let line = messages.lines().find(|line| line.contains("failed a filter")).ok_or(messages.clone())?;
             assert!(line.contains("> 500 ") && line.contains("(q10 500)") && line.contains(said), "{out}: {line}");
             let line = messages.lines().find(|line| line.contains("has no data for them")).ok_or(messages.clone())?;
-            assert!(line.starts_with("> Warning: 1 call(s) "), "{out}: {line}");
+            // A conversion counts the records of its input.
+            let one = if panel { "> Warning: 1 record(s) " } else { "> Warning: 1 call(s) " };
+            assert!(line.starts_with(one), "{out}: {line}");
             let scores = fs::read_to_string(dir.path().join(format!("{out}.sscore")))?;
             assert!(scores.ends_with(row), "{out}: {scores}");
         }

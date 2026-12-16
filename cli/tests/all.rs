@@ -448,7 +448,9 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
     let convert = ["--reference", "reference.fa", "--build", "38"];
     let model = ["--model", "cohort.hwe.json"];
     let run = |command: &[&str], options: &[&str], out: &str| {
-        let args = [command, &convert, options, &["--out", out]].concat();
+        // A VCF is not converted, and `project` and `sex` refuse a reference beside it.
+        let convert = if command.contains(&"person.vcf") { &convert[2..] } else { &convert[..] };
+        let args = [command, convert, options, &["--out", out]].concat();
         let output = gnomon(&dir, &args, None);
         assert_success(&output);
         String::from_utf8_lossy(&output.stderr).into_owned()
