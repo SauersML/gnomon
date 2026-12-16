@@ -379,6 +379,17 @@ impl StatedBuilds {
         Ok(())
     }
 
+    /// Warns that the header of the genotypes does not tell the build that a file states.
+    pub(crate) fn warn_of_silent_header(&self) {
+        if let Some((&build, path)) = self.0.first_key_value() {
+            eprintln!(
+                "Warning: the header of the genotypes has no contig lengths that tell their genome build, and score file '{}' is on {}. If they are on another build, the scores are wrong. State it with --build.",
+                path.display(),
+                build_name(build)
+            );
+        }
+    }
+
     /// Refuses a file on another build than `genotypes`, which `source` tells.
     pub(crate) fn check(&self, genotypes: u8, source: &str) -> Result<(), String> {
         self.0.iter().find(|(build, _)| **build != genotypes).map_or(Ok(()), |(build, path)| {

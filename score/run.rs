@@ -92,7 +92,11 @@ pub fn score(
 
     let mut weights = Weights::read(files, unmatched_report.is_some())?;
     weights.report();
-    weights.builds.settle(files.genome_build.or(source.build().map(|build| (build, "by the contig lengths of the header"))))?;
+    let build = files.genome_build.or(source.build().map(|build| (build, "by the contig lengths of the header")));
+    if build.is_none() && source.has_header() {
+        weights.builds.warn_of_silent_header();
+    }
+    weights.builds.settle(build)?;
 
     let scores = weights.names.len();
     if let Some(blocks) = blocks {
