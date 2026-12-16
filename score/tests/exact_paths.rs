@@ -1068,5 +1068,15 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
     }
     // What the user states for the genotypes stands over what they show.
     assert_eq!((plink(Some(Grch38))?, variants(Some(Grch38))?), (vec![1], vec![1]));
+
+    // Both builds have these positions. A header could tell the build, and a .bim never does.
+    fs::write(cohort.with_extension("bim"), "1 a 0 100 G A\n1 b 0 200 G A\n")?;
+    fs::write(&vcf, fs::read_to_string(&vcf)?.replace(",length=249250621", ""))?;
+    for (input, warned) in [(&vcf, true), (&cohort, false)] {
+        let output = Command::new(SCORE_BIN).args([&score, input]).output()?;
+        assert_success(&output);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(said.contains("no contig lengths") && said.contains("is on GRCh38"), warned, "{said}");
+    }
     Ok(())
 }

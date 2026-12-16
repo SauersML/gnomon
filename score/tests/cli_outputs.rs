@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -575,6 +576,40 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
 }
 
 /// `cohort.bed` is scored as named, although a directory `cohort` holds a fileset of other calls.
+/// Each part is shorter than what a reader takes from the disk at once.
+#[test]
+fn a_directory_named_like_a_file_is_scored_to_the_end_of_every_part() -> TestResult {
+    let tmp = tempdir()?;
+    let parts = tmp.path().join("cohort.vcf.gz");
+    fs::create_dir(&parts)?;
+    let mut table = String::from("variant_id\teffect_allele\tother_allele\tS\n");
+    for chromosome in [1, 2] {
+        let mut text = format!(
+            "##fileformat=VCFv4.2\n##contig=<ID={chromosome}>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n"
+        );
+        for site in 1..=20 {
+            text += &format!("{chromosome}\t{site}000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n");
+            table += &format!("{chromosome}:{site}000\tG\tA\t1\n");
+        }
+        let mut writer = noodles_bgzf::io::Writer::new(Vec::new());
+        writer.write_all(text.as_bytes())?;
+        fs::write(parts.join(format!("chr{chromosome}.vcf.gz")), writer.finish()?)?;
+    }
+    let weights = tmp.path().join("w.tsv");
+    fs::write(&weights, table)?;
+    let out = tmp.path().join("scored");
+    let options = ["--build", "38", "--emit-components", "--out"].map(OsStr::new);
+    let mut args = vec![weights.as_os_str(), parts.as_os_str()];
+    args.extend(options);
+    args.push(out.as_os_str());
+    assert_success(&run(SCORE_BIN, tmp.path(), &args));
+    let scores = fs::read_to_string(with_suffix(&out, "sscore"))?;
+    assert_eq!(scores.lines().last(), Some("P1\t40.0\t0"), "{scores}");
+    Ok(())
+}
+
 #[test]
 fn a_named_bed_is_scored_beside_a_directory_of_its_name() -> TestResult {
     let tmp = tempdir()?;
@@ -661,9 +696,9 @@ fn score_says_which_filters_its_sites_failed() -> TestResult {
     let used = format!("{failed} Their calls count all the same; to leave them missing, add {option}.");
     let missing = format!("{failed} Their calls are missing.");
     for (name, filters, set_missing, said, row) in [
-        ("passed", ["PASS", ".", "PASS"], true, None, "P1\t111\t0\n"),
-        ("used", ["PASS", "q10", "s50;q10"], false, Some(used.as_str()), "P1\t111\t0\n"),
-        ("missing", ["PASS", "q10", "s50;q10"], true, Some(missing.as_str()), "P1\t1\t2\n"),
+        ("passed", ["PASS", ".", "PASS"], true, None, "P1\t111.0\t0\n"),
+        ("used", ["PASS", "q10", "s50;q10"], false, Some(used.as_str()), "P1\t111.0\t0\n"),
+        ("missing", ["PASS", "q10", "s50;q10"], true, Some(missing.as_str()), "P1\t1.0\t2\n"),
     ] {
         let vcf = dir.path().join(format!("{name}.vcf"));
         let mut text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n".to_string();
@@ -724,8 +759,8 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     }
     let option = "--set-failed-calls-missing";
     for (missing, said, row) in [
-        (false, "Their calls count all the same", "sample\t2250\t0\n"),
-        (true, "Their calls are missing", "sample\t1500\t500\n"),
+        (false, "Their calls count all the same", "sample\t2250.0\t0\n"),
+        (true, "Their calls are missing", "sample\t1500.0\t500\n"),
     ] {
         for (name, panel) in [("direct", false), ("converted", true), ("stored", true)] {
             let out = format!("{name}_{missing}");

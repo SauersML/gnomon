@@ -164,6 +164,10 @@ impl CallSource for BedCalls {
         None
     }
 
+    fn has_header(&self) -> bool {
+        false
+    }
+
     fn unit(&self) -> Unit {
         Unit::Decimal(0)
     }
