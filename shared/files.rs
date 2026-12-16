@@ -1192,7 +1192,7 @@ pub fn open_text_source(path: &Path) -> Result<Box<dyn TextSource>, PipelineErro
 }
 
 /// Remote text objects within [`remote_text_budget`] are read whole, in
-/// concurrent parts, and kept for the rest of the process. One command reads
+/// concurrent parts, and kept until [`forget_remote_text`]. One command reads
 /// the same `.bim` several times (counting, keying, matching), and every reread
 /// would otherwise repeat a length probe and a serial sweep of blocks. Larger
 /// objects, such as a sequencing `.pvar`, stream block by block.
@@ -1210,8 +1210,16 @@ fn remote_text_budget() -> u64 {
     })
 }
 
-/// Remote text objects already read whole, by location.
+/// Remote text objects already read whole in this run, by location.
 static REMOTE_TEXT_OBJECTS: OnceLock<Mutex<HashMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
+
+/// Forgets the remote text objects read so far. Every command starts with this: a process may
+/// run several, and a `.fam` uploaded again in between can list its people in another order.
+pub fn forget_remote_text() {
+    if let Some(objects) = REMOTE_TEXT_OBJECTS.get() {
+        objects.lock().unwrap().clear();
+    }
+}
 
 fn remote_text_source<F>(location: String, open: F) -> Result<Box<dyn TextSource>, PipelineError>
 where
@@ -3550,20 +3558,24 @@ mod tests {
     }
 
     #[test]
-    fn remote_text_objects_are_read_whole_once_per_process() {
+    fn remote_text_objects_are_read_whole_once_per_run() {
         let body = "1\trs1\t0\t10\tA\tG\r\n1\trs2\t0\t20\tC\tT";
-        let (url, server) = serve_http_responses(vec![
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            ),
-            format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len() - 1,
-                body.len(),
-                body.len()
-            ),
-        ]);
+        let uploaded_again = "1\trs2\t0\t20\tC\tT\r\n1\trs1\t0\t10\tA\tG";
+        let responses = [body, uploaded_again].into_iter().flat_map(|body| {
+            [
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                ),
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len() - 1,
+                    body.len(),
+                    body.len()
+                ),
+            ]
+        });
+        let (url, server) = serve_http_responses(responses.collect());
         let read_lines = |mut source: Box<dyn TextSource>| {
             let mut lines = Vec::new();
             while let Some(line) = source.next_line().expect("line") {
@@ -3576,12 +3588,18 @@ mod tests {
             read_lines(open_text_source(Path::new(&url)).expect("remote text")),
             expected
         );
-        server.join().expect("one length probe and one whole-object range");
-        // The server has stopped accepting, so a second open must not request.
+        // A request here would be given the file uploaded again.
         assert_eq!(
             read_lines(open_text_source(Path::new(&url)).expect("cached text")),
             expected
         );
+        // The next run reads the file as it is by then.
+        forget_remote_text();
+        assert_eq!(
+            read_lines(open_text_source(Path::new(&url)).expect("text of the next run")),
+            [expected[1], expected[0]]
+        );
+        server.join().expect("a length probe and a whole-object range for each run");
     }
 
     #[test]
