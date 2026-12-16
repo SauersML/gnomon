@@ -1,4 +1,3 @@
-use crate::adapt_plink2::GenomeBuild;
 use crate::pipeline_error::PipelineError;
 use crate::range_fetch::{
     BedReadPlan, PlannedReader, SegmentFetch, fetch_cache_block, fetch_whole_object,
@@ -27,17 +26,6 @@ use tokio::runtime::Runtime;
 
 const REMOTE_BLOCK_SIZE: usize = 8 * 1024 * 1024;
 
-/// Block size used when a remote object is read as a sparse set of small
-/// records rather than swept end to end -- notably a `.pgen`, where scoring
-/// touches only the variant records a score file matched.
-///
-/// Block size is the unit actually fetched, so it sets how many bytes are
-/// wasted around each wanted record. At the 8 MB default a scattered read
-/// pattern touches nearly every block and ends up transferring the whole
-/// object, which would give back exactly the advantage PGEN exists to provide.
-/// 256 KB is small enough to keep that waste bounded while still amortising
-/// per-request latency over a run of neighbouring records.
-const REMOTE_SPARSE_BLOCK_SIZE: usize = 256 * 1024;
 const REMOTE_READ_ATTEMPTS: usize = 4;
 const REMOTE_READ_INITIAL_BACKOFF_MS: u64 = 250;
 /// One stalled request must not hold a prefetch worker indefinitely.
@@ -365,15 +353,7 @@ pub const PGEN_NEEDS_BUILD: &str =
 /// Creates a `BedSource` for the provided `.bed` path. Local paths are
 /// memory-mapped, while remote locations stream data directly from their
 /// backing storage.
-pub fn open_bed_source(
-    path: &Path,
-    genome_build: Option<GenomeBuild>,
-) -> Result<BedSource, PipelineError> {
-    if is_pgen_path(path) {
-        let genome_build =
-            genome_build.ok_or_else(|| PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))?;
-        return open_pgen_as_bed_source(path, genome_build);
-    }
+pub fn open_bed_source(path: &Path) -> Result<BedSource, PipelineError> {
     if is_gcs_path(path) {
         let uri = path
             .to_str()
@@ -470,54 +450,6 @@ fn range_clients(count: usize) -> Result<Vec<Client>, PipelineError> {
 /// True for a PLINK 2 genotype table (`.pgen`), local or remote.
 pub fn is_pgen_path(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "pgen")
-}
-
-/// Sibling `.pvar` / `.psam` for a `.pgen`, i.e. the rest of its fileset.
-///
-/// `Path::with_extension` is not used because a `gs://` URI is carried in a
-/// `Path` here and its bucket/object segments can contain dots.
-pub fn pgen_sidecar_paths(pgen: &Path) -> (PathBuf, PathBuf) {
-    let raw = pgen.to_string_lossy();
-    let stem = raw.strip_suffix(".pgen").unwrap_or(&raw);
-    (
-        PathBuf::from(format!("{stem}.pvar")),
-        PathBuf::from(format!("{stem}.psam")),
-    )
-}
-
-/// Opens a raw byte-range source for any supported location.
-///
-/// `remote_block_size` selects the fetch granularity for remote inputs. Local inputs
-/// ignore it because they are memory-mapped.
-fn open_byte_range_source(
-    path: &Path,
-    remote_block_size: Option<usize>,
-) -> Result<Arc<dyn ByteRangeSource>, PipelineError> {
-    if is_gcs_path(path) {
-        let uri = path
-            .to_str()
-            .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
-        let (bucket, object) = parse_gcs_uri(uri)?;
-        Ok(Arc::new(match remote_block_size {
-            Some(block_size) => {
-                RemoteByteRangeSource::with_block_size(&bucket, &object, block_size)?
-            }
-            None => RemoteByteRangeSource::new(&bucket, &object)?,
-        }))
-    } else if is_http_path(path) {
-        let url = path
-            .to_str()
-            .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
-        Ok(Arc::new(match remote_block_size {
-            Some(block_size) => HttpByteRangeSource::with_block_size(url, block_size)?,
-            None => HttpByteRangeSource::new(url)?,
-        }))
-    } else {
-        let file = File::open(path)
-            .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
-        let mmap = unsafe { Mmap::map(&file).map_err(|e| PipelineError::Io(e.to_string()))? };
-        Ok(Arc::new(MmapByteRangeSource::new(Arc::new(mmap))))
-    }
 }
 
 /// How a file or a remote object gives its bytes.
@@ -717,40 +649,6 @@ fn retry_http<T>(
             Err((error, _)) => return Err(error),
         }
     }
-}
-
-/// Presents a PLINK 2 fileset as a `BedSource`.
-///
-/// The `.pgen` is never localized: only the byte ranges of the variant records
-/// actually requested are fetched, which is the entire reason for reading PGEN
-/// rather than the equivalent `.bed` (a PGEN variant record is roughly an order
-/// of magnitude smaller than the fixed-stride `.bed` record it decodes to).
-fn open_pgen_as_bed_source(
-    pgen_path: &Path,
-    genome_build: GenomeBuild,
-) -> Result<BedSource, PipelineError> {
-    let (pvar_path, psam_path) = pgen_sidecar_paths(pgen_path);
-    // Sparse: scoring reads only the variant records a score file matched.
-    let pgen = open_byte_range_source(pgen_path, Some(REMOTE_SPARSE_BLOCK_SIZE))?;
-    let mut psam = open_text_source(&psam_path)?;
-    let pvar_for_factory = pvar_path.clone();
-    let pvar: crate::adapt_plink2::PvarFactory =
-        Arc::new(move || open_text_source(&pvar_for_factory));
-
-    // Only a local `.pvar` is read from its mapped file; a remote one streams.
-    let virtual_plink = crate::adapt_plink2::open_virtual_plink19_with_local_pvar(
-        pgen,
-        pvar,
-        local_path(&pvar_path),
-        &mut *psam,
-        genome_build,
-    )?;
-    Ok(BedSource::new(virtual_plink.bed_source(), None))
-}
-
-/// `path` when it names a file on this machine rather than a `gs://` or HTTP object.
-fn local_path(path: &Path) -> Option<&Path> {
-    (!is_gcs_path(path) && !is_http_path(path)).then_some(path)
 }
 
 pub fn validate_plink_bed_header(header: &[u8], path: &Path) -> Result<(), String> {
@@ -1593,8 +1491,6 @@ struct GcsSegmentFetcher {
 struct RemoteByteRangeSource {
     fetcher: Arc<GcsSegmentFetcher>,
     cache: Mutex<RemoteCache>,
-    /// Fetch granularity. See `REMOTE_SPARSE_BLOCK_SIZE`.
-    block_size: usize,
 }
 
 /// Cloud Storage clients shared by every remote object this process opens: one set
@@ -1654,14 +1550,6 @@ fn note_default_gcs_credentials_unusable() {
 
 impl RemoteByteRangeSource {
     fn new(bucket: &str, object: &str) -> Result<Self, PipelineError> {
-        Self::with_block_size(bucket, object, REMOTE_BLOCK_SIZE)
-    }
-
-    fn with_block_size(
-        bucket: &str,
-        object: &str,
-        block_size: usize,
-    ) -> Result<Self, PipelineError> {
         let runtime = get_shared_runtime()?;
         let anonymous = default_gcs_credentials_unusable();
         let (mut storage, control, mut credentials) = shared_gcs_clients(&runtime, anonymous)?;
@@ -1720,8 +1608,7 @@ impl RemoteByteRangeSource {
                 len,
                 generation: metadata.generation,
             }),
-            cache: Mutex::new(RemoteCache::new(cache_capacity_for(block_size))),
-            block_size,
+            cache: Mutex::new(RemoteCache::new(REMOTE_CACHE_CAPACITY)),
         })
     }
 
@@ -1784,7 +1671,7 @@ impl RemoteByteRangeSource {
 
     fn block_length(&self, start: u64) -> usize {
         let remaining = self.fetcher.len.saturating_sub(start);
-        remaining.min(self.block_size as u64) as usize
+        remaining.min(REMOTE_BLOCK_SIZE as u64) as usize
     }
 
     fn ensure_block(&self, start: u64) -> Result<Arc<Vec<u8>>, PipelineError> {
@@ -1968,7 +1855,7 @@ impl ByteRangeSource for RemoteByteRangeSource {
         let mut remaining = dst.len();
         let mut cursor = 0usize;
         let mut current_offset = offset;
-        let block_size = self.block_size as u64;
+        let block_size = REMOTE_BLOCK_SIZE as u64;
 
         while remaining > 0 {
             let block_start = (current_offset / block_size) * block_size;
@@ -1988,9 +1875,8 @@ impl ByteRangeSource for RemoteByteRangeSource {
             remaining -= to_copy;
             current_offset += to_copy as u64;
 
-            // Read-ahead only pays off when the caller is sweeping the object.
-            // For sparse record reads it would double the bytes transferred.
-            if self.block_size == REMOTE_BLOCK_SIZE && within_block + to_copy == block.len() {
+            // Whoever reads to the end of a block most likely reads on.
+            if within_block + to_copy == block.len() {
                 let next_start = block_start + block_size;
                 if next_start < self.fetcher.len {
                     let _ = self.ensure_block(next_start);
@@ -2021,7 +1907,7 @@ fn upload_mark(headers: &HeaderMap) -> Option<String> {
 struct HttpByteRangeSource {
     fetcher: Arc<HttpSegmentFetcher>,
     cache: Mutex<RemoteCache>,
-    /// Fetch granularity. See `REMOTE_SPARSE_BLOCK_SIZE`.
+    /// The bytes one request asks for.
     block_size: usize,
 }
 
@@ -2315,27 +2201,6 @@ fn cached_block(
 
 #[cfg(test)]
 mod tests {
-    /// A remote PGEN's `.pvar` is streamed, never opened as a local file: its
-    /// variant plan reads the mapped file only for a path on this machine.
-    #[test]
-    fn only_a_path_on_this_machine_is_local() {
-        use super::*;
-        for remote in [
-            "gs://bucket/set.pvar",
-            "http://127.0.0.1:8/set.pvar",
-            "https://x/set.pvar",
-        ] {
-            assert_eq!(local_path(Path::new(remote)), None, "{remote}");
-        }
-        for local in ["set.pvar", "/data/set.pvar", "./gs/set.pvar"] {
-            assert_eq!(
-                local_path(Path::new(local)),
-                Some(Path::new(local)),
-                "{local}"
-            );
-        }
-    }
-
     /// The AoU whole-genome layout splits chrX into `chrX_par1`, `chrX_non_par`
     /// and `chrX_par2` objects. Named order streams the body before PAR1, which
     /// the position-sorted check rejects; chromosome order is PAR1, body, PAR2.
@@ -2407,7 +2272,7 @@ mod tests {
         let file = tempfile::Builder::new().suffix(".bed").tempfile().unwrap();
         std::fs::write(file.path(), &bed).unwrap();
         let rows: Vec<u64> = [0usize, 1, 2, 7, 8, 21, 39].map(|r| r as u64).to_vec();
-        let mapped = open_bed_source(file.path(), None).unwrap();
+        let mapped = open_bed_source(file.path()).unwrap();
         assert!(mapped.mapped_rows().is_some());
         for &row in &rows {
             let offset = 3 + row * row_bytes as u64;
@@ -2478,7 +2343,7 @@ mod tests {
                 "a".repeat(100_000)
             ),
         ]);
-        let source = open_bed_source(Path::new(&url), None).expect("remote BED");
+        let source = open_bed_source(Path::new(&url)).expect("remote BED");
         let source = source.with_read_plan(&[99], 100_000).expect("read plan");
         let mut bytes = [0; 4];
         source.read_at(9_999_999, &mut bytes).expect("required row tail");
@@ -2496,7 +2361,7 @@ mod tests {
             format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/{length}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n\u{006c}\u{001b}\u{0001}"),
             format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 200003-300002/{length}\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n{}", "b".repeat(100_000)),
         ]);
-        let source = open_bed_source(Path::new(&url), None).expect("remote BED");
+        let source = open_bed_source(Path::new(&url)).expect("remote BED");
         assert!(source.supports_read_plan());
         let planned = source.with_read_plan(&[2], 100_000).expect("read plan");
         let mut row = vec![0; 100_000];
@@ -2509,7 +2374,7 @@ mod tests {
         let mut file = NamedTempFile::new().expect("local BED");
         file.write_all(&[0x6c, 0x1b, 0x01, 1, 2, 3, 4, 5, 6, 7, 8])
             .expect("write BED");
-        let local = open_bed_source(file.path(), None).expect("local BED");
+        let local = open_bed_source(file.path()).expect("local BED");
         assert!(!local.supports_read_plan());
         let unplanned = local.with_read_plan(&[1], 4).expect("no plan");
         let mut other_row = [0; 4];
@@ -2535,7 +2400,7 @@ mod tests {
                 body.len()
             ),
         ]);
-        let source = open_bed_source(Path::new(&url), None).expect("small remote BED");
+        let source = open_bed_source(Path::new(&url)).expect("small remote BED");
         server.join().expect("one length probe and one whole-object range");
         assert!(!source.supports_read_plan());
         // The payload is borrowed like a mapping, so decoding takes the local
@@ -2561,7 +2426,7 @@ mod tests {
         ] {
             let body = format!("{header}abcdefgh");
             std::fs::write(local.path(), &body).unwrap();
-            let error = open_bed_source(local.path(), None).expect_err("local header");
+            let error = open_bed_source(local.path()).expect_err("local header");
             assert!(error.to_string().contains(reason), "local: {error}");
 
             // A small remote object is checked from the one request that reads it whole.
@@ -2577,7 +2442,7 @@ mod tests {
                     body.len()
                 ),
             ]);
-            let error = open_bed_source(Path::new(&url), None).expect_err("small remote header");
+            let error = open_bed_source(Path::new(&url)).expect_err("small remote header");
             server.join().expect("HTTP server");
             assert!(error.to_string().contains(reason), "small remote: {error}");
 
@@ -2589,7 +2454,7 @@ mod tests {
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/{length}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{header}"
                 ),
             ]);
-            let error = open_bed_source(Path::new(&url), None).expect_err("large remote header");
+            let error = open_bed_source(Path::new(&url)).expect_err("large remote header");
             server.join().expect("HTTP server");
             assert!(error.to_string().contains(reason), "large remote: {error}");
         }

@@ -174,7 +174,7 @@ pub fn open_virtual_plink19_from_sources(
 /// [`open_virtual_plink19_from_sources`], given the local path of the `.pvar`
 /// the factory opens when there is one, so that the variant plan can come from
 /// a parallel scan of the mapped file; see [`plan_for`].
-pub(crate) fn open_virtual_plink19_with_local_pvar(
+fn open_virtual_plink19_with_local_pvar(
     pgen: Arc<dyn ByteRangeSource>,
     pvar: PvarFactory,
     local_pvar: Option<&Path>,

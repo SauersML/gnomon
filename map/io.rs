@@ -1467,7 +1467,7 @@ impl PlinkDataset {
         let fam_path = bed_path.with_extension("fam");
 
         // Opening validates the header, locally and remotely alike.
-        let bed = open_bed_source(&bed_path, None)?;
+        let bed = open_bed_source(&bed_path)?;
 
         let samples = read_fam_records(&fam_path)?;
         if samples.is_empty() {
@@ -3366,9 +3366,9 @@ mod tests {
         }
         std::fs::write(&bed_path, &object).unwrap();
         let (url, requests) = serve_object_ranges(object);
-        let remote = open_bed_source(Path::new(&url), None).unwrap();
+        let remote = open_bed_source(Path::new(&url)).unwrap();
         assert!(remote.supports_read_plan());
-        let local = open_bed_source(&bed_path, None).unwrap();
+        let local = open_bed_source(&bed_path).unwrap();
         assert!(!local.supports_read_plan());
 
         // Two passes each, in blocks of three: out of file order, a run of
@@ -3459,8 +3459,8 @@ mod tests {
                 Some(kinds.clone()),
             )
         };
-        let mut remote = open(open_bed_source(Path::new(&url), None).unwrap());
-        let mut local = open(open_bed_source(&bed_path, None).unwrap());
+        let mut remote = open(open_bed_source(Path::new(&url)).unwrap());
+        let mut local = open(open_bed_source(&bed_path).unwrap());
 
         {
             let remote_view = remote.hard_call_packed().expect("downloaded rows are packed");
@@ -3578,7 +3578,7 @@ mod tests {
         for selection in [Some(vec![7, 8, 9, 11, 12, 40, 3, 4, 4, 5]), None] {
             let n = selection.as_ref().map_or(n_variants, Vec::len);
             let mut pgen = open(decoded(None), selection.clone(), true);
-            let mut local = open(open_bed_source(&bed_path, None).unwrap(), selection, false);
+            let mut local = open(open_bed_source(&bed_path).unwrap(), selection, false);
             {
                 let pgen_view = pgen.hard_call_packed().expect("decoded rows are packed");
                 let local_view = local.hard_call_packed().expect("mapped rows are packed");
@@ -3661,7 +3661,7 @@ mod tests {
         bed.flush().unwrap();
 
         let mut source = PlinkVariantBlockSource::new(
-            open_bed_source(&bed_path, None).unwrap(),
+            open_bed_source(&bed_path).unwrap(),
             2,
             8,
             5,
@@ -3700,7 +3700,7 @@ mod tests {
         }
 
         let mut fused_source = PlinkVariantBlockSource::new(
-            open_bed_source(&bed_path, None).unwrap(),
+            open_bed_source(&bed_path).unwrap(),
             2,
             8,
             5,
@@ -3728,7 +3728,7 @@ mod tests {
         };
 
         let mut subset_source = PlinkVariantBlockSource::new(
-            open_bed_source(&bed_path, None).unwrap(),
+            open_bed_source(&bed_path).unwrap(),
             2,
             8,
             5,
@@ -3754,7 +3754,7 @@ mod tests {
         ));
 
         let mut fused_subset_source = PlinkVariantBlockSource::new(
-            open_bed_source(&bed_path, None).unwrap(),
+            open_bed_source(&bed_path).unwrap(),
             2,
             8,
             5,
