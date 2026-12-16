@@ -82,12 +82,28 @@ fn comm_starts_with(pid: &str, name: &str) -> bool {
     comm.read(&mut bytes).is_ok_and(|read| bytes[..read].starts_with(name.as_bytes()))
 }
 
+/// The machine's `(total, available)` bytes as `system` last read them.
+///
+/// sysinfo 0.30 takes the pages of the compressor off a Mac's free and inactive ones, which do
+/// not hold them. With 18 of 64 GiB free or inactive and 18 GiB in the compressor it found 0
+/// bytes available, and a fit of 40 people was refused. What is not used there is free or
+/// inactive.
+fn host_memory(system: &System) -> (u64, u64) {
+    let total = system.total_memory();
+    let available = if cfg!(target_os = "macos") {
+        total.saturating_sub(system.used_memory())
+    } else {
+        system.available_memory()
+    };
+    (total, available)
+}
+
 /// `(total, available)` bytes and the cgroup directory whose members share them, `None` for the
 /// machine.
 fn bounds_and_scope() -> ((u64, u64), Option<std::path::PathBuf>) {
     let mut system = System::new();
     system.refresh_memory();
-    let host = (system.total_memory(), system.available_memory());
+    let host = host_memory(&system);
     #[cfg(target_os = "linux")]
     {
         let bounds = match (
@@ -432,6 +448,23 @@ fn unescape_mount_path(value: &str) -> std::io::Result<std::path::PathBuf> {
         }
     }
     Ok(std::ffi::OsString::from_vec(bytes).into())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod mac_tests {
+    use super::*;
+
+    #[test]
+    fn free_memory_is_available_however_much_is_compressed() {
+        let mut system = System::new();
+        system.refresh_memory();
+        let (total, available) = host_memory(&system);
+        let free = system.free_memory();
+        assert!(
+            free <= available && available < total,
+            "{available} bytes available of {total}, {free} of them free"
+        );
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
