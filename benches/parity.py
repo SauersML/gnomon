@@ -168,7 +168,7 @@ def cases():
             extra={"blocks": "out.blocks.tsv"}, like=score("split.bed", "catalog"))
 
     fit = lambda geno, flags="": ("fit", {"geno": geno}, "--components 4 " + flags)
-    for geno in ["split.bed", "joined.pgen", "joined.vcf", "joined_bgz.vcf.gz", "joined.bcf", "vcfs"]:
+    for geno in ["split.bed", "joined.pgen", "joined.vcf", "joined_bgz.vcf.gz", "joined_gz.vcf.gz", "joined.bcf", "vcfs"]:
         other = "joined.vcf" if geno == "split.bed" else "split.bed"
         listed = "--list sites.txt"
         projected = lambda geno: [fit(geno, listed + " --keep half.txt"), ("project", {"geno": geno}, "")]
