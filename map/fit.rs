@@ -71,9 +71,8 @@ pub const DEFAULT_LD_WINDOW: usize = 51;
 const DEFAULT_LD_RIDGE: f64 = 1.0e-3;
 const MIN_LD_WEIGHT: f64 = 1.0e-6;
 
-/// Raised when the LD schedule and the stream disagree about what variant an
-/// index names. See [`LdResolvedConfig::range_count`] for what the two lists
-/// are and how a filter between them pulls them apart.
+/// Raised when the LD windows and the stream disagree about what variant an index
+/// names; see [`LdWindows`] for how a filter between them pulls them apart.
 const LD_RANGE_LIST_MISMATCH: &str = "LD windows were computed from a different variant list than the fit streamed: the window \
      ranges must be built from the retained, post-filter variants, in stream order";
 
@@ -369,168 +368,136 @@ pub struct LdWeights {
     pub ridge: f64,
 }
 
-/// One variant's LD window, as a half-open range of **stream positions**.
+/// The LD window of every variant the fit streams.
 ///
-/// Both window kinds resolve to this: a base-pair span becomes the indices
-/// inside that span, a site count becomes the indices inside that count, and
-/// either way the range is clipped to the variant's own chromosome so that no
-/// window pairs the tail of one chromosome with the head of the next.
+/// `ranges[i]` holds the **stream positions** whose markers variant `i` is
+/// weighted against: those within half the window on either side of it, inside
+/// its own run of records on one chromosome, so that no window pairs the tail of
+/// one chromosome with the head of the next.
 ///
-/// The indices are positions in the variant list the fit will stream, which is
-/// the whole content of the invariant documented on
-/// [`LdResolvedConfig::range_count`]: a range list computed against any other
-/// ordering weights the wrong markers while every index stays in bounds.
+/// A range list cut from any other variant list weights the wrong markers while
+/// every index stays in bounds and every weight stays plausible. A MAF screen,
+/// for one, renumbers what it keeps. The lengths differ as soon as one variant
+/// is dropped, so the pass compares them.
+///
+/// Two facts about the ranges replace any bookkeeping in the streaming pass.
+/// Their starts and ends never decrease. And they are symmetric: `j` is in the
+/// window of `k` exactly when `k` is in the window of `j`.
 #[derive(Clone, Debug)]
-struct LdWindowRange {
-    start: usize,
-    end: usize,
-}
-
-#[derive(Clone, Debug)]
-enum LdResolvedWindow {
-    Sites {
-        size: usize,
-        /// One chromosome-clipped window per streamed variant.
-        ranges: Arc<[LdWindowRange]>,
-    },
-    BasePairs {
-        span_bp: u64,
-        ranges: Arc<[LdWindowRange]>,
-        capacity: usize,
-    },
-}
-
-#[derive(Clone, Debug)]
-struct LdResolvedConfig {
-    window: LdResolvedWindow,
+struct LdWindows {
+    ranges: Arc<[Range<usize>]>,
+    /// The markers a site window holds, or the most that a base-pair span holds.
+    size: usize,
+    bp_window: Option<u64>,
     ridge: f64,
 }
 
-impl LdResolvedConfig {
-    /// Ring-buffer size, and also the widest window the schedule can ask for.
-    ///
-    /// The two are the same number on purpose. A window is at most this many
-    /// markers wide and its last marker is always the newest push, so the
-    /// newest `window_capacity` markers the ring kept are exactly the ones any
-    /// ready window can name — the buffer is bounded by the window, not by the
-    /// genome, and nothing a window needs is ever evicted.
-    fn window_capacity(&self) -> usize {
-        match &self.window {
-            LdResolvedWindow::Sites { size, .. } => *size,
-            LdResolvedWindow::BasePairs { capacity, .. } => *capacity,
-        }
-    }
-
-    fn bp_window(&self) -> Option<u64> {
-        match &self.window {
-            LdResolvedWindow::Sites { .. } => None,
-            LdResolvedWindow::BasePairs { span_bp, .. } => Some(*span_bp),
-        }
-    }
-
-    /// How many variants the precomputed windows were cut from.
-    ///
-    /// This is the checkable half of the index invariant. `ranges[i]` describes
-    /// variant `i` *of the stream*, so it is only about the right marker if
-    /// position `i` of the list the ranges came from is position `i` of the
-    /// stream. Anything that drops variants between the two breaks exactly
-    /// that — a MAF screen renumbers what it keeps `0, 1, 2, …` while the list
-    /// it was numbered against still counts the rejects — and it breaks it
-    /// silently, since every index stays in bounds and every weight stays
-    /// plausible. The counts diverge the moment one variant is dropped, which
-    /// makes them the cheap, total test for it.
-    ///
-    fn range_count(&self) -> usize {
-        self.ranges().len()
-    }
-
-    /// One chromosome-clipped window per streamed variant, indexed by stream
-    /// position; see [`Self::range_count`] for what that index promises.
-    fn ranges(&self) -> &Arc<[LdWindowRange]> {
-        match &self.window {
-            LdResolvedWindow::Sites { ranges, .. } | LdResolvedWindow::BasePairs { ranges, .. } => {
-                ranges
-            }
-        }
-    }
-}
-
-impl FitOptions {
-    fn resolved_ld(
-        &self,
-        observed_variants: usize,
-    ) -> Result<Option<LdResolvedConfig>, HwePcaError> {
-        let Some(cfg) = &self.ld else {
-            return Ok(None);
-        };
-
-        if observed_variants == 0 {
-            return Ok(None);
-        }
-
-        let window_spec = cfg
-            .window
-            .clone()
-            .unwrap_or(LdWindow::Sites(DEFAULT_LD_WINDOW));
-
-        let ridge = cfg.ridge.unwrap_or(DEFAULT_LD_RIDGE);
+impl LdWindows {
+    fn new(keys: &[VariantKey], window: &LdWindow, ridge: f64) -> Result<Self, HwePcaError> {
         if !(ridge.is_finite() && ridge > 0.0) {
             return Err(HwePcaError::InvalidInput(
                 "LD weighting ridge must be positive and finite",
             ));
         }
-
-        let window = match window_spec {
-            LdWindow::Sites(mut window) => {
-                if window == 0 {
-                    return Err(HwePcaError::InvalidInput(
-                        "LD weighting window must be at least one variant",
-                    ));
-                }
-                window = window.min(observed_variants.max(1));
-                if window == 0 {
-                    window = 1;
-                }
-                if window % 2 == 0 {
-                    window = window.saturating_sub(1);
-                    if window == 0 {
-                        window = 1;
-                    }
-                }
-
-                let keys = cfg.variant_keys.as_ref().ok_or(HwePcaError::InvalidInput(
-                    "LD site window requires chromosome keys for all variants",
-                ))?;
-                if keys.len() != observed_variants {
-                    return Err(HwePcaError::InvalidInput(
-                        "LD site window requires chromosome keys for all variants",
-                    ));
-                }
-                let ranges = compute_ld_site_ranges(keys, window);
-                LdResolvedWindow::Sites {
-                    size: window,
-                    ranges,
-                }
+        // A site window has its variant in the middle, so its size is odd.
+        let window = match *window {
+            LdWindow::Sites(0) => {
+                return Err(HwePcaError::InvalidInput(
+                    "LD weighting window must be at least one variant",
+                ));
             }
-            LdWindow::BasePairs(span_bp) => {
-                let keys = cfg.variant_keys.as_ref().ok_or_else(|| {
-                    HwePcaError::InvalidInput("LD base-pair window requires variant positions")
-                })?;
-                if keys.len() != observed_variants {
-                    return Err(HwePcaError::InvalidInput(
-                        "LD base-pair window requires positions for all variants",
-                    ));
-                }
-                let (ranges, capacity) = compute_ld_bp_ranges(keys, span_bp)?;
-                LdResolvedWindow::BasePairs {
-                    span_bp,
-                    ranges,
-                    capacity,
-                }
-            }
+            LdWindow::Sites(sites) => LdWindow::Sites((sites.min(keys.len()).max(1) - 1) | 1),
+            LdWindow::BasePairs(span) => LdWindow::BasePairs(span),
         };
 
-        Ok(Some(LdResolvedConfig { window, ridge }))
+        let mut ranges = Vec::with_capacity(keys.len());
+        for run in keys.chunk_by(|a, b| a.chromosome == b.chromosome) {
+            if matches!(window, LdWindow::BasePairs(_)) && !run.is_sorted_by_key(|key| key.position)
+            {
+                return Err(HwePcaError::InvalidInput(
+                    "LD base-pair window requires nondecreasing positions within each chromosome run",
+                ));
+            }
+            let first = ranges.len();
+            let (mut start, mut end) = (0, 0);
+            for (centre, key) in run.iter().enumerate() {
+                let near = |other: usize| match window {
+                    LdWindow::Sites(sites) => other.abs_diff(centre) <= sites / 2,
+                    LdWindow::BasePairs(span) => {
+                        run[other].position.abs_diff(key.position) <= span / 2
+                    }
+                };
+                while !near(start) {
+                    start += 1;
+                }
+                while end < run.len() && near(end) {
+                    end += 1;
+                }
+                ranges.push(first + start..first + end);
+            }
+        }
+
+        let (size, bp_window) = match window {
+            LdWindow::Sites(sites) => (sites, None),
+            LdWindow::BasePairs(span) => {
+                (ranges.iter().map(Range::len).max().unwrap_or(1), Some(span))
+            }
+        };
+        Ok(Self {
+            ranges: ranges.into(),
+            size,
+            bp_window,
+            ridge,
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    /// The earliest marker that some window pairs `marker` with. By symmetry the
+    /// windows that hold `marker` are those of the markers in its own window, and
+    /// the first of them starts earliest. Neither `marker` nor any later one is
+    /// paired with anything before this.
+    fn first_partner(&self, marker: usize) -> usize {
+        self.ranges
+            .get(marker)
+            .map_or(self.len(), |range| self.ranges[range.start].start)
+    }
+
+    /// The first marker that the window of `centre` or of any later one holds.
+    fn first_member(&self, centre: usize) -> usize {
+        self.ranges
+            .get(centre)
+            .map_or(self.len(), |range| range.start)
+    }
+
+    /// One past the last centre, from `next` on, whose window lies within the
+    /// first `arrived` markers. A centre waits until its right flank is there:
+    /// sizing windows by what had arrived once let a request for 51 sites
+    /// collapse to three.
+    fn ready_end(&self, next: usize, arrived: usize) -> usize {
+        next + self.ranges[next..].partition_point(|range| range.end <= arrived)
+    }
+}
+
+impl FitOptions {
+    /// The LD windows of a fit over `n_variants` variants, or over as many as
+    /// there are keys when that number is not known in advance and given as 0.
+    fn ld_windows(&self, n_variants: usize) -> Result<Option<LdWindows>, HwePcaError> {
+        let Some(config) = &self.ld else {
+            return Ok(None);
+        };
+        let keys = config
+            .variant_keys
+            .as_ref()
+            .filter(|keys| n_variants == 0 || keys.len() == n_variants)
+            .ok_or(HwePcaError::InvalidInput(
+                "LD windows require chromosome keys and positions for all variants",
+            ))?;
+        let default = LdWindow::Sites(DEFAULT_LD_WINDOW);
+        let window = config.window.as_ref().unwrap_or(&default);
+        LdWindows::new(keys, window, config.ridge.unwrap_or(DEFAULT_LD_RIDGE)).map(Some)
     }
 }
 
@@ -931,124 +898,6 @@ where
             None => self.inner.hard_call_packed(),
         }
     }
-}
-
-/// Cuts one chromosome-clipped window per variant from a site count.
-///
-/// `window` is the number of markers a window holds, and it is odd on every
-/// path the CLI can reach, so `left` and `right` below are the same half-width:
-/// variant `i` wants `[i − h, i + h]`. Clipping is to the *contiguous run* of
-/// records sharing a chromosome rather than to a global grouping, matching
-/// [`compute_ld_bp_ranges`] — a file that returns to a chromosome later gets
-/// windows within each run, and never a window that silently joins two runs
-/// separated by half the genome.
-fn compute_ld_site_ranges(keys: &[VariantKey], window: usize) -> Arc<[LdWindowRange]> {
-    let left = window / 2;
-    let right = window.saturating_sub(1) - left;
-
-    let mut ranges = Vec::with_capacity(keys.len());
-    let mut run_start = 0usize;
-    while run_start < keys.len() {
-        let mut run_end = run_start + 1;
-        while run_end < keys.len() && keys[run_end].chromosome == keys[run_start].chromosome {
-            run_end += 1;
-        }
-
-        for idx in run_start..run_end {
-            ranges.push(LdWindowRange {
-                start: idx.saturating_sub(left).max(run_start),
-                end: idx.saturating_add(right).saturating_add(1).min(run_end),
-            });
-        }
-
-        run_start = run_end;
-    }
-
-    ranges.into_boxed_slice().into()
-}
-
-fn compute_ld_bp_ranges(
-    keys: &[VariantKey],
-    span_bp: u64,
-) -> Result<(Arc<[LdWindowRange]>, usize), HwePcaError> {
-    if keys.is_empty() {
-        return Err(HwePcaError::InvalidInput(
-            "LD base-pair window requires at least one variant",
-        ));
-    }
-
-    for pair in keys.windows(2) {
-        if pair[0].chromosome == pair[1].chromosome && pair[1].position < pair[0].position {
-            return Err(HwePcaError::InvalidInput(
-                "LD base-pair window requires nondecreasing positions within each chromosome run",
-            ));
-        }
-    }
-
-    let half_span = span_bp / 2;
-
-    let mut left_bounds = vec![0usize; keys.len()];
-    let mut start = 0usize;
-
-    for (idx, key) in keys.iter().enumerate() {
-        if idx == 0 {
-            left_bounds[idx] = 0;
-            continue;
-        }
-
-        if keys[idx - 1].chromosome != key.chromosome {
-            start = idx;
-        }
-
-        while start < idx {
-            let candidate = &keys[start];
-            if candidate.chromosome != key.chromosome {
-                start += 1;
-                continue;
-            }
-            let delta = key.position.saturating_sub(candidate.position);
-            if delta > half_span {
-                start += 1;
-                continue;
-            }
-            break;
-        }
-
-        left_bounds[idx] = start.min(idx);
-    }
-
-    let mut ranges = Vec::with_capacity(keys.len());
-    let mut capacity = 1usize;
-    let mut right = 0usize;
-
-    for (idx, key) in keys.iter().enumerate() {
-        if right < idx {
-            right = idx;
-        }
-
-        while right < keys.len() {
-            let candidate = &keys[right];
-            if candidate.chromosome != key.chromosome {
-                break;
-            }
-            let delta = candidate.position.saturating_sub(key.position);
-            if delta > half_span {
-                break;
-            }
-            right += 1;
-        }
-
-        let start_idx = left_bounds[idx].min(idx);
-        let end_idx = right.max(idx + 1);
-        let width = end_idx - start_idx;
-        capacity = capacity.max(width.max(1));
-        ranges.push(LdWindowRange {
-            start: start_idx,
-            end: end_idx,
-        });
-    }
-
-    Ok((ranges.into_boxed_slice().into(), capacity.max(1)))
 }
 
 pub trait VariantBlockSource {
@@ -1962,19 +1811,7 @@ impl HwePcaModel {
         let block_capacity =
             adaptive_block_capacity(source.block_storage_samples(), n_variants_hint);
         let product_chunk = product_chunk_width(source.block_storage_samples());
-        let ld_hint = if n_variants_hint > 0 {
-            n_variants_hint
-        } else if let Some(keys) = options
-            .ld
-            .as_ref()
-            .and_then(|cfg| cfg.variant_keys.as_ref())
-        {
-            keys.len()
-        } else {
-            0
-        };
-
-        let ld_config = options.resolved_ld(ld_hint)?;
+        let ld_windows = options.ld_windows(n_variants_hint)?;
 
         // Dense or matrix-free is a question about work, not about whether an
         // n×n allocation happens to fit; see `covariance_computation_mode`.
@@ -1998,12 +1835,12 @@ impl HwePcaModel {
         // The LD pass comes first and takes every variant's statistics on the
         // way: the scaler and the variant count the fit needs next, which would
         // cost another traversal to compute again to the same bits.
-        let (ld_weights_arc, ld_weights, ld_pass_stats) = if let Some(ld_cfg) = ld_config {
+        let (ld_weights_arc, ld_weights, ld_pass_stats) = if let Some(windows) = ld_windows {
             let (ld_scaler, ld_standardized_sums_sq, ld_observed_variants, ld_weights_computed) =
                 compute_stats_and_ld_weights(
                     source,
                     block_capacity,
-                    ld_cfg,
+                    windows,
                     n_variants_hint,
                     progress,
                     par,
@@ -3595,7 +3432,7 @@ where
 fn compute_stats_and_ld_weights<S, P>(
     source: &mut S,
     block_capacity: usize,
-    config: LdResolvedConfig,
+    windows: LdWindows,
     n_variants_hint: usize,
     progress: &Arc<P>,
     par: Par,
@@ -3615,7 +3452,7 @@ where
     progress.on_stage_start(FitProgressStage::LdWeights, n_variants_hint);
     let ld_progress = StageProgressHandle::new(Arc::clone(progress), FitProgressStage::LdWeights);
 
-    let mut stream = LdWeightStream::new(n_samples, &config)?;
+    let mut stream = LdWeightStream::new(n_samples, windows.clone());
 
     source
         .reset()
@@ -3635,7 +3472,7 @@ where
         if n_variants_hint > 0 && processed > n_variants_hint {
             return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
         }
-        if processed != config.range_count() {
+        if processed != windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
         if processed == 0 {
@@ -3684,7 +3521,7 @@ where
             if n_variants_hint > 0 && variants.end > n_variants_hint {
                 return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
             }
-            if variants.end > config.range_count() {
+            if variants.end > windows.len() {
                 return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
             }
             statistics.push_block(block.as_ref(), par);
@@ -3692,15 +3529,15 @@ where
             stream.push_block(block.as_ref(), frequencies, &ld_progress, par)
         })?
     };
-    if processed != config.range_count() {
+    if processed != windows.len() {
         return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
     }
 
     let weights = LdWeights {
         weights: stream.finish()?,
-        window: config.window_capacity().max(1),
-        bp_window: config.bp_window(),
-        ridge: config.ridge,
+        window: windows.size,
+        bp_window: windows.bp_window,
+        ridge: windows.ridge,
     };
     ld_progress.set_total(processed);
     ld_progress.finish();
@@ -3712,127 +3549,6 @@ where
 /// conversion, pairing and solving of a chunk each fan out across threads
 /// while the raw-code ring stays bounded by the pair span plus one chunk.
 const LD_PUSH_CHUNK: usize = 128;
-
-/// Everything the LD schedule knows about the variant list before a single
-/// genotype has been read, derived once from the chromosome-clipped windows.
-///
-/// The windows themselves say which markers each *centre* is solved from. What
-/// the streaming pass needs on top of that is the transpose of that relation:
-/// for each marker `k`, which earlier markers it must be paired with, and how
-/// long its raw codes and its pair statistics have to be kept. Those are
-/// precomputed here, so the pass itself never searches a ring for an index.
-struct LdPairSchedule {
-    ranges: Arc<[LdWindowRange]>,
-    /// `pair_start[k]..k` are the earlier markers some window pairs `k` with:
-    /// the leftmost start among the windows that contain `k`.
-    pair_start: Vec<usize>,
-    /// Suffix minimum of `pair_start`, indexed `0..=n`: when marker `k` is
-    /// about to be paired, no marker below `data_retain_from[k]` is needed by
-    /// `k` or by anything after it.
-    data_retain_from: Vec<usize>,
-    /// Suffix minimum of the window starts, indexed `0..=n`: while `c` is the
-    /// next centre to solve, no pair row below `rows_retain_from[c]` is needed
-    /// by `c` or by any later centre.
-    rows_retain_from: Vec<usize>,
-}
-
-impl LdPairSchedule {
-    fn new(config: &LdResolvedConfig) -> Result<Self, HwePcaError> {
-        let ranges = Arc::clone(config.ranges());
-        let n = ranges.len();
-
-        for (centre, range) in ranges.iter().enumerate() {
-            if range.end <= range.start || range.start > centre || centre >= range.end {
-                return Err(HwePcaError::InvalidInput(
-                    "LD window does not contain its own centre",
-                ));
-            }
-            if range.end > n {
-                return Err(HwePcaError::InvalidInput(
-                    "LD window extends past the end of the variant list",
-                ));
-            }
-        }
-
-        // Both range builders emit starts and ends that never decrease along
-        // the stream, which makes the leftmost window containing `k` the first
-        // one whose end is past `k`. The quadratic sweep below it is the
-        // definition itself, kept for any range list that breaks that shape.
-        let monotone = ranges
-            .windows(2)
-            .all(|pair| pair[0].start <= pair[1].start && pair[0].end <= pair[1].end);
-        let mut pair_start = vec![usize::MAX; n];
-        if monotone {
-            let mut centre = 0usize;
-            for (k, slot) in pair_start.iter_mut().enumerate() {
-                while ranges[centre].end <= k {
-                    centre += 1;
-                }
-                *slot = ranges[centre].start;
-            }
-        } else {
-            for range in ranges.iter() {
-                for slot in &mut pair_start[range.start..range.end] {
-                    *slot = (*slot).min(range.start);
-                }
-            }
-        }
-
-        let mut data_retain_from = vec![n; n + 1];
-        for k in (0..n).rev() {
-            data_retain_from[k] = pair_start[k].min(data_retain_from[k + 1]);
-        }
-        let mut rows_retain_from = vec![n; n + 1];
-        for centre in (0..n).rev() {
-            rows_retain_from[centre] = ranges[centre].start.min(rows_retain_from[centre + 1]);
-        }
-
-        Ok(Self {
-            ranges,
-            pair_start,
-            data_retain_from,
-            rows_retain_from,
-        })
-    }
-
-    fn len(&self) -> usize {
-        self.ranges.len()
-    }
-
-    /// The markers centre `c` is solved from, as stream positions.
-    fn window(&self, centre: usize) -> Range<usize> {
-        self.ranges[centre].start..self.ranges[centre].end
-    }
-
-    /// The earlier markers `k` is paired with when it arrives.
-    fn partners(&self, k: usize) -> Range<usize> {
-        self.pair_start[k]..k
-    }
-
-    fn data_retain_from(&self, k: usize) -> usize {
-        self.data_retain_from[k]
-    }
-
-    fn rows_retain_from(&self, centre: usize) -> usize {
-        self.rows_retain_from[centre]
-    }
-
-    /// One past the last centre, from `next` on, whose every marker has
-    /// arrived once `newest` is the highest stream index pushed.
-    ///
-    /// A centre waits until its right flank exists; sizing the window against
-    /// whatever happened to have arrived is what once let a 51-site request
-    /// collapse to three markers. The ranges are clipped to the chromosome, so
-    /// the end of the stream needs no special case: the last window ends at
-    /// the last marker.
-    fn ready_end(&self, next: usize, newest: usize) -> usize {
-        let mut centre = next;
-        while centre < self.ranges.len() && self.ranges[centre].end <= newest + 1 {
-            centre += 1;
-        }
-        centre
-    }
-}
 
 /// One variant's genotypes in the form the pair kernels consume.
 enum LdVariantCodes {
@@ -4351,20 +4067,16 @@ fn solve_ld_system(
     first_center: usize,
     weights: &mut [f64],
     ridge: f64,
-    fill_pairs: impl Fn(MatMut<'_, f64>) -> Result<(), HwePcaError>,
-) -> Result<(), HwePcaError> {
+    fill_pairs: impl Fn(MatMut<'_, f64>),
+) {
     let par = Par::Seq;
-    let mut adjusted_ridge = ridge;
-    for attempt in 0..2 {
-        if size == 0 {
-            break;
-        }
+    for ridge in [ridge, 10.0 * ridge] {
         // A failed factorization has overwritten what it read, so each attempt
         // starts again from a zeroed matrix.
         let mut factor = Mat::<f64>::zeros(size, size);
-        fill_pairs(factor.as_mut())?;
+        fill_pairs(factor.as_mut());
         for i in 0..size {
-            factor[(i, i)] = 1.0 + adjusted_ridge;
+            factor[(i, i)] = 1.0 + ridge;
         }
 
         let mut memory = MemBuffer::new(llt_factor::cholesky_in_place_scratch::<f64>(
@@ -4380,9 +4092,6 @@ fn solve_ld_system(
             Default::default(),
         );
         if factored.is_err() {
-            if attempt == 0 {
-                adjusted_ridge *= 10.0;
-            }
             continue;
         }
 
@@ -4396,18 +4105,12 @@ fn solve_ld_system(
             MemStack::new(&mut memory),
         );
         for (offset, weight) in weights.iter_mut().enumerate() {
-            let center = first_center + offset;
-            if center >= size {
-                *weight = 1.0;
-                continue;
-            }
-            *weight = ld_weight_from_solution(solution[(center, 0)]);
+            *weight = ld_weight_from_solution(solution[(first_center + offset, 0)]);
         }
-        return Ok(());
+        return;
     }
 
     weights.fill(1.0);
-    Ok(())
 }
 
 /// The streaming LD-weight pass.
@@ -4416,15 +4119,10 @@ fn solve_ld_system(
 /// complete-pairs statistics computed exactly once, when the later of the two
 /// arrives, and reduced to its r² estimate there. A window's system is then
 /// assembled from those cached estimates instead of from a fresh traversal of
-/// the cohort, and factored once for every centre it is the window of. The
-/// previous design
-/// recomputed four `n × w × w` products per centre — the same pairs, `w` times
-/// over, against every sample — and at 220k samples that was the whole cost of
-/// the fit.
+/// the cohort, and factored once for every centre it is the window of.
 struct LdWeightStream {
     n_samples: usize,
-    schedule: LdPairSchedule,
-    ridge: f64,
+    windows: LdWindows,
     /// Raw codes of the markers some later marker still pairs with;
     /// `ring[0]` is marker `ring_base`, and the ring covers `ring_base..pushed`.
     ring: VecDeque<LdVariantCodes>,
@@ -4441,22 +4139,19 @@ struct LdWeightStream {
 }
 
 impl LdWeightStream {
-    fn new(n_samples: usize, config: &LdResolvedConfig) -> Result<Self, HwePcaError> {
-        let schedule = LdPairSchedule::new(config)?;
-        let n_variants = schedule.len();
-        Ok(Self {
+    fn new(n_samples: usize, windows: LdWindows) -> Self {
+        Self {
             n_samples,
-            schedule,
-            ridge: config.ridge,
             ring: VecDeque::new(),
             ring_base: 0,
             pool: Vec::new(),
             rows: VecDeque::new(),
             rows_base: 0,
-            weights: vec![1.0; n_variants],
+            weights: vec![1.0; windows.len()],
             next_weight: 0,
             pushed: 0,
-        })
+            windows,
+        }
     }
 
     /// Streams the next `block.ncols()` raw genotype columns, whose allele
@@ -4471,7 +4166,7 @@ impl LdWeightStream {
         let filled = block.ncols();
         debug_assert_eq!(block.nrows(), self.n_samples);
         debug_assert_eq!(freqs.len(), filled);
-        if self.pushed + filled > self.schedule.len() {
+        if self.pushed + filled > self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
         let parallel = par.degree() > 1;
@@ -4514,10 +4209,10 @@ impl LdWeightStream {
     /// Code slots for the next `count` markers, recycled from ring entries that
     /// no later marker pairs with.
     fn take_slots(&mut self, count: usize) -> Result<Vec<LdVariantCodes>, HwePcaError> {
-        if self.pushed + count > self.schedule.len() {
+        if self.pushed + count > self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
-        self.evict_ring(self.schedule.data_retain_from(self.pushed));
+        self.evict_ring(self.windows.first_partner(self.pushed));
         Ok((0..count)
             .map(|_| self.pool.pop().unwrap_or(LdVariantCodes::Empty))
             .collect())
@@ -4533,28 +4228,24 @@ impl LdWeightStream {
     ) -> Result<(), HwePcaError> {
         let first = self.pushed;
         let last = first + entries.len();
-        if last > self.schedule.len() {
+        if last > self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
         self.ring.extend(entries);
 
         let ring = &self.ring;
         let ring_base = self.ring_base;
-        let schedule = &self.schedule;
+        let windows = &self.windows;
         let n_samples = self.n_samples;
         let pair_row = |k: usize| {
-            let partners = schedule.partners(k);
+            let first_partner = windows.first_partner(k);
             let codes = &ring[k - ring_base];
-            let r2 = partners
-                .clone()
+            let r2 = (first_partner..k)
                 .map(|j| {
                     ld_pair_r2_estimate(&ld_pair_stats(codes, &ring[j - ring_base], n_samples))
                 })
                 .collect();
-            LdPairRow {
-                first_partner: partners.start,
-                r2,
-            }
+            LdPairRow { first_partner, r2 }
         };
         let rows: Vec<LdPairRow> = if parallel {
             (first..last).into_par_iter().map(pair_row).collect()
@@ -4563,8 +4254,8 @@ impl LdWeightStream {
         };
         self.rows.extend(rows);
         self.pushed = last;
-
-        self.solve_ready(progress, parallel)
+        self.solve_ready(progress, parallel);
+        Ok(())
     }
 
     fn evict_ring(&mut self, keep_from: usize) {
@@ -4591,89 +4282,52 @@ impl LdWeightStream {
         &mut self,
         progress: &StageProgressHandle<P>,
         parallel: bool,
-    ) -> Result<(), HwePcaError> {
-        let Some(newest) = self.pushed.checked_sub(1) else {
-            return Ok(());
-        };
+    ) {
         let next = self.next_weight;
-        let ready_end = self.schedule.ready_end(next, newest);
-        if ready_end <= next {
-            return Ok(());
-        }
-
-        let schedule = &self.schedule;
+        let ready_end = self.windows.ready_end(next, self.pushed);
+        let ridge = self.windows.ridge;
         let rows = &self.rows;
         let rows_base = self.rows_base;
-        let ridge = self.ridge;
 
         // Base-pair windows move only when a marker enters or leaves the span,
         // so runs of consecutive centres share one range; on a 562k-marker
-        // microarray at 500 kbp that is two centres in five. Ranges never
-        // decrease along the stream, which makes every shared range one run.
-        let mut groups: Vec<(Range<usize>, &mut [f64])> = Vec::new();
+        // microarray at 500 kbp that is two centres in five.
+        let mut groups: Vec<(usize, &Range<usize>, &mut [f64])> = Vec::new();
         let mut unsolved = &mut self.weights[next..ready_end];
-        let mut group_start = next;
-        while group_start < ready_end {
-            let window = schedule.window(group_start);
-            let mut group_end = group_start + 1;
-            while group_end < ready_end && schedule.window(group_end) == window {
-                group_end += 1;
-            }
-            let (group_weights, rest) =
-                std::mem::take(&mut unsolved).split_at_mut(group_end - group_start);
-            groups.push((group_start..group_end, group_weights));
+        let mut centre = next;
+        for run in self.windows.ranges[next..ready_end].chunk_by(|a, b| a == b) {
+            let (weights, rest) = std::mem::take(&mut unsolved).split_at_mut(run.len());
+            groups.push((centre, &run[0], weights));
             unsolved = rest;
-            group_start = group_end;
+            centre += run.len();
         }
 
-        let solve_group = |(centres, weights): (Range<usize>, &mut [f64])| {
-            let window = schedule.window(centres.start);
-            let size = window.len();
-            solve_ld_system(
-                size,
-                centres.start - window.start,
-                weights,
-                ridge,
-                |mut factor| {
-                    for i in 0..size {
-                        let marker_i = window.start + i;
-                        let row = marker_i
-                            .checked_sub(rows_base)
-                            .and_then(|offset| rows.get(offset))
-                            .ok_or(HwePcaError::InvalidInput(
-                                "LD pair cache no longer holds a marker its window needs",
-                            ))?;
-                        for j in 0..i {
-                            let marker_j = window.start + j;
-                            factor[(i, j)] = *marker_j
-                                .checked_sub(row.first_partner)
-                                .and_then(|offset| row.r2.get(offset))
-                                .ok_or(HwePcaError::InvalidInput(
-                                    "LD pair cache holds no statistics for a pair its window needs",
-                                ))?;
-                        }
+        let solve_group = |(centre, window, weights): (usize, &Range<usize>, &mut [f64])| {
+            let first_center = centre - window.start;
+            solve_ld_system(window.len(), first_center, weights, ridge, |mut factor| {
+                for i in 1..window.len() {
+                    let row = &rows[window.start + i - rows_base];
+                    let r2 = &row.r2[window.start - row.first_partner..];
+                    for (j, &r2) in r2.iter().enumerate() {
+                        factor[(i, j)] = r2;
                     }
-                    Ok(())
-                },
-            )
+                }
+            });
         };
-
         if parallel {
-            groups.into_par_iter().try_for_each(solve_group)?;
+            groups.into_par_iter().for_each(solve_group);
         } else {
-            groups.into_iter().try_for_each(solve_group)?;
+            groups.into_iter().for_each(solve_group);
         }
         progress.increment(ready_end - next);
         self.next_weight = ready_end;
-
-        self.evict_rows(self.schedule.rows_retain_from(ready_end));
-        Ok(())
+        self.evict_rows(self.windows.first_member(ready_end));
     }
 
     /// Hands back the weights once the stream has delivered every marker the
-    /// schedule was cut for.
+    /// windows were cut for.
     fn finish(self) -> Result<Vec<f64>, HwePcaError> {
-        if self.pushed != self.schedule.len() || self.next_weight != self.schedule.len() {
+        if self.pushed != self.windows.len() || self.next_weight != self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
         Ok(self.weights)
@@ -5054,18 +4708,18 @@ mod tests {
         data: &[f64],
         n_samples: usize,
         scaler: &HweScaler,
-        config: &LdResolvedConfig,
+        windows: &LdWindows,
     ) -> Result<Vec<f64>, HwePcaError> {
         let observed_variants = data.len() / n_samples;
         assert_eq!(observed_variants * n_samples, data.len());
-        assert_eq!(config.range_count(), observed_variants);
+        assert_eq!(windows.len(), observed_variants);
 
         let (standardized, observed) = standardize_with_mask(data, n_samples, scaler);
         let mut weights = Vec::with_capacity(observed_variants);
-        for (centre, range) in config.ranges().iter().enumerate() {
-            let window: Vec<usize> = (range.start..range.end).collect();
+        for (centre, range) in windows.ranges.iter().enumerate() {
+            let window: Vec<usize> = range.clone().collect();
             let center = centre - range.start;
-            let mut ridge = config.ridge;
+            let mut ridge = windows.ridge;
             let mut weight = 1.0;
             for _attempt in 0..2 {
                 let system =
@@ -5090,7 +4744,7 @@ mod tests {
     fn ld_weights(
         data: &[f64],
         n_samples: usize,
-        config: &LdResolvedConfig,
+        windows: &LdWindows,
         block_capacity: usize,
         par: Par,
     ) -> (HweScaler, Vec<f64>) {
@@ -5099,7 +4753,7 @@ mod tests {
         let (scaler, _, observed, weights) = compute_stats_and_ld_weights(
             &mut source,
             block_capacity,
-            config.clone(),
+            windows.clone(),
             n_variants,
             &Arc::new(NoopFitProgress),
             par,
@@ -5109,14 +4763,10 @@ mod tests {
         (scaler, weights.weights)
     }
 
-    fn assert_ld_weights_match_reference(
-        data: &[f64],
-        n_samples: usize,
-        config: &LdResolvedConfig,
-    ) {
+    fn assert_ld_weights_match_reference(data: &[f64], n_samples: usize, windows: &LdWindows) {
         let (scaler, weights) =
-            ld_weights(data, n_samples, config, data.len() / n_samples, Par::Seq);
-        let reference = compute_reference_ld_weights(data, n_samples, &scaler, config)
+            ld_weights(data, n_samples, windows, data.len() / n_samples, Par::Seq);
+        let reference = compute_reference_ld_weights(data, n_samples, &scaler, windows)
             .expect("reference weights");
         assert_eq!(weights.len(), reference.len());
         let max_diff = weights
@@ -5125,6 +4775,10 @@ mod tests {
             .map(|(lhs, rhs)| (lhs - rhs).abs())
             .fold(0.0, f64::max);
         assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+    }
+
+    fn ld_windows(keys: &[VariantKey], window: LdWindow) -> LdWindows {
+        LdWindows::new(keys, &window, DEFAULT_LD_RIDGE).expect("windows")
     }
 
     fn single_chromosome_keys(n_variants: usize) -> Vec<VariantKey> {
@@ -5147,13 +4801,10 @@ mod tests {
         ];
         assert_eq!(data.len(), n_samples * observed_variants);
 
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: 3,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(observed_variants), 3),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(
+            &single_chromosome_keys(observed_variants),
+            LdWindow::Sites(3),
+        );
 
         assert_ld_weights_match_reference(&data, n_samples, &config);
     }
@@ -5170,9 +4821,13 @@ mod tests {
         };
 
         let err = options
-            .resolved_ld(4)
+            .ld_windows(4)
             .expect_err("chromosome-blind site windows must not be constructed");
         assert!(err.to_string().contains("chromosome keys"));
+        assert!(
+            options.ld_windows(0).is_err(),
+            "an unknown variant count must not turn the weighting off"
+        );
     }
 
     #[test]
@@ -5195,16 +4850,7 @@ mod tests {
             VariantKey::new("1", 260),
             VariantKey::new("1", 320),
         ];
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 120).expect("ranges");
-        let window = LdResolvedWindow::BasePairs {
-            span_bp: 120,
-            ranges: Arc::clone(&ranges),
-            capacity,
-        };
-        let config = LdResolvedConfig {
-            window,
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(&keys, LdWindow::BasePairs(120));
 
         assert_ld_weights_match_reference(&data, n_samples, &config);
     }
@@ -5221,13 +4867,10 @@ mod tests {
             }
         }
 
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: 17,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(observed_variants), 17),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(
+            &single_chromosome_keys(observed_variants),
+            LdWindow::Sites(17),
+        );
 
         assert_ld_weights_match_reference(&data, n_samples, &config);
     }
@@ -5248,16 +4891,7 @@ mod tests {
             .map(|idx| VariantKey::new("1", 10 + (idx as u64) * 37))
             .collect::<Vec<_>>();
         let span_bp = 240;
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, span_bp).expect("ranges");
-        let window = LdResolvedWindow::BasePairs {
-            span_bp,
-            ranges: Arc::clone(&ranges),
-            capacity,
-        };
-        let config = LdResolvedConfig {
-            window,
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(&keys, LdWindow::BasePairs(span_bp));
 
         assert_ld_weights_match_reference(&data, n_samples, &config);
     }
@@ -5288,13 +4922,10 @@ mod tests {
             }
         }
 
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: window,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(observed_variants), window),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(
+            &single_chromosome_keys(observed_variants),
+            LdWindow::Sites(window),
+        );
         let weights_with = |threads: usize| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -5629,13 +5260,10 @@ mod tests {
         let n_variants = data.len() / n_samples;
         assert_eq!(windows.len(), n_variants);
 
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: window_size,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(n_variants), window_size),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(
+            &single_chromosome_keys(n_variants),
+            LdWindow::Sites(window_size),
+        );
         let (scaler, weights) = ld_weights(data, n_samples, &config, n_variants, Par::Seq);
 
         let (standardized, observed) = standardize_with_mask(data, n_samples, &scaler);
@@ -5680,9 +5308,7 @@ mod tests {
             for row in 1..6 {
                 lower[(row, 0)] = R2;
             }
-            Ok(())
-        })
-        .expect("a positive definite window");
+        });
         // w₀ = (d − 5r)/(d² − 5r²) and w_i = (1 − r·w₀)/d on the ridged diagonal d.
         let d = 1.0 + DEFAULT_LD_RIDGE;
         let center = (d - 5.0 * R2) / (d * d - 5.0 * R2 * R2);
@@ -5892,21 +5518,11 @@ mod tests {
             }
         }
 
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 700).expect("ranges");
+        let config = ld_windows(&keys, LdWindow::BasePairs(700));
         assert!(
-            ranges
-                .windows(2)
-                .any(|pair| (pair[0].start, pair[0].end) == (pair[1].start, pair[1].end)),
+            config.ranges.windows(2).any(|pair| pair[0] == pair[1]),
             "no two centres share a window, so nothing here is solved jointly"
         );
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::BasePairs {
-                span_bp: 700,
-                ranges: Arc::clone(&ranges),
-                capacity,
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
 
         for par in [Par::Seq, Par::rayon(4)] {
             let mut source =
@@ -6032,23 +5648,9 @@ mod tests {
                 VariantKey::new(chromosome, 1_000 + (variant / 2) as u64 * 150)
             })
             .collect();
-        let (bp_ranges, capacity) = compute_ld_bp_ranges(&keys, 600).expect("ranges");
         let configs = [
-            LdResolvedConfig {
-                window: LdResolvedWindow::Sites {
-                    size: 5,
-                    ranges: compute_ld_site_ranges(&keys, 5),
-                },
-                ridge: DEFAULT_LD_RIDGE,
-            },
-            LdResolvedConfig {
-                window: LdResolvedWindow::BasePairs {
-                    span_bp: 600,
-                    ranges: bp_ranges,
-                    capacity,
-                },
-                ridge: DEFAULT_LD_RIDGE,
-            },
+            ld_windows(&keys, LdWindow::Sites(5)),
+            ld_windows(&keys, LdWindow::BasePairs(600)),
         ];
 
         let bits = |values: &[f64]| {
@@ -6120,9 +5722,9 @@ mod tests {
             VariantKey::new("1", 220),
         ];
 
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 100).expect("ranges");
+        let LdWindows { ranges, size, .. } = ld_windows(&keys, LdWindow::BasePairs(100));
 
-        assert_eq!(capacity, 3);
+        assert_eq!(size, 3);
         assert_eq!(ranges.len(), keys.len());
 
         assert_eq!((ranges[1].start, ranges[1].end), (0, 3));
@@ -6133,50 +5735,45 @@ mod tests {
     fn bp_window_uses_total_span_for_odds() {
         let keys = vec![VariantKey::new("1", 1), VariantKey::new("1", 52)];
 
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 101).expect("ranges");
+        let LdWindows { ranges, size, .. } = ld_windows(&keys, LdWindow::BasePairs(101));
 
-        assert_eq!(capacity, 1);
+        assert_eq!(size, 1);
         assert_eq!(ranges.len(), keys.len());
 
         assert_eq!((ranges[0].start, ranges[0].end), (0, 1));
         assert_eq!((ranges[1].start, ranges[1].end), (1, 2));
     }
 
-    /// Replays the streaming schedule and records, for each variant, the stream
-    /// indices its window covers.
-    ///
-    /// Drives the production [`LdPairSchedule`] exactly as the streaming pass
-    /// does — one marker arrives per turn, and every centre the schedule then
-    /// declares ready is recorded — so it measures the schedule rather than
-    /// restating it. Genotypes are never involved, because window *geometry*
-    /// is what these tests are about.
-    fn replay_ld_windows(config: &LdResolvedConfig, n_variants: usize) -> Vec<Vec<usize>> {
-        let schedule = LdPairSchedule::new(config).expect("schedule");
-        let mut windows: Vec<Vec<usize>> = vec![Vec::new(); n_variants];
-        let mut next = 0usize;
-
-        for newest in 0..n_variants {
-            let ready_end = schedule.ready_end(next, newest);
-            for centre in next..ready_end {
-                let window = schedule.window(centre);
-                assert!(
-                    window.contains(&centre),
-                    "the window solved for variant {centre} does not contain it"
-                );
-                assert!(
-                    window.end <= newest + 1,
-                    "variant {centre} was solved before its last marker arrived"
-                );
-                windows[centre] = window.collect();
+    /// The window each variant is solved from, taken in the order the streaming
+    /// pass solves them, with what the pass keeps checked against what every
+    /// window needs.
+    fn replay_ld_windows(windows: &LdWindows, n_variants: usize) -> Vec<Vec<usize>> {
+        assert_eq!(windows.len(), n_variants);
+        let mut solved = Vec::new();
+        for arrived in 1..=n_variants {
+            let next = solved.len();
+            for centre in next..windows.ready_end(next, arrived) {
+                let window = windows.ranges[centre].clone();
+                assert!(window.contains(&centre) && window.end <= arrived);
+                assert!(window.start >= windows.first_member(next));
+                for marker in window.clone() {
+                    assert!(windows.first_partner(marker) <= window.start);
+                }
+                solved.push(window.collect());
             }
-            next = ready_end;
         }
-
-        assert_eq!(
-            next, n_variants,
-            "the schedule weighted {next} of {n_variants} variants"
-        );
-        windows
+        assert_eq!(solved.len(), n_variants, "some variants were not weighted");
+        for marker in 0..n_variants {
+            let holders = windows
+                .ranges
+                .iter()
+                .filter(|range| range.contains(&marker));
+            assert_eq!(
+                Some(windows.first_partner(marker)),
+                holders.map(|range| range.start).min(),
+            );
+        }
+        solved
     }
 
     #[test]
@@ -6191,13 +5788,7 @@ mod tests {
         const WINDOW: usize = 11;
         let half = WINDOW / 2;
 
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: WINDOW,
-                ranges: compute_ld_site_ranges(&single_chromosome_keys(N_VARIANTS), WINDOW),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(&single_chromosome_keys(N_VARIANTS), LdWindow::Sites(WINDOW));
         let windows = replay_ld_windows(&config, N_VARIANTS);
 
         for centre in 0..N_VARIANTS {
@@ -6229,13 +5820,7 @@ mod tests {
             .chain((0..PER_CHROMOSOME).map(|idx| VariantKey::new("2", 1_000 + idx as u64 * 100)))
             .collect();
 
-        let config = LdResolvedConfig {
-            window: LdResolvedWindow::Sites {
-                size: WINDOW,
-                ranges: compute_ld_site_ranges(&keys, WINDOW),
-            },
-            ridge: DEFAULT_LD_RIDGE,
-        };
+        let config = ld_windows(&keys, LdWindow::Sites(WINDOW));
         let windows = replay_ld_windows(&config, keys.len());
 
         for (centre, window) in windows.iter().enumerate() {
@@ -6275,9 +5860,9 @@ mod tests {
             VariantKey::new("2", 140),
         ];
 
-        let (ranges, capacity) = compute_ld_bp_ranges(&keys, 200).expect("ranges");
+        let LdWindows { ranges, size, .. } = ld_windows(&keys, LdWindow::BasePairs(200));
 
-        assert_eq!(capacity, 2);
+        assert_eq!(size, 2);
         assert_eq!((ranges[0].start, ranges[0].end), (0, 2));
         assert_eq!((ranges[1].start, ranges[1].end), (0, 2));
         assert_eq!((ranges[2].start, ranges[2].end), (2, 4));
@@ -6291,7 +5876,7 @@ mod tests {
             VariantKey::new("1", 90),
             VariantKey::new("2", 10),
         ];
-        let err = compute_ld_bp_ranges(&keys, 100)
+        let err = LdWindows::new(&keys, &LdWindow::BasePairs(100), DEFAULT_LD_RIDGE)
             .expect_err("a distance window over decreasing positions is undefined");
         assert!(err.to_string().contains("nondecreasing positions"));
     }
@@ -6314,13 +5899,7 @@ mod tests {
             let keys: Vec<VariantKey> = (0..keyed)
                 .map(|idx| VariantKey::new("1", 1_000 + idx as u64 * 50))
                 .collect();
-            let config = LdResolvedConfig {
-                window: LdResolvedWindow::Sites {
-                    size: WINDOW,
-                    ranges: compute_ld_site_ranges(&keys, WINDOW),
-                },
-                ridge: DEFAULT_LD_RIDGE,
-            };
+            let config = ld_windows(&keys, LdWindow::Sites(WINDOW));
 
             let mut source =
                 DenseBlockSource::new(&data, N_SAMPLES, streamed).expect("dense source");
