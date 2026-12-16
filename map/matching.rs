@@ -79,6 +79,8 @@ pub(crate) struct Candidate {
     pub row: u32,
     pub source: u64,
     pub fit: Fit,
+    /// Nobody has a call in it. False for a fileset's row whose calls have not been read.
+    pub uncalled: bool,
 }
 
 /// What the records seen so far show about the dataset.
@@ -535,6 +537,7 @@ impl<'m> Matcher<'m> {
                     row: row as u32,
                     source,
                     fit,
+                    uncalled: false,
                 });
             });
         }
@@ -630,7 +633,8 @@ pub(crate) struct Match {
 /// Picks one record for each model variant, in model order. Of several records that
 /// name one variant, one that names both its alleles wins over one that names the one
 /// everyone carries: an array may have a probe for C>G, which nobody has, beside one
-/// for C>T. Then the one in the dataset's own allele order wins, then the first.
+/// for C>T. Then the one in the dataset's own allele order wins, as the other may be
+/// another indel, then one in which somebody has a call, then the first.
 /// Rows that repeat a variant take its records in turn, as they came in the fit.
 pub(crate) fn resolve(
     mut candidates: Vec<Candidate>,
@@ -643,8 +647,10 @@ pub(crate) fn resolve(
                 .swapped
                 .is_some_and(|swapped| fit.swapped != swapped)
     };
-    candidates
-        .sort_unstable_by_key(|found| (found.row, found.fit.alone, odd(found.fit), found.source));
+    candidates.sort_unstable_by_key(|found| {
+        let fit = found.fit;
+        (found.row, fit.alone, odd(fit), found.uncalled, found.source)
+    });
     candidates
         .chunk_by(|a, b| a.row == b.row)
         .filter_map(|claims| {
