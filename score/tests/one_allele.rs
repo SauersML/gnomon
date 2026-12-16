@@ -1,6 +1,6 @@
 //! Sites where a file holds one allele alone, because nobody in it carries another: `0` in a
-//! `.bim`, an ALT of `.` in a VCF or `.pvar`. The same people must score the same whether or not
-//! the file names the allele they lack.
+//! `.bim`, an ALT of `.` in a VCF or `.pvar`, `<NON_REF>` or `<*>` in a gVCF. The same people must
+//! score the same whether or not the file names the allele they lack.
 
 use super::cli_outputs::{SCORE_BIN, assert_success, run, with_suffix};
 use std::ffi::OsStr;
@@ -136,10 +136,15 @@ fn write_vcf(dir: &Path, rows: &[Row], genotypes: [&str; 3], unseen: Unseen) {
 
 /// The `.sscore` text of scoring `<dir>/<genotypes>` with the score rows `weights`.
 fn score(dir: &Path, genotypes: &str, weights: &str) -> String {
+    score_and_messages(dir, genotypes, weights).0
+}
+
+/// The `.sscore` text of scoring `<dir>/<genotypes>` with the score rows `weights`, and what the run said.
+fn score_and_messages(dir: &Path, genotypes: &str, weights: &str) -> (String, String) {
     fs::write(dir.join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
     let out = dir.join("out").join(genotypes);
     let (weights, genotypes) = (dir.join("w.tsv"), dir.join(genotypes));
-    assert_success(&run(
+    let output = run(
         SCORE_BIN,
         dir,
         &[
@@ -149,8 +154,10 @@ fn score(dir: &Path, genotypes: &str, weights: &str) -> String {
             OsStr::new("--out"),
             out.as_os_str(),
         ],
-    ));
-    fs::read_to_string(with_suffix(&out, "sscore")).unwrap()
+    );
+    assert_success(&output);
+    let scores = fs::read_to_string(with_suffix(&out, "sscore")).unwrap();
+    (scores, String::from_utf8_lossy(&output.stderr).into_owned())
 }
 
 /// The output for a score with `count` variants and each person's sum and missing count.
@@ -178,6 +185,24 @@ fn assert_formats_score(rows: &[Row], sex: u8, unseen: Unseen, weights: &str, wa
     assert_eq!(score(dir.path(), "Q.pgen", weights), want, "PLINK 2, unseen alleles {unseen:?}");
     write_vcf(dir.path(), rows, ["0/0", "0/1", "1/1"], unseen);
     assert_eq!(score(dir.path(), "P.vcf", weights), want, "VCF, unseen alleles {unseen:?}");
+    if unseen == Unseen::Unnamed {
+        let vcf = fs::read_to_string(dir.path().join("P.vcf")).unwrap();
+        for (name, other) in [("G.vcf", "<NON_REF>"), ("S.vcf", "<*>")] {
+            // A gVCF lists the placeholder at every site, after the alleles it names.
+            let gvcf: String = vcf.lines().map(|line| with_placeholder(line, other)).collect();
+            fs::write(dir.path().join(name), gvcf).unwrap();
+            assert_eq!(score(dir.path(), name, weights), want, "gVCF with {other}");
+        }
+    }
+}
+
+/// A VCF line with `other`, for any allele not named, as its last ALT.
+fn with_placeholder(line: &str, other: &str) -> String {
+    let mut fields: Vec<String> = line.split('\t').map(str::to_string).collect();
+    if !line.starts_with('#') {
+        fields[4] = if fields[4] == "." { other.to_string() } else { format!("{},{other}", fields[4]) };
+    }
+    fields.join("\t") + "\n"
 }
 
 /// One person, with the effect allele on either side, a palindrome, two copies of the ALT, a
@@ -286,6 +311,56 @@ fn y_and_mt_count_once_in_every_format() {
     let weights = "X:50000000\tG\tA\t1\nY:15000000\tG\tA\t10\nMT:5000\tG\tA\t100\nMT:5100\tA\tG\t1000\n";
     let want = expected(4, &[("1000.0", 0), ("112.0", 0), ("551.0", 1), ("0.0", 4)]);
     assert_every_format_scores(&rows, 1, weights, &want);
+}
+
+/// A copy of an allele the record does not name may be of any, so its person has no call there.
+#[test]
+fn a_copy_of_an_allele_the_record_does_not_name_is_a_missing_call() {
+    let rows = [
+        row(1010, "A", &["<NON_REF>"], &[Some(0), Some(1), Some(2), None]),
+        row(1040, "C", &["<*>"], &[Some(1), Some(0), Some(0), Some(0)]),
+        row(1070, "G", &["."], &[Some(0), Some(0), Some(1), Some(0)]),
+    ];
+    let weights = "1:1010\tA\tG\t1\n1:1040\tC\tT\t10\n1:1070\tA\tG\t100\n";
+    let dir = tempdir().unwrap();
+    write_vcf(dir.path(), &rows, ["0/0", "0/1", "1/1"], Unseen::Named);
+    let want = expected(3, &[("2.0", 1), ("20.0", 1), ("20.0", 2), ("20.0", 1)]);
+    assert_eq!(score(dir.path(), "P.vcf", weights), want);
+}
+
+/// One made-up person written with every site and both its alleles, with only the alleles they carry,
+/// and as a gVCF, whose blocks give the first of the sites they cover: the first two score alike, and
+/// the third scores what it gives and says how many score rows it cannot.
+#[test]
+fn a_gvcf_scores_as_the_same_persons_vcf_but_for_the_rows_its_blocks_hide() {
+    let rows = [
+        row(1010, "A", &["G"], &[Some(0)]),
+        row(1015, "C", &["T"], &[Some(0)]),
+        row(1040, "G", &["A"], &[Some(1)]),
+        row(1041, "T", &["C"], &[Some(0)]),
+        row(1050, "A", &["C"], &[Some(0)]),
+        row(1060, "G", &["T"], &[Some(0)]),
+        row(1070, "C", &["A"], &[Some(2)]),
+    ];
+    let weights = "1:1010\tA\tG\t1\n1:1015\tC\tT\t10\n1:1040\tG\tA\t100\n1:1041\tC\tT\t1000\n\
+                   1:1050\tA\tC\t10000\n1:1060\tT\tG\t100000\n1:1070\tA\tC\t1000000\n";
+    let dir = tempdir().unwrap();
+    for unseen in [Unseen::Named, Unseen::Unnamed] {
+        let dir = tempdir().unwrap();
+        write_vcf(dir.path(), &rows, ["0/0", "0/1", "1/1"], unseen);
+        let (scores, messages) = score_and_messages(dir.path(), "P.vcf", weights);
+        assert_eq!(scores, expected(7, &[("2020122.0", 0)]), "unseen alleles {unseen:?}");
+        assert!(!messages.contains("reference blocks"), "{messages}");
+    }
+    let gvcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n\
+                1\t1010\t.\tA\t<NON_REF>\t.\t.\tEND=1039\tGT\t0/0\n\
+                1\t1040\t.\tG\tA,<NON_REF>\t.\t.\t.\tGT\t0/1\n\
+                1\t1041\t.\tT\t<NON_REF>\t.\t.\tEND=1069\tGT\t0/0\n\
+                1\t1070\t.\tC\tA,<NON_REF>\t.\t.\t.\tGT\t1/1\n";
+    fs::write(dir.path().join("P.vcf"), gvcf).unwrap();
+    let (scores, messages) = score_and_messages(dir.path(), "P.vcf", weights);
+    assert_eq!(scores, expected(4, &[("2000102.0", 0)]));
+    assert!(messages.contains("3 of 7 score rows are not scored: they lie inside reference blocks"), "{messages}");
 }
 
 /// `len` made-up bases, the same on every run.

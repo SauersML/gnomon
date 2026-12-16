@@ -8,9 +8,9 @@
 
 use super::{
     BGZF_HEADER_LEN, BGZF_MAX_DATA_LEN, BGZF_TRAILER_LEN, DecodeContext, DecodedRecord, Fit,
-    NativeVcfScoreResult, RecordAccumulator, ScoreRules, Share, decode_scored_bcf_record,
-    decode_vcf_line, grown_bytes, inflate_bgzf_block, is_bgzf_header, is_skippable_record,
-    native_result, resolve_keep_indices,
+    NativeVcfScoreResult, RecordAccumulator, ReferenceBlock, ScoreRules, Share, decode_scored_bcf_record,
+    decode_vcf_line, grown_bytes, inflate_bgzf_block, is_bgzf_header, names_no_alternate,
+    native_result, resolve_keep_indices, scan_record,
 };
 use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::types::parse_chromosome_label;
@@ -20,12 +20,14 @@ use libdeflater::Decompressor;
 use memchr::{memchr, memrchr};
 use noodles_bcf::io::Reader as BcfReader;
 use noodles_vcf::io::Reader as VcfReader;
+use noodles_vcf::variant::record::AlternateBases as _;
 use rayon::prelude::*;
 use std::error::Error;
 use std::io::{self, Cursor, Read};
 use std::ops::Range;
 use std::path::Path;
 use std::simd::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -315,10 +317,12 @@ pub(super) fn score_source(
         .map(|&idx| all_samples[idx].clone())
         .collect();
 
+    let in_block: Vec<AtomicBool> = rules_by_key.positions.iter().map(|_| AtomicBool::new(false)).collect();
     let context = DecodeContext {
         rules_by_key,
         kept_indices: &kept_indices,
         score_names: &score_names,
+        in_block: &in_block,
     };
     // What is held so far (rules, header, people) is read with the budget, before the sums and
     // the first batch are allocated; a run that cannot hold them refuses here.
@@ -404,7 +408,7 @@ pub(super) fn score_source(
                 BcfReader::from(&filled[complete..])
                     .read_record(&mut noodles_bcf::Record::default())?;
             }
-            let (totals, report) = accumulator.finish()?;
+            let (totals, report) = accumulator.finish(&in_block)?;
             return Ok(native_result(totals, report, person_iids, score_names));
         };
         batch = match next {
@@ -661,7 +665,11 @@ fn decode_part(layout: Layout<'_>, bytes: &[u8], context: &DecodeContext<'_>, mu
                 let offset = start;
                 start += line.len();
                 let text = line.strip_suffix(b"\n").unwrap_or(line);
-                if is_skippable_record(text, ascii, context.rules_by_key) {
+                let (skippable, block) = scan_record(text, ascii, context.rules_by_key);
+                if let Some(block) = block {
+                    context.cover(block);
+                }
+                if skippable {
                     return true;
                 }
                 let mut record = DecodedRecord::default();
@@ -822,7 +830,19 @@ impl BcfRecordReader {
         let Some(start) = self.site.variant_start() else {
             return Ok(Fit::Decoded);
         };
-        if !context.rules_by_key.contains_key(&(chr, start?.get() as u32)) {
+        let start = start?.get() as u32;
+        let alternates = self.site.alternate_bases();
+        if alternates.len() < 2 && alternates.iter().all(|alternate| alternate.is_ok_and(names_no_alternate)) {
+            let reference_len = AsRef::<[u8]>::as_ref(&self.site.reference_bases()).len();
+            // How many bases the record spans, to its END.
+            let span = read_u32(bytes, 16).and_then(|span| i32::try_from(span).ok()).unwrap_or(0);
+            context.cover(ReferenceBlock {
+                chromosome: chr,
+                first: start.saturating_add(reference_len as u32),
+                last: start.saturating_add(span as u32).saturating_sub(1),
+            });
+        }
+        if !context.rules_by_key.contains_key(&(chr, start)) {
             return Ok(Fit::Decoded);
         }
         BcfReader::from(bytes).read_record(&mut self.record)?;
@@ -1272,6 +1292,7 @@ mod tests {
             rules_by_key: &rules,
             kept_indices: &kept,
             score_names: &score_names,
+            in_block: &[],
         };
         let plan = super::BatchPlan {
             charge: &charge,
@@ -1730,7 +1751,7 @@ mod tests {
                 samples.clear();
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt = ScoredAlt::new(draws.below(3), 3, (1, 1));
+            let alt = ScoredAlt::new(draws.below(3), 3, false, (1, 1));
 
             let mut codes = Vec::new();
             let fast = vcf_gt_calls(&samples, alt, kept, &mut codes);
@@ -1791,7 +1812,7 @@ mod tests {
                 });
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt = ScoredAlt::new(draws.below(3), 3, (1, 1));
+            let alt = ScoredAlt::new(draws.below(3), 3, false, (1, 1));
 
             let mut codes = Vec::new();
             let fast = vcf_gt_calls(&samples, alt, kept, &mut codes)
@@ -1843,7 +1864,7 @@ mod tests {
                 samples.push('\t');
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt = ScoredAlt::new(draws.below(alt_count), alt_count, ([1, 23][draws.below(2)], 5_000_100));
+            let alt = ScoredAlt::new(draws.below(alt_count), alt_count, false, ([1, 23][draws.below(2)], 5_000_100));
             let ref_effect_error = || asks_for_ref(alt.index).then(|| String::from("REF-effect rule"));
 
             let mut fast_dosages = Doses::default();
@@ -2128,6 +2149,7 @@ mod tests {
             rules_by_key: &rules_by_key,
             kept_indices: &kept_indices,
             score_names: &score_names,
+            in_block: &[],
         };
         let mut accumulator =
             RecordAccumulator::new(&rules_by_key, &score_names, kept_indices.len());
@@ -2141,7 +2163,7 @@ mod tests {
             accumulator.take(&mut decoded)?;
             accumulator.apply();
         }
-        let (totals, report) = accumulator.finish()?;
+        let (totals, report) = accumulator.finish(&[])?;
         require_overlap(native_result(totals, report, person_iids, score_names), vcf_path)
     }
 

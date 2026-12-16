@@ -27,8 +27,10 @@ use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{Mask, Select, i64x8, simd_swizzle, u8x8, u8x16, u8x32, u8x64, u32x8, u64x8};
@@ -146,6 +148,8 @@ struct ScoreRules {
     rules: Vec<ScoreRule>,
     /// Each position's range of `rules`.
     ranges: AHashMap<VariantKey, (usize, usize)>,
+    /// The positions, in order.
+    positions: Vec<VariantKey>,
     alleles: String,
     /// Each run's weights, by score, once: a record's allele refers to its run by its first rule.
     merged: Vec<MergedApplication>,
@@ -177,6 +181,16 @@ impl ScoreRules {
         self.ranges.contains_key(key)
     }
 
+    /// The positions `block` covers, by index into `positions`.
+    fn covered(&self, block: ReferenceBlock) -> Range<usize> {
+        let first = self.positions.partition_point(|&key| key < (block.chromosome, block.first));
+        let covered = self.positions[first..]
+            .iter()
+            .take_while(|&&key| key <= (block.chromosome, block.last))
+            .count();
+        first..first + covered
+    }
+
     fn allele(&self, span: (usize, usize)) -> &str {
         &self.alleles[span.0..span.1]
     }
@@ -194,6 +208,15 @@ impl ScoreRules {
             (next < end).then_some(next)
         })
     }
+}
+
+/// The positions after its REF that a gVCF's record gives its calls for too, without the bases the
+/// reference holds there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReferenceBlock {
+    chromosome: u8,
+    first: u32,
+    last: u32,
 }
 
 /// `ScoreRules` under construction: rows in file order, not yet grouped, each with its range of
@@ -279,6 +302,7 @@ impl ScoreRulesBuilder {
         let mut rules = Vec::with_capacity(self.rows.len());
         let mut ranges: AHashMap<VariantKey, (usize, usize)> =
             AHashMap::with_capacity(self.rows.len());
+        let mut positions = Vec::new();
         let mut merged = Vec::with_capacity(applications.len());
         let (mut most_runs, mut most_per_score, mut most_weights) = (0usize, 0usize, 0usize);
         for position in self.rows.chunk_by(|a, b| a.0 == b.0) {
@@ -321,10 +345,12 @@ impl ScoreRulesBuilder {
             }
             most_weights = most_weights.max(merged.len() - rules[start].merged.0);
             ranges.insert(position[0].0, (start, rules.len()));
+            positions.push(position[0].0);
         }
         ScoreRules {
             rules,
             ranges,
+            positions,
             alleles,
             merged,
             most_runs,
@@ -385,6 +411,17 @@ struct DecodeContext<'a> {
     rules_by_key: &'a ScoreRules,
     kept_indices: &'a [usize],
     score_names: &'a [String],
+    /// Whether a block read so far covers each of the rules' positions.
+    in_block: &'a [AtomicBool],
+}
+
+impl DecodeContext<'_> {
+    /// Keeps that `block` covers the rules' positions in it.
+    fn cover(&self, block: ReferenceBlock) {
+        for position in self.rules_by_key.covered(block) {
+            self.in_block[position].store(true, Relaxed);
+        }
+    }
 }
 
 /// Accumulates decoded records taken in input order.
@@ -537,14 +574,42 @@ impl<'a> RecordAccumulator<'a> {
     }
 
     /// Accumulates the records at the last open position and returns the totals, with the report
-    /// of the weights not scored when it was asked for.
-    fn finish(mut self) -> Result<(ScoreTotals, Option<NativeReport>), Box<dyn Error + Send + Sync>> {
+    /// of the weights not scored when it was asked for. `in_block` holds whether a block of the
+    /// input covers each of the rules' positions.
+    fn finish(
+        mut self,
+        in_block: &[AtomicBool],
+    ) -> Result<(ScoreTotals, Option<NativeReport>), Box<dyn Error + Send + Sync>> {
         self.resolve_pending()?;
         self.totals.finish(self.rules_by_key);
         self.effect_only_matches.report();
         self.conflicts.report();
-        if let Some(report) = self.report.as_mut() {
-            report.add_unreached(self.rules_by_key, &self.pending.resolved);
+        let rules_by_key = self.rules_by_key;
+        let mut rows_in_blocks = 0usize;
+        for (&key, in_block) in rules_by_key.positions.iter().zip(in_block) {
+            let in_block = in_block.load(Relaxed);
+            if !in_block && self.report.is_none() {
+                continue;
+            }
+            let (start, end) = rules_by_key.ranges[&key];
+            if self.pending.resolved.get(start).copied().unwrap_or(false) {
+                continue;
+            }
+            let reason = if in_block { Unmatched::InReferenceBlock } else { Unmatched::NoVariant };
+            if in_block {
+                rows_in_blocks += end - start;
+            }
+            if let Some(report) = self.report.as_mut() {
+                for run in rules_by_key.runs(start, end) {
+                    report.add_run(rules_by_key, run, key, reason, 0);
+                }
+            }
+        }
+        if rows_in_blocks > 0 {
+            eprintln!(
+                "> Warning: {rows_in_blocks} of {} score rows are not scored: they lie inside reference blocks of this gVCF, which give the calls there but not the base the reference holds. To score them, write every position out first: bcftools convert --gvcf2vcf --fasta-ref REFERENCE.fa INPUT",
+                rules_by_key.rules.len()
+            );
         }
         Ok((self.totals, self.report))
     }
@@ -912,23 +977,30 @@ fn alt_alleles_of(bases: &str) -> impl Iterator<Item = &str> {
     (!bases.is_empty()).then_some(bases).into_iter().flat_map(|bases| bases.split(','))
 }
 
-/// The ALT alleles a record is scored by: the ones it has `listed`, or, when it lists none, the
-/// alleles the rules at its position, `rules_start..rules_end`, put beside its REF.
+/// Whether an ALT field names no allele: it is missing, or holds alone what a gVCF writes for
+/// whatever other allele there may be.
+fn names_no_alternate(alternate_bases: &str) -> bool {
+    matches!(alternate_bases, "" | "." | "<NON_REF>" | "<*>")
+}
+
+/// The ALT alleles a record is scored by: the ones it has `listed`, or, with `one_allele`, when
+/// none of them is named, the alleles the rules at its position, `rules_start..rules_end`, put
+/// beside its REF.
 fn scored_alternates<'r>(
     rules_by_key: &'r ScoreRules,
     (rules_start, rules_end): (usize, usize),
     ref_allele: &'r str,
     listed: impl Iterator<Item = &'r str>,
+    one_allele: bool,
 ) -> impl Iterator<Item = &'r str> {
-    let mut listed = listed.peekable();
-    let unlisted = listed.peek().is_none().then(|| {
+    let unlisted = one_allele.then(|| {
         let rows = rules_by_key.runs(rules_start, rules_end).map(move |run| {
             let rule = &rules_by_key.rules[run];
             (rules_by_key.allele(rule.effect_allele), rules_by_key.allele(rule.other_allele))
         });
         unseen_alleles(ref_allele, rows)
     });
-    listed.chain(unlisted.into_iter().flatten())
+    listed.filter(move |_| !one_allele).chain(unlisted.into_iter().flatten())
 }
 
 #[derive(Default)]
@@ -939,7 +1011,7 @@ struct DecodedAllele {
     column: DosageColumn,
     /// The column's scale, once it has been normalized where it was decoded.
     scale: Option<ColumnScale>,
-    /// Whether the record lists no ALT, and the allele is one it stands for.
+    /// Whether the record names no ALT, and the allele is one it stands for.
     one_allele: bool,
 }
 
@@ -1181,6 +1253,25 @@ impl DosageColumn {
         };
         dosages.clear();
         dosages
+    }
+
+    /// Leaves missing everyone with a copy of the ALT, which their record does not name: it may be
+    /// any allele.
+    fn drop_unnamed_copies(&mut self) {
+        match self {
+            Self::Calls(codes) => {
+                for code in codes.iter_mut().filter(|code| **code & 0x0f != 0) {
+                    *code = MISSING_CALL;
+                }
+            }
+            Self::Dosages(doses) => {
+                for (digits, places) in doses.digits.iter_mut().zip(&mut doses.places) {
+                    if digits[0] != 0 {
+                        (*digits, *places) = ([0; 2], [u8::MAX; 2]);
+                    }
+                }
+            }
+        }
     }
 
     /// Brings every dose to the column's most decimal places and gives its scale. Runs where the
@@ -2750,18 +2841,6 @@ impl NativeReport {
         (self.seen.len() - 1) as u32
     }
 
-    /// Records every weight at each position no record reached.
-    fn add_unreached(&mut self, rules_by_key: &ScoreRules, resolved: &[bool]) {
-        for (&key, &(start, end)) in &rules_by_key.ranges {
-            if resolved.get(start).copied().unwrap_or(false) {
-                continue;
-            }
-            for run in rules_by_key.runs(start, end) {
-                self.add_run(rules_by_key, run, key, Unmatched::NoVariant, 0);
-            }
-        }
-    }
-
     /// Writes the report of these weights and of the weights the regions of `rules_by_key` leave
     /// out to `path`.
     fn write(mut self, path: &Path, rules_by_key: &ScoreRules, score_names: &[String]) -> io::Result<()> {
@@ -2925,7 +3004,9 @@ fn decode_scored_fields(
     };
     let score_rules = &rules_by_key.rules[rules_start..rules_end];
     let listed = || alt_alleles_of(fields.alternate_bases);
-    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), fields.reference_bases, listed());
+    let one_allele = names_no_alternate(fields.alternate_bases);
+    let scored =
+        || scored_alternates(rules_by_key, (rules_start, rules_end), fields.reference_bases, listed(), one_allele);
     let need = scored_record_need(
         rules_by_key,
         rules_start,
@@ -2965,7 +3046,7 @@ fn decode_scored_fields(
         let allele = decoded.next_allele(alt_offset);
         decode_vcf_column(
             fields.samples,
-            ScoredAlt::new(alt_offset, alt_count, (chr, pos)),
+            ScoredAlt::new(alt_offset, alt_count, one_allele, (chr, pos)),
             context.kept_indices,
             &mut allele.column,
             || {
@@ -2975,8 +3056,11 @@ fn decode_scored_fields(
             },
         )
         .map_err(|err| at_site(fields.chromosome, pos, err))?;
+        if one_allele {
+            allele.column.drop_unnamed_copies();
+        }
         allele.scale = Some(allele.column.normalize());
-        allele.one_allele = alt_count == 0;
+        allele.one_allele = one_allele;
         decoded.allele_count += 1;
     }
     Ok(Fit::Decoded)
@@ -2996,14 +3080,14 @@ struct ScoredAlt {
 }
 
 impl ScoredAlt {
-    /// The ALT scored at `offset` in a record on `chromosome` listing `count` ALTs. Every ALT a
-    /// record without one is scored by is its first, of which no call has a copy.
-    fn new(offset: usize, count: usize, (chromosome, position): VariantKey) -> Self {
+    /// The ALT scored at `offset` in a record on `chromosome` listing `count` ALTs. With
+    /// `one_allele`, every ALT the record is scored by is its first, the one it does not name.
+    fn new(offset: usize, count: usize, one_allele: bool, (chromosome, position): VariantKey) -> Self {
         // The pseudoautosomal region at the start of X, as far as GRCh37 and GRCh38 share it. The one
         // at its end lies elsewhere in each.
         let everybody_has_two = chromosome <= 22 || (chromosome == 23 && position <= 2_699_520);
         Self {
-            index: if count == 0 { 1 } else { offset + 1 },
+            index: if one_allele { 1 } else { offset + 1 },
             count,
             missing_copies: if everybody_has_two { 2 } else { 1 },
         }
@@ -3110,7 +3194,11 @@ fn decode_scored_bcf_record(
         alt_allele?;
     }
     let listed = || alternate_bases.iter().filter_map(Result::ok);
-    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), ref_allele, listed());
+    let one_allele = match (listed().next(), listed().nth(1)) {
+        (first, None) => names_no_alternate(first.unwrap_or_default()),
+        _ => false,
+    };
+    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), ref_allele, listed(), one_allele);
     let need = scored_record_need(
         rules_by_key,
         rules_start,
@@ -3146,7 +3234,7 @@ fn decode_scored_bcf_record(
         decode_bcf_column(
             record,
             header,
-            ScoredAlt::new(alt_offset, alt_count, (chr, pos)),
+            ScoredAlt::new(alt_offset, alt_count, one_allele, (chr, pos)),
             context.kept_indices,
             &mut allele.column,
             || {
@@ -3156,8 +3244,11 @@ fn decode_scored_bcf_record(
             },
         )
         .map_err(|err| at_site(chromosome, pos, err))?;
+        if one_allele {
+            allele.column.drop_unnamed_copies();
+        }
         allele.scale = Some(allele.column.normalize());
-        allele.one_allele = alt_count == 0;
+        allele.one_allele = one_allele;
         decoded.allele_count += 1;
     }
     Ok(Fit::Decoded)
@@ -4810,7 +4901,8 @@ fn inflate_bgzf_block(
 }
 
 /// Whether `score_vcf_streaming` would read this record line without error and
-/// then skip it, so dropping it unread cannot change a score or an error.
+/// then skip it, so dropping it unread cannot change a score or an error; and
+/// the positions after its own it gives its calls for, when it is a gVCF's block.
 /// `ascii` says the line is already known to hold only ASCII bytes.
 ///
 /// `line` excludes its newline. The checks mirror noodles' `read_record` (valid
@@ -4818,34 +4910,53 @@ fn inflate_bgzf_block(
 /// lookup: an unsupported contig, a telomeric position `0`, or a position no
 /// score mentions. Anything less certain, including a carriage return in the
 /// first two fields, which noodles may strip, is kept.
-fn is_skippable_record(line: &[u8], ascii: bool, rules_by_key: &ScoreRules) -> bool {
+fn scan_record(line: &[u8], ascii: bool, rules_by_key: &ScoreRules) -> (bool, Option<ReferenceBlock>) {
     if !ascii && std::str::from_utf8(line).is_err() {
-        return false;
+        return (false, None);
     }
     let mut fields = line.splitn(8, |&byte| byte == b'\t');
-    let (Some(chromosome), Some(position), Some(_)) = (fields.next(), fields.next(), fields.nth(5))
-    else {
-        return false;
+    let (Some(chromosome), Some(position)) = (fields.next(), fields.next()) else {
+        return (false, None);
+    };
+    let (Some(reference), Some(alternates), Some(info)) = (fields.nth(1), fields.next(), fields.nth(2)) else {
+        return (false, None);
     };
     if chromosome.contains(&b'\r') || position.contains(&b'\r') {
-        return false;
+        return (false, None);
     }
     // Fields split at tabs from valid UTF-8 are valid UTF-8.
     let (Ok(chromosome), Ok(position)) =
         (std::str::from_utf8(chromosome), std::str::from_utf8(position))
     else {
-        return false;
+        return (false, None);
     };
     let Ok(chr) = parse_chromosome_label(chromosome) else {
-        return true;
+        return (true, None);
     };
     if position == "0" {
-        return true;
+        return (true, None);
     }
-    match position.parse::<usize>() {
-        Ok(start) if start > 0 => !rules_by_key.contains_key(&(chr, start as u32)),
-        _ => false,
-    }
+    let Some(start) = position.parse::<usize>().ok().filter(|&start| start > 0) else {
+        return (false, None);
+    };
+    let start = start as u32;
+    let block = std::str::from_utf8(alternates)
+        .is_ok_and(names_no_alternate)
+        .then(|| info_end(info))
+        .flatten()
+        .map(|last| ReferenceBlock {
+            chromosome: chr,
+            first: start.saturating_add(reference.len() as u32),
+            last,
+        });
+    (!rules_by_key.contains_key(&(chr, start)), block)
+}
+
+/// The END that INFO, which `fields` starts with, gives its record.
+fn info_end(fields: &[u8]) -> Option<u32> {
+    let info = fields.split(|&byte| byte == b'\t').next()?;
+    let end = info.split(|&byte| byte == b';').find_map(|field| field.strip_prefix(b"END="))?;
+    std::str::from_utf8(end).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -5025,6 +5136,52 @@ mod tests {
         }
         writer.try_finish().expect("finish bcf");
         (vcf_path, bcf_path)
+    }
+
+    /// The rows inside a gVCF's blocks are reported alike from VCF and BCF, but for a position with
+    /// a record of its own, before or after the block that covers it.
+    #[test]
+    fn rows_inside_a_block_are_reported_from_vcf_and_bcf() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (vcf, bcf) = write_vcf_and_bcf(
+            dir.path(),
+            "person",
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1>\n\
+             ##contig=<ID=2>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP\n\
+             1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=199\tGT\t0/0\n\
+             1\t150\t.\tC\tT,<NON_REF>\t.\t.\t.\tGT\t0/1\n\
+             1\t200\t.\tG\tA,<NON_REF>\t.\t.\t.\tGT\t1/1\n\
+             1\t201\t.\tT\t<*>\t.\t.\tEND=300\tGT\t0/0\n\
+             2\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\n",
+        );
+        let score = dir.path().join("score.gnomon.tsv");
+        std::fs::write(
+            &score,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tA\tG\t1\n1:120\tC\tT\t2\n1:150\tT\tC\t4\n\
+             1:199\tG\tA\t8\n1:200\tG\tA\t16\n1:300\tG\tA\t32\n1:301\tG\tA\t64\n2:100\tA\tC\t128\n2:120\tA\tC\t256\n",
+        )
+        .expect("write score");
+        for (path, name) in [(vcf, "vcf.tsv"), (bcf, "bcf.tsv")] {
+            let report = dir.path().join(name);
+            let result = score_vcf_streaming_reporting(&path, std::slice::from_ref(&score), None, None, Some(&report))
+                .expect("score");
+            assert_eq!(result.sums(), [262.0], "{name}");
+            assert_eq!(result.score_variant_counts, [4], "{name}");
+            assert_eq!(
+                std::fs::read_to_string(&report).expect("report"),
+                "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n\
+                 S\t1:120\tC\tT\tin_reference_block\t.\n\
+                 S\t1:199\tG\tA\tin_reference_block\t.\n\
+                 S\t1:300\tG\tA\tin_reference_block\t.\n\
+                 S\t1:301\tG\tA\tno_variant_at_position\t.\n\
+                 S\t2:120\tA\tC\tno_variant_at_position\t.\n",
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -5616,8 +5773,8 @@ mod tests {
             ("", [None; 2], [None; 2]),
             (".", [Some(1), None], [Some(2), None]),
         ] {
-            assert_eq!(parse_vcf_genotype_ploidy(field, ScoredAlt::new(0, 1, (23, 5_000_100))), x, "{field}");
-            assert_eq!(parse_vcf_genotype_ploidy(field, ScoredAlt::new(0, 1, (22, 100))), autosome, "{field}");
+            assert_eq!(parse_vcf_genotype_ploidy(field, ScoredAlt::new(0, 1, false, (23, 5_000_100))), x, "{field}");
+            assert_eq!(parse_vcf_genotype_ploidy(field, ScoredAlt::new(0, 1, false, (22, 100))), autosome, "{field}");
         }
     }
 
@@ -6562,7 +6719,7 @@ mod tests {
                 })
                 .collect();
             records.push(raw_bcf_record(alt_count, samples, &[(1, 1, 2, gt)]));
-            alts.push(ScoredAlt::new(draws.below(alt_count), alt_count, (1, 1)));
+            alts.push(ScoredAlt::new(draws.below(alt_count), alt_count, false, (1, 1)));
         }
         let (header, records) = read_raw_bcf(&header, &records);
         for (index, (record, &alt)) in records.iter().zip(&alts).enumerate() {
@@ -6648,7 +6805,7 @@ mod tests {
                 &[raw_bcf_record(1, 1, &fields)],
             );
             let typed = bcf_dosage_visits(|visit| {
-                for_each_bcf_dosage_best(&records[0], &header, ScoredAlt::new(0, 1, (1, 1)), &kept, visit)
+                for_each_bcf_dosage_best(&records[0], &header, ScoredAlt::new(0, 1, false, (1, 1)), &kept, visit)
             });
             assert_eq!(typed, expected, "{ds}: {fields:?}");
         }
@@ -6860,6 +7017,30 @@ mod tests {
     }
 
     #[test]
+    fn a_record_without_a_named_alt_covers_the_positions_up_to_its_end() {
+        let mut builder = ScoreRulesBuilder::default();
+        for key in [(21, 105), (22, 100), (22, 101), (22, 105), (22, 110), (22, 111), (23, 105)] {
+            builder.push_row(key, "G", "A", 0);
+        }
+        let rules_by_key = builder.finish();
+        let covered = |line: &str| -> Vec<u32> {
+            let (_, block) = scan_record(line.as_bytes(), true, &rules_by_key);
+            let positions = block.map_or(0..0, |block| rules_by_key.covered(block));
+            rules_by_key.positions[positions].iter().map(|key| key.1).collect()
+        };
+        for alternate in [".", "<NON_REF>", "<*>"] {
+            let line = |rest: &str| format!("chr22\t100\t.\tA\t{alternate}\t.\t.\t{rest}");
+            assert_eq!(covered(&line("END=110\tGT\t0/0")), [101, 105, 110]);
+            assert_eq!(covered(&line("MIN_DP=3;END=109")), [101, 105]);
+            assert_eq!(covered(&line("END=100\tGT\t0/0")), [0u32; 0]);
+            assert_eq!(covered(&line("CIEND=110\tGT:END=110\t0/0")), [0u32; 0]);
+        }
+        assert_eq!(covered("22\t100\t.\tAC\t.\t.\t.\tEND=110\tGT\t0/0"), [105, 110]);
+        assert_eq!(covered("22\t100\t.\tA\t<DEL>\t.\t.\tEND=110\tGT\t0/0"), [0u32; 0]);
+        assert_eq!(covered("22\t100\t.\tA\tG,<NON_REF>\t.\t.\tEND=110\tGT\t0/0"), [0u32; 0]);
+    }
+
+    #[test]
     fn skippable_records_are_read_cleanly_and_skipped_by_the_scorer() {
         let mut builder = ScoreRulesBuilder::default();
         builder.push_application(ScoreApplication {
@@ -6889,7 +7070,7 @@ mod tests {
         for (line, expected) in cases {
             let context = String::from_utf8_lossy(line).into_owned();
             assert_eq!(
-                is_skippable_record(line, false, &rules_by_key),
+                scan_record(line, false, &rules_by_key).0,
                 expected,
                 "{context:?}"
             );
