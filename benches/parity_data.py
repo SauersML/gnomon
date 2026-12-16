@@ -1,0 +1,416 @@
+"""Deterministic synthetic inputs for benches/parity.py. Standard library only.
+
+small  203 people. Every input format of the same genotypes: multi-allelic sites, indels, missing
+       calls, haploid X and Y, a site nobody was called at, five populations, and linkage.
+large  50,000 people by 40,000 autosomal sites, plus X and Y, and one person with 500,000 sites.
+"""
+import gzip
+import os
+import random
+import struct
+import sys
+import zlib
+
+BASES = "ACGT"
+PAR1_END = 2781479  # GRCh38
+POPULATIONS = 5
+
+
+def bgzf(path, data):
+    with open(path, "wb") as out:
+        for start in list(range(0, len(data), 65000)) + [None]:
+            raw = b"" if start is None else data[start:start + 65000]
+            z = zlib.compressobj(6, zlib.DEFLATED, -15)
+            body = z.compress(raw) + z.flush()
+            out.write(struct.pack("<4BI2BH2BHH", 31, 139, 8, 4, 0, 0, 255, 6, 66, 67, 2, len(body) + 25))
+            out.write(body + struct.pack("<II", zlib.crc32(raw) & 0xFFFFFFFF, len(raw)))
+
+
+def write(path, text):
+    with open(path, "w") as out:
+        out.write(text)
+
+
+class Site(object):
+    """One site. calls[i] is None (missing) or a tuple of one or two allele indices."""
+
+    def __init__(self, chrom, pos, alleles, calls):
+        self.chrom, self.pos, self.alleles, self.calls = chrom, pos, alleles, calls
+        self.id = "%s:%d" % (chrom, pos)
+
+
+# ---------------------------------------------------------------- writers for the small set
+
+def vcf_header(chroms, people, fields):
+    lines = ["##fileformat=VCFv4.2", '##FILTER=<ID=PASS,Description="All filters passed">']
+    lines += ["##contig=<ID=%s>" % c for c in chroms]
+    if "GT" in fields:
+        lines.append('##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">')
+    if "DS" in fields:
+        lines.append('##FORMAT=<ID=DS,Number=A,Type=Float,Description="ALT dosage">')
+    return "\n".join(lines + ["\t".join("#CHROM POS ID REF ALT QUAL FILTER INFO FORMAT".split() + people)]) + "\n"
+
+
+def gt(call):
+    return "./." if call is None else "/".join(map(str, call))
+
+
+def vcf_text(sites, chroms, people, dosage=None):
+    """dosage: None for GT alone, or a function (site, person) -> text of the DS value, or None."""
+    fields = ["GT"] if dosage is None else ["GT", "DS"]
+    out = [vcf_header(chroms, people, fields)]
+    for s in sites:
+        columns = [s.chrom, str(s.pos), s.id, s.alleles[0], ",".join(s.alleles[1:]), ".", "PASS", ".", ":".join(fields)]
+        if dosage is None:
+            columns += [gt(c) for c in s.calls]
+        else:
+            columns += ["%s:%s" % (gt(c), dosage(s, i) or ".") for i, c in enumerate(s.calls)]
+        out.append("\t".join(columns) + "\n")
+    return "".join(out)
+
+
+def typed_string(text):
+    data = text.encode()
+    head = bytes([len(data) << 4 | 7]) if len(data) < 15 else bytes([0xF7, 0x11, len(data)])
+    return head + data
+
+
+def bcf_bytes(sites, chroms, people):
+    header = vcf_header(chroms, people, ["GT"]).encode() + b"\0"
+    out = [b"BCF\2\2", struct.pack("<I", len(header)), header]
+    for s in sites:
+        shared = struct.pack("<iiiIII", chroms.index(s.chrom), s.pos - 1, len(s.alleles[0]), 0x7F800001,
+                             len(s.alleles) << 16, 1 << 24 | len(people))
+        shared += typed_string(s.id) + b"".join(map(typed_string, s.alleles)) + b"\x11\0"
+        values = bytearray()
+        for call in s.calls:
+            pair = [0, 0] if call is None else [(a + 1) << 1 for a in call]
+            values += bytes(pair if len(pair) == 2 else pair + [0x81])
+        individual = b"\x11\1\x21" + bytes(values)  # GT is entry 1 of the string dictionary, after PASS
+        out.append(struct.pack("<II", len(shared), len(individual)) + shared + individual)
+    return b"".join(out)
+
+
+def split(sites):
+    """Each ALT allele on its own row; the other ALT alleles of a person read as REF."""
+    rows = []
+    for s in sites:
+        for k in range(1, len(s.alleles)):
+            calls = [None if c is None else tuple(int(a == k) for a in c) for c in s.calls]
+            rows.append(Site(s.chrom, s.pos, [s.alleles[0], s.alleles[k]], calls))
+    return rows
+
+
+def write_bed(prefix, rows, people, sexes):
+    code = {None: 1, 0: 3, 1: 2, 2: 0}  # A1 is ALT, A2 is REF
+    with open(prefix + ".bed", "wb") as bed, open(prefix + ".bim", "w") as bim:
+        bed.write(b"\x6c\x1b\x01")
+        for s in rows:
+            packed = bytearray((len(people) + 3) // 4)
+            for i, c in enumerate(s.calls):
+                count = None if c is None else sum(c) * (2 // len(c))
+                packed[i >> 2] |= code[count] << 2 * (i & 3)
+            bed.write(bytes(packed))
+            bim.write("%s\t%s\t0\t%d\t%s\t%s\n" % (s.chrom, s.id, s.pos, s.alleles[1], s.alleles[0]))
+    write(prefix + ".fam", "".join("%s %s 0 0 %d -9\n" % (p, p, x) for p, x in zip(people, sexes)))
+
+
+# ---------------------------------------------------------------- small
+
+def small_sites(rng, people, sexes):
+    n = len(people)
+    sites, previous = [], None
+    for chrom, count, end in [("1", 2500, 4000000), ("2", 1500, 4000000), ("22", 1000, 4000000),
+                              ("X", 700, 6000000), ("Y", 250, 6000000)]:
+        for pos in sorted(rng.sample(range(10001, end), count)):
+            kind = rng.random()
+            ref = rng.choice(BASES)
+            others = [b for b in BASES if b != ref]
+            rng.shuffle(others)
+            if kind < 0.05 and chrom not in "XY":
+                alleles = [ref] + others[:2 if kind < 0.04 else 3]
+            elif kind < 0.09:
+                tail = "".join(rng.choice(BASES) for _ in range(rng.randint(1, 20)))
+                alleles = [ref, ref + tail] if rng.random() < 0.5 else [ref + tail, ref]
+            else:
+                alleles = [ref, others[0]]
+            haploid = chrom == "Y" or (chrom == "X" and pos > PAR1_END)
+            copy = previous is not None and len(alleles) == 2 and not haploid and rng.random() < 0.4
+            base = rng.uniform(0.02, 0.6)
+            freqs = [min(0.98, max(0.0, base + rng.gauss(0, 0.12))) for _ in range(POPULATIONS)]
+            if rng.random() < 0.02:
+                freqs = [0.0] * POPULATIONS  # monomorphic
+            missing = rng.choice([0, 0, 0.005, 0.01, 0.03, 0.2])
+            calls = []
+
+            def draw(i):
+                return 0 if rng.random() >= freqs[i % POPULATIONS] else rng.randint(1, len(alleles) - 1)
+
+            for i in range(n):
+                call = tuple(sorted((draw(i), draw(i))))
+                if copy and rng.random() < 0.95:
+                    call = previous[i]
+                if haploid and sexes[i] == 1:
+                    call = (draw(i),)
+                if chrom == "Y" and sexes[i] == 2:
+                    call = None
+                if rng.random() < (0.3 if i < 2 else missing):
+                    call = None
+                calls.append(call)
+            sites.append(Site(chrom, pos, alleles, calls))
+            previous = [c if c is None or len(c) == 2 else c * 2 for c in calls] if len(alleles) == 2 else None
+    sites[40].calls = [None] * n  # a site at which nobody was called
+    return sites
+
+
+def complement(allele):
+    return "".join({"A": "T", "C": "G", "G": "C", "T": "A"}[b] for b in allele)
+
+
+def native_scores(path, rows, names, weights):
+    with open(path, "w") as out:
+        out.write("\t".join(["variant_id", "effect_allele", "other_allele"] + names) + "\n")
+        for (site, effect, other), row in zip(rows, weights):
+            out.write("\t".join([site, effect, other] + row) + "\n")
+
+
+def small_scores(root, rng, sites):
+    # clean: rows whose meaning no tool can dispute, so plink2 must agree. At a multi-allelic site
+    # the effect allele is always an ALT, because a REF effect depends on how other ALTs count.
+    rows = []
+    for s in sites:
+        if s.chrom in "XY" or rng.random() < 0.6:
+            continue
+        ref, alt = s.alleles[0], rng.choice(s.alleles[1:])
+        rows.append((s.id, ref, alt) if len(s.alleles) == 2 and rng.random() < 0.5 else (s.id, alt, ref))
+    native_scores(root + "/clean.tsv", rows, ["CLEAN"], [[repr(round(rng.gauss(0, 0.1), 9))] for _ in rows])
+    names = ["W%d" % i for i in range(30)]
+    weights = [[repr(round(rng.gauss(0, 10.0 ** (i % 7 - 4)), 12)) if rng.random() < 0.7 else "0" for i in range(30)]
+               for _ in rows]
+    native_scores(root + "/wide.tsv", rows, names, weights)
+
+    # catalog: PGS Catalog files, with the faults real ones have.
+    os.mkdir(root + "/catalog")
+
+    def catalog(name, build, columns, lines, compressed=False):
+        text = "###PGS CATALOG SCORING FILE\n#format_version=2.0\n#pgs_id=%s\n%s\n" % (name, build)
+        text = (text + "\t".join(columns) + "\n" + "".join("\t".join(l) + "\n" for l in lines)).encode()
+        path = "%s/catalog/%s%s" % (root, name, ".txt.gz" if compressed else ".txt")
+        with (gzip.GzipFile(path, "wb", mtime=0) if compressed else open(path, "wb")) as out:
+            out.write(text)
+
+    def weight():
+        return "%.6g" % rng.gauss(0, 0.05)
+
+    pick = [s for s in sites if rng.random() < 0.5]
+    harmonized = "#genome_build=GRCh37\n#HmPOS_build=GRCh38"
+    catalog("PGS900001", harmonized,
+            ["rsID", "chr_name", "chr_position", "effect_allele", "other_allele", "effect_weight", "hm_source",
+             "hm_rsID", "hm_chr", "hm_pos", "hm_inferOtherAllele"],
+            [["rs%d" % i, s.chrom, str(s.pos + 777), s.alleles[-1], s.alleles[0], weight(), "ENSEMBL", "rs%d" % i,
+              s.chrom, str(s.pos), ""] for i, s in enumerate(pick)], compressed=True)
+    catalog("PGS900002", "#genome_build=GRCh38", ["chr_name", "chr_position", "effect_allele", "effect_weight"],
+            [["chr" + s.chrom, str(s.pos), rng.choice(s.alleles), weight()] for s in pick[::3]])
+    messy = []
+    for i, s in enumerate(pick[::2]):
+        effect, other = rng.sample(s.alleles, 2)
+        pos = s.pos
+        fault = i % 11
+        if fault == 0:
+            effect, other = complement(effect), complement(other)
+        elif fault == 1:
+            pos += 1  # most likely no variant there
+        elif fault == 2:
+            effect = other
+        elif fault == 3:
+            other = "N"
+        elif fault == 4:
+            effect, other = effect.lower(), other.lower()
+        elif fault == 5:
+            messy.append([s.chrom, str(pos), effect, other, weight()])  # the same variant twice
+        elif fault == 6:
+            messy.append([s.chrom, str(pos), other, effect, weight()])  # and once from each side
+        messy.append([s.chrom, str(pos), effect, other, weight()])
+    rng.shuffle(messy)
+    messy[7][1], messy[8][0] = "", "HLA"
+    catalog("PGS900003", "#genome_build=GRCh38",
+            ["chr_name", "chr_position", "effect_allele", "other_allele", "effect_weight"], messy)
+    multi = [s for s in sites if len(s.alleles) > 2]
+    catalog("PGS900004", "#genome_build=GRCh38",
+            ["chr_name", "chr_position", "effect_allele", "other_allele", "effect_weight"],
+            [[s.chrom, str(s.pos), a, b, weight()] for s in multi for a in s.alleles for b in s.alleles if a != b][::3])
+
+
+def small(root):
+    rng = random.Random(20261215)
+    n = 203
+    people = ["S%03d" % i for i in range(n)]
+    sexes = [1 + (i // POPULATIONS) % 2 for i in range(n)]
+    sites = small_sites(rng, people, sexes)
+    chroms = ["1", "2", "22", "X", "Y"]
+
+    text = vcf_text(sites, chroms, people).encode()
+    write(root + "/joined.vcf", text.decode())
+    bgzf(root + "/joined_bgz.vcf.gz", text)
+    with gzip.GzipFile(root + "/joined_gz.vcf.gz", "wb", mtime=0) as out:
+        out.write(text)
+    bgzf(root + "/joined.bcf", bcf_bytes(sites, chroms, people))
+    write(root + "/sex.txt", "#IID\tSEX\n" + "".join("%s\t%d\n" % pair for pair in zip(people, sexes)))
+
+    rows = split(sites)
+    write_bed(root + "/split", rows, people, sexes)
+    write(root + "/split.vcf", vcf_text(rows, chroms, people))
+    shuffled = rows[:]
+    rng.shuffle(shuffled)
+    write_bed(root + "/shuffled", shuffled, people, sexes)
+    os.mkdir(root + "/beds")
+    os.mkdir(root + "/vcfs")
+    for c in chroms:
+        write_bed("%s/beds/chr%s" % (root, c), [r for r in rows if r.chrom == c], people, sexes)
+        bgzf("%s/vcfs/chr%s.vcf.gz" % (root, c),
+             vcf_text([s for s in sites if s.chrom == c], [c], people).encode())
+
+    noise = random.Random(1)
+
+    def dosage(site, i):
+        if site.calls[i] is None:
+            return None
+        return "%.3f" % min(2.0, max(0.0, sum(site.calls[i]) + noise.choice([0, 0, -0.07, 0.049, 0.131])))
+
+    biallelic = [s for s in sites if len(s.alleles) == 2 and s.chrom not in "XY"]
+    write(root + "/dosage.vcf", vcf_text(biallelic, chroms[:3], people, dosage))
+    small_scores(root, rng, sites)
+
+    # One consumer genotype file, with the reference it needs.
+    snps = [s for s in biallelic if len(s.alleles[0]) == len(s.alleles[1]) == 1]
+    write(root + "/consumer.txt", "# rsid\tchromosome\tposition\tgenotype\n" + "".join(
+        "rs%d\t%s\t%d\t%s\n" % (i, s.chrom, s.pos,
+                                "--" if s.calls[2] is None else "".join(s.alleles[a] for a in s.calls[2]))
+        for i, s in enumerate(snps)))
+    with open(root + "/reference.fa", "wb") as out:
+        for c in chroms:
+            contig = bytearray(b"ACGT" * (6100000 // 4))
+            for s in sites:
+                if s.chrom == c:
+                    contig[s.pos - 1:s.pos - 1 + len(s.alleles[0])] = s.alleles[0].encode()
+            out.write(b">" + c.encode() + b"\n")
+            out.write(b"".join(contig[i:i + 60] + b"\n" for i in range(0, len(contig), 60)))
+
+    write(root + "/half.txt", "".join(p + "\n" for i, p in enumerate(people) if i // POPULATIONS % 2))
+    write(root + "/sites.txt", "".join("%s\t%d\n" % (s.chrom, s.pos) for s in biallelic[::2]))
+    write(root + "/blocks.bed", "1\t0\t1000000\ta\n1\t1000000\t3500000\tb\n22\t500000\t3000000\tc\n")
+    calibration(root, rng, 1200)
+
+
+def calibration(root, rng, n):
+    def person():
+        pcs = [rng.gauss(0, 1), rng.gauss(0, 1)]
+        return rng.gauss(0, 1), rng.randint(0, 1), pcs
+
+    def row(*values):
+        return "\t".join(v if isinstance(v, str) else "%.6g" % v for v in values) + "\n"
+
+    binary, continuous, test = [], [], []
+    survival, survival_test = [], []
+    for i in range(n):
+        score, sex, pcs = person()
+        index = -0.5 + 0.2 * sex + 0.3 * pcs[0] + (0.5 + 0.15 * pcs[1]) * score
+        binary.append(row(float(rng.gauss(0, 1) < index), score, sex, *pcs))
+        continuous.append(row(index + rng.gauss(0, 1), score, sex, *pcs))
+        test.append(row("T%04d" % i, score, sex, *pcs))
+        entry = rng.uniform(40, 60)
+        failure = entry + rng.expovariate(0.03 * 2.718281828 ** (0.4 * index))
+        other, censored = entry + rng.expovariate(0.01), entry + rng.uniform(5, 25)
+        leave = min(failure, other, censored)
+        survival.append(row("T%04d" % i, entry, leave, float(leave == failure), float(leave == other), score, sex, *pcs))
+        survival_test.append(row("T%04d" % i, entry, entry + 10, score, sex, *pcs))
+    write(root + "/binary.tsv", "phenotype\tscore\tsex\tPC1\tPC2\n" + "".join(binary))
+    write(root + "/continuous.tsv", "phenotype\tscore\tsex\tPC1\tPC2\n" + "".join(continuous))
+    write(root + "/predict.tsv", "sample_id\tscore\tsex\tPC1\tPC2\n" + "".join(test))
+    write(root + "/survival.tsv",
+          "sample_id\tage_entry\tage_exit\tevent_target\tevent_competing\tpgs\tsex\tPC1\tPC2\n" + "".join(survival))
+    write(root + "/survival_predict.tsv",
+          "sample_id\tage_entry\tage_exit\tpgs\tsex\tPC1\tPC2\n" + "".join(survival_test))
+
+
+# ---------------------------------------------------------------- large
+
+def bernoulli(rng, n, p):
+    """n independent bits, each 1 with probability p to eight binary digits."""
+    level, bits = int(round(p * 256)), 0
+    for _ in range(8):
+        draw = rng.getrandbits(n)
+        bits = bits | draw if level & 1 else bits & draw
+        level >>= 1
+    return bits
+
+
+SPREAD = [bytes(sum((b >> shift + i & 1) << 2 * i for i in range(4)) for b in range(256)) for shift in (0, 4)]
+
+
+def interleave(low, high, n):
+    out = 0
+    for shift, plane in enumerate((low, high)):
+        plane = plane.to_bytes((n + 7) // 8, "little")
+        wide = bytearray(2 * len(plane))
+        wide[0::2], wide[1::2] = plane.translate(SPREAD[0]), plane.translate(SPREAD[1])
+        out |= int.from_bytes(wide, "little") << shift
+    return out.to_bytes(2 * ((n + 7) // 8), "little")[:(n + 3) // 4]
+
+
+def large(root, n=50000, autosomal=40000):
+    rng = random.Random(7)
+    each = n // POPULATIONS
+    everyone = (1 << n) - 1
+    male = int("01" * (n // 2), 2)
+    rows, tested = [], []
+    with open(root + "/cohort.bed", "wb") as bed, open(root + "/cohort.bim", "w") as bim:
+        bed.write(b"\x6c\x1b\x01")
+        plan = [(str(c), autosomal // 22 + (c <= autosomal % 22), 100000000 // c) for c in range(1, 23)]
+        for chrom, count, end in plan + [("X", 2000, 150000000), ("Y", 500, 26000000)]:
+            for pos in sorted(rng.sample(range(2800000, 2800000 + end), count)):
+                ref = rng.choice(BASES)
+                alt = rng.choice([b for b in BASES if b != ref])
+                base = rng.random() ** 2 * 0.5 + 0.004
+                first = second = 0
+                for k in range(POPULATIONS):
+                    p = min(0.99, max(0.0, base + rng.gauss(0, 0.15) * (base * (1 - base)) ** 0.5))
+                    first |= bernoulli(rng, each, p) << k * each
+                    second |= bernoulli(rng, each, p) << k * each
+                missing = bernoulli(rng, n, rng.choice([0, 0.004, 0.01, 0.03]))
+                if chrom in "XY":
+                    second = second & ~male | first & male
+                if chrom == "Y":
+                    missing |= ~male & everyone
+                low = (~(first | second) & everyone) | missing
+                high = ~(first & second) & everyone & ~missing
+                bed.write(interleave(low, high, n))
+                bim.write("%s\t%s:%d\t0\t%d\t%s\t%s\n" % (chrom, chrom, pos, pos, alt, ref))
+                if chrom not in "XY":
+                    rows.append(("%s:%d" % (chrom, pos),) + ((alt, ref) if rng.random() < 0.5 else (ref, alt)))
+    write(root + "/cohort.fam", "".join("P%05d P%05d 0 0 %d -9\n" % (i, i, 1 if male >> i & 1 else 2) for i in range(n)))
+    write(root + "/tenth.txt", "".join("P%05d\n" % i for i in range(0, n, 10)))
+
+    def weights(k, chosen):
+        return [["%.6g" % rng.gauss(0, 0.01) for _ in range(k)] for _ in chosen]
+
+    native_scores(root + "/one.tsv", rows, ["ONE"], weights(1, rows))
+    native_scores(root + "/sparse.tsv", rows[::80], ["SPARSE"], weights(1, rows[::80]))
+    native_scores(root + "/hundred.tsv", rows, ["H%d" % i for i in range(100)], weights(100, rows))
+
+    # One person's imputed genome, and a genome-wide score for it.
+    calls = ["0/0:0.02"] * 6 + ["0/1:1.01", "0/1:0.97", "1/1:1.99", "./.:."]
+    lines, rows = [vcf_header([str(c) for c in range(1, 23)], ["ME"], ["GT", "DS"])], []
+    for c in range(1, 23):
+        for pos in range(10000, 10000 + 100 * (500000 // 22), 100):
+            ref = rng.choice(BASES)
+            alt = rng.choice([b for b in BASES if b != ref])
+            lines.append("%d\t%d\t%d:%d\t%s\t%s\t.\tPASS\t.\tGT:DS\t%s\n" % (c, pos, c, pos, ref, alt, rng.choice(calls)))
+            if rng.random() < 0.4:
+                rows.append(("%d:%d" % (c, pos), alt, ref) if rng.random() < 0.5 else ("%d:%d" % (c, pos), ref, alt))
+    bgzf(root + "/person.vcf.gz", "".join(lines).encode())
+    native_scores(root + "/genome.tsv", rows, ["GENOME"], weights(1, rows))
+
+
+if __name__ == "__main__":
+    {"small": small, "large": large}[sys.argv[1]](sys.argv[2])

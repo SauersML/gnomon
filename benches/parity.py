@@ -1,0 +1,751 @@
+#!/usr/bin/env python3
+"""Build an old and a new gnomon, run both on the same synthetic data, and compare them.
+
+    python3 benches/parity.py                      everything: 26da4ccd against this checkout
+    python3 benches/parity.py --size small         correctness only, a few minutes
+    python3 benches/parity.py --only 'score.*bcf'  some cases
+    python3 benches/parity.py --new REV_OR_BINARY --old REV_OR_BINARY
+    python3 benches/parity.py --list               the cases
+
+It reports differences in results, wall time, CPU time and peak memory, and checks scores against
+plink2. The exit code is 1 if the new program fails where the old one worked, gives another result,
+or disagrees with plink2, unless the case is named in INTENDED below.
+
+When you change the command line or an output file, change COMMANDS["new"] or OUTPUTS["new"] in the
+same commit. When you fix a bug and a result changes, add the case to INTENDED with the reason.
+Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux when it is not on PATH.
+"""
+import argparse
+import array
+import glob
+import gzip
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+OLD = "26da4ccdc175ed3bea725bac6f853bd155aa4392"
+
+# ------------------------------------------------------------------ what each program is told
+
+COMMANDS = {"old": {
+    "score": "score {score} {geno} --build 38 --out out",
+    "fit": "fit {geno} --build 38",
+    "project": "project {geno} --build 38",
+    "terms": "terms --sex {geno} --build 38 --out out",
+    "all": "all {score} {geno} --build 38 --out out",
+    "train": "train {table} --num-pcs 2",
+    "infer": "infer {table} --model model.json",
+}}
+COMMANDS["new"] = dict(COMMANDS["old"])
+
+# Where each command leaves its results, relative to its working directory. {stem} is the genotype
+# path without its format's extension.
+OUTPUTS = {"old": {
+    "score": {"scores": "out.sscore"},
+    "fit": {"pcs": "{stem}.hwe_scores.bin", "variance": "{stem}.hwe_summary.tsv"},
+    "project": {"pcs": "{stem}.projection_scores.bin"},
+    "terms": {"sex": "out.sex.tsv"},
+    "all": {"scores": "out.sscore", "pcs": "out.projection_scores.bin", "sex": "out.sex.tsv"},
+    "infer": {"predictions": "predictions.tsv"},
+    "train": {},
+}}
+OUTPUTS["new"] = {k: dict(v) for k, v in OUTPUTS["old"].items()}
+
+# case name pattern -> why the new result is meant to differ from the old one.
+INTENDED = {
+}
+
+# Largest difference allowed, relative to the largest magnitude in the column.
+TOLERANCE = {"scores": 1e-10, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
+             "predictions": 1e-4}
+PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
+DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
+
+# ------------------------------------------------------------------ the cases
+
+
+class Case(object):
+    def __init__(self, name, size, steps, extra=None, plink2=None, tolerance=None):
+        self.name, self.size, self.steps = name, size, steps  # steps: (command, values, flags); the last is timed
+        self.extra = extra or {}      # further outputs: kind -> path
+        self.plink2 = plink2          # (genotype flags, score file, further flags, tolerance or None)
+        self.tolerance = tolerance or {}
+
+
+def cases():
+    out = []
+
+    def add(*args, **kwargs):
+        out.append(Case(*args, **kwargs))
+
+    def score(geno, table, flags=""):
+        return [("score", {"geno": geno, "score": table}, flags)]
+
+    formats = ["split.bed", "joined.pgen", "joined.vcf", "joined_bgz.vcf.gz", "joined_gz.vcf.gz", "joined.bcf",
+               "split.vcf", "shuffled.bed", "beds"]
+    joined = "--pfile joined"
+    for geno in formats:
+        for table in ["clean.tsv", "wide.tsv"]:
+            add("score/%s/%s" % (geno, table[:-4]), "small", score(geno, table),
+                plink2=(joined, table, "", PLINK2_TOLERANCE))
+        add("score/%s/catalog" % geno, "small", score(geno, "catalog", "--unmatched-report unmatched.tsv"),
+            extra={"unmatched": "unmatched.tsv"})
+        add("score/%s/catalog-keep-sums" % geno, "small",
+            score(geno, "catalog", "--keep half.txt --emit-components"))
+        add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")])
+    add("score/dosage.vcf/clean", "small", score("dosage.vcf", "clean.tsv"),
+        plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE))
+    add("score/consumer.txt/clean", "small", score("consumer.txt", "clean.tsv", "--reference reference.fa"))
+    add("score/split.bed/keep", "small", score("split.bed", "clean.tsv", "--keep half.txt"),
+        plink2=(joined, "clean.tsv", "--keep half.txt", PLINK2_TOLERANCE))
+    for blocks in ["chrom", "blocks.bed"]:
+        add("score/split.bed/blocks-" + blocks, "small", score("split.bed", "catalog", "--blocks " + blocks),
+            extra={"blocks": "out.sscore.blocks.tsv"})
+
+    fit = lambda geno, flags="": ("fit", {"geno": geno}, "--components 4 " + flags)
+    for geno in ["split.bed", "joined.pgen", "joined.vcf", "joined_bgz.vcf.gz", "joined.bcf", "vcfs"]:
+        add("fit/%s" % geno, "small", [fit(geno)])
+        add("project/%s" % geno, "small", [fit(geno, "--keep half.txt"), ("project", {"geno": geno}, "")])
+        add("all/%s" % geno, "small",
+            [fit(geno, "--keep half.txt"), ("all", {"geno": geno, "score": "clean.tsv"}, "")])
+    for name, flags in [("screens", "--maf 0.05 --geno 0.05 --mind 0.2"), ("list", "--list sites.txt"),
+                        ("ld", "--ld"), ("ld-sites", "--ld --sites_window 21"), ("markers", "--markers 2000"),
+                        ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp_window 100000")]:
+        add("fit/split.bed/" + name, "small", [fit("split.bed", flags)])
+        if "--ld" in flags:
+            add("project/split.bed/" + name, "small", [fit("split.bed", flags), ("project", {"geno": "split.bed"}, "")])
+
+    for name, predict in [("binary", "predict"), ("continuous", "predict"), ("survival", "survival_predict")]:
+        train = ("train", {"table": name + ".tsv"}, "")
+        add("train/" + name, "small", [train])
+        add("infer/" + name, "small", [train, ("infer", {"table": predict + ".tsv"}, "")])
+
+    for geno, flag in [("cohort.bed", "--bfile cohort"), ("cohort.pgen", "--pfile cohort")]:
+        for table in ["one", "sparse", "hundred"]:
+            add("score/%s/%s" % (geno, table), "large", score(geno, table + ".tsv"),
+                plink2=(flag, table + ".tsv", "", PLINK2_TOLERANCE))
+        add("score/%s/keep-tenth" % geno, "large", score(geno, "one.tsv", "--keep tenth.txt"),
+            plink2=(flag, "one.tsv", "--keep tenth.txt", PLINK2_TOLERANCE))
+        add("fit/%s" % geno, "large", [fit(geno)])
+        add("project/%s" % geno, "large", [fit(geno, "--keep tenth.txt"), ("project", {"geno": geno}, "")])
+        add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")])
+    add("fit/cohort.bed/ld", "large", [fit("cohort.bed", "--ld")])
+    for geno, flag in [("tenth.vcf.gz", "--vcf tenth.vcf.gz"), ("tenth.bcf", "--bcf tenth.bcf")]:
+        for table in ["one", "hundred"]:
+            add("score/%s/%s" % (geno, table), "large", score(geno, table + ".tsv"),
+                plink2=(flag, table + ".tsv", "", PLINK2_TOLERANCE))
+        add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")])
+    add("fit/tenth.vcf.gz", "large", [fit("tenth.vcf.gz")])
+    add("score/person.vcf.gz/genome", "large", score("person.vcf.gz", "genome.tsv"),
+        plink2=("--vcf person.vcf.gz dosage=DS", "genome.tsv", "", DOSAGE_TOLERANCE))
+    return out
+
+
+# ------------------------------------------------------------------ building
+
+def sh(command, **kwargs):
+    print("+ " + " ".join(command), flush=True)
+    subprocess.check_call(command, **kwargs)
+
+
+def git(*args):
+    return subprocess.check_output(("git", "-C", ROOT) + args, universal_newlines=True).strip()
+
+
+def cache_dir():
+    base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
+    path = os.path.join(base, "gnomon-parity")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def build_environment():
+    """The bundled OpenSSL configures itself with perl's IPC::Cmd, which minimal hosts leave out."""
+    env = dict(os.environ)
+    if platform.system() == "Linux" and subprocess.call(["perl", "-MIPC::Cmd", "-e", "1"],
+                                                        stderr=subprocess.DEVNULL):
+        if os.path.exists("/usr/include/openssl/ssl.h"):
+            env["OPENSSL_NO_VENDOR"] = "1"
+        else:
+            shim = os.path.join(cache_dir(), "perl")
+            os.makedirs(os.path.join(shim, "IPC"), exist_ok=True)
+            with open(os.path.join(shim, "IPC", "Cmd.pm"), "w") as out:
+                out.write("package IPC::Cmd;\nsub can_run { my $c = shift; for (split /:/, $ENV{PATH}) "
+                          "{ return \"$_/$c\" if -x \"$_/$c\" } return }\n1;\n")
+            env["PERL5LIB"] = shim
+    return env
+
+
+def cpu_key():
+    """The build uses this machine's own instructions, so a cached binary is only for its CPU model."""
+    model = platform.processor() or platform.machine()
+    if os.path.exists("/proc/cpuinfo"):
+        with open("/proc/cpuinfo") as info:
+            model = next((l.split(":", 1)[1].strip() for l in info if l.startswith("model name")), model)
+    return hashlib.sha256(model.encode()).hexdigest()[:8]
+
+
+def cargo_build(source, profile, target):
+    command = ["cargo", "build", "--bin", "gnomon", "--profile", profile]
+    sh(command, cwd=source, env=build_environment())
+    shutil.copy2(os.path.join(os.environ.get("CARGO_TARGET_DIR") or os.path.join(source, "target"),
+                              profile, "gnomon"), target)
+
+
+def binary(label, spec, profile, work):
+    """A binary from a path, a revision, or `.` for this checkout with its uncommitted changes."""
+    if os.path.isfile(spec):
+        return os.path.abspath(spec)
+    target = os.path.join(work, label + "-gnomon")
+    if spec == ".":
+        cargo_build(ROOT, profile, target)
+        return target
+    try:
+        sha = git("rev-parse", "--verify", spec + "^{commit}")
+    except subprocess.CalledProcessError:
+        sh(["git", "-C", ROOT, "fetch", "--depth", "1", "origin", spec])
+        sha = git("rev-parse", "FETCH_HEAD")
+    stored = os.path.join(cache_dir(), "%s-%s-%s" % (sha, profile, cpu_key()), "gnomon")
+    if not os.path.exists(stored):
+        source = os.path.join(work, label + "-source")
+        sh(["git", "-C", ROOT, "worktree", "add", "--force", "--detach", source, sha])
+        try:
+            cargo_build(source, profile, target)
+        finally:
+            sh(["git", "-C", ROOT, "worktree", "remove", "--force", source])
+        os.makedirs(os.path.dirname(stored), exist_ok=True)
+        shutil.copy2(target, stored + ".%d" % os.getpid())
+        os.rename(stored + ".%d" % os.getpid(), stored)
+    print("%s: %s" % (label, stored))
+    return stored
+
+
+PLINK2_URL = "https://s3.amazonaws.com/plink2-assets/alpha7/plink2_linux_avx2_20260818.zip"
+PLINK2_SHA256 = "08c552f0a1a8f87bd4674580d188540e934b7fefaaa7d42ed9b1b31a7a0f167e"
+
+
+def find_plink2(given):
+    if given == "none":
+        return None
+    found = given or shutil.which("plink2")
+    if found:
+        return os.path.abspath(found)
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        return None
+    path = os.path.join(cache_dir(), "plink2-" + PLINK2_SHA256[:12])
+    if not os.path.exists(path):
+        archive = path + ".zip"
+        sh(["curl", "-fsSL", "-o", archive, PLINK2_URL])
+        with open(archive, "rb") as data:
+            if hashlib.sha256(data.read()).hexdigest() != PLINK2_SHA256:
+                sys.exit("the plink2 download does not match its recorded checksum")
+        with zipfile.ZipFile(archive) as z, open(path + ".part", "wb") as out:
+            out.write(z.read("plink2"))
+        os.chmod(path + ".part", 0o755)
+        os.rename(path + ".part", path)
+    return path
+
+
+# ------------------------------------------------------------------ running
+
+# A tiny parent, so that ru_maxrss is the program's and not inherited from this script's own heap.
+MEASURE = """
+import json, os, sys, time
+start = time.time()
+pid = os.fork()
+if pid == 0:
+    try: os.execv(sys.argv[2], sys.argv[2:])
+    finally: os._exit(127)
+_, status, use = os.wait4(pid, 0)
+unit = 1048576.0 if sys.platform == "darwin" else 1024.0
+code = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+json.dump({"code": code, "wall": time.time() - start, "cpu": use.ru_utime + use.ru_stime,
+           "mb": use.ru_maxrss / unit}, open(sys.argv[1], "w"))
+"""
+
+
+def run(command, cwd, threads, timeout):
+    env = dict(os.environ, RAYON_NUM_THREADS=str(threads), OMP_NUM_THREADS=str(threads), NO_COLOR="1")
+    # An empty home: no model or reference left by an earlier run can be found in it.
+    env.update(HOME=cwd, XDG_CACHE_HOME=os.path.join(cwd, ".cache"))
+    note, log = os.path.join(cwd, ".measure.json"), os.path.join(cwd, ".log")
+    with open(log, "wb") as out:
+        process = subprocess.Popen([sys.executable, "-S", "-c", MEASURE, note] + command, cwd=cwd, env=env,
+                                   stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+        try:
+            process.wait(timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            return {"code": "timeout", "wall": float(timeout), "cpu": 0.0, "mb": 0.0, "log": "over %d s" % timeout}
+    with open(note) as result:
+        result = json.load(result)
+    with open(log, errors="replace") as text:
+        lines = [l.strip() for l in text.read().replace("\r", "\n").splitlines() if l.strip()]
+    errors = [l for l in lines if re.search(r"error|panicked|not |refus", l, re.I)] or lines
+    result["log"] = " | ".join(errors[-3:])[-600:]
+    return result
+
+
+def link_tree(source, target):
+    """Hard links, so a program that writes beside its input writes in its own directory."""
+    os.makedirs(target, exist_ok=True)
+    for name in os.listdir(source):
+        a, b = os.path.join(source, name), os.path.join(target, name)
+        if os.path.isdir(a):
+            link_tree(a, b)
+        else:
+            os.link(a, b)
+
+
+def drop_cache(root):
+    for base, _, names in os.walk(root):
+        for name in names:
+            handle = os.open(os.path.join(base, name), os.O_RDONLY)
+            os.fdatasync(handle)
+            os.posix_fadvise(handle, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.close(handle)
+
+
+def stem(geno):
+    return re.sub(r"\.(bed|pgen|bcf|vcf(\.b?gz)?)$", "", geno)
+
+
+def argv(which, step):
+    command, values, flags = step
+    return (COMMANDS[which][command].format(**values) + " " + flags).split()
+
+
+def expected_outputs(which, case):
+    command, values, _ = case.steps[-1]
+    found = {k: v.format(stem=stem(values.get("geno", ""))) for k, v in OUTPUTS[which][command].items()}
+    found.update(case.extra)
+    return found
+
+
+# ------------------------------------------------------------------ comparing
+
+def as_text(path):
+    """An output as lines of text: a PC matrix becomes a table with one row per person."""
+    if not path.endswith(".bin"):
+        with (gzip.open(path, "rt") if path.endswith(".gz") else open(path)) as lines:
+            for line in lines:
+                yield line.rstrip("\n")
+        return
+    with open(path, "rb") as data:
+        if data.read(8) != b"GNPRJ001":
+            raise ValueError("%s is not a PC matrix" % path)
+        data.seek(0)
+        blob = data.read()
+    # magic, version, rows, columns, element kind; then column-major doubles, then ids.
+    rows, columns = matrix_shape(blob)
+    values = array.array("d")
+    values.frombytes(blob[32:32 + 8 * rows * columns])
+    ids = row_ids(blob[32 + 8 * rows * columns:], rows)
+    yield "\t".join(["#IID"] + ["PC%d" % (i + 1) for i in range(columns)])
+    for r in range(rows):
+        yield "\t".join([ids[r]] + [repr(values[r + rows * c]) for c in range(columns)])
+
+
+def matrix_shape(blob):
+    return struct.unpack("<IQQI", blob[8:32])[1:3]
+
+
+def row_ids(section, rows):
+    offsets = struct.unpack("<%dQ" % (rows + 1), section[32:32 + 8 * (rows + 1)])
+    text = section[32 + 8 * (rows + 1):]
+    return [text[a:b].decode() for a, b in zip(offsets, offsets[1:])]
+
+
+def number(text):
+    try:
+        value = float(text)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def is_exact(name):
+    name = name.lstrip("#")
+    return name in ("FID", "IID", "sample_id", "Sex") or name.endswith(("_CT", "_Valid", "_Het")) or "MISSING" in name
+
+
+def compare(kind, old, new, tolerance):
+    """(largest relative difference, None), or (difference, what is wrong). old and new are line iterators."""
+    old, new = iter(old), iter(new)
+    if kind == "variance":  # one metric a line; the solver's own diagnostics may change, the variances may not
+        def turn(lines):
+            pairs = [l.split("\t") for l in lines if re.match("n_|total_|explained_", l)]
+            return iter(["\t".join(["#fit"] + [p[0] for p in pairs]), "\t".join(["fit"] + [p[1] for p in pairs])])
+        old, new = turn(old), turn(new)
+    first_a = first_b = None
+    while True:  # metadata lines, then the header: the last line that starts with '#', or else the first line
+        a, b = next(old, None), next(new, None)
+        if a is None or b is None or not a.startswith("#") or not b.startswith("#"):
+            break
+        if a != b:
+            return 1.0, "header: %.80s | %.80s" % (a, b)
+        first_a, first_b = a, b
+    if first_a is None:
+        if a != b:
+            return 1.0, "header: %.80s | %.80s" % (a, b)
+        first_a, a, b = a, next(old, None), next(new, None)
+    names = (first_a or "").split("\t")
+    size, minus, plus = [0.0] * len(names), [0.0] * len(names), [0.0] * len(names)
+    row = 0
+    while a is not None or b is not None:
+        row += 1
+        if a is None or b is None:
+            return 1.0, "%s has more rows, from row %d: %.80s" % ("new" if a is None else "old", row, b if a is None else a)
+        if a != b:
+            x, y = a.split("\t"), b.split("\t")
+            if len(x) != len(y):
+                return 1.0, "row %d: %.80s | %.80s" % (row, a, b)
+        else:
+            x = y = a.split("\t")
+        for i, (u, v) in enumerate(zip(x, y)):
+            exact = i < len(names) and is_exact(names[i])
+            p, q = (None, None) if exact else (number(u), number(v))
+            if p is None or q is None:
+                if u != v:
+                    return 1.0, "row %d (%s), %s: %s | %s" % (row, x[0], names[i] if i < len(names) else i, u, v)
+            elif i < len(size):
+                size[i] = max(size[i], abs(p))
+                minus[i] = max(minus[i], abs(p - q))
+                plus[i] = max(plus[i], abs(p + q))
+        a, b = next(old, None), next(new, None)
+    if row == 0:
+        return 1.0, "no rows"
+    gap = [min(m, p) if kind == "pcs" else m for m, p in zip(minus, plus)]
+    relative = [g / s if s else (1.0 if g else 0.0) for g, s in zip(gap, size)]
+    worst = max(range(len(names)), key=lambda i: relative[i])
+    if relative[worst] > tolerance:
+        return relative[worst], "%s differs by %.2g of its largest value" % (names[worst], relative[worst])
+    return relative[worst], None
+
+
+def self_check():
+    """The comparison must reject what it exists to catch, or a pass means nothing."""
+    table = ["#N\tx", "#IID\tA_AVG\tA_MISSING_PCT", "p\t0.5\t1.5", "q\t-0.25\t0.0"]
+    pcs = ["#IID\tPC1", "p\t1.0", "q\t-2.0"]
+    good = [("scores", table, table), ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t2.0"])]
+    bad = [("scores", table, table[:2] + ["p\t0.500000001\t1.5", table[3]]),
+           ("scores", table, table[:2] + ["p\t0.5\t1.6", table[3]]), ("scores", table, table[:3]),
+           ("scores", table, ["#N\ty"] + table[1:]), ("scores", table, [table[0], table[1], table[3], table[2]]),
+           ("scores", table, table[:2] + ["p\tNaN\t1.5", table[3]]), ("scores", table[:2], table[:2]),
+           ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t-2.0"])]
+    for kind, a, b in good:
+        assert compare(kind, a, b, TOLERANCE[kind])[1] is None, (kind, a, b)
+    for kind, a, b in bad:
+        assert compare(kind, a, b, TOLERANCE[kind])[1], (kind, a, b)
+
+
+def compare_plink2(sscore, plink, tolerance):
+    """gnomon's average is the sum over the called sites divided by their number; plink2's count is of alleles."""
+    ours, theirs = {}, {}
+    lines = [l.split("\t") for l in as_text(sscore) if not l.startswith("##")]
+    head = max(i for i, l in enumerate(lines) if l[0].startswith("#"))
+    names = [n[:-4] for n in lines[head] if n.endswith("_AVG")]
+    for row in lines[head + 1:]:
+        record = dict(zip(lines[head], row))
+        ours[record["#IID"]] = [float(record[n + "_AVG"]) for n in names]
+    lines = [l.split("\t") for l in as_text(plink)]
+    for row in lines[1:]:
+        record = dict(zip(lines[0], row))
+        called = int(record["ALLELE_CT"]) / 2.0
+        theirs[record.get("#IID") or record["IID"]] = [float(record[n + "_SUM"]) / called for n in names]
+    if set(ours) != set(theirs):
+        return 1.0, "other people than plink2: %d against %d" % (len(ours), len(theirs))
+    worst, where = 0.0, ""
+    for i, name in enumerate(names):
+        size = max(abs(v[i]) for v in theirs.values()) or 1.0
+        for person, values in theirs.items():
+            gap = abs(values[i] - ours[person][i]) / size
+            if gap > worst:
+                worst, where = gap, "%s of %s: gnomon %r, plink2 %r" % (name, person, ours[person][i], values[i])
+    return worst, where if worst > tolerance else None
+
+
+# ------------------------------------------------------------------ the whole comparison
+
+class Session(object):
+    def __init__(self, options, work):
+        self.options, self.work = options, work
+        self.data = {}
+        self.plink2 = find_plink2(options.plink2)
+        self.plink2_runs = {}
+        self.bases = {}
+
+    def data_for(self, size):
+        if size not in self.data:
+            root = os.path.join(self.work, "data-" + size)
+            if not os.path.exists(root + ".done"):
+                os.makedirs(root)
+                start = time.time()
+                sh([sys.executable, os.path.join(HERE, "parity_data.py"), size, root])
+                self.convert(size, root)
+                for base, _, names in os.walk(root):
+                    for name in names:
+                        os.chmod(os.path.join(base, name), 0o444)
+                print("data: %s in %.0f s" % (root, time.time() - start))
+                open(root + ".done", "w").close()
+            self.data[size] = root
+        return self.data[size]
+
+    def convert(self, size, root):
+        """Only plink2 can write a PGEN; without it those cases are reported as not run."""
+        if self.plink2 is None:
+            return
+        steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --make-pgen --out joined"],
+                 "large": ["--bfile cohort --make-pgen --out cohort",
+                           "--bfile cohort --keep tenth.txt --export vcf bgz --out tenth",
+                           "--bfile cohort --keep tenth.txt --export bcf --out tenth"]}[size]
+        for step in steps:
+            with open(os.path.join(root, "plink2.log"), "a") as log:
+                sh([self.plink2] + step.split() + ["--threads", str(self.options.threads)], cwd=root, stdout=log)
+
+    def measure(self, which, program, case, repeat):
+        """Run a case once in a new directory. The steps before the last run once per program."""
+        key = (which, case.size, json.dumps(case.steps[:-1]))
+        data = self.data_for(case.size)
+        if len(case.steps) > 1 and key not in self.bases:
+            base = os.path.join(self.work, "setup-%d" % len(self.bases))
+            link_tree(data, base)
+            for step in case.steps[:-1]:
+                result = run([program] + argv(which, step), base, self.options.threads, self.options.timeout)
+                if result["code"] != 0:
+                    break
+            self.bases[key] = (base, result)
+        base, setup = self.bases.get(key, (data, {"code": 0}))
+        if setup["code"] != 0:
+            return dict(setup, log="in the %s before it: %s" % (case.steps[0][0], setup["log"])), None
+        cwd = os.path.join(self.work, "run-%s-%s-%d" % (which, re.sub(r"\W+", "_", case.name), repeat))
+        link_tree(base, cwd)
+        for name in (".log", ".measure.json"):
+            if os.path.exists(os.path.join(cwd, name)):
+                os.unlink(os.path.join(cwd, name))
+        if self.options.cold:
+            drop_cache(cwd)
+        return run([program] + argv(which, case.steps[-1]), cwd, self.options.threads, self.options.timeout), cwd
+
+    def run_plink2(self, case):
+        genotypes, table, flags, tolerance = case.plink2
+        key = (case.size, genotypes, table, flags)
+        if key not in self.plink2_runs:
+            cwd = os.path.join(self.work, "plink2-%d" % len(self.plink2_runs))
+            link_tree(self.data_for(case.size), cwd)
+            with open(os.path.join(cwd, table)) as lines:
+                columns = len(next(lines).split("\t"))
+            command = "%s --score %s 1 2 header-read no-mean-imputation cols=+scoresums --score-col-nums 4-%d %s " \
+                      "--threads %d --out plink" % (genotypes, table, columns, flags, self.options.threads)
+            result = run([self.plink2] + command.split(), cwd, self.options.threads, self.options.timeout)
+            self.plink2_runs[key] = (result, os.path.join(cwd, "plink.sscore"))
+        return self.plink2_runs[key]
+
+
+def median(values):
+    values = sorted(values)
+    return values[len(values) // 2] if len(values) % 2 else sum(values[len(values) // 2 - 1:len(values) // 2 + 1]) / 2
+
+
+def one_case(session, case, programs, golden, saved):
+    options, row = session.options, {"case": case.name, "size": case.size}
+    genotype = case.steps[-1][1].get("geno", "")
+    data = session.data_for(case.size)
+    if genotype and not os.path.exists(os.path.join(data, genotype)):
+        return dict(row, status="NOT RUN", detail="no plink2 to write " + genotype)
+    results, places = {}, {}
+    repeats = options.repeat if case.size == "large" else 1
+    labels = [w for w in ("old", "new") if w in programs]
+    for r in range(repeats):
+        for which in labels if r % 2 == 0 else labels[::-1]:  # alternate the order, so drift hits both
+            result, cwd = session.measure(which, programs[which], case, r)
+            results.setdefault(which, []).append(result)
+            if r == 0:
+                places[which] = cwd
+            elif cwd:
+                shutil.rmtree(cwd)
+            if result["code"] != 0:
+                break
+    for which, runs in results.items():
+        row[which] = {"code": runs[-1]["code"], "wall": median([x["wall"] for x in runs]),
+                      "cpu": median([x["cpu"] for x in runs]), "mb": max(x["mb"] for x in runs),
+                      "walls": [round(x["wall"], 3) for x in runs], "log": runs[-1]["log"] if runs[-1]["code"] else ""}
+
+    def texts(which):
+        """kind -> function giving the lines of that output."""
+        if which == "old" and golden is not None:
+            entry = golden["cases"].get(case.name)
+            if entry is None:
+                return None
+            return {k: (lambda s=golden["texts"][v]: s.split("\n")) for k, v in entry.items()}
+        if which not in row or row[which]["code"] != 0:
+            return None
+        paths = {k: os.path.join(places[which], v) for k, v in expected_outputs(which, case).items()}
+        gone = [v for v in paths.values() if not os.path.exists(v)]
+        if gone:
+            row[which].update(code="no output", log="did not write " + ", ".join(map(os.path.basename, gone)))
+            return None
+        return {k: (lambda p=v: as_text(p)) for k, v in paths.items()}
+
+    old, new = texts("old"), texts("new")
+    if saved is not None and old is not None:
+        entry = saved["cases"].setdefault(case.name, {})
+        for kind, lines in old.items():
+            text = "\n".join(lines())
+            digest = hashlib.sha256(text.encode()).hexdigest()[:16]
+            saved["texts"][digest] = text
+            entry[kind] = digest
+    if new is None:
+        both = old is None
+        row.update(status="BOTH FAIL" if both else "NEW FAILS",
+                   detail="new: " + row.get("new", {}).get("log", "") if "new" in row else "")
+    elif old is None:
+        row.update(status="OLD FAILS", detail="old: " + (row["old"]["log"] if "old" in row else "no stored result"))
+    else:
+        worst, problems, identical = 0.0, [], True
+        for kind in sorted(old):
+            if kind not in new:
+                problems.append(kind + " is no longer written")
+                continue
+            gap, wrong = compare(kind, old[kind](), new[kind](), case.tolerance.get(kind, TOLERANCE[kind]))
+            worst = max(worst, gap)
+            if wrong:
+                problems.append("%s: %s" % (kind, wrong))
+        row.update(status="DIFFERENT" if problems else "same", detail="; ".join(problems), gap=worst)
+    if case.plink2 and session.plink2 and new is not None:
+        result, path = session.run_plink2(case)
+        row["plink2"] = {k: result[k] for k in ("code", "wall", "cpu", "mb")}
+        if result["code"] != 0:
+            row["plink2"]["problem"] = "plink2 failed: " + result["log"]
+        else:
+            for which in labels:
+                if row[which]["code"] == 0:
+                    gap, wrong = compare_plink2(os.path.join(places[which], "out.sscore"), path, case.plink2[3])
+                    row["plink2"][which] = {"gap": gap, "wrong": wrong}
+            if row["plink2"].get("new", {}).get("wrong"):
+                row["plink2"]["problem"] = "new is not plink2's: " + row["plink2"]["new"]["wrong"]
+    for place in places.values():
+        if place and not options.keep:
+            shutil.rmtree(place)
+    reason = next((why for pattern, why in INTENDED.items() if re.search(pattern, case.name)), None)
+    row["intended"] = reason
+    row["failed"] = bool(row.get("plink2", {}).get("problem")) or (
+        row["status"] in ("NEW FAILS", "DIFFERENT") and reason is None)
+    return row
+
+
+def report(rows, header):
+    lines = ["", header, ""]
+    for size in ("small", "large"):
+        chosen = [r for r in rows if r["size"] == size]
+        if not chosen:
+            continue
+        lines += ["## " + size, "", "| case | result | largest gap | against plink2 | old s | new s | old/new | "
+                  "plink2 s | old CPU s | new CPU s | old MB | new MB | plink2 MB |",
+                  "|---|---|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|"]
+        for r in chosen:
+            show = lambda who, what, form: form % r[who][what] if who in r and r[who].get("code") == 0 else "-"
+            plink = r.get("plink2", {})
+            ratio = "%.2f" % (r["old"]["wall"] / r["new"]["wall"]) if show("old", "wall", "%s") != "-" \
+                and show("new", "wall", "%s") != "-" else "-"
+            lines.append("| " + " | ".join([
+                r["case"], r["status"] + (" (intended)" if r.get("intended") else ""),
+                "%.1e" % r["gap"] if "gap" in r else "-", "%.1e" % plink["new"]["gap"] if "new" in plink else "-",
+                show("old", "wall", "%.2f"), show("new", "wall", "%.2f"), ratio, show("plink2", "wall", "%.2f"),
+                show("old", "cpu", "%.1f"), show("new", "cpu", "%.1f"), show("old", "mb", "%.0f"),
+                show("new", "mb", "%.0f"), show("plink2", "mb", "%.0f")]) + " |")
+        lines.append("")
+    notes = []
+    for r in rows:
+        plink = r.get("plink2", {})
+        for text in [r.get("detail"), plink.get("problem"), r.get("intended") and "intended: " + r["intended"],
+                     plink.get("old", {}).get("wrong") and "old is not plink2's: " + plink["old"]["wrong"]]:
+            if text:
+                notes.append("- %s%s: %s" % ("**FAILED** " if r["failed"] else "", r["case"], text))
+    counts = {}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    lines += notes + ["", "%d cases: %s. %d failed." % (
+        len(rows), ", ".join("%d %s" % (v, k) for k, v in sorted(counts.items())), sum(r["failed"] for r in rows))]
+    return "\n".join(lines)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--old", default=OLD, help="revision or binary (default: %(default).8s)")
+    parser.add_argument("--new", default=".", help="revision or binary (default: this checkout)")
+    parser.add_argument("--size", choices=["small", "large", "all"], default="all")
+    parser.add_argument("--only", default="", help="regular expression over case names")
+    parser.add_argument("--repeat", type=int, default=3, help="runs of each large case (default 3; the median is reported)")
+    parser.add_argument("--cold", action="store_true", help="drop the inputs from the page cache before each run (Linux)")
+    parser.add_argument("--threads", type=int, default=len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
+                        else os.cpu_count())
+    parser.add_argument("--timeout", type=int, default=900, help="seconds for one run (default 900)")
+    parser.add_argument("--profile", default="release")
+    parser.add_argument("--plink2", help="path, or none")
+    parser.add_argument("--work", help="working directory (default: a new one under $TMPDIR, removed at the end)")
+    parser.add_argument("--keep", action="store_true", help="keep every run's directory")
+    parser.add_argument("--json", help="also write every measurement here")
+    parser.add_argument("--save", help="store the old program's small results in this file")
+    parser.add_argument("--stored", help="compare with the results in this file instead of running an old program")
+    parser.add_argument("--list", action="store_true")
+    options = parser.parse_args()
+    self_check()
+    chosen = [c for c in cases() if options.size in ("all", c.size) and re.search(options.only, c.name)]
+    if options.list:
+        print("\n".join("%-6s %s" % (c.size, c.name) for c in chosen))
+        return 0
+    if not chosen:
+        sys.exit("no case matches")
+    work = options.work and os.path.abspath(options.work) or tempfile.mkdtemp(prefix="gnomon-parity-")
+    os.makedirs(work, exist_ok=True)
+    golden = saved = None
+    if options.stored:
+        with gzip.open(options.stored, "rt") as stored:
+            golden = json.load(stored)
+    if options.save:
+        saved = {"commit": options.old, "cases": {}, "texts": {}}
+    try:
+        programs = {} if golden else {"old": binary("old", options.old, options.profile, work)}
+        programs["new"] = binary("new", options.new, options.profile, work)
+        session = Session(options, work)
+        rows = []
+        for case in chosen:
+            row = one_case(session, case, programs, golden, saved)
+            rows.append(row)
+            time_of = lambda who: "%.2f s" % row[who]["wall"] if who in row else "-"
+            print("%-10s %-45s old %s  new %s  %s" % (row["status"], case.name, time_of("old"), time_of("new"),
+                                                    (row.get("detail") or "")[:200]), flush=True)
+            if options.json:
+                with open(options.json, "w") as out:
+                    json.dump(rows, out, indent=1)
+        revision = lambda spec: spec if spec != "." else git("rev-parse", "--short", "HEAD") + " (this checkout)"
+        print(report(rows, "old %s, new %s, %d threads, %s" % (
+            "stored results of %.8s" % golden["commit"] if golden else revision(options.old), revision(options.new),
+            options.threads, platform.node())))
+        if saved:
+            with gzip.GzipFile(options.save, "wb", mtime=0) as out:
+                out.write(json.dumps(saved, sort_keys=True).encode())
+        return int(any(r["failed"] for r in rows))
+    finally:
+        if not options.work and not options.keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
