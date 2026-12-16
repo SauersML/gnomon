@@ -327,7 +327,9 @@ pub struct LdWeights {
 /// `ranges[i]` holds the **stream positions** whose markers variant `i` is
 /// weighted against: those within half the window on either side of it, inside
 /// its own run of records on one chromosome, so that no window pairs the tail of
-/// one chromosome with the head of the next.
+/// one chromosome with the head of the next. A run also ends where the positions
+/// start over, as they do from code 23 to 25 in a PLINK file, both of which are X.
+/// Disorder within one code never gets here: the readers refuse it.
 ///
 /// A range list cut from any other variant list weights the wrong markers while
 /// every index stays in bounds and every weight stays plausible. A MAF screen,
@@ -365,13 +367,7 @@ impl LdWindows {
         };
 
         let mut ranges = Vec::with_capacity(keys.len());
-        for run in keys.chunk_by(|a, b| a.chromosome == b.chromosome) {
-            if matches!(window, LdWindow::BasePairs(_)) && !run.is_sorted_by_key(|key| key.position)
-            {
-                return Err(HwePcaError::InvalidInput(
-                    "LD base-pair window requires nondecreasing positions within each chromosome run",
-                ));
-            }
+        for run in keys.chunk_by(|a, b| a.chromosome == b.chromosome && a.position <= b.position) {
             let first = ranges.len();
             let (mut start, mut end) = (0, 0);
             for (centre, key) in run.iter().enumerate() {
@@ -5384,15 +5380,21 @@ mod tests {
     }
 
     #[test]
-    fn bp_window_rejects_decreasing_positions_within_a_chromosome() {
-        let keys = vec![
-            VariantKey::new("1", 100),
-            VariantKey::new("1", 90),
-            VariantKey::new("2", 10),
-        ];
-        let err = LdWindows::new(&keys, &LdWindow::BasePairs(100), DEFAULT_LD_RIDGE)
-            .expect_err("a distance window over decreasing positions is undefined");
-        assert!(err.to_string().contains("nondecreasing positions"));
+    fn a_window_ends_where_positions_start_over() {
+        // PLINK writes the pseudoautosomal rows of X as 25, after all of 23.
+        for (body, pseudoautosomal) in [("23", "25"), ("X", "X")] {
+            let keys: Vec<VariantKey> = [100, 200, 300]
+                .map(|position| VariantKey::new(body, position))
+                .into_iter()
+                .chain([50, 150].map(|position| VariantKey::new(pseudoautosomal, position)))
+                .collect();
+            let ranges = |window| ld_windows(&keys, window).ranges.to_vec();
+            assert_eq!(
+                ranges(LdWindow::BasePairs(1_000)),
+                [0..3, 0..3, 0..3, 3..5, 3..5]
+            );
+            assert_eq!(ranges(LdWindow::Sites(3)), [0..2, 0..3, 1..3, 3..5, 3..5]);
+        }
     }
 
     #[test]

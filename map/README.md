@@ -109,9 +109,8 @@ Optional arguments:
   `--markers`, a PLINK or PGEN fit also keeps at most 100,000 evenly spaced
   markers. A streamed VCF/BCF cannot be thinned before it is read, so it keeps
   every variant it streams, or every `--list` variant it matches. Every window
-  is clipped to its chromosome; site-count windows
-  never borrow markers from the next chromosome. Base-pair windows additionally
-  require nondecreasing positions within each chromosome run. A marker that its
+  is clipped to its chromosome, and to the stretch of it over which positions
+  rise: a PLINK file has the pseudoautosomal part of X after the rest. A marker that its
   neighbours already cover more than once takes the smallest weight, 1e-6. The
   resulting weights are stored inside `hwe.json` so projections can apply the
   same normalization.
