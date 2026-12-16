@@ -5141,16 +5141,16 @@ mod tests {
         let data: Vec<f64> = vec![
             nan, nan, 0.0, 1.0, 2.0, 1.0, 0.0, 2.0, 1.0, 0.0, // variant 0
             2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 2.0, nan, nan, // variant 1
-            0.0, 1.0, 2.0, 2.0, nan, 0.0, 1.0, 1.0, 2.0, 0.0, // variant 2
-            1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, // variant 3
+            1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, // variant 2
+            0.0, 1.0, 2.0, 2.0, nan, 0.0, 1.0, 1.0, 2.0, 0.0, // variant 3
         ];
         assert_eq!(data.len(), N_SAMPLES * 4);
 
-        // A two-site window keeps every solved system 2×2 — trivially positive
-        // definite for any correlation, so the reference never has to guess at
-        // a factorization failure. The ring holds two variants and slides.
-        let windows: [&[usize]; 4] = [&[0], &[0, 1], &[1, 2], &[2, 3]];
-        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 2, &windows);
+        // Correlations over different sets of people need not form a positive
+        // definite system. In this order of the markers all four do, so the
+        // reference never has to guess at a factorization failure.
+        let windows: [&[usize]; 4] = [&[0, 1], &[0, 1, 2], &[1, 2, 3], &[2, 3]];
+        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 3, &windows);
     }
 
     #[test]
@@ -5169,8 +5169,8 @@ mod tests {
         ];
         assert_eq!(data.len(), N_SAMPLES * 3);
 
-        let windows: [&[usize]; 3] = [&[0], &[0, 1], &[1, 2]];
-        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 2, &windows);
+        let windows: [&[usize]; 3] = [&[0, 1], &[0, 1, 2], &[1, 2]];
+        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 3, &windows);
     }
 
     #[test]
