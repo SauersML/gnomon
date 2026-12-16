@@ -2450,7 +2450,7 @@ mod tests {
         assert_eq!(
             matched
                 .iter()
-                .map(|(text, _, _)| text.as_str())
+                .map(|(text, _)| text.as_str())
                 .collect::<Vec<_>>(),
             vec![rows[6]]
         );

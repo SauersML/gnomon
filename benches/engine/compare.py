@@ -68,7 +68,7 @@ def run(binary, score, genotypes, keep, out):
     wall = time.monotonic() - began
     text = open(out + ".log", errors="replace").read()
     if child.returncode != 0:
-        sys.exit(f"{command} exited {child.returncode}\n{text[-4000:]}")
+        raise RuntimeError(f"{command} exited {child.returncode}\n{text[-4000:]}")
     stages = {}
     for name, pattern in STAGES:
         found = re.search(pattern, text)
@@ -113,14 +113,22 @@ def main():
         reference = None
         for turn_kind, repeats in (("first", 1), ("again", args.repeats)) + ((("cold", 1),) if args.cold else ()):
             measured = {name: [] for name, _ in builds}
+            began = time.monotonic()
             for turn in range(repeats):
+                if turn and time.monotonic() - began > 90:
+                    break
                 for name, binary in builds:
                     folder = os.path.join(args.work, "out", case, name)
                     os.makedirs(folder, exist_ok=True)
                     out = os.path.join(folder, f"{turn_kind}{turn}")
                     if turn_kind == "cold":
                         forget(prefix + ".bed")
-                    measured[name].append(run(binary, score, prefix, keep, out))
+                    try:
+                        measured[name].append(run(binary, score, prefix, keep, out))
+                    except RuntimeError as failure:
+                        print(f"FAILED: {case} {turn_kind} {name}: {failure}", flush=True)
+                        different = True
+                        continue
                     if reference is None:
                         reference = os.path.join(args.work, "out", case, "reference")
                         os.rename(out + ".sscore", reference)
@@ -130,6 +138,8 @@ def main():
                             different = True
                         os.remove(out + ".sscore")
             for name, _ in builds:
+                if not measured[name]:
+                    continue
                 walls, cpus, peaks, stages = zip(*measured[name])
                 parts = " / ".join(
                     f"{statistics.median(s[stage] for s in stages):.3f}" if all(stage in s for s in stages) else "-"
