@@ -440,6 +440,13 @@ impl<'a> RecordAccumulator<'a> {
         self.totals.apply(self.rules_by_key);
     }
 
+    /// Gives back the queues of the batches applied so far.
+    fn release(&mut self) {
+        self.totals.unapplied = Vec::new();
+        self.totals.unapplied_runs = Vec::new();
+        self.totals.unapplied_weights = Vec::new();
+    }
+
     /// What the accumulator holds between batches besides [`RecordAccumulator::bytes`]: the
     /// records taken at a position not yet decided, the buffers of its queues, which keep their
     /// size once emptied, and with `--unmatched-report`, the alleles seen kept so far.

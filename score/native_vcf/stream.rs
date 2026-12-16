@@ -45,6 +45,8 @@ struct Buffers {
     text_capacity: usize,
     compressed: usize,
     compressed_capacity: usize,
+    /// The part of `compressed` that a gzip decoder holds, which it keeps.
+    decoder: usize,
 }
 
 /// The bytes a buffer that has touched `held` bytes of `capacity` holds once it holds `needed`:
@@ -65,7 +67,8 @@ fn buffer_bytes(held: usize, capacity: usize, needed: usize) -> usize {
 /// of their shares counts as held while the next is sized and decoded. A batch is read at a size
 /// whose records fit even were every one of them as short as a record carrying its samples can
 /// be, and as needy as a record at the neediest position, or when that is not one block, at one
-/// block.
+/// block, from buffers that gave back what larger batches grew them to: what a run is refused for
+/// is what it needs there, not what it read before.
 struct MemoryCharge {
     budget: MemoryBudget,
     sums: usize,
@@ -203,10 +206,11 @@ impl MemoryCharge {
             }
             return Ok(low);
         }
+        // From released buffers: the leftover, once more should its buffer move, and the block.
         let one = self
             .fixed(held)
-            .saturating_add(buffer_bytes(buffers.text, buffers.text_capacity, leftover.saturating_add(BGZF_MAX_DATA_LEN)))
-            .saturating_add(buffer_bytes(buffers.compressed, buffers.compressed_capacity, self.compressed(1)))
+            .saturating_add(leftover.saturating_mul(2).saturating_add(BGZF_MAX_DATA_LEN))
+            .saturating_add(self.compressed(1).max(buffers.decoder))
             .saturating_add(self.parts.saturating_mul(super::part_need()).saturating_add(self.least_need));
         if one <= self.budget.max_ram_bytes() {
             return Ok(1);
@@ -300,6 +304,7 @@ pub(super) fn score_source(
     }
     .warned(input_path);
     bytes.consume(header_len);
+    stream.release(&mut bytes);
     let (layout, format_name) = match format {
         VariantFormat::Vcf => (Layout::Vcf, "VCF"),
         VariantFormat::Bcf => (Layout::Bcf(&header), "BCF"),
@@ -338,6 +343,7 @@ pub(super) fn score_source(
         text_capacity: 0,
         compressed: 0,
         compressed_capacity: 0,
+        decoder: 0,
     };
     eprintln!(
         "> Native plan: {} budget, {} for the sums, {} already resident, up to {} to decode a record, {} for a full batch of {batch_blocks} blocks.",
@@ -409,7 +415,11 @@ pub(super) fn score_source(
         };
         batch = match next {
             Ok(next) => next,
-            Err(_) => next_batch(&mut reading, &plan, accumulator.held_bytes())?,
+            Err(_) => {
+                accumulator.release();
+                reading.stream.release(&mut reading.bytes);
+                next_batch(&mut reading, &plan, accumulator.held_bytes())?
+            }
         };
     }
 }
@@ -478,6 +488,9 @@ fn next_batch(
             plan.batch_blocks,
             *carried,
         )?;
+        if blocks <= 1 {
+            stream.release(bytes);
+        }
         if blocks > 0 {
             match stream.fill(bytes, blocks) {
                 Ok(more) => *at_end = !more,
@@ -884,6 +897,14 @@ impl Bytes {
         self.buf.reserve((self.len + extra).saturating_sub(self.buf.len()));
     }
 
+    /// Gives back what the buffer holds past the filled bytes and untouched room for `extra` more.
+    fn release(&mut self, extra: usize) {
+        let kept = self.len + extra;
+        self.buf.truncate(self.len);
+        self.buf.shrink_to(if self.buf.capacity() < kept { self.len } else { kept });
+        self.buf.reserve_exact(extra);
+    }
+
     fn commit(&mut self, amt: usize) {
         self.len += amt;
     }
@@ -949,7 +970,17 @@ impl InflatedStream {
             text_capacity: text.buf.capacity(),
             compressed: self.compressed.buf.len().saturating_add(self.fallback),
             compressed_capacity: self.compressed.buf.capacity(),
+            decoder: self.fallback,
         }
+    }
+
+    /// Gives back what `text` and this stream's buffers hold besides the bytes still to be used
+    /// and room for one block of text.
+    fn release(&mut self, text: &mut Bytes) {
+        self.compressed.consume(std::mem::take(&mut self.start));
+        self.compressed.release(0);
+        self.frames = Vec::new();
+        text.release(BGZF_MAX_DATA_LEN);
     }
 
     /// Appends at most `blocks` BGZF blocks of inflated bytes to `out`, or as many
@@ -1107,7 +1138,7 @@ fn read_text(reader: &mut dyn Read, out: &mut Bytes, len: usize) -> io::Result<b
 mod tests {
     use super::super::tests::cohort_files;
     use super::super::*;
-    use super::{BoxError, Bytes, InflatedStream, Layout, for_each_line, score_source};
+    use super::{BoxError, Bytes, InflatedStream, Layout, for_each_line, format_bytes, score_source};
     use flate2::Crc;
     use std::io::Write as _;
 
@@ -1134,6 +1165,7 @@ mod tests {
         text_capacity: 0,
         compressed: 0,
         compressed_capacity: 0,
+        decoder: 0,
     };
 
     /// The charge is the stated sum of its terms (#2396). A batch takes the most blocks whose
@@ -1172,7 +1204,7 @@ mod tests {
         assert_eq!(charge(three).blocks(leftover, EMPTY, 500, 64, false).expect("three fit"), 3);
         assert_eq!(charge(three + 1).blocks(leftover, EMPTY, 500, 64, false).expect("three fit"), 3);
         assert_eq!(charge(three).blocks(leftover, EMPTY, 500, 2, false).expect("the limit"), 2);
-        let one = fixed(500) + leftover + 65_536 + compressed(1) + parts * part_need() + least;
+        let one = fixed(500) + 2 * leftover + 65_536 + compressed(1) + parts * part_need() + least;
         assert!(one < required(leftover + 65_536, 1, 500), "one record needs less than the plan");
         assert_eq!(charge(one).blocks(leftover, EMPTY, 500, 64, false).expect("one block"), 1);
         assert_eq!(charge(one - 1).blocks(leftover, EMPTY, 500, 64, true).expect("carried"), 0);
@@ -1188,6 +1220,10 @@ mod tests {
             charge(usize::MAX).required(100_000, 2, grown, 500),
             required(100_000, 2, 500) + 70_000
         );
+        // What one block needs is the same from buffers that larger batches grew.
+        let refused = charge(one - 1).blocks(leftover, grown, 500, 64, false).expect_err("not one block fits");
+        assert!(refused.to_string().contains(&format!("needs {}", format_bytes(one))), "{refused}");
+        assert_eq!(charge(one).blocks(leftover, grown, 500, 64, false).expect("one block"), 1);
 
         let floor = fixed(0) + shortest + 65_536 + compressed(1) + part_need() + least;
         assert!(charge(floor).check_floor(EMPTY).is_ok());
@@ -1199,6 +1235,7 @@ mod tests {
             text_capacity: 262_144,
             compressed: 3 << 20,
             compressed_capacity: 4 << 20,
+            decoder: 0,
         };
         assert_eq!(
             charge(10 << 30).decode_allowance(read, 500),
@@ -1377,10 +1414,11 @@ mod tests {
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
-            // The buffer moved from is counted until the move is done.
-            count(size as isize);
+            // A buffer that grows is counted until its move is done; one that shrinks stays in place.
+            let (before, after) = (layout.size() as isize, size as isize);
+            count(if after > before { after } else { after - before });
             let moved = unsafe { std::alloc::System.realloc(ptr, layout, size) };
-            count(-(layout.size() as isize));
+            count(if after > before { -before } else { 0 });
             moved
         }
 
@@ -1392,6 +1430,16 @@ mod tests {
 
     #[global_allocator]
     static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+    /// The sizes `message` states as [`format_bytes`] writes them, in bytes.
+    fn sizes_in(message: &str) -> Vec<f64> {
+        let words: Vec<&str> = message.split_whitespace().collect();
+        let size = |pair: &[&str]| {
+            let unit = ["B", "KiB", "MiB", "GiB"].iter().position(|unit| *unit == pair[1])?;
+            Some(pair[0].trim_start_matches('(').parse::<f64>().ok()? * 1024f64.powi(unit as i32))
+        };
+        words.windows(2).filter_map(size).collect()
+    }
 
     /// Scores `path` with the rules of the scores `names` within a budget of `budget` bytes, read
     /// while this process holds nothing it counts, and gives what the run added to the heap at most.
@@ -1425,7 +1473,8 @@ mod tests {
     /// some repeated, whose sites build columns for a REF-effect row and a repeated ALT, the same
     /// reporting the rows it does not score (--unmatched-report), and 500 scores at every
     /// position; each as plain VCF, BGZF VCF and BCF. For each, the least budget that runs
-    /// it is found: one byte less refuses by name, and at it and above it the run scores what an
+    /// it is found: one byte less refuses by name and states that budget as the need, to the two
+    /// decimals of a MiB it is written with (#2409), and at it and above it the run scores what an
     /// unbounded run scores, adding no more to the heap than its budget. A budget too small for
     /// the sums refuses before allocating anything, and a record no budget below its own need
     /// decodes is refused by its position.
@@ -1573,12 +1622,18 @@ mod tests {
                 let (below, _) = run(high - 1);
                 let below = below.expect_err("one byte below the least budget");
                 let message = below.to_string();
-                assert!(
-                    ["Scoring requires at least", "A record longer than", "Scoring 1:", "Scoring a record of"]
-                        .iter()
-                        .any(|refusal| message.starts_with(refusal)),
-                    "{name} {path:?}: {message}"
-                );
+                let sizes = sizes_in(&message);
+                let stated = if message.starts_with("Scoring 1:") {
+                    // The record's need, against what the budget leaves it.
+                    (high - 1) as f64 + sizes[0] - sizes[1]
+                } else {
+                    assert!(
+                        ["Scoring requires at least", "A record longer than"].iter().any(|refusal| message.starts_with(refusal)),
+                        "{name} {path:?}: {message}"
+                    );
+                    sizes[0]
+                };
+                assert!((stated - high as f64).abs() <= 0.02 * f64::from(1 << 20), "{name} {path:?} runs within {high}: {message}");
                 let mut report = Vec::new();
                 for budget in [high, high + high / 2, 3 * high] {
                     let (bounded, added) = run(budget);
