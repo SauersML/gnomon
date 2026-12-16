@@ -2638,17 +2638,15 @@ fn difflist_pairs(
 /// for a WGS chr1 with 8.45M variants.
 const OFFSET_STRIDE: usize = 64;
 
-/// Offset of the first fixed-width record body, past the header and the
-/// optional provisional-REF bitarray.
-fn fixhard_body_offset(hdr: &PgenHeader) -> Result<u64, PipelineError> {
-    let ref_flag_mode = (hdr.fmt_byte >> 6) & 0x03;
-    let mut base = 12u64 + 1; // 11-byte header + format byte
-    if ref_flag_mode == 3 {
-        base = base
-            .checked_add((hdr.m_variants as u64).div_ceil(8))
-            .ok_or_else(|| ioerr("Header overflow"))?;
-    }
-    Ok(base)
+/// Where the records of a fixed-width file start: past the header and, where its control byte
+/// asks for them, a bit for each variant.
+fn fixhard_body_offset(hdr: &PgenHeader) -> u64 {
+    let bits = if hdr.fmt_byte >> 6 == 3 {
+        u64::from(hdr.m_variants).div_ceil(8)
+    } else {
+        0
+    };
+    12 + bits
 }
 
 /// Precomputes the absolute file offset of every `OFFSET_STRIDE`-th record.
@@ -2666,7 +2664,7 @@ fn build_stride_offsets(hdr: &PgenHeader, n_samples: usize) -> Result<Vec<u64>, 
 
     match hdr.mode {
         PgenMode::FixHard => {
-            let base = fixhard_body_offset(hdr)?;
+            let base = fixhard_body_offset(hdr);
             let rec_len = n_samples.div_ceil(4) as u64;
             Ok((0..entries)
                 .map(|k| base + (k * OFFSET_STRIDE) as u64 * rec_len)
@@ -2738,7 +2736,9 @@ impl PgenDecoder {
         match hdr.mode {
             PgenMode::Bed => return Err(ioerr("Mode 0x01 passthrough handled elsewhere")),
             PgenMode::FixDosage | PgenMode::FixPhDosage => {
-                return Err(ioerr("Fixed-width dosage modes carry no hard-calls"));
+                return Err(ioerr(
+                    "The .pgen stores dosages in fixed-width records, which gnomon does not read; re-encode it with `plink2 --pgen ... --make-pgen`",
+                ));
             }
             _ => {}
         }
@@ -2755,6 +2755,17 @@ impl PgenDecoder {
                 "Sample count mismatch: .pgen {0} vs .psam {1}",
                 hdr.n_samples, n_samples_from_psam
             )));
+        }
+
+        if hdr.mode == PgenMode::FixHard {
+            let record = n_samples_from_psam.div_ceil(4) as u64;
+            let expected = fixhard_body_offset(&hdr) + in_variants as u64 * record;
+            if src.len() != expected {
+                return Err(PipelineError::Io(format!(
+                    "The .pgen holds {} bytes, not the {expected} of {in_variants} variants and {n_samples_from_psam} people: it is truncated or damaged",
+                    src.len()
+                )));
+            }
         }
 
         let stride_offsets = build_stride_offsets(&hdr, n_samples_from_psam)?;
@@ -2796,7 +2807,7 @@ impl PgenDecoder {
         match self.hdr.mode {
             PgenMode::FixHard => {
                 let rec_len = self.n.div_ceil(4);
-                let base = fixhard_body_offset(&self.hdr)?;
+                let base = fixhard_body_offset(&self.hdr);
                 Ok((base + (idx as u64) * (rec_len as u64), rec_len, 0))
             }
             PgenMode::Var | PgenMode::VarIgnorable => {
@@ -5807,60 +5818,36 @@ mod tests {
         assert_eq!(cursor, record.len());
     }
 
+    /// The records of a fixed-width file follow its 12-byte header, or the bit for each variant
+    /// that the control byte may put between them.
     #[test]
-    fn fixed_width_offsets_include_header_components() {
-        let n_samples = 10usize;
-        let m_variants = 10u32;
-        let rec_len = (n_samples + 3) / 4;
-
-        let hdr_plain = PgenHeader {
-            mode: PgenMode::FixHard,
-            m_variants,
-            n_samples: n_samples as u32,
-            fmt_byte: 0,
-            block_offsets: vec![],
-            rec_types: vec![],
-            rec_lens: vec![],
+    fn fixed_width_records_follow_the_header() {
+        let open = |file: Vec<u8>| -> Result<PgenDecoder, PipelineError> {
+            let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(file));
+            let hdr = PgenHeader::parse(&*src)?;
+            PgenDecoder::new(src, hdr, 8, 3, vec![1; 3])
         };
-        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(vec![]));
-        let decoder_plain = PgenDecoder::new(
-            Arc::clone(&src),
-            hdr_plain,
-            n_samples,
-            m_variants as usize,
-            vec![0; m_variants as usize],
-        )
-        .unwrap();
-        let (off0, len0, ty0) = decoder_plain.record_offset_len(0).unwrap();
-        assert_eq!(off0, 12 + 1);
-        assert_eq!(len0, rec_len);
-        assert_eq!(ty0, 0);
-        let (off1, _, _) = decoder_plain.record_offset_len(1).unwrap();
-        assert_eq!(off1, 12 + 1 + rec_len as u64);
-
-        let hdr_ref = PgenHeader {
-            mode: PgenMode::FixHard,
-            m_variants,
-            n_samples: n_samples as u32,
-            fmt_byte: 0b1100_0000,
-            block_offsets: vec![],
-            rec_types: vec![],
-            rec_lens: vec![],
-        };
-        let decoder_ref = PgenDecoder::new(
-            src,
-            hdr_ref,
-            n_samples,
-            m_variants as usize,
-            vec![0; m_variants as usize],
-        )
-        .unwrap();
-        let (off0_ref, len_ref, _) = decoder_ref.record_offset_len(0).unwrap();
-        let expected_base = 12 + 1 + ((m_variants as u64 + 7) / 8);
-        assert_eq!(off0_ref, expected_base);
-        assert_eq!(len_ref, rec_len);
-        let (off2_ref, _, _) = decoder_ref.record_offset_len(2).unwrap();
-        assert_eq!(off2_ref, expected_base + (rec_len as u64) * 2);
+        let records = [0xaau8, 0x00, 0x00, 0x00, 0x00, 0x01];
+        for (control, bits) in [(0x40u8, vec![]), (0xc0, vec![0b101u8])] {
+            let header = [0x6c, 0x1b, 0x02, 3, 0, 0, 0, 8, 0, 0, 0, control];
+            let file = [&header[..], &bits[..], &records[..]].concat();
+            let mut decoder = open(file.clone()).unwrap();
+            for (record, expected) in [
+                (0, [2, 2, 2, 2, 0, 0, 0, 0]),
+                (1, [0; 8]),
+                (2, [0, 0, 0, 0, 1, 0, 0, 0]),
+            ] {
+                let mut calls = [0u8; 8];
+                decoder
+                    .decode_variant_hardcalls(record, 1, &mut calls, None)
+                    .unwrap();
+                assert_eq!(calls, expected, "control byte {control:#x}, record {record}");
+            }
+            for damaged in [file[..file.len() - 1].to_vec(), [&file[..], &[0]].concat()] {
+                let error = open(damaged).err().expect("a file of another length");
+                assert!(error.to_string().contains("bytes, not the"), "{error}");
+            }
+        }
     }
 
     #[test]
