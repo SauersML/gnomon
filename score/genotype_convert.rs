@@ -433,8 +433,8 @@ const CACHE_PARAMS_FILE: &str = "conversion_params.txt";
 /// Fingerprint of what changes a conversion of the same input: the converter, the build, the sex,
 /// and the panel and reference, where one replaced under its old name is another one. Without a
 /// stated build the input's own is found and lifted to GRCh38; `GRCh38` takes the positions as they
-/// are. The converter leaves out a woman's Y records. The version is raised whenever the
-/// converter's output changes.
+/// are. The sex goes into the .fam, and when the converter lifts, it also leaves out a woman's Y
+/// records. The version is raised whenever the converter's output changes.
 fn cache_params_fingerprint(
     build: Option<&str>,
     panel: Option<&Path>,
