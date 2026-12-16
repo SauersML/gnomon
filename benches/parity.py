@@ -85,6 +85,7 @@ KNOWN = [
     ("score/joined.vcf/x", "a haploid call counts one copy in a VCF and two in a .bed"),
     ("score/insertions.bed", "it lists 2^40 readings of the site"),
     ("score/people(256|65536).pgen", "sample numbers are read in one byte less than plink2 writes"),
+    ("score/fixed.pgen", "every record is read one byte late, so people get each other's calls"),
 ]
 
 # Largest difference allowed, relative to the largest magnitude in the column. Zero means the same bytes.
@@ -154,6 +155,7 @@ def cases():
     for geno, size in [("people256.bed", "small"), ("people256.pgen", "small"), ("phased.vcf", "small"), ("phased.pgen", "small"),
                        ("people65536.bed", "large"), ("people65536.pgen", "large")]:
         add("score/" + geno, size, score(geno, stem(geno) + ".tsv"), truth=stem(geno) + ".expected")
+    add("score/fixed.pgen", "small", score("fixed.pgen", "people256.tsv"), truth="people256.expected")  # of fixed width
     for table in ["few", "clean"]:  # beside a .tbi, so only some of the file need be read
         add("score/indexed.vcf.gz/" + table, "small", score("indexed.vcf.gz", table + ".tsv"), truth=table + ".expected")
     add("score/insertions.bed", "small", score("insertions.bed", "insertions.tsv"), limits=(30, 8))
@@ -651,7 +653,8 @@ class Session(object):
         if self.plink2 is None:
             return
         steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --make-pgen --out joined",
-                           "--bfile people256 --make-pgen --out people256", "--vcf phased.vcf --make-pgen --out phased"],
+                           "--bfile people256 --make-pgen --out people256",
+                           "--bfile people256 --make-pgen format=2 --out fixed", "--vcf phased.vcf --make-pgen --out phased"],
                  "large": ["--bfile cohort --make-pgen --out cohort",
                            "--bfile cohort --keep tenth.txt --export vcf bgz --out tenth",
                            "--bfile cohort --keep tenth.txt --export bcf --out tenth",
