@@ -1051,7 +1051,7 @@ fn block_width(lanes: usize) -> usize {
 /// What one weight takes in a piece when planned, at most: its terms in a walk, whose vector may hold
 /// twice what it needs, or a place in the tables of `width` lanes.
 fn weight_cost(columns: &Columns, width: usize) -> usize {
-    let lanes = if columns.one_lane_per_score() { 1 } else { 2 };
+    let lanes = columns.most_limbs();
     let walked = 2 * lanes * size_of::<WalkTerm>() + 2 * size_of::<Walk>();
     let tabled = lanes * (size_of::<u32>() + 5 * width * size_of::<i64>());
     walked.max(tabled) + 2 * size_of::<Term>()
@@ -1509,7 +1509,7 @@ mod tests {
         for weight in weights {
             spans[weight.column as usize].add(weight.digits, weight.exponent);
         }
-        Columns::new(&spans, &vec![String::new(); scores as usize], unit).expect("columns")
+        Columns::new(&spans, unit)
     }
 
     /// Every division of the work, every kernel and every kept subset give each person what the
