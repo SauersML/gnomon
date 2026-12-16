@@ -78,7 +78,8 @@ For a binary model the table holds `probit_index` (the model's mean is
 `conditional_risk` (net risks: what the risk would be if the competing event could
 not occur), and `absolute_risk`, the probability that a person event-free at
 `age_entry` has the target event by `age_exit` when the competing event may come
-first. `absolute_risk` is `NA` from a model trained without competing events.
+first. `absolute_risk` is `NA` from a model without a fit of the competing event, and
+`infer` then says why.
 
 Required arguments:
 - `test_data`: path to a TSV file with `sample_id`, score and PC columns; a table

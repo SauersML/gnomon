@@ -964,8 +964,8 @@ fn train_survival_from_args(args: &TrainArgs) -> Result<(), Box<dyn std::error::
 
     println!("Training survival model...");
     let trained_model = train_survival_model(&bundle, &config)?;
-    if trained_model.competing.is_none() {
-        println!("The model has no fit of the competing event and will predict net risk only.");
+    if let Some(obstacle) = trained_model.absolute_risk_obstacle() {
+        eprintln!("Warning: this model predicts net risk only, not absolute risk: {obstacle}");
     }
     trained_model.save("model.json")?;
     println!("Model saved to: model.json");
@@ -1016,10 +1016,10 @@ fn infer(args: InferArgs) -> Result<(), Box<dyn std::error::Error>> {
                 data.sex.view(),
                 data.pcs.view(),
             )?;
-            if prediction.absolute_risk.is_none() {
-                println!(
-                    "absolute_risk is NA: this model has no fit of the competing event, which training \
-                     makes when event_competing marks one. The other risks are net of it."
+            if let Some(obstacle) = model.absolute_risk_obstacle() {
+                eprintln!(
+                    "Warning: absolute_risk is NA, and the other risks are net of the competing event: \
+                     {obstacle}"
                 );
             }
 
