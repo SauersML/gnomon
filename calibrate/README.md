@@ -34,7 +34,8 @@ c(x) = β₀ + γ_sex·sex + f(PC₁, …, PC_k) + g₁(covariate₁) + …
 `--covariates age,site` (`ModelConfig::covariates`) adds columns of the training
 table. The column decides the term: gam's default smooth `s(x)` for numbers, a
 linear effect for a 0/1 column, one effect per label for text. Numbers that are only
-codes, such as a site from 1 to 5, need a letter in front to be labels. Training prints
+codes, such as a site from 1 to 5, need a letter in front to be labels. A covariate's
+name may hold only letters, digits, `_` and `.`, and starts with a letter or `_`. Training prints
 how each covariate enters, and refuses a column that mixes numbers and text. The same terms enter
 the slope of a marginal-slope model, so the score's effect may depend on them too.
 

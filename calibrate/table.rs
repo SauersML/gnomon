@@ -32,7 +32,7 @@ const SAMPLE_ID_COLUMN: &str = "sample_id";
 const SURVIVAL_OUTCOMES: [&str; 4] =
     [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, EVENT_COLUMN, COMPETING_EVENT_COLUMN];
 /// Other spellings, in any case, of a column that would be missed: a table's weights are optional,
-/// so without this a misspelt column would give an unweighted fit.
+/// so without this a misspelt column would give an unweighted fit. `weight` may also be a body's.
 const MISSPELT: [(&str, &str); 4] = [
     ("pgs", SCORE_COLUMN),
     ("sample_weight", WEIGHT_COLUMN),
@@ -112,6 +112,7 @@ pub fn load_training_table(
 ) -> Result<TrainingTable, TableError> {
     let path = Path::new(path);
     let present = column_names(path)?;
+    check_spelling(&present, covariates, true)?;
     let mut names = vec![SCORE_COLUMN.to_string(), SEX_COLUMN.to_string()];
     names.extend(pc_columns(num_pcs));
     for name in covariates {
@@ -119,10 +120,16 @@ pub fn load_training_table(
             .iter()
             .chain(&SURVIVAL_OUTCOMES)
             .any(|role| role == name);
-        if has_a_role || names.contains(name) || name.contains('`') {
-            return Err(TableError::Refused(format!(
-                "'{name}' cannot be a covariate: it is already in the model, or holds a backtick"
-            )));
+        // gam's formulas read no other name.
+        let is_plain = name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+        if has_a_role || names.contains(name) || !is_plain {
+            let reason = if is_plain {
+                "it is already in the model"
+            } else {
+                "its name may hold only letters, digits, '_' and '.', and no digit or '.' at the start"
+            };
+            return Err(TableError::Refused(format!("'{name}' cannot be a covariate: {reason}")));
         }
         names.push(name.clone());
     }
@@ -183,6 +190,7 @@ pub fn load_training_table(
 pub fn load_prediction_table(path: &str, model: &TrainedModel) -> Result<PredictionTable, TableError> {
     let path = Path::new(path);
     let present = column_names(path)?;
+    check_spelling(&present, &model.config.covariates, false)?;
     let mut schema = model.saved.data_schema.clone().ok_or_else(|| {
         TableError::Refused("the model does not name its predictors; train it again".to_string())
     })?;
@@ -206,10 +214,14 @@ pub fn load_prediction_table(path: &str, model: &TrainedModel) -> Result<Predict
         warn_of_plink_missing(name, values);
     }
     // Predictions are joined back to people by identifier, and a row number is none.
-    let index = present.iter().position(|column| column == SAMPLE_ID_COLUMN).ok_or_else(|| {
-        TableError::Refused("the table has no column 'sample_id'".to_string())
-    })?;
+    let mut named = (0..present.len()).filter(|&index| present[index] == SAMPLE_ID_COLUMN);
+    let (Some(index), None) = (named.next(), named.next()) else {
+        return Err(TableError::Refused("the table needs one column 'sample_id'".to_string()));
+    };
     let sample_ids = column_text(path, index)?;
+    if sample_ids.len() != data.values.nrows() {
+        return Err(TableError::Refused("the table changed while it was read".to_string()));
+    }
     refuse_row(sample_ids.len(), |row| sample_ids[row].is_empty(), "'sample_id' is empty")?;
     Ok(PredictionTable { sample_ids, data })
 }
@@ -240,7 +252,7 @@ fn open(path: &Path) -> Result<Opened, TableError> {
     }
 }
 
-/// The cells of the table's column `index`, exactly as written; a null is empty.
+/// The identifiers in the table's column `index`, exactly as written; a missing one is empty.
 fn column_text(path: &Path, index: usize) -> Result<Vec<String>, TableError> {
     match open(path)? {
         Opened::Delimited(reader) => reader
@@ -263,8 +275,18 @@ fn column_text(path: &Path, index: usize) -> Result<Vec<String>, TableError> {
                     None | Some((_, Field::Null)) => String::new(),
                     Some((_, Field::Str(text))) => text.trim().to_string(),
                     // A column of whole numbers with a gap in it is often stored as floats.
+                    Some((_, Field::Double(number))) if number.is_nan() => String::new(),
                     Some((_, Field::Double(number))) => number.to_string(),
-                    Some((_, other)) => other.to_string(),
+                    Some((_, whole @ (Field::Byte(_) | Field::Short(_) | Field::Int(_) | Field::Long(_)))) => {
+                        whole.to_string()
+                    }
+                    Some((_, whole @ (Field::UByte(_) | Field::UShort(_) | Field::UInt(_) | Field::ULong(_)))) => {
+                        whole.to_string()
+                    }
+                    Some((name, _)) => {
+                        let reason = format!("'{name}' must hold text or whole numbers");
+                        return Err(TableError::Refused(reason));
+                    }
                 })
             })
             .collect()
@@ -273,7 +295,7 @@ fn column_text(path: &Path, index: usize) -> Result<Vec<String>, TableError> {
 }
 
 fn column_names(path: &Path) -> Result<Vec<String>, TableError> {
-    let names: Vec<String> = match open(path)? {
+    Ok(match open(path)? {
         Opened::Delimited(mut reader) => {
             let header = reader.headers().map_err(|error| unreadable(path, error))?;
             header.iter().map(|name| name.trim().to_string()).collect()
@@ -282,14 +304,30 @@ fn column_names(path: &Path) -> Result<Vec<String>, TableError> {
             let root = reader.metadata().file_metadata().schema();
             root.get_fields().iter().map(|field| field.name().to_string()).collect()
         }
-    };
+    })
+}
+
+/// Refuses a table with a [`MISSPELT`] column, unless the user named it as a covariate. Prediction
+/// reads no weights, so it has none to miss.
+fn check_spelling(
+    present: &[String],
+    covariates: &[String],
+    training: bool,
+) -> Result<(), TableError> {
     for (other, name) in MISSPELT {
-        let found = names.iter().find(|column| column.eq_ignore_ascii_case(other));
-        if let Some(found) = found.filter(|_| !names.iter().any(|column| column == name)) {
-            return Err(TableError::Refused(format!("rename the column '{found}' to '{name}'")));
+        let is_weight = name == WEIGHT_COLUMN;
+        if present.iter().any(|column| column == name) || is_weight && !training {
+            continue;
+        }
+        let found = present
+            .iter()
+            .find(|column| column.eq_ignore_ascii_case(other) && !covariates.contains(column));
+        if let Some(found) = found {
+            let doubt = if is_weight { " if it weights the rows, and to another name if not" } else { "" };
+            return Err(TableError::Refused(format!("rename the column '{found}' to '{name}'{doubt}")));
         }
     }
-    Ok(names)
+    Ok(())
 }
 
 fn number(name: &str) -> SchemaColumn {
@@ -510,7 +548,7 @@ pub(super) mod tests {
         );
 
         let table = train_on(&binary(), false, 1, &[]).expect("a table");
-        assert_eq!(table.ignored, ["PC2", "age", "site", "smoker"]);
+        assert_eq!(table.ignored, ["PC2", "site", "age", "smoker"]);
         let weighted = with(binary(), "weights", cells(24, |row| row));
         let table = train_on(&weighted, false, 0, &[]).expect("a weighted table");
         assert_eq!(column(&table.data, "weights")[5], 5.0);
@@ -561,16 +599,37 @@ pub(super) mod tests {
         let age = cells(24, |row| if row == 6 { "unknown".to_string() } else { (40 + row).to_string() });
         let error = train_on(&with(binary(), "age", age), false, 0, &["age"]).expect_err("a stray cell");
         assert!(error.to_string().contains("row 7: 'age' holds text here and numbers"), "{error}");
-        for covariate in ["score", "PC1", "phenotype", "weights", "age_entry", "a`b"] {
+        for covariate in ["score", "PC1", "phenotype", "weights", "age_entry", "a b", "2nd", "a:b", ""] {
             let error = train_on(&binary(), false, 2, &[covariate]).expect_err(covariate).to_string();
             assert!(error.contains("cannot be a covariate"), "{error}");
         }
+        let body = with(binary(), "weight", cells(24, |row| 60 + row));
+        train_on(&body, false, 0, &["weight"]).expect("a body weight that the user named");
+        let error = train_on(&body, false, 0, &["age"]).expect_err("weight, unexplained").to_string();
+        assert!(error.contains("to 'weights' if it weights the rows, and to another"), "{error}");
+    }
+
+    /// A Parquet table of the one column `sample_id`.
+    fn parquet_ids<T: parquet::data_type::DataType>(column: &str, ids: &[T::T]) -> NamedTempFile {
+        let schema = format!("message table {{ required {column}; }}");
+        let schema = parquet::schema::parser::parse_message_type(&schema).expect("a schema");
+        let file = tempfile::Builder::new().suffix(".parquet").tempfile().expect("a file");
+        let output = file.reopen().expect("the file");
+        let mut writer =
+            parquet::file::writer::SerializedFileWriter::new(output, schema.into(), Default::default())
+                .expect("a writer");
+        let mut rows = writer.next_row_group().expect("a row group");
+        let mut column = rows.next_column().expect("a column").expect("the column");
+        column.typed::<T>().write_batch(ids, None, None).expect("the identifiers");
+        column.close().expect("close the column");
+        rows.close().expect("close the row group");
+        writer.close().expect("close the file");
+        file
     }
 
     #[test]
     fn identifiers_are_read_as_written() {
-        use parquet::data_type::Int64Type;
-        use parquet::file::writer::SerializedFileWriter;
+        use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, Int64Type};
 
         let ids = with(binary(), "sample_id", cells(24, |row| format!("0{row:03}")));
         let file = write_tsv(&ids);
@@ -580,21 +639,19 @@ pub(super) mod tests {
 
         // A float holds no odd number this large, so read as one the first two would be one person.
         let ids = [9_007_199_254_740_992, 9_007_199_254_740_993, 7];
-        let schema = "message table { required int64 sample_id; }";
-        let schema = parquet::schema::parser::parse_message_type(schema).expect("a schema");
-        let file = tempfile::Builder::new().suffix(".parquet").tempfile().expect("a file");
-        let output = file.reopen().expect("the file");
-        let mut writer =
-            SerializedFileWriter::new(output, schema.into(), Default::default()).expect("a writer");
-        let mut rows = writer.next_row_group().expect("a row group");
-        let mut column = rows.next_column().expect("a column").expect("the column");
-        column.typed::<Int64Type>().write_batch(&ids, None, None).expect("the identifiers");
-        column.close().expect("close the column");
-        rows.close().expect("close the row group");
-        writer.close().expect("close the file");
+        let file = parquet_ids::<Int64Type>("int64 sample_id", &ids);
         assert_eq!(column_names(file.path()).expect("the column"), ["sample_id"]);
-        let read = column_text(file.path(), 0).expect("identifiers");
-        assert_eq!(read, ids.map(|id| id.to_string()));
+        let read = |file: NamedTempFile| column_text(file.path(), 0);
+        assert_eq!(read(file).expect("identifiers"), ids.map(|id| id.to_string()));
+        let gap = parquet_ids::<DoubleType>("double sample_id", &[7.0, f64::NAN]);
+        assert_eq!(read(gap).expect("identifiers"), ["7", ""]);
+        let text = [ByteArray::from("007")];
+        let marked = parquet_ids::<ByteArrayType>("binary sample_id (UTF8)", &text);
+        assert_eq!(read(marked).expect("identifiers"), ["007"]);
+        let bytes = parquet_ids::<ByteArrayType>("binary sample_id", &text);
+        assert!(read(bytes).expect_err("bytes").to_string().contains("must hold text"));
+        let flags = parquet_ids::<BoolType>("boolean sample_id", &[true]);
+        assert!(read(flags).expect_err("flags").to_string().contains("must hold text"));
     }
 
     #[test]

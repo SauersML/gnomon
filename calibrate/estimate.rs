@@ -665,6 +665,8 @@ mod tests {
         let directory = tempfile::tempdir().expect("model directory");
         let model = saved_and_loaded(&model, &directory.path().join("model.json"));
         columns.reverse();
+        // Prediction reads no weights, so a body weight is no misspelt one.
+        columns.push(("weight", cells(n, |row| 60 + row)));
         let rows = to_predict(&model, &columns).expect("a prediction table");
         let predicted = model.predict(&rows).expect("predict the training rows").mean;
         let truth = column(&table.data, "phenotype");
@@ -678,6 +680,10 @@ mod tests {
         let without: Columns = columns.iter().filter(|column| column.0 != "age").cloned().collect();
         let error = to_predict(&model, &without).expect_err("no age").to_string();
         assert!(error.contains("age"), "{error}");
+        let mut twice = columns.clone();
+        twice.push(("sample_id", cells(n, |row| n - row)));
+        let error = to_predict(&model, &twice).expect_err("two identifiers").to_string();
+        assert!(error.contains("one column 'sample_id'"), "{error}");
         let mut moved = columns;
         moved[1].1[5] = "west".to_string();
         assert_eq!(moved[1].0, "site");

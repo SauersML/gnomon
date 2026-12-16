@@ -55,8 +55,8 @@ pub(crate) fn covariate_terms(covariates: &[SchemaColumn]) -> Vec<String> {
     covariates
         .iter()
         .map(|SchemaColumn { name, kind, .. }| match kind {
-            ColumnKindTag::Continuous => format!("s(`{name}`)"),
-            ColumnKindTag::Binary | ColumnKindTag::Categorical => format!("`{name}`"),
+            ColumnKindTag::Continuous => format!("s({name})"),
+            ColumnKindTag::Binary | ColumnKindTag::Categorical => name.clone(),
         })
         .collect()
 }
@@ -178,15 +178,15 @@ mod tests {
         assert_eq!(score_smooth(&SmoothConfig { num_centers: 10 }), "s(score, bs=duchon, centers=10)");
         assert!(!context_formula(&pcs, &[]).contains(SCORE_COLUMN));
         let kinds = [ColumnKindTag::Continuous, ColumnKindTag::Binary, ColumnKindTag::Categorical];
-        let covariates: Vec<SchemaColumn> = ["age at start", "smoker", "site"]
+        let covariates: Vec<SchemaColumn> = ["age.start", "smoker", "site"]
             .into_iter()
             .zip(kinds)
             .map(|(name, kind)| SchemaColumn { name: name.to_string(), kind, levels: Vec::new() })
             .collect();
         let terms = covariate_terms(&covariates);
         let none = PcSmoothConfig::for_pcs(0);
-        assert_eq!(context_formula(&none, &terms), "sex + s(`age at start`) + `smoker` + `site`");
-        assert_eq!(slope_formula(&none, &terms), "1 + s(`age at start`) + `smoker` + `site`");
+        assert_eq!(context_formula(&none, &terms), "sex + s(age.start) + smoker + site");
+        assert_eq!(slope_formula(&none, &terms), "1 + s(age.start) + smoker + site");
     }
 
     /// The Gaussian terms are gam's formula route's: the score's and the joint PC
