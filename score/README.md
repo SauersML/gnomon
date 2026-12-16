@@ -83,13 +83,15 @@ A row that names no variant is left out, and the run says how many were, why, an
 which lines: it has no position on chromosomes 1-22, X, Y or MT, or an allele is missing
 or N. A weight that is not a finite number stops the run.
 
-So does a PGS Catalog file with rows that are not additive weights of one variant, since a
-score without them is another score. For rows that weigh several variants together
-(`is_interaction`, `is_haplotype`, `is_diplotype`) or count only under a condition (a text in
-`inclusion_criteria`), `--leave-out-joint-rows` scores the others, and the `.sscore` header
-then has a line for each such score,
-`#LEFT_OUT SCORE ROWS SHARE_OF_ABSOLUTE_WEIGHT`. Dominant and recessive rows
-(`is_dominant`, `is_recessive`) are always refused.
+So does a PGS Catalog file with rows that weigh several variants together (`is_interaction`,
+`is_haplotype`, `is_diplotype`) or count only under a condition (a text in
+`inclusion_criteria`), since a score without them is another score. `--leave-out-joint-rows`
+scores the others, and the `.sscore` header then has a line for each such score,
+`#LEFT_OUT SCORE ROWS SHARE_OF_ABSOLUTE_WEIGHT`.
+
+Of `d` copies of the effect allele, a dominant row (`is_dominant`) counts `min(d, 1)` and a
+recessive one (`is_recessive`) `max(d - 1, 0)`, dosages too, as `plink2 --score` does with
+`dominant` and `recessive`.
 
 A PGS Catalog file says which genome build its positions are on. The run stops when the
 genotypes are on another one. `--build` says so, or else the conversion of a consumer file
@@ -183,10 +185,11 @@ writes `<results>.matched.tsv`:
 S1	812	188	0.123400
 ```
 
-The share is that of the score's total absolute weight. The run also prints it for the five
-scores that lose most, and warns when less than half of a score's rows match: people scored
-on different parts of a score cannot be compared. Rows outside a score's region are in neither count, nor are the rows
-that the normalization drops with a warning.
+The share is that of the score's total absolute weight, to which a dominant or recessive row
+gives half. The run also prints it for the five scores that lose most, and warns when less
+than half of a score's rows match: people scored on different parts of a score cannot be
+compared. Rows outside a score's region are in neither count, nor are rows that name no
+variant.
 
 #### Unmatched score rows
 
@@ -208,11 +211,11 @@ are more than one allele there, or a `.bim`, which writes no REF, leaves open wh
 insertion and a deletion of the same bases, say),
 `outside_region`, `no_other_allele` (an N other allele) and `same_variant`: a variant
 counts once in its score however many rows name it, every row's weight adding to its
-dose, and the rows after the first by allele text are listed here. Every path decides a
-row by one site rule, so a joined or split VCF, a BCF and a PGEN of the same genotypes
+dose, and the rows after the first by allele text are listed here. Every format is read by
+one site rule, so a joined or split VCF, a BCF and a PGEN of the same genotypes
 give the same file, and so does a `.bed` wherever its alleles read as the REF the others
 declare (a `.bim` declares none). Rows left out as the score files are read, for want of
-a position or an additive weight, are in that warning instead.
+a position or a weight, are in that warning instead.
 
 #### X, Y and MT
 

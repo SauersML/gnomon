@@ -6,9 +6,9 @@
 //! score, whose ids are `chr:pos`.
 //!
 //! A row that names no variant is left out on its own, counted by reason. A file with a weight that is
-//! not a finite number, a table's position that is not a number, or rows that are not additive weights
-//! of one variant fails the run: a score without them is another score. Rows that weigh several
-//! variants together can be left out on request, and the output then says what is missing.
+//! not a finite number, a table's position that is not a number, or rows that weigh several variants
+//! together fails the run: a score without them is another score. Such rows can be left out on
+//! request, and the output then says what is missing.
 
 use crate::assembly::chromosome_length;
 use crate::adapt_plink2::GenomeBuild;
@@ -30,15 +30,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// A score file is parsed in blocks of about this many bytes, each on its own thread.
 const BLOCK_BYTES: usize = 1 << 20;
 
-/// The columns of a PGS Catalog file that mark a row as something else than an additive weight of one
-/// variant, what they say of it, and whether it weighs several variants together.
-const NOT_ADDITIVE: [(&str, &str, bool); 6] = [
-    ("is_dominant", "dominant", false),
-    ("is_recessive", "recessive", false),
-    ("is_interaction", "for an interaction", true),
-    ("is_haplotype", "for a haplotype", true),
-    ("is_diplotype", "for a diplotype", true),
-    (INCLUSION, "that count only under a condition", true),
+/// The columns of a PGS Catalog file that mark a row as a weight of several variants together, and
+/// what they say of it.
+const JOINT: [(&str, &str); 4] = [
+    ("is_interaction", "for an interaction"),
+    ("is_haplotype", "for a haplotype"),
+    ("is_diplotype", "for a diplotype"),
+    (INCLUSION, "that count only under a condition"),
 ];
 
 /// The column that says in words when a row counts, mostly by the genotype at another variant.
@@ -56,10 +54,31 @@ std::thread_local! {
 
 const NO_POSITION: &str = "no position on chromosomes 1-22, X, Y or MT";
 
-/// One weight of a score row: `digits * 10^exponent`, the shortest decimal of the f64 its text reads
-/// as, without trailing zeros.
+/// What a weight multiplies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Factor {
+    /// The copies `d` of the effect allele.
+    Copies,
+    /// `min(d, 2 - d)`, which is 1 where a person's two alleles differ and 0 where they don't. Always
+    /// beside another weight of its row, which multiplies the copies.
+    Unlike,
+}
+
+/// How many copies of its effect allele a row needs. As in `plink2 --score`, a dominant row counts
+/// `min(d, 1)` of `d` copies and a recessive one `max(d - 1, 0)`, dosages too: half of `d`, and half of
+/// `min(d, 2 - d)` more or less.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Inheritance {
+    Additive,
+    Dominant,
+    Recessive,
+}
+
+/// A weight of a score row: `digits * 10^exponent`, the shortest decimal of the f64 its text reads
+/// as, without trailing zeros, or half of that.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Weight {
+    pub(crate) factor: Factor,
     pub(crate) chromosome: u8,
     pub(crate) exponent: i16,
     pub(crate) position: u32,
@@ -275,9 +294,8 @@ impl Weight {
     /// with two copies on every chromosome; on Y and MT the two are one, as `plink2 --score` counts
     /// them.
     pub(crate) fn per_copy(&self) -> (i64, i16) {
-        match (self.chromosome, self.digits % 2) {
-            (24 | 26, 0) => (self.digits / 2, self.exponent),
-            (24 | 26, _) => (5 * self.digits, self.exponent - 1),
+        match self.chromosome {
+            24 | 26 => half(self.digits, self.exponent),
             _ => (self.digits, self.exponent),
         }
     }
@@ -286,6 +304,11 @@ impl Weight {
     fn placed(&self, pairs: &[u32], columns: &[u32]) -> Self {
         Self { pair: pairs[self.pair as usize], column: columns[self.column as usize], ..*self }
     }
+}
+
+/// Half of `digits * 10^exponent`.
+fn half(digits: i64, exponent: i16) -> (i64, i16) {
+    if digits % 2 == 0 { (digits / 2, exponent) } else { (5 * digits, exponent - 1) }
 }
 
 /// How many weights the files have, counted while they are read. Past `most`, blocks are counted and
@@ -438,8 +461,8 @@ struct Block {
     left_out: Vec<(Weight, Unmatched)>,
     pairs: Pairs,
     skipped: Skipped,
-    /// For each of [`NOT_ADDITIVE`], its rows and the sum of their absolute weights.
-    not_additive: [(u64, f64); NOT_ADDITIVE.len()],
+    /// For each of [`JOINT`], its rows and the sum of their absolute weights.
+    joint: [(u64, f64); JOINT.len()],
     /// The sum of the absolute weights of all rows, in a file with one of those columns.
     absolute: f64,
 }
@@ -469,8 +492,10 @@ struct Catalog {
     weight: usize,
     other: Option<usize>,
     description: Option<usize>,
-    /// The columns of [`NOT_ADDITIVE`] the file has.
-    not_additive: [Option<usize>; NOT_ADDITIVE.len()],
+    dominant: Option<usize>,
+    recessive: Option<usize>,
+    /// The columns of [`JOINT`] the file has.
+    joint: [Option<usize>; JOINT.len()],
 }
 
 /// Opens a score file as text. Its first bytes, not its name, say whether it is compressed: renamed
@@ -577,7 +602,9 @@ fn read_table(
                 weight: required("effect_weight")?,
                 other: find("other_allele").or_else(|| find("hm_inferOtherAllele")),
                 description: find("variant_description"),
-                not_additive: NOT_ADDITIVE.map(|(name, _, _)| find(name)),
+                dominant: find("is_dominant"),
+                recessive: find("is_recessive"),
+                joint: JOINT.map(|(name, _)| find(name)),
             };
             (vec![score_name(id, path)], Some(catalog))
         }
@@ -632,38 +659,28 @@ fn read_table(
 }
 
 /// What `score`, the one score of a PGS Catalog file, lacks without its rows that weigh several variants
-/// together, when it has any and they may be left out. Any other row that is not additive refuses it.
+/// together, when it has any. They refuse the file unless they may be left out.
 fn joint_rows(path: &Path, score: &str, blocks: &[Block], leave_out: bool) -> Result<Option<JointRows>, String> {
-    let (mut refused, mut only_joint) = (Vec::new(), true);
-    let (mut rows, mut weight) = (0, 0.0);
-    for (index, (column, what, joint)) in NOT_ADDITIVE.into_iter().enumerate() {
-        let of_kind = || blocks.iter().map(|block| block.not_additive[index]);
+    let (mut kinds, mut rows, mut weight) = (Vec::new(), 0, 0.0);
+    for (index, (column, what)) in JOINT.into_iter().enumerate() {
+        let of_kind = || blocks.iter().map(|block| block.joint[index]);
         let count: u64 = of_kind().map(|(rows, _)| rows).sum();
-        if count == 0 {
-            continue;
-        }
-        rows += count;
-        weight += of_kind().map(|(_, weight)| weight).sum::<f64>();
-        if !(joint && leave_out) {
-            refused.push(format!("{count} {what} ({column})"));
-            only_joint &= joint;
+        if count > 0 {
+            rows += count;
+            weight += of_kind().map(|(_, weight)| weight).sum::<f64>();
+            kinds.push(format!("{count} {what} ({column})"));
         }
     }
-    if refused.is_empty() {
-        let absolute: f64 = blocks.iter().map(|block| block.absolute).sum();
-        let share = if absolute > 0.0 { weight / absolute } else { 0.0 };
-        return Ok((rows > 0).then(|| JointRows { score: score.to_string(), rows, share }));
+    if rows > 0 && !leave_out {
+        return Err(format!(
+            "Score file '{}' has rows that are not weights of one variant: {}. gnomon cannot score them, and a score without them is another score. --leave-out-joint-rows scores the other rows, and the output then says how many rows and how much of the weight are missing.",
+            path.display(),
+            kinds.join(", ")
+        ));
     }
-    let advice = if only_joint {
-        " --leave-out-joint-rows scores the other rows, and the output then says how many rows and how much of the weight are missing."
-    } else {
-        ""
-    };
-    Err(format!(
-        "Score file '{}' has rows that are not additive weights of one variant: {}. gnomon cannot score them, and a score without them is another score.{advice}",
-        path.display(),
-        refused.join(", ")
-    ))
+    let absolute: f64 = blocks.iter().map(|block| block.absolute).sum();
+    let share = if absolute > 0.0 { weight / absolute } else { 0.0 };
+    Ok((rows > 0).then(|| JointRows { score: score.to_string(), rows, share }))
 }
 
 /// The number of a genome build a PGS Catalog header names.
@@ -708,18 +725,22 @@ impl Reader<'_> {
             }
             fields.clear();
             fields.extend(line.split('\t').map(str::trim));
-            if let Some(catalog) = &self.catalog
-                && catalog.not_additive.iter().any(Option::is_some)
-            {
-                let weight = fields.get(catalog.weight).and_then(|text| text.parse::<f64>().ok());
-                let weight = weight.filter(|weight| weight.is_finite()).map_or(0.0, f64::abs);
-                block.absolute += weight;
-                if let Some(kind) = catalog.not_additive(&fields) {
-                    let (rows, sum) = &mut block.not_additive[kind];
-                    *rows += 1;
-                    *sum += weight;
-                    continue;
+            let mut inheritance = Inheritance::Additive;
+            if let Some(catalog) = &self.catalog {
+                if catalog.joint.iter().any(Option::is_some) {
+                    let weight = fields.get(catalog.weight).and_then(|text| text.parse::<f64>().ok());
+                    let weight = weight.filter(|weight| weight.is_finite()).map_or(0.0, f64::abs);
+                    block.absolute += weight;
+                    if let Some(kind) = catalog.joint(&fields) {
+                        let (rows, sum) = &mut block.joint[kind];
+                        *rows += 1;
+                        *sum += weight;
+                        continue;
+                    }
                 }
+                inheritance = catalog.inheritance(&fields).ok_or_else(|| {
+                    format!("Score file '{}' line {line_number}: the row is both dominant and recessive.", self.path.display())
+                })?;
             }
             let row = match &self.catalog {
                 Some(catalog) => catalog.row(&fields),
@@ -751,15 +772,28 @@ impl Reader<'_> {
                         self.path.display()
                     )
                 })?;
-                let weight = Weight { chromosome: key.0, exponent, position: key.1, pair, column, digits };
+                let halves = half(digits, exponent);
+                let ((digits, exponent), unlike) = match (inheritance, key.0) {
+                    // Y and MT have one copy to count.
+                    (Inheritance::Additive, _) | (Inheritance::Dominant, 24 | 26) => ((digits, exponent), None),
+                    (Inheritance::Recessive, 24 | 26) => ((0, 0), None),
+                    (Inheritance::Dominant, _) => (halves, Some(halves)),
+                    (Inheritance::Recessive, _) => (halves, Some((-halves.0, halves.1))),
+                };
+                let weight =
+                    Weight { factor: Factor::Copies, chromosome: key.0, exponent, position: key.1, pair, column, digits };
                 let why = if region.is_some_and(|region| !region.contains(key)) {
                     Unmatched::OutsideRegion
                 } else {
                     block.rows[column as usize].add(weight.value());
                     if !unknown_other {
-                        let (digits, exponent) = weight.per_copy();
-                        block.spans[column as usize].add(digits, exponent);
-                        block.weights.push(weight);
+                        let unlike =
+                            unlike.map(|(digits, exponent)| Weight { factor: Factor::Unlike, digits, exponent, ..weight });
+                        for weight in [Some(weight), unlike].into_iter().flatten() {
+                            let (digits, exponent) = weight.per_copy();
+                            block.spans[column as usize].add(digits, exponent);
+                            block.weights.push(weight);
+                        }
                         continue;
                     }
                     Unmatched::NoOtherAllele
@@ -799,14 +833,27 @@ impl Reader<'_> {
     }
 }
 
+/// Whether a row has a yes in `column`.
+fn is_marked(fields: &[&str], column: Option<usize>) -> bool {
+    column.and_then(|column| fields.get(column)).is_some_and(|text| text.eq_ignore_ascii_case("true") || *text == "1")
+}
+
 impl Catalog {
-    /// Which of [`NOT_ADDITIVE`] a row is marked as, if any.
-    fn not_additive(&self, fields: &[&str]) -> Option<usize> {
-        NOT_ADDITIVE.iter().zip(self.not_additive).position(|(&(name, ..), column)| {
-            column.and_then(|column| fields.get(column)).is_some_and(|text| match name {
-                INCLUSION => !text.is_empty(),
-                _ => text.eq_ignore_ascii_case("true") || *text == "1",
-            })
+    /// How many copies a row needs, or `None` where it says two things.
+    fn inheritance(&self, fields: &[&str]) -> Option<Inheritance> {
+        match (is_marked(fields, self.dominant), is_marked(fields, self.recessive)) {
+            (false, false) => Some(Inheritance::Additive),
+            (true, false) => Some(Inheritance::Dominant),
+            (false, true) => Some(Inheritance::Recessive),
+            (true, true) => None,
+        }
+    }
+
+    /// Which of [`JOINT`] a row is marked as, if any.
+    fn joint(&self, fields: &[&str]) -> Option<usize> {
+        JOINT.iter().zip(self.joint).position(|(&(name, _), column)| match name {
+            INCLUSION => column.and_then(|column| fields.get(column)).is_some_and(|text| !text.is_empty()),
+            _ => is_marked(fields, column),
         })
     }
 
@@ -1067,29 +1114,52 @@ mod tests {
     }
 
     #[test]
-    fn rows_that_are_not_additive_weights_of_one_variant_refuse_their_file() {
-        let columns = "effect_allele\tother_allele\teffect_weight\thm_chr\thm_pos\tis_dominant\tis_recessive\tis_interaction";
-        let additive = "A\tG\t1\t1\t1\tFALSE\tFALSE\tFALSE\nA\tG\t-3\t1\t2\t\t\t\n";
-        let one_locus = "A\tG\t2\t1\t3\tTRUE\tFALSE\tFALSE\nA\tG\t3\t1\t4\tFalse\tTrue\tFalse\nA\tG\t3\t1\t5\t\t1\t\n";
-        let joint = "A\tG\t-4\t1\t6\t\t\tTRUE\nA_x_G\t\t8\t\t\t\t\tTRUE\n";
+    fn rows_that_weigh_several_variants_refuse_their_file() {
+        let columns = "effect_allele\tother_allele\teffect_weight\thm_chr\thm_pos\tis_interaction";
+        let alone = "A\tG\t1\t1\t1\tFALSE\nA\tG\t-3\t1\t2\t\n";
+        let joint = "A\tG\t-4\t1\t6\tTRUE\nA_x_G\t\t8\t\t\t1\n";
         let read = |rows: String, leave_out_joint_rows| {
             let options = ScoreFiles { leave_out_joint_rows, ..ScoreFiles::new(&[]) };
             read_with(&[("s.txt", catalog(columns, &rows).as_bytes())], options)
         };
-        assert!(read(additive.to_string(), false).unwrap().joint_rows.is_empty());
+        assert!(read(alone.to_string(), false).unwrap().joint_rows.is_empty());
 
-        let error = read(format!("{additive}{joint}"), false).unwrap_err();
+        let error = read(format!("{alone}{joint}"), false).unwrap_err();
         assert!(error.contains("one variant: 2 for an interaction (is_interaction)."), "{error}");
         assert!(error.contains("--leave-out-joint-rows"), "{error}");
-        let left_out = read(format!("{additive}{joint}"), true).unwrap();
+        let left_out = read(format!("{alone}{joint}"), true).unwrap();
         assert_eq!(rows(&left_out), ["1:1 A G PGS_T 1", "1:2 A G PGS_T -3"]);
         // 4 + 8 of the 1 + 3 + 4 + 8 the rows weigh.
         assert_eq!(left_out.joint_rows, [JointRows { score: "PGS_T".to_string(), rows: 2, share: 0.75 }]);
+    }
 
-        // No option leaves out rows of one variant: their doses exist, only not here yet.
-        let error = read(format!("{additive}{one_locus}{joint}"), true).unwrap_err();
-        assert!(error.contains("one variant: 1 dominant (is_dominant), 2 recessive (is_recessive)."), "{error}");
-        assert!(!error.contains("--leave-out-joint-rows"), "{error}");
+    #[test]
+    fn dominant_and_recessive_rows_are_two_halves() {
+        let columns = "effect_allele\tother_allele\teffect_weight\thm_chr\thm_pos\tis_dominant\tis_recessive";
+        let read = |rows: &str| read("s.txt", &catalog(columns, rows));
+        let rows = "A\tG\t2\t1\t1\tTRUE\tFALSE\nA\tG\t0.3\t1\t2\tFalse\tTrue\nA\tG\t0.3\tY\t3\t1\t\nA\tG\t0.3\tMT\t4\t\t1\nA\tG\t5\t1\t5\t\t\n";
+        let weights = read(rows).unwrap();
+        let halves: Vec<_> = weights
+            .held
+            .iter()
+            .flatten()
+            .map(|weight| (weight.position, weight.factor, weight.digits, weight.exponent))
+            .collect();
+        assert_eq!(
+            halves,
+            [
+                (1, Factor::Copies, 1, 0),
+                (1, Factor::Unlike, 1, 0),
+                (2, Factor::Copies, 15, -2),
+                (2, Factor::Unlike, -15, -2),
+                (5, Factor::Copies, 5, 0),
+                (3, Factor::Copies, 3, -1),
+                (4, Factor::Copies, 0, 0),
+            ]
+        );
+        assert_eq!(weights.rows[0].count, 5);
+        let error = read("A\tG\t2\t1\t1\tTRUE\tTRUE\n").unwrap_err();
+        assert!(error.contains("line 6: the row is both dominant and recessive"), "{error}");
     }
 
     #[test]

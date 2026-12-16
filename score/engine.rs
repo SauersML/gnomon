@@ -23,7 +23,7 @@ use crate::score::kernel::{
 };
 use crate::score::budget::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::unmatched::Rows;
-use crate::score::weights::Weight;
+use crate::score::weights::{Factor, Weight};
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
@@ -334,8 +334,10 @@ fn cut<'a>(
                 let key = (chromosome, site[0]);
                 weights[passed..].iter().take_while(|weight| weight.key() <= key).count()
             });
-            // The join may make a row of each of the site's, and one more.
-            let rows = if site.len() > 1 { 2 * site.len() + 1 } else { 1 };
+            // The join may make a row of each of the site's, and one more, and as many again for the
+            // unlike copies.
+            let unlike = weights[passed..passed + here].iter().any(|weight| weight.factor == Factor::Unlike);
+            let rows = (1 + usize::from(unlike)) * if site.len() > 1 { 2 * site.len() + 1 } else { 1 };
             let takes = rows * row_bytes + here * cost;
             if end > start && (held + takes > bytes || end + site.len() - start > MAX_PIECE_ROWS) {
                 break;
@@ -1507,6 +1509,7 @@ mod tests {
         for site in given.rows.chunk_by(|a, b| a.0 == b.0) {
             for _ in 0..rng.next() % 9 {
                 weights.push(Weight {
+                    factor: if rng.next() % 4 == 0 { Factor::Unlike } else { Factor::Copies },
                     chromosome: 1,
                     position: site[0].0 + (rng.next() % 8 == 0) as u32,
                     exponent: -2,
