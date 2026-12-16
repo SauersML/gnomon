@@ -26,7 +26,7 @@ new, old, and so on. The report has the processor type, the median and every sin
 When you change the command line or an output file, change COMMANDS or OUTPUTS in the same commit, and
 put the old form in OLD_WORDS or OLD_OUTPUTS. An input that must be refused is a case with
 refuses=True. Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux when it is not
-on PATH.
+on PATH, and so are three score files of the PGS Catalog. Without them their cases have "not run".
 """
 import argparse
 import array
@@ -120,6 +120,9 @@ def cases():
     def score(geno, table, flags=""):
         return [("score", {"geno": geno, "score": table}, flags)]
 
+    # As the PGS Catalog serves them: one that names no build of its own, one with indels, one with X.
+    for name in sorted(REAL):
+        add("score/%s.bed" % name, "small", score(name + ".bed", name + ".txt.gz"), truth=name + ".expected")
     formats = ["split.bed", "joined.pgen", "joined.vcf", "joined_bgz.vcf.gz", "joined_gz.vcf.gz", "joined.bcf",
                "split.vcf", "shuffled.bed", "beds"]
     joined = "--pfile joined"
@@ -346,6 +349,27 @@ PLINK2_URL = "https://s3.amazonaws.com/plink2-assets/alpha7/plink2_linux_avx2_20
 PLINK2_SHA256 = "08c552f0a1a8f87bd4674580d188540e934b7fefaaa7d42ed9b1b31a7a0f167e"
 
 
+REAL_URL = "https://ftp.ebi.ac.uk/pub/databases/spot/pgs/scores/%s/ScoringFiles/Harmonized/%s_hmPOS_GRCh38.txt.gz"
+REAL = {"PGS000001": "27ce4c57928a9dc40ddb982c899012d66b88d2d3fcae8f84aecdc48279f5615e",
+        "PGS000004": "68d7894cec4ddc5294c3b24294aae021b8187350ba589ea8acde8ba88d33c191",
+        "PGS000662": "ea9528852aaaf4ec9cefb1772e823e8d438836ca5570b784f505139c32333a5b"}
+
+
+def fetch(url, checksum):
+    """A file from the net, kept once it is here. None if it cannot be had, or is another one by now."""
+    path = os.path.join(cache_dir(), checksum[:12] + "-" + url.rsplit("/", 1)[1])
+    if not os.path.exists(path):
+        print("+ fetch " + url, flush=True)
+        if subprocess.call(["curl", "-fsSL", "--retry", "3", "--max-time", "300", "-o", path + ".part", url]) != 0:
+            return None
+        with open(path + ".part", "rb") as data:
+            if hashlib.sha256(data.read()).hexdigest() != checksum:
+                print("%s does not match its recorded checksum" % url)
+                return None
+        os.rename(path + ".part", path)
+    return path
+
+
 def find_plink2(given):
     if given == "none":
         return None
@@ -356,11 +380,9 @@ def find_plink2(given):
         return None
     path = os.path.join(cache_dir(), "plink2-" + PLINK2_SHA256[:12])
     if not os.path.exists(path):
-        archive = path + ".zip"
-        sh(["curl", "-fsSL", "-o", archive, PLINK2_URL])
-        with open(archive, "rb") as data:
-            if hashlib.sha256(data.read()).hexdigest() != PLINK2_SHA256:
-                sys.exit("the plink2 download does not match its recorded checksum")
+        archive = fetch(PLINK2_URL, PLINK2_SHA256)
+        if archive is None:
+            sys.exit("no plink2: give its path with --plink2, or --plink2 none")
         with zipfile.ZipFile(archive) as z, open(path + ".part", "wb") as out:
             out.write(z.read("plink2"))
         os.chmod(path + ".part", 0o755)
@@ -850,6 +872,10 @@ class Session(object):
                 start = time.time()
                 sh([sys.executable, os.path.join(HERE, "parity_data.py"), size, root])
                 self.convert(size, root)
+                for name, checksum in sorted(REAL.items()) if size == "small" else []:
+                    source = fetch(REAL_URL % (name, name), checksum)
+                    if source:
+                        parity_data.real(root, name, source)
                 for base, _, names in os.walk(root):
                     for name in names:
                         os.chmod(os.path.join(base, name), 0o444)
@@ -992,7 +1018,7 @@ def one_case(session, case, programs):
     genotype = case.steps[-1][1].get("geno", "")
     data = session.data_for(case.size)
     if genotype and not os.path.exists(os.path.join(data, genotype)):
-        return dict(row, status="NOT RUN", detail="no plink2 to write " + genotype)
+        return dict(row, status="NOT RUN", detail="no %s: plink2 or a score file is missing" % genotype)
     if case.limits[1] and platform.system() != "Linux":
         return dict(row, status="NOT RUN", detail="it can take all memory, and only Linux lets us cap it")
     results, places = {}, {}
