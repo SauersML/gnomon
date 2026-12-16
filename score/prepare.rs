@@ -1764,10 +1764,9 @@ fn build_fileset_paths(prefixes: &[PathBuf]) -> Result<Vec<FilesetPaths>, PrepEr
 pub fn genotype_table(path: &Path) -> Result<PathBuf, PrepError> {
     let bed = apply_extension(path, "bed")?;
     let pgen = apply_extension(path, "pgen")?;
-    let is_pgen = match path.extension().and_then(|extension| extension.to_str()) {
-        Some("bed" | "bim" | "fam") => false,
-        Some("pgen" | "pvar" | "psam") => true,
-        _ if is_remote_path(path) => {
+    let is_pgen = match path.to_str().and_then(named_table) {
+        Some(extension) => extension == "pgen",
+        None if is_remote_path(path) => {
             let bim = apply_extension(path, "bim")?;
             match open_text_source(&bim) {
                 Ok(_) => false,
@@ -1775,7 +1774,7 @@ pub fn genotype_table(path: &Path) -> Result<PathBuf, PrepError> {
                 Err(error) => return Err(map_pipeline_error(error, bim)),
             }
         }
-        _ => !bed.is_file() && pgen.is_file(),
+        None => !bed.is_file() && pgen.is_file(),
     };
     Ok(if is_pgen { pgen } else { bed })
 }
@@ -1878,6 +1877,10 @@ mod tests {
             let prefix = "http://127.0.0.1:1/cohort.chr22";
             let named = genotype_table(Path::new(&format!("{prefix}.{member}"))).expect("a table");
             assert_eq!(named, Path::new(&format!("{prefix}.{table}")));
+            assert_eq!(named_table(&format!("bucket/cohort.chr22.{member}")), Some(table));
+        }
+        for prefix in ["bucket/cohort", "bucket/cohort.chr22", "bucket/.bed"] {
+            assert_eq!(named_table(prefix), None, "{prefix}");
         }
     }
 
@@ -2940,6 +2943,16 @@ mod tests {
 
 /// The file extensions that make up a PLINK 1.9 or PLINK 2 fileset.
 pub const FILESET_EXTENSIONS: [&str; 6] = ["bed", "bim", "fam", "pgen", "pvar", "psam"];
+
+/// The extension of the genotype table of the fileset whose member `path_str` names, or `None` for
+/// a bare prefix.
+pub fn named_table(path_str: &str) -> Option<&'static str> {
+    match &path_str[strip_fileset_extension(path_str).len()..] {
+        "" => None,
+        ".bed" | ".bim" | ".fam" => Some("bed"),
+        _ => Some("pgen"),
+    }
+}
 
 /// Strips a trailing fileset extension, if present, leaving the shared prefix.
 ///

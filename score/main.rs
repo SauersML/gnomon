@@ -992,14 +992,14 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
     };
 
     if !wants_dir_scan && !object.ends_with('/') {
-        let triad_prefix = gnomon::score::prepare::strip_fileset_extension(&object);
-        let named = object[triad_prefix.len()..].trim_start_matches('.');
+        let triad_prefix = prepare::strip_fileset_extension(&object);
+        let named = prepare::named_table(&object);
 
         // Probe PLINK 1.9 first, then PLINK 2, or only the one a member names. A HEAD per
         // member is cheap and avoids a bucket listing, which requester-pays buckets charge for.
         let mut last_err = None;
         for triple in [["bed", "bim", "fam"], ["pgen", "pvar", "psam"]] {
-            if !named.is_empty() && !triple.contains(&named) {
+            if named.is_some_and(|table| table != triple[0]) {
                 continue;
             }
             let mut ok = true;
