@@ -219,6 +219,13 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
     })?;
 
     let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
+    if args.set_failed_calls_missing && !variant_file {
+        return Err(format!(
+            "--set-failed-calls-missing needs a VCF or BCF: gnomon reads no FILTER from '{}'. For a .pgen, leave out the variants that failed first, with plink2 --var-filter.",
+            args.input_path.display()
+        )
+        .into());
+    }
     let use_native_vcf = variant_file && args.panel.is_none();
     if variant_file && args.panel.is_some() {
         eprintln!(
@@ -330,6 +337,7 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         EnsurePlinkOptions {
             skip_sex_inference: false,
             inferred_sex: inferred_sex_override,
+            set_failed_calls_missing: args.set_failed_calls_missing,
         },
         args.out.as_deref().and(cache_dir.as_deref()),
     )?;

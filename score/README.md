@@ -66,10 +66,11 @@ intermediate still goes beside the genotypes: the re-sorted fileset written when
 Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input,
 and so do the results. Each conversion is written to a private temporary directory and
 renamed into place as `g-<key>/` once complete. The key covers the source file's size
-and modification time and the `--build`, `--inferred-sex`, `--panel` and `--reference` in
-use, so a run never reads a partial conversion or one made from something else. Once a newer
-conversion under the same parameters is published, the older one is removed. Caches
-written by earlier gnomon versions are ignored and left in place.
+and modification time and the `--build`, `--inferred-sex`, `--set-failed-calls-missing`,
+`--panel` and `--reference` in use, so a run never reads a partial conversion or one made
+from something else. Once a newer conversion under the same parameters is published, the
+older one is removed. Caches written by earlier gnomon versions are ignored and left in
+place.
 
 Each score-file cache entry under `gnomon_score_cache/` is named with a key over the
 gnomon build and the score file's path, size and modification time, so an edited score
@@ -110,8 +111,9 @@ The FILTER column of a VCF or BCF says `PASS`, or which of the caller's filters 
 failed. Calls that failed one count like any others: reference panels and imputed cohorts
 often use the column for something else than wrong calls. The run says how many of the
 scored sites failed a filter, and which. `--set-failed-calls-missing` leaves their calls
-missing, dosages too. Use it for a single genome from a sequencing lab, where a failed
-record is a call the lab does not stand behind.
+missing, dosages too, also with `--panel`. Use it for a single genome from a sequencing
+lab, where a failed record is a call the lab does not stand behind. The FILTER column of a
+`.pvar` is not read.
 
 #### Reference panels
 
