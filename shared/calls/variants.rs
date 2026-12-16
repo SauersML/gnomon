@@ -1516,7 +1516,7 @@ impl VariantCalls {
         // Calls alone come from the GT in any case.
         if let ([first, others @ ..], true, false) = (&phred[..], pass.calls, pass.hard) {
             let others = if others.is_empty() { String::new() } else { format!(", as do those of {} more file(s)", others.len()) };
-            eprintln!("> Warning: the header of '{first}' calls GP phred-scaled{others}: GP is not read there, and a person without a DS counts by their GT.");
+            eprintln!("> Warning: the header of '{first}' calls GP phred-scaled{others}: GP is not read there, and a person without a DS counts by their GT, or as missing where that is ./.");
         }
         Ok(())
     }
