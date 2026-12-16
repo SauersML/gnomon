@@ -12,9 +12,9 @@ type DecodeError = Box<dyn Error + Send + Sync>;
 
 /// `digits × 10^-places`, or the missing dosage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Dose {
-    pub(super) digits: i64,
-    pub(super) places: u8,
+pub(crate) struct Dose {
+    pub(crate) digits: i64,
+    pub(crate) places: u8,
 }
 
 impl Dose {
@@ -24,7 +24,7 @@ impl Dose {
     };
 
     /// Whole allele copies.
-    pub(super) const fn copies(count: u8) -> Self {
+    pub(crate) const fn copies(count: u8) -> Self {
         Self {
             digits: count as i64,
             places: 0,
@@ -58,7 +58,7 @@ impl Dose {
 
     /// A BCF float by the shortest decimal that reads back as the same f32. `value` is that f32
     /// widened to f64, which is exact.
-    pub(super) fn from_f32(value: f64) -> Result<Self, DecodeError> {
+    pub(crate) fn from_f32(value: f64) -> Result<Self, DecodeError> {
         if !value.is_finite() {
             return Err("Dosage must be finite".into());
         }
@@ -109,7 +109,7 @@ pub(super) fn plain_decimal(bytes: &[u8]) -> Option<Dose> {
 
 /// A DS or GP field value: `None` for an empty or `.` field, an error for text that is not a
 /// finite number.
-pub(super) fn parse_dose(text: &str) -> Result<Option<Dose>, DecodeError> {
+pub(crate) fn parse_dose(text: &str) -> Result<Option<Dose>, DecodeError> {
     if let Some(dose) = plain_decimal(text.as_bytes()) {
         return Ok(Some(dose));
     }
@@ -152,32 +152,40 @@ pub(super) fn diploid_reference(alt: Dose) -> Option<Dose> {
     })
 }
 
-/// The REF dosage that the ALT dosages `values` leave of `ploidy` copies, or zero when they pass it by
-/// no more than rounding adds: half a unit of each value's last written place, at most 0.005, or
-/// 1e-6 in all.
-fn reference_dosage(values: &[Dose], ploidy: u8) -> Result<Dose, DecodeError> {
+/// The REF dosage that the ALT dosages `values` leave of `ploidy` copies. It is zero when they pass
+/// the ploidy by no more than their rounding: half a unit of the last written place of each. The
+/// last place is the last nonzero one, and at least the second, because writers drop trailing
+/// zeros: `2` and `1` are not a rounding of two copies. A total of 1e-6 is always allowed, for
+/// values that were single-precision floats. `None` when they pass the ploidy by more: something is
+/// wrong with the values, so none of them is a dose. Everything is a whole number at one scale.
+pub(crate) fn reference_dosage(values: &[Dose], ploidy: Dose) -> Result<Option<Dose>, DecodeError> {
     const TOO_LONG: &str = "DS dosages are too long to add exactly";
     fn sum(mut doses: impl Iterator<Item = Dose>, places: u8) -> Result<i128, &'static str> {
         doses.try_fold(0i128, |sum, dose| sum.checked_add(dose.at(places)?)).ok_or(TOO_LONG)
     }
-    let places = values.iter().map(|value| value.places).max().unwrap_or(0);
-    let whole = Dose::copies(ploidy).at(places).ok_or(TOO_LONG)?;
-    let remainder = whole - sum(values.iter().copied(), places)?;
+    let places = values.iter().fold(ploidy.places, |most, value| most.max(value.places));
+    let remainder = ploidy.at(places).ok_or(TOO_LONG)? - sum(values.iter().copied(), places)?;
     if remainder < 0 {
-        // Every rounding error is a whole number of units one place finer.
-        let finest = places.max(2) + 1;
-        let rounding = values.iter().map(|value| Dose { digits: 5, places: value.places.max(2) + 1 });
-        let allowed = sum(rounding, finest)?.max(Dose { digits: 1, places: 6 }.at(finest).unwrap_or(0));
+        // Half a unit is five of the place after it.
+        let finest = places.max(6) + 1;
+        let half_units = values.iter().map(|value| {
+            let Dose { mut digits, mut places } = *value;
+            while places > 2 && digits % 10 == 0 {
+                (digits, places) = (digits / 10, places - 1);
+            }
+            Dose { digits: 5, places: places.max(2) + 1 }
+        });
+        let allowed = sum(half_units, finest)?.max(sum([Dose { digits: 1, places: 6 }].into_iter(), finest)?);
         let excess = 10i128
             .checked_pow(u32::from(finest - places))
             .and_then(|power| power.checked_mul(-remainder))
             .ok_or(TOO_LONG)?;
         if excess > allowed {
-            return Err("DS alternate dosages exceed genotype ploidy".into());
+            return Ok(None);
         }
     }
     let digits = i64::try_from(remainder.max(0)).map_err(|_| TOO_LONG)?;
-    Ok(Dose { digits, places })
+    Ok(Some(Dose { digits, places }))
 }
 
 /// The DS rules for one sample's values, in field order, each already read as an exact dose or
@@ -218,7 +226,10 @@ where
         .into());
     }
     let ref_dosage = match (ploidy, all) {
-        (Some(ploidy), Some(values)) => Some(reference_dosage(&values, ploidy)?),
+        (Some(ploidy), Some(values)) => match reference_dosage(&values, Dose::copies(ploidy))? {
+            Some(reference) => Some(reference),
+            None => return Ok(Some(DecodedAltDosage::BEYOND_PLOIDY)),
+        },
         _ => None,
     };
     Ok(alt_dosage.map(|alt_dosage| DecodedAltDosage {
@@ -339,10 +350,11 @@ mod tests {
         };
         let got = dosage_from_values(values(&["0.3"]).into_iter(), 1, 1, Some(2)).unwrap().unwrap();
         assert_eq!((got.alt_dosage, got.ref_dosage), (d(3, 1), Some(d(17, 1))));
-        // 2 - 2.000001 = -1e-6 is accepted and clamps to zero; -1.1e-6 is refused.
+        // 2 - 2.000001 = -1e-6 is accepted and gives zero; at -1.1e-6 there is no dose.
         let got = dosage_from_values(values(&["2.000001"]).into_iter(), 1, 1, Some(2)).unwrap().unwrap();
         assert_eq!(got.ref_dosage, Some(d(0, 6)));
-        assert!(dosage_from_values(values(&["2.0000011"]).into_iter(), 1, 1, Some(2)).is_err());
+        let got = dosage_from_values(values(&["2.0000011"]).into_iter(), 1, 1, Some(2)).unwrap().unwrap();
+        assert_eq!((got.alt_dosage, got.ref_dosage), (Dose::MISSING, None));
         // The boundary is the decimal 1e-6: 1 - 1.000001 is on it, though as doubles it is
         // -1.00000000000008e-6.
         let got = dosage_from_values(values(&["1.000001"]).into_iter(), 1, 1, Some(1)).unwrap().unwrap();
@@ -364,16 +376,20 @@ mod tests {
     fn rounded_alt_dosages_may_pass_the_ploidy_by_their_rounding() {
         let reference = |texts: &[&str], ploidy| {
             let values = texts.iter().map(|text| parse_dose(text));
-            dosage_from_values(values, 1, texts.len(), Some(ploidy)).map(|got| got.unwrap().ref_dosage.unwrap())
+            dosage_from_values(values, 1, texts.len(), Some(ploidy)).unwrap().unwrap().ref_dosage
         };
         // 1.505 and 0.495 add up to 2; written with two places they add up to 2.01.
-        assert_eq!(reference(&["1.51", "0.50"], 2).unwrap(), d(0, 2));
-        // A BCF float gives no trailing zero.
-        assert_eq!(reference(&["1.51", "0.5"], 2).unwrap(), d(0, 2));
-        assert_eq!(reference(&["0.67", "0.67", "0.67"], 2).unwrap(), d(0, 2));
-        assert_eq!(reference(&["0.505", "0.496"], 1).unwrap(), d(0, 3));
-        assert_eq!(reference(&["1.51", "0.48"], 2).unwrap(), d(1, 2));
-        let refused: [(&[&str], u8); 6] = [
+        assert_eq!(reference(&["1.51", "0.50"], 2), Some(d(0, 2)));
+        // A BCF float has no trailing zeros, and the same record in a VCF may have more of them.
+        assert_eq!(reference(&["1.51", "0.5"], 2), Some(d(0, 2)));
+        assert_eq!(reference(&["1.510", "0.500"], 2), Some(d(0, 3)));
+        // Three significant digits: half of 0.01 and half of 0.001.
+        assert_eq!(reference(&["1.51", "0.495"], 2), Some(d(0, 3)));
+        assert_eq!(reference(&["0.67", "0.67", "0.67"], 2), Some(d(0, 2)));
+        assert_eq!(reference(&["0.505", "0.496"], 1), Some(d(0, 3)));
+        assert_eq!(reference(&["1.51", "0.48"], 2), Some(d(1, 2)));
+        let beyond: [(&[&str], u8); 7] = [
+            (&["1.51", "0.496"], 2),
             (&["1.52", "0.50"], 2),
             (&["1.505", "0.497"], 2),
             (&["1.5", "0.6"], 2),
@@ -381,9 +397,8 @@ mod tests {
             (&["2.01"], 2),
             (&["0.68", "0.34"], 1),
         ];
-        for (texts, ploidy) in refused {
-            let error = reference(texts, ploidy).unwrap_err().to_string();
-            assert!(error.contains("exceed genotype ploidy"), "{texts:?}: {error}");
+        for (texts, ploidy) in beyond {
+            assert_eq!(reference(texts, ploidy), None, "{texts:?}");
         }
     }
 
