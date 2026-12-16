@@ -1481,6 +1481,48 @@ fn gather_local_variant_files(dir: &Path) -> Result<Vec<PathBuf>, PipelineError>
     Ok(files)
 }
 
+/// The empty block that ends every complete BGZF file (SAM/BAM specification).
+pub(crate) const BGZF_EOF_BLOCK: [u8; 28] = [
+    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
+    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+];
+
+/// Refuses a BGZF file that was cut off between two blocks, or inside the header of one, which a
+/// decoder may take for the end. What is left of it inflates without an error, so the records past
+/// the cut would only seem absent. A cut further inside a block, and a file that goes on as plain
+/// gzip, are left to the decoder. Leaves `file` at no particular place.
+pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    let mut tail = [0u8; BGZF_EOF_BLOCK.len()];
+    if len >= tail.len() as u64 {
+        file.seek(SeekFrom::Start(len - tail.len() as u64))?;
+        file.read_exact(&mut tail)?;
+    }
+    if tail == BGZF_EOF_BLOCK {
+        return Ok(());
+    }
+    let mut header = [0u8; 18];
+    let mut offset = 0;
+    while len - offset >= header.len() as u64 {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut header)?;
+        if header[..4] != BGZF_EOF_BLOCK[..4] || header[10..16] != BGZF_EOF_BLOCK[10..16] {
+            return Ok(());
+        }
+        offset += u64::from(u16::from_le_bytes([header[16], header[17]])) + 1;
+        if offset > len {
+            return Ok(());
+        }
+    }
+    if offset == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        format!("'{}' is truncated: the empty block that ends every BGZF file is missing", path.display()),
+    ))
+}
+
 fn open_local_variant_reader(path: &Path) -> Result<PreparedVariantReader, PipelineError> {
     let mut file = File::open(path)
         .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
@@ -1493,14 +1535,15 @@ fn open_local_variant_reader(path: &Path) -> Result<PreparedVariantReader, Pipel
     let bytes_read = file
         .read(&mut magic)
         .map_err(|e| PipelineError::Io(format!("Reading {}: {e}", path.display())))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| PipelineError::Io(format!("Seeking {}: {e}", path.display())))?;
 
     let compression = if bytes_read == 2 && is_gzip_magic(&magic) {
+        refuse_cut_bgzf(&mut file, path).map_err(|e| PipelineError::Io(e.to_string()))?;
         VariantCompression::Bgzf
     } else {
         VariantCompression::Plain
     };
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| PipelineError::Io(format!("Seeking {}: {e}", path.display())))?;
 
     let reader: Box<dyn Read + Send> = Box::new(BufReader::new(file));
 

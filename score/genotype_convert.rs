@@ -25,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::adapt_plink2::GenomeBuild;
+use crate::files::refuse_cut_bgzf;
 use crate::terms::{Sex, infer_first_sample_sex};
 
 /// Where each reference genome can be downloaded, the most reliable first.
@@ -217,12 +218,6 @@ fn download_reference(
     .into())
 }
 
-/// The empty block that ends every complete BGZF file (SAM/BAM specification).
-const BGZF_EOF_BLOCK: [u8; 28] = [
-    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
-    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
-
 /// Decompresses a gzipped file into `dest`, which appears only once complete.
 ///
 /// Every gzip member is read. Ensembl's indexed references are BGZF, a series of
@@ -231,25 +226,7 @@ const BGZF_EOF_BLOCK: [u8; 28] = [
 /// which still decodes cleanly, is refused instead of published as a shorter genome.
 fn decompress_gz(src: &Path, dest: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut input = File::open(src)?;
-    let mut header = Vec::with_capacity(16);
-    (&mut input).take(16).read_to_end(&mut header)?;
-    let is_bgzf =
-        header.len() >= 14 && header[..4] == [0x1f, 0x8b, 0x08, 0x04] && &header[12..14] == b"BC";
-    if is_bgzf {
-        let len = input.metadata()?.len();
-        let mut tail = [0u8; BGZF_EOF_BLOCK.len()];
-        if len >= tail.len() as u64 {
-            input.seek(SeekFrom::Start(len - tail.len() as u64))?;
-            input.read_exact(&mut tail)?;
-        }
-        if tail != BGZF_EOF_BLOCK {
-            return Err(format!(
-                "'{}' is BGZF but lacks its end-of-file block; the download is incomplete",
-                src.display()
-            )
-            .into());
-        }
-    }
+    refuse_cut_bgzf(&mut input, src)?;
     input.seek(SeekFrom::Start(0))?;
     let mut decoder = MultiGzDecoder::new(BufReader::with_capacity(1 << 20, input));
     crate::output::write_atomically(dest, |writer| {
@@ -796,6 +773,8 @@ pub fn ensure_plink_format(
     match format {
         InputFormat::Plink => Ok(input_path.to_path_buf()),
         InputFormat::Vcf | InputFormat::Bcf => {
+            refuse_cut_bgzf(&mut File::open(input_path)?, input_path)?;
+
             // Conversion writes one genome, so a cohort would be merged into a single
             // sample. Refuse before anything else, a cached conversion included.
             let sample_count = variant_file_sample_count(input_path, format)?;
@@ -984,7 +963,23 @@ pub fn ensure_plink_format(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::BGZF_EOF_BLOCK;
     use std::path::Path;
+
+    /// Without its last, empty block every record left in the file still reads well, so the
+    /// converter would write a genome that ends early.
+    #[test]
+    fn a_vcf_cut_between_two_blocks_is_not_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.vcf.gz");
+        let text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tperson\n\
+                    1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n";
+        let mut compressed = Vec::new();
+        noodles_bgzf::io::Writer::new(&mut compressed).write_all(text.as_bytes()).unwrap();
+        fs::write(&path, &compressed[..compressed.len() - BGZF_EOF_BLOCK.len()]).unwrap();
+        let refused = ensure_plink_format(&path, None, None, None, None, None).unwrap_err().to_string();
+        assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
+    }
 
     /// Converting writes one genome, so a two-sample VCF or BCF must fail loudly
     /// with its sample count instead of being merged into one sample.

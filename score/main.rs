@@ -78,7 +78,7 @@ pub struct ScoreArgs {
     #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     pub out: Option<PathBuf>,
 
-    /// Genome build: 37 or 38. Required for PLINK 2 (.pgen) input
+    /// Genome build of the genotypes: 37 or 38. Required for PLINK 2 (.pgen) input
     #[arg(long, value_parser = GenomeBuild::parse)]
     pub build: Option<GenomeBuild>,
 
@@ -248,6 +248,7 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         );
         let prep_start = Instant::now();
         let native_score_files = normalize_score_files(&resolved_score_files, cache_dir.as_deref())?;
+        let builds = native_vcf::Builds::read(args.build, &resolved_score_files)?;
         let native_result = native_vcf::score_vcf_streaming_reporting(
             &args.genotypes,
             &native_score_files,
@@ -255,6 +256,7 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
             score_regions_ref,
             args.inputs.reference.as_deref(),
             args.unmatched_report.as_deref(),
+            &builds,
         )?;
         eprintln!(
             "> Native VCF scoring complete in {:.2?}. Found {} individuals to score and {} overlapping score variants across {} score(s).",
