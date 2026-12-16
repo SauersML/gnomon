@@ -896,8 +896,8 @@ fn open_http_object(url: &str, first_len: usize) -> Result<OpenedObject, Pipelin
     ensure_rustls_provider();
     let client = range_clients(1)?.remove(0);
     let opened = retry_http(url, 0, || first_http_range(&client, url, first_len))?;
-    let (first, len) = match opened {
-        FirstRange::Served { first, len } => (first, len),
+    let (first, len, upload) = match opened {
+        FirstRange::Served { first, len, upload } => (first, len, upload),
         FirstRange::Streams { len } => {
             // The transfer of the whole object may take longer than one range is given.
             let client = Client::builder()
@@ -919,6 +919,7 @@ fn open_http_object(url: &str, first_len: usize) -> Result<OpenedObject, Pipelin
         client,
         url: url.to_string(),
         len,
+        upload: upload.map_or_else(OnceLock::new, OnceLock::from),
     };
     Ok(OpenedObject {
         len: Some(len),
@@ -929,7 +930,8 @@ fn open_http_object(url: &str, first_len: usize) -> Result<OpenedObject, Pipelin
 
 /// How a web server answered the request for an object's first bytes.
 enum FirstRange {
-    Served { first: Vec<u8>, len: u64 },
+    /// The bytes, the object's length and its [`upload_mark`].
+    Served { first: Vec<u8>, len: u64, upload: Option<String> },
     /// It would send the whole object, of `len` bytes when it says so.
     Streams { len: Option<u64> },
 }
@@ -968,6 +970,7 @@ fn first_http_range(
             false,
         ));
     };
+    let upload = upload_mark(response.headers());
     let mut first = Vec::new();
     response
         .take(end + 2)
@@ -983,7 +986,7 @@ fn first_http_range(
             (first.len() as u64) < expected,
         ));
     }
-    Ok(FirstRange::Served { first, len })
+    Ok(FirstRange::Served { first, len, upload })
 }
 
 /// Whether a server's refusal may pass: a 5xx, 408 or 429.
