@@ -325,7 +325,7 @@ impl<const W: usize> Piece<W> {
                 alleles: Alleles::default(),
                 record: Vec::new(),
                 declared: Vec::new(),
-                calls: Calls::Hard { bytes: Vec::new().into(), stride: 0 },
+                calls: Calls::Hard { bytes: Default::default(), stride: 0 },
             },
             calls: Vec::new(),
             tables: Tables::new(columns.lanes()),
@@ -371,7 +371,7 @@ impl<const W: usize> Piece<W> {
     fn plan(&mut self, matches: &Matches<'_, '_>, scorer: &Scorer<'_, W>) {
         self.sites.calls = Calls::Hard { bytes: std::mem::take(&mut self.calls).into(), stride: scorer.row_bytes };
         let joined = matches.rows(self.index, &self.sites);
-        let nothing = Calls::Hard { bytes: Vec::new().into(), stride: 0 };
+        let nothing = Calls::Hard { bytes: Default::default(), stride: 0 };
         if let Calls::Hard { bytes, .. } = std::mem::replace(&mut self.sites.calls, nothing) {
             self.calls = bytes.into_owned();
         }
