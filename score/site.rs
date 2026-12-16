@@ -75,9 +75,15 @@ pub(crate) fn trimmed<'a>(reference: &'a str, alternate: &'a str) -> (&'a str, &
 /// The text of an allele that nobody carries and a row leaves unnamed.
 pub(crate) const UNSEEN: &str = ".";
 
-/// The FORMAT fields of which a 0 says that the file has no data for a person's call. Where a record
-/// names no ALT, a stretch without reads can be written as 0/0 with 0 in these, and such a call is
-/// missing. RGQ stands in for GQ where nobody has a variant.
+/// Whether an ALT field names no allele: it is missing, or holds alone what a gVCF writes for
+/// whatever other allele there may be.
+pub(crate) fn names_no_alternate(alts: &str) -> bool {
+    matches!(alts, "" | "." | "<NON_REF>" | "<*>")
+}
+
+/// The FORMAT fields of which a 0 says that the file has no data for a person's call. Someone without
+/// reads can be written as 0/0 with 0 in these, and such a call is missing. Where a record names an
+/// ALT that holds for the DP alone. RGQ stands in for GQ where nobody has a variant.
 pub(crate) const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
 
 /// The alleles a row holding `known` alone stands for beside it: each allele that `rows`, the
@@ -105,7 +111,7 @@ pub(crate) fn unseen_alleles<'r>(
 pub(crate) fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allele: &'r str) -> Option<&'r str> {
     let differs = |allele: &&str| !allele.starts_with(known);
     if names_no_single_other_allele(other_allele) {
-        let mut candidates = other_allele.split('/').filter(|&allele| allele != UNSEEN);
+        let mut candidates = other_allele.split(BETWEEN_CANDIDATES).filter(|&allele| allele != UNSEEN);
         return if effect_allele == known {
             candidates.find(differs)
         } else {
@@ -123,31 +129,19 @@ pub(crate) fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allel
     Some(unseen).filter(differs)
 }
 
-/// Which side of the variant with `reference` and `alternate` a score row names: `Some(true)` the
-/// REF, `Some(false)` the ALT, and `None` neither. A row naming its other allele names the side of
+/// Which side of the variant with the trimmed `reference` and `alternate` a score row names:
+/// `Some(true)` the REF, `Some(false)` the ALT, and `None` neither. A row naming its other allele names the side of
 /// its effect allele when its trimmed alleles are the variant's; a row naming none, or several
 /// candidates, names the side its effect allele is, beside a listed other allele.
 #[inline]
-pub(crate) fn row_side(
-    effect_allele: &str,
-    other_allele: &str,
-    reference: &str,
-    alternate: &str,
-) -> Option<bool> {
-    let (reference, alternate) = trimmed(reference, alternate);
-    trimmed_side(effect_allele, other_allele, reference, alternate)
-}
-
-/// [`row_side`] for a variant whose alleles are already trimmed.
-#[inline]
-fn trimmed_side(
+fn row_side(
     effect_allele: &str,
     other_allele: &str,
     reference: &str,
     alternate: &str,
 ) -> Option<bool> {
     let (effect, other_is_reference, other_is_alternate) = if names_no_single_other_allele(other_allele) {
-        let listed = |allele: &str| other_allele == "." || other_allele.split('/').any(|c| c == allele);
+        let listed = |allele: &str| other_allele == "." || other_allele.split(BETWEEN_CANDIDATES).any(|c| c == allele);
         (effect_allele, listed(reference), listed(alternate))
     } else {
         let (effect, other) = trimmed(effect_allele, other_allele);
@@ -162,10 +156,14 @@ fn trimmed_side(
     }
 }
 
-/// Other-allele text that names no single allele: "." where the score file gave none, or
-/// candidates separated by '/', as harmonized PGS Catalog files infer them.
+/// What separates the candidates for an other allele that harmonized PGS Catalog files infer: "G/T",
+/// or in some files "GTT,AT".
+const BETWEEN_CANDIDATES: [char; 2] = ['/', ','];
+
+/// Other-allele text that names no single allele: "." where the score file gave none, or several
+/// candidates.
 pub(crate) fn names_no_single_other_allele(other_allele: &str) -> bool {
-    other_allele == "." || other_allele.contains('/')
+    other_allele == "." || other_allele.contains(BETWEEN_CANDIDATES)
 }
 
 /// One variant at a site: a distinct trimmed (REF, ALT), in the site's reading.
@@ -362,7 +360,7 @@ impl<'a> Site<'a> {
         let one_reference = self.reference == SiteReference::Known;
         let mut found: Option<SiteAllele> = None;
         for (index, variant) in self.variants.iter().enumerate() {
-            let allele = match trimmed_side(effect_allele, other_allele, variant.reference, variant.alternate) {
+            let allele = match row_side(effect_allele, other_allele, variant.reference, variant.alternate) {
                 Some(false) => SiteAllele::Alternate(index),
                 Some(true) => SiteAllele::Reference(index),
                 None => continue,

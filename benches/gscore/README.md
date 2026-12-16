@@ -19,7 +19,7 @@ The semantics follow `score_oracle` (gnomon at a5f27055):
   computed in f32. Score columns are sorted by name, and people follow `.fam` order.
 - Inputs are gnomon-native TSV (`variant_id` as `chr:pos`, `effect_allele`,
   `other_allele`, then one weight column per score) or PGS Catalog files, with
-  harmonized or original coordinates chosen as `score/reformat.rs` chooses. A directory
+  harmonized or original coordinates chosen as `score/weights.rs` chooses. A directory
   argument scores every file in it.
 - Not covered: PGEN, VCF, `--keep`, multiple filesets, and recovering `other_allele`
   from `variant_description`.

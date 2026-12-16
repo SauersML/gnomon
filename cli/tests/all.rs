@@ -41,7 +41,7 @@ fn assert_success(output: &Output) {
 }
 
 /// Every file under `root`, keyed by its path relative to `root`. The
-/// `.hwe.project.bin` projection cache is left out: it records the modification
+/// `.hwe.projection-model` file is left out: it records the modification
 /// time of the model it was derived from, so two copies of one model never
 /// share it byte for byte.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -52,7 +52,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let path = entry.expect("directory entry").path();
             if path.is_dir() {
                 pending.push(path);
-            } else if !path.to_string_lossy().ends_with(".hwe.project.bin") {
+            } else if !path.to_string_lossy().ends_with(".hwe.projection-model") {
                 let bytes = fs::read(&path).expect("read");
                 files.insert(
                     path.strip_prefix(root).expect("under root").to_path_buf(),
@@ -311,6 +311,49 @@ fn all_writes_what_the_three_subcommands_write_on_a_multi_sample_vcf() -> TestRe
     Ok(())
 }
 
+/// A VCF of the sites where a person differs from the reference is refused by the
+/// projection phase, until `--absent-is-reference` says what the rest are.
+#[test]
+fn all_takes_absent_variants_as_reference_only_when_told_to() -> TestResult {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("inputs");
+    stage_vcf(&dir, 40)?;
+    let (mut whole, mut sites) = (String::new(), String::new());
+    for line in fs::read_to_string(dir.join("cohort.vcf"))?.lines() {
+        let fields: Vec<&str> = line.split('\t').take(10).collect();
+        let line = fields.join("\t") + "\n";
+        whole.push_str(&line);
+        if fields.last() != Some(&"0/0") {
+            sites.push_str(&line);
+        }
+    }
+    fs::write(dir.join("whole.vcf"), whole)?;
+    fs::write(dir.join("sites.vcf"), sites)?;
+
+    let all = |genotypes: &str, out: &str, option: Option<&str>| {
+        let mut args = vec!["all", "w.tsv", genotypes, "--model", "cohort.hwe.json", "--out", out];
+        args.extend(option);
+        gnomon(&dir, &args, None)
+    };
+    let refused = all("sites.vcf", "out/refused", None);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--absent-is-reference"), "{stderr}");
+    assert!(!dir.join("out/refused.projection_scores.bin").exists());
+
+    assert_success(&all("whole.vcf", "out/whole", None));
+    assert_success(&all("sites.vcf", "out/sites", Some("--absent-is-reference")));
+    let place = |name: &str| -> Result<Vec<f64>, Box<dyn Error>> {
+        let matrix = fs::read(dir.join("out").join(name).with_extension("projection_scores.bin"))?;
+        let values = matrix[32..48].chunks_exact(8);
+        Ok(values.map(|value| f64::from_le_bytes(value.try_into().expect("8 bytes"))).collect())
+    };
+    for (absent, listed) in place("sites")?.into_iter().zip(place("whole")?) {
+        assert!((absent - listed).abs() < 1e-9, "{absent} instead of {listed}");
+    }
+    Ok(())
+}
+
 /// Stages the calls of one man as a consumer DNA file, `genome.txt`, and as
 /// `person.vcf`, on a made-up `reference.fa` that holds the first 3,000,000 bases of
 /// chromosomes 1, X and Y. Also stages a score file `w.tsv` over every seventh
@@ -415,6 +458,12 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
         let progress = run(&["all", "w.tsv", "genome.txt"], options, out);
         assert_eq!(progress.matches("> Converting ").count(), 1, "{progress}");
     }
+    // A stated sex goes before what his calls show.
+    let is_woman = |out: &str| -> Result<bool, Box<dyn Error>> {
+        let fam = fs::read_to_string(only_file_ending_with(&dir.join(out), "genotypes.fam"))?;
+        Ok(fam.split_whitespace().nth(4) == Some("2"))
+    };
+    assert!(is_woman("stated")? && !is_woman("all")?);
     run(&["score", "w.tsv", "genome.txt"], &[], "score/x");
     run(&["project", "genome.txt"], &model, "project/x");
     run(&["sex", "genome.txt"], &[], "sex/x");
@@ -485,6 +534,63 @@ fn a_sex_call_is_written_and_not_printed() -> TestResult {
     let printed = String::from_utf8_lossy(&printed);
     assert!(printed.contains(" of 1 samples"), "{printed}");
     assert!(!printed.contains("male"), "{printed}");
+    Ok(())
+}
+
+/// Nothing is projected or called either: the command line is at fault, not a phase.
+#[test]
+fn an_option_that_does_nothing_for_the_input_stops_the_run() -> TestResult {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("inputs");
+    stage_plink(&dir)?;
+    fs::write(dir.join("person.vcf"), "")?;
+    let before = snapshot(&dir);
+    for (command, option) in [
+        (&["all", "w.tsv", "cohort"][..], &["--panel", "panel.vcf"][..]),
+        (&["all", "w.tsv", "cohort"], &["--reference", "genome.fa"]),
+        (&["all", "w.tsv", "cohort"], &["--set-failed-calls-missing"]),
+        (&["all", "w.tsv", "person.vcf"], &["--inferred-sex", "male"]),
+        (&["project", "cohort"], &["--reference", "genome.fa"]),
+        (&["sex", "person.vcf"], &["--reference", "genome.fa"]),
+    ] {
+        let output = gnomon(&dir, &[command, option].concat(), None);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{command:?} {option:?}: {error}");
+        assert!(error.contains(option[0]) && !error.contains("[all]"), "{command:?} {option:?}: {error}");
+    }
+    assert!(snapshot(&dir) == before, "a refused run wrote or changed a file");
+    Ok(())
+}
+
+#[test]
+fn joint_rows_are_refused_or_left_out_and_named_in_the_scores() -> TestResult {
+    let tmp = tempdir()?;
+    stage_plink(tmp.path())?;
+    let bim = fs::read_to_string(tmp.path().join("cohort.bim"))?;
+    let [chromosome, _, _, position, effect, other] =
+        bim.split_whitespace().take(6).collect::<Vec<_>>()[..]
+    else {
+        panic!("cohort.bim has no first row");
+    };
+    let row = format!("{chromosome}\t{position}\t{effect}\t{other}");
+    fs::write(
+        tmp.path().join("joint.txt"),
+        format!(
+            "#pgs_id=PGS_T\nchr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\tis_interaction\n\
+             {row}\t0.75\tFalse\n{row}\t-0.25\tTrue\n"
+        ),
+    )?;
+
+    let refused = gnomon(tmp.path(), &["all", "joint.txt", "cohort", "--out", "refused"], None);
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("1 for an interaction (is_interaction)") && said.contains("--leave-out-joint-rows"), "{said}");
+    assert!(!tmp.path().join("refused.sscore").exists());
+
+    let scored = ["all", "joint.txt", "cohort", "--leave-out-joint-rows", "--out", "scored"];
+    assert_success(&gnomon(tmp.path(), &scored, None));
+    let scores = fs::read_to_string(tmp.path().join("scored.sscore"))?;
+    assert!(scores.contains("#LEFT_OUT\tPGS_T\t1\t0.250000\n"), "{scores}");
     Ok(())
 }
 
@@ -572,6 +678,7 @@ fn all_out_writes_nothing_beside_a_read_only_input_directory() -> TestResult {
         "cohort_w.matched.tsv",
         "cohort.projection_scores.bin",
         "cohort.projection_scores.metadata.json",
+        "cohort.projection_scores.quality.tsv",
         "cohort.sex.tsv",
     ] {
         fs::rename(inputs.join(standalone), separate.join(standalone))?;
@@ -611,6 +718,10 @@ fn all_out_writes_nothing_beside_a_read_only_input_directory() -> TestResult {
         (
             "projection_scores.metadata.json",
             "cohort.projection_scores.metadata.json",
+        ),
+        (
+            "projection_scores.quality.tsv",
+            "cohort.projection_scores.quality.tsv",
         ),
         ("sex.tsv", "cohort.sex.tsv"),
     ] {
@@ -686,7 +797,7 @@ fn projection_from_a_reparsed_json_matches_the_fit_written_cache() -> TestResult
     let dir = tmp.path().join("cohort");
     stage_plink(&dir)?;
     let json = dir.join("cohort.hwe.json");
-    let cache = dir.join("cohort.hwe.project.bin");
+    let cache = dir.join("cohort.hwe.projection-model");
     let cache_written_by_fit = fs::metadata(&cache)?.modified()?;
 
     assert_success(&gnomon(&dir, &["project", "cohort"], Some(4)));

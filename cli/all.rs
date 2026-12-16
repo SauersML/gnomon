@@ -4,14 +4,17 @@
 //! file that command writes, at the path it uses by default or under `--out PREFIX`.
 //! Only a consumer DNA text file is converted first, once for all three. An input a
 //! phase cannot read fails that phase, as it fails the command, while the other phases
-//! still run and write their outputs.
+//! still run and write their outputs. An option that does nothing for the input stops the
+//! run before any phase.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread::{self, ScopedJoinHandle};
 use std::time::Instant;
 
 use gnomon::map::prefit;
+use gnomon::map::projection_model::projection_file_path;
 use gnomon::output::prefixed_path;
+use gnomon::score::genotype_convert::{InputFormat, detect_input_format};
 use gnomon::score_main::ScoreArgs;
 
 use super::{AllArgs, CliResult, GenotypeArgs, ProjectArgs};
@@ -40,6 +43,10 @@ fn run_phase(name: &'static str, phase: impl FnOnce() -> CliResult) -> PhaseOutc
 /// naming every phase that failed.
 pub(super) fn run(args: AllArgs) -> CliResult {
     let start = Instant::now();
+    let format = detect_input_format(&args.genotypes);
+    if let Some(format) = format {
+        args.inputs.refuse_unused(&args.genotypes, format)?;
+    }
     // One pool, brought up before any phase, so that no phase configures it while
     // another is already using it.
     gnomon::parallel::init_global_thread_pool();
@@ -51,9 +58,11 @@ pub(super) fn run(args: AllArgs) -> CliResult {
             genotypes: args.genotypes.clone(),
             out: args.out.clone(),
             build: args.build,
-            reference: args.inputs.reference.clone(),
+            // Of a VCF or BCF, only the score phase reads it.
+            reference: args.inputs.reference.clone().filter(|_| format == Some(InputFormat::Dtc)),
         },
         model: args.model.clone(),
+        absent_is_reference: args.absent_is_reference,
         output_manifest: args.output_manifest.clone(),
     };
     project_args.convert_consumer_file(args.inputs.panel.as_deref(), args.inputs.inferred_sex)?;
@@ -145,19 +154,18 @@ fn phase_overlap(genotypes: &Path, model: Option<&str>) -> Result<usize, String>
     let genotype_bytes = std::fs::metadata(prefixed_path(&prefix, "bed"))
         .map_err(|_| format!("{} is not a local PLINK fileset", genotypes.display()))?
         .len();
-    let model_json = match model {
-        Some(path) if path.ends_with(".json") => PathBuf::from(path),
+    let model_path = match model {
+        Some(path) if path.ends_with(".json") => projection_file_path(Path::new(path)),
         Some(name) => {
             let info =
                 prefit::lookup_model(name).ok_or_else(|| format!("unknown model '{name}'"))?;
             prefit::cached_model_path(info).map_err(|err| err.to_string())?
         }
-        None => prefixed_path(&prefix, "hwe.json"),
+        None => projection_file_path(&prefixed_path(&prefix, "hwe.json")),
     };
-    let model_bytes = std::fs::metadata(&model_json)
-        .map_err(|_| format!("{} is not on disk yet", model_json.display()))?
-        .len()
-        + std::fs::metadata(model_json.with_extension("project.bin")).map_or(0, |meta| meta.len());
+    let model_bytes = std::fs::metadata(&model_path)
+        .map_err(|_| format!("{} is not on disk yet", model_path.display()))?
+        .len();
     let needed = genotype_bytes.saturating_add(model_bytes).saturating_mul(2);
     let (_, available) = gnomon::memory::memory_bytes();
     if available < needed {

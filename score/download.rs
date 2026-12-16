@@ -4,7 +4,6 @@
 //
 // ========================================================================================
 
-use crate::score::reformat;
 use crate::score::types::{GenomicRegion, parse_chromosome_label};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
@@ -23,31 +22,12 @@ use std::time::Duration;
 //                              Public API
 // ========================================================================================
 
-/// The primary entry point for the persistent download workflow.
-///
-/// This function synchronizes a local directory (`scores_dir`) with a list of
-/// requested PGS IDs. It performs the following steps:
-/// 1. Parses the list of requested PGS IDs.
-/// 2. Checks `scores_dir` for any corresponding `.gnomon.tsv` files that already exist.
-/// 3. For any missing files, it downloads them in parallel from the PGS Catalog.
-/// 4. It reformats the newly downloaded files in parallel into the native format.
-/// 5. It cleans up the intermediate downloaded files.
-/// 6. It returns a complete list of paths to all requested `.gnomon.tsv` files,
-///    including both pre-existing and newly created ones.
-///
-/// # Arguments
-/// * `score_arg` - A comma-separated string of PGS IDs.
-/// * `scores_dir` - The path to the permanent directory where score files should be
-///   stored. This directory will be created if it does not exist.
-///
-/// # Returns
-/// A `Result` containing a [`ResolvedScoreFiles`] struct on success, or a boxed
-/// dynamic error on failure.
+/// The score files of `score_arg`, a comma-separated list of PGS IDs that may each name a region,
+/// downloading from the PGS Catalog those `scores_dir` does not hold yet.
 pub fn resolve_and_download_scores(
     score_arg: &str,
     scores_dir: &Path,
 ) -> Result<ResolvedScoreFiles, Box<dyn Error + Send + Sync>> {
-    // --- Stage 1: Setup and State Synchronization ---
     fs::create_dir_all(scores_dir)?;
     eprintln!(
         "> Checking for score files in permanent directory: {}",
@@ -91,107 +71,20 @@ pub fn resolve_and_download_scores(
         return Err("No valid PGS IDs provided in --score argument.".into());
     }
 
-    let mut existing_native_paths = Vec::new();
-    let mut files_to_reformat = Vec::new();
-    let mut ids_to_download = Vec::new();
-
-    // Check for existing files: final .gnomon.tsv or intermediate .txt.gz
+    let (mut paths, mut missing) = (Vec::new(), Vec::new());
     for id in &requested_pgs_ids {
-        let native_path = scores_dir.join(format!("{id}.gnomon.tsv"));
-        let temp_gz_path = scores_dir.join(format!("{id}.txt.gz"));
-
-        // A conversion an older gnomon wrote is converted again, from the download.
-        if reformat::conversion_is_current(&native_path) {
-            existing_native_paths.push(native_path);
-        } else if temp_gz_path.exists() {
-            eprintln!("> Found existing downloaded file for {id}. Skipping download.");
-            files_to_reformat.push((temp_gz_path, native_path));
+        let path = scores_dir.join(format!("{id}.txt.gz"));
+        if path.exists() {
+            paths.push(path);
         } else {
-            ids_to_download.push(id.clone());
+            missing.push(id.clone());
         }
     }
-
-    eprintln!(
-        "> Found {} existing reformatted score files. Found {} existing downloaded files. Need to download {}.",
-        existing_native_paths.len(),
-        files_to_reformat.len(),
-        ids_to_download.len()
-    );
-
-    // --- Stage 2: Conditional Download ---
-    if !ids_to_download.is_empty() {
-        let newly_downloaded = download_missing_files(&ids_to_download, scores_dir)?;
-        files_to_reformat.extend(newly_downloaded);
-    }
-
-    // --- Stage 3: Conditional Reformatting ---
-    if files_to_reformat.is_empty() {
-        eprintln!("> All required score files are already present and converted.");
-        return Ok(ResolvedScoreFiles {
-            paths: existing_native_paths,
-            regions: region_overrides,
-        });
-    }
-
-    eprintln!(
-        "> Reformatting {} score files into gnomon-native format...",
-        files_to_reformat.len()
-    );
-
-    let reformatted = files_to_reformat
-        .into_par_iter()
-        .map(
-            |(input_path, final_native_path)| -> Result<(Option<PathBuf>, Option<reformat::SkipSummary>), DownloadError> {
-                let outcome = reformat::reformat_pgs_file(&input_path, &final_native_path)
-                    .map_err(DownloadError::Reformat)?;
-
-                if outcome.wrote_output {
-                    // Clean up the original downloaded file immediately after successful reformatting.
-                    fs::remove_file(&input_path)
-                        .map_err(|e| DownloadError::Io(e, input_path.clone()))?;
-
-                    Ok((Some(final_native_path), outcome.skip_summary))
-                } else {
-                    if let Some(warning) = outcome.warning {
-                        eprintln!("> Warning: {warning}");
-                    } else {
-                        eprintln!(
-                            "> Warning: Unsupported score format for '{}'; skipping.",
-                            input_path.display()
-                        );
-                    }
-                    Ok((None, None))
-                }
-            },
-        )
-        .collect::<Result<Vec<(Option<PathBuf>, Option<reformat::SkipSummary>)>, _>>()?;
-
-    let mut new_native_paths = Vec::with_capacity(reformatted.len());
-    let mut skip_summaries = Vec::new();
-    for (path, summary) in reformatted {
-        if let Some(path) = path {
-            new_native_paths.push(path);
-        }
-        if let Some(summary) = summary {
-            skip_summaries.push(summary);
-        }
-    }
-    reformat::emit_overall_skip_summary(&skip_summaries);
-
-    eprintln!("> Reformatting complete.");
-
-    // --- Stage 4: Final Aggregation ---
-    existing_native_paths.extend(new_native_paths);
-    if existing_native_paths.is_empty() {
-        return Err(
-            "No compatible score files remained after download/reformat. \
-Scores that only provide dosage-specific weights \
-('dosage_0_weight', 'dosage_1_weight', 'dosage_2_weight') are currently unsupported."
-                .into(),
-        );
+    if !missing.is_empty() {
+        paths.extend(download_missing_files(&missing, scores_dir)?);
     }
     Ok(ResolvedScoreFiles {
-        paths: existing_native_paths,
+        paths,
         regions: region_overrides,
     })
 }
@@ -200,14 +93,12 @@ Scores that only provide dosage-specific weights \
 //                             Private implementation
 // ========================================================================================
 
-/// A specialized error type for the download and reformat workflow.
 #[derive(Debug)]
 pub enum DownloadError {
     Io(io::Error, PathBuf),
     Network(String),
     InvalidId(String),
     InvalidRegion(String),
-    Reformat(reformat::ReformatError),
     RuntimeCreation(io::Error),
 }
 
@@ -223,7 +114,6 @@ impl Display for DownloadError {
                 "Invalid ID format for '{s}'. All IDs must start with 'PGS'."
             ),
             DownloadError::InvalidRegion(s) => write!(f, "Invalid region specification: {s}"),
-            DownloadError::Reformat(e) => write!(f, "{e}"),
             DownloadError::RuntimeCreation(e) => write!(f, "Failed to create async runtime: {e}"),
         }
     }
@@ -233,7 +123,6 @@ impl Error for DownloadError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             DownloadError::Io(e, _) => Some(e),
-            DownloadError::Reformat(e) => Some(e),
             DownloadError::RuntimeCreation(e) => Some(e),
             _ => None,
         }
@@ -385,7 +274,7 @@ fn download_once(
 fn download_missing_files(
     pgs_ids: &[String],
     target_dir: &Path,
-) -> Result<Vec<(PathBuf, PathBuf)>, DownloadError> {
+) -> Result<Vec<PathBuf>, DownloadError> {
     eprintln!(
         "> Downloading {} missing score files from PGS Catalog...",
         pgs_ids.len()
@@ -405,8 +294,7 @@ fn download_missing_files(
     let results: Result<Vec<_>, DownloadError> = pgs_ids
         .par_iter()
         .map(|id| {
-            let temp_gz_path = target_dir.join(format!("{id}.txt.gz"));
-            let final_native_path = target_dir.join(format!("{id}.gnomon.tsv"));
+            let path = target_dir.join(format!("{id}.txt.gz"));
             let url = format!(
                 "https://ftp.ebi.ac.uk/pub/databases/spot/pgs/scores/{id}/ScoringFiles/Harmonized/{id}_hmPOS_GRCh38.txt.gz"
             );
@@ -416,12 +304,12 @@ fn download_missing_files(
             pb.set_message(format!("Downloading {id}..."));
             pb.enable_steady_tick(Duration::from_millis(100));
 
-            if let Err(error) = download(&client, &url, &temp_gz_path, &RETRY_WAITS) {
+            if let Err(error) = download(&client, &url, &path, &RETRY_WAITS) {
                 pb.finish_with_message(format!("Failed: {id}"));
                 return Err(error);
             }
             pb.finish_with_message(format!("Downloaded {id}"));
-            Ok((temp_gz_path, final_native_path))
+            Ok(path)
         })
         .collect();
 

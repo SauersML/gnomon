@@ -25,7 +25,6 @@ use crate::calibrate::model::{
 use crate::calibrate::runtime::on_gam_pool;
 use crate::calibrate::table::{TrainingTable, column};
 
-use gam::FailureCategory;
 use gam::data::{DataSchema, EncodedDataset};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::families::gamlss::{GaussianLocationScaleFitResult, GaussianLocationScaleTermSpec};
@@ -45,83 +44,18 @@ use gam::types::{LinkFunction, WigglePenaltyConfig};
 use ndarray::{Array1, s};
 
 /// Errors surfaced by the training adapter.
-///
-/// A failed gam fit keeps gam's typed error whole, under the variant of its
-/// fixed category (gam#2937), so a caller branches on what stopped the fit
-/// without reading the text.
 #[derive(Debug)]
 pub enum EstimationError {
-    /// The outer search declined a certified optimum that an evaluated state
-    /// beats and certified nothing in its place (gam#2953). The error names the
-    /// checkpoint to resume from.
-    DominatedCertifiedPlateau(WorkflowError),
-    /// An outer smoothing search or an inner solve ended without its
-    /// convergence certificate.
-    Convergence(WorkflowError),
-    /// Outer startup validation refused every candidate seed.
-    StartupSeeds(WorkflowError),
-    /// gam's own consistency contract failed: an engine defect.
-    Invariant(WorkflowError),
-    /// gam refused the configuration, the data or the problem's size.
-    Input(WorkflowError),
-    /// A factorization, eigendecomposition, root solve or row quantity failed.
-    Numerical(WorkflowError),
-    /// A quadrature did not reach its tolerance.
-    Integration(WorkflowError),
-    /// The failure reached gam's boundary as prose, so gam knows no category.
-    Unclassified(WorkflowError),
+    /// gam refused or failed the fit; the message starts with gam's category and name for it.
+    Fit(WorkflowError),
     /// A gam call outside a fit whose interface reports only text.
     Gam(String),
     Domain(String),
 }
 
-impl EstimationError {
-    /// The typed gam fit failure, when a fit is what failed.
-    pub fn fit_failure(&self) -> Option<&WorkflowError> {
-        match self {
-            Self::DominatedCertifiedPlateau(error)
-            | Self::Convergence(error)
-            | Self::StartupSeeds(error)
-            | Self::Invariant(error)
-            | Self::Input(error)
-            | Self::Numerical(error)
-            | Self::Integration(error)
-            | Self::Unclassified(error) => Some(error),
-            Self::Gam(_) | Self::Domain(_) => None,
-        }
-    }
-}
-
-/// Whether gam's error ends in a dominated certified plateau, seen through the
-/// layers that only carry it.
-fn ends_in_dominated_plateau(error: &WorkflowError) -> bool {
-    match error {
-        WorkflowError::Fit(failure) => matches!(
-            failure.estimation_error(),
-            Some(GamEstimationError::DominatedCertifiedPlateau { .. })
-        ),
-        WorkflowError::SpatialUnderresolved {
-            refit_failure: Some(refit_failure),
-            ..
-        } => ends_in_dominated_plateau(refit_failure),
-        _ => false,
-    }
-}
-
 impl From<WorkflowError> for EstimationError {
     fn from(error: WorkflowError) -> Self {
-        if ends_in_dominated_plateau(&error) {
-            return Self::DominatedCertifiedPlateau(error);
-        }
-        match error.failure_category() {
-            FailureCategory::Convergence => Self::Convergence(error),
-            FailureCategory::StartupSeeds => Self::StartupSeeds(error),
-            FailureCategory::Invariant => Self::Invariant(error),
-            FailureCategory::Input => Self::Input(error),
-            FailureCategory::Numerical => Self::Numerical(error),
-            FailureCategory::Integration => Self::Integration(error),
-            FailureCategory::Unclassified => Self::Unclassified(error),
-        }
+        Self::Fit(error)
     }
 }
 
@@ -134,14 +68,7 @@ impl From<GamEstimationError> for EstimationError {
 impl std::fmt::Display for EstimationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::DominatedCertifiedPlateau(error)
-            | Self::Convergence(error)
-            | Self::StartupSeeds(error)
-            | Self::Invariant(error)
-            | Self::Input(error)
-            | Self::Numerical(error)
-            | Self::Integration(error)
-            | Self::Unclassified(error) => write!(
+            Self::Fit(error) => write!(
                 f,
                 "gam error [{}, {}]: {error}",
                 error.failure_category(),
@@ -260,6 +187,8 @@ pub fn train_model(
             config: config.clone(),
             saved,
             competing,
+            followed_ages: matches!(table.family, ModelFamily::Survival)
+                .then(|| followed_ages(&table.data)),
         })
     })
     .map_err(EstimationError::Gam)?
@@ -394,6 +323,17 @@ fn cubic_link_wiggle() -> LinkWiggleConfig {
     }
 }
 
+/// The lowest entry and the highest exit age of the rows with positive weight.
+fn followed_ages(data: &EncodedDataset) -> [f64; 2] {
+    let [entry, exit, weights] =
+        [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, WEIGHT_COLUMN].map(|name| column(data, name));
+    (0..weights.len())
+        .filter(|&row| weights[row] > 0.0)
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[first, last], row| {
+            [first.min(entry[row]), last.max(exit[row])]
+        })
+}
+
 /// The survival marginal-slope fits of the target event and, where a weighted row has one, of the
 /// competing event. The likelihood of two causes factors by cause, so each is its own fit on the same
 /// rows with the other's events as censoring.
@@ -464,7 +404,7 @@ fn fit_survival(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calibrate::model::{PcSmoothConfig, SmoothConfig, SurvivalModelConfig};
+    use crate::calibrate::model::{PcSmoothConfig, Prediction, SmoothConfig, SurvivalModelConfig};
     use crate::calibrate::table::tests::{Columns, cells, train_on, write_tsv};
     use crate::calibrate::table::{PredictionTable, TableError, load_prediction_table};
     use gam::families::bms::LatentMeasureKind;
@@ -576,8 +516,7 @@ mod tests {
         assert!(predicted.mean.iter().all(|risk| risk.is_finite() && *risk > 0.0 && *risk < 1.0));
         // The point is gam's posterior mean, so it is not Φ of the probit index η at the fitted
         // coefficients; the index comes with its posterior SD.
-        let se_eta = predicted.se_eta.expect("a binary prediction carries the index's posterior SD");
-        assert!(se_eta.iter().all(|se| se.is_finite() && *se > 0.0));
+        assert!(predicted.se_eta.iter().all(|se| se.is_finite() && *se > 0.0));
         let directory = tempfile::tempdir().expect("model directory");
         let loaded = saved_and_loaded(&model, &directory.path().join("model.json"));
         let restored = loaded.predict(&rows).expect("predict with the loaded model").mean;
@@ -617,8 +556,12 @@ mod tests {
             &["score", "sex", "PC1", "PC2"]
         );
         let rows = to_predict(&model, &columns).expect("a prediction table");
-        let predicted = model.predict(&rows).expect("predict the training rows").mean;
+        let Prediction { mean: predicted, standard_deviation, .. } =
+            model.predict(&rows).expect("predict the training rows");
         assert!(predicted.iter().all(|value| value.is_finite()));
+        // What the terms leave over is a wave of amplitude 0.2, so of standard deviation 0.14.
+        let spread = standard_deviation.expect("a continuous trait has one");
+        assert!(spread.iter().all(|sd| *sd > 0.01 && *sd < 0.5), "{spread}");
         let directory = tempfile::tempdir().expect("model directory");
         let path = directory.path().join("model.json");
         let loaded = saved_and_loaded(&model, &path);
@@ -714,6 +657,16 @@ mod tests {
     }
 
     #[test]
+    fn the_training_ages_are_those_of_weighted_rows() {
+        let mut columns = survival_columns(32);
+        let table = train_on(&columns, true, 0, &[]).expect("a training table");
+        assert_eq!(followed_ages(&table.data), [20.0, 52.0]);
+        columns.push(("weights", cells(32, |row| u8::from(row % 5 != 0 && row % 13 != 12))));
+        let table = train_on(&columns, true, 0, &[]).expect("a weighted training table");
+        assert_eq!(followed_ages(&table.data), [21.0, 51.0]);
+    }
+
+    #[test]
     fn a_configuration_the_table_or_gam_cannot_serve_is_refused_before_fitting() {
         use crate::calibrate::model::SurvivalTimeWiggleConfig;
         let table = train_on(&survival_columns(32), true, 0, &[]).expect("a training table");
@@ -739,34 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn every_gam_failure_category_and_a_dominated_plateau_keep_their_own_variant() {
-        let raised = |category| {
-            EstimationError::from(WorkflowError::from(FitFailure::Raised {
-                category,
-                reason: "refused".to_string(),
-            }))
-        };
-        let cases: [(FailureCategory, fn(&EstimationError) -> bool); 7] = [
-            (FailureCategory::Convergence, |e| matches!(e, EstimationError::Convergence(_))),
-            (FailureCategory::StartupSeeds, |e| matches!(e, EstimationError::StartupSeeds(_))),
-            (FailureCategory::Invariant, |e| matches!(e, EstimationError::Invariant(_))),
-            (FailureCategory::Input, |e| matches!(e, EstimationError::Input(_))),
-            (FailureCategory::Numerical, |e| matches!(e, EstimationError::Numerical(_))),
-            (FailureCategory::Integration, |e| matches!(e, EstimationError::Integration(_))),
-            (FailureCategory::Unclassified, |e| matches!(e, EstimationError::Unclassified(_))),
-        ];
-        for (category, is_its_variant) in cases {
-            let error = raised(category);
-            assert!(is_its_variant(&error), "{category} mapped to {error:?}");
-            assert_eq!(
-                error.fit_failure().map(WorkflowError::failure_category),
-                Some(category)
-            );
-            assert!(error.to_string().starts_with(&format!("gam error [{category}, ")), "{error}");
-        }
-
-        // A plateau refusal is a convergence failure to gam; it keeps its own variant through the
-        // context an orchestration layer puts in front of it.
+    fn a_failed_fit_starts_with_gams_category_and_name_for_it() {
         let plateau = GamEstimationError::DominatedCertifiedPlateau {
             context: "marginal-slope".to_string(),
             kind: gam_problem::DominanceRefusalKind::IncumbentUnescapableSaddle,
@@ -784,14 +710,10 @@ mod tests {
         };
         let error = EstimationError::from(WorkflowError::from(
             FitFailure::from(plateau).context("marginal-slope fit failed"),
-        ));
-        assert!(matches!(error, EstimationError::DominatedCertifiedPlateau(_)), "{error:?}");
-        assert!(
-            error
-                .to_string()
-                .starts_with("gam error [convergence, EstimationError::DominatedCertifiedPlateau]: "),
-            "{error}"
-        );
+        ))
+        .to_string();
+        let start = "gam error [convergence, EstimationError::DominatedCertifiedPlateau]: ";
+        assert!(error.starts_with(start), "{error}");
     }
 
     #[test]
@@ -834,6 +756,27 @@ mod tests {
             assert!((expected - actual).abs() < 1e-10);
         }
         assert!((one.absolute_risk.expect("absolute risk")[0] - restored[17]).abs() < 1e-10);
+
+        // A window that leaves the training ages, 20 to 52, has no risk and changes no other row's.
+        let mut leaving = columns.clone();
+        leaving[0].1[5] = "19".to_string();
+        leaving[1].1[3] = "53".to_string();
+        leaving[0].1[9] = "60".to_string();
+        leaving[1].1[9] = "70".to_string();
+        let leaving = to_predict(&loaded, &leaving).expect("ages outside training");
+        let leaving = loaded.predict_survival(&leaving).expect("predict outside the training ages");
+        let absolute = leaving.absolute_risk.expect("the competing event's fit");
+        for row in 0..n {
+            let risks = [leaving.conditional_risk[row], leaving.net_risk_exit[row], absolute[row]];
+            if [3, 5, 9].contains(&row) {
+                assert!(risks.iter().all(|risk| risk.is_nan()), "row {row}: {risks:?}");
+            } else {
+                let expected = [after.conditional_risk[row], after.net_risk_exit[row], restored[row]];
+                for (risk, expected) in risks.iter().zip(expected) {
+                    assert!((risk - expected).abs() < 1e-10, "row {row}: {risk} vs {expected}");
+                }
+            }
+        }
 
         // A bundle of another version, or holding gam models of another version, is refused by name.
         let json: serde_json::Value =
