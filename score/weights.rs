@@ -346,11 +346,6 @@ impl StatedBuilds {
         Ok(())
     }
 
-    /// Whether no build is left to check.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Refuses a file on another build than `genotypes`, which `source` tells.
     pub(crate) fn check(&self, genotypes: u8, source: &str) -> Result<(), String> {
         self.0.iter().find(|(build, _)| **build != genotypes).map_or(Ok(()), |(build, path)| {

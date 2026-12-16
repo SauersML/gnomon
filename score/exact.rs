@@ -181,42 +181,6 @@ impl WeightSpan {
     }
 }
 
-/// Two carry-free i64 limbs for one score: `v = hi * 2^bits + lo`, with `lo` in `[0, 2^bits)`.
-/// A cell receives at most one term per entry, so for `terms` entries whose integers need
-/// `term_bits` bits (sign included) neither limb's running sum can overflow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Split {
-    pub(crate) bits: u32,
-}
-
-impl Split {
-    /// The middle of the feasible window, or `None` when two i64 limbs cannot hold the sums.
-    pub(crate) fn plan(term_bits: u32, terms: u64) -> Option<Self> {
-        if term_bits > 128 {
-            return None;
-        }
-        let count_bits = 64 - terms.checked_add(1)?.leading_zeros() as i32;
-        let low = (term_bits as i32 + count_bits - 62).max(1);
-        let high = 62 - count_bits;
-        (low <= high).then(|| Self {
-            bits: ((low + high) / 2) as u32,
-        })
-    }
-
-    #[inline(always)]
-    pub(crate) fn parts(self, v: i128) -> (i64, i64) {
-        (
-            (v & ((1i128 << self.bits) - 1)) as i64,
-            (v >> self.bits) as i64,
-        )
-    }
-
-    #[inline(always)]
-    pub(crate) fn join(self, lo: i64, hi: i64) -> i128 {
-        (i128::from(hi) << self.bits) + i128::from(lo)
-    }
-}
-
 /// `v * 2^exp / q` rounded to the nearest f64, ties to even, for any nonzero q.
 fn round_quotient(v: i128, exp: i32, q: u128) -> f64 {
     assert!(q >= 1);
@@ -609,38 +573,6 @@ mod tests {
         assert_eq!(plan.quotient(i128::MAX, u32::MAX), 2147483648.5);
         assert_eq!(plan.quotient(0, u32::MAX), 0.0);
         assert_eq!(plan.quotient(12345, 0), 0.0);
-    }
-
-    #[test]
-    fn impossible_splits_are_rejected_without_wrapping() {
-        assert!(Split::plan(1, u64::MAX).is_none());
-        assert!(Split::plan(u32::MAX, 1).is_none());
-    }
-
-    #[test]
-    fn limb_splits_join_exactly_and_refuse_ranges_they_cannot_hold() {
-        // PGS004525: 79-bit terms over 1.07 M variants fit; a 100-bit range over 2^21 does not.
-        let split = Split::plan(79, 1_068_120).expect("fits two limbs");
-        assert!((38..=41).contains(&split.bits));
-        assert!(Split::plan(100, 1 << 21).is_none());
-        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
-        let (mut lo, mut hi, mut exact) = (0i64, 0i64, 0i128);
-        for _ in 0..1_068_120 {
-            let magnitude =
-                (i128::from(rng.next()) << 16 | i128::from(rng.next() >> 48)) & ((1i128 << 78) - 1);
-            let term = if rng.next() & 1 == 1 {
-                -magnitude
-            } else {
-                magnitude
-            };
-            let (l, h) = split.parts(term);
-            assert!(l >= 0 && l < 1 << split.bits);
-            assert_eq!(split.join(l, h), term);
-            lo = lo.checked_add(l).expect("lo limb overflow");
-            hi = hi.checked_add(h).expect("hi limb overflow");
-            exact += term;
-        }
-        assert_eq!(split.join(lo, hi), exact);
     }
 
     #[test]

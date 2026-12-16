@@ -90,13 +90,6 @@ pub fn score(
     let mut weights = Weights::read(files, unmatched_report.is_some())?;
     weights.report();
     weights.builds.settle(files.genome_build.or(source.build().map(|build| (build, "by the contig lengths of the header"))))?;
-    if !weights.builds.is_empty() {
-        for (chrom, positions) in source.loci()? {
-            if let (Some(chromosome), Some(&last)) = (chrom.number(), positions.iter().max()) {
-                weights.builds.check_position((chromosome, last))?;
-            }
-        }
-    }
 
     let scores = weights.names.len();
     if let Some(blocks) = blocks {
@@ -107,7 +100,7 @@ pub fn score(
     // The column of a block has room for all of its score.
     let spans: Vec<WeightSpan> =
         weights.spans.iter().flat_map(|span| std::iter::repeat_n(span, per_score)).cloned().collect();
-    let arithmetic = Columns::new(&spans, &columns, source.unit())?;
+    let arithmetic = Columns::new(&spans, source.unit());
     drop(spans);
 
     let places: Option<Vec<u32>> = keep.map(|_| kept.iter().map(|&place| place as u32).collect());
@@ -124,6 +117,11 @@ pub fn score(
             let mut join =
                 Join::new(&held, weights.pairs(), scores, people.len(), blocks, unmatched_report.is_some());
             sums.add(source, &held, &mut join, &settings)?;
+            for (chrom, highest) in source.highest() {
+                if let Some(chromosome) = chrom.number() {
+                    weights.builds.check_position((chromosome, *highest))?;
+                }
+            }
             found.merge(join.finish());
         }
         Ok::<_, Box<dyn Error + Send + Sync>>(started.expect("the chromosomes are in one group at least").1)
