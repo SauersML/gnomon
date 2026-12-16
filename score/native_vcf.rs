@@ -5046,7 +5046,9 @@ fn resolve_keep_indices(
     let mut indices: Vec<usize> = requested.into_iter().collect();
     indices.sort_unstable();
     Ok(indices)
-}fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error + Send + Sync>> {
+}
+
+fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error + Send + Sync>> {
     let file = File::open(path)?;
     if path
         .extension()
@@ -5382,6 +5384,78 @@ mod tests {
                     ),
                     "{context}"
                 );
+            }
+        }
+    }
+
+    /// Three people whose calls differ inside the same blocks: with reads, without any, and not
+    /// called. Each scores alike alone and among the others, at any number of threads, and wherever
+    /// the compressed file is cut. A block says nothing of an insertion or a deletion inside it, so
+    /// such rows are reported.
+    #[test]
+    fn people_with_different_calls_in_a_block_score_as_they_do_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">\n\
+             ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Fewest reads\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\tP3\n\
+             1\t90\t.\tT\t<NON_REF>\t.\t.\tEND=199\tGT:DP:GQ:MIN_DP\t0/0:30:81:27\t0/0:0:0:0\t./.:.:.:.\n\
+             1\t200\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT\t0/1\t0/0\t1/1\n\
+             1\t201\t.\tT\t<NON_REF>\t.\t.\tEND=400\tGT:DP\t0/0:9\t0/0:9\t0/0:0\n";
+        let (vcf, bcf) = write_vcf_and_bcf(dir.path(), "people", text);
+        let mut paths = vec![vcf, bcf];
+        let binary = bcf_bytes(text);
+        for block_len in [1, 7, 100] {
+            for (kind, bytes) in [("vcf.gz", text.as_bytes()), ("bcf", &binary[..])] {
+                let path = dir.path().join(format!("cut{block_len}.{kind}"));
+                std::fs::write(&path, bgzf_bytes(bytes, block_len)).expect("write cut file");
+                paths.push(path);
+            }
+        }
+        let score = dir.path().join("score.gnomon.tsv");
+        std::fs::write(
+            &score,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tC\tCAT\t1\n1:100\tCA\tC\t2\n1:101\tA\tG\t4\n\
+             1:150\tC\tT\t8\n1:199\tT\tG\t16\n1:200\tC\tT\t32\n1:201\tT\tA\t64\n1:300\tG\tT\t128\n",
+        )
+        .expect("write score");
+        let mut bases = [b'T'; 400];
+        bases[99..102].copy_from_slice(b"CAG");
+        bases[149] = b'C';
+        let genome = dir.path().join("genome.fa");
+        std::fs::write(&genome, format!(">1\n{}\n", String::from_utf8_lossy(&bases))).expect("write genome");
+        // P1 has every reference call, P2 none in the first block, P3 none in either.
+        let expected = [("P1", 216.0, 0), ("P2", 128.0, 3), ("P3", 64.0, 5)];
+        for path in &paths {
+            for threads in [1, 8] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
+                let score_of = |keep: Option<&Path>| {
+                    let report = dir.path().join("unmatched.tsv");
+                    let files = std::slice::from_ref(&score);
+                    let result = pool
+                        .install(|| score_vcf_streaming_reporting(path, files, keep, None, Some(&genome), Some(&report)))
+                        .expect("score");
+                    assert_eq!(result.score_variant_counts, [6]);
+                    assert_eq!(
+                        std::fs::read_to_string(&report).expect("report"),
+                        "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n\
+                         S\t1:100\tC\tCAT\tno_allele_pair\t./C\n\
+                         S\t1:100\tCA\tC\tno_allele_pair\t./C\n"
+                    );
+                    (result.sums(), result.missing_counts)
+                };
+                let context = format!("{} with {threads} threads", path.display());
+                let together = (expected.map(|(_, sum, _)| sum).to_vec(), expected.map(|(.., missing)| missing).to_vec());
+                assert_eq!(score_of(None), together, "{context}");
+                for (person, sum, missing) in expected {
+                    let keep = dir.path().join("keep.txt");
+                    std::fs::write(&keep, format!("{person}\n")).expect("write keep");
+                    assert_eq!(score_of(Some(keep.as_path())), (vec![sum], vec![missing]), "{person} in {context}");
+                }
             }
         }
     }
