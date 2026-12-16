@@ -582,7 +582,7 @@ fn dominant_and_recessive_rows_count_as_in_plink2() {
                 std::fs::write(&table, format!("#pgs_id=P\n{columns}\n{row}\n")).unwrap();
                 let mut source = VariantCalls::open(&cohort).unwrap();
                 let scored = score(&mut source, &ScoreFiles::new(&[table.clone()]), &Options::default()).unwrap();
-                let counted = tenths.map(|of_t| {
+                let counted = tenths.map(|of_t: i32| {
                     let copies = if effect == "T" { of_t } else { 20 - of_t };
                     f64::from(if dominant { copies.min(10) } else { (copies - 10).max(0) }) / 20.0
                 });
