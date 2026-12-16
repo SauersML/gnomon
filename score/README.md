@@ -41,6 +41,15 @@ awk '{print $2}' arrays.fam | head -n 256 > keep.txt
 ./gnomon/target/release/gnomon score "PGS003725" arrays --keep keep.txt
 ```
 
+#### Genome builds
+
+A score named by its PGS ID is downloaded for GRCh38. A VCF or BCF is scored at the
+positions it has, so its build has to be the score's. gnomon compares the contig lengths
+in its header with the build the score file states and refuses two that differ; a header
+without lengths gets a warning. `--build` states the build of the genotypes where the
+header is wrong or silent. For a file of one person on GRCh37, `--panel PANEL.vcf` moves
+the calls to GRCh38.
+
 #### Choosing where outputs go
 
 By default the results land beside the genotypes as `<genotypes>_<score stem>.sscore`
@@ -58,7 +67,7 @@ caches (`gnomon_score_cache/`).
 
 Nothing is written beside the genotypes or the score files, so the inputs may sit in a
 read-only or shared directory. Concurrent runs on the same inputs are safe when their
-prefixes differ. BCF, DTC and `--panel` inputs are converted to PLINK into a
+prefixes differ. DTC and `--panel` inputs are converted to PLINK into a
 `<stem>.<key>.gnomon_cache/` directory under `gnomon_score_cache/`. One genotype-side
 intermediate still goes beside the genotypes: the re-sorted fileset written when a
 `.bim` is out of order (`<prefix>.sorted.{bed,bim,fam}`).
