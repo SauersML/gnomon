@@ -9,7 +9,7 @@
 
 use super::bgzf;
 use super::object::Object;
-use crate::files::VariantFormat;
+use super::VariantFormat;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};

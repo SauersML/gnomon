@@ -19,7 +19,7 @@ pub(crate) mod records;
 pub(crate) mod stream;
 
 use crate::assembly::build_with_lengths;
-use crate::files::{VariantFormat, has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths};
+use crate::files::{has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths};
 use crate::pipeline_error::PipelineError;
 use crate::score::types::parse_chromosome_label;
 use crate::variant_header::{HeaderRead, read_bcf_header, read_vcf_header};
@@ -38,6 +38,12 @@ type BoxError = Box<dyn Error + Send + Sync>;
 /// Blocks inflated per rayon worker in one batch; a batch of plain text or gzip members reads as
 /// many blocks' worth of bytes.
 pub(crate) const BLOCKS_PER_WORKER: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VariantFormat {
+    Bcf,
+    Vcf,
+}
 
 /// A VCF or BCF file open at its first record.
 pub(crate) struct VariantFile {
