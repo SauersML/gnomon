@@ -369,6 +369,28 @@ def known(root):
         ("ref", 2 / 3.0, 0.0), ("both", 1.5, 100 / 3.0), ("het", 1.0, 0.0), ("none", 1.0, 100 / 3.0), ("hom", 2 / 3.0, 0.0)]))
 
 
+def haploid(root):
+    """Two men and two women on an autosome, X, Y and MT. As in plink2, a man's one call on X is two copies, and
+    a call on Y or MT is one, however the file writes it."""
+    people = ["man_alt", "man_ref", "woman_alt", "woman_het"]
+    table = [("1", 5000000, "01 00 11 01", "1000 200 1900 800"), ("X", 5000000, "1 0 11 01", "900 200 1900 800"),
+             ("Y", 5000000, "1 0 . .", "900 200 . ."), ("MT", 5000, "1 0 1 0", "900 200 700 100")]
+    sites = [Site(c, pos, ["A", "G"], [None if x == "." else tuple(map(int, x)) for x in calls.split()]) for c, pos, calls, _ in table]
+    dosages = {(s.id, i): None if x == "." else int(x) for s, (_, _, _, row) in zip(sites, table) for i, x in enumerate(row.split())}
+    copies = {(s.id, i): 2 if s.chrom == "X" and len(call) == 1 else 1 for s in sites for i, call in enumerate(s.calls) if call}
+    chroms, rows = [s.chrom for s in sites], [(s.id, "G", "A") for s in sites]
+    write_bed(root + "/haploid", sites, people, [1, 1, 2, 2])
+    write(root + "/haploid.vcf", vcf_text(sites, chroms, people))
+    write(root + "/haploid_ds.vcf", vcf_text(sites, chroms, people, dosages))
+    names, weights = ["ON_" + c for c in chroms], [["01"[i == k] for k in range(4)] for i in range(4)]
+    native_scores(root + "/haploid.tsv", rows, names, weights)
+    calls = {s.id: s.calls for s in sites}
+    exact_scores(root + "/haploid.expected", rows, names, weights, people,
+                 lambda site, _, i: calls[site][i] and 1000 * sum(calls[site][i]) * copies[site, i])
+    exact_scores(root + "/haploid_ds.expected", rows, names, weights, people,
+                 lambda site, _, i: calls[site][i] and dosages[site, i] * copies[site, i])
+
+
 def insertions(root):
     """One position with 40 insertions into the same repeat, in a .bim, which does not say which allele is REF."""
     sites = [Site("1", 5000, ["C", "C" + "A" * k], [(0, int(i == k)) for i in range(50)]) for k in range(1, 41)]
@@ -519,6 +541,7 @@ def small(root):
     write(root + "/dosage.vcf", vcf_text(biallelic, chroms[:3], people, dosages))
     small_scores(root, rng, sites, people, dosages)
     known(root)
+    haploid(root)
     insertions(root)
     carriers(root, 256, 400)
     phased(root)

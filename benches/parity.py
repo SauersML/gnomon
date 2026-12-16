@@ -122,6 +122,8 @@ def cases():
     add("score/dosage.vcf/clean", "small", score("dosage.vcf", "clean.tsv"),
         plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
     add("score/known.bed", "small", score("known.bed", "known"), truth="known.expected", says=["calls they need disagree"])
+    for geno in ["haploid.vcf", "haploid.bed", "haploid_ds.vcf"]:
+        add("score/" + geno, "small", score(geno, "haploid.tsv"), truth=stem(geno) + ".expected")
     # The converter looks for GRCh38 in its caches, to tell the build.
     add("score/consumer.txt", "small", score("consumer.txt", "clean.tsv", "--reference reference.fa"), truth="consumer.expected",
         files=[("reference.fa", ".cache/convert_genome/refs/hg38.fa"), ("reference.fa.gz", ".cache/check_build/hg38.fa.gz"),
