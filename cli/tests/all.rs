@@ -39,7 +39,7 @@ fn assert_success(output: &Output) {
 }
 
 /// Every file under `root`, keyed by its path relative to `root`. The
-/// `.hwe.project.bin` projection cache is left out: it records the modification
+/// `.hwe.projection-model` file is left out: it records the modification
 /// time of the model it was derived from, so two copies of one model never
 /// share it byte for byte.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -50,7 +50,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let path = entry.expect("directory entry").path();
             if path.is_dir() {
                 pending.push(path);
-            } else if !path.to_string_lossy().ends_with(".hwe.project.bin") {
+            } else if !path.to_string_lossy().ends_with(".hwe.projection-model") {
                 let bytes = fs::read(&path).expect("read");
                 files.insert(
                     path.strip_prefix(root).expect("under root").to_path_buf(),
@@ -309,6 +309,49 @@ fn all_writes_what_the_three_subcommands_write_on_a_multi_sample_vcf() -> TestRe
     Ok(())
 }
 
+/// A VCF of the sites where a person differs from the reference is refused by the
+/// projection phase, until `--absent-is-reference` says what the rest are.
+#[test]
+fn all_takes_absent_variants_as_reference_only_when_told_to() -> TestResult {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("inputs");
+    stage_vcf(&dir, 40)?;
+    let (mut whole, mut sites) = (String::new(), String::new());
+    for line in fs::read_to_string(dir.join("cohort.vcf"))?.lines() {
+        let fields: Vec<&str> = line.split('\t').take(10).collect();
+        let line = fields.join("\t") + "\n";
+        whole.push_str(&line);
+        if fields.last() != Some(&"0/0") {
+            sites.push_str(&line);
+        }
+    }
+    fs::write(dir.join("whole.vcf"), whole)?;
+    fs::write(dir.join("sites.vcf"), sites)?;
+
+    let all = |genotypes: &str, out: &str, option: Option<&str>| {
+        let mut args = vec!["all", "w.tsv", genotypes, "--model", "cohort.hwe.json", "--out", out];
+        args.extend(option);
+        gnomon(&dir, &args, None)
+    };
+    let refused = all("sites.vcf", "out/refused", None);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--absent-is-reference"), "{stderr}");
+    assert!(!dir.join("out/refused.projection_scores.bin").exists());
+
+    assert_success(&all("whole.vcf", "out/whole", None));
+    assert_success(&all("sites.vcf", "out/sites", Some("--absent-is-reference")));
+    let place = |name: &str| -> Result<Vec<f64>, Box<dyn Error>> {
+        let matrix = fs::read(dir.join("out").join(name).with_extension("projection_scores.bin"))?;
+        let values = matrix[32..48].chunks_exact(8);
+        Ok(values.map(|value| f64::from_le_bytes(value.try_into().expect("8 bytes"))).collect())
+    };
+    for (absent, listed) in place("sites")?.into_iter().zip(place("whole")?) {
+        assert!((absent - listed).abs() < 1e-9, "{absent} instead of {listed}");
+    }
+    Ok(())
+}
+
 #[test]
 fn joint_rows_are_refused_or_left_out_and_named_in_the_scores() -> TestResult {
     let tmp = tempdir()?;
@@ -546,7 +589,7 @@ fn projection_from_a_reparsed_json_matches_the_fit_written_cache() -> TestResult
     let dir = tmp.path().join("cohort");
     stage_plink(&dir)?;
     let json = dir.join("cohort.hwe.json");
-    let cache = dir.join("cohort.hwe.project.bin");
+    let cache = dir.join("cohort.hwe.projection-model");
     let cache_written_by_fit = fs::metadata(&cache)?.modified()?;
 
     assert_success(&gnomon(&dir, &["project", "cohort"], Some(4)));

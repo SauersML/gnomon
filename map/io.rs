@@ -16,16 +16,17 @@ use crate::bcf_genotypes::{Allele, GenotypeSeries, MalformedSamples};
 use crate::adapt_plink2::{
     GenomeBuild, VirtualPlink19, open_virtual_plink19_from_paths,
 };
-use crate::map::fit::{HwePcaModel, LdWeights, VariantBlockSource, for_each_packed_masked_code};
-use crate::map::project::ProjectionResult;
+use crate::map::fit::{HwePcaModel, VariantBlockSource, for_each_packed_masked_code};
+use crate::map::matching::build_of_contigs;
+use crate::map::projection_model::{ProjectionModel, SourceIdentity, projection_file_path};
 use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::pipeline_error::PipelineError;
-use crate::score::site::{DATA_FIELDS, UNSEEN, trimmed, unseen_allele};
+use crate::score::site::DATA_FIELDS;
 use crate::shared::files::{
     BedSource, PGEN_NEEDS_BUILD, ReadMetrics, TextSource, VariantCompression, VariantFormat,
     VariantSource, list_variant_paths, open_bed_source, open_text_source, open_variant_source,
 };
-use memmap2::{MmapMut, MmapOptions};
+use memmap2::{Mmap, MmapMut, MmapOptions};
 use noodles_bcf::Record as BcfRecord;
 use noodles_bcf::io::Reader as BcfReader;
 use noodles_bgzf::io::Reader as BgzfReader;
@@ -149,12 +150,16 @@ pub enum GenotypeDataset {
     Pgen(PgenDataset),
 }
 
+/// A fileset's variant table, one variant a line.
+pub(crate) enum VariantLines {
+    Mapped(Mmap),
+    Stream(Box<dyn TextSource>),
+}
+
 #[derive(Clone, Debug)]
 pub struct OrderedSelectionPlan {
     pub indices: Vec<usize>,
     pub match_kinds: Vec<MatchKind>,
-    /// Whether `indices` count the VCF and BCF records without an ALT, one each.
-    counts_reference_records: bool,
 }
 
 impl OrderedSelectionPlan {
@@ -162,17 +167,6 @@ impl OrderedSelectionPlan {
         Self {
             indices,
             match_kinds,
-            counts_reference_records: false,
-        }
-    }
-
-    /// The plan of what [`GenotypeDataset::select_variants_by_keys`] selected, whose
-    /// indices count records without an ALT.
-    pub fn of_model_variants(selection: VariantSelection) -> Self {
-        Self {
-            indices: selection.indices,
-            match_kinds: selection.match_kinds,
-            counts_reference_records: true,
         }
     }
 }
@@ -204,6 +198,36 @@ fn selected_model_key(
 }
 
 impl GenotypeDataset {
+    /// [`GenotypeDataset::open`], without the pass that counts the rows of a `.bim`
+    /// and checks their order. Projection reads every row anyway, in any order.
+    pub(crate) fn open_to_project(
+        path: &Path,
+        genome_build: Option<GenomeBuild>,
+    ) -> Result<Self, GenotypeIoError> {
+        let resolved = resolve_fileset_prefix(path);
+        let path = resolved.as_deref().unwrap_or(path);
+        if is_pgen_path(path) || guess_is_variant_dataset(path) {
+            return Self::open(path, genome_build);
+        }
+        Ok(Self::Plink(PlinkDataset::open_uncounted(path)?))
+    }
+
+    /// The text of the `.bim`, or of the one that a `.pvar` stands for.
+    pub(crate) fn variant_lines(&self) -> Result<VariantLines, GenotypeIoError> {
+        let source = match self {
+            Self::Plink(dataset) if !is_remote_path(&dataset.bim_path) => {
+                let file = File::open(&dataset.bim_path).map_err(VariantIoError::from)?;
+                // SAFETY: the file is an input, which nothing rewrites during a run.
+                let text = unsafe { Mmap::map(&file) }.map_err(VariantIoError::from)?;
+                return Ok(VariantLines::Mapped(text));
+            }
+            Self::Plink(dataset) => open_text_source(&dataset.bim_path),
+            Self::Pgen(dataset) => dataset.virtual_plink.bim_source(),
+            Self::Variants(_) => unreachable!("VCF and BCF records carry their own variants"),
+        };
+        Ok(VariantLines::Stream(source.map_err(PlinkIoError::from)?))
+    }
+
     pub fn open<P: AsRef<Path>>(
         path: P,
         genome_build: Option<GenomeBuild>,
@@ -346,23 +370,6 @@ impl GenotypeDataset {
         }
     }
 
-    pub fn select_variants_by_keys(
-        &self,
-        keys: &[VariantKey],
-    ) -> Result<VariantSelection, GenotypeIoError> {
-        match self {
-            Self::Plink(dataset) => dataset
-                .select_variants_by_keys(keys)
-                .map_err(GenotypeIoError::from),
-            Self::Pgen(dataset) => dataset
-                .select_variants_by_keys(keys)
-                .map_err(GenotypeIoError::from),
-            Self::Variants(dataset) => dataset
-                .select_variants_by_keys(keys)
-                .map_err(GenotypeIoError::from),
-        }
-    }
-
     pub fn data_path(&self) -> &Path {
         match self {
             Self::Plink(dataset) => dataset.bed_path(),
@@ -493,8 +500,8 @@ impl GenotypeDataset {
 pub struct ProjectionOutputPaths {
     pub scores: PathBuf,
     pub scores_metadata: PathBuf,
-    pub alignment: Option<PathBuf>,
-    pub alignment_metadata: Option<PathBuf>,
+    /// A table of each person's calls and noise.
+    pub quality: PathBuf,
 }
 
 #[derive(Serialize)]
@@ -568,11 +575,6 @@ const PROJECTION_ELEMENT_KIND_F64_LE: u32 = 1;
 const PROJECTION_ROW_IDS_MAGIC: &[u8; 8] = b"GNPSID01";
 const PROJECTION_ROW_IDS_VERSION: u32 = 1;
 const PROJECTION_ROW_IDS_HEADER_LEN: usize = 32;
-const PROJECTION_CACHE_MAGIC: &[u8; 8] = b"GNPCCH01";
-// 4: models parsed from JSON are exact (serde_json float_roundtrip), so caches built from
-// an inexact parse are rebuilt.
-const PROJECTION_CACHE_VERSION: u32 = 4;
-const PROJECTION_CACHE_NO_BP_WINDOW: u64 = u64::MAX;
 
 pub struct ProjectionMatrixSink {
     path: PathBuf,
@@ -659,7 +661,10 @@ pub fn save_hwe_model_at(
     let mut writer = BufWriter::new(file);
     serde_json::to_writer_pretty(&mut writer, model)?;
     writer.flush()?;
-    write_projection_cache(model_path, model)?;
+    let identity = SourceIdentity::of_file(model_path)?;
+    if let Err(error) = ProjectionModel::create(&projection_file_path(model_path), model, identity) {
+        eprintln!("> WARNING: nobody can be projected onto this model: {error}.");
+    }
 
     Ok(model_path.to_path_buf())
 }
@@ -671,10 +676,7 @@ pub fn save_hwe_model_at(
 /// `hwe_scores.bin`; embedding them again as decimal JSON made model output
 /// scale with the number of fitted samples for no projection benefit.
 ///
-/// Note: this deliberately ignores the `.project.bin` projection cache, which
-/// stores only the artifacts needed for projection and would otherwise hand back
-/// a stub with zeroed/empty fit metadata. For the projection hot path use
-/// [`load_projection_model_from_path`] instead.
+/// Projection reads [`ProjectionModel::load`] instead.
 pub fn load_model_from_path(model_path: &Path) -> Result<HwePcaModel, DatasetOutputError> {
     let file = File::open(model_path)?;
     // serde_json pulls an `io::Read` one byte at a time; parsing the mapped file
@@ -686,323 +688,6 @@ pub fn load_model_from_path(model_path: &Path) -> Result<HwePcaModel, DatasetOut
         Err(_) => serde_json::from_reader(BufReader::new(file))?,
     };
     Ok(model)
-}
-
-/// Loads a model for **projection**, preferring the compact `.project.bin`
-/// cache when present and falling back to the JSON model otherwise.
-///
-/// The returned model is guaranteed to carry the scaler, loadings, and packed
-/// projection artifacts, but — when served from the cache — its spectral fit
-/// statistics (eigenvalues, singular values, total variance) are placeholders.
-/// Callers that need those must use [`load_model_from_path`]. Training sample
-/// coordinates are always read from `hwe_scores.bin`, not either model format.
-pub fn load_projection_model_from_path(
-    model_path: &Path,
-) -> Result<HwePcaModel, DatasetOutputError> {
-    let cache_path = projection_cache_path(model_path);
-    if cache_path.exists() {
-        match read_projection_cache(&cache_path, model_path) {
-            Ok(model) => return Ok(model),
-            Err(_) => {
-                let _ = fs::remove_file(&cache_path);
-            }
-        }
-    }
-
-    let model = load_model_from_path(model_path)?;
-    let _ = write_projection_cache(model_path, &model);
-    Ok(model)
-}
-
-pub fn load_hwe_model(dataset: &GenotypeDataset) -> Result<HwePcaModel, DatasetOutputError> {
-    let model_path = dataset.output_path("hwe.json");
-    let model = load_projection_model_from_path(&model_path)?;
-
-    if let Some(keys) = model.variant_keys() {
-        if keys.len() != model.n_variants() {
-            return Err(DatasetOutputError::InvalidState(format!(
-                "Model stores {} variant keys but reports {} variants",
-                keys.len(),
-                model.n_variants()
-            )));
-        }
-    } else if let Some(hint) = dataset.variant_count_hint()
-        && hint > 0
-        && model.n_variants() != hint
-    {
-        return Err(DatasetOutputError::InvalidState(format!(
-            "Model expects {} variants but dataset provides {}",
-            model.n_variants(),
-            hint
-        )));
-    }
-
-    Ok(model)
-}
-
-fn projection_cache_path(model_path: &Path) -> PathBuf {
-    let mut cache_path = model_path.to_path_buf();
-    cache_path.set_extension("project.bin");
-    cache_path
-}
-
-/// Identity of the model file a projection cache was derived from: byte length and
-/// modification time.
-///
-/// `.project.bin` is a derived cache of a `.json` model, but nothing tied the two
-/// together: the reader checked magic, version and internal structure, all of which a
-/// cache built from a DIFFERENT model still satisfies. Any path that replaces the JSON
-/// in place -- `ensure_model` refreshing a built-in whose pinned release moved, or a
-/// retrain overwriting `hwe.json` -- left a stale cache that was then preferred over the
-/// model that had just been written, silently projecting with the superseded fit.
-///
-/// Length and mtime rather than a digest because this is read on every load and the
-/// model is hundreds of megabytes; hashing it would cost more than the cache saves.
-fn projection_source_identity(model_path: &Path) -> Option<(u64, u64)> {
-    let metadata = fs::metadata(model_path).ok()?;
-    let modified = metadata
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    Some((metadata.len(), modified.as_nanos() as u64))
-}
-
-fn write_projection_cache(
-    model_path: &Path,
-    model: &HwePcaModel,
-) -> Result<(), DatasetOutputError> {
-    let cache_path = projection_cache_path(model_path);
-    prepare_output_path(&cache_path)?;
-    let temp_path = cache_path.with_extension("project.bin.tmp");
-    let file = File::create(&temp_path)?;
-    let mut writer = BufWriter::with_capacity(16 * 1024 * 1024, file);
-    let variant_keys = model.variant_keys();
-    let ld = model.ld();
-    let genome_build = model.genome_build();
-
-    writer.write_all(PROJECTION_CACHE_MAGIC)?;
-    writer.write_all(&PROJECTION_CACHE_VERSION.to_le_bytes())?;
-    // Stamp which model file this was built from, so a later load can tell.
-    let (source_len, source_mtime) = projection_source_identity(model_path).unwrap_or((0, 0));
-    write_u64(&mut writer, source_len)?;
-    write_u64(&mut writer, source_mtime)?;
-    write_u64(&mut writer, model.n_samples() as u64)?;
-    write_u64(&mut writer, model.n_variants() as u64)?;
-    write_u64(&mut writer, model.components() as u64)?;
-    write_u64(
-        &mut writer,
-        variant_keys.map_or(0, |keys| keys.len() as u64),
-    )?;
-    write_u64(
-        &mut writer,
-        ld.map_or(0, |weights| weights.weights.len() as u64),
-    )?;
-    write_u64(
-        &mut writer,
-        genome_build.map_or(0, |value| value.len() as u64),
-    )?;
-    write_u64(&mut writer, ld.map_or(0, |weights| weights.window as u64))?;
-    write_u64(
-        &mut writer,
-        ld.and_then(|weights| weights.bp_window)
-            .unwrap_or(PROJECTION_CACHE_NO_BP_WINDOW),
-    )?;
-    writer.write_all(&ld.map_or(0.0, |weights| weights.ridge).to_le_bytes())?;
-    write_f64_slice(&mut writer, model.scaler().allele_frequencies())?;
-    write_f64_slice(&mut writer, model.scaler().variant_scales())?;
-    for column in model.variant_loadings().col_iter() {
-        let contiguous = column
-            .try_as_col_major()
-            .expect("projection loadings columns must be contiguous");
-        write_f64_slice(&mut writer, contiguous.as_slice())?;
-    }
-    write_f64_slice(&mut writer, model.component_weighted_norms_sq())?;
-    write_f64_slice(&mut writer, model.projection_packed_score_vectors())?;
-    write_f64_slice(&mut writer, model.projection_global_info_packed())?;
-    if let Some(keys) = variant_keys {
-        for key in keys {
-            write_variant_key(&mut writer, key)?;
-        }
-    }
-    if let Some(weights) = ld {
-        write_f64_slice(&mut writer, &weights.weights)?;
-    }
-    if let Some(build) = genome_build {
-        writer.write_all(build.as_bytes())?;
-    }
-    writer.flush()?;
-    fs::rename(&temp_path, &cache_path)?;
-    Ok(())
-}
-
-fn read_projection_cache(
-    cache_path: &Path,
-    model_path: &Path,
-) -> Result<HwePcaModel, DatasetOutputError> {
-    let file = File::open(cache_path)?;
-    let mut reader = BufReader::with_capacity(16 * 1024 * 1024, file);
-    let mut magic = [0u8; 8];
-    reader.read_exact(&mut magic)?;
-    if &magic != PROJECTION_CACHE_MAGIC {
-        return Err(DatasetOutputError::InvalidState(
-            "projection cache magic did not match".into(),
-        ));
-    }
-
-    let version = read_u32(&mut reader)?;
-    if version != PROJECTION_CACHE_VERSION {
-        return Err(DatasetOutputError::InvalidState(format!(
-            "unsupported projection cache version {version}"
-        )));
-    }
-
-    // Refuse a cache built from a different model file than the one present now.
-    let cached_len = read_u64(&mut reader)?;
-    let cached_mtime = read_u64(&mut reader)?;
-    match projection_source_identity(model_path) {
-        Some((source_len, source_mtime))
-            if source_len == cached_len && source_mtime == cached_mtime => {}
-        _ => {
-            return Err(DatasetOutputError::InvalidState(
-                "projection cache was built from a different model file".into(),
-            ));
-        }
-    }
-
-    let n_samples = read_u64_as_usize(&mut reader, "projection cache n_samples")?;
-    let n_variants = read_u64_as_usize(&mut reader, "projection cache n_variants")?;
-    let components = read_u64_as_usize(&mut reader, "projection cache components")?;
-    let variant_key_count = read_u64_as_usize(&mut reader, "projection cache variant_key_count")?;
-    let ld_weight_count = read_u64_as_usize(&mut reader, "projection cache ld_weight_count")?;
-    let genome_build_len = read_u64_as_usize(&mut reader, "projection cache genome_build_len")?;
-    let ld_window = read_u64_as_usize(&mut reader, "projection cache ld_window")?;
-    let ld_bp_window = read_u64(&mut reader)?;
-    let ridge = read_f64(&mut reader)?;
-
-    let loadings_len = n_variants.checked_mul(components).ok_or_else(|| {
-        DatasetOutputError::InvalidState("projection cache loadings length overflow".into())
-    })?;
-    let score_vectors_len = loadings_len.checked_mul(3).ok_or_else(|| {
-        DatasetOutputError::InvalidState("projection cache score vector length overflow".into())
-    })?;
-    let packed_info_size = components
-        .checked_mul(components.saturating_add(1))
-        .map(|value| value / 2)
-        .ok_or_else(|| {
-            DatasetOutputError::InvalidState("projection cache packed info length overflow".into())
-        })?;
-    if n_variants == 0
-        || components == 0
-        || (variant_key_count != 0 && variant_key_count != n_variants)
-        || (ld_weight_count != 0 && ld_weight_count != n_variants)
-    {
-        return Err(DatasetOutputError::InvalidState(
-            "projection cache arrays do not match variant/component dimensions".into(),
-        ));
-    }
-    // Validate declared sizes against the actual file before allocating any
-    // cohort-sized array. Every key needs at least its length, position and flag.
-    let minimum_file_bytes = [
-        n_variants,
-        n_variants,
-        loadings_len,
-        components,
-        score_vectors_len,
-        packed_info_size,
-        ld_weight_count,
-    ]
-    .into_iter()
-    .try_fold(0usize, |total, len| total.checked_add(len))
-    .and_then(|values| values.checked_mul(std::mem::size_of::<f64>()))
-    .and_then(|bytes| {
-        variant_key_count
-            .checked_mul(17)
-            .and_then(|keys| bytes.checked_add(keys))
-    })
-    .and_then(|bytes| bytes.checked_add(genome_build_len))
-    // Magic (8), version (4), and eleven 64-bit header fields.
-    .and_then(|bytes| bytes.checked_add(100))
-    .ok_or_else(|| DatasetOutputError::InvalidState("projection cache length overflow".into()))?;
-    if minimum_file_bytes as u128 > reader.get_ref().metadata()?.len() as u128 {
-        return Err(DatasetOutputError::InvalidState(
-            "projection cache dimensions exceed its file length".into(),
-        ));
-    }
-    let frequencies = read_f64_vec(&mut reader, n_variants)?;
-    let scales = read_f64_vec(&mut reader, n_variants)?;
-    let loadings_col_major = read_f64_vec(&mut reader, loadings_len)?;
-    let component_weighted_norms_sq = read_f64_vec(&mut reader, components)?;
-    let projection_packed_score_vectors = read_f64_vec(&mut reader, score_vectors_len)?;
-    let projection_global_info_packed = read_f64_vec(&mut reader, packed_info_size)?;
-    let variant_keys = if variant_key_count == 0 {
-        None
-    } else {
-        Some(read_variant_keys(&mut reader, variant_key_count)?)
-    };
-    let ld = if ld_weight_count == 0 {
-        None
-    } else {
-        Some(LdWeights {
-            weights: read_f64_vec(&mut reader, ld_weight_count)?,
-            window: ld_window,
-            bp_window: if ld_bp_window == PROJECTION_CACHE_NO_BP_WINDOW {
-                None
-            } else {
-                Some(ld_bp_window)
-            },
-            ridge,
-        })
-    };
-    let genome_build = if genome_build_len == 0 {
-        None
-    } else {
-        Some(read_string_with_len(&mut reader, genome_build_len)?)
-    };
-
-    HwePcaModel::from_projection_binary_parts(
-        n_samples,
-        n_variants,
-        frequencies,
-        scales,
-        loadings_col_major,
-        components,
-        component_weighted_norms_sq,
-        projection_packed_score_vectors,
-        projection_global_info_packed,
-        variant_keys,
-        ld,
-        genome_build,
-    )
-    .map_err(DatasetOutputError::InvalidState)
-}
-
-pub fn save_projection_results(
-    dataset: &GenotypeDataset,
-    result: &ProjectionResult,
-) -> Result<ProjectionOutputPaths, DatasetOutputError> {
-    let scores = result.scores.as_ref();
-    let row_id_section = build_projection_row_id_section(dataset, scores.nrows())?;
-
-    let scores_path = dataset.output_path("projection_scores.bin");
-    let scores_metadata = write_projection_matrix(&scores_path, scores, "scores", &row_id_section)?;
-
-    let mut alignment_path = None;
-    let mut alignment_metadata = None;
-    if let Some(alignment) = result.alignment.as_ref() {
-        let path = dataset.output_path("projection_alignment.bin");
-        let metadata =
-            write_projection_matrix(&path, alignment.as_ref(), "alignment", &row_id_section)?;
-        alignment_path = Some(path);
-        alignment_metadata = Some(metadata);
-    }
-
-    Ok(ProjectionOutputPaths {
-        scores: scores_path,
-        scores_metadata,
-        alignment: alignment_path,
-        alignment_metadata,
-    })
 }
 
 pub fn save_projection_output_manifest(
@@ -1017,21 +702,8 @@ pub fn save_projection_output_manifest(
     Ok(())
 }
 
-pub fn create_projection_matrix_sink(
-    dataset: &GenotypeDataset,
-    filename: &str,
-    rows: usize,
-    cols: usize,
-    kind: &'static str,
-) -> Result<ProjectionMatrixSink, DatasetOutputError> {
-    create_projection_matrix_sink_at(dataset, &dataset.output_path(filename), rows, cols, kind)
-}
-
-/// Same as [`create_projection_matrix_sink`], but writes the matrix (and its
-/// companion `.metadata.json`) at a caller-supplied absolute path instead of
-/// deriving the output location from the dataset's own
-/// [`GenotypeDataset::output_path`]. Used by `run_project_with_output`, which
-/// `gnomon all --out PREFIX` calls to write the scores under its prefix.
+/// Opens the matrix file at `output_path`, for its values to be filled in place. Its
+/// `.metadata.json` is written beside it when it is finished.
 pub fn create_projection_matrix_sink_at(
     dataset: &GenotypeDataset,
     output_path: &Path,
@@ -1547,125 +1219,6 @@ fn write_f64_slice<W: Write>(writer: &mut W, values: &[f64]) -> Result<(), io::E
     Ok(())
 }
 
-fn write_u64<W: Write>(writer: &mut W, value: u64) -> Result<(), io::Error> {
-    writer.write_all(&value.to_le_bytes())
-}
-
-fn read_u32<R: Read>(reader: &mut R) -> Result<u32, DatasetOutputError> {
-    let mut bytes = [0u8; 4];
-    reader.read_exact(&mut bytes)?;
-    Ok(u32::from_le_bytes(bytes))
-}
-
-fn read_u64<R: Read>(reader: &mut R) -> Result<u64, DatasetOutputError> {
-    let mut bytes = [0u8; 8];
-    reader.read_exact(&mut bytes)?;
-    Ok(u64::from_le_bytes(bytes))
-}
-
-fn read_u64_as_usize<R: Read>(
-    reader: &mut R,
-    field: &'static str,
-) -> Result<usize, DatasetOutputError> {
-    usize::try_from(read_u64(reader)?).map_err(|_| {
-        DatasetOutputError::InvalidState(format!("{field} exceeded platform usize capacity"))
-    })
-}
-
-fn read_f64<R: Read>(reader: &mut R) -> Result<f64, DatasetOutputError> {
-    let mut bytes = [0u8; 8];
-    reader.read_exact(&mut bytes)?;
-    Ok(f64::from_le_bytes(bytes))
-}
-
-#[cfg(target_endian = "little")]
-fn read_f64_vec<R: Read>(reader: &mut R, len: usize) -> Result<Vec<f64>, DatasetOutputError> {
-    let byte_len = len.checked_mul(std::mem::size_of::<f64>()).ok_or_else(|| {
-        DatasetOutputError::InvalidState("projection cache length overflow".into())
-    })?;
-    let mut values = vec![0.0f64; len];
-    let bytes =
-        unsafe { std::slice::from_raw_parts_mut(values.as_mut_ptr().cast::<u8>(), byte_len) };
-    reader.read_exact(bytes)?;
-    Ok(values)
-}
-
-#[cfg(not(target_endian = "little"))]
-fn read_f64_vec<R: Read>(reader: &mut R, len: usize) -> Result<Vec<f64>, DatasetOutputError> {
-    let mut values = Vec::with_capacity(len);
-    for _ in 0..len {
-        values.push(read_f64(reader)?);
-    }
-    Ok(values)
-}
-
-fn write_variant_key<W: Write>(writer: &mut W, key: &VariantKey) -> Result<(), io::Error> {
-    write_string(writer, &key.chromosome)?;
-    write_u64(writer, key.position)?;
-    match &key.alleles {
-        Some((reference, alternate)) => {
-            writer.write_all(&[1])?;
-            write_string(writer, reference)?;
-            write_string(writer, alternate)?;
-        }
-        None => writer.write_all(&[0])?,
-    }
-    Ok(())
-}
-
-fn read_variant_keys<R: Read>(
-    reader: &mut R,
-    count: usize,
-) -> Result<Vec<VariantKey>, DatasetOutputError> {
-    let mut keys = Vec::with_capacity(count);
-    for _ in 0..count {
-        let chromosome = read_string(reader)?;
-        let position = read_u64(reader)?;
-        let mut allele_flag = [0u8; 1];
-        reader.read_exact(&mut allele_flag)?;
-        let alleles = if allele_flag[0] == 0 {
-            None
-        } else {
-            Some((read_string(reader)?, read_string(reader)?))
-        };
-        keys.push(VariantKey {
-            chromosome,
-            position,
-            alleles,
-        });
-    }
-    Ok(keys)
-}
-
-fn write_string<W: Write>(writer: &mut W, value: &str) -> Result<(), io::Error> {
-    write_u64(writer, value.len() as u64)?;
-    writer.write_all(value.as_bytes())
-}
-
-fn read_string<R: Read>(reader: &mut R) -> Result<String, DatasetOutputError> {
-    let len = read_u64_as_usize(reader, "projection cache string length")?;
-    read_string_with_len(reader, len)
-}
-
-fn read_string_with_len<R: Read>(reader: &mut R, len: usize) -> Result<String, DatasetOutputError> {
-    // A corrupt length must not allocate memory beyond the bytes available in
-    // the input. `take` also keeps this bounded to the declared string length.
-    let mut bytes = Vec::with_capacity(len.min(4096));
-    reader.take(len as u64).read_to_end(&mut bytes)?;
-    if bytes.len() != len {
-        return Err(io::Error::new(
-            io::ErrorKind::UnexpectedEof,
-            "truncated projection cache string",
-        )
-        .into());
-    }
-    String::from_utf8(bytes).map_err(|err| {
-        DatasetOutputError::InvalidState(format!(
-            "projection cache string was not valid UTF-8: {err}"
-        ))
-    })
-}
-
 /// Writes the manifest of the samples a fit actually used.
 ///
 /// `samples` is the retained sample set in dataset order — every sample unless
@@ -1950,7 +1503,21 @@ pub struct PlinkDataset {
 
 impl PlinkDataset {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, PlinkIoError> {
-        let bed_path = normalize_path(path.as_ref(), "bed");
+        let dataset = Self::open_uncounted(path.as_ref())?;
+        let listed = count_bim_records(&dataset.bim_path)?;
+        if listed != dataset.n_variants {
+            return Err(PlinkIoError::TruncatedBed {
+                expected: listed as u64 * dataset.bytes_per_variant as u64,
+                actual: dataset.bed.len() - PLINK_HEADER_LEN,
+            });
+        }
+        Ok(dataset)
+    }
+
+    /// Opens the fileset with as many variants as its `.bed` has rows, whatever the
+    /// `.bim` lists.
+    fn open_uncounted(path: &Path) -> Result<Self, PlinkIoError> {
+        let bed_path = normalize_path(path, "bed");
         let bim_path = bed_path.with_extension("bim");
         let fam_path = bed_path.with_extension("fam");
 
@@ -1968,28 +1535,15 @@ impl PlinkDataset {
         let n_samples = samples.len();
         let bytes_per_variant = n_samples.div_ceil(4).max(1);
 
-        let n_variants = count_bim_records(&bim_path)?;
-        if n_variants == 0 {
-            return Err(PlinkIoError::MalformedRecord {
-                path: bim_path.display().to_string(),
-                line: 0,
-                message: "no variants found in .bim".to_string(),
-            });
-        }
-
-        let expected_payload = (bytes_per_variant as u64)
-            .checked_mul(n_variants as u64)
-            .ok_or_else(|| PlinkIoError::TruncatedBed {
-                expected: u64::MAX,
-                actual: bed.len(),
-            })?;
-        let actual_payload = bed.len().saturating_sub(PLINK_HEADER_LEN);
-        if actual_payload != expected_payload {
+        let payload = bed.len().saturating_sub(PLINK_HEADER_LEN);
+        let n_variants = payload / bytes_per_variant as u64;
+        if n_variants == 0 || payload % bytes_per_variant as u64 != 0 {
             return Err(PlinkIoError::TruncatedBed {
-                expected: expected_payload,
-                actual: actual_payload,
+                expected: (n_variants + 1) * bytes_per_variant as u64,
+                actual: payload,
             });
         }
+        let n_variants = n_variants as usize;
 
         Ok(Self {
             bed,
@@ -2069,17 +1623,6 @@ impl PlinkDataset {
         Ok(keys)
     }
 
-    pub fn into_block_source(self) -> PlinkVariantBlockSource {
-        PlinkVariantBlockSource::new(
-            self.bed,
-            self.bytes_per_variant,
-            self.samples.len(),
-            self.n_variants,
-            None,
-            None,
-        )
-    }
-
     pub fn block_source(&self) -> PlinkVariantBlockSource {
         self.block_source_with_selection(None, None)
     }
@@ -2151,13 +1694,6 @@ impl PlinkDataset {
             missing,
             requested_unique: filter.requested_unique(),
         })
-    }
-
-    pub fn select_variants_by_keys(
-        &self,
-        keys: &[VariantKey],
-    ) -> Result<VariantSelection, PlinkIoError> {
-        select_plink_variant_records_by_keys(self.variant_records()?, keys)
     }
 
     pub fn output_path(&self, filename: &str) -> PathBuf {
@@ -2353,13 +1889,6 @@ impl PgenDataset {
         })
     }
 
-    pub fn select_variants_by_keys(
-        &self,
-        keys: &[VariantKey],
-    ) -> Result<VariantSelection, PlinkIoError> {
-        select_plink_variant_records_by_keys(self.variant_records()?, keys)
-    }
-
     pub fn output_path(&self, filename: &str) -> PathBuf {
         output_path_from_local_input(&self.pgen_path, filename)
     }
@@ -2372,444 +1901,6 @@ impl fmt::Debug for PgenDataset {
             .field("n_samples", &self.n_samples())
             .field("n_variants", &self.n_variants)
             .finish()
-    }
-}
-
-fn select_plink_variant_records_by_keys(
-    mut iter: PlinkVariantRecordIter,
-    requested_keys: &[VariantKey],
-) -> Result<VariantSelection, PlinkIoError> {
-    let mut selector = ModelKeySelector::new(requested_keys);
-    while let Some(result) = iter.next_key() {
-        selector.observe(result?);
-    }
-    Ok(selector.finish())
-}
-
-/// Matches a dataset's variant keys, offered in file order, to a model's keys,
-/// and lists the matches in model order.
-struct ModelKeySelector<'a> {
-    positions: ahash::AHashMap<(&'a str, u64), usize>,
-    unique_keys: Vec<&'a VariantKey>,
-    next_at_position: Vec<usize>,
-    matched_indices: Vec<Option<usize>>,
-    matched_keys: Vec<Option<VariantKey>>,
-    matched_kinds: Vec<MatchKind>,
-    dataset_index: usize,
-    /// Allele matches made without ambiguity, by kind: the evidence for how the
-    /// dataset orders alleles against the model.
-    exact_matches: usize,
-    swap_matches: usize,
-    /// Records at loci holding one allele pair in both orientations, settled by
-    /// `resolve_ambiguous` once the whole dataset has been seen.
-    ambiguous: Vec<AmbiguousRecord>,
-    /// Records that matched a model variant another record of the opposite
-    /// orientation already holds: two dataset rows at one locus with the same
-    /// allele pair reversed. The convention settles which row is the variant.
-    contested: Vec<ContestedRecord>,
-    /// Records at a requested position that name one allele, with their indices.
-    one_allele: Vec<(usize, VariantKey)>,
-}
-
-/// True when the two alleles are one insertion or deletion: different lengths,
-/// the shorter a prefix of the longer, as normalized indels share their anchor
-/// base. Reversing such a pair names a different variant (the deletion for the
-/// insertion), unlike a SNP, whose reversed pair is the same site.
-fn is_indel_pair(alleles: &(String, String)) -> bool {
-    let (a, b) = alleles;
-    a.len() != b.len() && (a.starts_with(b.as_str()) || b.starts_with(a.as_str()))
-}
-
-/// The allele a record names alone, and whether it stands first. `0` in a `.bim` and
-/// [`UNSEEN`] elsewhere are written for an allele that nobody in the dataset carries.
-fn lone_allele(key: &VariantKey) -> Option<(&str, bool)> {
-    let (first, second) = key.alleles.as_ref()?;
-    let unseen = |allele: &str| matches!(allele, "0" | UNSEEN);
-    match (unseen(first), unseen(second)) {
-        (false, true) => Some((first.as_str(), true)),
-        (true, false) => Some((second.as_str(), false)),
-        _ => None,
-    }
-}
-
-/// A dataset record matching a model variant that an earlier record of the
-/// other orientation holds.
-struct ContestedRecord {
-    dataset_index: usize,
-    key: VariantKey,
-    slot: usize,
-    kind: MatchKind,
-}
-
-/// A dataset record matching one model variant exactly and another swapped.
-struct AmbiguousRecord {
-    dataset_index: usize,
-    key: VariantKey,
-    exact_slot: usize,
-    swap_slot: usize,
-}
-
-/// Share of unambiguous allele matches, in percent, that must agree for their
-/// allele order to count as the dataset's convention. A plink2 .bim against a
-/// model fit on a VCF, or a dataset against a model fit on the same format,
-/// agrees on essentially every site; a .bim ordering alleles by frequency does
-/// not, and there the convention would decide ambiguous loci by chance.
-const ALLELE_ORDER_CONVENTION_PERCENT: usize = 99;
-
-impl<'a> ModelKeySelector<'a> {
-    fn new(requested_keys: &'a [VariantKey]) -> Self {
-        // Index coordinates once and borrow the model's strings. Allele candidates
-        // at the same locus form short linked lists in contiguous storage, avoiding
-        // three cloned string-key maps and three probes for every dataset marker.
-        let mut positions = ahash::AHashMap::with_capacity(requested_keys.len());
-        let mut unique_keys = Vec::with_capacity(requested_keys.len());
-        let mut next_at_position = Vec::with_capacity(requested_keys.len());
-        for key in requested_keys {
-            let coordinate = (key.chromosome.as_str(), key.position);
-            let head = positions.get(&coordinate).copied().unwrap_or(usize::MAX);
-            let mut slot = head;
-            while slot != usize::MAX && unique_keys[slot] != key {
-                slot = next_at_position[slot];
-            }
-            if slot == usize::MAX {
-                positions.insert(coordinate, unique_keys.len());
-                next_at_position.push(head);
-                unique_keys.push(key);
-            }
-        }
-
-        let requested_unique = unique_keys.len();
-        Self {
-            positions,
-            unique_keys,
-            next_at_position,
-            matched_indices: vec![None; requested_unique],
-            matched_keys: vec![None; requested_unique],
-            matched_kinds: vec![MatchKind::Exact; requested_unique],
-            dataset_index: 0,
-            exact_matches: 0,
-            swap_matches: 0,
-            ambiguous: Vec::new(),
-            contested: Vec::new(),
-            one_allele: Vec::new(),
-        }
-    }
-
-    /// Offers the dataset's next variant key.
-    fn observe(&mut self, key: VariantKey) {
-        let mut slot = self
-            .positions
-            .get(&(key.chromosome.as_str(), key.position))
-            .copied()
-            .unwrap_or(usize::MAX);
-        let at_model_position = slot != usize::MAX;
-        let (mut exact, mut wildcard, mut swap) = (None, None, None);
-        while slot != usize::MAX {
-            let requested = self.unique_keys[slot];
-            if requested.alleles == key.alleles {
-                exact = Some(slot);
-            } else if requested.alleles.is_none() {
-                wildcard = Some(slot);
-            } else if requested
-                .alleles
-                .as_ref()
-                .zip(key.alleles.as_ref())
-                .is_some_and(|((a, b), (r, s))| a == s && b == r)
-            {
-                swap = Some(slot);
-            }
-            slot = self.next_at_position[slot];
-        }
-
-        if at_model_position
-            && exact.is_none()
-            && swap.is_none()
-            && lone_allele(&key).is_some()
-        {
-            self.one_allele.push((self.dataset_index, key));
-            self.dataset_index += 1;
-            return;
-        }
-
-        if let (Some(exact_slot), Some(swap_slot), None) = (exact, swap, wildcard) {
-            // The locus holds one allele pair in both orientations, such as an
-            // insertion and a deletion at one position, and this record matches
-            // one of them exactly and the other swapped. Which one it is depends
-            // on how the dataset orders alleles against the model, which only
-            // the whole scan shows.
-            self.ambiguous.push(AmbiguousRecord {
-                dataset_index: self.dataset_index,
-                key,
-                exact_slot,
-                swap_slot,
-            });
-            self.dataset_index += 1;
-            return;
-        }
-
-        let matched = exact
-            .map(|slot| (slot, MatchKind::Exact))
-            .or(wildcard.map(|slot| (slot, MatchKind::Wildcard)))
-            .or(swap.map(|slot| (slot, MatchKind::Swap)));
-        if let Some((slot, kind)) = matched {
-            if self.matched_indices[slot].is_none() {
-                if key.alleles.is_some() {
-                    match kind {
-                        MatchKind::Exact => self.exact_matches += 1,
-                        MatchKind::Swap => self.swap_matches += 1,
-                        MatchKind::Wildcard => {}
-                    }
-                }
-                self.assign(slot, kind, key, self.dataset_index);
-            } else if kind != MatchKind::Wildcard && self.matched_kinds[slot] != kind {
-                // The locus holds this allele pair in both orders as two dataset
-                // rows, and the earlier row took the model variant. File order
-                // says nothing about which row is that variant; the dataset's
-                // allele-order convention does, once the whole scan shows it.
-                self.contested.push(ContestedRecord {
-                    dataset_index: self.dataset_index,
-                    key,
-                    slot,
-                    kind,
-                });
-            }
-        }
-        self.dataset_index += 1;
-    }
-
-    /// The allele-order convention the unambiguous matches show, if any.
-    fn prevailing_kind(&self) -> Option<MatchKind> {
-        let allele_matches = self.exact_matches + self.swap_matches;
-        let convention = |matches: usize| {
-            allele_matches > 0 && matches * 100 >= allele_matches * ALLELE_ORDER_CONVENTION_PERCENT
-        };
-        if convention(self.swap_matches) {
-            Some(MatchKind::Swap)
-        } else if convention(self.exact_matches) {
-            Some(MatchKind::Exact)
-        } else {
-            None
-        }
-    }
-
-    /// Under a decisive convention, the row in the prevailing orientation is the
-    /// model's variant at a locus two rows claim, whichever came first. Against
-    /// a model fit on a VCF, a plink2 .bim lists the insertion T>TA as TA,T and
-    /// the deletion as T,TA: the reversed row is the model's (T,TA), and the row
-    /// in file order that happened to spell it the same way is the other variant.
-    /// Without a convention the first claim stands, as before.
-    fn resolve_contested(&mut self) {
-        let Some(prevailing) = self.prevailing_kind() else {
-            self.contested.clear();
-            return;
-        };
-        let contested = std::mem::take(&mut self.contested);
-        let count = contested.len();
-        let mut replaced = 0usize;
-        for record in contested {
-            if record.kind == prevailing && self.matched_kinds[record.slot] != prevailing {
-                self.assign(record.slot, record.kind, record.key, record.dataset_index);
-                replaced += 1;
-            }
-        }
-        if count > 0 {
-            eprintln!(
-                "> Model-key selection: {count} model variant(s) were claimed by two dataset rows of opposite allele order; the dataset's convention decided {replaced} against file order."
-            );
-        }
-        // A lone row that matches an indel only in the minority orientation is
-        // the other variant at its locus: against a model fit on a VCF, a
-        // plink2 .bim's T,TA is the deletion, not the model's insertion (T,TA),
-        // when 99% of the dataset lists alleles reversed. Its counted allele
-        // frequency contradicts the model's, so it counts as absent. A SNP in
-        // the minority orientation is still the same site and keeps its match.
-        let mut absent = 0usize;
-        for slot in 0..self.unique_keys.len() {
-            let kind = self.matched_kinds[slot];
-            if self.matched_indices[slot].is_some()
-                && kind != prevailing
-                && kind != MatchKind::Wildcard
-                && self.unique_keys[slot]
-                    .alleles
-                    .as_ref()
-                    .is_some_and(is_indel_pair)
-            {
-                self.matched_indices[slot] = None;
-                self.matched_keys[slot] = None;
-                absent += 1;
-            }
-        }
-        if absent > 0 {
-            eprintln!(
-                "> Model-key selection: {absent} indel(s) matched only against the dataset's allele-order convention are absent."
-            );
-        }
-    }
-
-    fn assign(&mut self, slot: usize, kind: MatchKind, key: VariantKey, dataset_index: usize) {
-        self.matched_indices[slot] = Some(dataset_index);
-        self.matched_keys[slot] = Some(selected_model_key(kind, self.unique_keys[slot], key));
-        self.matched_kinds[slot] = kind;
-    }
-
-    /// Settles the records at loci holding one allele pair in both orientations.
-    ///
-    /// A dataset and a model each order alleles by one convention: a VCF and a
-    /// .pvar list REF then ALT, a plink2 .bim ALT then REF, and a model keeps
-    /// the order of the data it was fit on. The unambiguous matches show whether
-    /// the two conventions agree (almost every match exact) or are reversed
-    /// (almost every match swapped), and that decides which record is which
-    /// variant: against a model fit on a VCF, a plink2 .bim's T>TA (keyed TA,T)
-    /// is the model's insertion (T,TA) by swap, never its deletion (TA,T). Model
-    /// keys carry no variant IDs to consult, so a dataset whose allele order
-    /// follows no convention, such as a .bim ordering alleles by frequency,
-    /// leaves only the order within the locus: each record takes the earliest
-    /// model variant not already held by a record of the other orientation.
-    fn resolve_ambiguous(&mut self) {
-        if self.ambiguous.is_empty() {
-            return;
-        }
-        let allele_matches = self.exact_matches + self.swap_matches;
-        let prevailing = self.prevailing_kind();
-
-        let records = std::mem::take(&mut self.ambiguous);
-        let count = records.len();
-        let mut matched = 0usize;
-        for record in records {
-            let exact = (record.exact_slot, MatchKind::Exact);
-            let swap = (record.swap_slot, MatchKind::Swap);
-            let chosen = match prevailing {
-                Some(kind) => {
-                    let (slot, kind) = if kind == MatchKind::Swap { swap } else { exact };
-                    self.matched_indices[slot].is_none().then_some((slot, kind))
-                }
-                None => {
-                    let ordered = if record.swap_slot < record.exact_slot {
-                        [swap, exact]
-                    } else {
-                        [exact, swap]
-                    };
-                    let mut chosen = None;
-                    for (slot, kind) in ordered {
-                        if self.matched_indices[slot].is_none() {
-                            chosen = Some((slot, kind));
-                            break;
-                        }
-                        if self.matched_kinds[slot] == kind {
-                            // A record with this key already holds the slot:
-                            // this one is a duplicate and matches nothing.
-                            break;
-                        }
-                    }
-                    chosen
-                }
-            };
-            if let Some((slot, kind)) = chosen {
-                self.assign(slot, kind, record.key, record.dataset_index);
-                matched += 1;
-            }
-        }
-
-        let rule = match prevailing {
-            Some(MatchKind::Swap) => format!(
-                "the dataset's reversed allele order ({} of {} unambiguous matches swapped)",
-                self.swap_matches, allele_matches
-            ),
-            Some(_) => format!(
-                "the dataset's shared allele order ({} of {} unambiguous matches exact)",
-                self.exact_matches, allele_matches
-            ),
-            None => format!(
-                "order within the locus, as {} exact and {} swapped unambiguous matches show no allele-order convention",
-                self.exact_matches, self.swap_matches
-            ),
-        };
-        eprintln!(
-            "> Model-key selection: {count} dataset variant(s) sit at loci holding one allele pair in both orientations; matched {matched} by {rule}."
-        );
-    }
-
-    /// Gives each record that names one allele to every model variant at its position
-    /// with that allele, by the rule that scores such a record ([`unseen_allele`]),
-    /// where no record that names both alleles holds the variant. Everyone called there
-    /// has two copies of the allele. An insertion or a deletion stays absent: one of its
-    /// alleles alone does not tell it from its reverse.
-    fn place_one_allele_records(&mut self) {
-        let records = std::mem::take(&mut self.one_allele);
-        if records.is_empty() {
-            return;
-        }
-        let count = records.len();
-        let (mut placed, mut unused) = (0usize, 0usize);
-        for (dataset_index, key) in records {
-            let Some((known, known_is_first)) = lone_allele(&key) else {
-                continue;
-            };
-            let placed_before = placed;
-            let mut slot = self.positions[&(key.chromosome.as_str(), key.position)];
-            while slot != usize::MAX {
-                let kind = match &self.unique_keys[slot].alleles {
-                    None => Some(MatchKind::Wildcard),
-                    Some(pair) if is_indel_pair(pair) => None,
-                    Some((a, b)) => unseen_allele(known, a, b).map(|_| {
-                        if (trimmed(a, b).0 == known) == known_is_first {
-                            MatchKind::Exact
-                        } else {
-                            MatchKind::Swap
-                        }
-                    }),
-                };
-                if let Some(kind) = kind
-                    && self.matched_indices[slot].is_none()
-                {
-                    self.assign(slot, kind, key.clone(), dataset_index);
-                    placed += 1;
-                }
-                slot = self.next_at_position[slot];
-            }
-            unused += usize::from(placed == placed_before);
-        }
-        eprintln!(
-            "> Model-key selection: {count} dataset variant(s) at model positions name one allele; {placed} model variant(s) take their calls from them, and {unused} of them match none."
-        );
-    }
-
-    fn finish(mut self) -> VariantSelection {
-        self.resolve_contested();
-        self.resolve_ambiguous();
-        self.place_one_allele_records();
-        let Self {
-            unique_keys,
-            matched_indices,
-            mut matched_keys,
-            matched_kinds,
-            ..
-        } = self;
-        let requested_unique = unique_keys.len();
-        let mut indices = Vec::with_capacity(requested_unique);
-        let mut keys = Vec::with_capacity(requested_unique);
-        let mut match_kinds = Vec::with_capacity(requested_unique);
-        let mut missing = Vec::new();
-
-        for (slot, requested_key) in unique_keys.into_iter().enumerate() {
-            if let (Some(index), Some(stored_key)) =
-                (matched_indices[slot], matched_keys[slot].take())
-            {
-                indices.push(index);
-                keys.push(stored_key);
-                match_kinds.push(matched_kinds[slot]);
-            } else {
-                missing.push(requested_key.clone());
-            }
-        }
-
-        VariantSelection {
-            indices,
-            keys,
-            match_kinds,
-            missing,
-            requested_unique,
-        }
     }
 }
 
@@ -2896,24 +1987,6 @@ impl PlinkVariantRecordIter {
         }
     }
 
-    fn next_key(&mut self) -> Option<Result<VariantKey, PlinkIoError>> {
-        self.next_with(|fields, path, line| {
-            let position =
-                fields[3]
-                    .parse::<u64>()
-                    .map_err(|err| PlinkIoError::MalformedRecord {
-                        path: path.display().to_string(),
-                        line,
-                        message: format!(
-                            "invalid position '{}' for variant {}: {err}",
-                            fields[3], fields[1]
-                        ),
-                    })?;
-            Ok(VariantKey::new_with_alleles(
-                fields[0], position, fields[4], fields[5],
-            ))
-        })
-    }
 }
 
 impl Iterator for PlinkVariantRecordIter {
@@ -3733,8 +2806,81 @@ impl VcfLikeDataset {
 
     pub fn variant_keys_all(&self) -> Result<Vec<VariantKey>, VariantIoError> {
         let mut keys = Vec::new();
-        self.scan_variant_list_keys(false, |key| keys.push(key))?;
+        let mut sorted_positions = ChromPositionSortState::default();
+        let mut record_number = 0usize;
+
+        for part in &self.parts {
+            let (mut reader, compression, format, _) = create_variant_reader_for_file(part)
+                .inspect_err(|err| {
+                    print_variant_diagnostics(
+                        part,
+                        None,
+                        None,
+                        "initializing variant reader for LD window",
+                        err,
+                    );
+                })?;
+            let header = reader.read_header(part).map_err(|err| {
+                print_variant_diagnostics(
+                    part,
+                    Some(compression),
+                    Some(format),
+                    "reading variant header",
+                    &err,
+                );
+                VariantIoError::Io(err)
+            })?;
+
+            scan_record_keys(
+                &mut reader,
+                &header,
+                |err| {
+                    print_variant_diagnostics(
+                        part,
+                        Some(compression),
+                        Some(format),
+                        "scanning variant records",
+                        err,
+                    );
+                },
+                |record| {
+                    record_number += 1;
+
+                    let Some(position) = record.position else {
+                        return Err(VariantIoError::Decode(
+                            "variant position missing from record".to_string(),
+                        ));
+                    };
+                    let pos = position as u64;
+                    validate_chrom_position_sorted(
+                        &mut sorted_positions,
+                        &record.chromosome,
+                        pos,
+                        record_number,
+                    )
+                    .map_err(VariantIoError::from)?;
+                    let alternate_bases = record.alternate_bases.map_err(|err| {
+                        VariantIoError::Decode(format!("failed to read alternate allele: {err}"))
+                    })?;
+                    for alt_allele in &alternate_bases {
+                        keys.push(VariantKey::new_with_alleles(
+                            &record.chromosome,
+                            pos,
+                            &record.reference_bases,
+                            alt_allele,
+                        ));
+                    }
+                    Ok(())
+                },
+            )?;
+        }
+
         Ok(keys)
+    }
+
+    /// The records one by one, for a caller that decodes those it wants.
+    pub(crate) fn records(&self) -> Result<VcfLikeVariantBlockSource, VariantIoError> {
+        self.block_source()
     }
 
     pub fn output_path(&self, filename: &str) -> PathBuf {
@@ -3745,23 +2891,10 @@ impl VcfLikeDataset {
         }
     }
 
-    /// Selects a model's `keys` with the same matching as the PLINK readers,
-    /// listing the matches in model order.
-    pub fn select_variants_by_keys(
-        &self,
-        keys: &[VariantKey],
-    ) -> Result<VariantSelection, VariantIoError> {
-        let mut selector = ModelKeySelector::new(keys);
-        self.scan_variant_list_keys(true, |key| selector.observe(key))?;
-        Ok(selector.finish())
-    }
-
     /// Offers the key of every ALT of every record to `visit`, in file order,
-    /// checking position order along the way. With `reference_records`, a record
-    /// without an ALT is offered too, with [`UNSEEN`] in its place.
+    /// checking position order along the way.
     fn scan_variant_list_keys(
         &self,
-        reference_records: bool,
         mut visit: impl FnMut(VariantKey),
     ) -> Result<(), VariantIoError> {
         let mut record_number = 0usize;
@@ -3820,9 +2953,7 @@ impl VcfLikeDataset {
                     let alternate_bases = record.alternate_bases.map_err(|err| {
                         VariantIoError::Decode(format!("failed to read alternate allele: {err}"))
                     })?;
-                    let unseen = (reference_records && alternate_bases.is_empty())
-                        .then(|| UNSEEN.to_string());
-                    for alt_allele in alternate_bases.iter().chain(&unseen) {
+                    for alt_allele in &alternate_bases {
                         visit(VariantKey::new_with_alleles(
                             &record.chromosome,
                             pos,
@@ -3848,7 +2979,7 @@ impl VcfLikeDataset {
         let mut match_kinds = Vec::new();
         let mut matched = HashSet::new();
         let mut record_idx = 0usize;
-        self.scan_variant_list_keys(false, |key| {
+        self.scan_variant_list_keys(|key| {
             if let Some((status, requested_key)) = filter.match_key(&key)
                 && matched.insert(requested_key.clone())
             {
@@ -4067,8 +3198,6 @@ pub struct VcfLikeVariantBlockSource {
     current_alt_count: usize,
     current_alt_alleles: Vec<String>,
     prefer_ds: bool,
-    /// Whether a record without an ALT is a variant, with [`UNSEEN`] as its ALT.
-    reference_records: bool,
     sample_names: Arc<Vec<String>>,
     n_samples: usize,
     variant_count: Arc<VariantCountTracker>,
@@ -4094,11 +3223,10 @@ pub struct VcfLikeVariantBlockSource {
     spool_root: Option<PathBuf>,
     block_keys: Vec<VariantKey>,
     collected_keys: Vec<VariantKey>,
-    /// The selection's positions in the order the file holds their variants.
-    reading_order: Vec<usize>,
-    /// How many positions of `reading_order` the stream has read.
-    positions_read: usize,
-    /// Variants read ahead of their turn, by selection position.
+    /// For a selection not in file order: the selection position of each
+    /// selected variant index. `None` when the selection ascends.
+    selected_positions: Option<HashMap<usize, usize>>,
+    /// Variants such a selection has read ahead of their turn, by variant index.
     read_ahead: HashMap<usize, ReadAheadVariant>,
 }
 
@@ -4699,15 +3827,20 @@ impl VcfLikeVariantBlockSource {
             SelectionPlan::Ordered(selection) => Some(selection.indices.as_slice()),
             SelectionPlan::All | SelectionPlan::ByKeys(_) => None,
         };
-        let mut reading_order: Vec<usize> =
-            (0..selected_indices.map_or(0, <[usize]>::len)).collect();
-        if let Some(indices) = selected_indices {
-            reading_order.sort_by_key(|&position| indices[position]);
-        }
-        let reference_records = matches!(
-            &selection_plan,
-            SelectionPlan::Ordered(selection) if selection.counts_reference_records
-        );
+        let selected_positions = match selected_indices {
+            Some(indices) if indices.windows(2).any(|pair| pair[0] >= pair[1]) => {
+                let mut positions = HashMap::with_capacity(indices.len());
+                for (position, &index) in indices.iter().enumerate() {
+                    if positions.insert(index, position).is_some() {
+                        return Err(VariantIoError::Decode(format!(
+                            "variant index {index} is selected more than once"
+                        )));
+                    }
+                }
+                Some(positions)
+            }
+            _ => None,
+        };
         let n_samples = sample_names.len();
         let n_variants_hint = variant_count.get();
         let filtered_variants_hint = match &selection_plan {
@@ -4735,7 +3868,6 @@ impl VcfLikeVariantBlockSource {
             current_alt_count: 0,
             current_alt_alleles: Vec::new(),
             prefer_ds: false,
-            reference_records,
             sample_names,
             n_samples,
             variant_count,
@@ -4759,8 +3891,7 @@ impl VcfLikeVariantBlockSource {
             spool_root: None,
             block_keys: Vec::new(),
             collected_keys: Vec::new(),
-            reading_order,
-            positions_read: 0,
+            selected_positions,
             read_ahead: HashMap::new(),
         };
         if !source.parts.is_empty() {
@@ -4928,6 +4059,98 @@ impl VcfLikeVariantBlockSource {
         }
     }
 
+    /// The genome build of the part being read, by the contig lengths in its header.
+    pub(crate) fn genome_build(&self) -> Option<u32> {
+        let contigs = self.header.as_ref()?.contigs();
+        build_of_contigs(contigs.iter().filter_map(|(name, contig)| {
+            Some((name.as_str(), contig.length()? as u64))
+        }))
+    }
+
+    /// Moves to the next record with a position, and gives its chromosome and
+    /// position.
+    pub(crate) fn next_locus(&mut self) -> Result<Option<(&str, u64)>, VariantIoError> {
+        let position = loop {
+            if self.header.is_none() || !self.read_next_record()? {
+                return Ok(None);
+            }
+            let start = match self.format {
+                Some(VariantFormat::Bcf) => self.bcf_record.variant_start(),
+                _ => self.vcf_record.variant_start(),
+            };
+            if let Some(start) = start {
+                break start?.get() as u64;
+            }
+        };
+        let chromosome = match (&self.format, &self.header) {
+            (Some(VariantFormat::Bcf), Some(header)) => {
+                self.bcf_record.reference_sequence_name(header.string_maps())?
+            }
+            _ => self.vcf_record.reference_sequence_name(),
+        };
+        Ok(Some((chromosome, position)))
+    }
+
+    /// The last position that the calls of the current record hold for, when it is a
+    /// gVCF's block: its ALTs name no allele, and its INFO has an END.
+    pub(crate) fn block_end(&self) -> Result<Option<u64>, VariantIoError> {
+        if let (Some(VariantFormat::Bcf), Some(header)) = (self.format, &self.header) {
+            for allele in self.bcf_record.alternate_bases().iter() {
+                if !is_unspecified(allele?) {
+                    return Ok(None);
+                }
+            }
+            return Ok(info_end(&self.bcf_record.info(), header)?);
+        }
+        let alternates = self.vcf_record.alternate_bases();
+        let alternates = alternates.as_ref();
+        if !alternates.is_empty() && !alternates.split(',').all(is_unspecified) {
+            return Ok(None);
+        }
+        let info = self.vcf_record.info();
+        let end = info
+            .as_ref()
+            .split(';')
+            .find_map(|field| field.strip_prefix("END="));
+        Ok(end.and_then(|end| end.parse().ok()))
+    }
+
+    /// REF and the ALTs of the current record.
+    pub(crate) fn alleles(&mut self) -> Result<(String, Vec<String>), VariantIoError> {
+        self.load_current_alt_alleles()?;
+        self.current_alt_count = self.current_alt_alleles.len();
+        let reference = match self.format {
+            Some(VariantFormat::Bcf) => {
+                String::from_utf8_lossy(self.bcf_record.reference_bases().as_ref()).into_owned()
+            }
+            _ => self.vcf_record.reference_bases().to_string(),
+        };
+        Ok((reference, self.current_alt_alleles.clone()))
+    }
+
+    /// Everyone's copies of the `alt_index`-th ALT of the current record, from one. A
+    /// haploid call counts twice, as it does in a `.bed` and in the data the published
+    /// models were fitted on. For a record without an ALT the calls say who is
+    /// homozygous for the reference, and anyone else is missing, as is a call that the
+    /// file has no data for.
+    pub(crate) fn decode(
+        &mut self,
+        alt_index: Option<usize>,
+        dest: &mut [f64],
+    ) -> Result<(), VariantIoError> {
+        if let Some(alt_index) = alt_index {
+            return self.decode_current_variant(alt_index, dest);
+        }
+        let prefer_ds = std::mem::replace(&mut self.prefer_ds, false);
+        let decoded = self.decode_current_variant(1, dest);
+        self.prefer_ds = prefer_ds;
+        for copies in dest.iter_mut().filter(|copies| **copies != 0.0) {
+            *copies = f64::NAN;
+        }
+        decoded?;
+        self.drop_calls_without_data(dest)
+    }
+
     /// Read the rest of the stream for its record order alone.
     ///
     /// Once every requested key has matched, the remaining records carry
@@ -4944,6 +4167,23 @@ impl VcfLikeVariantBlockSource {
         self.tail_order_verified = true;
         Ok(())
     }
+}
+
+/// Whether an ALT stands for any allele that is not the reference.
+pub(crate) fn is_unspecified(allele: &str) -> bool {
+    matches!(allele, "." | "<NON_REF>" | "<*>")
+}
+
+/// INFO's END.
+fn info_end(
+    info: &impl vcf::variant::record::Info,
+    header: &vcf::Header,
+) -> io::Result<Option<u64>> {
+    use vcf::variant::record::info::field::Value;
+    Ok(match info.get(header, "END").transpose()?.flatten() {
+        Some(Value::Integer(end)) => u64::try_from(end).ok(),
+        _ => None,
+    })
 }
 
 /// A BCF record states its own sample count. The header's is the only valid
@@ -4986,7 +4226,6 @@ impl VariantBlockSource for VcfLikeVariantBlockSource {
         self.sorted_positions.clear();
         self.block_keys.clear();
         self.collected_keys.clear();
-        self.positions_read = 0;
         self.read_ahead.clear();
         if matches!(self.selection_plan, SelectionPlan::ByKeys(_)) {
             if !self.selection_finalized {
@@ -5120,9 +4359,6 @@ impl VcfLikeVariantBlockSource {
             ));
         }
 
-        // GP has a value for each genotype of the alleles named, so without an ALT it
-        // has one, and the calls say as much.
-        let without_alt = self.current_alt_alleles.first().is_some_and(|alt| alt == UNSEEN);
         match self.format {
             Some(VariantFormat::Vcf) => decode_vcf_record(
                 &self.vcf_record,
@@ -5130,7 +4366,7 @@ impl VcfLikeVariantBlockSource {
                 self.current_alt_count,
                 self.n_samples,
                 self.prefer_ds,
-                without_alt,
+                false,
                 dest,
             )?,
             Some(VariantFormat::Bcf) => {
@@ -5145,7 +4381,7 @@ impl VcfLikeVariantBlockSource {
                     self.current_alt_count,
                     self.n_samples,
                     self.prefer_ds,
-                    without_alt,
+                    false,
                     dest,
                 )?
             }
@@ -5154,9 +4390,6 @@ impl VcfLikeVariantBlockSource {
                     "variant stream format unknown".to_string(),
                 ));
             }
-        }
-        if without_alt {
-            self.drop_calls_without_data(&mut dest[..self.n_samples])?;
         }
         Ok(())
     }
@@ -5209,6 +4442,7 @@ impl VcfLikeVariantBlockSource {
                     })?;
                     self.current_alt_alleles.push(allele.to_string());
                 }
+                Ok(())
             }
             Some(VariantFormat::Bcf) => {
                 for alt in self.bcf_record.alternate_bases().iter() {
@@ -5219,13 +4453,10 @@ impl VcfLikeVariantBlockSource {
                     })?;
                     self.current_alt_alleles.push(allele.to_string());
                 }
+                Ok(())
             }
-            None => return Ok(()),
+            None => Ok(()),
         }
-        if self.reference_records && self.current_alt_alleles.is_empty() {
-            self.current_alt_alleles.push(UNSEEN.to_string());
-        }
-        Ok(())
     }
 
     fn count_current_alt_alleles(&self) -> Result<usize, VariantIoError> {
@@ -5430,10 +4661,13 @@ impl VcfLikeVariantBlockSource {
 
         while filled < max_variants && self.emitted + filled < target_total {
             let position = self.emitted + filled;
+            let target_index = indices[position];
             let offset = filled * self.n_samples;
             let dest = &mut storage[offset..offset + self.n_samples];
 
-            if let Some(variant) = self.read_ahead.remove(&position) {
+            if !self.read_ahead.is_empty()
+                && let Some(variant) = self.read_ahead.remove(&target_index)
+            {
                 dest.copy_from_slice(&variant.dosages);
                 self.push_selected_variant(variant.key);
                 filled += 1;
@@ -5444,24 +4678,32 @@ impl VcfLikeVariantBlockSource {
                 break;
             };
 
-            // A model may list one locus's variants in another order than the file, and
-            // takes a record without an ALT for every variant at its site: what is
-            // needed later is decoded now, ahead of its turn.
-            while let Some(&wanted) = self.reading_order.get(self.positions_read)
-                && indices[wanted] == current_index
+            if current_index == target_index {
+                let key = self.decode_selected_variant(alt_index, swap_at(position), dest)?;
+                self.push_selected_variant(key);
+                filled += 1;
+                continue;
+            }
+
+            // A selection that lists one locus's variants in another order than
+            // the file, such as a model holding a site's ALTs in another order,
+            // reads the variants it needs later ahead of their turn.
+            if let Some(&later) = self
+                .selected_positions
+                .as_ref()
+                .and_then(|positions| positions.get(&current_index))
             {
-                self.positions_read += 1;
-                if wanted == position {
-                    let key = self.decode_selected_variant(alt_index, swap_at(wanted), dest)?;
-                    self.push_selected_variant(key);
-                    filled += 1;
-                } else {
-                    let mut dosages = vec![0.0; self.n_samples];
-                    let key =
-                        self.decode_selected_variant(alt_index, swap_at(wanted), &mut dosages)?;
-                    self.read_ahead
-                        .insert(wanted, ReadAheadVariant { dosages, key });
-                }
+                let mut dosages = vec![0.0; self.n_samples];
+                let key = self.decode_selected_variant(alt_index, swap_at(later), &mut dosages)?;
+                self.read_ahead
+                    .insert(current_index, ReadAheadVariant { dosages, key });
+                continue;
+            }
+
+            if current_index > target_index {
+                return Err(VariantIoError::Decode(format!(
+                    "variant index {target_index} requested by PCA list not found in dataset",
+                )));
             }
         }
 
@@ -7005,191 +6247,12 @@ fn decode_bcf_gp_series(
 #[cfg(test)]
 mod tests {
     use noodles_vcf::variant::RecordBuf;
-    /// A plink2 .bim lists an insertion T>TA as TA,T and the deletion as T,TA.
-    /// Against a model fit on a VCF, whose insertion is (T,TA), both rows match
-    /// that one model variant, one swapped and one exactly. The row in the
-    /// dataset's prevailing order (here reversed, shown by every SNP) is the
-    /// variant, whichever comes first in the file; without a convention the
-    /// first claim stands.
-    #[test]
-    fn a_duplicate_claim_goes_to_the_prevailing_allele_order() {
-        use super::ModelKeySelector;
-        use crate::map::variant_filter::{MatchKind, VariantKey};
-
-        let snps: Vec<VariantKey> = (0..100u64)
-            .map(|i| VariantKey::new_with_alleles("1", 1_000 + i, "A", "G"))
-            .collect();
-        let insertion = VariantKey::new_with_alleles("1", 500, "T", "TA");
-        let mut requested = snps.clone();
-        requested.push(insertion.clone());
-
-        let select = |swapped_snps: usize| {
-            let mut selector = ModelKeySelector::new(&requested);
-            for (i, snp) in snps.iter().enumerate() {
-                let (a, b) = snp.alleles.clone().unwrap();
-                let (a, b) = if i < swapped_snps { (b, a) } else { (a, b) };
-                selector.observe(VariantKey::new_with_alleles("1", snp.position, &a, &b));
-            }
-            // The deletion row (T,TA) comes first and spells the model's key
-            // exactly; the insertion row (TA,T) follows, reversed.
-            selector.observe(VariantKey::new_with_alleles("1", 500, "T", "TA"));
-            selector.observe(VariantKey::new_with_alleles("1", 500, "TA", "T"));
-            selector.finish()
-        };
-
-        let reversed = select(100);
-        assert_eq!(reversed.indices.len(), 101);
-        assert_eq!(
-            reversed.indices[100], 101,
-            "the reversed row is the insertion"
-        );
-        assert_eq!(reversed.match_kinds[100], MatchKind::Swap);
-        assert_eq!(reversed.keys[100], insertion);
-
-        let same_order = select(0);
-        assert_eq!(
-            same_order.indices[100], 100,
-            "the exact row is the insertion"
-        );
-        assert_eq!(same_order.match_kinds[100], MatchKind::Exact);
-
-        let no_convention = select(50);
-        assert_eq!(no_convention.indices[100], 100, "the first claim stands");
-        assert_eq!(no_convention.match_kinds[100], MatchKind::Exact);
-    }
-
-    /// Under a decisive reversed convention, a lone row matching an indel in
-    /// the model's own order is the deletion, not the insertion, and counts as
-    /// absent; a lone SNP in that order is still the site and keeps its match.
-    #[test]
-    fn a_lone_minority_indel_is_absent_but_a_lone_minority_snp_matches() {
-        use super::ModelKeySelector;
-        use crate::map::variant_filter::{MatchKind, VariantKey};
-
-        // The two lone rows below are unambiguous matches too, so 300 reversed
-        // SNPs keep the reversed share above the 99% convention gate.
-        let mut requested: Vec<VariantKey> = (0..300u64)
-            .map(|i| VariantKey::new_with_alleles("1", 1_000 + i, "A", "G"))
-            .collect();
-        let insertion = VariantKey::new_with_alleles("1", 500, "T", "TA");
-        let snp = VariantKey::new_with_alleles("1", 600, "C", "T");
-        requested.push(insertion.clone());
-        requested.push(snp.clone());
-
-        let mut selector = ModelKeySelector::new(&requested);
-        for i in 0..300u64 {
-            selector.observe(VariantKey::new_with_alleles("1", 1_000 + i, "G", "A"));
-        }
-        selector.observe(VariantKey::new_with_alleles("1", 500, "T", "TA"));
-        selector.observe(VariantKey::new_with_alleles("1", 600, "C", "T"));
-        let result = selector.finish();
-        assert_eq!(result.indices.len(), 301);
-        assert_eq!(result.missing, vec![insertion]);
-        assert_eq!(result.indices[300], 301, "the SNP row keeps its match");
-        assert_eq!(result.match_kinds[300], MatchKind::Exact);
-        assert_eq!(result.keys[300], snp);
-    }
-
     use super::*;
     use crate::shared::files::VariantSource;
     use std::fs::File;
     use std::io::{Read, Write};
     use std::path::Path;
     use tempfile::tempdir;
-
-    #[test]
-    fn packed_marker_selection_preserves_allele_priority_and_record_errors() {
-        struct Lines {
-            rows: Vec<Vec<u8>>,
-            cursor: usize,
-        }
-        impl TextSource for Lines {
-            fn next_line(&mut self) -> Result<Option<&[u8]>, crate::pipeline_error::PipelineError> {
-                let row = self.rows.get(self.cursor);
-                self.cursor += 1;
-                Ok(row.map(Vec::as_slice))
-            }
-        }
-        fn records(text: &[u8]) -> PlinkVariantRecordIter {
-            PlinkVariantRecordIter::new(
-                PathBuf::from("fixture.bim"),
-                Box::new(Lines {
-                    rows: text.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect(),
-                    cursor: 0,
-                }),
-            )
-        }
-        let exact = VariantKey::new_with_alleles("1", 10, "A", "G");
-        let wildcard = VariantKey::new("1", 10);
-        let reverse = VariantKey::new_with_alleles("1", 10, "G", "A");
-        let swapped = VariantKey::new_with_alleles("2", 20, "T", "C");
-        let missing = VariantKey::new_with_alleles("3", 30, "A", "C");
-        let requested = vec![
-            swapped.clone(),
-            wildcard.clone(),
-            exact.clone(),
-            reverse.clone(),
-            exact.clone(),
-            missing.clone(),
-        ];
-        let result = select_plink_variant_records_by_keys(records(
-            b"\nchr1 rs1 0 10 a g\n1 duplicate 0 10 A G\n1 rs2 0 10 G A\n1 rs3 0 10 C T\n2 rs4 0 20 C T\n"
-        ), &requested).unwrap();
-        assert_eq!(result.requested_unique, 5);
-        assert_eq!(result.indices, vec![4, 3, 0, 2]);
-        assert_eq!(
-            result.keys,
-            vec![
-                swapped,
-                VariantKey::new_with_alleles("1", 10, "C", "T"),
-                exact,
-                reverse
-            ]
-        );
-        assert_eq!(
-            result.match_kinds,
-            vec![
-                MatchKind::Swap,
-                MatchKind::Wildcard,
-                MatchKind::Exact,
-                MatchKind::Exact
-            ]
-        );
-        assert_eq!(result.missing, vec![missing]);
-        // An already-filled exact match continues to shadow a wildcard slot.
-        let shadow = select_plink_variant_records_by_keys(
-            records(b"1 x 0 10 A G\n1 y 0 10 A G"),
-            &requested,
-        )
-        .unwrap();
-        assert_eq!(shadow.indices, vec![0]);
-        assert!(shadow.missing.contains(&wildcard));
-        for text in [b"\n1 x 0 bad A G".as_slice(), b"\n1 x 0 1 A"] {
-            assert!(matches!(
-                records(text).next_key(),
-                Some(Err(PlinkIoError::MalformedRecord { line: 2, .. }))
-            ));
-        }
-        assert!(matches!(
-            records(b"1 x 0 1 A \xff").next_key(),
-            Some(Err(PlinkIoError::Utf8 { .. }))
-        ));
-        let record = records(b"chr1 name 0.5 10 a g extra")
-            .next()
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (
-                record.chromosome.as_str(),
-                record.identifier.as_str(),
-                record.genetic_distance.as_str(),
-                record.position.as_str(),
-                record.allele1.as_str(),
-                record.allele2.as_str()
-            ),
-            ("chr1", "name", "0.5", "10", "a", "g")
-        );
-    }
 
     #[test]
     fn fit_artifacts_append_to_the_full_user_prefix() {
@@ -7523,19 +6586,6 @@ mod tests {
             }
         }
         assert!(matches!(remote.compact, Some(Some(_))));
-        // Model gaps split runs the same way on both.
-        let present: Vec<bool> = (0..selection.len() + 2)
-            .map(|model| model != 1 && model != 6)
-            .collect();
-        {
-            let remote_view = remote.hard_call_packed().unwrap().with_model_gaps(&present).unwrap();
-            let local_view = local.hard_call_packed().unwrap().with_model_gaps(&present).unwrap();
-            for start in 0..present.len() {
-                for count in 1..=3 {
-                    assert_eq!(remote_view.slice(start, count), local_view.slice(start, count));
-                }
-            }
-        }
 
         let n = selection.len();
         let frequencies: Vec<f64> = (0..n).map(|variant| 0.1 + variant as f64 * 0.07).collect();
@@ -8533,8 +7583,14 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
         });
 
         let mut sink =
-            create_projection_matrix_sink(&dataset, "projection_scores.bin", 2, 3, "scores")
-                .expect("create sink");
+            create_projection_matrix_sink_at(
+                &dataset,
+                &dataset.output_path("projection_scores.bin"),
+                2,
+                3,
+                "scores",
+            )
+            .expect("create sink");
         {
             let mut matrix = sink.as_mat_mut().expect("matrix view");
             matrix[(0, 0)] = 1.25;
@@ -8670,8 +7726,7 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
         let outputs = ProjectionOutputPaths {
             scores: PathBuf::from("cohort.shapeit5.projection_scores.bin"),
             scores_metadata: PathBuf::from("cohort.shapeit5.projection_scores.metadata.json"),
-            alignment: None,
-            alignment_metadata: None,
+            quality: PathBuf::from("cohort.shapeit5.projection_scores.quality.tsv"),
         };
 
         save_projection_output_manifest(&manifest_path, &outputs).expect("write manifest");
@@ -8687,141 +7742,6 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
             serde_json::Value::String(
                 "cohort.shapeit5.projection_scores.metadata.json".to_string()
             )
-        );
-    }
-
-    #[test]
-    fn projection_cache_is_refused_when_the_model_file_was_replaced() {
-        use crate::map::fit::{DenseBlockSource, HwePcaModel};
-        use std::io::BufWriter;
-
-        // `.project.bin` is derived from the `.json` beside it, and every path that
-        // rewrites that JSON in place -- a built-in model refreshed because its pinned
-        // release moved, a retrain overwriting `hwe.json` -- used to leave the old cache
-        // sitting there. Magic, version and structure all still checked out, so the
-        // superseded fit was preferred over the model that had just been written.
-        let dir = tempdir().unwrap();
-        let model_path = dir.path().join("hwe.json");
-
-        let write_model = |model: &HwePcaModel| {
-            let mut writer = BufWriter::new(File::create(&model_path).expect("create model path"));
-            serde_json::to_writer(&mut writer, model).expect("write json");
-            writer.flush().expect("flush json");
-        };
-
-        let first_data = vec![
-            0.0, 1.0, 2.0, //
-            1.0, 2.0, 0.0, //
-            2.0, 1.0, 0.0, //
-            1.0, 0.0, 2.0,
-        ];
-        let mut first_source = DenseBlockSource::new(&first_data, 3, 4).expect("dense source");
-        let first = HwePcaModel::fit_k(&mut first_source, 2).expect("fit first model");
-        write_model(&first);
-
-        load_projection_model_from_path(&model_path).expect("warm cache");
-        let cache_path = projection_cache_path(&model_path);
-        assert!(cache_path.exists(), "first load must warm the cache");
-
-        // A genuinely different model lands at the same path.
-        let second_data = vec![
-            2.0, 0.0, 1.0, 1.0, //
-            0.0, 2.0, 1.0, 2.0, //
-            1.0, 1.0, 2.0, 0.0, //
-            2.0, 1.0, 0.0, 1.0, //
-            0.0, 2.0, 2.0, 1.0,
-        ];
-        let mut second_source = DenseBlockSource::new(&second_data, 4, 5).expect("dense source");
-        let second = HwePcaModel::fit_k(&mut second_source, 2).expect("fit second model");
-        write_model(&second);
-
-        let loaded = load_projection_model_from_path(&model_path).expect("reload model");
-        assert_eq!(
-            loaded.n_variants(),
-            second.n_variants(),
-            "a cache built from the previous model must not be served for this one"
-        );
-        assert_eq!(
-            loaded.projection_packed_score_vectors(),
-            second.projection_packed_score_vectors()
-        );
-    }
-
-    #[test]
-    fn projection_cache_rejects_impossible_lengths_before_allocation() {
-        let dir = tempdir().unwrap();
-        let model_path = dir.path().join("hwe.json");
-        fs::write(&model_path, b"{}").unwrap();
-        let cache_path = projection_cache_path(&model_path);
-        let mut header = Vec::new();
-        header.extend_from_slice(PROJECTION_CACHE_MAGIC);
-        header.extend_from_slice(&PROJECTION_CACHE_VERSION.to_le_bytes());
-        let (source_len, source_mtime) = projection_source_identity(&model_path).unwrap();
-        for field in [
-            source_len,
-            source_mtime,
-            3,
-            1_000_000_000,
-            2,
-            0,
-            0,
-            0,
-            0,
-            PROJECTION_CACHE_NO_BP_WINDOW,
-        ] {
-            write_u64(&mut header, field).unwrap();
-        }
-        header.extend_from_slice(&0.0f64.to_le_bytes());
-        fs::write(&cache_path, header).unwrap();
-        assert!(matches!(
-            read_projection_cache(&cache_path, &model_path),
-            Err(DatasetOutputError::InvalidState(message)) if message.contains("file length")
-        ));
-        let mut truncated = b"x".as_slice();
-        assert!(matches!(
-            read_string_with_len(&mut truncated, usize::MAX),
-            Err(DatasetOutputError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
-        ));
-    }
-
-    #[test]
-    fn projection_cache_round_trip_preserves_precomputed_projection_artifacts() {
-        use crate::map::fit::{DenseBlockSource, HwePcaModel};
-        use std::io::BufWriter;
-
-        let dir = tempdir().unwrap();
-        let model_path = dir.path().join("hwe.json");
-        let data = vec![
-            0.0, 1.0, 2.0, //
-            1.0, 2.0, 0.0, //
-            2.0, 1.0, 0.0, //
-            1.0, 0.0, 2.0,
-        ];
-        let mut source = DenseBlockSource::new(&data, 3, 4).expect("dense source");
-        let model = HwePcaModel::fit_k(&mut source, 2).expect("fit model");
-
-        let mut writer = BufWriter::new(File::create(&model_path).expect("create model path"));
-        serde_json::to_writer(&mut writer, &model).expect("write json");
-        writer.flush().expect("flush json");
-
-        // First load has no cache yet: reads JSON and warms `.project.bin`.
-        let warmed = load_projection_model_from_path(&model_path).expect("warm cache");
-        assert!(projection_cache_path(&model_path).exists());
-        assert_eq!(
-            warmed.projection_packed_score_vectors(),
-            model.projection_packed_score_vectors()
-        );
-
-        // Second load is served from the binary cache and must preserve the
-        // precomputed projection artifacts byte-for-byte.
-        let reloaded = load_projection_model_from_path(&model_path).expect("reload model");
-        assert_eq!(
-            reloaded.projection_packed_score_vectors(),
-            model.projection_packed_score_vectors()
-        );
-        assert_eq!(
-            reloaded.projection_global_info_packed(),
-            model.projection_global_info_packed()
         );
     }
 
@@ -8952,321 +7872,4 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
         );
     }
 
-    /// One locus can hold an allele pair in both orientations, an insertion and
-    /// a deletion at one position, and a model can hold a site's ALTs in another
-    /// order than the file. A model fit on a .bim keys ALT/REF, so each record of
-    /// the pair matches one model variant exactly and the other swapped: the
-    /// selection must still take them in the file's order, and the VCF stream
-    /// must serve the ALTs in the model's order.
-    #[test]
-    fn vcf_model_key_selection_keeps_mirrored_alleles_in_order() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("mirrored.vcf");
-        fs::write(
-            &path,
-            "\
-##fileformat=VCFv4.2
-##contig=<ID=1>
-##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
-#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2
-1\t100\tins\tT\tTA\t.\tPASS\t.\tGT\t0/0\t0/1
-1\t100\tdel\tTA\tT\t.\tPASS\t.\tGT\t1/1\t0/0
-1\t200\tmulti\tA\tG,C\t.\tPASS\t.\tGT\t1/2\t1/1
-1\t300\tsnp\tC\tT\t.\tPASS\t.\tGT\t0/1\t1/1
-",
-        )
-        .unwrap();
-        let model_keys = vec![
-            VariantKey::new_with_alleles("1", 100, "TA", "T"),
-            VariantKey::new_with_alleles("1", 100, "T", "TA"),
-            VariantKey::new_with_alleles("1", 200, "A", "C"),
-            VariantKey::new_with_alleles("1", 200, "A", "G"),
-            VariantKey::new_with_alleles("1", 300, "T", "C"),
-        ];
-        let dataset = GenotypeDataset::open(&path, None).unwrap();
-        let selection = dataset.select_variants_by_keys(&model_keys).unwrap();
-        assert_eq!(selection.indices, vec![0, 1, 3, 2, 4]);
-        assert_eq!(
-            selection.match_kinds,
-            vec![
-                MatchKind::Swap,
-                MatchKind::Swap,
-                MatchKind::Exact,
-                MatchKind::Exact,
-                MatchKind::Swap,
-            ]
-        );
-        assert!(selection.missing.is_empty());
-
-        // Each model variant's second-allele dosage, S1 then S2.
-        let expected = [2.0, 1.0, 0.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 0.0];
-        let plan = SelectionPlan::Ordered(OrderedSelectionPlan::new(
-            selection.indices,
-            selection.match_kinds,
-        ));
-        let mut source = dataset.block_source_with_plan(plan).unwrap();
-        for width in [1, 2, 5] {
-            source.reset().unwrap();
-            let mut storage = vec![f64::NAN; 2 * width];
-            let mut observed = Vec::new();
-            let mut keys = Vec::new();
-            loop {
-                let filled = source.next_block_into(width, &mut storage).unwrap();
-                if filled == 0 {
-                    break;
-                }
-                observed.extend_from_slice(&storage[..2 * filled]);
-                keys.extend_from_slice(source.block_variant_keys().unwrap());
-            }
-            assert_eq!(observed, expected, "block width {width}");
-            assert_eq!(keys, model_keys, "block width {width}");
-        }
-
-        // One variant may stand at several places of a selection.
-        let repeated = SelectionPlan::Ordered(OrderedSelectionPlan::new(
-            vec![2, 0, 2],
-            vec![MatchKind::Exact; 3],
-        ));
-        let mut source = dataset.block_source_with_plan(repeated).unwrap();
-        let mut storage = vec![f64::NAN; 6];
-        assert_eq!(source.next_block_into(3, &mut storage).unwrap(), 3);
-        assert_eq!(storage, [1.0, 2.0, 0.0, 1.0, 1.0, 2.0]);
-    }
-
-    /// A row that names one allele stands for every SNP of the model at its position
-    /// with that allele, whichever place either has it in. A row that names both goes
-    /// first, wherever it stands in the file, an indel stays absent, and the rows of one
-    /// allele say nothing about the dataset's allele order.
-    #[test]
-    fn a_row_that_names_one_allele_is_each_snp_that_has_it() {
-        use super::ModelKeySelector;
-
-        let key = |position, a, b| VariantKey::new_with_alleles("1", position, a, b);
-        let requested = [
-            key(100, "A", "G"),
-            key(200, "A", "G"),
-            key(300, "A", "G"),
-            key(400, "A", "G"),
-            key(500, "A", "G"),
-            key(600, "T", "TA"),
-            key(700, "A", "C"),
-            key(700, "A", "G"),
-            VariantKey::new("1", 900),
-        ];
-        let mut selector = ModelKeySelector::new(&requested);
-        for row in [
-            key(100, "A", "0"),
-            key(200, "G", "0"),
-            key(300, ".", "G"),
-            key(400, "C", "0"),
-            key(500, "A", "0"),
-            key(500, "G", "A"),
-            key(600, "T", "0"),
-            key(700, "0", "A"),
-            key(900, "C", "0"),
-            key(900, "C", "T"),
-        ] {
-            selector.observe(row);
-        }
-        assert_eq!((selector.exact_matches, selector.swap_matches), (0, 1));
-        let found = selector.finish();
-        assert_eq!(found.indices, [0, 1, 2, 5, 7, 7, 9]);
-        assert_eq!(
-            found.match_kinds,
-            [
-                MatchKind::Exact,
-                MatchKind::Swap,
-                MatchKind::Exact,
-                MatchKind::Swap,
-                MatchKind::Swap,
-                MatchKind::Swap,
-                MatchKind::Wildcard,
-            ]
-        );
-        assert_eq!(found.missing, [requested[3].clone(), requested[5].clone()]);
-    }
-
-    /// A model's variants are found in records without an ALT too, and decoded from
-    /// their calls, whatever else the records hold. A call that the file has no data for
-    /// is missing. A fit reads the ALTs alone.
-    #[test]
-    fn records_without_an_alt_are_calls_of_a_models_variants() {
-        use noodles_vcf::variant::io::Write as _;
-
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("reference.vcf");
-        fs::write(
-            &path,
-            "\
-##fileformat=VCFv4.2
-##contig=<ID=1>
-##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
-##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype probabilities\">
-##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">
-##FORMAT=<ID=RGQ,Number=1,Type=Integer,Description=\"Reference genotype quality\">
-#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2
-1\t100\t.\tA\t.\t.\tPASS\t.\tGT\t0/0\t./.
-1\t200\t.\tC\t.\t.\tPASS\t.\tGT:GP\t0/0:1\t0/0:1
-1\t250\t.\tT\t.\t.\tPASS\t.\tGT:DP:RGQ\t0/0:9:0\t0/0:9:30
-1\t260\t.\tT\t.\t.\tPASS\t.\tGT:DP\t0/0:.\t0/0:0
-1\t300\t.\tG\tA\t.\tPASS\t.\tGT\t0/1\t1/1
-",
-        )
-        .unwrap();
-        let bcf_path = dir.path().join("reference.bcf");
-        let mut reader = VcfReader::new(BufReader::new(File::open(&path).unwrap()));
-        let header = reader.read_header().unwrap();
-        let mut writer = noodles_bcf::io::Writer::new(File::create(&bcf_path).unwrap());
-        writer.write_header(&header).unwrap();
-        let mut record = RecordBuf::default();
-        while reader.read_record_buf(&header, &mut record).unwrap() != 0 {
-            writer.write_variant_record(&header, &record).unwrap();
-        }
-        writer.try_finish().unwrap();
-
-        let key = |position, a, b| VariantKey::new_with_alleles("1", position, a, b);
-        let model_keys = [
-            key(100, "A", "G"),
-            key(200, "T", "C"),
-            key(200, "C", "A"),
-            key(250, "T", "C"),
-            key(260, "C", "T"),
-            key(300, "G", "A"),
-        ];
-        for path in [&path, &bcf_path] {
-            let dataset = GenotypeDataset::open(path, None).unwrap();
-            assert_eq!(
-                dataset.variant_keys_for_plan(&SelectionPlan::All).unwrap(),
-                [key(300, "G", "A")]
-            );
-            let selection = dataset.select_variants_by_keys(&model_keys).unwrap();
-            assert_eq!(selection.indices, [0, 1, 1, 2, 3, 4]);
-            assert!(selection.missing.is_empty());
-            let plan = SelectionPlan::Ordered(OrderedSelectionPlan::of_model_variants(selection));
-            let mut source = dataset.block_source_with_plan(plan).unwrap();
-            for width in [1, 6] {
-                source.reset().unwrap();
-                let mut storage = vec![f64::NAN; 2 * width];
-                let mut observed = Vec::new();
-                loop {
-                    let filled = source.next_block_into(width, &mut storage).unwrap();
-                    if filled == 0 {
-                        break;
-                    }
-                    observed.extend(storage[..2 * filled].iter().map(|dosage| {
-                        (!dosage.is_nan()).then_some(*dosage)
-                    }));
-                }
-                let expected = [
-                    [Some(0.0), None],
-                    [Some(2.0), Some(2.0)],
-                    [Some(0.0), Some(0.0)],
-                    [None, Some(0.0)],
-                    [Some(2.0), None],
-                    [Some(1.0), Some(2.0)],
-                ];
-                assert_eq!(observed, expected.as_flattened(), "{}", path.display());
-            }
-        }
-    }
-
-    /// The PLINK readers key A1/A2, so a model fit on a VCF (REF/ALT) meets the
-    /// same mirrored pair from the other side.
-    #[test]
-    fn plink_model_key_selection_keeps_mirrored_alleles_in_order() {
-        let dir = tempdir().unwrap();
-        let bed_path = dir.path().join("mirrored.bed");
-        fs::write(
-            bed_path.with_extension("bim"),
-            "1\tins\t0\t100\tTA\tT\n1\tdel\t0\t100\tT\tTA\n1\tsnp\t0\t300\tT\tC\n",
-        )
-        .unwrap();
-        fs::write(bed_path.with_extension("fam"), "f1\ts1\t0\t0\t0\t-9\n").unwrap();
-        fs::write(&bed_path, [0x6c_u8, 0x1b, 0x01, 0, 0, 0]).unwrap();
-        let model_keys = vec![
-            VariantKey::new_with_alleles("1", 100, "T", "TA"),
-            VariantKey::new_with_alleles("1", 100, "TA", "T"),
-            VariantKey::new_with_alleles("1", 300, "C", "T"),
-        ];
-        let dataset = GenotypeDataset::open(&bed_path, None).unwrap();
-        let selection = dataset.select_variants_by_keys(&model_keys).unwrap();
-        assert_eq!(selection.indices, vec![0, 1, 2]);
-        assert_eq!(selection.match_kinds, vec![MatchKind::Swap; 3]);
-        assert!(selection.missing.is_empty());
-    }
-
-    /// Where a model holds one allele pair in both orientations, the dataset's
-    /// allele-order convention, not the model's variant order, decides which
-    /// record is which variant. A dataset ordering alleles like the model (a
-    /// model fit on the same format) keeps its exact matches; a dataset with the
-    /// reverse order (a plink2 .bim against a model fit on a VCF) takes the
-    /// swapped variant, whichever orientation the model lists first.
-    #[test]
-    fn model_key_selection_follows_the_dataset_allele_order_at_mirrored_loci() {
-        fn plink_dataset(dir: &Path, name: &str, rows: &[(u64, &str, &str)]) -> GenotypeDataset {
-            let bed_path = dir.join(format!("{name}.bed"));
-            let bim: String = rows
-                .iter()
-                .enumerate()
-                .map(|(i, (pos, a1, a2))| format!("1\tv{i}\t0\t{pos}\t{a1}\t{a2}\n"))
-                .collect();
-            fs::write(bed_path.with_extension("bim"), bim).unwrap();
-            fs::write(bed_path.with_extension("fam"), "f1\ts1\t0\t0\t0\t-9\n").unwrap();
-            let mut bed = vec![0x6c_u8, 0x1b, 0x01];
-            bed.resize(3 + rows.len(), 0);
-            fs::write(&bed_path, bed).unwrap();
-            GenotypeDataset::open(&bed_path, None).unwrap()
-        }
-        let key = |pos: u64, a: &str, b: &str| VariantKey::new_with_alleles("1", pos, a, b);
-        let dir = tempdir().unwrap();
-
-        let same = plink_dataset(
-            dir.path(),
-            "same",
-            &[
-                (50, "A", "G"),
-                (100, "A", "G"),
-                (200, "C", "T"),
-                (300, "G", "T"),
-            ],
-        );
-        let model = [
-            key(50, "A", "G"),
-            key(100, "G", "A"),
-            key(100, "A", "G"),
-            key(200, "C", "T"),
-            key(300, "G", "T"),
-        ];
-        let selection = same.select_variants_by_keys(&model).unwrap();
-        assert_eq!(selection.indices, vec![0, 1, 2, 3]);
-        assert_eq!(selection.match_kinds, vec![MatchKind::Exact; 4]);
-        assert_eq!(selection.missing, vec![key(100, "G", "A")]);
-
-        // T>TA written ALT/REF, against a model keyed REF/ALT.
-        let reversed = plink_dataset(
-            dir.path(),
-            "reversed",
-            &[(50, "G", "A"), (100, "TA", "T"), (200, "T", "C")],
-        );
-        for model in [
-            [
-                key(50, "A", "G"),
-                key(100, "T", "TA"),
-                key(100, "TA", "T"),
-                key(200, "C", "T"),
-            ],
-            [
-                key(50, "A", "G"),
-                key(100, "TA", "T"),
-                key(100, "T", "TA"),
-                key(200, "C", "T"),
-            ],
-        ] {
-            let selection = reversed.select_variants_by_keys(&model).unwrap();
-            assert_eq!(selection.indices, vec![0, 1, 2]);
-            assert_eq!(selection.match_kinds, vec![MatchKind::Swap; 3]);
-            assert_eq!(selection.keys[1], key(100, "T", "TA"));
-            assert_eq!(selection.missing, vec![key(100, "TA", "T")]);
-        }
-    }
 }

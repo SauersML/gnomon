@@ -38,9 +38,13 @@ With `--ld` alone, gnomon uses a 500 kbp window and a 100,000-marker safety
 budget. `--out` isolates all fit artifacts from the genotype directory.
 
 ### `project`
-Project samples into an existing HWE PCA space.
+Place samples on the axes of a fitted PCA model.
 
-Usage: `gnomon project <GENOTYPE_PATH> [--model <MODEL_NAME>]`
+Usage: `gnomon project <GENOTYPE_PATH> [--model <MODEL_NAME|PATH.json>] [--build <37|38>] [--absent-is-reference]`
+
+Without `--model` it uses the `hwe.json` beside the genotypes. A file that lists only
+variant sites is refused unless `--absent-is-reference` says that everyone has the
+reference allele at the model variants it lacks.
 
 ### `train`
 Train a generalized additive model used for calibration and save its complete inference bundle to `model.json`.

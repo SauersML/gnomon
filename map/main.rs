@@ -5,18 +5,15 @@ use super::fit::{
 };
 use super::io::{
     DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
-    ProjectionOutputPaths, SampleRecord, SelectionPlan, create_projection_matrix_sink,
-    create_projection_matrix_sink_at, fit_artifact_path, load_hwe_model,
-    load_projection_model_from_path, save_fit_scores, save_fit_scores_at, save_fit_summary,
-    save_fit_summary_at, save_hwe_model, save_hwe_model_at, save_projection_output_manifest,
+    SampleRecord, SelectionPlan, fit_artifact_path, save_fit_scores, save_fit_scores_at,
+    save_fit_summary, save_fit_summary_at, save_hwe_model, save_hwe_model_at,
     save_sample_manifest, save_sample_manifest_at,
 };
-use super::prefit::{self, BuiltinModelError};
+use super::prefit::BuiltinModelError;
 use super::progress::{
     AdaptiveFitProgress, FitProgressObserver, FitProgressStage, StageProgressHandle, fit_progress,
-    projection_progress,
 };
-use super::project::{GappedProjectionSource, ProjectionOptions};
+use super::project_command::{ProjectRequest, run_project};
 use super::variant_filter::{VariantFilter, VariantKey, VariantListError};
 use crate::adapt_plink2::GenomeBuild;
 use crate::keep::kept_people;
@@ -25,7 +22,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 /// High-level commands that can be executed within the `map` module.
 #[derive(Debug)]
@@ -63,12 +59,7 @@ pub enum MapCommand {
         mind: Option<f64>,
         ld: Option<LdWindow>,
     },
-    Project {
-        genotype_path: PathBuf,
-        genome_build: Option<GenomeBuild>,
-        model: Option<String>,
-        output_manifest: Option<PathBuf>,
-    },
+    Project(ProjectRequest),
 }
 
 /// Errors that can occur when executing `map` commands.
@@ -206,17 +197,7 @@ pub fn run(command: MapCommand) -> Result<(), MapDriverError> {
                 }
             }
         }
-        MapCommand::Project {
-            genotype_path,
-            genome_build,
-            model,
-            output_manifest,
-        } => run_project(
-            &genotype_path,
-            genome_build,
-            model.as_deref(),
-            output_manifest.as_deref(),
-        ),
+        MapCommand::Project(request) => run_project(&request).map(|_| ()),
     }
 }
 
@@ -1642,440 +1623,11 @@ fn retain_variant_keys_by_logical_indices(
     Ok(retained)
 }
 
-fn run_project(
-    genotype_path: &Path,
-    genome_build: Option<GenomeBuild>,
-    model_name: Option<&str>,
-    output_manifest: Option<&Path>,
-) -> Result<(), MapDriverError> {
-    run_project_inner(
-        genotype_path,
-        genome_build,
-        model_name,
-        output_manifest,
-        None,
-    )
-}
-
-/// Run the `project` subcommand but write the projection outputs at a
-/// caller-supplied path.
-///
-/// `projection_scores_path` is the path for the `.bin` artifact; the companion
-/// `.metadata.json` is written alongside it. `gnomon all --out PREFIX` uses it
-/// to write `<PREFIX>.projection_scores.bin`, since `gnomon project` has no
-/// `--out` of its own.
-pub fn run_project_with_output(
-    genotype_path: &Path,
-    genome_build: Option<GenomeBuild>,
-    model_name: Option<&str>,
-    output_manifest: Option<&Path>,
-    projection_scores_path: &Path,
-) -> Result<(), MapDriverError> {
-    run_project_inner(
-        genotype_path,
-        genome_build,
-        model_name,
-        output_manifest,
-        Some(projection_scores_path),
-    )
-}
-
-fn run_project_inner(
-    genotype_path: &Path,
-    genome_build: Option<GenomeBuild>,
-    model_name: Option<&str>,
-    output_manifest: Option<&Path>,
-    projection_scores_override: Option<&Path>,
-) -> Result<(), MapDriverError> {
-    println!("=== Sample projection into PCA space ===");
-    println!("Input genotype location: {}", genotype_path.display());
-
-    // Idempotently ensure Rayon's global pool is up. Harmless if a prior phase
-    // already initialized it (e.g. `gnomon all`); required for the standalone
-    // `gnomon-map` binary, which otherwise relies on lazy initialization.
-    crate::parallel::init_global_thread_pool();
-
-    let dataset = open_dataset(genotype_path, genome_build)?;
-    // Refuse before projecting when the results could not be saved, typically a
-    // default location beside read-only inputs.
-    let scores_destination = projection_scores_override.map_or_else(
-        || dataset.output_path("projection_scores.bin"),
-        Path::to_path_buf,
-    );
-    crate::output::ensure_output_writable(&scores_destination).map_err(MapDriverError::Io)?;
-    if let Some(manifest) = output_manifest {
-        crate::output::ensure_output_writable(manifest).map_err(MapDriverError::Io)?;
-    }
-    println!(
-        "Resolved genotype data file: {}",
-        dataset.data_path().display()
-    );
-    let variant_hint = dataset.variant_count_hint();
-    let variant_display = match variant_hint {
-        Some(count) if count > 0 => count.to_string(),
-        _ => String::from("unknown"),
-    };
-    println!(
-        "Dataset dimensions: {} samples × {} variants",
-        dataset.n_samples(),
-        variant_display
-    );
-
-    let model_start = Instant::now();
-    // Load model: either from --model flag (built-in) or from adjacent hwe.json
-    let model = if let Some(name) = model_name {
-        load_builtin_model(name)?
-    } else {
-        load_hwe_model(&dataset)?
-    };
-    println!(
-        "Model load time: {:.3}s",
-        model_start.elapsed().as_secs_f64()
-    );
-
-    println!(
-        "Loaded model with {} principal components spanning {} variants",
-        model.components(),
-        model.n_variants()
-    );
-
-    // Print genome build info if available
-    if let Some(build) = model.genome_build() {
-        println!("Model genome build: {}", build);
-    }
-
-    let mut source: Box<dyn VariantBlockSource<Error = GenotypeIoError>> =
-        if let Some(keys) = model.variant_keys() {
-            let selection_start = Instant::now();
-            let selection = dataset.select_variants_by_keys(keys)?;
-            let matched = selection.indices.len();
-            let missing = selection.missing.len();
-
-            if matched == 0 {
-                return Err(MapDriverError::InvalidState(
-                    "Projection dataset does not overlap the model variant set".into(),
-                ));
-            }
-
-            println!(
-                "Model-key overlap: {matched} of {} variants{}",
-                model.n_variants(),
-                if missing > 0 {
-                    format!(" ({} absent in projection dataset)", missing)
-                } else {
-                    String::new()
-                }
-            );
-
-            // Break the overlap down by how each match was made. A run dominated
-            // by allele-swap or position-only matches hints at strand or
-            // build/coordinate mismatches even when the raw overlap count looks
-            // healthy.
-            let (mut exact, mut swap, mut wildcard) = (0usize, 0usize, 0usize);
-            for kind in &selection.match_kinds {
-                match kind {
-                    super::variant_filter::MatchKind::Exact => exact += 1,
-                    super::variant_filter::MatchKind::Swap => swap += 1,
-                    super::variant_filter::MatchKind::Wildcard => wildcard += 1,
-                }
-            }
-            println!("  Match kinds: {exact} exact, {swap} allele-swap, {wildcard} position-only");
-
-            // Warn (never fail) on a very low overlap: it can renormalize into an
-            // unstable, non-ancestry-like projection. Likely causes are a genome
-            // build / allele-strand mismatch or a stale PLINK/projection cache.
-            const LOW_OVERLAP_WARN_FRACTION: f64 = 0.50;
-            let overlap_fraction = matched as f64 / model.n_variants().max(1) as f64;
-            if overlap_fraction < LOW_OVERLAP_WARN_FRACTION {
-                eprintln!(
-                    "> WARNING: only {:.2}% of model variants overlap the projection \
-                     dataset ({matched} of {}). Low overlap can produce unstable, \
-                     non-ancestry-like projections — verify the genome build, allele \
-                     strand, and that no stale PLINK/projection cache is being reused.",
-                    100.0 * overlap_fraction,
-                    model.n_variants(),
-                );
-            }
-
-            let fast_path = missing == 0
-                && matched == model.n_variants()
-                && dataset.variant_count_hint() == Some(model.n_variants())
-                && selection
-                    .indices
-                    .iter()
-                    .enumerate()
-                    .all(|(expected, &actual)| expected == actual)
-                && selection
-                    .match_kinds
-                    .iter()
-                    .all(|kind| *kind != super::variant_filter::MatchKind::Swap);
-
-            let present_mask = if missing > 0 {
-                Some(projection_present_mask(keys, &selection.missing)?)
-            } else {
-                None
-            };
-
-            let source: Box<dyn VariantBlockSource<Error = GenotypeIoError>> = if fast_path {
-                println!("Using full model variant set without overlap remapping for projection");
-                Box::new(dataset.block_source_with_plan(SelectionPlan::All)?)
-            } else {
-                println!(
-                    "Using stored variant subset with {} matched variants for projection",
-                    matched
-                );
-                let ordered_plan =
-                    SelectionPlan::Ordered(OrderedSelectionPlan::of_model_variants(selection));
-                let inner = dataset.block_source_with_plan(ordered_plan)?;
-                if let Some(present_mask) = present_mask {
-                    Box::new(
-                        GappedProjectionSource::new(inner, present_mask)
-                            .map_err(MapDriverError::InvalidState)?,
-                    )
-                } else {
-                    Box::new(inner)
-                }
-            };
-
-            println!(
-                "Variant selection time: {:.3}s",
-                selection_start.elapsed().as_secs_f64()
-            );
-            source
-        } else if let Some(known) = dataset.variant_count_hint()
-            && known > 0
-            && known != model.n_variants()
-        {
-            return Err(MapDriverError::InvalidState(format!(
-                "Model expects {} variants but dataset provides {}",
-                model.n_variants(),
-                known
-            )));
-        } else {
-            Box::new(dataset.block_source_with_plan(SelectionPlan::All)?)
-        };
-
-    let options = ProjectionOptions::default();
-    let projector = model.projector();
-    let progress = projection_progress();
-    let projection_start = Instant::now();
-    let mut score_sink = if let Some(target) = projection_scores_override {
-        create_projection_matrix_sink_at(
-            &dataset,
-            target,
-            dataset.n_samples(),
-            model.components(),
-            "scores",
-        )?
-    } else {
-        create_projection_matrix_sink(
-            &dataset,
-            "projection_scores.bin",
-            dataset.n_samples(),
-            model.components(),
-            "scores",
-        )?
-    };
-    {
-        let score_matrix = score_sink.as_mat_mut()?;
-        projector.project_into_with_options_and_progress(
-            &mut *source,
-            score_matrix,
-            &options,
-            None,
-            &*progress,
-        )?;
-    }
-    println!(
-        "Projection compute time: {:.3}s",
-        projection_start.elapsed().as_secs_f64()
-    );
-
-    // Compact per-PC score distribution. Computed for free from the scores
-    // already in the sink (no extra allocation). An inflated standard deviation
-    // is the clearest signal of a degenerate projection (e.g. solved on too few
-    // shared variants), so surfacing it by default makes such runs obvious.
-    {
-        let score_matrix = score_sink.as_mat_mut()?;
-        let n = score_matrix.nrows();
-        if n > 0 {
-            println!("Per-PC projection score distribution (n={n}):");
-            for k in 0..score_matrix.ncols() {
-                let (mut sum, mut sum_sq) = (0.0f64, 0.0f64);
-                let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
-                for i in 0..n {
-                    let v = score_matrix[(i, k)];
-                    sum += v;
-                    sum_sq += v * v;
-                    min = min.min(v);
-                    max = max.max(v);
-                }
-                let mean = sum / n as f64;
-                let std = (sum_sq / n as f64 - mean * mean).max(0.0).sqrt();
-                println!(
-                    "  PC{:<2} mean={mean:+.4} std={std:.4} min={min:+.4} max={max:+.4}",
-                    k + 1
-                );
-            }
-        }
-    }
-
-    let finalize_start = Instant::now();
-    let scores = score_sink.path().to_path_buf();
-    let scores_metadata = score_sink.finalize()?;
-    println!(
-        "Projection finalize time: {:.3}s",
-        finalize_start.elapsed().as_secs_f64()
-    );
-    let outputs = ProjectionOutputPaths {
-        scores,
-        scores_metadata,
-        alignment: None,
-        alignment_metadata: None,
-    };
-
-    println!("Generated projection outputs:");
-    println!("  • Scores    : {}", outputs.scores.display());
-    println!(
-        "  • Scores metadata : {}",
-        outputs.scores_metadata.display()
-    );
-    if let Some(path) = outputs.alignment.as_ref() {
-        println!("  • Alignment : {}", path.display());
-    }
-    if let Some(path) = outputs.alignment_metadata.as_ref() {
-        println!("  • Alignment metadata : {}", path.display());
-    }
-    if let Some(manifest_path) = output_manifest {
-        save_projection_output_manifest(manifest_path, &outputs)?;
-        println!("  • Output manifest : {}", manifest_path.display());
-    }
-
-    println!("Projection complete for {} samples", dataset.n_samples());
-
-    Ok(())
-}
-
 fn open_dataset(
     path: &Path,
     genome_build: Option<GenomeBuild>,
 ) -> Result<GenotypeDataset, MapDriverError> {
     Ok(GenotypeDataset::open(path, genome_build)?)
-}
-
-fn projection_present_mask(
-    requested_keys: &[VariantKey],
-    missing_keys: &[VariantKey],
-) -> Result<Vec<bool>, MapDriverError> {
-    if missing_keys.is_empty() {
-        return Ok(vec![true; requested_keys.len()]);
-    }
-
-    // Model-key selection lists absent keys in model order, a subsequence of the
-    // requested keys, so one merge finds them without hashing every model key.
-    // Absent keys in any other order fall back to the lookup below.
-    let mut present_mask = Vec::with_capacity(requested_keys.len());
-    let mut next_missing = 0usize;
-    for key in requested_keys {
-        let is_missing = missing_keys.get(next_missing) == Some(key);
-        next_missing += usize::from(is_missing);
-        present_mask.push(!is_missing);
-    }
-    if next_missing == missing_keys.len() {
-        return Ok(present_mask);
-    }
-    present_mask.clear();
-
-    let missing_lookup: HashSet<_> = missing_keys.iter().collect();
-    let mut matched_missing = 0usize;
-    for key in requested_keys {
-        let is_missing = missing_lookup.contains(key);
-        if is_missing {
-            matched_missing += 1;
-        }
-        present_mask.push(!is_missing);
-    }
-
-    if matched_missing != missing_lookup.len() {
-        return Err(MapDriverError::InvalidState(
-            "projection missing-variant set was not a subset of the model key set".into(),
-        ));
-    }
-
-    Ok(present_mask)
-}
-
-pub fn load_builtin_model(name: &str) -> Result<HwePcaModel, MapDriverError> {
-    // Look up the model
-    let model_info = prefit::lookup_model(name).ok_or_else(|| {
-        let available = prefit::list_model_names().join(", ");
-        MapDriverError::BuiltinModel(prefit::BuiltinModelError::UnknownModel(format!(
-            "'{name}'. Available models: {available}"
-        )))
-    })?;
-
-    // Download if needed (prints its own progress messages)
-    let model_path = prefit::ensure_model(model_info)?;
-
-    // Load the model for projection (prefers the compact projection cache).
-    let mut model = load_projection_model_from_path(&model_path).map_err(MapDriverError::from)?;
-
-    // The registry knows each built-in model's genome build, but older model
-    // artifacts may not carry it inline. Inject it so the build is reported and
-    // available for downstream build-compatibility checks rather than silently
-    // defaulting to "unknown".
-    if model.genome_build().is_none() {
-        model.set_genome_build(Some(model_info.build.to_string()));
-    }
-
-    Ok(model)
-}
-
-/// Resolve a built-in projection model by name and return the variant keys it
-/// was fit on, exactly as gnomon's own projection code resolves them.
-///
-/// This is the canonical source of a projection model's marker set: a
-/// `~/.gnomon/models/<model>.json` sidecar may not exist.
-///
-/// Returns an empty vector if the model carries no explicit variant keys
-/// (positional-only models). Use [`model_variant_keys_json`] for a stable,
-/// machine-readable serialization across the CLI boundary.
-pub fn model_variant_keys(name: &str) -> Result<Vec<VariantKey>, MapDriverError> {
-    let model = load_builtin_model(name)?;
-    Ok(model
-        .variant_keys()
-        .map(|keys| keys.to_vec())
-        .unwrap_or_default())
-}
-
-/// Serialize a built-in model's variant keys (plus a little metadata) to a JSON
-/// document suitable for emitting on stdout from the CLI.
-///
-/// Shape:
-/// ```json
-/// {
-///   "model": "<name>",
-///   "genome_build": "GRCh38" | null,
-///   "n_variants": <usize>,
-///   "variant_keys": [ { "chromosome": "1", "position": 12345,
-///                       "alleles": ["A", "G"] }, ... ]
-/// }
-/// ```
-pub fn model_variant_keys_json(name: &str) -> Result<String, MapDriverError> {
-    let model = load_builtin_model(name)?;
-    let keys: Vec<VariantKey> = model
-        .variant_keys()
-        .map(|keys| keys.to_vec())
-        .unwrap_or_default();
-    let doc = serde_json::json!({
-        "model": name,
-        "genome_build": model.genome_build(),
-        "n_variants": keys.len(),
-        "variant_keys": keys,
-    });
-    serde_json::to_string(&doc).map_err(|err| {
-        MapDriverError::InvalidState(format!("failed to serialize variant keys: {err}"))
-    })
 }
 
 fn map_variant_list_error(path: &Path, err: VariantListError) -> MapDriverError {
@@ -2094,19 +1646,18 @@ fn map_variant_list_error(path: &Path, err: VariantListError) -> MapDriverError 
 mod tests {
     use super::{
         MapCommand, MapDriverError, compose_sample_selection,
-        packed_variant_filter_retained_indices, projection_present_mask,
+        packed_variant_filter_retained_indices,
         retain_selection_plan_by_logical_indices, run, run_project, samples_passing_missingness,
         scan_sample_missing_filter,
     };
-    use crate::map::fit::{DenseBlockSource, HardCallPacked, HwePcaModel};
+    use crate::map::fit::{DenseBlockSource, HardCallPacked, HwePcaModel, VariantBlockSource};
     use crate::map::io::{
-        GenotypeDataset, OrderedSelectionPlan, ProjectionOutputPaths, SelectionPlan,
-        load_hwe_model, save_hwe_model, save_projection_results,
+        GenotypeDataset, OrderedSelectionPlan, SelectionPlan, save_hwe_model, save_hwe_model_at,
     };
     use crate::map::progress::{
         AdaptiveFitProgress, CiFitProgress, FitProgressStage, StageProgressHandle,
     };
-    use crate::map::project::ProjectionOptions;
+    use crate::map::project_command::ProjectRequest;
     use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
     use crate::shared::files::{
         VariantCompression, VariantFormat, ensure_rustls_provider, open_variant_source,
@@ -2139,6 +1690,13 @@ mod tests {
 
     const TEST_COMPONENTS: usize = 8;
     const TEST_PROJECTION_MATRIX_HEADER_LEN: usize = 32;
+
+    pub(super) fn project_request(genotypes: &Path) -> ProjectRequest {
+        ProjectRequest {
+            genotype_path: genotypes.to_path_buf(),
+            ..ProjectRequest::default()
+        }
+    }
 
     #[test]
     fn fit_rejects_zero_worker_threads_before_opening_input() {
@@ -2527,77 +2085,51 @@ mod tests {
         let dataset = GenotypeDataset::open(&bed_path, None)?;
 
         let mut fit_source = dataset.block_source()?;
-        let model = HwePcaModel::fit_k(&mut fit_source, TEST_COMPONENTS)?;
-        let model_path = save_hwe_model(&dataset, &model)?;
-        assert!(model_path.exists(), "expected saved model to exist");
+        let mut model = HwePcaModel::fit_k(&mut fit_source, TEST_COMPONENTS)?;
+        model.set_variant_keys(Some(dataset.variant_keys_for_plan(&SelectionPlan::All)?));
+        save_hwe_model(&dataset, &model)?;
 
-        let reloaded = load_hwe_model(&dataset)?;
-        assert_eq!(reloaded.components(), model.components());
+        let outputs = run_project(&project_request(&bed_path))?;
+        let (people, components) = (dataset.n_samples(), model.components());
+        let scores = read_projection_scores_column_major(&outputs.scores, people, components)?;
 
-        let mut projection_source = dataset.block_source()?;
-        let mut options = ProjectionOptions::default();
-        options.return_alignment = true;
-        let result = reloaded
-            .projector()
-            .project_with_options(&mut projection_source, &options)?;
-
-        assert_eq!(result.scores.nrows(), dataset.n_samples());
-        assert_eq!(result.scores.ncols(), reloaded.components());
-
-        let ProjectionOutputPaths {
-            scores,
-            scores_metadata,
-            alignment,
-            alignment_metadata,
-        } = save_projection_results(&dataset, &result)?;
-
-        assert!(scores.exists(), "projection scores were not written");
-        assert!(
-            scores_metadata.exists(),
-            "projection score metadata was not written"
-        );
-        if let Some(alignment) = alignment {
-            assert!(alignment.exists(), "projection alignment was not written");
+        // The fit takes a missing call for the mean, so its scores are `Vᵀy`. The
+        // projection `s` solves `(I - Σ vvᵀ) s = Vᵀy`, the sum over missing calls.
+        let mut imputed = scores.clone();
+        let loadings = model.variant_loadings();
+        let mut source = dataset.block_source()?;
+        let mut block = vec![0.0; 4096 * people];
+        let mut variant = 0;
+        loop {
+            let filled = source.next_block_into(4096, &mut block)?;
+            if filled == 0 {
+                break;
+            }
+            for calls in block.chunks_exact(people).take(filled) {
+                for person in (0..people).filter(|&person| calls[person].is_nan()) {
+                    let value: f64 = (0..components)
+                        .map(|axis| loadings[(variant, axis)] * scores[axis * people + person])
+                        .sum();
+                    for axis in 0..components {
+                        imputed[axis * people + person] -= loadings[(variant, axis)] * value;
+                    }
+                }
+                variant += 1;
+            }
         }
-        if let Some(alignment_metadata) = alignment_metadata {
+        let fitted = model.sample_scores();
+        for (at, &imputed) in imputed.iter().enumerate() {
+            let (person, axis) = (at % people, at / people);
+            let expected = fitted[(person, axis)];
             assert!(
-                alignment_metadata.exists(),
-                "projection alignment metadata was not written"
+                (imputed - expected).abs() <= 1e-8 * fitted.col(axis).norm_l2(),
+                "person {person} PC{}: {imputed} from the projection, {expected} fitted",
+                axis + 1
             );
         }
+        assert!(outputs.scores_metadata.exists());
+        assert_eq!(fs::read_to_string(&outputs.quality)?.lines().count(), people + 1);
 
-        Ok(())
-    }
-
-    #[test]
-    fn projection_present_mask_handles_unordered_missing_keys() -> Result<(), Box<dyn Error>> {
-        let requested = vec![
-            VariantKey::new("1", 100),
-            VariantKey::new("1", 200),
-            VariantKey::new("1", 300),
-            VariantKey::new("1", 400),
-        ];
-        let missing = vec![VariantKey::new("1", 400), VariantKey::new("1", 100)];
-
-        let mask = projection_present_mask(&requested, &missing)?;
-        assert_eq!(mask, vec![false, true, true, false]);
-        Ok(())
-    }
-
-    #[test]
-    fn projection_present_mask_agrees_with_the_lookup_for_ordered_and_partial_merges()
-    -> Result<(), Box<dyn Error>> {
-        let requested: Vec<_> = (1..=6).map(|i| VariantKey::new("1", i * 100)).collect();
-        let key = |position| VariantKey::new("1", position);
-        // In model order: the merge alone decides.
-        let ordered = projection_present_mask(&requested, &[key(100), key(400), key(600)])?;
-        assert_eq!(ordered, vec![false, true, true, false, true, false]);
-        // A merge that consumes some absent keys before meeting one out of order
-        // must not leave its partial answer behind.
-        let partial = projection_present_mask(&requested, &[key(300), key(500), key(200)])?;
-        assert_eq!(partial, vec![true, false, false, true, false, true]);
-        // An absent key the model does not hold is still refused.
-        assert!(projection_present_mask(&requested, &[key(300), key(700)]).is_err());
         Ok(())
     }
 
@@ -2620,8 +2152,8 @@ mod tests {
             &project_path,
             &[
                 "1\t100\tv1\tA\tG\t.\tPASS\t.\tGT\t0/0\t1/1\t0/1",
+                "1\t200\tv2\tC\tT\t.\tPASS\t.\tGT\t0/1\t1/1\t0/0",
                 "1\t250\textra\tG\tT\t.\tPASS\t.\tGT\t0/1\t0/1\t0/1",
-                "1\t300\tv3\tG\tA\t.\tPASS\t.\tGT\t0/1\t1/1\t0/0",
             ],
         )?;
 
@@ -2639,7 +2171,10 @@ mod tests {
             .parent()
             .expect("project path parent")
             .join("project_outputs.json");
-        run_project(&project_path, None, None, Some(&manifest_path))?;
+        run_project(&ProjectRequest {
+            output_manifest: Some(manifest_path.clone()),
+            ..project_request(&project_path)
+        })?;
 
         let scores_path = projection_dataset.output_path("projection_scores.bin");
         let metadata_path = projection_dataset.output_path("projection_scores.metadata.json");
@@ -2682,7 +2217,7 @@ mod tests {
         );
         assert_eq!(metadata["cols"].as_u64(), Some(model.components() as u64));
 
-        run_project(&project_path, None, None, None)?;
+        run_project(&project_request(&project_path))?;
         let rerun_scores = read_projection_scores_column_major(
             &scores_path,
             projection_dataset.n_samples(),
@@ -2759,8 +2294,7 @@ mod tests {
         // evaluation in any order is within γ_{m+2}·Σ_j|y_j·V_jk| of the exact sum
         // (Higham, Accuracy and Stability of Numerical Algorithms, §3.1) and two
         // evaluations are within twice that. A fully observed person's system is
-        // VᵀV = I, so no solve follows the sum; the conditioning report of the
-        // training cohort below certifies that path.
+        // VᵀV = I, so no solve follows the sum.
         assert!(model.ld().is_none(), "the reference below carries no LD weights");
         let frequencies = model.scaler().allele_frequencies();
         let scales = model.scaler().variant_scales();
@@ -2837,7 +2371,7 @@ mod tests {
             let path = write_batch(name, &people, with_info)?;
             let dataset = GenotypeDataset::open(&path, None)?;
             fs::copy(&model_path, dataset.output_path("hwe.json"))?;
-            run_project(&path, None, None, None)?;
+            run_project(&project_request(&path))?;
             let scores = read_projection_scores_column_major(
                 &dataset.output_path("projection_scores.bin"),
                 people.len(),
@@ -2906,32 +2440,21 @@ mod tests {
         let train_people: Vec<[f64; 8]> = (0..TRAIN[0].len())
             .map(|person| std::array::from_fn(|variant| TRAIN[variant][person] as f64))
             .collect();
-        let train_imputed =
-            GenotypeDataset::open(&write_batch("train_imputed.vcf", &train_people, true)?, None)?;
-        let mut source = train_imputed.block_source()?;
-        let options = ProjectionOptions {
-            return_conditioning: true,
-            ..ProjectionOptions::default()
-        };
-        let result = model.projector().project_with_options(&mut source, &options)?;
-        let conditioning = result
-            .conditioning
-            .ok_or("the conditioning report was requested")?;
+        let path = write_batch("train_imputed.vcf", &train_people, true)?;
+        let outputs = run_project(&ProjectRequest {
+            model: Some(model_path.to_string_lossy().into_owned()),
+            ..project_request(&path)
+        })?;
+        let scores = read_projection_scores_column_major(
+            &outputs.scores,
+            train_people.len(),
+            components,
+        )?;
         let mut fit_disagreement = 0.0f64;
         for (person, dosages) in train_people.iter().enumerate() {
-            let report = [
-                conditioning[(person, 0)],
-                conditioning[(person, 1)],
-                conditioning[(person, 2)],
-            ];
-            if report != [1.0, 1.0, 0.0] {
-                violations.push(format!(
-                    "training person {person} went through a solve: conditioning {report:?}"
-                ));
-            }
             let (expected, bound) = reference(dosages);
             for k in 0..components {
-                let moved = (result.scores[(person, k)] - expected[k]).abs();
+                let moved = (scores[k * train_people.len() + person] - expected[k]).abs();
                 let line = format!(
                     "training person {person} PC{}: |score - Vᵀy| = {moved:e}, bound {:e}",
                     k + 1,
@@ -3599,7 +3122,7 @@ mod tests {
             assert!(expected > 0, "expected at least one variant in dataset");
         }
 
-        let model = {
+        let mut model = {
             let mut train_source = dataset
                 .block_source_with_selection(selection.as_ref().map(|sel| sel.indices.as_slice()))
                 .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
@@ -3647,28 +3170,23 @@ mod tests {
             "explained variance ratios must sum to at most 1 (observed {variance_ratio_sum})"
         );
 
-        let mut inference_source = dataset
-            .block_source_with_selection(selection.as_ref().map(|sel| sel.indices.as_slice()))
-            .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
-        let projection = model
-            .projector()
-            .project_with_options(&mut inference_source, &ProjectionOptions::default())
-            .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
-
-        assert_eq!(projection.scores.nrows(), n_samples);
-        assert_eq!(projection.scores.ncols(), model.components());
-        assert!(projection.alignment.is_none());
-
-        let scores = projection.scores.as_ref();
-        for row in 0..scores.nrows() {
-            for col in 0..scores.ncols() {
-                let value = scores[(row, col)];
-                assert!(
-                    value.is_finite(),
-                    "projection score for sample {row} PC {col} should be finite"
-                );
-            }
+        if selection.is_none() {
+            model.set_variant_keys(Some(dataset.variant_keys_for_plan(&SelectionPlan::All)?));
         }
+        let work_dir = tempdir()?;
+        let model_path = work_dir.path().join("model.json");
+        save_hwe_model_at(&model_path, &model)?;
+        let outputs = run_project(&ProjectRequest {
+            model: Some(model_path.to_string_lossy().into_owned()),
+            scores_path: Some(work_dir.path().join("projection_scores.bin")),
+            ..project_request(dataset.data_path())
+        })?;
+        let scores =
+            read_projection_scores_column_major(&outputs.scores, n_samples, model.components())?;
+        assert!(
+            scores.iter().all(|score| score.is_finite()),
+            "every projected score should be finite"
+        );
 
         if let Some(sel) = &selection {
             if let Some(keys) = model.variant_keys() {
@@ -3716,7 +3234,11 @@ mod tests {
 /// budget must never make a fit fail where the source cannot honour it.
 #[cfg(test)]
 mod ld_marker_budget_tests {
-    use super::{LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, effective_marker_budget, run};
+    use super::tests::project_request;
+    use super::{
+        LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, ProjectRequest,
+        effective_marker_budget, run, run_project,
+    };
     use crate::adapt_plink2::GenomeBuild;
     use crate::map::fit::{LdWindow, VariantBlockSource};
     use crate::map::io::{GenotypeDataset, SelectionPlan, fit_artifact_path};
@@ -4013,8 +3535,12 @@ mod ld_marker_budget_tests {
         .unwrap();
         let project = |genotypes: &Path, name: &str| {
             let scores = dir.path().join(name);
-            super::run_project_with_output(genotypes, Some(build), None, None, &scores)
-                .expect("project");
+            run_project(&ProjectRequest {
+                genome_build: Some(build),
+                scores_path: Some(scores.clone()),
+                ..project_request(genotypes)
+            })
+            .expect("project");
             fs::read(scores).unwrap()
         };
         let from_bed = project(&bed, "bed.projection_scores.bin");
@@ -4081,21 +3607,13 @@ mod ld_marker_budget_tests {
 
         set_read_only(&inputs, true);
         let fit_refused = plain_fit(bed.clone(), None);
-        let project_refused = run(MapCommand::Project {
-            genotype_path: bed.clone(),
-            genome_build: None,
-            model: None,
-            output_manifest: None,
-        });
+        let project_refused = run(MapCommand::Project(project_request(&bed)));
         let results = dir.path().join("results");
         let fit_elsewhere = plain_fit(bed.clone(), Some(results.join("fit")));
-        let project_elsewhere = super::run_project_with_output(
-            &bed,
-            None,
-            None,
-            None,
-            &results.join("projection_scores.bin"),
-        );
+        let project_elsewhere = run_project(&ProjectRequest {
+            scores_path: Some(results.join("projection_scores.bin")),
+            ..project_request(&bed)
+        });
         set_read_only(&inputs, false);
 
         // Permission bits do not bind root, so there is nothing to observe.
