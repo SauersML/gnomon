@@ -131,7 +131,9 @@ impl Table {
                 let chrom = next()?;
                 next()?;
                 next()?;
-                (chrom, next()?, next()?, next()?)
+                let pos = next()?;
+                let mut allele = || next().map(|allele| if allele == "0" { "." } else { allele });
+                (chrom, pos, allele()?, allele()?)
             }
             Self::Pvar(layout, _) => {
                 let mut layout = *layout;

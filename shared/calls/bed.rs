@@ -3,23 +3,24 @@
 //! The `.bim` files are read once a pass, and the rows at wanted positions sorted when the files
 //! do not keep them in genome order, so one cohort may be split over filesets in any way and its
 //! rows lie anywhere in them. Then each batch reads its own rows: from a local `.bed` with
-//! positional reads on the pool, from a remote one ahead of the caller.
+//! positional reads on the pool, from a remote one with a request for each stretch of them.
 
-use super::rows::{Row, Rows, Table, agree, failed, for_each_text, next_batch};
+use super::fetched::Fetched;
+use super::rows::{Row, Rows, Table, agree, failed, for_each_text, next_batch, of_file};
 use super::{Build, CallSource, Calls, Positions, Sample, SiteBatch, Unit};
+use crate::files::ByteRangeSource;
 use crate::pipeline_error::PipelineError;
-use crate::range_fetch::PlannedReader;
-use crate::reader::object::{Object, join_near};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// The first bytes of a `.bed` that keeps a variant's calls together.
 pub(super) const MAGIC: [u8; 3] = [0x6c, 0x1b, 0x01];
-/// Bytes of rows one task of a local read fills.
+/// Bytes of rows one task fills.
 const TASK_LEN: usize = 1 << 20;
-/// Unwanted bytes a local read takes in to reach its next row, instead of ending there.
-const LOCAL_GAP: u64 = 16 << 10;
+/// Unwanted bytes a read takes in to reach its next row, instead of ending there. A request for
+/// remote rows spans more.
+const READ_GAP: u64 = 16 << 10;
 
 /// One cohort in one or more PLINK 1 filesets.
 pub struct BedCalls {
@@ -31,7 +32,7 @@ pub struct BedCalls {
 
 struct Fileset {
     bim: PathBuf,
-    bed: Object,
+    bed: Fetched,
 }
 
 impl BedCalls {
@@ -48,12 +49,12 @@ impl BedCalls {
             let fam = member("fam");
             let people = read_fam(&fam)?;
             agree(&mut samples, fam, people)?;
-            let bed = Object::open(&member("bed"))?;
+            let bed = Fetched::open(&member("bed"))?;
             let mut magic = [0u8; MAGIC.len()];
-            bed.read_at(0, &mut magic).map_err(|err| failed(bed.path(), err))?;
+            bed.read_at(0, &mut magic).map_err(|err| of_file(bed.object.path(), err))?;
             if magic != MAGIC {
                 return Err(failed(
-                    bed.path(),
+                    bed.object.path(),
                     if magic[..2] == MAGIC[..2] {
                         "it keeps each person's calls together, as no current PLINK writes; convert it with plink --make-bed"
                     } else {
@@ -81,12 +82,13 @@ impl BedCalls {
         for (number, fileset) in self.filesets.iter().enumerate() {
             let (variants, _) = found.read(&fileset.bim, Table::Bim, number as u32, wanted)?;
             let expected = MAGIC.len() as u64 + u64::from(variants) * self.stride as u64;
-            if let Some(len) = fileset.bed.len().filter(|&len| len != expected) {
+            if fileset.bed.len != expected {
                 let message = format!(
-                    "it holds {len} bytes, not the {expected} of {variants} variants and {} people: it is truncated, or of another .bim or .fam",
+                    "it holds {} bytes, not the {expected} of {variants} variants and {} people: it is truncated, or of another .bim or .fam",
+                    fileset.bed.len,
                     self.samples.len()
                 );
-                return Err(failed(fileset.bed.path(), message));
+                return Err(failed(fileset.bed.object.path(), message));
             }
         }
         found.sort();
@@ -98,53 +100,33 @@ impl BedCalls {
         MAGIC.len() as u64 + u64::from(row.record) * self.stride as u64
     }
 
-    /// The remote filesets' readers, each of which fetches the `rows` of its `.bed` ahead. There
-    /// is none for a local file, or where the rows are not in the order of the file.
-    fn read_ahead(&self, rows: &[Row]) -> Vec<Option<PlannedReader>> {
-        let stride = self.stride as u64;
-        let plan = |number: usize| {
-            let bed = &self.filesets[number].bed;
-            if !bed.is_remote() {
-                return None;
-            }
-            let ranges = || {
-                let of_file = rows.iter().filter(move |row| row.fileset as usize == number);
-                of_file.map(move |row| self.offset(row)..self.offset(row) + stride)
-            };
-            ranges().is_sorted_by_key(|range| range.start).then(|| bed.read_ahead(join_near(ranges())))?
-        };
-        (0..self.filesets.len()).map(plan).collect()
-    }
-
-    /// Reads the calls of `rows` into `calls`, row after row.
-    fn read(&self, rows: &[Row], ahead: &[Option<PlannedReader>], calls: &mut [u8]) -> Result<(), PipelineError> {
+    /// Reads the calls of `rows` into `calls`, row after row. Those in remote files are fetched
+    /// first, all at once.
+    fn read(&self, rows: &[Row], calls: &mut [u8]) -> Result<(), PipelineError> {
         let stride = self.stride;
-        if ahead.iter().any(Option::is_some) {
-            for (row, calls) in rows.iter().zip(calls.chunks_exact_mut(stride)) {
-                let number = row.fileset as usize;
-                let bed = &self.filesets[number].bed;
-                match &ahead[number] {
-                    Some(reader) if !bed.holds(self.offset(row), stride) => reader.read_at(self.offset(row), calls)?,
-                    _ => bed.read_at(self.offset(row), calls).map_err(|err| failed(bed.path(), err))?,
-                }
+        for (number, fileset) in self.filesets.iter().enumerate() {
+            if fileset.bed.object.is_remote() {
+                let of_file = rows.iter().filter(|row| row.fileset as usize == number);
+                fileset
+                    .bed
+                    .hold(of_file.map(|row| self.offset(row)..self.offset(row) + stride as u64).collect())?;
             }
-        } else {
-            let per_task = (TASK_LEN / stride).max(1);
-            rows.par_chunks(per_task)
-                .zip(calls.par_chunks_mut(per_task * stride))
-                .try_for_each_init(Vec::new, |span, (rows, calls)| self.read_task(rows, calls, span))?;
         }
+        let per_task = (TASK_LEN / stride).max(1);
+        rows.par_chunks(per_task)
+            .zip(calls.par_chunks_mut(per_task * stride))
+            .try_for_each_init(Vec::new, |span, (rows, calls)| self.read_task(rows, calls, span))?;
         for calls in calls.chunks_exact_mut(stride) {
             clear_padding(calls, self.samples.len());
         }
         Ok(())
     }
 
-    /// Reads rows of a local `.bed`, with one read for those that lie near one another.
+    /// Reads `rows`, with one read for those that lie near one another.
     fn read_task(&self, rows: &[Row], calls: &mut [u8], span: &mut Vec<u8>) -> Result<(), PipelineError> {
         let stride = self.stride;
         let near = |a: &Row, b: &Row| {
-            a.fileset == b.fileset && b.record > a.record && u64::from(b.record - a.record - 1) * stride as u64 <= LOCAL_GAP
+            a.fileset == b.fileset && b.record > a.record && u64::from(b.record - a.record - 1) * stride as u64 <= READ_GAP
         };
         let mut rest = calls;
         for run in rows.chunk_by(near) {
@@ -155,12 +137,12 @@ impl BedCalls {
             let rows_spanned = (run[run.len() - 1].record - first + 1) as usize;
             if rows_spanned == run.len() {
                 bed.read_at(self.offset(&run[0]), calls)
-                    .map_err(|err| failed(bed.path(), err))?;
+                    .map_err(|err| of_file(bed.object.path(), err))?;
                 continue;
             }
             span.resize(rows_spanned * stride, 0);
             bed.read_at(self.offset(&run[0]), span)
-                .map_err(|err| failed(bed.path(), err))?;
+                .map_err(|err| of_file(bed.object.path(), err))?;
             for (row, calls) in run.iter().zip(calls.chunks_exact_mut(stride)) {
                 let start = (row.record - first) as usize * stride;
                 calls.copy_from_slice(&span[start..start + stride]);
@@ -190,7 +172,6 @@ impl CallSource for BedCalls {
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let found = self.rows(wanted)?;
-        let ahead = self.read_ahead(&found.rows);
         let mut calls = Vec::new();
         let mut rest = &found.rows[..];
         while !rest.is_empty() {
@@ -198,7 +179,7 @@ impl CallSource for BedCalls {
             let (rows, tail) = rest.split_at(len);
             rest = tail;
             calls.resize(len * self.stride, 0);
-            self.read(rows, &ahead, &mut calls)?;
+            self.read(rows, &mut calls)?;
             let calls = Calls::Hard {
                 bytes: Cow::Borrowed(&calls[..]),
                 stride: self.stride,
@@ -410,29 +391,34 @@ mod tests {
         }
     }
 
-    /// A remote fileset gives the rows a local one does, and is asked for its `.fam` and `.bim`,
-    /// the start of its `.bed`, and one range for each stretch of wanted rows.
+    /// A remote fileset gives the rows a local one does, in whatever order its files keep them,
+    /// and is asked for its `.bim` again and one range for each stretch of wanted rows.
     #[test]
     fn a_remote_fileset_is_asked_only_for_wanted_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let prefix = dir.path().join("cohort");
-        write_fileset(&prefix, 4_000, &cohort(4_000));
-        let served = [("/cohort.fam", "fam"), ("/cohort.bim", "bim"), ("/cohort.bed", "bed")]
-            .map(|(name, extension)| (name, std::fs::read(prefix.with_extension(extension)).expect("read")));
-        let (address, requests) = serve(served.to_vec(), true);
-        let mut remote = BedCalls::open(&[PathBuf::from(format!("{address}/cohort"))]).expect("open");
-        let mut local = BedCalls::open(&[prefix]).expect("open");
-        assert_eq!(remote.samples(), local.samples());
-        let all = read_rows(&mut local, None, 1 << 20);
+        let all = cohort(4_000);
+        let mut backwards: Vec<Vec<Told>> = all.chunk_by(|a, b| (&a.0, a.1) == (&b.0, b.1)).map(<[Told]>::to_vec).collect();
+        backwards.reverse();
         let wanted: Positions = [10, 310, 311, 610, 890].map(|row: usize| (Chrom::parse(&all[row].0), all[row].1)).into_iter().collect();
-        let kept = read_rows(&mut local, Some(&wanted), 1 << 20);
-        assert!(kept.len() >= 5);
-        requests.lock().expect("log").clear();
-        assert!(read_rows(&mut remote, Some(&wanted), 1 << 20) == kept);
-        let log = requests.lock().expect("log").clone();
-        let bed: Vec<_> = log.iter().filter(|(path, _)| path.ends_with(".bed")).collect();
-        assert!(bed.len() <= 3 && log.len() == bed.len() + 1, "{log:?}");
-        assert!(read_rows(&mut remote, None, 100_000) == all);
+        for (name, rows) in [("forwards", all.clone()), ("backwards", backwards.concat())] {
+            let prefix = dir.path().join(name);
+            write_fileset(&prefix, 4_000, &rows);
+            let served = [("/cohort.fam", "fam"), ("/cohort.bim", "bim"), ("/cohort.bed", "bed")]
+                .map(|(path, extension)| (path, std::fs::read(prefix.with_extension(extension)).expect("read")));
+            let (address, requests) = serve(served.to_vec(), true);
+            let mut remote = BedCalls::open(&[PathBuf::from(format!("{address}/cohort"))]).expect("open");
+            let mut local = BedCalls::open(&[prefix]).expect("open");
+            assert_eq!(remote.samples(), local.samples());
+            let kept = read_rows(&mut local, Some(&wanted), 1 << 20);
+            assert!(kept.len() >= 5);
+            requests.lock().expect("log").clear();
+            // A batch for each of the three chromosomes.
+            assert!(read_rows(&mut remote, Some(&wanted), 1 << 20) == kept, "{name}");
+            let log = requests.lock().expect("log").clone();
+            let bed = log.iter().filter(|(path, _)| path.ends_with(".bed")).count();
+            assert!(bed <= 4 && log.len() == bed + 1, "{name}: {log:?}");
+            assert!(read_rows(&mut remote, None, 100_000) == all, "{name}");
+        }
     }
 
     /// Files that do not belong together, or are cut or damaged, are refused by name.
