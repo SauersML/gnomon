@@ -94,10 +94,10 @@ where that call is missing. A call with a copy of an allele its record does not 
 missing.
 
 A gVCF writes a stretch without variants as one record, a block, with the reference's base
-at the first position alone. The score rows further inside a block cannot be scored, since
-the file does not say which of their alleles the reference is: the run says how many there
-are, and `--unmatched-report` names them. Write every position out to score them:
-`bcftools convert --gvcf2vcf --fasta-ref REFERENCE.fa INPUT`.
+at the first position alone. `--reference GENOME.fa`, the genome the file was called on,
+gives the others, and the score rows inside blocks are scored like the rest. Without it they
+are not, since the file does not say which of their alleles the reference is: the run says
+how many there are, and `--unmatched-report` names them.
 
 #### Reference panels
 
@@ -190,7 +190,9 @@ unsupported contig, a malformed line) are named with their lines in its warning 
 
 Every format counts copies as `plink2 --score` does by default. A call of one allele, such as
 `1` on a man's X, is two copies of it, as `1/1` is; a man's heterozygous calls on X stay one
-copy of each. Two copies on Y or MT count as one. The sex in a `.fam` or `.psam` is not used.
+copy of each. Two copies on Y or MT count as one. The sex in a `.fam` or `.psam` is not used,
+so a woman's calls on Y count as the file writes them. `_AVG` divides by the variants a person
+has calls at, on Y and MT too; plink2's divides by their alleles.
 
 #### VCF and BCF dosages
 

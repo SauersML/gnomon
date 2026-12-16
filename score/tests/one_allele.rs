@@ -5,9 +5,10 @@
 use super::cli_outputs::{SCORE_BIN, assert_success, run, with_suffix};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::process::Command;
+use std::process::Output;
 use tempfile::tempdir;
 
 /// Everyone's calls at one site, as copies of ALT (`None` is a missing call), with the alleles
@@ -136,28 +137,24 @@ fn write_vcf(dir: &Path, rows: &[Row], genotypes: [&str; 3], unseen: Unseen) {
 
 /// The `.sscore` text of scoring `<dir>/<genotypes>` with the score rows `weights`.
 fn score(dir: &Path, genotypes: &str, weights: &str) -> String {
-    score_and_messages(dir, genotypes, weights).0
+    let (output, scores) = score_with(dir, genotypes, weights, &[]);
+    assert_success(&output);
+    fs::read_to_string(scores).unwrap()
 }
 
-/// The `.sscore` text of scoring `<dir>/<genotypes>` with the score rows `weights`, and what the run said.
-fn score_and_messages(dir: &Path, genotypes: &str, weights: &str) -> (String, String) {
+/// Scores `<dir>/<genotypes>` with the score rows `weights` and `options`: the run, and its `.sscore`.
+fn score_with(dir: &Path, genotypes: &str, weights: &str, options: &[&OsStr]) -> (Output, PathBuf) {
     fs::write(dir.join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
     let out = dir.join("out").join(genotypes);
     let (weights, genotypes) = (dir.join("w.tsv"), dir.join(genotypes));
-    let output = run(
-        SCORE_BIN,
-        dir,
-        &[
-            weights.as_os_str(),
-            genotypes.as_os_str(),
-            OsStr::new("--emit-components"),
-            OsStr::new("--out"),
-            out.as_os_str(),
-        ],
-    );
-    assert_success(&output);
-    let scores = fs::read_to_string(with_suffix(&out, "sscore")).unwrap();
-    (scores, String::from_utf8_lossy(&output.stderr).into_owned())
+    let arguments = [
+        weights.as_os_str(),
+        genotypes.as_os_str(),
+        OsStr::new("--emit-components"),
+        OsStr::new("--out"),
+        out.as_os_str(),
+    ];
+    (run(SCORE_BIN, dir, &[&arguments[..], options].concat()), with_suffix(&out, "sscore"))
 }
 
 /// The output for a score with `count` variants and each person's sum and missing count.
@@ -329,10 +326,11 @@ fn a_copy_of_an_allele_the_record_does_not_name_is_a_missing_call() {
 }
 
 /// One made-up person written with every site and both its alleles, with only the alleles they carry,
-/// and as a gVCF, whose blocks give the first of the sites they cover: the first two score alike, and
-/// the third scores what it gives and says how many score rows it cannot.
+/// and as a gVCF, whose blocks give the base of the first site they cover alone: they score alike,
+/// the gVCF with the genome it was called on. Without it the run scores the sites the file gives and
+/// says how many score rows it cannot, and with another genome it refuses.
 #[test]
-fn a_gvcf_scores_as_the_same_persons_vcf_but_for_the_rows_its_blocks_hide() {
+fn a_gvcf_scores_as_the_same_persons_vcf() {
     let rows = [
         row(1010, "A", &["G"], &[Some(0)]),
         row(1015, "C", &["T"], &[Some(0)]),
@@ -344,23 +342,47 @@ fn a_gvcf_scores_as_the_same_persons_vcf_but_for_the_rows_its_blocks_hide() {
     ];
     let weights = "1:1010\tA\tG\t1\n1:1015\tC\tT\t10\n1:1040\tG\tA\t100\n1:1041\tC\tT\t1000\n\
                    1:1050\tA\tC\t10000\n1:1060\tT\tG\t100000\n1:1070\tA\tC\t1000000\n";
-    let dir = tempdir().unwrap();
+    let want = expected(7, &[("2020122.0", 0)]);
+    let messages = |output: &Output| String::from_utf8_lossy(&output.stderr).into_owned();
     for unseen in [Unseen::Named, Unseen::Unnamed] {
         let dir = tempdir().unwrap();
         write_vcf(dir.path(), &rows, ["0/0", "0/1", "1/1"], unseen);
-        let (scores, messages) = score_and_messages(dir.path(), "P.vcf", weights);
-        assert_eq!(scores, expected(7, &[("2020122.0", 0)]), "unseen alleles {unseen:?}");
-        assert!(!messages.contains("reference blocks"), "{messages}");
+        assert_eq!(score(dir.path(), "P.vcf", weights), want, "unseen alleles {unseen:?}");
     }
+    let dir = tempdir().unwrap();
     let gvcf = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n\
                 1\t1010\t.\tA\t<NON_REF>\t.\t.\tEND=1039\tGT\t0/0\n\
                 1\t1040\t.\tG\tA,<NON_REF>\t.\t.\t.\tGT\t0/1\n\
                 1\t1041\t.\tT\t<NON_REF>\t.\t.\tEND=1069\tGT\t0/0\n\
                 1\t1070\t.\tC\tA,<NON_REF>\t.\t.\t.\tGT\t1/1\n";
-    fs::write(dir.path().join("P.vcf"), gvcf).unwrap();
-    let (scores, messages) = score_and_messages(dir.path(), "P.vcf", weights);
-    assert_eq!(scores, expected(4, &[("2000102.0", 0)]));
-    assert!(messages.contains("3 of 7 score rows are not scored: they lie inside reference blocks"), "{messages}");
+    for name in ["alone.vcf", "wrong.vcf", "right.vcf"] {
+        fs::write(dir.path().join(name), gvcf).unwrap();
+    }
+    let (output, scores) = score_with(dir.path(), "alone.vcf", weights, &[]);
+    assert_success(&output);
+    assert_eq!(fs::read_to_string(scores).unwrap(), expected(4, &[("2000102.0", 0)]));
+    let said = messages(&output);
+    assert!(said.contains("3 of 7 score rows are not scored: they lie inside reference blocks"), "{said}");
+
+    let genome = dir.path().join("genome.fa");
+    for (name, shift, scored) in [("wrong.vcf", 1, false), ("right.vcf", 0, true)] {
+        let mut sequence = vec![b'G'; 1100];
+        for row in &rows {
+            sequence[row.position as usize - 1 + shift] = row.reference.as_bytes()[0];
+        }
+        let lines: Vec<&str> = sequence.chunks(60).map(|line| std::str::from_utf8(line).unwrap()).collect();
+        fs::write(&genome, format!(">1\n{}\n", lines.join("\n"))).unwrap();
+        let options = [OsStr::new("--reference"), genome.as_os_str()];
+        let (output, scores) = score_with(dir.path(), name, weights, &options);
+        let said = messages(&output);
+        assert_eq!(output.status.success(), scored, "{said}");
+        if scored {
+            assert_eq!(fs::read_to_string(scores).unwrap(), want);
+            assert!(!said.contains("reference blocks"), "{said}");
+        } else {
+            assert!(said.contains("the input was called on another one"), "{said}");
+        }
+    }
 }
 
 /// `len` made-up bases, the same on every run.

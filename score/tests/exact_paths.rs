@@ -1047,6 +1047,7 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         std::slice::from_ref(&score),
         None,
         Some(&regions),
+        None,
         Some(&vcf_report),
     )
     .map_err(|error| error as Box<dyn Error>)?;

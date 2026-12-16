@@ -4,6 +4,7 @@ use crate::score::cells::{
 use crate::score::exact::{FixedPoint, shortest_decimal_hinted};
 use crate::score::pipeline::MemoryBudget;
 use crate::score::prepare::EffectOnlyMatches;
+use crate::score::reference::Reference;
 use crate::score::site::{
     RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
@@ -23,6 +24,7 @@ use noodles_vcf::variant::record::samples::series::{
     Value as SeriesValue, value::Array as SeriesArray,
 };
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -210,11 +212,14 @@ impl ScoreRules {
     }
 }
 
-/// The positions after its REF that a gVCF's record gives its calls for too, without the bases the
-/// reference holds there.
+/// The positions after its REF, `first` to `last`, that a gVCF's record gives its calls for too,
+/// without the bases the reference holds there.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ReferenceBlock {
     chromosome: u8,
+    /// The record's own position, and the first base of its REF.
+    start: u32,
+    base: u8,
     first: u32,
     last: u32,
 }
@@ -379,24 +384,34 @@ pub fn score_vcf_streaming(
     keep: Option<&Path>,
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
-    score_vcf_streaming_reporting(input_path, native_score_files, keep, score_regions, None)
+    score_vcf_streaming_reporting(input_path, native_score_files, keep, score_regions, None, None)
 }
 
-/// [`score_vcf_streaming`], writing the report of the score rows' weights it does not score to
-/// `unmatched_report` when one is given (`--unmatched-report`), before a run that matched no
-/// variant refuses.
+/// [`score_vcf_streaming`], reading the bases inside a gVCF's blocks from the genome at `reference`
+/// when one is given (`--reference`), and writing the report of the score rows' weights it does not
+/// score to `unmatched_report` when one is given (`--unmatched-report`), before a run that matched
+/// no variant refuses.
 pub fn score_vcf_streaming_reporting(
     input_path: &Path,
     native_score_files: &[PathBuf],
     keep: Option<&Path>,
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
+    reference: Option<&Path>,
     unmatched_report: Option<&Path>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
+    let reference = reference.map(Reference::open).transpose()?;
     let (score_names, rules_by_key) =
         load_score_rules(native_score_files, score_regions, unmatched_report.is_some())?;
     let source = open_variant_source(input_path)?;
-    let mut result =
-        stream::score_source(source, input_path, keep, score_names, &rules_by_key, MemoryBudget::default)?;
+    let mut result = stream::score_source(
+        source,
+        input_path,
+        keep,
+        score_names,
+        &rules_by_key,
+        reference.as_ref(),
+        MemoryBudget::default,
+    )?;
     if let (Some(path), Some(report)) = (unmatched_report, result.report.take()) {
         report
             .write(path, &rules_by_key, &result.score_names)
@@ -411,17 +426,39 @@ struct DecodeContext<'a> {
     rules_by_key: &'a ScoreRules,
     kept_indices: &'a [usize],
     score_names: &'a [String],
-    /// Whether a block read so far covers each of the rules' positions.
+    /// The genome the input was called on, when it is given.
+    reference: Option<&'a Reference>,
+    /// Whether a block read so far covers each of the rules' positions, where no reference gives
+    /// the base.
     in_block: &'a [AtomicBool],
 }
 
 impl DecodeContext<'_> {
-    /// Keeps that `block` covers the rules' positions in it.
-    fn cover(&self, block: ReferenceBlock) {
-        for position in self.rules_by_key.covered(block) {
-            self.in_block[position].store(true, Relaxed);
+    /// The rules' positions inside `block`, each with the reference's base there. Those without one
+    /// are kept in `in_block`.
+    fn inside(&self, block: ReferenceBlock) -> Result<Vec<Inside>, String> {
+        let covered = self.rules_by_key.covered(block);
+        if let Some(reference) = self.reference.filter(|_| !covered.is_empty()) {
+            reference.check(block.chromosome, block.start, block.base)?;
         }
+        let mut inside = Vec::new();
+        for index in covered {
+            let (chromosome, position) = self.rules_by_key.positions[index];
+            match self.reference.and_then(|reference| reference.base(chromosome, position)) {
+                Some(base) => inside.push(Inside { position, base, start: block.start }),
+                None => self.in_block[index].store(true, Relaxed),
+            }
+        }
+        Ok(inside)
     }
+}
+
+/// A position inside a block, the reference's base there, and the position the block starts at.
+#[derive(Clone, Copy)]
+struct Inside {
+    position: u32,
+    base: &'static str,
+    start: u32,
 }
 
 /// Accumulates decoded records taken in input order.
@@ -433,6 +470,10 @@ struct RecordAccumulator<'a> {
     score_names: &'a [String],
     totals: ScoreTotals,
     pending: PendingPosition,
+    /// The calls inside blocks at positions the input may still have records of its own for, and
+    /// what they were counted to need.
+    inside: BTreeMap<VariantKey, Vec<DecodedRecord>>,
+    inside_need: usize,
     effect_only_matches: EffectOnlyMatches,
     conflicts: MeasurementConflicts,
     /// With `--unmatched-report`, the weights not scored so far.
@@ -446,13 +487,17 @@ impl<'a> RecordAccumulator<'a> {
             score_names,
             totals: ScoreTotals::new(num_people, score_names.len(), rules_by_key),
             pending: PendingPosition::default(),
+            inside: BTreeMap::new(),
+            inside_need: 0,
             effect_only_matches: EffectOnlyMatches::default(),
             conflicts: MeasurementConflicts::default(),
             report: rules_by_key.unmatched.as_ref().map(|_| NativeReport::new()),
         }
     }
 
-    /// Takes the next record in input order, returning the error scoring it raises.
+    /// Takes the next record in input order, returning the error scoring it raises. The calls inside
+    /// a block wait for the records of their own that its positions may have, which the input holds
+    /// after the block.
     fn take(&mut self, decoded: &mut DecodedRecord) -> Result<(), Box<dyn Error + Send + Sync>> {
         if let Some(err) = decoded.error.take() {
             return Err(err);
@@ -460,6 +505,31 @@ impl<'a> RecordAccumulator<'a> {
         let Some(key) = decoded.key else {
             return Ok(());
         };
+        let Some(start) = decoded.block_start else {
+            self.take_inside(Some(key))?;
+            return self.take_at(key, decoded);
+        };
+        self.take_inside(Some((key.0, start.saturating_sub(1))))?;
+        self.inside_need = self.inside_need.saturating_add(decoded.need);
+        self.inside.entry(key).or_default().push(std::mem::take(decoded));
+        Ok(())
+    }
+
+    /// Takes the calls inside blocks up to `last` and on other chromosomes, or without it all of them.
+    fn take_inside(&mut self, last: Option<VariantKey>) -> Result<(), Box<dyn Error + Send + Sync>> {
+        while let Some(first) = self.inside.first_entry()
+            && last.is_none_or(|last| first.key().0 != last.0 || *first.key() <= last)
+        {
+            let (key, records) = first.remove_entry();
+            for mut record in records {
+                self.inside_need = self.inside_need.saturating_sub(record.need);
+                self.take_at(key, &mut record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_at(&mut self, key: VariantKey, decoded: &mut DecodedRecord) -> Result<(), Box<dyn Error + Send + Sync>> {
         if self.pending.key.is_some_and(|open| open != key) {
             self.resolve_pending()?;
         }
@@ -488,8 +558,8 @@ impl<'a> RecordAccumulator<'a> {
     }
 
     /// What the accumulator holds between batches besides [`RecordAccumulator::bytes`]: the
-    /// records taken at a position not yet decided, the buffers of its queues, which keep their
-    /// size once emptied, and with `--unmatched-report`, the alleles seen kept so far.
+    /// records taken at a position not yet decided and those waiting inside blocks, the buffers of
+    /// its queues, which keep their size once emptied, and with `--unmatched-report`, the alleles seen kept so far.
     fn held_bytes(&self) -> usize {
         let pending = &self.pending;
         let totals = &self.totals;
@@ -507,7 +577,7 @@ impl<'a> RecordAccumulator<'a> {
             totals.groups.capacity() * std::mem::size_of::<(usize, u128)>(),
         ]
         .into_iter()
-        .fold(pending.held, usize::saturating_add)
+        .fold(pending.held.saturating_add(self.inside_need), usize::saturating_add)
         .saturating_add(self.report.as_ref().map_or(0, |report| {
             report
                 .seen_bytes
@@ -580,6 +650,7 @@ impl<'a> RecordAccumulator<'a> {
         mut self,
         in_block: &[AtomicBool],
     ) -> Result<(ScoreTotals, Option<NativeReport>), Box<dyn Error + Send + Sync>> {
+        self.take_inside(None)?;
         self.resolve_pending()?;
         self.totals.finish(self.rules_by_key);
         self.effect_only_matches.report();
@@ -607,7 +678,7 @@ impl<'a> RecordAccumulator<'a> {
         }
         if rows_in_blocks > 0 {
             eprintln!(
-                "> Warning: {rows_in_blocks} of {} score rows are not scored: they lie inside reference blocks of this gVCF, which give the calls there but not the base the reference holds. To score them, write every position out first: bcftools convert --gvcf2vcf --fasta-ref REFERENCE.fa INPUT",
+                "> Warning: {rows_in_blocks} of {} score rows are not scored: they lie inside reference blocks of this gVCF, which give the calls there but not the base the reference holds. To score them, give the genome the file was called on: --reference GENOME.fa",
                 rules_by_key.rules.len()
             );
         }
@@ -685,6 +756,8 @@ struct DecodedRecord {
     position: u32,
     /// The record's position, when score rules sit there.
     key: Option<VariantKey>,
+    /// Where the block starts that these calls lie inside of, if they do.
+    block_start: Option<u32>,
     /// The record's chromosome as written, for messages about a scored record.
     chromosome: String,
     /// The record's REF, and its ALT alleles in order: its (REF, ALT) rows. Which alleles the
@@ -2891,17 +2964,18 @@ struct VcfFields<'r> {
 }
 
 /// Decodes one VCF record line, with its newline when it has one, into
-/// `decoded`, when it fits `share`. A line `split_vcf_line` cannot split is read
+/// `decoded`, when it fits `share`: its calls at its own position, or at `inside`. A line `split_vcf_line` cannot split is read
 /// by noodles, into a record of the line's length, so a line noodles cannot read
 /// fails as noodles fails.
 fn decode_vcf_line(
     line: &[u8],
+    inside: Option<Inside>,
     context: &DecodeContext<'_>,
     decoded: &mut DecodedRecord,
     share: &mut Share,
 ) -> Result<Fit, Box<dyn Error + Send + Sync>> {
     if let Some(fields) = split_vcf_line(line.strip_suffix(b"\n").unwrap_or(line)) {
-        return decode_scored_fields(fields, context, decoded, share);
+        return decode_scored_fields(fields, inside, context, decoded, share);
     }
     let read = grown_bytes(line.len(), 1);
     if !share.take(read) {
@@ -2916,7 +2990,7 @@ fn decode_vcf_line(
     let fit = VcfReader::new(line)
         .read_record(&mut record)
         .map_err(Into::into)
-        .and_then(|_| decode_scored_record(&record, context, decoded, share));
+        .and_then(|_| decode_scored_record(&record, inside, context, decoded, share));
     share.give(read);
     fit
 }
@@ -2962,6 +3036,7 @@ fn split_vcf_line(line: &[u8]) -> Option<VcfFields<'_>> {
 /// `decoded`, as [`decode_scored_fields`] decodes them.
 fn decode_scored_record(
     record: &noodles_vcf::Record,
+    inside: Option<Inside>,
     context: &DecodeContext<'_>,
     decoded: &mut DecodedRecord,
     share: &mut Share,
@@ -2977,16 +3052,17 @@ fn decode_scored_record(
         alternate_bases: alternate_bases.as_ref(),
         samples: samples.as_ref(),
     };
-    decode_scored_fields(fields, context, decoded, share)
+    decode_scored_fields(fields, inside, context, decoded, share)
 }
 
-/// Decodes the dosages a VCF record contributes to its matched rules into
-/// `decoded`, stopping at the first error a sequential scan raises for this
+/// Decodes the dosages a VCF record contributes to its matched rules, at its own
+/// position or at `inside`, into `decoded`, stopping at the first error a sequential scan raises for this
 /// record: a malformed position, a missing dosage FORMAT field, an undecodable
 /// sample, or a REF-effect rule without a complete REF dosage. A scored record
 /// whose need does not fit `share` is left undecoded, with nothing allocated.
 fn decode_scored_fields(
-    fields: VcfFields<'_>,
+    mut fields: VcfFields<'_>,
+    inside: Option<Inside>,
     context: &DecodeContext<'_>,
     decoded: &mut DecodedRecord,
     share: &mut Share,
@@ -2995,10 +3071,16 @@ fn decode_scored_fields(
     let Ok(chr) = parse_chromosome_label(fields.chromosome) else {
         return Ok(Fit::Decoded);
     };
-    let Some(start) = fields.variant_start else {
+    let Some(start) = fields.variant_start.take() else {
         return Ok(Fit::Decoded);
     };
-    let pos = start? as u32;
+    let pos = match inside {
+        Some(inside) => {
+            fields.reference_bases = inside.base;
+            inside.position
+        }
+        None => start? as u32,
+    };
     let Some(&(rules_start, rules_end)) = rules_by_key.ranges.get(&(chr, pos)) else {
         return Ok(Fit::Decoded);
     };
@@ -3170,6 +3252,7 @@ fn allele_reading(
 fn decode_scored_bcf_record(
     record: &noodles_bcf::Record,
     header: &noodles_vcf::Header,
+    inside: Option<Inside>,
     context: &DecodeContext<'_>,
     decoded: &mut DecodedRecord,
     share: &mut Share,
@@ -3182,13 +3265,15 @@ fn decode_scored_bcf_record(
     let Some(start) = record.variant_start() else {
         return Ok(Fit::Decoded);
     };
-    let pos = start?.get() as u32;
+    let reference_bases = record.reference_bases();
+    let (pos, ref_allele) = match inside {
+        Some(inside) => (inside.position, inside.base),
+        None => (start?.get() as u32, std::str::from_utf8(reference_bases.as_ref())?),
+    };
     let Some(&(rules_start, rules_end)) = rules_by_key.ranges.get(&(chr, pos)) else {
         return Ok(Fit::Decoded);
     };
     let score_rules = &rules_by_key.rules[rules_start..rules_end];
-    let reference_bases = record.reference_bases();
-    let ref_allele = std::str::from_utf8(reference_bases.as_ref())?;
     let alternate_bases = record.alternate_bases();
     for alt_allele in alternate_bases.iter() {
         alt_allele?;
@@ -4946,6 +5031,8 @@ fn scan_record(line: &[u8], ascii: bool, rules_by_key: &ScoreRules) -> (bool, Op
         .flatten()
         .map(|last| ReferenceBlock {
             chromosome: chr,
+            start,
+            base: reference.first().copied().unwrap_or(b'N'),
             first: start.saturating_add(reference.len() as u32),
             last,
         });
@@ -5138,10 +5225,10 @@ mod tests {
         (vcf_path, bcf_path)
     }
 
-    /// The rows inside a gVCF's blocks are reported alike from VCF and BCF, but for a position with
-    /// a record of its own, before or after the block that covers it.
+    /// The rows inside a gVCF's blocks are scored with the genome it was called on, and reported
+    /// without it, alike from VCF and BCF. A position with a record of its own is scored by that.
     #[test]
-    fn rows_inside_a_block_are_reported_from_vcf_and_bcf() {
+    fn rows_inside_a_block_are_scored_with_the_genome_and_reported_without_it() {
         let dir = tempfile::tempdir().expect("tempdir");
         let (vcf, bcf) = write_vcf_and_bcf(
             dir.path(),
@@ -5165,22 +5252,37 @@ mod tests {
              1:199\tG\tA\t8\n1:200\tG\tA\t16\n1:300\tG\tA\t32\n1:301\tG\tA\t64\n2:100\tA\tC\t128\n2:120\tA\tC\t256\n",
         )
         .expect("write score");
-        for (path, name) in [(vcf, "vcf.tsv"), (bcf, "bcf.tsv")] {
-            let report = dir.path().join(name);
-            let result = score_vcf_streaming_reporting(&path, std::slice::from_ref(&score), None, None, Some(&report))
-                .expect("score");
-            assert_eq!(result.sums(), [262.0], "{name}");
-            assert_eq!(result.score_variant_counts, [4], "{name}");
-            assert_eq!(
-                std::fs::read_to_string(&report).expect("report"),
-                "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n\
-                 S\t1:120\tC\tT\tin_reference_block\t.\n\
-                 S\t1:199\tG\tA\tin_reference_block\t.\n\
-                 S\t1:300\tG\tA\tin_reference_block\t.\n\
-                 S\t1:301\tG\tA\tno_variant_at_position\t.\n\
-                 S\t2:120\tA\tC\tno_variant_at_position\t.\n",
-                "{name}"
-            );
+        let bases = |known: &[(usize, u8)]| {
+            let mut sequence = vec![b'T'; 400];
+            for &(position, base) in known {
+                sequence[position - 1] = base;
+            }
+            String::from_utf8(sequence).expect("bases")
+        };
+        let genome = dir.path().join("genome.fa");
+        let known = [(100, b'A'), (120, b'C'), (150, b'C'), (199, b'G'), (200, b'G'), (300, b'G'), (301, b'G')];
+        std::fs::write(&genome, format!(">chr1\n{}\n>chr2\n{}\n", bases(&known), bases(&[]))).expect("write genome");
+        let hidden = "S\t1:120\tC\tT\tin_reference_block\t.\n\
+                      S\t1:199\tG\tA\tin_reference_block\t.\n\
+                      S\t1:300\tG\tA\tin_reference_block\t.\n";
+        for (path, format) in [(&vcf, "vcf"), (&bcf, "bcf")] {
+            for (reference, sum, count, hidden) in [(None, 262.0, 4, hidden), (Some(genome.as_path()), 346.0, 7, "")] {
+                let context = format!("{format}, genome {}", reference.is_some());
+                let report = dir.path().join(format!("{context}.tsv"));
+                let files = std::slice::from_ref(&score);
+                let result = score_vcf_streaming_reporting(path, files, None, None, reference, Some(&report)).expect("score");
+                assert_eq!(result.sums(), [sum], "{context}");
+                assert_eq!(result.score_variant_counts, [count], "{context}");
+                assert_eq!(
+                    std::fs::read_to_string(&report).expect("report"),
+                    format!(
+                        "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n{hidden}\
+                         S\t1:301\tG\tA\tno_variant_at_position\t.\n\
+                         S\t2:120\tA\tC\tno_variant_at_position\t.\n"
+                    ),
+                    "{context}"
+                );
+            }
         }
     }
 
