@@ -285,7 +285,8 @@ fn bases(mut state: u64, len: usize) -> String {
 }
 
 /// A man's consumer file, which writes what he carries and never an allele he lacks, scores as his
-/// PLINK and VCF files do: on the score's build, lifted to it, and with calls placed on a panel.
+/// PLINK and VCF files do: on the score's build, lifted to it, with calls placed on a panel, and
+/// written on the opposite strand. A file too short to show its build is refused.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
@@ -372,7 +373,14 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
     .unwrap();
 
     fs::write(dir.path().join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
-    for (name, shift, panel) in [("same_build", 0, None), ("lifted", SHIFT, None), ("on_a_panel", 0, Some(&panel))] {
+    for (name, filler, shift, opposite, panel) in [
+        ("same_build", &filler[..], 0, false, None),
+        ("lifted", &filler[..], SHIFT, false, None),
+        ("on_a_panel", &filler[..], 0, false, Some(&panel)),
+        ("opposite", &filler[..], 0, true, None),
+        ("opposite_lifted", &filler[..], SHIFT, true, None),
+        ("too_short", &filler[..0], 0, false, None),
+    ] {
         let mut calls = String::from("# rsid\tchromosome\tposition\tgenotype\n");
         for (index, row) in filler.iter().chain(&rows).enumerate() {
             let (reference, alternate) = (row.reference, row.alternates[0]);
@@ -384,6 +392,16 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
                 Some(1) => format!("{reference}{alternate}"),
                 Some(_) => alternate.repeat(2),
             };
+            let genotype: String = genotype
+                .chars()
+                .map(|base| match base {
+                    'A' if opposite => 'T',
+                    'C' if opposite => 'G',
+                    'G' if opposite => 'C',
+                    'T' if opposite => 'A',
+                    base => base,
+                })
+                .collect();
             let position = row.position as usize - shift;
             calls.push_str(&format!("rs{index}\t{}\t{position}\t{genotype}\n", row.chromosome));
         }
@@ -403,7 +421,14 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
         if let Some(panel) = panel {
             command.arg("--panel").arg(panel);
         }
-        assert_success(&command.output().unwrap());
+        let output = command.output().unwrap();
+        if filler.is_empty() {
+            let error = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && error.contains("--build GRCh37 or --build GRCh38"), "{error}");
+            assert!(!with_suffix(&out, "sscore").exists());
+            continue;
+        }
+        assert_success(&output);
         // The converter names the person after the file.
         let want = want.replace("P1\t", &format!("{name}\t"));
         assert_eq!(fs::read_to_string(with_suffix(&out, "sscore")).unwrap(), want);
