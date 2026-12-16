@@ -7,7 +7,7 @@
 //! one-record-at-a-time scan, and the first error raised is that scan's.
 
 use super::{
-    BGZF_HEADER_LEN, BGZF_MAX_DATA_LEN, BGZF_TRAILER_LEN, DecodeContext, DecodedRecord, Fit, Inside,
+    BGZF_HEADER_LEN, BGZF_MAX_DATA_LEN, BGZF_TRAILER_LEN, Builds, DecodeContext, DecodedRecord, Fit, Inside,
     NativeVcfScoreResult, RecordAccumulator, ReferenceBlock, ScoreRules, Share, decode_scored_bcf_record,
     decode_vcf_line, grown_bytes, inflate_bgzf_block, is_bgzf_header, names_no_alternate,
     native_result, resolve_keep_indices, scan_record,
@@ -278,6 +278,7 @@ pub(super) fn score_source(
     score_names: Vec<String>,
     rules_by_key: &ScoreRules,
     reference: Option<&Reference>,
+    builds: &Builds,
     budget: impl FnOnce() -> MemoryBudget,
 ) -> Result<NativeVcfScoreResult, BoxError> {
     let format = source.format();
@@ -295,6 +296,7 @@ pub(super) fn score_source(
         }
     }
     .warned(input_path);
+    builds.check(&header, input_path)?;
     reading.pass(header_len);
     let (layout, format_name) = match format {
         VariantFormat::Vcf => (Layout::Vcf, "VCF"),
@@ -1549,7 +1551,7 @@ mod tests {
             Err(err) => return (Err(err.into()), 0),
         };
         let base = std::sync::atomic::AtomicIsize::new(0);
-        let result = score_source(source, path, None, names.to_vec(), rules, None, || {
+        let result = score_source(source, path, None, names.to_vec(), rules, None, &Builds::default(), || {
             let live = LIVE.load(Relaxed);
             base.store(live, Relaxed);
             PEAK.store(live, Relaxed);
