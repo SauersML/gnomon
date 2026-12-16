@@ -565,6 +565,8 @@ struct PvarCols {
     pos: usize,
     refa: usize,
     alt: usize,
+    /// Whether no header line names the columns.
+    headerless: bool,
 }
 
 impl PvarCols {
@@ -608,31 +610,50 @@ impl PvarCols {
             pos,
             refa,
             alt,
+            headerless: false,
         })
     }
 
+    /// The columns of a `.pvar` without a header line, which PLINK 2 reads as those of a `.bim`: the
+    /// ALT stands before the REF. The third of six is the position in centimorgans.
     fn from_headerless(field_count: usize) -> Result<Self, PipelineError> {
         if field_count >= 6 {
             Ok(PvarCols {
                 chrom: 0,
                 id: 1,
                 pos: 3,
-                refa: 4,
-                alt: 5,
+                alt: 4,
+                refa: 5,
+                headerless: true,
             })
         } else if field_count == 5 {
             Ok(PvarCols {
                 chrom: 0,
                 id: 1,
                 pos: 2,
-                refa: 3,
-                alt: 4,
+                alt: 3,
+                refa: 4,
+                headerless: true,
             })
         } else {
             Err(PipelineError::Io(
                 "Headerless .pvar requires ≥5 columns".to_string(),
             ))
         }
+    }
+
+    /// Refuses a line that lists several ALTs under no header, as PLINK 2 does: its columns may be
+    /// in another order than a `.bim`'s.
+    fn check(self, line: &str, ascii: bool) -> Result<(), PipelineError> {
+        if self.headerless {
+            let fields = PvarFields::split(line, self, ascii);
+            if [fields.refa, fields.alt].into_iter().flatten().any(|allele| allele.contains(',')) {
+                return Err(ioerr(
+                    ".pvar lists several ALTs but has no header line; add the #CHROM line that names its columns",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1074,6 +1095,7 @@ impl PvarLayout {
                 derived
             }
         };
+        cols.check(trimmed, ascii)?;
         Ok(PvarLine::Data(trimmed, cols, ascii))
     }
 
@@ -1193,11 +1215,11 @@ fn piece_layouts(piece: &PvarPiece<'_>) -> (Option<PvarCols>, Option<PvarCols>) 
             continue;
         }
         let mut layout = PvarLayout { cols: from_unset };
-        if let Ok(read) = layout.read(line) {
-            if matches!(read, PvarLine::Header) {
-                last_header = layout.cols;
-            }
-            from_unset = layout.cols;
+        // A line that is refused for its ALTs has set the layout too.
+        let read = layout.read(line);
+        from_unset = layout.cols;
+        if matches!(read, Ok(PvarLine::Header)) {
+            last_header = layout.cols;
         }
     }
     (last_header, from_unset)
@@ -2160,6 +2182,11 @@ impl PgenHeader {
             src.read_at(11, &mut b)?;
             b[0]
         };
+        if fmt & 0x08 != 0 {
+            return Err(ioerr(
+                "It joins record types and lengths in one field, which gnomon does not read; re-encode it with `plink2 --pgen ... --make-pgen`",
+            ));
+        }
         let type_bits = if (fmt & 0x0f) <= 3 { 4 } else { 8 };
         let len_bytes = match fmt & 0x07 {
             0 | 4 => 1,
@@ -2391,16 +2418,15 @@ fn read_packed_fixed_width(
     Ok(out)
 }
 
+/// The bytes a difference list writes a sample number in: as many as the sample count takes, so
+/// two for 256 people, although the last of them is number 255.
 #[inline]
 fn sample_id_bytes(n_samples: usize) -> usize {
-    if n_samples <= (1 << 8) {
-        1
-    } else if n_samples <= (1 << 16) {
-        2
-    } else if n_samples <= (1 << 24) {
-        3
-    } else {
-        4
+    match n_samples {
+        0..=0xff => 1,
+        0x100..=0xffff => 2,
+        0x1_0000..=0xff_ffff => 3,
+        _ => 4,
     }
 }
 
@@ -2412,6 +2438,9 @@ fn difflist_ids(
     let l = read_base128_varint(buf, cursor)? as usize;
     if l == 0 {
         return Ok(vec![]);
+    }
+    if l > n_samples {
+        return Err(ioerr("Difflist names more people than the file holds"));
     }
     let g = l.div_ceil(64);
     let sid_bytes = sample_id_bytes(n_samples);
@@ -2497,6 +2526,9 @@ fn difflist_ids(
     if ids.len() != l {
         return Err(ioerr("Difflist decode count mismatch"));
     }
+    if ids.iter().any(|&id| id as usize >= n_samples) {
+        return Err(ioerr("Difflist names a person past the last"));
+    }
     Ok(ids)
 }
 
@@ -2508,6 +2540,9 @@ fn difflist_pairs(
     let l = read_base128_varint(buf, cursor)? as usize;
     if l == 0 {
         return Ok(vec![]);
+    }
+    if l > n_samples {
+        return Err(ioerr("Difflist names more people than the file holds"));
     }
     let g = l.div_ceil(64);
     let sid_bytes = sample_id_bytes(n_samples);
@@ -2615,6 +2650,9 @@ fn difflist_pairs(
     *cursor = delta_cur;
     if ids.len() != l || vals.len() != l {
         return Err(ioerr("Difflist decode count mismatch"));
+    }
+    if ids.iter().any(|&id| id as usize >= n_samples) {
+        return Err(ioerr("Difflist names a person past the last"));
     }
     Ok(ids.into_iter().zip(vals.into_iter()).collect())
 }
@@ -2966,8 +3004,10 @@ impl PgenDecoder {
 
         let has_multiallelic = (rec_ty & 0b0000_1000) != 0;
         let mut a1dosage = vec![255u8; n];
+        // The phase track covers every heterozygous call, those of two ALTs among them.
+        let mut hets_of_alts = 0usize;
         if has_multiallelic {
-            apply_multiallelic_and_project(
+            hets_of_alts = apply_multiallelic_and_project(
                 buf,
                 &mut cursor,
                 n,
@@ -2997,7 +3037,7 @@ impl PgenDecoder {
             let mut bit_cursor = 0usize;
             let phasepresent = (buf[start] & 1) == 1;
             bit_cursor += 1;
-            let h = cats.iter().filter(|&&c| c == 1).count();
+            let h = cats.iter().filter(|&&c| c == 1).count() + hets_of_alts;
             let mut phased_count = h;
             if phasepresent {
                 let mut present_count = 0usize;
@@ -3402,6 +3442,8 @@ fn decode_main_track_packed(
             cats.fill(repeated_category(category));
             patch_packed_categories(buf, cursor, n, cats)?;
         }
+        // Everyone is called and carries the REF twice: the track is empty.
+        5 => cats.fill(repeated_category(0)),
         _ => {
             return Err(PipelineError::Io(format!(
                 "Unsupported main-track type {main_kind}"
@@ -3629,6 +3671,7 @@ fn decode_main_track_into(
                 }
             }
         }
+        5 => cats.fill(0),
         _ => {
             return Err(PipelineError::Io(format!(
                 "Unsupported main-track type {main_kind}"
@@ -3674,6 +3717,8 @@ fn collect_cat_ids(cats: &[u8], cat: u8) -> Vec<u32> {
     out
 }
 
+/// Counts each person's copies of ALT `alt_ord_1b` into `out`, and returns how many people
+/// carry two ALTs that differ.
 fn apply_multiallelic_and_project(
     record: &[u8],
     cursor: &mut usize,
@@ -3682,10 +3727,10 @@ fn apply_multiallelic_and_project(
     alt_count: u16,
     alt_ord_1b: u16,
     out: &mut [u8],
-) -> Result<(), PipelineError> {
+) -> Result<usize, PipelineError> {
     if alt_count <= 1 {
         cats_to_a1dosage(out, cats);
-        return Ok(());
+        return Ok(0);
     }
 
     if *cursor >= record.len() {
@@ -3850,7 +3895,7 @@ fn apply_multiallelic_and_project(
         };
     }
 
-    Ok(())
+    Ok(cat2_override.iter().filter(|(_, (a, b))| a != b).count())
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -4264,7 +4309,7 @@ mod tests {
     /// the streaming reader accepts.
     #[test]
     fn pvar_pieces_render_the_streamed_virtual_bim() {
-        let texts: [&[u8]; 3] = [
+        let texts: [&[u8]; 4] = [
             b"##fileformat=PVARv1.0\n#CHROM\tPOS\tID\tREF\tALT\nchr1\t100\trs1\tA\tG\n\
               1  200 . AC A,T\r\n\n1\t300\trs3\tA\n1\x0b400\x0crs4 G T\n2\tx\trs5\tA\tC\n\
               4\t10\trs6\t\xff\tC\n5\xc2\xa011 rs7 A C,T\n#CHROM\tID\tPOS\tREF\tALT\n\
@@ -4272,6 +4317,7 @@ mod tests {
               8\trs11\t15\tA\tG",
             b"\n##meta\n22 rs1 0 13 A G\n\n\ny rs2 0 14 C T\n",
             b"1 2 3\n\xff\xfe\n22 rs1 13 A G\n#CHROM POS ID REF ALT\n3 30 rs3 G A\n",
+            b"1 rs1 0 10 A C,T\n1 rs2 20 G A\n1 rs3 0 30 G A\n",
         ];
         let dir = tempfile::tempdir().unwrap();
         for (file, text) in texts.iter().enumerate() {
@@ -4286,7 +4332,7 @@ mod tests {
                     Err(error) => expected.push(format!("error {error}")),
                 }
             }
-            // The headerless file reads cleanly; the other two refuse lines.
+            // The second file reads cleanly; the others hold lines that are refused.
             assert_eq!(
                 expected.iter().any(|item| item.starts_with("error")),
                 file != 1,
@@ -4353,9 +4399,9 @@ mod tests {
         );
         let headerless = concat!(
             "chr1 rs1 0 100 A G\n",
-            "chr1 . 0 200 A C,T\n",
+            "chr1 . 0 200 C A\n",
             "chrX rs3 0 3000000 A G\n",
-            "Y rs4 0 4000000 A .\n",
+            "Y rs4 0 4000000 . A\n",
             "Y rs5 0 5000000 A T\n",
         );
         let late_header = format!("{headerless}#CHROM\tPOS\tID\tREF\tALT\nY\t6000000\trs9\tA\tG,C\n");
@@ -4413,6 +4459,31 @@ mod tests {
         }
     }
 
+    /// Without a header line the ALT stands before the REF, as in a `.bim`, so a file and its copy
+    /// with a header that names those columns give the same rows.
+    #[test]
+    fn a_pvar_without_a_header_names_the_alt_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cohort.pvar");
+        let rows = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let mut bim = open_virtual_bim(&path).unwrap();
+            let mut rows = Vec::new();
+            while let Some(row) = bim.next_line().unwrap() {
+                rows.push(str::from_utf8(row).unwrap().to_string());
+            }
+            rows
+        };
+        // A `.bim` row counts its first allele, the ALT of a `.pvar`.
+        for (columns, lines) in [
+            ("ID CM POS ALT REF", "1 rs1 0 100 A G\n1 rs2 0 200 . T\n"),
+            ("ID POS ALT REF", "1 rs1 100 A G\n1 rs2 200 . T\n"),
+        ] {
+            assert_eq!(rows(lines), ["1\trs1\t0\t100\tA\tG", "1\trs2\t0\t200\t.\tT"], "{columns}");
+            assert_eq!(rows(lines), rows(&format!("#CHROM {columns}\n{lines}")), "{columns}");
+        }
+    }
+
     /// A variant plan read in pieces, from a mapped `.pvar` or from the lines a
     /// stream gives, must equal the plan of one line after another, or its error
     /// word for word, on any piece size: with or without a header, across
@@ -4461,9 +4532,9 @@ mod tests {
                 "headerless.pvar",
                 concat!(
                     "chr1 rs1 0 100 A G\n",
-                    "chr1 . 0 200 A C,T\n",
+                    "chr1 . 0 200 C A\n",
                     "chrX rs3 0 3000000 A G\n",
-                    "Y rs4 0 4000000 A .\n",
+                    "Y rs4 0 4000000 . A\n",
                     "Y rs5 0 5000000 A T\n",
                 ),
             ),
@@ -4516,6 +4587,8 @@ mod tests {
                 "#CHROM\tPOS\tID\tREF\tALT\n1\t10\trs1\tA\tG\n1\t20\trs2\t\u{ff}\tG\n",
             ),
             ("short_headerless.pvar", "1 10 rs1 A\n"),
+            ("several_headerless.pvar", "1 rs1 0 10 G A\n1 rs2 0 20 C,T A\n"),
+            ("other_order_headerless.pvar", "1 rs1 0 10 A C,T\n"),
             ("comments_only.pvar", "##fileformat=PVARv1.0\n\n##a\n"),
             ("empty.pvar", ""),
         ];
@@ -4602,6 +4675,7 @@ mod tests {
                 header_cols = Some(derived);
                 derived
             };
+            cols.check(trimmed, trimmed.is_ascii())?;
             let fields = PvarFields::split(trimmed, cols, trimmed.is_ascii());
 
             let chrom_raw = fields
@@ -5089,6 +5163,124 @@ mod tests {
             ..DosageCoercionReport::default()
         };
         assert_eq!(meter.report(), expected);
+    }
+
+    /// Seven people carry REF and ALT1, the eighth ALT1 and ALT2: eight phase bits and the flag
+    /// before them take two bytes, not the one that seven would.
+    #[test]
+    fn a_phase_track_covers_calls_of_two_alts() {
+        let n = 9usize;
+        let mut record = pack_twobit_values(&[1, 1, 1, 1, 1, 1, 1, 2, 0]);
+        // No REF/ALT2 calls, and the one call of two ALTs is not ALT2 twice.
+        record.extend([0x0f, 0b1, 0b0]);
+        record.extend([0b1010_1010, 0b1]);
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: 1,
+            n_samples: n as u32,
+            fmt_byte: 0,
+            block_offsets: vec![0],
+            rec_types: vec![0x18],
+            rec_lens: vec![record.len() as u32],
+        };
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(record));
+        let mut decoder = PgenDecoder::new(src, hdr, n, 1, vec![2]).unwrap();
+        for (alt, expected) in [(1, [1, 1, 1, 1, 1, 1, 1, 1, 0]), (2, [0, 0, 0, 0, 0, 0, 0, 1, 0])] {
+            let mut calls = vec![0u8; n];
+            decoder
+                .decode_variant_hardcalls(0, alt, &mut calls, None)
+                .unwrap();
+            assert_eq!(calls, expected, "ALT{alt}");
+        }
+    }
+
+    /// Records of nine people: all REF without a byte of track, one written against it in which
+    /// person 4 carries a copy, and lists that name a person or a number of people past the last.
+    #[test]
+    fn an_empty_track_is_all_reference_and_lists_stay_within_the_people() {
+        let n = 9usize;
+        let records = [
+            (5u8, vec![]),
+            (2, vec![1u8, 4, 1]),
+            (4, vec![1, 9, 1]),
+            (4, vec![10, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        ];
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: records.len() as u32,
+            n_samples: n as u32,
+            fmt_byte: 4,
+            block_offsets: vec![0],
+            rec_types: records.iter().map(|(kind, _)| *kind).collect(),
+            rec_lens: records.iter().map(|(_, record)| record.len() as u32).collect(),
+        };
+        let bytes: Vec<u8> = records.iter().flat_map(|(_, record)| record.clone()).collect();
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(bytes));
+        let mut decoder = PgenDecoder::new(src, hdr, n, records.len(), vec![1; records.len()]).unwrap();
+        let mut calls = vec![0u8; n];
+        let mut block = vec![0u8; n.div_ceil(4)];
+        for (record, expected) in [(0, [0; 9]), (1, [0, 0, 0, 0, 1, 0, 0, 0, 0])] {
+            decoder
+                .decode_variant_hardcalls(record, 1, &mut calls, None)
+                .unwrap();
+            assert_eq!(calls, expected, "record {record}");
+            assert!(decoder.try_decode_packed_block(record, &mut block));
+            let mut unpacked = vec![0u8; n];
+            unpack_plink1_block(&block, &mut unpacked, n);
+            assert_eq!(unpacked, expected, "packed record {record}");
+        }
+        for record in [2, 3] {
+            let error = decoder
+                .decode_variant_hardcalls(record, 1, &mut calls, None)
+                .expect_err("a list past the last person");
+            assert!(error.to_string().contains("Difflist names"), "{error}");
+        }
+    }
+
+    /// Control bytes 8 and above join a record's type and length in one field.
+    #[test]
+    fn a_header_of_joined_types_and_lengths_is_refused() {
+        let mut file = vec![0x6c, 0x1b, 0x10, 1, 0, 0, 0, 1, 0, 0, 0, 8];
+        file.extend(21u64.to_le_bytes());
+        file.extend([1, 0]);
+        let error = PgenHeader::parse(&VecSource::new(file)).expect_err("a joined field");
+        assert!(error.to_string().contains("re-encode it"), "{error}");
+    }
+
+    #[test]
+    fn difflist_ids_are_as_wide_as_the_sample_count() {
+        for (people, width) in [
+            (255, 1),
+            (256, 2),
+            (65_535, 2),
+            (65_536, 3),
+            ((1 << 24) - 1, 3),
+            (1 << 24, 4),
+        ] {
+            assert_eq!(sample_id_bytes(people), width, "{people} people");
+        }
+
+        // A variant that people 10, 15, 115 and 235 of 256 carry once and nobody else does.
+        let n = 256usize;
+        let record = vec![4u8, 10, 0, 0b01_01_01_01, 5, 100, 120];
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: 1,
+            n_samples: n as u32,
+            fmt_byte: 0,
+            block_offsets: vec![0],
+            rec_types: vec![4],
+            rec_lens: vec![record.len() as u32],
+        };
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(record));
+        let mut decoder = PgenDecoder::new(src, hdr, n, 1, vec![1]).unwrap();
+        let mut calls = vec![0u8; n];
+        decoder
+            .decode_variant_hardcalls(0, 1, &mut calls, None)
+            .unwrap();
+        let carriers: Vec<usize> = (0..n).filter(|&person| calls[person] != 0).collect();
+        assert_eq!(carriers, [10, 15, 115, 235]);
+        assert!(carriers.iter().all(|&person| calls[person] == 1));
     }
 
     #[test]
