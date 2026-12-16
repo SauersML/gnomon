@@ -197,7 +197,7 @@ impl InflatedStream {
         }
     }
 
-    /// Whether the file is BGZF as far as it has been read.
+    /// Whether the file is compressed, and in BGZF blocks as far as it has been read.
     pub(crate) fn is_bgzf(&self) -> bool {
         matches!(self.input, Input::Blocks(_))
     }
