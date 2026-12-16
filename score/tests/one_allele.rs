@@ -144,17 +144,17 @@ fn score_and_messages(dir: &Path, genotypes: &str, weights: &str) -> (String, St
     fs::write(dir.join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
     let out = dir.join("out").join(genotypes);
     let (weights, genotypes) = (dir.join("w.tsv"), dir.join(genotypes));
-    let output = run(
-        SCORE_BIN,
-        dir,
-        &[
-            weights.as_os_str(),
-            genotypes.as_os_str(),
-            OsStr::new("--emit-components"),
-            OsStr::new("--out"),
-            out.as_os_str(),
-        ],
-    );
+    let mut args = vec![
+        weights.as_os_str(),
+        genotypes.as_os_str(),
+        OsStr::new("--emit-components"),
+        OsStr::new("--out"),
+        out.as_os_str(),
+    ];
+    if genotypes.extension() == Some(OsStr::new("pgen")) {
+        args.extend(["--build", "38"].map(OsStr::new));
+    }
+    let output = run(SCORE_BIN, dir, &args);
     assert_success(&output);
     let scores = fs::read_to_string(with_suffix(&out, "sscore")).unwrap();
     (scores, String::from_utf8_lossy(&output.stderr).into_owned())
