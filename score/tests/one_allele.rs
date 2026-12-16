@@ -751,6 +751,7 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
         }
         assert_success(&output);
         // The second run takes the stored conversion.
+        fs::remove_file(with_suffix(&out, "sscore")).unwrap();
         for output in [&output, &command.output().unwrap()] {
             let said = String::from_utf8_lossy(&output.stderr);
             assert_eq!(said.contains("> Warning: 300 of 2707 record(s) of the input could not be read"), broken > 0, "{name}: {said}");
