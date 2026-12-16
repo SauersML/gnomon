@@ -5,7 +5,8 @@ use super::blocklanczos::{
 use super::io::plink_standardized_code_values;
 use super::packed::{covariance_product, gram_product, serves as packed_serves};
 use super::partitioned::{
-    add_mul_rows_in_chunks, gram_rows, gram_rows_in_chunks, mul_rows, self_adjoint_eigen_seq,
+    add_gram_lower, add_mul_rows_in_chunks, gram_rows, gram_rows_in_chunks, mul_rows,
+    self_adjoint_eigen_seq,
 };
 use super::progress::{
     FitProgressObserver, FitProgressStage, NoopFitProgress, StageProgressHandle,
@@ -13,21 +14,11 @@ use super::progress::{
 use super::variant_filter::{MatchKind, VariantKey};
 use core::cmp::{Ordering, min};
 use core::fmt;
-use core::marker::PhantomData;
-use dyn_stack::{MemBuffer, MemStack, StackReq};
-use faer::col::Col;
+use dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
-use faer::linalg::matmul::matmul;
-use faer::linalg::matmul::triangular as triangular_matmul;
 #[cfg(test)]
 use faer::linalg::solvers::{Llt as FaerLlt, Solve as FaerSolve};
 use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
-use faer::linalg::{temp_mat_scratch, temp_mat_uninit};
-use faer::mat::AsMatMut;
-use faer::matrix_free::LinOp;
-use faer::matrix_free::eigen::{
-    PartialEigenParams, partial_eigen_scratch, partial_self_adjoint_eigen,
-};
 use faer::prelude::ReborrowMut;
 use faer::{Accum, ColMut, Conj, Mat, MatMut, MatRef, Par, Side, unzip, zip};
 use rayon::prelude::*;
@@ -38,7 +29,6 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::error::Error;
 use std::ops::Range;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::simd::Simd;
 use std::simd::num::{SimdFloat, SimdUint};
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -53,7 +43,6 @@ pub const EIGENVALUE_EPSILON: f64 = 1.0e-9;
 /// matched 1,024's throughput while cutting the decode-buffer working set.
 pub const DEFAULT_BLOCK_WIDTH: usize = 512;
 const DENSE_EIGEN_FALLBACK_THRESHOLD: usize = 64;
-const MAX_PARTIAL_COMPONENTS: usize = 512;
 /// Samples above which the dense reference is never selected, whatever the work
 /// estimate says: past this its n³ eigendecomposition is minutes to hours and
 /// its n×n allocation is hundreds of megabytes duplicating data the streaming
@@ -1073,20 +1062,6 @@ fn compute_ld_bp_ranges(
 
     Ok((ranges.into_boxed_slice().into(), capacity.max(1)))
 }
-
-#[derive(Clone, Copy)]
-struct SendPtr(*mut f64);
-
-// SAFETY: `SendPtr` is only ever constructed from buffers that are owned by the
-// current thread and remain alive for the entire duration of the scoped thread
-// in which the pointer is sent. We only move the raw pointer between threads to
-// avoid borrow checker restrictions; the pointed-to memory is still uniquely
-// owned, and channel coordination guarantees that at most one thread accesses a
-// given buffer at a time.
-unsafe impl Send for SendPtr {}
-
-#[derive(Debug)]
-struct OperatorError;
 
 pub trait VariantBlockSource {
     type Error;
@@ -3074,17 +3049,6 @@ impl FitDiagnostics {
             restarts: 0,
         }
     }
-
-    /// The in-core partial solve over an already-formed Gram: still one genome
-    /// pass, but the eigenpairs themselves come from an iteration that can stop
-    /// short of the requested count.
-    fn dense_partial(converged: bool) -> Self {
-        Self {
-            solver: FitSolver::Dense,
-            converged,
-            ..Self::exact_dense()
-        }
-    }
 }
 
 /// Gate between a solve's termination record and a model built on it.
@@ -3313,7 +3277,7 @@ impl HwePcaModel {
                     )?;
 
                 // Decompose the dense covariance matrix
-                let eig_result = self_adjoint_eigen_seq(covariance.as_ref(), Side::Upper);
+                let eig_result = self_adjoint_eigen_seq(covariance.as_ref(), Side::Lower);
                 let decomposition = match eig_result {
                     Ok((eigenvalues, eigenvectors)) => {
                         let eigenvalues_diag = eigenvalues.as_ref();
@@ -3425,25 +3389,19 @@ impl HwePcaModel {
                     source,
                     block_capacity,
                     product_chunk,
-                    n_variants_hint,
                     observed_variants,
                     scaler.clone(),
                     ld_weights_arc.clone(),
-                    gram_progress_handle.clone(),
+                    gram_progress_handle,
                 );
 
                 // Run matrix-free eigensolver
                 let decomposition_result = compute_covariance_eigenpairs(
                     &operator,
                     par,
-                    CovarianceComputationMode::Partial,
                     target_components,
                     options.max_passes,
-                    gram_progress_handle.as_ref(),
                 );
-
-                // Extract source and scaler from operator (ownership handled)
-                operator.into_parts();
 
                 progress.on_stage_finish(FitProgressStage::GramMatrix);
 
@@ -3512,17 +3470,38 @@ impl HwePcaModel {
                 progress.on_stage_finish(FitProgressStage::Loadings);
                 (cross_products, restricted_gram)
             }
-            None => compute_loading_cross_products(
-                source,
-                &scaler,
-                variant_count,
-                block_capacity,
-                product_chunk,
-                decomposition.vectors.as_ref(),
-                ld_weights_arc.as_deref(),
-                progress,
-                par,
-            )?,
+            None => {
+                let width = decomposition.vectors.ncols();
+                progress.on_stage_start(FitProgressStage::Loadings, variant_count);
+                let operator = StandardizedCovarianceOp::new(
+                    source,
+                    block_capacity,
+                    product_chunk,
+                    variant_count,
+                    scaler.clone(),
+                    ld_weights_arc.clone(),
+                    Some(StageProgressHandle::new(
+                        Arc::clone(progress),
+                        FitProgressStage::Loadings,
+                    )),
+                );
+                let mut image = Mat::zeros(n_samples, width);
+                let mut cross_products = Mat::zeros(variant_count, width);
+                operator.apply_with_factor(
+                    image.as_mut(),
+                    Some(cross_products.as_mut()),
+                    decomposition.vectors.as_ref(),
+                    par,
+                )?;
+                progress.on_stage_finish(FitProgressStage::Loadings);
+                let mut restricted_gram = Mat::zeros(width, width);
+                gram_rows(
+                    restricted_gram.as_mut(),
+                    cross_products.as_ref(),
+                    cross_products.as_ref(),
+                );
+                (cross_products, restricted_gram)
+            }
         };
 
         // Total variance = trace(covariance) = ‖X‖²_F / (n−1), where X is the
@@ -3812,10 +3791,8 @@ where
     S::Error: Error + Send + Sync + 'static,
     P: FitProgressObserver + Send + Sync + 'static,
 {
-    apply_lock: Mutex<()>,
     source: Mutex<&'a mut S>,
     n_samples: usize,
-    n_variants_hint: usize,
     block_capacity: usize,
     /// Variants each product takes at a time; see [`product_chunk_width`].
     product_chunk: usize,
@@ -3824,8 +3801,6 @@ where
     observed_variants: usize,
     ld_weights: Option<Arc<[f64]>>,
     progress: Option<StageProgressHandle<P>>,
-    error: Mutex<Option<HwePcaError>>,
-    marker: PhantomData<P>,
 }
 
 impl<'a, S, P> StandardizedCovarianceOp<'a, S, P>
@@ -3838,7 +3813,6 @@ where
         source: &'a mut S,
         block_capacity: usize,
         product_chunk: usize,
-        n_variants_hint: usize,
         observed_variants: usize,
         scaler: HweScaler,
         ld_weights: Option<Arc<[f64]>>,
@@ -3847,10 +3821,8 @@ where
         let n_samples = source.n_samples();
         let scale = 1.0 / ((n_samples - 1) as f64);
         Self {
-            apply_lock: Mutex::new(()),
             source: Mutex::new(source),
             n_samples,
-            n_variants_hint,
             block_capacity,
             product_chunk,
             scale,
@@ -3858,121 +3830,11 @@ where
             observed_variants,
             ld_weights,
             progress,
-            error: Mutex::new(None),
-            marker: PhantomData,
         }
-    }
-
-    fn into_parts(self) -> (&'a mut S, HweScaler) {
-        let Self {
-            apply_lock: _,
-            source,
-            n_samples: _,
-            n_variants_hint: _,
-            block_capacity: _,
-            product_chunk: _,
-            scale: _,
-            scaler,
-            observed_variants: _,
-            ld_weights: _,
-            progress: _,
-            error: _,
-            marker: _,
-        } = self;
-        (
-            source
-                .into_inner()
-                .expect("covariance source mutex poisoned during teardown"),
-            scaler,
-        )
-    }
-
-    fn take_error(&self) -> Option<HwePcaError> {
-        self.error
-            .lock()
-            .expect("operator error mutex poisoned")
-            .take()
-    }
-
-    fn fail_invalid(&self, msg: &'static str) -> ! {
-        self.record_error(HwePcaError::InvalidInput(msg))
-    }
-
-    fn record_error(&self, err: HwePcaError) -> ! {
-        let mut slot = self.error.lock().expect("operator error mutex poisoned");
-        if slot.is_none() {
-            *slot = Some(err);
-        }
-        std::panic::panic_any(OperatorError);
     }
 
     fn n_samples(&self) -> usize {
         self.n_samples
-    }
-
-    fn standardize_block_in_place(
-        &self,
-        mut block: MatMut<'_, f64>,
-        variant_range: Range<usize>,
-        par: Par,
-    ) {
-        self.scaler
-            .standardize_block(block.as_mut(), variant_range.clone(), par);
-        if let Some(weights) = &self.ld_weights {
-            apply_ld_weights(block, variant_range, weights);
-        }
-    }
-}
-
-impl<'a, S, P> fmt::Debug for StandardizedCovarianceOp<'a, S, P>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StandardizedCovarianceOp")
-            .field("n_samples", &self.n_samples)
-            .field("n_variants_hint", &self.n_variants_hint)
-            .field("observed_variants", &self.observed_variants)
-            .field("block_capacity", &self.block_capacity)
-            .finish()
-    }
-}
-
-impl<'a, S, P> LinOp<f64> for StandardizedCovarianceOp<'a, S, P>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    fn apply_scratch(&self, rhs_ncols: usize, _: Par) -> StackReq {
-        let block_len = self.n_samples * self.block_capacity;
-        let block_req = StackReq::new::<f64>(block_len);
-        let proj_req = temp_mat_scratch::<f64>(self.block_capacity, rhs_ncols);
-        block_req.and(block_req).and(proj_req)
-    }
-
-    fn nrows(&self) -> usize {
-        self.n_samples
-    }
-
-    fn ncols(&self) -> usize {
-        self.n_samples
-    }
-
-    fn apply(&self, out: MatMut<'_, f64>, rhs: MatRef<'_, f64>, par: Par, stack: &mut MemStack) {
-        self.apply_with_factor(out, None, rhs, par, stack);
-    }
-
-    fn conj_apply(
-        &self,
-        out: MatMut<'_, f64>,
-        rhs: MatRef<'_, f64>,
-        par: Par,
-        stack: &mut MemStack,
-    ) {
-        self.apply(out, rhs, par, stack);
     }
 }
 
@@ -3995,14 +3857,7 @@ where
         mut factor: Option<MatMut<'_, f64>>,
         rhs: MatRef<'_, f64>,
         par: Par,
-        stack: &mut MemStack,
-    ) {
-        let apply_guard = self
-            .apply_lock
-            .lock()
-            .expect("covariance apply lock poisoned");
-        let _ = &apply_guard;
-
+    ) -> Result<(), HwePcaError> {
         debug_assert_eq!(out.nrows(), self.n_samples);
         debug_assert_eq!(rhs.nrows(), self.n_samples);
         debug_assert!(factor.as_ref().is_none_or(|factor| {
@@ -4010,251 +3865,185 @@ where
         }));
 
         out.fill(0.0);
-
         if rhs.ncols() == 0 {
-            return;
+            return Ok(());
         }
 
         // A source that hands out its 2-bit codes takes the whole product from
-        // them, at any width and with the factor image, on row leaves across
-        // every core; see `super::packed`. Every other source decodes f64
-        // tiles below.
+        // them; see `super::packed`. Every other source decodes f64 tiles.
         if self.try_apply_hardcall_packed(
             out.rb_mut(),
             factor.as_mut().map(|factor| factor.rb_mut()),
             rhs,
         ) {
-            return;
+            return Ok(());
         }
 
-        let block_len = self.n_samples * self.block_capacity;
-        let (buf0_uninit, stack) = stack.make_uninit::<f64>(block_len);
-        // SAFETY: `buf0_uninit` was allocated with capacity `block_len` and lives
-        // for the entire scope of `apply`. We immediately coerce it to
-        // `&mut [f64]` so it can be passed to `VariantBlockSource::next_block_into`,
-        // which writes the first `n_samples * filled` entries before we read
-        // them. Any remaining slots stay uninitialized but are never observed.
-        let buf0 = unsafe {
-            std::slice::from_raw_parts_mut(buf0_uninit.as_mut_ptr() as *mut f64, block_len)
-        };
-        let (buf1_uninit, stack) = stack.make_uninit::<f64>(block_len);
-        // SAFETY: Same reasoning as above for `buf0`; the buffer lives long
-        // enough and only the initialized prefix is observed.
-        let buf1 = unsafe {
-            std::slice::from_raw_parts_mut(buf1_uninit.as_mut_ptr() as *mut f64, block_len)
-        };
-        let mut buffer_slices = [buf0, buf1];
-        let [first_slice, second_slice] = &mut buffer_slices;
-        let buffer_ptrs = [
-            SendPtr(first_slice.as_mut_ptr()),
-            SendPtr(second_slice.as_mut_ptr()),
-        ];
-
-        let (mut proj_uninit, _) =
-            // SAFETY: `temp_mat_uninit` returns an uninitialized matrix view that
-            // must not be read before being written. We only use it as the
-            // destination of GEMM calls with `Accum::Replace`, which overwrite
-            // every element touched. The stack capacity was sized by
-            // `apply_scratch`, so the backing storage stays live for the entire
-            // duration of `apply`.
-            unsafe { temp_mat_uninit::<f64, _, _>(self.block_capacity, rhs.ncols(), stack) };
-        let mut proj_storage = proj_uninit.as_mat_mut();
-
-        enum PrefetchMessage {
-            Data {
-                id: usize,
-                filled: usize,
-                start: usize,
-                standardized: bool,
+        let mut guard = self
+            .source
+            .lock()
+            .expect("covariance source mutex poisoned");
+        let source: &mut S = &mut guard;
+        let mut projections = Mat::<f64>::zeros(self.block_capacity, rhs.ncols());
+        for_each_standardized_tile(
+            source,
+            &self.scaler,
+            self.ld_weights.as_deref(),
+            self.observed_variants,
+            self.block_capacity,
+            par,
+            |start, block| {
+                let filled = block.ncols();
+                let mut projection = projections.as_mut().subrows_mut(0, filled);
+                // Both products take the tile a chunk at a time: its width
+                // follows the memory budget and must not decide how any sum is
+                // grouped.
+                gram_rows_in_chunks(projection.as_mut(), block, rhs, self.product_chunk);
+                if let Some(factor) = factor.as_mut() {
+                    factor
+                        .rb_mut()
+                        .submatrix_mut(start, 0, filled, rhs.ncols())
+                        .copy_from(projection.as_ref());
+                }
+                add_mul_rows_in_chunks(
+                    out.rb_mut(),
+                    block,
+                    projection.as_ref(),
+                    self.scale,
+                    self.product_chunk,
+                    DEFAULT_BLOCK_WIDTH,
+                );
+                if let Some(progress) = self.progress.as_ref() {
+                    progress.advance(start + filled);
+                }
             },
-            End,
-            Error(HwePcaError),
-        }
+        )
+    }
+}
 
-        let buffer_count = buffer_ptrs.len();
-        let (filled_tx, filled_rx) = sync_channel::<PrefetchMessage>(buffer_count);
-        let (free_tx, free_rx) = sync_channel::<usize>(buffer_count);
-        for id in 0..buffer_count {
-            free_tx.send(id).expect("failed to seed prefetch buffers");
-        }
+/// One decoded tile on its way from the reading thread to the multiplying one.
+struct Tile {
+    storage: Vec<f64>,
+    start: usize,
+    filled: usize,
+    standardized: bool,
+}
 
-        let source_mutex = &self.source;
-        let n_samples = self.n_samples;
-        let block_capacity = self.block_capacity;
-        let observed_total = self.observed_variants;
-        let scale = self.scale;
-        let block_len = block_len;
-        let allele_frequencies = self.scaler.allele_frequencies();
-        let variant_scales = self.scaler.variant_scales();
-        let ld_weights = self.ld_weights.as_deref();
+/// Runs `consume(first_variant, tile)` over every standardized, LD-weighted
+/// tile of `source`, from its first variant on.
+///
+/// Two buffers alternate: a second thread decodes the next tile while the
+/// caller multiplies the current one. The stream must hold exactly
+/// `expected_variants`, the count the statistics were computed from.
+fn for_each_standardized_tile<S>(
+    source: &mut S,
+    scaler: &HweScaler,
+    ld_weights: Option<&[f64]>,
+    expected_variants: usize,
+    block_capacity: usize,
+    par: Par,
+    mut consume: impl FnMut(usize, MatRef<'_, f64>),
+) -> Result<(), HwePcaError>
+where
+    S: VariantBlockSource + Send,
+    S::Error: Error + Send + Sync + 'static,
+{
+    const BUFFERS: usize = 2;
+    let n_samples = source.n_samples();
+    let frequencies = scaler.allele_frequencies();
+    let scales = scaler.variant_scales();
+    let (tile_sender, tiles) = sync_channel::<Result<Tile, HwePcaError>>(BUFFERS);
+    let (free_sender, free) = sync_channel::<Vec<f64>>(BUFFERS);
+    for _ in 0..BUFFERS {
+        free_sender
+            .send(vec![0.0f64; n_samples * block_capacity])
+            .expect("the receiver is alive");
+    }
 
-        let processed = thread::scope(|scope| {
-            let buffer_ptrs_prefetch = buffer_ptrs;
-            let filled_sender = filled_tx;
-            let free_receiver = free_rx;
-            scope.spawn(move || {
-                if let Err(err) = {
-                    let mut guard = source_mutex
-                        .lock()
-                        .expect("covariance source mutex poisoned");
-                    let source: &mut S = &mut guard;
-                    source.reset().map_err(|e| HwePcaError::Source(Box::new(e)))
-                } {
-                    let _ = filled_sender.send(PrefetchMessage::Error(err));
+    thread::scope(|scope| {
+        scope.spawn(move || {
+            let mut start = 0usize;
+            let mut decode = |storage: &mut [f64]| -> Result<(usize, bool), S::Error> {
+                if start == 0 {
+                    source.reset()?;
+                }
+                let fused = source.next_standardized_block_into(
+                    block_capacity,
+                    storage,
+                    &frequencies[start..],
+                    &scales[start..],
+                    ld_weights.map(|weights| &weights[start..]),
+                )?;
+                let (filled, standardized) = match fused {
+                    Some(filled) => (filled, true),
+                    None => (source.next_block_into(block_capacity, storage)?, false),
+                };
+                start = (start + filled).min(expected_variants);
+                Ok((filled, standardized))
+            };
+            let mut sent = 0usize;
+            while let Ok(mut storage) = free.recv() {
+                let message = match decode(&mut storage) {
+                    // Dropping the sender is what ends the consumer's loop.
+                    Ok((0, _)) => return,
+                    Ok((filled, standardized)) => {
+                        let start = sent;
+                        sent += filled;
+                        Ok(Tile {
+                            storage,
+                            start,
+                            filled,
+                            standardized,
+                        })
+                    }
+                    Err(error) => Err(HwePcaError::Source(Box::new(error))),
+                };
+                let failed = message.is_err();
+                if tile_sender.send(message).is_err() || failed {
                     return;
                 }
-
-                let mut start = 0usize;
-                while let Ok(id) = free_receiver.recv() {
-                    // SAFETY: The raw pointer originated from a mutable slice
-                    // in `buffer_slices` and remains valid until the scoped
-                    // thread exits. Channel ownership ensures each `id`
-                    // corresponds to a single borrower, so the reconstructed
-                    // slice is never aliased. Only the prefix written by
-                    // `next_block_into` is observed after this call.
-                    let buffer_slice = unsafe {
-                        std::slice::from_raw_parts_mut(buffer_ptrs_prefetch[id].0, block_len)
-                    };
-                    let filled_res = {
-                        let mut guard = source_mutex
-                            .lock()
-                            .expect("covariance source mutex poisoned");
-                        let source: &mut S = &mut guard;
-                        match source.next_standardized_block_into(
-                            block_capacity,
-                            buffer_slice,
-                            &allele_frequencies[start..],
-                            &variant_scales[start..],
-                            ld_weights.map(|weights| &weights[start..]),
-                        ) {
-                            Ok(Some(filled)) => Ok((filled, true)),
-                            Ok(None) => source
-                                .next_block_into(block_capacity, buffer_slice)
-                                .map(|filled| (filled, false)),
-                            Err(error) => Err(error),
-                        }
-                    };
-
-                    match filled_res {
-                        Ok((filled, standardized)) => {
-                            if filled == 0 {
-                                let _ = filled_sender.send(PrefetchMessage::End);
-                                break;
-                            }
-
-                            let _ = filled_sender.send(PrefetchMessage::Data {
-                                id,
-                                filled,
-                                start,
-                                standardized,
-                            });
-                            start += filled;
-                        }
-                        Err(err) => {
-                            let _ = filled_sender
-                                .send(PrefetchMessage::Error(HwePcaError::Source(Box::new(err))));
-                            break;
-                        }
-                    }
-                }
-            });
-
-            let free_sender = free_tx;
-            let mut processed = 0usize;
-            let buffer_ptrs_compute = buffer_ptrs;
-            while let Ok(message) = filled_rx.recv() {
-                match message {
-                    PrefetchMessage::Data {
-                        id,
-                        filled,
-                        start,
-                        standardized,
-                    } => {
-                        if start != processed {
-                            self.fail_invalid("prefetch produced out-of-order variant ranges");
-                        }
-                        if start + filled > observed_total {
-                            self.fail_invalid(
-                                "VariantBlockSource returned more variants than observed",
-                            );
-                        }
-
-                        // SAFETY: `buffer_ptrs_compute[id]` points to the same
-                        // uniquely-owned buffer handed to the prefetch thread.
-                        // Scoped threads guarantee the memory outlives this use,
-                        // channel coordination prevents concurrent access, and we
-                        // restrict all reads to the portion initialized by the
-                        // source.
-                        let block_slice = unsafe {
-                            std::slice::from_raw_parts_mut(buffer_ptrs_compute[id].0, block_len)
-                        };
-                        let mut block = MatMut::from_column_major_slice_mut(
-                            &mut block_slice[..n_samples * filled],
-                            n_samples,
-                            filled,
-                        );
-                        let variant_range = start..start + filled;
-                        if !standardized {
-                            self.standardize_block_in_place(
-                                block.rb_mut(),
-                                variant_range.clone(),
-                                par,
-                            );
-                        }
-
-                        let mut proj_block = proj_storage.rb_mut().subrows_mut(0, filled);
-
-                        // Both products take the tile a chunk at a time: the
-                        // tile's width follows the memory budget, and it must
-                        // not decide how any sum is grouped.
-                        gram_rows_in_chunks(
-                            proj_block.as_mut(),
-                            block.as_ref(),
-                            rhs,
-                            self.product_chunk,
-                        );
-
-                        if let Some(factor) = factor.as_mut() {
-                            factor
-                                .rb_mut()
-                                .submatrix_mut(start, 0, filled, rhs.ncols())
-                                .copy_from(proj_block.as_ref());
-                        }
-
-                        add_mul_rows_in_chunks(
-                            out.rb_mut(),
-                            block.as_ref(),
-                            proj_block.as_ref(),
-                            scale,
-                            self.product_chunk,
-                            DEFAULT_BLOCK_WIDTH,
-                        );
-
-                        processed = start + filled;
-                        if let Some(progress) = self.progress.as_ref() {
-                            progress.advance(processed);
-                        }
-
-                        if free_sender.send(id).is_err() {
-                            break;
-                        }
-                    }
-                    PrefetchMessage::End => {
-                        break;
-                    }
-                    PrefetchMessage::Error(err) => {
-                        self.record_error(err);
-                    }
-                }
             }
-
-            processed
         });
 
-        if processed != self.observed_variants {
-            self.fail_invalid("VariantBlockSource terminated early during covariance accumulation");
+        // Owned here, so that returning early hangs up on the reading thread.
+        let (tiles, free_sender) = (tiles, free_sender);
+        let mut processed = 0usize;
+        for tile in tiles.iter() {
+            let Tile {
+                mut storage,
+                start,
+                filled,
+                standardized,
+            } = tile?;
+            let end = start + filled;
+            if end > expected_variants {
+                return Err(HwePcaError::InvalidInput(
+                    "VariantBlockSource returned more variants than observed",
+                ));
+            }
+            let mut block = MatMut::from_column_major_slice_mut(
+                &mut storage[..n_samples * filled],
+                n_samples,
+                filled,
+            );
+            if !standardized {
+                scaler.standardize_block(block.rb_mut(), start..end, par);
+                if let Some(weights) = ld_weights {
+                    apply_ld_weights(block.rb_mut(), start..end, weights);
+                }
+            }
+            consume(start, block.as_ref());
+            processed = end;
+            // The reading thread is gone once the stream has ended.
+            let _ = free_sender.send(storage);
         }
-    }
+        if processed != expected_variants {
+            return Err(HwePcaError::InvalidInput(
+                "VariantBlockSource terminated early",
+            ));
+        }
+        Ok(())
+    })
 }
 
 struct Eigenpairs {
@@ -4267,40 +4056,6 @@ struct Eigenpairs {
     /// `Xᵀ·vectors`, when the block solver assembled it from its own passes.
     /// `None` sends the fit through the loadings pass instead.
     factor_products: Option<Mat<f64>>,
-}
-
-#[derive(Debug)]
-struct DenseSymmetricOp<'a> {
-    matrix: MatRef<'a, f64>,
-}
-
-impl<'a> LinOp<f64> for DenseSymmetricOp<'a> {
-    fn apply_scratch(&self, rhs_ncols: usize, par: Par) -> StackReq {
-        let _ = (rhs_ncols, par);
-        StackReq::empty()
-    }
-
-    fn nrows(&self) -> usize {
-        self.matrix.nrows()
-    }
-
-    fn ncols(&self) -> usize {
-        self.matrix.ncols()
-    }
-
-    fn apply(&self, mut out: MatMut<'_, f64>, rhs: MatRef<'_, f64>, _: Par, _: &mut MemStack) {
-        mul_rows(out.rb_mut(), Accum::Replace, self.matrix, rhs, 1.0);
-    }
-
-    fn conj_apply(
-        &self,
-        out: MatMut<'_, f64>,
-        rhs: MatRef<'_, f64>,
-        par: Par,
-        stack: &mut MemStack,
-    ) {
-        self.apply(out, rhs, par, stack);
-    }
 }
 
 /// Bytes one chunk of variants may occupy across the streaming operator's two
@@ -4372,11 +4127,6 @@ fn adaptive_block_capacity(n_samples: usize, n_variants_hint: usize) -> usize {
 }
 
 /// Adapts the streaming covariance operator to the block-Krylov solver.
-///
-/// `LinOp::apply` cannot return a `Result` (faer's signature has no room for
-/// one), so the streaming operator signals failure by panicking with
-/// [`OperatorError`] and stashing the real error. This adapter is where that
-/// convention is converted back into a `Result` for the solver.
 struct StreamingBlockOperator<'a, 'b, S, P>
 where
     S: VariantBlockSource + Send,
@@ -4415,37 +4165,15 @@ where
         if let Some(progress) = self.inner.progress.as_ref() {
             progress.begin_pass(pass, self.max_passes);
         }
-        let scratch = self.inner.apply_scratch(q.ncols(), self.par);
-        let mut mem = MemBuffer::new(scratch);
-
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let stack = MemStack::new(&mut mem);
-            self.inner.apply_with_factor(out, factor, q, self.par, stack);
-        }));
-
-        match result {
-            Ok(()) => Ok(()),
-            Err(payload) => {
-                if payload.downcast_ref::<OperatorError>().is_some() {
-                    return Err(self.inner.take_error().unwrap_or_else(|| {
-                        HwePcaError::Eigen(
-                            "covariance operator aborted with an internal error".into(),
-                        )
-                    }));
-                }
-                std::panic::resume_unwind(payload);
-            }
-        }
+        self.inner.apply_with_factor(out, factor, q, self.par)
     }
 }
 
 fn compute_covariance_eigenpairs<S, P>(
     operator: &StandardizedCovarianceOp<'_, S, P>,
     par: Par,
-    mode: CovarianceComputationMode,
     top_k: usize,
     max_passes: Option<usize>,
-    progress: Option<&StageProgressHandle<P>>,
 ) -> Result<Eigenpairs, HwePcaError>
 where
     S: VariantBlockSource + Send,
@@ -4482,15 +4210,6 @@ where
         });
     }
 
-    if matches!(mode, CovarianceComputationMode::Dense) {
-        return compute_covariance_eigenpairs_dense(operator, par, desired, progress);
-    }
-
-    let upper_target = max_rank.min(MAX_PARTIAL_COMPONENTS.max(desired));
-    if upper_target == 0 {
-        return compute_covariance_eigenpairs_dense(operator, par, desired, progress);
-    }
-
     // Block Krylov: one genome pass advances every requested component at once.
     //
     // The operator already applies `C` to an entire block of sample-space
@@ -4498,7 +4217,7 @@ where
     // Krylov space by one column per pass — which is what a vector-at-a-time
     // Arnoldi does — spends the expensive resource (a genome traversal) to buy
     // the cheap one (a matrix-vector product). See `super::blocklanczos`.
-    let requested = desired.min(upper_target).max(1);
+    let requested = desired;
 
     // More samples than variants: solve on the variant side, whose Krylov basis
     // is `p × b` a pass where the sample side's is `n × b`. At 500,000 samples
@@ -4795,418 +4514,6 @@ where
     })
 }
 
-fn compute_covariance_eigenpairs_dense<S, P>(
-    operator: &StandardizedCovarianceOp<'_, S, P>,
-    par: Par,
-    top_k: usize,
-    progress: Option<&StageProgressHandle<P>>,
-) -> Result<Eigenpairs, HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    let mut covariance = accumulate_covariance_matrix(operator, par, progress)?;
-    let n = covariance.nrows();
-
-    if n == 0 || top_k == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics: None,
-            factor_products: None,
-        });
-    }
-
-    if n <= DENSE_EIGEN_FALLBACK_THRESHOLD || top_k + 8 >= n {
-        let (values, vectors) =
-            self_adjoint_eigen_seq(covariance.as_ref(), Side::Lower).map_err(|err| {
-                HwePcaError::Eigen(format!("dense eigendecomposition failed: {err:?}"))
-            })?;
-
-        let diag = values.as_ref();
-        let basis = vectors.as_ref();
-
-        let positive = (0..n).filter(|&i| diag[i] > EIGENVALUE_EPSILON).count();
-
-        let keep = positive.min(top_k);
-        if keep == 0 {
-            return Ok(Eigenpairs {
-                values: Vec::new(),
-                vectors: Mat::zeros(n, 0),
-                diagnostics: Some(FitDiagnostics::exact_dense()),
-                factor_products: None,
-            });
-        }
-
-        let mut ordering = Vec::with_capacity(n);
-        for idx in 0..n {
-            ordering.push((idx, diag[idx]));
-        }
-
-        let mid = select_top_k_desc(&mut ordering, keep);
-
-        let mut values = Vec::with_capacity(mid);
-        let mut vectors = Mat::zeros(n, mid);
-        for (out_idx, (src_idx, value)) in ordering[..mid].iter().copied().enumerate() {
-            values.push(value);
-            for row in 0..n {
-                vectors[(row, out_idx)] = basis[(row, src_idx)];
-            }
-        }
-
-        return Ok(Eigenpairs {
-            values,
-            vectors,
-            diagnostics: Some(FitDiagnostics::exact_dense()),
-            factor_products: None,
-        });
-    }
-
-    mirror_lower_to_upper(&mut covariance);
-
-    let gram = covariance.as_ref();
-    let upper_target = n.min(MAX_PARTIAL_COMPONENTS.max(top_k));
-    let mut target = top_k.min(upper_target).max(1);
-
-    let v0 = krylov_seed_vector(n);
-    let op = DenseSymmetricOp { matrix: gram };
-
-    loop {
-        let params = partial_solver_params(n, target);
-        let mut eigvecs = Mat::zeros(n, target);
-        let mut eigvals = vec![0.0f64; target];
-        let scratch = partial_eigen_scratch(&op, params.max_dim, Par::Seq, params);
-        let mut mem = MemBuffer::new(scratch);
-        let info = {
-            let stack = MemStack::new(&mut mem);
-            partial_self_adjoint_eigen(
-                eigvecs.as_mut(),
-                &mut eigvals,
-                &op,
-                v0.as_ref(),
-                f64::EPSILON * 128.0,
-                Par::Seq,
-                stack,
-                params,
-            )
-        };
-
-        let n_converged = info.n_converged_eigen.min(target);
-
-        let positive = (0..n_converged)
-            .filter(|&i| eigvals[i] > EIGENVALUE_EPSILON)
-            .count();
-
-        if positive == 0 {
-            return Ok(Eigenpairs {
-                values: Vec::new(),
-                vectors: Mat::zeros(n, 0),
-                diagnostics: Some(FitDiagnostics::dense_partial(false)),
-                factor_products: None,
-            });
-        }
-
-        let keep = positive.min(top_k);
-        let mut ordering = Vec::with_capacity(n_converged);
-        for idx in 0..n_converged {
-            ordering.push((idx, eigvals[idx]));
-        }
-
-        let mid = select_top_k_desc(&mut ordering, keep);
-
-        let mut values = Vec::with_capacity(mid);
-        let mut vectors = Mat::zeros(n, mid);
-        for (out_idx, (src_idx, value)) in ordering[..mid].iter().copied().enumerate() {
-            values.push(value);
-            for row in 0..n {
-                vectors[(row, out_idx)] = eigvecs[(row, src_idx)];
-            }
-        }
-
-        // Retrying with a wider target is what the loop is for; giving up
-        // because the ceiling was reached is a fit that returned fewer
-        // components than were asked for, and the model must say so.
-        let diagnostics = Some(FitDiagnostics::dense_partial(keep >= top_k));
-
-        if keep >= top_k || target >= upper_target {
-            return Ok(Eigenpairs {
-                values,
-                vectors,
-                diagnostics,
-                factor_products: None,
-            });
-        }
-
-        let next_target = (target * 2).min(upper_target);
-        if next_target == target {
-            return Ok(Eigenpairs {
-                values,
-                vectors,
-                diagnostics,
-                factor_products: None,
-            });
-        }
-
-        target = next_target;
-    }
-}
-
-fn accumulate_covariance_matrix<S, P>(
-    operator: &StandardizedCovarianceOp<'_, S, P>,
-    par: Par,
-    progress: Option<&StageProgressHandle<P>>,
-) -> Result<Mat<f64>, HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    let apply_guard = operator
-        .apply_lock
-        .lock()
-        .expect("covariance apply lock poisoned");
-    let _ = &apply_guard;
-
-    let n_samples = operator.n_samples;
-    let cross_products = Mat::zeros(n_samples, n_samples);
-
-    if n_samples == 0 {
-        return Ok(Mat::zeros(n_samples, n_samples));
-    }
-
-    let block_capacity = operator.block_capacity;
-    let block_len = n_samples * block_capacity;
-    let buffer_req = StackReq::new::<f64>(block_len).and(StackReq::new::<f64>(block_len));
-    let mut mem = MemBuffer::new(buffer_req);
-    let stack = MemStack::new(&mut mem);
-    let (buf0_uninit, stack) = stack.make_uninit::<f64>(block_len);
-    let buf0 =
-        // SAFETY: `buf0_uninit` owns `block_len` contiguous `f64`s that live for
-        // the duration of this function. We immediately coerce it to
-        // `&mut [f64]` so `VariantBlockSource::next_block_into` can stream data
-        // into the prefix `n_samples * filled`. That prefix is fully written
-        // before being read; any trailing capacity remains untouched.
-        unsafe { std::slice::from_raw_parts_mut(buf0_uninit.as_mut_ptr() as *mut f64, block_len) };
-    let (buf1_uninit, _) = stack.make_uninit::<f64>(block_len);
-    let buf1 =
-        // SAFETY: Mirroring the reasoning for `buf0`, the allocation stays alive
-        // for the entire call and only the written prefix is ever read.
-        unsafe { std::slice::from_raw_parts_mut(buf1_uninit.as_mut_ptr() as *mut f64, block_len) };
-    let mut buffer_slices = [buf0, buf1];
-    let [first_slice, second_slice] = &mut buffer_slices;
-    let buffer_ptrs = [
-        SendPtr(first_slice.as_mut_ptr()),
-        SendPtr(second_slice.as_mut_ptr()),
-    ];
-
-    enum PrefetchMessage {
-        Data {
-            id: usize,
-            filled: usize,
-            start: usize,
-        },
-        End,
-        Error(HwePcaError),
-    }
-
-    let buffer_count = buffer_ptrs.len();
-    let (filled_tx, filled_rx) = sync_channel::<PrefetchMessage>(buffer_count);
-    let (free_tx, free_rx) = sync_channel::<usize>(buffer_count);
-    for id in 0..buffer_count {
-        free_tx.send(id).expect("failed to seed covariance buffers");
-    }
-
-    let source_mutex = &operator.source;
-    let n_variants_hint = operator.n_variants_hint;
-    let observed_total = operator.observed_variants;
-    let block_capacity = operator.block_capacity;
-    let block_len = block_len;
-    let progress_handle = progress;
-
-    let result = thread::scope(|scope| {
-        let buffer_ptrs_prefetch = buffer_ptrs;
-        let filled_sender = filled_tx;
-        let free_receiver = free_rx;
-        let progress_handle = progress_handle;
-        scope.spawn(move || {
-            if let Err(err) = {
-                let mut guard = source_mutex
-                    .lock()
-                    .expect("covariance source mutex poisoned");
-                let source: &mut S = &mut guard;
-                source.reset().map_err(|e| HwePcaError::Source(Box::new(e)))
-            } {
-                let _ = filled_sender.send(PrefetchMessage::Error(err));
-                return;
-            }
-
-            let mut start = 0usize;
-            let mut used_source_progress = false;
-            while let Ok(id) = free_receiver.recv() {
-                // SAFETY: The pointer was derived from a uniquely-owned slice
-                // stored in `buffer_slices` and the scoped threads ensure the
-                // backing storage outlives this reconstruction. Channel
-                // ownership gives each `id` a single borrower, and we only
-                // consume the prefix populated by `next_block_into`.
-                let buffer_slice = unsafe {
-                    std::slice::from_raw_parts_mut(buffer_ptrs_prefetch[id].0, block_len)
-                };
-                let (filled_res, progress_bytes, progress_variants) = {
-                    let mut guard = source_mutex
-                        .lock()
-                        .expect("covariance source mutex poisoned");
-                    let source: &mut S = &mut guard;
-                    let filled = source.next_block_into(block_capacity, buffer_slice);
-                    let bytes = source.progress_bytes();
-                    let variants = source.progress_variants();
-                    (filled, bytes, variants)
-                };
-
-                match filled_res {
-                    Ok(filled) => {
-                        if filled == 0 {
-                            if let Some(handle) = progress_handle {
-                                if let Some((_, Some(total))) = progress_variants {
-                                    handle.set_total(total);
-                                } else if !used_source_progress {
-                                    handle.set_total(start);
-                                }
-                            }
-                            let _ = filled_sender.send(PrefetchMessage::End);
-                            break;
-                        }
-
-                        if let Some(handle) = progress_handle {
-                            if let Some((bytes_read, total_bytes)) = progress_bytes {
-                                used_source_progress = true;
-                                handle.advance_bytes(bytes_read, total_bytes);
-                            } else if let Some((work_done, total_work)) = progress_variants {
-                                used_source_progress = true;
-                                if let Some(total) = total_work {
-                                    handle.set_total(total);
-                                } else if n_variants_hint > 0 {
-                                    handle.estimate(n_variants_hint);
-                                }
-                                handle.advance(work_done);
-                            } else {
-                                handle.advance(start + filled);
-                            }
-                        }
-
-                        let _ = filled_sender.send(PrefetchMessage::Data { id, filled, start });
-                        start += filled;
-                    }
-                    Err(err) => {
-                        let _ = filled_sender
-                            .send(PrefetchMessage::Error(HwePcaError::Source(Box::new(err))));
-                        break;
-                    }
-                }
-            }
-        });
-
-        let free_sender = free_tx;
-        let mut processed = 0usize;
-        let buffer_ptrs_compute = buffer_ptrs;
-        let mut cross_products = cross_products;
-        while let Ok(message) = filled_rx.recv() {
-            match message {
-                PrefetchMessage::Data { id, filled, start } => {
-                    if start != processed {
-                        return Err(HwePcaError::InvalidInput(
-                            "prefetch produced out-of-order variant ranges",
-                        ));
-                    }
-                    if start + filled > observed_total {
-                        return Err(HwePcaError::InvalidInput(
-                            "VariantBlockSource returned more variants than observed",
-                        ));
-                    }
-
-                    // SAFETY: Each `id` corresponds to a single buffer whose
-                    // ownership is passed through the channel. The pointer
-                    // remains valid and uniquely borrowed until we send `id`
-                    // back on the free list, and all reads stay within the
-                    // initialized prefix.
-                    let block_slice = unsafe {
-                        std::slice::from_raw_parts_mut(buffer_ptrs_compute[id].0, block_len)
-                    };
-                    let mut block = MatMut::from_column_major_slice_mut(
-                        &mut block_slice[..n_samples * filled],
-                        n_samples,
-                        filled,
-                    );
-                    let variant_range = start..start + filled;
-                    operator.standardize_block_in_place(block.rb_mut(), variant_range.clone(), par);
-
-                    let block_ref = block.as_ref();
-
-                    triangular_matmul::matmul(
-                        cross_products.as_mut(),
-                        triangular_matmul::BlockStructure::TriangularLower,
-                        Accum::Add,
-                        block_ref,
-                        triangular_matmul::BlockStructure::Rectangular,
-                        block_ref.transpose(),
-                        triangular_matmul::BlockStructure::Rectangular,
-                        1.0,
-                        Par::Seq,
-                    );
-
-                    processed = start + filled;
-
-                    if free_sender.send(id).is_err() {
-                        break;
-                    }
-                }
-                PrefetchMessage::End => {
-                    break;
-                }
-                PrefetchMessage::Error(err) => {
-                    return Err(err);
-                }
-            }
-        }
-
-        if processed == 0 {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource yielded no variants",
-            ));
-        }
-
-        if processed != observed_total {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource terminated early during covariance accumulation",
-            ));
-        }
-
-        Ok(cross_products)
-    });
-
-    let mut covariance = result?;
-    let scale = operator.scale;
-    for col in 0..n_samples {
-        for row in col..n_samples {
-            covariance[(row, col)] *= scale;
-        }
-    }
-    mirror_lower_to_upper(&mut covariance);
-
-    Ok(covariance)
-}
-
-fn mirror_lower_to_upper(matrix: &mut Mat<f64>) {
-    debug_assert_eq!(matrix.nrows(), matrix.ncols());
-    let n = matrix.nrows();
-    for col in 0..n {
-        for row in 0..col {
-            let value = matrix[(col, row)];
-            matrix[(row, col)] = value;
-        }
-    }
-}
-
 impl<'a, S, P> StandardizedCovarianceOp<'a, S, P>
 where
     S: VariantBlockSource + Send,
@@ -5345,72 +4652,6 @@ where
                 .collect(),
         )
     }
-}
-
-/// Deterministic starting vector for the Krylov eigensolvers.
-///
-/// The all-ones vector is **not** a usable seed here. Every variant column is
-/// centered on its own observed mean (`allele_freq = mean(non-missing)/2`, with
-/// missing calls landing on zero after centering), so each standardized column
-/// sums to zero: `Xᵀ1 = 0`, and therefore `C·1 = X(Xᵀ1)/(n-1) = 0` exactly. The
-/// all-ones vector is precisely the sample covariance's null direction, so in
-/// exact arithmetic the Krylov sequence `1, C1, C²1, …` is identically zero and
-/// carries no information about the leading eigenspace at all. Seeding with it
-/// only ever worked because rounding leaves ~ε of noise for the first operator
-/// application to amplify into a generic direction — a property of the floating
-/// point error, not of the algorithm.
-///
-/// Instead: a fixed-stream pseudo-random vector with its mean removed, so the
-/// known null direction is excluded by construction and the first application
-/// does real work. The stream is an inline SplitMix64 rather than `rand`, so a
-/// fit stays bit-for-bit reproducible across runs, machines and dependency
-/// bumps — reproducibility is why this is not simply seeded from entropy.
-fn krylov_seed_vector(n: usize) -> Col<f64> {
-    let mut state: u64 = 0x243F_6A88_85A3_08D3; // fixed seed: reproducible fits
-    let mut values = Vec::with_capacity(n);
-    for _ in 0..n {
-        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^= z >> 31;
-        // Top 53 bits -> [0, 1) exactly representable, then shifted to [-1, 1).
-        let unit = (z >> 11) as f64 / (1u64 << 53) as f64;
-        values.push(unit.mul_add(2.0, -1.0));
-    }
-
-    if n > 0 {
-        let mean = values.iter().sum::<f64>() / n as f64;
-        for value in values.iter_mut() {
-            *value -= mean;
-        }
-    }
-
-    let norm_sq: f64 = values.iter().map(|v| v * v).sum();
-    if norm_sq > 0.0 {
-        let inv = norm_sq.sqrt().recip();
-        for value in values.iter_mut() {
-            *value *= inv;
-        }
-    } else if let Some(first) = values.first_mut() {
-        // n == 1: mean removal zeroes the only entry. Any unit vector will do,
-        // and this case never reaches a partial solve (max_rank is 0).
-        *first = 1.0;
-    }
-
-    Col::from_fn(n, |idx| values[idx])
-}
-
-fn partial_solver_params(n: usize, target: usize) -> PartialEigenParams {
-    let mut params = PartialEigenParams::default();
-    let max_available = n.saturating_sub(1);
-    params.min_dim = target.max(64).min(max_available); // let Faer clamp internally
-    params.max_dim = (2 * target).max(128).min(max_available);
-    if params.max_dim < params.min_dim {
-        params.max_dim = params.min_dim;
-    }
-    params.max_restarts = 2048;
-    params
 }
 
 fn compute_variant_statistics<S, P>(
@@ -5667,15 +4908,7 @@ where
             apply_ld_weights(block.rb_mut(), variant_range.clone(), weights);
         }
 
-        // Step 5: Accumulate covariance using optimized GEMM
-        // Cov += Block × Block^T
-        mul_rows(
-            covariance.as_mut(),
-            Accum::Add,
-            block.as_ref(),
-            block.as_ref().transpose(),
-            1.0,
-        );
+        add_gram_lower(covariance.as_mut(), block.as_ref());
 
         processed += filled;
 
@@ -6547,6 +5780,20 @@ fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
     (numerator / denominator).max(0.0).min(1.0)
 }
 
+/// The multiplier of a marker whose window's system gives it `solution`.
+///
+/// The solution is the marker's share of the window's independent signal, and
+/// it turns negative when the neighbours already cover the marker more than
+/// once: r² = 0.3 with each of five mutually independent markers gives the
+/// tagged one −0.90. Such a marker adds nothing, so it takes the floor, not the
+/// weight 1 of a marker in linkage equilibrium with everything around it.
+fn ld_weight_from_solution(solution: f64) -> f64 {
+    if !solution.is_finite() {
+        return 1.0;
+    }
+    solution.max(0.0).sqrt().max(MIN_LD_WEIGHT)
+}
+
 /// Solves the ridge-regularized LD system of one window and writes the weight
 /// of every centre that shares it: `weights[t]` is the centre at row
 /// `first_center + t`.
@@ -6621,11 +5868,7 @@ fn solve_ld_system(
                 *weight = 1.0;
                 continue;
             }
-            let mut weight_sq = solution[(center, 0)];
-            if !weight_sq.is_finite() || weight_sq <= 0.0 {
-                weight_sq = 1.0;
-            }
-            *weight = weight_sq.sqrt().max(MIN_LD_WEIGHT);
+            *weight = ld_weight_from_solution(solution[(center, 0)]);
         }
         return Ok(());
     }
@@ -7167,258 +6410,6 @@ fn weighted_standardized_frobenius_sq(
         total = next;
     }
     total
-}
-
-/// Streams the genotypes once to form `B = Xᵀ·U` and, from the same blocks,
-/// `BᵀB`.
-///
-/// `B` is not yet the variant loadings: dividing its columns by σ is deferred
-/// until after the Rayleigh-Ritz rotation, because the σ that makes the division
-/// exact — the one for which `‖B_i‖ = σ_i` — is the one the rotation produces,
-/// not the one the eigensolver arrived with. Scaling here and correcting later
-/// is what forced the model to carry two different sets of singular values.
-///
-/// `BᵀB` accumulates block by block out of the chunk already computed for the
-/// loadings, so the restricted covariance costs one `k`-wide GEMM per block and
-/// not one additional read of the genome.
-fn compute_loading_cross_products<S, P>(
-    source: &mut S,
-    scaler: &HweScaler,
-    expected_variants: usize,
-    block_capacity: usize,
-    product_chunk: usize,
-    sample_basis: MatRef<'_, f64>,
-    ld_weights: Option<&[f64]>,
-    progress: &Arc<P>,
-    par: Par,
-) -> Result<(Mat<f64>, Mat<f64>), HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    let n_samples = source.n_samples();
-    let n_components = sample_basis.ncols();
-    let loadings = Mat::zeros(expected_variants, n_components);
-    let mut chunk_storage = vec![0.0f64; block_capacity * n_components];
-
-    progress.on_stage_start(FitProgressStage::Loadings, expected_variants);
-
-    let block_len = n_samples * block_capacity;
-    let buffer_req = StackReq::new::<f64>(block_len).and(StackReq::new::<f64>(block_len));
-    let mut mem = MemBuffer::new(buffer_req);
-    let stack = MemStack::new(&mut mem);
-    let (buf0_uninit, stack) = stack.make_uninit::<f64>(block_len);
-    let buf0 =
-        // SAFETY: `buf0_uninit` was allocated with exactly `block_len` elements
-        // and lives until the end of this function. We convert it to `&mut [f64]`
-        // solely to let `VariantBlockSource::next_block_into` fill the
-        // `n_samples * filled` prefix before it is observed.
-        unsafe { std::slice::from_raw_parts_mut(buf0_uninit.as_mut_ptr() as *mut f64, block_len) };
-    let (buf1_uninit, _) = stack.make_uninit::<f64>(block_len);
-    let buf1 =
-        // SAFETY: Identical justification as for `buf0`; only the filled prefix
-        // is ever accessed after writing.
-        unsafe { std::slice::from_raw_parts_mut(buf1_uninit.as_mut_ptr() as *mut f64, block_len) };
-    let mut buffer_slices = [buf0, buf1];
-    let [first_slice, second_slice] = &mut buffer_slices;
-    let buffer_ptrs = [
-        SendPtr(first_slice.as_mut_ptr()),
-        SendPtr(second_slice.as_mut_ptr()),
-    ];
-
-    enum PrefetchMessage {
-        Data {
-            id: usize,
-            filled: usize,
-            start: usize,
-            standardized: bool,
-        },
-        End,
-        Error(HwePcaError),
-    }
-
-    let buffer_count = buffer_ptrs.len();
-    let (filled_tx, filled_rx) = sync_channel::<PrefetchMessage>(buffer_count);
-    let (free_tx, free_rx) = sync_channel::<usize>(buffer_count);
-    for id in 0..buffer_count {
-        free_tx.send(id).expect("failed to seed loading buffers");
-    }
-
-    let block_capacity = block_capacity;
-    let block_len = block_len;
-    let expected_variants = expected_variants;
-    let allele_frequencies = scaler.allele_frequencies();
-    let variant_scales = scaler.variant_scales();
-
-    thread::scope(|scope| {
-        let buffer_ptrs_prefetch = buffer_ptrs;
-        let filled_sender = filled_tx;
-        let free_receiver = free_rx;
-        scope.spawn(move || {
-            if let Err(err) = source.reset().map_err(|e| HwePcaError::Source(Box::new(e))) {
-                let _ = filled_sender.send(PrefetchMessage::Error(err));
-                return;
-            }
-
-            let mut start = 0usize;
-            while let Ok(id) = free_receiver.recv() {
-                // SAFETY: Each pointer came from a mutable slice backed by the
-                // stack allocation above and remains valid throughout the
-                // scoped thread. Distinct `id`s ensure no concurrent aliasing,
-                // and we only consume the portion that `next_block_into`
-                // initialized.
-                let buffer_slice = unsafe {
-                    std::slice::from_raw_parts_mut(buffer_ptrs_prefetch[id].0, block_len)
-                };
-                let (filled, standardized) = match source.next_standardized_block_into(
-                    block_capacity,
-                    buffer_slice,
-                    &allele_frequencies[start..],
-                    &variant_scales[start..],
-                    ld_weights.map(|weights| &weights[start..]),
-                ) {
-                    Ok(Some(filled)) => (filled, true),
-                    Ok(None) => match source.next_block_into(block_capacity, buffer_slice) {
-                        Ok(filled) => (filled, false),
-                        Err(err) => {
-                            let _ = filled_sender
-                                .send(PrefetchMessage::Error(HwePcaError::Source(Box::new(err))));
-                            break;
-                        }
-                    },
-                    Err(err) => {
-                        let _ = filled_sender
-                            .send(PrefetchMessage::Error(HwePcaError::Source(Box::new(err))));
-                        break;
-                    }
-                };
-
-                if filled == 0 {
-                    let _ = filled_sender.send(PrefetchMessage::End);
-                    break;
-                }
-
-                if filled_sender
-                    .send(PrefetchMessage::Data {
-                        id,
-                        filled,
-                        start,
-                        standardized,
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-                start += filled;
-            }
-        });
-
-        let free_sender = free_tx;
-        let mut processed = 0usize;
-        let buffer_ptrs_compute = buffer_ptrs;
-        let mut loadings = loadings;
-        // Accumulates BᵀB = (n−1)·Uᵀ·C·U, the covariance restricted to the
-        // subspace the eigensolver returned.
-        let mut restricted_gram = Mat::zeros(n_components, n_components);
-        while let Ok(message) = filled_rx.recv() {
-            match message {
-                PrefetchMessage::Data {
-                    id,
-                    filled,
-                    start,
-                    standardized,
-                } => {
-                    if start != processed {
-                        return Err(HwePcaError::InvalidInput(
-                            "prefetch produced out-of-order variant ranges",
-                        ));
-                    }
-                    if start + filled > expected_variants {
-                        return Err(HwePcaError::InvalidInput(
-                            "VariantBlockSource returned more variants than reported",
-                        ));
-                    }
-
-                    // SAFETY: The pointer corresponds to a unique buffer owned
-                    // by this worker. It stays valid until the `id` is returned
-                    // via `free_sender`, preventing simultaneous mutable
-                    // borrows, and we only touch the prefix filled with new
-                    // samples.
-                    let block_slice = unsafe {
-                        std::slice::from_raw_parts_mut(buffer_ptrs_compute[id].0, block_len)
-                    };
-                    let mut block = MatMut::from_column_major_slice_mut(
-                        &mut block_slice[..n_samples * filled],
-                        n_samples,
-                        filled,
-                    );
-                    if !standardized {
-                        scaler.standardize_block(block.as_mut(), start..start + filled, par);
-                        if let Some(weights) = ld_weights {
-                            apply_ld_weights(block.as_mut(), start..start + filled, weights);
-                        }
-                    }
-
-                    let block_ref = block.as_ref();
-
-                    let mut chunk = MatMut::from_column_major_slice_mut(
-                        &mut chunk_storage[..filled * n_components],
-                        filled,
-                        n_components,
-                    );
-
-                    gram_rows_in_chunks(chunk.as_mut(), block_ref, sample_basis, product_chunk);
-
-                    // Fold this block's contribution to BᵀB in while the chunk is
-                    // still in cache, before it is copied out to `loadings`. It
-                    // goes in one product chunk at a time, so the sum is grouped
-                    // by chunks and not by the budget's tile.
-                    let mut first = 0usize;
-                    while first < filled {
-                        let width = product_chunk.clamp(1, filled - first);
-                        let rows = chunk.as_ref().subrows(first, width);
-                        matmul(
-                            restricted_gram.as_mut(),
-                            Accum::Add,
-                            rows.transpose(),
-                            rows,
-                            1.0,
-                            Par::Seq,
-                        );
-                        first += width;
-                    }
-
-                    loadings
-                        .submatrix_mut(start, 0, filled, n_components)
-                        .copy_from(chunk.as_ref());
-
-                    processed = start + filled;
-                    progress.on_stage_advance(FitProgressStage::Loadings, processed);
-
-                    if free_sender.send(id).is_err() {
-                        break;
-                    }
-                }
-                PrefetchMessage::End => {
-                    break;
-                }
-                PrefetchMessage::Error(err) => {
-                    return Err(err);
-                }
-            }
-        }
-
-        if processed != expected_variants {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource terminated early while computing loadings",
-            ));
-        }
-
-        progress.on_stage_finish(FitProgressStage::Loadings);
-
-        Ok((loadings, restricted_gram))
-    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -8300,12 +7291,7 @@ mod tests {
         let factor = FaerLlt::new(system.as_ref(), Side::Lower)
             .expect("reference LD system must be positive definite");
         let solution = factor.solve(rhs.as_ref());
-        let weight_sq = solution[(center, 0)];
-        if !weight_sq.is_finite() || weight_sq <= 0.0 {
-            1.0
-        } else {
-            weight_sq.sqrt().max(MIN_LD_WEIGHT)
-        }
+        solution[(center, 0)].max(0.0).sqrt().max(MIN_LD_WEIGHT)
     }
 
     /// Runs `compute_ld_weights` over `data` and checks every weight against the
@@ -8394,6 +7380,95 @@ mod tests {
                 .iter()
                 .any(|weight| (weight - isolated).abs() > 1.0e-6),
             "no pair in this dataset correlated, so the comparison proves nothing"
+        );
+    }
+
+    #[test]
+    fn a_marker_its_neighbours_cover_takes_the_floor_and_not_full_weight() {
+        // Marker 0 has r² = 0.3 with five markers independent of each other.
+        const R2: f64 = 0.3;
+        let mut weights = [0.0f64; 6];
+        solve_ld_system(6, 0, &mut weights, DEFAULT_LD_RIDGE, |mut lower| {
+            for row in 1..6 {
+                lower[(row, 0)] = R2;
+            }
+            Ok(())
+        })
+        .expect("a positive definite window");
+        // w₀ = (d − 5r)/(d² − 5r²) and w_i = (1 − r·w₀)/d on the ridged diagonal d.
+        let d = 1.0 + DEFAULT_LD_RIDGE;
+        let center = (d - 5.0 * R2) / (d * d - 5.0 * R2 * R2);
+        assert!(center < -0.8);
+        assert_eq!(weights[0], MIN_LD_WEIGHT);
+        for &weight in &weights[1..] {
+            assert!((weight - ((1.0 - R2 * center) / d).sqrt()).abs() < 1.0e-12);
+        }
+    }
+
+    /// Serves a matrix once, then fails in the middle of the next traversal.
+    struct FailingSource<'a> {
+        inner: DenseBlockSource<'a>,
+        traversals: usize,
+    }
+
+    impl VariantBlockSource for FailingSource<'_> {
+        type Error = std::io::Error;
+
+        fn n_samples(&self) -> usize {
+            self.inner.n_samples()
+        }
+
+        fn n_variants(&self) -> usize {
+            self.inner.n_variants()
+        }
+
+        fn reset(&mut self) -> Result<(), Self::Error> {
+            self.traversals += 1;
+            self.inner.reset().map_err(|error| match error {})
+        }
+
+        fn next_block_into(
+            &mut self,
+            max_variants: usize,
+            storage: &mut [f64],
+        ) -> Result<usize, Self::Error> {
+            let filled = self
+                .inner
+                .next_block_into(max_variants.min(3), storage)
+                .map_err(|error| match error {})?;
+            if self.traversals > 1 && filled == 0 {
+                return Err(std::io::Error::other("the disk went away"));
+            }
+            Ok(filled)
+        }
+    }
+
+    /// Release builds abort on panic, so a read that fails inside a covariance
+    /// pass has to come back as an error or it takes the process down.
+    #[test]
+    fn a_read_error_inside_a_pass_is_an_error_and_not_a_panic() {
+        const N_SAMPLES: usize = 80;
+        const N_VARIANTS: usize = 30;
+        let data = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
+        let mut source = FailingSource {
+            inner: DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source"),
+            traversals: 0,
+        };
+        let progress = StageProgressHandle::new(
+            Arc::new(NoopFitProgress),
+            FitProgressStage::AlleleStatistics,
+        );
+        let (scaler, _, observed) =
+            compute_variant_statistics(&mut source, 8, Par::Seq, progress, N_VARIANTS)
+                .expect("the first traversal succeeds");
+        let operator = covariance_operator(&mut source, 8, observed, scaler);
+        let error = compute_covariance_eigenpairs(&operator, Par::Seq, 3, None)
+            .err()
+            .expect("the second traversal fails");
+        assert!(
+            matches!(&error, HwePcaError::Source(_))
+                && error.to_string().contains("the disk went away"),
+            "{error}"
         );
     }
 
@@ -9541,13 +8616,9 @@ mod tests {
             ((row * 11 + col * 7) % 13) as f64 - 6.0
         });
         let mut expected = Mat::<f64>::zeros(N_SAMPLES, 5);
-        let mut mem = MemBuffer::new(general.apply_scratch(rhs.ncols(), Par::Seq));
-        general.apply(
-            expected.as_mut(),
-            rhs.as_ref(),
-            Par::Seq,
-            MemStack::new(&mut mem),
-        );
+        general
+            .apply_with_factor(expected.as_mut(), None, rhs.as_ref(), Par::Seq)
+            .expect("tile product");
 
         let mut actual = Mat::<f64>::zeros(N_SAMPLES, 5);
         assert!(packed.try_apply_hardcall_packed(actual.as_mut(), None, rhs.as_ref()));
@@ -9610,13 +8681,9 @@ mod tests {
             ((row * 11 + col * 7) % 13) as f64 - 6.0
         });
         let mut expected = Mat::<f64>::zeros(n_samples, 5);
-        let mut mem = MemBuffer::new(general.apply_scratch(rhs.ncols(), Par::Seq));
-        general.apply(
-            expected.as_mut(),
-            rhs.as_ref(),
-            Par::Seq,
-            MemStack::new(&mut mem),
-        );
+        general
+            .apply_with_factor(expected.as_mut(), None, rhs.as_ref(), Par::Seq)
+            .expect("tile product");
 
         let mut actual = Mat::<f64>::zeros(n_samples, 5);
         assert!(packed.try_apply_hardcall_packed(actual.as_mut(), None, rhs.as_ref()));
@@ -9650,7 +8717,6 @@ mod tests {
             source,
             block_capacity,
             block_capacity,
-            observed_variants,
             observed_variants,
             scaler,
             None,
@@ -9729,11 +8795,9 @@ mod tests {
             });
 
             let mut general_out = Mat::<f64>::zeros(N_SAMPLES, ncols);
-            let mut mem = MemBuffer::new(general.apply_scratch(ncols, Par::Seq));
-            {
-                let stack = MemStack::new(&mut mem);
-                general.apply(general_out.as_mut(), rhs.as_ref(), Par::Seq, stack);
-            }
+            general
+                .apply_with_factor(general_out.as_mut(), None, rhs.as_ref(), Par::Seq)
+                .expect("tile product");
 
             // `apply` zeroes `out` before dispatching and the kernel only ever
             // accumulates, so the caller owns the zeroing either way.
@@ -9820,14 +8884,14 @@ mod tests {
                 covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
             let mut expected_out = Mat::<f64>::zeros(n_samples, WIDTH);
             let mut expected_factor = Mat::<f64>::zeros(observed, WIDTH);
-            let mut mem = MemBuffer::new(general.apply_scratch(WIDTH, Par::Seq));
-            general.apply_with_factor(
-                expected_out.as_mut(),
-                Some(expected_factor.as_mut()),
-                rhs.as_ref(),
-                Par::Seq,
-                MemStack::new(&mut mem),
-            );
+            general
+                .apply_with_factor(
+                    expected_out.as_mut(),
+                    Some(expected_factor.as_mut()),
+                    rhs.as_ref(),
+                    Par::Seq,
+                )
+                .expect("tile product");
 
             let mut direct = DirectPackedSource::new(&physical, PHYSICAL_SAMPLES, N_VARIANTS);
             if let Some(rows) = &selection {
@@ -9948,14 +9012,14 @@ mod tests {
             let identity = Mat::<f64>::identity(n_samples, n_samples);
             let mut discarded = Mat::<f64>::zeros(n_samples, n_samples);
             let mut transpose = Mat::<f64>::zeros(observed, n_samples);
-            let mut mem = MemBuffer::new(general.apply_scratch(n_samples, Par::Seq));
-            general.apply_with_factor(
-                discarded.as_mut(),
-                Some(transpose.as_mut()),
-                identity.as_ref(),
-                Par::Seq,
-                MemStack::new(&mut mem),
-            );
+            general
+                .apply_with_factor(
+                    discarded.as_mut(),
+                    Some(transpose.as_mut()),
+                    identity.as_ref(),
+                    Par::Seq,
+                )
+                .expect("tile product");
             let scale = 1.0 / (n_samples as f64 - 1.0);
 
             for width in [1usize, 5, 13] {
@@ -10091,25 +9155,10 @@ mod tests {
         assert!(!general.packed_gram_available());
         assert!(packed.packed_gram_available());
 
-        let progress: Option<&StageProgressHandle<NoopFitProgress>> = None;
-        let sample_side = compute_covariance_eigenpairs(
-            &general,
-            Par::Seq,
-            CovarianceComputationMode::Partial,
-            COMPONENTS,
-            None,
-            progress,
-        )
-        .expect("sample-side solve");
-        let variant_side = compute_covariance_eigenpairs(
-            &packed,
-            Par::Seq,
-            CovarianceComputationMode::Partial,
-            COMPONENTS,
-            None,
-            progress,
-        )
-        .expect("variant-side solve");
+        let sample_side = compute_covariance_eigenpairs(&general, Par::Seq, COMPONENTS, None)
+            .expect("sample-side solve");
+        let variant_side = compute_covariance_eigenpairs(&packed, Par::Seq, COMPONENTS, None)
+            .expect("variant-side solve");
 
         assert_eq!(sample_side.values.len(), COMPONENTS);
         assert_eq!(variant_side.values.len(), COMPONENTS);
@@ -10151,14 +9200,14 @@ mod tests {
             .expect("the variant side lifts its cross-products");
         let mut discarded = Mat::<f64>::zeros(N_SAMPLES, COMPONENTS);
         let mut expected = Mat::<f64>::zeros(observed, COMPONENTS);
-        let mut mem = MemBuffer::new(general.apply_scratch(COMPONENTS, Par::Seq));
-        general.apply_with_factor(
-            discarded.as_mut(),
-            Some(expected.as_mut()),
-            variant_side.vectors.as_ref(),
-            Par::Seq,
-            MemStack::new(&mut mem),
-        );
+        general
+            .apply_with_factor(
+                discarded.as_mut(),
+                Some(expected.as_mut()),
+                variant_side.vectors.as_ref(),
+                Par::Seq,
+            )
+            .expect("tile product");
         let mut magnitude = 0.0f64;
         let mut max_diff = 0.0f64;
         for col in 0..COMPONENTS {
@@ -10260,8 +9309,7 @@ mod tests {
         );
     }
 
-    /// The operator, its factor image and the loadings pass give the same bits
-    /// whatever tile width the memory budget picks, for one product chunk.
+    /// The operator and its factor image give the same bits whatever tile width the memory budget picks, for one product chunk.
     #[test]
     fn covariance_products_do_not_depend_on_the_tile_width() {
         // 10,000 samples take their products sixteen variants at a time. 203
@@ -10291,9 +9339,6 @@ mod tests {
         let rhs = Mat::<f64>::from_fn(N_SAMPLES, 12, |row, col| {
             ((row * 31 + col * 17) % 29) as f64 - 14.0
         });
-        let basis = Mat::<f64>::from_fn(N_SAMPLES, 4, |row, col| {
-            ((row * 13 + col * 7) % 23) as f64 - 11.0
-        });
         let par = Par::rayon(3);
         let products = |capacity: usize| {
             let mut source =
@@ -10305,34 +9350,16 @@ mod tests {
                     &mut source,
                     capacity,
                     CHUNK,
-                    N_VARIANTS,
                     observed_variants,
                     scaler.clone(),
                     None,
                     None,
                 );
-                let mut mem = MemBuffer::new(operator.apply_scratch(rhs.ncols(), par));
-                operator.apply_with_factor(
-                    image.as_mut(),
-                    Some(factor.as_mut()),
-                    rhs.as_ref(),
-                    par,
-                    MemStack::new(&mut mem),
-                );
+                operator
+                    .apply_with_factor(image.as_mut(), Some(factor.as_mut()), rhs.as_ref(), par)
+                    .expect("tile product");
             }
-            let (loadings, restricted_gram) = compute_loading_cross_products(
-                &mut source,
-                &scaler,
-                observed_variants,
-                capacity,
-                CHUNK,
-                basis.as_ref(),
-                None,
-                &Arc::new(NoopFitProgress),
-                par,
-            )
-            .expect("loadings pass");
-            [image, factor, loadings, restricted_gram]
+            [image, factor]
         };
         let same_bits = |expected: &Mat<f64>, actual: &Mat<f64>| {
             expected.nrows() == actual.nrows()
@@ -10346,12 +9373,7 @@ mod tests {
         let whole = products(DEFAULT_BLOCK_WIDTH);
         for capacity in [CHUNK, 3 * CHUNK, 4 * CHUNK] {
             let tiled = products(capacity);
-            let names = [
-                "operator image",
-                "factor image",
-                "loadings",
-                "restricted Gram",
-            ];
+            let names = ["operator image", "factor image"];
             for (name, (expected, actual)) in names.into_iter().zip(whole.iter().zip(&tiled)) {
                 assert!(
                     same_bits(expected, actual),
@@ -10866,7 +9888,9 @@ mod tests {
         )
         .expect("fit succeeds");
         assert!(matches!(
-            model.fit_diagnostics().map(|diagnostics| &diagnostics.solver),
+            model
+                .fit_diagnostics()
+                .map(|diagnostics| &diagnostics.solver),
             Some(FitSolver::BlockKrylov)
         ));
         let components = model.components();
@@ -10886,7 +9910,9 @@ mod tests {
         for variant in 0..VARIANTS {
             for component in 0..components {
                 let cross: f64 = (0..SAMPLES)
-                    .map(|sample| standardized[variant * SAMPLES + sample] * basis[(sample, component)])
+                    .map(|sample| {
+                        standardized[variant * SAMPLES + sample] * basis[(sample, component)]
+                    })
                     .sum();
                 let stored = loadings[(variant, component)] * model.singular_values()[component];
                 assert!(
@@ -11048,7 +10074,10 @@ mod tests {
             }
             let len = object.len();
             let (head, body) = if request.starts_with("HEAD") {
-                (format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"), &object[..0])
+                (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"),
+                    &object[..0],
+                )
             } else if let Some((start, end)) = range {
                 (
                     format!(
@@ -11058,7 +10087,10 @@ mod tests {
                     &object[start..=end],
                 )
             } else {
-                (format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"), object)
+                (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"),
+                    object,
+                )
             };
             if writer
                 .write_all(head.as_bytes())
