@@ -5548,8 +5548,8 @@ mod tests {
                 })
                 .collect();
 
-            for (centre, range) in ranges.iter().enumerate() {
-                let size = range.end - range.start;
+            for (centre, range) in config.ranges.iter().enumerate() {
+                let size = range.len();
                 let mut system = Mat::<f64>::zeros(size, size);
                 for i in 0..size {
                     for j in 0..i {
@@ -6100,7 +6100,7 @@ mod tests {
         let values: Vec<f64> = pattern.into_iter().cycle().take(70).collect();
 
         // Calls come 4 to a byte and 32 to a word.
-        for n_samples in (0..=9).chain([31, 32, 33, 63, 64, 65, 70]) {
+        for n_samples in (0..=9usize).chain([31, 32, 33, 63, 64, 65, 70]) {
             let mut packed = vec![0u8; n_samples.div_ceil(4)];
             assert!(pack_calls(&mut packed, &values[..n_samples]));
             let view = HardCallPacked::new(&packed, packed.len(), 1);
