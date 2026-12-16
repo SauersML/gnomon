@@ -32,7 +32,7 @@ const MAGIC: [u8; 8] = *b"GNPLAN07";
 /// Inputs are hashed in leaves of this many bytes, so a key depends only on the
 /// bytes, never on thread count, read sizes or available memory.
 const LEAF_BYTES: u64 = 4 << 20;
-const SECTIONS: usize = 21;
+const SECTIONS: usize = 20;
 const HEADER_BYTES: usize = MAGIC.len() + 32 + SECTIONS * (8 + 32) + 32;
 /// A temporary plan file younger than this may belong to a writer still running.
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -56,7 +56,6 @@ pub(super) struct VariantPlan {
     pub complex: Vec<GroupedComplexRule>,
     pub names: Vec<String>,
     pub counts: Vec<u32>,
-    pub flags: Vec<u8>,
     pub starts: Vec<u64>,
     pub total_variants: u64,
 }
@@ -589,7 +588,6 @@ struct Sections<'a> {
     columns: Cow<'a, [u32]>,
     offsets: Cow<'a, [u64]>,
     required: Cow<'a, [u64]>,
-    flags: Cow<'a, [u8]>,
     counts: Cow<'a, [u32]>,
     string_ends: Cow<'a, [u64]>,
     string_bytes: Cow<'a, [u8]>,
@@ -617,7 +615,6 @@ impl Sections<'_> {
             Column::U32(&self.columns),
             Column::U64(&self.offsets),
             Column::U64(&self.required),
-            Column::U8(&self.flags),
             Column::U32(&self.counts),
             Column::U64(&self.string_ends),
             Column::U8(&self.string_bytes),
@@ -657,7 +654,6 @@ impl Sections<'_> {
             columns: Cow::Owned(reader.read()?),
             offsets: Cow::Owned(reader.read()?),
             required: Cow::Owned(reader.read()?),
-            flags: Cow::Owned(reader.read()?),
             counts: Cow::Owned(reader.read()?),
             string_ends: Cow::Owned(reader.read()?),
             string_bytes: Cow::Owned(reader.read()?),
@@ -730,7 +726,6 @@ impl<'a> Sections<'a> {
             columns: Cow::Borrowed(prep.sparse_score_columns()),
             offsets: Cow::Borrowed(prep.sparse_row_offsets()),
             required: Cow::Owned(prep.required_bim_indices.iter().map(|r| r.0).collect()),
-            flags: Cow::Borrowed(prep.required_is_complex()),
             counts: Cow::Borrowed(&prep.score_variant_counts),
             string_ends: Cow::Owned(strings.ends),
             string_bytes: Cow::Owned(strings.bytes),
@@ -851,7 +846,6 @@ impl<'a> Sections<'a> {
             complex,
             names,
             counts: self.counts.into_owned(),
-            flags: self.flags.into_owned(),
             starts: self.starts.into_owned(),
             total_variants,
         };
@@ -952,7 +946,6 @@ impl VariantPlan {
         if scores == 0
             || rows == 0
             || self.offsets.len() != rows + 1
-            || self.flags.len() != rows
             || self.counts.len() != scores
             || self.offsets.first() != Some(&0)
             || self.offsets.last() != Some(&(self.columns.len() as u64))
@@ -960,7 +953,6 @@ impl VariantPlan {
             || self.columns.par_iter().any(|&c| c as usize >= scores)
             || self.required.par_windows(2).any(|w| w[0].0 >= w[1].0)
             || self.required.last().unwrap().0 >= self.total_variants
-            || self.flags.par_iter().any(|&f| f > 1)
             || self.starts.first() != Some(&0)
             || self.starts.windows(2).any(|w| w[0] > w[1])
             || self.starts.last().is_some_and(|&s| s > self.total_variants)
@@ -1171,7 +1163,6 @@ mod tests {
         assert_eq!(plan.columns, prep.sparse_score_columns());
         assert_eq!(plan.offsets, prep.sparse_row_offsets());
         assert_eq!(plan.required, prep.required_bim_indices);
-        assert_eq!(plan.flags, prep.required_is_complex());
         assert_eq!(plan.counts, prep.score_variant_counts);
         assert_eq!(plan.names, prep.score_names);
         assert_eq!(plan.total_variants, prep.total_variants_in_bim);
@@ -1418,7 +1409,6 @@ mod tests {
             columns: Cow::Borrowed(&[0]),
             offsets: Cow::Borrowed(&[0, 1]),
             required: Cow::Borrowed(&[0]),
-            flags: Cow::Borrowed(&[0]),
             counts: Cow::Borrowed(&[1]),
             string_ends: Cow::Borrowed(&[1]),
             string_bytes: Cow::Borrowed(b"S"),

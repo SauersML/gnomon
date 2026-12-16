@@ -10,18 +10,17 @@
 
 use crate::pipeline_error::PipelineError;
 use crate::score::cells::{ExactPlan, PlanError};
-use crate::score::io::{TextSource, open_plink_text_source, open_text_source};
+use crate::score::io::{TextSource, is_remote, open_plink_text_source, open_text_source};
 use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side};
 use crate::score::types::{
-    BimRowIndex, FilesetBoundary, GenomicRegion, GroupedComplexRule, PersonSubset, PipelineKind,
-    PreparationResult, ScoreColumnIndex, ScoreInfo, parse_chromosome_label,
+    BimRowIndex, FilesetBoundary, GenomicRegion, GroupedComplexRule, OriginalPersonIndex, PersonSubset,
+    PipelineKind, PreparationResult, ScoreColumnIndex, ScoreInfo, parse_chromosome_label,
 };
-use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
 use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs::File;
@@ -329,13 +328,11 @@ impl CsrBuilder {
         )
     }
 
-    /// Reorders rows so their `.bim` indices ascend, carrying each row's flag
-    /// and entries with it. A join over rows sorted by key emits rows in key
+    /// Reorders rows so their `.bim` indices ascend, carrying each row's entries with it. A join over rows sorted by key emits rows in key
     /// order, but readers visit rows in file order.
     fn sort_rows_by_bim_index(
         &mut self,
         required: &mut Vec<BimRowIndex>,
-        flags: &mut Vec<u8>,
         row_keys: Option<&mut Vec<VariantKey>>,
     ) -> Result<(), PrepError> {
         if row_keys
@@ -346,7 +343,7 @@ impl CsrBuilder {
                 "Row keys and matched variants disagree before reordering.".to_string(),
             ));
         }
-        if self.sparse_row_offsets.len() != required.len() + 1 || flags.len() != required.len() {
+        if self.sparse_row_offsets.len() != required.len() + 1 {
             return Err(PrepError::Invariant(format!(
                 "CSR rows ({}) and matched variants ({}) disagree before reordering.",
                 self.sparse_row_offsets.len() - 1,
@@ -397,15 +394,11 @@ impl CsrBuilder {
             reorder(&self.sparse_score_columns, &self.sparse_row_offsets, &order)?;
         let mut offsets = Vec::new();
         let mut indices = Vec::new();
-        let mut row_flags = Vec::new();
         offsets.try_reserve_exact(order.len() + 1).map_err(|e| {
             PrepError::Invariant(format!("Cannot allocate reordered CSR offsets: {e}"))
         })?;
         indices.try_reserve_exact(order.len()).map_err(|e| {
             PrepError::Invariant(format!("Cannot allocate reordered BIM indices: {e}"))
-        })?;
-        row_flags.try_reserve_exact(order.len()).map_err(|e| {
-            PrepError::Invariant(format!("Cannot allocate reordered complex flags: {e}"))
         })?;
         offsets.push(0);
         for &row in &order {
@@ -414,11 +407,9 @@ impl CsrBuilder {
                     - self.sparse_row_offsets[row],
             );
             indices.push(required[row]);
-            row_flags.push(flags[row]);
         }
         self.sparse_row_offsets = offsets;
         *required = indices;
-        *flags = row_flags;
         if let Some(keys) = row_keys {
             let mut sorted_keys = Vec::new();
             sorted_keys.try_reserve_exact(order.len()).map_err(|e| {
@@ -434,7 +425,6 @@ impl CsrBuilder {
 /// Everything the merge-join builds, locus by locus in key order.
 struct JoinOutputs {
     required_bim_indices: Vec<BimRowIndex>,
-    required_is_complex: Vec<u8>,
     csr_builder: CsrBuilder,
     baseline_missing_sum_by_score: Vec<f64>,
     baseline_errors: Vec<f64>,
@@ -463,7 +453,6 @@ impl JoinOutputs {
         baseline_errors.resize(num_scores, 0.0f64);
         Ok(Self {
             required_bim_indices: Vec::new(),
-            required_is_complex: Vec::new(),
             csr_builder,
             baseline_missing_sum_by_score,
             baseline_errors,
@@ -566,7 +555,6 @@ impl JoinOutputs {
                 };
                 apply_simple_score_assignment(&mut assignment, score.weight, !effect_is_ref);
                 self.required_bim_indices.push(bim.bim_row_index);
-                self.required_is_complex.push(0);
                 self.push_row_key(key);
                 self.csr_builder
                     .push_contribution(score.score_column_index, assignment)?;
@@ -604,7 +592,6 @@ impl JoinOutputs {
                 // exact plan sums the written decimals rather than an f64 sum of them.
                 self.row_entries.sort_by_key(|&(column, _)| column);
                 self.required_bim_indices.push(bim.bim_row_index);
-                self.required_is_complex.push(0);
                 self.push_row_key(key);
                 let mut previous = None;
                 for &(column, assignment) in &self.row_entries {
@@ -702,14 +689,12 @@ impl JoinOutputs {
                 reference_declared: reference_declared(bim_group),
             });
         }
-        // Every row of a site resolved per person is spooled for the complex pass.
         for (bim, mut entries) in bim_group.iter().zip(simple) {
             if entries.is_empty() && !has_complex {
                 continue;
             }
             entries.sort_by_key(|&(column, _)| column);
             self.required_bim_indices.push(bim.bim_row_index);
-            self.required_is_complex.push(u8::from(has_complex));
             self.push_row_key(key);
             for &(column, assignment) in &entries {
                 self.csr_builder.push_contribution(column, assignment)?;
@@ -728,7 +713,6 @@ impl JoinOutputs {
     fn sort_rows_by_bim_index(&mut self) -> Result<(), PrepError> {
         self.csr_builder.sort_rows_by_bim_index(
             &mut self.required_bim_indices,
-            &mut self.required_is_complex,
             self.row_keys.as_mut(),
         )
     }
@@ -1609,7 +1593,6 @@ fn prepare_for_computation_with_retry(
     }
     let JoinOutputs {
         required_bim_indices,
-        required_is_complex,
         csr_builder,
         mut baseline_missing_sum_by_score,
         baseline_errors,
@@ -1766,7 +1749,6 @@ fn prepare_for_computation_with_retry(
         complex: final_complex_rules,
         names: score_names,
         counts: score_variant_counts,
-        flags: required_is_complex,
         total_variants: total_variants_in_bim,
         starts: bim_boundaries
             .iter()
@@ -1813,8 +1795,6 @@ fn assemble_preparation(
             "Variant plan fileset count mismatch.".into(),
         ));
     }
-    let num_people_to_score = final_person_iids.len();
-    let num_reconciled_variants = plan.required.len();
     // The join grows its arrays as it reads them, and a run keeps them to its end: the memory
     // budget charges what they hold (csr_heap_bytes counts capacity), so a compiled plan gives back
     // the capacity it grew past its length, which a loaded plan never had. On 140,000 variants and
@@ -1845,35 +1825,6 @@ fn assemble_preparation(
             })?
         }
     };
-    let bytes_per_variant = (total_people_in_fam as u64).div_ceil(4);
-    let bytes_per_variant_usize = bytes_per_variant as usize;
-    let (spool_compact_byte_index, spool_dense_map) =
-        build_spool_maps(&person_subset, bytes_per_variant_usize);
-    let spool_bytes_per_variant = spool_compact_byte_index.len() as u64;
-    debug_assert_eq!(
-        spool_bytes_per_variant as usize,
-        spool_compact_byte_index.len(),
-        "spool bytes per variant must equal compact index length"
-    );
-    if output_idx_to_fam_idx.len() != num_people_to_score {
-        return Err(PrepError::Invariant(
-            "Person index mapping does not cover every scored person.".into(),
-        ));
-    }
-    let mut person_fam_to_output_idx = vec![None; total_people_in_fam];
-
-    for (output_idx, &OriginalPersonIndex(original_fam_idx)) in
-        output_idx_to_fam_idx.iter().enumerate()
-    {
-        let output_idx_u32 = u32::try_from(output_idx).map_err(|_| {
-            PrepError::Invariant(format!(
-                "Output person index {output_idx} exceeds u32::MAX."
-            ))
-        })?;
-        person_fam_to_output_idx[original_fam_idx as usize] =
-            Some(OutputPersonIndex(output_idx_u32));
-    }
-
     let pipeline_kind = if fileset_paths.len() <= 1 {
         PipelineKind::SingleFile(fileset_paths[0].bed.clone())
     } else {
@@ -1891,29 +1842,22 @@ fn assemble_preparation(
         )
     };
 
-    Ok(PreparationResult::new(
+    Ok(PreparationResult {
         exact,
-        plan.columns,
-        plan.offsets,
-        plan.required,
-        plan.complex,
-        plan.names,
-        plan.counts,
-        person_subset,
-        final_person_iids,
-        num_people_to_score,
-        total_people_in_fam,
-        plan.total_variants,
-        num_reconciled_variants,
-        bytes_per_variant,
-        person_fam_to_output_idx,
+        sparse_score_columns: plan.columns,
+        sparse_row_offsets: plan.offsets,
+        required_bim_indices: plan.required,
+        complex_rules: plan.complex,
         output_idx_to_fam_idx,
-        plan.flags,
-        spool_compact_byte_index,
-        spool_dense_map,
-        spool_bytes_per_variant,
+        score_names: plan.names,
+        score_variant_counts: plan.counts,
+        person_subset,
+        num_people_to_score: final_person_iids.len(),
+        final_person_iids,
+        total_variants_in_bim: plan.total_variants,
+        bytes_per_variant: (total_people_in_fam as u64).div_ceil(4),
         pipeline_kind,
-    ))
+    })
 }
 
 // ========================================================================================
@@ -1949,7 +1893,7 @@ fn build_fileset_paths(prefixes: &[PathBuf]) -> Result<Vec<FilesetPaths>, PrepEr
 /// Remote prefixes are probed by opening the `.bim`, which is metadata-only for
 /// the object stores we support — one request per fileset, not a download.
 fn uses_pgen_fileset(prefix: &Path, bed: &Path) -> Result<bool, PrepError> {
-    if is_remote_path(prefix) {
+    if is_remote(prefix) {
         let bim = apply_extension(prefix, "bim")?;
         let Err(bim_error) = open_text_source(&bim) else {
             return Ok(false);
@@ -1960,57 +1904,6 @@ fn uses_pgen_fileset(prefix: &Path, bed: &Path) -> Result<bool, PrepError> {
         return Err(map_pipeline_error(bim_error, bim));
     }
     Ok(!bed.is_file() && apply_extension(prefix, "pgen").is_ok_and(|p| p.is_file()))
-}
-
-fn is_remote_path(path: &Path) -> bool {
-    path.to_str().is_some_and(|s| {
-        s.starts_with("gs://") || s.starts_with("http://") || s.starts_with("https://")
-    })
-}
-
-/// Builds the compacted spool index structures for the selected cohort subset.
-///
-/// The returned `Vec<u32>` is guaranteed to be sorted and unique, providing the
-/// exact byte positions (in the original PLINK layout) that contain at least one
-/// kept individual. The dense map mirrors the original byte indices and either
-/// contains the compacted index or `-1` if no kept person resides in that byte.
-fn build_spool_maps(
-    person_subset: &PersonSubset,
-    bytes_per_variant_usize: usize,
-) -> (Vec<u32>, Vec<i32>) {
-    match person_subset {
-        PersonSubset::All => {
-            let mut compact = Vec::with_capacity(bytes_per_variant_usize);
-            let mut dense = Vec::with_capacity(bytes_per_variant_usize);
-            for i in 0..bytes_per_variant_usize {
-                compact.push(
-                    u32::try_from(i).expect(
-                        "Too many bytes per variant to represent in spool_compact_byte_index",
-                    ),
-                );
-                dense.push(
-                    i32::try_from(i)
-                        .expect("Too many bytes per variant to represent in spool_dense_map"),
-                );
-            }
-            (compact, dense)
-        }
-        PersonSubset::Indices(indices) => {
-            let mut unique_bytes: BTreeSet<u32> = BTreeSet::new();
-            for &fam_idx in indices {
-                unique_bytes.insert(fam_idx / 4);
-            }
-            let compact: Vec<u32> = unique_bytes.into_iter().collect();
-            let mut dense = vec![-1i32; bytes_per_variant_usize];
-            for (compact_idx, &orig_byte_idx) in compact.iter().enumerate() {
-                if let Some(slot) = dense.get_mut(orig_byte_idx as usize) {
-                    *slot = i32::try_from(compact_idx)
-                        .expect("Too many kept individuals to compact into spool_dense_map");
-                }
-            }
-            (compact, dense)
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2093,10 +1986,8 @@ mod tests {
             csr.finish_variant().unwrap();
         }
         let mut rows = vec![BimRowIndex(10), BimRowIndex(1), BimRowIndex(5)];
-        let mut flags = vec![0, 1, 0];
-        csr.sort_rows_by_bim_index(&mut rows, &mut flags, None).unwrap();
+        csr.sort_rows_by_bim_index(&mut rows, None).unwrap();
         assert_eq!(rows, [BimRowIndex(1), BimRowIndex(5), BimRowIndex(10)]);
-        assert_eq!(flags, [1, 0, 0]);
         assert_eq!(csr.sparse_row_offsets, [0, 0, 2, 3]);
         assert_eq!(csr.sparse_score_columns, [0, 3, 2]);
         assert_eq!(
@@ -2124,7 +2015,7 @@ mod tests {
         std::fs::write(prefix.with_extension("bed"), bed).unwrap();
     }
 
-    type RowPlan = (String, u8, Vec<(u32, u64, u64)>);
+    type RowPlan = (String, Vec<(u32, u64, u64)>);
     type RulePlan = (
         (String, u32),
         Vec<(String, String, String)>,
@@ -2149,8 +2040,7 @@ mod tests {
                         )
                     })
                     .collect();
-                let text = rows[row.0 as usize].to_string();
-                (text, prep.required_is_complex()[i], entries)
+                (rows[row.0 as usize].to_string(), entries)
             })
             .collect();
         row_plans.sort();
@@ -2850,9 +2740,7 @@ mod tests {
                     None,
                 )
                 .unwrap();
-                assert_eq!(prep.total_people_in_fam, 17);
                 assert_eq!(prep.num_people_to_score, 2);
-                assert_eq!(prep.spool_compact_byte_index(), &[0, 4]);
                 assert_eq!(
                     prep.output_idx_to_fam_idx,
                     vec![OriginalPersonIndex(3), OriginalPersonIndex(16)]
@@ -2892,14 +2780,6 @@ mod tests {
             }
         }
         assert!(matches!(Allele::new("A"), Allele::Literal("A")));
-    }
-
-    #[test]
-    fn build_spool_maps_all_people_identity_mapping() {
-        let bytes_per_variant = 3;
-        let (compact, dense) = build_spool_maps(&PersonSubset::All, bytes_per_variant);
-        assert_eq!(compact, vec![0, 1, 2]);
-        assert_eq!(dense, vec![0, 1, 2]);
     }
 
     #[test]
@@ -3010,8 +2890,7 @@ mod tests {
         assert_eq!(prep.baseline_missing_sum_by_score(), &[1.5]);
         assert_eq!(prep.score_variant_counts, [5]);
         // 1:250 C is the REF of both rows there, so its dose is two less both ALTs' copies:
-        // the site's two rows are resolved per person, and both are spooled.
-        assert_eq!(prep.required_is_complex(), &[0, 0, 0, 1, 1, 0]);
+        // the site reads both.
         assert_eq!(prep.complex_rules.len(), 1);
         assert_eq!(
             prep.complex_rules[0].possible_contexts,
@@ -3020,31 +2899,6 @@ mod tests {
                 (BimRowIndex(4), "G".into(), "C".into())
             ]
         );
-    }
-
-    #[test]
-    fn build_spool_maps_subset_compacts_sorted_unique_bytes() {
-        let indices = vec![0, 1, 8, 9];
-        let bytes_per_variant = 4; // enough room for indices up to 3
-        let (compact, dense) =
-            build_spool_maps(&PersonSubset::Indices(indices.clone()), bytes_per_variant);
-
-        // The compact list must stay sorted and unique regardless of input order.
-        assert_eq!(compact, vec![0, 2]);
-        assert!(compact.windows(2).all(|w| w[0] < w[1]));
-
-        // Dense map should point to the compact slots for kept bytes and -1 elsewhere.
-        assert_eq!(dense.len(), bytes_per_variant);
-        assert_eq!(dense[0], 0);
-        assert_eq!(dense[1], -1);
-        assert_eq!(dense[2], 1);
-        assert_eq!(dense[3], -1);
-
-        // Every kept fam index should resolve to a compact entry.
-        for fam_idx in indices {
-            let orig_byte = (fam_idx / 4) as usize;
-            assert!(dense[orig_byte] >= 0);
-        }
     }
 
     #[test]

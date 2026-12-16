@@ -58,3 +58,29 @@ pub(crate) fn open_genotypes(
         })
         .collect()
 }
+
+/// A `.bed` of `bytes` that gives each of them once and in order, as a remote or decoded file does.
+#[cfg(test)]
+pub(crate) fn once(bytes: Vec<u8>) -> Vec<BedSource> {
+    use std::sync::{Arc, Mutex};
+
+    struct Once(Vec<u8>, Mutex<u64>);
+
+    impl ByteRangeSource for Once {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), PipelineError> {
+            let mut reached = self.1.lock().unwrap();
+            if offset < *reached {
+                return Err(PipelineError::Io(format!("byte {offset} was read already")));
+            }
+            *reached = offset + dst.len() as u64;
+            dst.copy_from_slice(&self.0[offset as usize..][..dst.len()]);
+            Ok(())
+        }
+    }
+
+    vec![BedSource::from_byte_source(Arc::new(Once(bytes, Mutex::new(0))))]
+}

@@ -1,9 +1,10 @@
-//! One pass over the genotypes that adds every simple variant to every scored person's cells.
+//! One pass over the genotypes that adds every score's variants to every scored person's cells.
 //!
 //! The rows some score uses are read in batches, straight to where they are stored; the rest of
-//! the file is never touched. Reading a batch packs the scored people's calls together and plans
-//! its rows: a row whose calls are mostly alike is walked ([`Walk`]), any other goes to the blocks
-//! of lanes it has weights in ([`Block`]), so a row costs nothing in the scores that lack it.
+//! the file is never touched. Reading a batch packs the scored people's calls together, makes the
+//! rows of the sites it completes ([`SitePlan`]) and plans them all: a row whose calls are mostly
+//! alike is walked ([`Walk`]), any other goes to the blocks of lanes it has weights in ([`Block`]),
+//! so a row costs nothing in the scores that lack it.
 //!
 //! The work is split one of two ways ([`Split`]). With few cells, each worker scores whole batches
 //! into cells of its own, and the copies are added at the end. With many, there is one set of
@@ -11,15 +12,15 @@
 //! Cells are integers that add with wrapping arithmetic, so every way gives the same bits.
 
 use crate::pipeline_error::PipelineError;
-use crate::score::cells::ExactPlan;
+use crate::score::cells::{ExactPlan, LaneTerm};
+use crate::score::complex::{Conflict, SitePlan, plan_sites};
 use crate::score::io::BedSource;
 use crate::score::kernel::{
     GROUP_ROWS, RowTerms, Scratch, WORD_CALLS, add_rows, for_each_other, sample_codes, unpack,
 };
-use crate::score::pipeline::{MemoryBudget, Spool, format_bytes, thread_stack_bytes};
-use crate::score::types::{
-    OriginalPersonIndex, PersonSubset, PipelineKind, PreparationResult, ReconciledVariantIndex,
-};
+use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
+use crate::score::types::{PersonSubset, PipelineKind, PreparationResult};
+use ahash::AHashMap;
 use crossbeam_channel::{Receiver, Sender, bounded};
 use rayon::prelude::*;
 use std::marker::PhantomData;
@@ -80,10 +81,8 @@ struct Cohort {
 enum Pick {
     /// Everyone, in stored order.
     Everyone,
-    /// Kept people in stored order: the bytes that hold any.
-    Ascending(Vec<KeptByte>),
-    /// Kept people in another order: each one's byte and shift.
-    Listed(Vec<(u32, u8)>),
+    /// The bytes that hold a kept person.
+    Kept(Vec<KeptByte>),
 }
 
 /// A stored byte, and which of its four people are kept.
@@ -119,30 +118,29 @@ const fn compress_table() -> [[u8; 256]; 16] {
 
 impl Cohort {
     fn new(prep: &PreparationResult) -> Self {
-        let count = prep.num_people_to_score;
-        if matches!(prep.person_subset, PersonSubset::All) {
-            let span = prep.bytes_per_variant as usize;
-            return Self { count, start: 0, span, pick: Pick::Everyone };
-        }
-        let people = || prep.output_idx_to_fam_idx.iter().map(|&OriginalPersonIndex(person)| person);
-        let start = people().min().unwrap_or(0) / 4;
-        let end = people().max().map_or(start, |last| last / 4 + 1);
-        let pick = if people().is_sorted_by(|a, b| a < b) {
-            let mut bytes: Vec<KeptByte> = Vec::new();
-            for person in people() {
-                let at = person / 4 - start;
-                if bytes.last().is_none_or(|last| last.at != at) {
-                    bytes.push(KeptByte { at, keep: 0 });
-                }
-                if let Some(last) = bytes.last_mut() {
-                    last.keep |= 1 << (person % 4);
-                }
+        match &prep.person_subset {
+            PersonSubset::All => {
+                Self { count: prep.num_people_to_score, start: 0, span: prep.bytes_per_variant as usize, pick: Pick::Everyone }
             }
-            Pick::Ascending(bytes)
-        } else {
-            Pick::Listed(people().map(|person| (person / 4 - start, (2 * (person % 4)) as u8)).collect())
-        };
-        Self { count, start: start as usize, span: (end - start) as usize, pick }
+            PersonSubset::Indices(people) => Self::of(people),
+        }
+    }
+
+    /// The people kept, by their places in a stored row, ascending.
+    fn of(people: &[u32]) -> Self {
+        let start = people.first().map_or(0, |first| first / 4);
+        let end = people.last().map_or(start, |last| last / 4 + 1);
+        let mut bytes: Vec<KeptByte> = Vec::new();
+        for person in people {
+            let at = person / 4 - start;
+            if bytes.last().is_none_or(|last| last.at != at) {
+                bytes.push(KeptByte { at, keep: 0 });
+            }
+            if let Some(last) = bytes.last_mut() {
+                last.keep |= 1 << (person % 4);
+            }
+        }
+        Self { count: people.len(), start: start as usize, span: (end - start) as usize, pick: Pick::Kept(bytes) }
     }
 
     /// Bytes of a packed row: whole words.
@@ -150,8 +148,7 @@ impl Cohort {
         self.count.div_ceil(WORD_CALLS) * 8
     }
 
-    /// Packs the scored people's calls, in output order, from `stored`, the row's bytes from
-    /// `start`. What is past the last person is zero.
+    /// Packs the scored people's calls from `stored`, the row's bytes from `start`. What is past the last person is zero.
     fn pack(&self, stored: &[u8], out: &mut [u8]) {
         match &self.pick {
             Pick::Everyone => {
@@ -162,7 +159,7 @@ impl Cohort {
                     out[used - 1] &= (1 << (2 * (self.count % 4))) - 1;
                 }
             }
-            Pick::Ascending(bytes) => {
+            Pick::Kept(bytes) => {
                 let mut words = out.as_chunks_mut::<8>().0.iter_mut();
                 let (mut word, mut filled) = (0u64, 0u32);
                 for kept in bytes {
@@ -182,12 +179,6 @@ impl Cohort {
                     *out = word.to_le_bytes();
                 }
             }
-            Pick::Listed(people) => {
-                out.fill(0);
-                for (person, &(byte, shift)) in people.iter().enumerate() {
-                    out[person / 4] |= ((stored[byte as usize] >> shift) & 3) << (2 * (person % 4));
-                }
-            }
         }
     }
 }
@@ -195,42 +186,115 @@ impl Cohort {
 // --------------------------------------------------------------------------- reading batches
 
 /// The rows a run reads, handed out a batch at a time.
-struct Genotypes<'s, 'p> {
-    prep: &'p PreparationResult,
-    sources: &'s [BedSource],
+struct Genotypes<'a> {
+    prep: &'a PreparationResult,
+    sources: &'a [BedSource],
     /// Where each source's rows start among all of them.
     starts: Vec<u64>,
     cohort: Cohort,
-    /// The required rows that some simple weight or the spool needs.
-    wanted: Vec<u32>,
+    /// In the order of their last rows. A site belongs to the batch that reads that row.
+    sites: Vec<SitePlan>,
     batch_rows: usize,
     next: AtomicUsize,
-    /// Takes the rows the complex pass reads, when the genotypes serve each row only once.
-    spool: Mutex<Option<Spool<'p>>>,
+    /// With files that give each row once, what later batches need of earlier ones.
+    ahead: Option<Mutex<Ahead>>,
 }
 
-impl Genotypes<'_, '_> {
+/// Rows of sites that later batches complete.
+struct Ahead {
+    /// The last row of the last site that reads each row which is not its site's last.
+    until: AHashMap<u32, u32>,
+    /// The packed calls of those read so far and still needed.
+    held: AHashMap<u32, Vec<u8>>,
+}
+
+impl Ahead {
+    fn new(sites: &[SitePlan]) -> Self {
+        let rows = sites.iter().flat_map(|site| site.rows.iter().map(move |&row| (row, site.last)));
+        Self { until: rows.filter(|(row, last)| row < last).collect(), held: AHashMap::new() }
+    }
+
+    /// The most rows held at once: those far ahead of their site's last, and a few near it.
+    fn most(&self) -> usize {
+        const NEAR: u32 = 16;
+        let far = self.until.iter().filter(|&(row, last)| last - row > NEAR).count();
+        far + self.until.len().min(NEAR as usize)
+    }
+
+    /// Keeps what the rows from `end` on need of `rows`, and drops what they do not.
+    fn keep(&mut self, rows: &[u32], calls: &[u8], row_bytes: usize, end: u32) {
+        if self.until.is_empty() {
+            return;
+        }
+        for (row, calls) in rows.iter().zip(calls.chunks_exact(row_bytes)) {
+            if self.until.get(row).is_some_and(|&last| last >= end) {
+                self.held.insert(*row, calls.to_vec());
+            }
+        }
+        self.held.retain(|row, _| self.until[row] >= end);
+    }
+}
+
+impl Genotypes<'_> {
     /// Fills `batch` with the next rows; false when there are none. After an error there are none.
     fn next<const W: usize>(&self, batch: &mut Batch<W>) -> Result<bool, PipelineError> {
-        let start = self.next.fetch_add(self.batch_rows, Ordering::Relaxed).min(self.wanted.len());
-        let end = self.wanted.len().min(start + self.batch_rows);
-        batch.rows.clear();
-        batch.rows.extend_from_slice(&self.wanted[start..end]);
+        let required = self.prep.required_bim_indices.len();
+        let start = self.next.fetch_add(self.batch_rows, Ordering::Relaxed).min(required);
+        let end = required.min(start + self.batch_rows);
         if start == end {
             return Ok(false);
         }
-        self.load(batch).inspect_err(|_| self.next.store(self.wanted.len(), Ordering::Relaxed))?;
+        self.load(batch, start as u32..end as u32)
+            .inspect_err(|_| self.next.store(required, Ordering::Relaxed))?;
         Ok(true)
     }
 
-    fn load<const W: usize>(&self, batch: &mut Batch<W>) -> Result<(), PipelineError> {
+    /// Reads the required rows `own` and makes the rows of the sites they complete.
+    fn load<const W: usize>(&self, batch: &mut Batch<W>, own: Range<u32>) -> Result<(), PipelineError> {
+        let row_bytes = self.cohort.row_bytes();
+        batch.sites = self.sites.partition_point(|site| site.last < own.start)
+            ..self.sites.partition_point(|site| site.last < own.end);
+        let sites = &self.sites[batch.sites.clone()];
+        batch.rows.clear();
+        batch.rows.extend(sites.iter().flat_map(|site| &site.rows).filter(|&&row| row < own.start));
+        batch.rows.sort_unstable();
+        batch.rows.dedup();
+        batch.earlier = batch.rows.len();
+        batch.rows.extend(own.clone());
+        let read = batch.rows.len() * row_bytes;
+        let made = sites.iter().map(|site| site.derived.len()).sum::<usize>() * row_bytes;
+        if batch.calls.len() < read + made {
+            batch.calls.resize(read + made, 0);
+        }
+        let mut ahead = self.ahead.as_ref().map(|ahead| ahead.lock().unwrap_or_else(PoisonError::into_inner));
+        let earlier = batch.earlier;
+        if let Some(ahead) = &ahead {
+            for (row, calls) in batch.rows[..earlier].iter().zip(batch.calls.chunks_exact_mut(row_bytes)) {
+                calls.copy_from_slice(&ahead.held[row]);
+            }
+        }
+        self.read(batch, if ahead.is_some() { earlier } else { 0 })?;
+        let (calls, mut made) = batch.calls.split_at_mut(read);
+        if let Some(ahead) = &mut ahead {
+            ahead.keep(&batch.rows[earlier..], &calls[earlier * row_bytes..], row_bytes, own.end);
+        }
+        for site in sites {
+            let rows: Vec<&[u8]> = site
+                .rows
+                .iter()
+                .map(|&row| &calls[batch.rows.partition_point(|&other| other < row) * row_bytes..][..row_bytes])
+                .collect();
+            let (out, rest) = std::mem::take(&mut made).split_at_mut(site.derived.len() * row_bytes);
+            site.derive(&rows, self.cohort.count, out, &mut batch.tally.conflicts);
+            made = rest;
+        }
+        Ok(())
+    }
+
+    /// Reads and packs the batch's rows from slot `at` on.
+    fn read<const W: usize>(&self, batch: &mut Batch<W>, mut at: usize) -> Result<(), PipelineError> {
         let row_bytes = self.cohort.row_bytes();
         let stored_bytes = self.prep.bytes_per_variant;
-        let needed = batch.rows.len() * row_bytes;
-        if batch.calls.len() < needed {
-            batch.calls.resize(needed, 0);
-        }
-        let mut at = 0;
         while at < batch.rows.len() {
             let row_at = |slot: usize| self.prep.required_bim_indices[batch.rows[slot] as usize].0;
             let source = self.starts.partition_point(|&start| start <= row_at(at)) - 1;
@@ -249,22 +313,14 @@ impl Genotypes<'_, '_> {
                 batch.offsets.push(offset + self.cohort.start as u64);
             }
             let calls = &mut batch.calls[at * row_bytes..end * row_bytes];
-            let rows = &batch.rows[at..end];
-            let mut keep = |first: usize, offsets: &[u64], stored: &[u8]| -> Result<(), PipelineError> {
+            let mut pack = |first: usize, offsets: &[u64], stored: &[u8]| {
                 for (slot, &offset) in offsets.iter().enumerate() {
                     let stored = &stored[(offset - offsets[0]) as usize..][..self.cohort.span];
                     self.cohort.pack(stored, &mut calls[(first + slot) * row_bytes..][..row_bytes]);
-                    if self.prep.required_is_complex().get(rows[first + slot] as usize).is_some_and(|&flag| flag != 0) {
-                        let mut spool = self.spool.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(spool) = spool.as_mut() {
-                            spool.write(rows[first + slot], stored, self.cohort.start)?;
-                        }
-                    }
                 }
-                Ok(())
             };
             if serves_any_row(bed) {
-                read_runs(bed, &batch.offsets, self.cohort.span, &mut batch.stored, &mut keep)?;
+                read_runs(bed, &batch.offsets, self.cohort.span, &mut batch.stored, &mut pack)?;
             } else {
                 // A source that decodes or fetches its rows takes them whole, and all at once.
                 let whole = stored_bytes as usize;
@@ -274,7 +330,7 @@ impl Genotypes<'_, '_> {
                 batch.stored.resize((end - at) * whole, 0);
                 bed.read_rows_positional(&batch.offsets, whole, &mut batch.stored)?;
                 for (slot, stored) in batch.stored.chunks_exact(whole).enumerate() {
-                    keep(slot, &[0], &stored[self.cohort.start..])?;
+                    pack(slot, &[0], &stored[self.cohort.start..]);
                 }
             }
             at = end;
@@ -310,13 +366,13 @@ impl Input {
 }
 
 /// Reads `span` bytes at each of `offsets`, joining rows that lie together into one read, and
-/// gives each read to `keep`: the slot of its first row, its rows' offsets and its bytes.
+/// gives each read to `pack`: the slot of its first row, its rows' offsets and its bytes.
 fn read_runs(
     bed: &BedSource,
     offsets: &[u64],
     span: usize,
     stored: &mut Vec<u8>,
-    keep: &mut impl FnMut(usize, &[u64], &[u8]) -> Result<(), PipelineError>,
+    pack: &mut impl FnMut(usize, &[u64], &[u8]),
 ) -> Result<(), PipelineError> {
     let mut start = 0;
     while start < offsets.len() {
@@ -337,7 +393,7 @@ fn read_runs(
             stored.resize(bytes, 0);
         }
         bed.read_at_positional(offsets[start], &mut stored[..bytes])?;
-        keep(start, &offsets[start..end], &stored[..bytes])?;
+        pack(start, &offsets[start..end], &stored[..bytes]);
         start = end;
     }
     Ok(())
@@ -347,8 +403,13 @@ fn read_runs(
 
 /// A batch of rows: their packed calls and how each is scored. Reused from batch to batch.
 struct Batch<const W: usize> {
-    /// Required row indices, and their packed calls a slot each.
+    /// The required rows read, ascending, and how many of them are earlier batches' rows, here for
+    /// a site and scored already.
     rows: Vec<u32>,
+    earlier: usize,
+    /// The sites the batch completes.
+    sites: Range<usize>,
+    /// Packed calls, a slot each: those of `rows`, then the rows made of the sites.
     calls: Vec<u8>,
     offsets: Vec<u64>,
     stored: Vec<u8>,
@@ -357,8 +418,8 @@ struct Batch<const W: usize> {
     used: Vec<u32>,
     walks: Vec<Walk>,
     walk_terms: Vec<WalkTerm>,
-    /// What the walked rows' usual calls add to everyone, over every batch since it was taken.
-    everyone: Everyone,
+    /// Over every batch since it was taken.
+    tally: Tally,
 }
 
 /// `W` neighboring lanes, and the batch's rows with weights in them.
@@ -393,13 +454,15 @@ struct WalkTerm {
     counts: [u32; 4],
 }
 
-/// Lanes and counts every person's cells gain.
-struct Everyone {
+/// What a run gathers beside the cells.
+struct Tally {
+    /// What the walked rows' usual calls add to every person's lanes and counts.
     lanes: Vec<i64>,
     counts: Vec<u32>,
+    conflicts: Vec<Conflict>,
 }
 
-impl Everyone {
+impl Tally {
     fn absorb(&mut self, other: &mut Self) {
         for (into, from) in self.lanes.iter_mut().zip(&mut other.lanes) {
             *into = into.wrapping_add(std::mem::take(from));
@@ -407,6 +470,7 @@ impl Everyone {
         for (into, from) in self.counts.iter_mut().zip(&mut other.counts) {
             *into = into.wrapping_add(std::mem::take(from));
         }
+        self.conflicts.append(&mut other.conflicts);
     }
 }
 
@@ -492,6 +556,8 @@ impl<const W: usize> Batch<W> {
         let blocks = prep.exact().stride().div_ceil(W);
         Self {
             rows: Vec::new(),
+            earlier: 0,
+            sites: 0..0,
             calls: Vec::new(),
             offsets: Vec::new(),
             stored: Vec::new(),
@@ -501,77 +567,33 @@ impl<const W: usize> Batch<W> {
             used: Vec::new(),
             walks: Vec::new(),
             walk_terms: Vec::new(),
-            everyone: Everyone::new(prep),
+            tally: Tally::new(prep),
         }
     }
 
-    /// Decides how each loaded row is scored and lays its weights out for that.
-    fn plan(&mut self, scorer: &Scorer<'_, W>) {
-        let (prep, exact, people) = (scorer.prep, scorer.exact, scorer.people);
+    /// Rows this batch is the one to score, beside those made of its sites.
+    fn scored(&self) -> u64 {
+        (self.rows.len() - self.earlier) as u64
+    }
+
+    /// Decides how each row is scored and lays its weights out for that.
+    fn plan(&mut self, scorer: &Scorer<'_, W>, sites: &[SitePlan]) {
         for block in self.used.drain(..) {
             self.blocks[block as usize].clear();
         }
         self.walks.clear();
         self.walk_terms.clear();
-        let row_bytes = scorer.row_bytes;
-        for (slot, &row) in self.rows.iter().enumerate() {
-            let entries = prep.sparse_row_range(ReconciledVariantIndex(row));
-            if entries.is_empty() {
-                continue;
-            }
-            let scores = &prep.sparse_score_columns()[entries.clone()];
-            let entries = || entries.clone().zip(scores.iter().map(|&score| score as usize));
-            let codes = sample_codes(&self.calls[slot * row_bytes..][..row_bytes], people);
-            let usual = (0..4).max_by_key(|&code| codes[code]).unwrap_or(0);
-            let sampled: u64 = codes.iter().sum();
-            let others = sampled - codes[usual];
-            let (mut lanes, mut blocks, mut last) = (0usize, 0usize, usize::MAX);
-            for (entry, score) in entries() {
-                exact.for_each_lane_term(entry, score, |lane, _| {
-                    lanes += 1;
-                    blocks += usize::from(lane / W != last);
-                    last = lane / W;
-                });
-            }
-            let slot = slot as u32;
-            if scorer.walks(others as f64 / sampled as f64, lanes, blocks) {
-                let first = self.walk_terms.len();
-                for (entry, score) in entries() {
-                    let mut counted = exact.counts_missing(entry);
-                    exact.for_each_lane_term(entry, score, |lane, [missing, one, two]| {
-                        // An entry with two lanes counts its missing call in the first.
-                        let counts = u32::from(std::mem::take(&mut counted));
-                        self.walk_terms.push(WalkTerm {
-                            lane: lane as u32,
-                            score: score as u32,
-                            adds: [0, missing, one, two],
-                            counts: [0, counts, 0, 0],
-                        });
-                    });
-                }
-                self.everyone.center(&mut self.walk_terms[first..], usual);
-                if others == 0 && sampled == people as u64 {
-                    self.walk_terms.truncate(first);
-                } else {
-                    self.walks.push(Walk { slot, usual: usual as u8, terms: first..self.walk_terms.len() });
-                }
-                continue;
-            }
-            for (entry, score) in entries() {
-                let mut counted = exact.counts_missing(entry);
-                exact.for_each_lane_term(entry, score, |lane, [missing, one, two]| {
-                    let block = &mut self.blocks[lane / W];
-                    if block.rows.is_empty() {
-                        self.used.push((lane / W) as u32);
-                    }
-                    let (terms, counts) = block.row(slot);
-                    let lane = lane % W;
-                    terms[1][lane] = terms[1][lane].wrapping_add(missing);
-                    terms[2][lane] = terms[2][lane].wrapping_add(one);
-                    terms[3][lane] = terms[3][lane].wrapping_add(two);
-                    counts[lane] += i64::from(std::mem::take(&mut counted));
-                });
-            }
+        let mut terms = Vec::new();
+        for slot in self.earlier..self.rows.len() {
+            let offsets = &scorer.prep.sparse_row_offsets()[self.rows[slot] as usize..][..2];
+            let entries = offsets[0] as usize..offsets[1] as usize;
+            terms.clear();
+            scorer.exact.push_entries(entries.clone(), &scorer.prep.sparse_score_columns()[entries], &mut terms);
+            self.plan_row(slot, &terms, scorer);
+        }
+        let made = sites[self.sites.clone()].iter().flat_map(|site| &site.derived);
+        for (slot, row) in (self.rows.len()..).zip(made) {
+            self.plan_row(slot, &row.terms, scorer);
         }
         for &block in &self.used {
             self.blocks[block as usize].pack(|slot, terms, counted| {
@@ -591,23 +613,60 @@ impl<const W: usize> Batch<W> {
             });
         }
     }
+
+    fn plan_row(&mut self, slot: usize, terms: &[LaneTerm], scorer: &Scorer<'_, W>) {
+        if terms.is_empty() {
+            return;
+        }
+        let codes = sample_codes(&self.calls[slot * scorer.row_bytes..][..scorer.row_bytes], scorer.people);
+        let usual = (0..4).max_by_key(|&code| codes[code]).unwrap_or(0);
+        let sampled: u64 = codes.iter().sum();
+        let others = sampled - codes[usual];
+        let block_of = |term: &LaneTerm| term.lane as usize / W;
+        let blocks = 1 + terms.windows(2).filter(|pair| block_of(&pair[0]) != block_of(&pair[1])).count();
+        if scorer.walks(others as f64 / sampled as f64, terms.len(), blocks) {
+            let first = self.walk_terms.len();
+            self.walk_terms.extend(terms.iter().map(|term| self.tally.center(term, usual)));
+            if others == 0 && sampled == scorer.people as u64 {
+                self.walk_terms.truncate(first);
+            } else {
+                self.walks.push(Walk { slot: slot as u32, usual: usual as u8, terms: first..self.walk_terms.len() });
+            }
+            return;
+        }
+        for term in terms {
+            let block = &mut self.blocks[block_of(term)];
+            if block.rows.is_empty() {
+                self.used.push(block_of(term) as u32);
+            }
+            let (sums, counts) = block.row(slot as u32);
+            let lane = term.lane as usize % W;
+            for (sum, add) in sums[1..].iter_mut().zip(term.adds) {
+                sum[lane] = sum[lane].wrapping_add(add);
+            }
+            counts[lane] += i64::from(term.counts);
+        }
+    }
 }
 
-impl Everyone {
+impl Tally {
     fn new(prep: &PreparationResult) -> Self {
-        Self { lanes: vec![0; prep.exact().stride()], counts: vec![0; prep.score_names.len()] }
+        Self { lanes: vec![0; prep.exact().stride()], counts: vec![0; prep.score_names.len()], conflicts: Vec::new() }
     }
 
-    /// Gives everyone the `usual` call of a row, and leaves in its terms what the others differ by.
-    fn center(&mut self, terms: &mut [WalkTerm], usual: usize) {
-        for term in terms {
-            let (add, count) = (term.adds[usual], term.counts[usual]);
-            let lane = &mut self.lanes[term.lane as usize];
-            *lane = lane.wrapping_add(add);
-            let missing = &mut self.counts[term.score as usize];
-            *missing = missing.wrapping_add(count);
-            term.adds = term.adds.map(|other| other.wrapping_sub(add));
-            term.counts = term.counts.map(|other| other.wrapping_sub(count));
+    /// Gives everyone the `usual` call of a row in one lane, and returns what the others differ by.
+    fn center(&mut self, term: &LaneTerm, usual: usize) -> WalkTerm {
+        let [missing, one, two] = term.adds;
+        let adds = [0, missing, one, two];
+        let counts = [0, u32::from(term.counts), 0, 0];
+        let lane = &mut self.lanes[term.lane as usize];
+        *lane = lane.wrapping_add(adds[usual]);
+        self.counts[term.score as usize] += counts[usual];
+        WalkTerm {
+            lane: term.lane,
+            score: term.score,
+            adds: adds.map(|other| other.wrapping_sub(adds[usual])),
+            counts: counts.map(|other| other.wrapping_sub(counts[usual])),
         }
     }
 }
@@ -862,7 +921,14 @@ impl Sizes {
         let people = prep.num_people_to_score;
         let width = block_width(exact.stride());
         let rows = prep.required_bim_indices.len();
-        let entries = prep.sparse_score_columns().len();
+        // A site reads its rows, perhaps a second time, and makes one for each allele a score names,
+        // of one variant or of the whole site.
+        let (mut entries, mut slots) = (prep.sparse_score_columns().len(), rows);
+        for rule in &prep.complex_rules {
+            let (read, named) = (rule.possible_contexts.len(), rule.score_applications.len());
+            entries += named;
+            slots += read + named.min(4 * read);
+        }
         let blocks = entries.div_ceil(rows.max(1)).min(exact.stride().div_ceil(width));
         let stored = usize::try_from(prep.bytes_per_variant).unwrap_or(usize::MAX);
         let lane_bytes = people.saturating_mul(exact.stride()).saturating_mul(size_of::<i64>());
@@ -876,6 +942,8 @@ impl Sizes {
             cells: lane_bytes.saturating_add(count_bytes),
             // A block's terms and counted flags sit in vectors that may hold twice what they need.
             row: (people.div_ceil(WORD_CALLS) * 8)
+                .saturating_mul(slots)
+                .div_ceil(rows.max(1))
                 .saturating_add(if input.any_order { 0 } else { stored })
                 .saturating_add(blocks * 2 * 5 * width * size_of::<i64>() + 64),
             read: if input.any_order { READ_BYTES.max(stored).min(rows.saturating_mul(stored)) } else { 0 },
@@ -985,41 +1053,34 @@ pub(crate) struct Settings<'a> {
     pub(crate) scored: &'a AtomicU64,
 }
 
-/// What a run gives: every scored person's cells and missing counts from the plan's simple
-/// weights, and the spool it was given, holding the rows the complex pass needs.
-type Outcome<'p> = (Vec<i64>, Vec<u32>, Option<Spool<'p>>);
-
-/// Scores the plan's rows `wanted`, which [`wanted_rows`] gives.
-pub(crate) fn run<'p>(
-    prep: &'p PreparationResult,
-    sources: &[BedSource],
-    wanted: Vec<u32>,
-    spool: Option<Spool<'p>>,
-    settings: &Settings<'_>,
-) -> Result<Outcome<'p>, PipelineError> {
-    match block_width(prep.exact().stride()) {
-        1 => run_blocks::<1>(prep, sources, wanted, spool, settings),
-        4 => run_blocks::<4>(prep, sources, wanted, spool, settings),
-        _ => run_blocks::<8>(prep, sources, wanted, spool, settings),
-    }
+/// What a run gives.
+#[derive(Default)]
+pub(crate) struct Outcome {
+    /// Every scored person's lanes and missing counts.
+    pub(crate) cells: Vec<i64>,
+    pub(crate) counts: Vec<u32>,
+    /// Ascending.
+    pub(crate) conflicts: Vec<Conflict>,
 }
 
-/// The required rows a run reads: those with a simple weight and, when it `spools`, those the
-/// complex pass needs.
-pub(crate) fn wanted_rows(prep: &PreparationResult, spools: bool) -> Vec<u32> {
-    let offsets = prep.sparse_row_offsets();
-    let complex = prep.required_is_complex();
-    (0..prep.required_bim_indices.len())
-        .filter(|&row| offsets[row] < offsets[row + 1] || (spools && complex.get(row).is_some_and(|&flag| flag != 0)))
-        .map(|row| row as u32)
-        .collect()
+/// Scores the plan.
+pub(crate) fn run(
+    prep: &PreparationResult,
+    sources: &[BedSource],
+    settings: &Settings<'_>,
+) -> Result<Outcome, PipelineError> {
+    match block_width(prep.exact().stride()) {
+        1 => run_blocks::<1>(prep, sources, settings),
+        4 => run_blocks::<4>(prep, sources, settings),
+        _ => run_blocks::<8>(prep, sources, settings),
+    }
 }
 
 /// A worker's cells, or the run's.
 struct Part {
     cells: Vec<i64>,
     counts: Vec<u32>,
-    everyone: Everyone,
+    tally: Tally,
 }
 
 impl Part {
@@ -1029,7 +1090,7 @@ impl Part {
         Self {
             cells: vec![0; people * prep.exact().stride()],
             counts: vec![0; people * prep.score_names.len()],
-            everyone: Everyone::new(prep),
+            tally: Tally::new(prep),
         }
     }
 }
@@ -1050,8 +1111,8 @@ fn consume<const W: usize>(
     for batch in full {
         let mut batch = batch?;
         score(&batch, &cells);
-        scored.fetch_add(batch.rows.len() as u64, Ordering::Relaxed);
-        part.everyone.absorb(&mut batch.everyone);
+        scored.fetch_add(batch.scored(), Ordering::Relaxed);
+        part.tally.absorb(&mut batch.tally);
         // The channel holds every batch there is, so this never waits; with no reader left to
         // take one, it fails, and the batch is done with.
         let _ = free.send(batch);
@@ -1059,18 +1120,22 @@ fn consume<const W: usize>(
     Ok(())
 }
 
-fn run_blocks<'p, const W: usize>(
-    prep: &'p PreparationResult,
+fn run_blocks<const W: usize>(
+    prep: &PreparationResult,
     sources: &[BedSource],
-    wanted: Vec<u32>,
-    spool: Option<Spool<'p>>,
     settings: &Settings<'_>,
-) -> Result<Outcome<'p>, PipelineError> {
-    let (shape, _) = plan_shape(prep, settings.budget, settings.split, Input::of(sources))?;
+) -> Result<Outcome, PipelineError> {
     let cohort = Cohort::new(prep);
     if cohort.count == 0 {
-        return Ok((Vec::new(), Vec::new(), spool));
+        return Ok(Outcome::default());
     }
+    let sites = plan_sites(prep)?;
+    let mut input = Input::of(sources);
+    let ahead = (!input.any_order).then(|| Ahead::new(&sites));
+    if let Some(ahead) = &ahead {
+        input.held = input.held.saturating_add(ahead.most().saturating_mul(cohort.row_bytes()));
+    }
+    let (shape, _) = plan_shape(prep, settings.budget, settings.split, input)?;
     let scorer = Scorer::<W> {
         prep,
         exact: prep.exact(),
@@ -1087,24 +1152,22 @@ fn run_blocks<'p, const W: usize>(
             PipelineKind::MultiFile(boundaries) => boundaries.iter().map(|file| file.starting_global_index).collect(),
         },
         cohort,
-        wanted,
+        sites,
         batch_rows: shape.batch_rows,
         next: AtomicUsize::new(0),
-        spool: Mutex::new(spool),
+        ahead: ahead.map(Mutex::new),
     };
     let parts = if shape.readers == 0 {
         read_and_score(&genotypes, &scorer, shape, settings.scored)?
     } else {
         read_ahead(&genotypes, &scorer, shape, settings.scored)?
     };
-    let spool = genotypes.spool.into_inner().unwrap_or_else(PoisonError::into_inner);
-    let (cells, counts) = gather(parts, prep);
-    Ok((cells, counts, spool))
+    Ok(gather(parts, prep))
 }
 
 /// Each worker reads, plans and scores batches of its own, into cells of its own.
 fn read_and_score<const W: usize>(
-    genotypes: &Genotypes<'_, '_>,
+    genotypes: &Genotypes<'_>,
     scorer: &Scorer<'_, W>,
     shape: Shape,
     scored: &AtomicU64,
@@ -1119,11 +1182,11 @@ fn read_and_score<const W: usize>(
             let mut scratch = JobScratch::new();
             let cells = Cells::new(prep, &mut part.cells, &mut part.counts);
             while genotypes.next(&mut batch)? {
-                batch.plan(scorer);
+                batch.plan(scorer, &genotypes.sites);
                 scorer.score_alone(&batch, &cells, &mut scratch);
-                scored.fetch_add(batch.rows.len() as u64, Ordering::Relaxed);
+                scored.fetch_add(batch.scored(), Ordering::Relaxed);
             }
-            part.everyone.absorb(&mut batch.everyone);
+            part.tally.absorb(&mut batch.tally);
             Ok(part)
         })
         .collect()
@@ -1132,7 +1195,7 @@ fn read_and_score<const W: usize>(
 /// Readers read and plan batches ahead of the workers, which score each into cells of their own
 /// or, sharing one set, all together.
 fn read_ahead<const W: usize>(
-    genotypes: &Genotypes<'_, '_>,
+    genotypes: &Genotypes<'_>,
     scorer: &Scorer<'_, W>,
     shape: Shape,
     scored: &AtomicU64,
@@ -1150,7 +1213,7 @@ fn read_ahead<const W: usize>(
             threads.spawn(move || {
                 for mut batch in free {
                     match genotypes.next(&mut batch) {
-                        Ok(true) => batch.plan(scorer),
+                        Ok(true) => batch.plan(scorer, &genotypes.sites),
                         Ok(false) => break,
                         Err(error) => {
                             let _ = full.send(Err(error));
@@ -1198,12 +1261,12 @@ fn read_ahead<const W: usize>(
     })
 }
 
-/// Adds the parts into the first, and to every person what all of them gain.
-fn gather(mut parts: Vec<Part>, prep: &PreparationResult) -> (Vec<i64>, Vec<u32>) {
+/// Adds the parts into the first, and their tallies to every person.
+fn gather(mut parts: Vec<Part>, prep: &PreparationResult) -> Outcome {
     const TOGETHER: usize = 1 << 14;
     let mut total = parts.swap_remove(0);
     for part in &mut parts {
-        total.everyone.absorb(&mut part.everyone);
+        total.tally.absorb(&mut part.tally);
     }
     if !parts.is_empty() {
         total.cells.par_chunks_mut(TOGETHER).enumerate().for_each(|(chunk, cells)| {
@@ -1221,22 +1284,23 @@ fn gather(mut parts: Vec<Part>, prep: &PreparationResult) -> (Vec<i64>, Vec<u32>
             }
         });
     }
-    let Part { mut cells, mut counts, everyone } = total;
-    if everyone.lanes.iter().any(|&lane| lane != 0) {
+    let Part { mut cells, mut counts, mut tally } = total;
+    if tally.lanes.iter().any(|&lane| lane != 0) {
         cells.par_chunks_mut(prep.exact().stride()).with_min_len(64).for_each(|person| {
-            for (cell, add) in person.iter_mut().zip(&everyone.lanes) {
+            for (cell, add) in person.iter_mut().zip(&tally.lanes) {
                 *cell = cell.wrapping_add(*add);
             }
         });
     }
-    if everyone.counts.iter().any(|&count| count != 0) {
+    if tally.counts.iter().any(|&count| count != 0) {
         counts.par_chunks_mut(prep.score_names.len()).with_min_len(64).for_each(|person| {
-            for (count, add) in person.iter_mut().zip(&everyone.counts) {
+            for (count, add) in person.iter_mut().zip(&tally.counts) {
                 *count = count.wrapping_add(*add);
             }
         });
     }
-    (cells, counts)
+    tally.conflicts.sort_unstable();
+    Outcome { cells, counts, conflicts: tally.conflicts }
 }
 
 #[cfg(test)]
@@ -1260,30 +1324,14 @@ mod tests {
         for people in [1usize, 5, 64, 131, 700] {
             let stored: Vec<u8> = (0..people.div_ceil(4)).map(|_| rng.next() as u8).collect();
             let call = |person: usize| (stored[person / 4] >> (2 * (person % 4))) & 3;
-            let some: Vec<usize> = (0..people).filter(|_| rng.next() % 3 != 0).collect();
-            let few: Vec<usize> = (0..people).filter(|person| person % 90 == 4).collect();
-            let turned: Vec<usize> = some.iter().rev().copied().collect();
-            for kept in [some, few, turned] {
-                let first = kept.iter().min().map_or(0, |person| person / 4);
-                let ascending = kept.is_sorted();
-                let pick = if ascending {
-                    let mut bytes: Vec<KeptByte> = Vec::new();
-                    for &person in &kept {
-                        let at = (person / 4 - first) as u32;
-                        if bytes.last().is_none_or(|last| last.at != at) {
-                            bytes.push(KeptByte { at, keep: 0 });
-                        }
-                        bytes.last_mut().unwrap().keep |= 1 << (person % 4);
-                    }
-                    Pick::Ascending(bytes)
-                } else {
-                    Pick::Listed(kept.iter().map(|&p| ((p / 4 - first) as u32, (2 * (p % 4)) as u8)).collect())
-                };
-                let cohort = Cohort { count: kept.len(), start: first, span: stored.len() - first, pick };
+            let some: Vec<u32> = (0..people as u32).filter(|_| rng.next() % 3 != 0).collect();
+            let few: Vec<u32> = (0..people as u32).filter(|person| person % 90 == 4).collect();
+            for kept in [some, few] {
+                let cohort = Cohort::of(&kept);
                 let mut out = vec![0xffu8; cohort.row_bytes()];
-                cohort.pack(&stored[first..], &mut out);
+                cohort.pack(&stored[cohort.start..], &mut out);
                 for (at, &person) in kept.iter().enumerate() {
-                    assert_eq!((out[at / 4] >> (2 * (at % 4))) & 3, call(person), "people {people} at {at}");
+                    assert_eq!((out[at / 4] >> (2 * (at % 4))) & 3, call(person as usize), "people {people} at {at}");
                 }
                 for at in kept.len()..out.len() * 4 {
                     assert_eq!((out[at / 4] >> (2 * (at % 4))) & 3, 0, "past the last of {}", kept.len());

@@ -110,7 +110,7 @@ fn main() {
         "people={} scores={} matched={} nnz={} prep_ms={:.3} compute_ms={:.3} reference_rows={} max_abs={max_abs:.12e} max_relative={max_relative:.12e}",
         prep.num_people_to_score,
         columns,
-        prep.num_reconciled_variants,
+        prep.required_bim_indices.len(),
         prep.sparse_weights().len(),
         preparation.as_secs_f64() * 1000.0,
         compute.as_secs_f64() * 1000.0,

@@ -502,7 +502,6 @@ pub(super) fn expand_plan(
         complex,
         names: partition.column_names(&plan.names),
         counts,
-        flags: plan.flags,
         starts: plan.starts,
         total_variants: plan.total_variants,
     })
@@ -661,7 +660,6 @@ mod tests {
             }],
             names: vec!["A".to_string(), "B".to_string()],
             counts: vec![2, 2],
-            flags: vec![0, 1, 0],
             starts: vec![0],
             total_variants: 3,
         }
@@ -690,7 +688,6 @@ mod tests {
         assert_eq!(expanded.counts, [2, 0, 1, 1, 2, 1, 1, 0]);
         assert_eq!(baseline, &[0.0, 0.0, 0.0, 0.0, 2.25, 0.25, 2.0, 0.0]);
         assert_eq!(expanded.required, plan().required);
-        assert_eq!(expanded.flags, plan().flags);
         let rule = &expanded.complex[0];
         assert_eq!(rule.score_applications.len(), 2);
         assert_eq!(

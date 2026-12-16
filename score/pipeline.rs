@@ -1,27 +1,21 @@
-//! Scores a prepared plan: what memory it may take, its genotype files, the engine's pass over
-//! them, and then the sites whose doses read several rows.
+//! Scores a prepared plan: what memory it may take, its genotype files and the engine's pass over
+//! them.
 
 use crate::adapt_plink2::GenomeBuild;
 use crate::pipeline_error::PipelineError;
-use crate::score::complex::{ComplexVariantResolver, resolve_complex_variants};
+use crate::score::complex::conflict_report;
 use crate::score::engine::{self, Input, Settings};
 pub use crate::score::engine::{Dispatch, Split};
 use crate::score::io::{self, BedSource};
-use crate::score::types::{BimRowIndex, PipelineKind, PreparationResult};
-use ahash::AHashMap;
+use crate::score::types::PreparationResult;
 use crossbeam_channel::{Receiver, RecvTimeoutError, bounded};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
-use memmap2::{Mmap, MmapOptions};
-use std::fs::{self, File};
-use std::io::{BufWriter, IsTerminal, Write};
-use std::path::{Path, PathBuf};
-use std::process;
+use std::io::IsTerminal;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-const SPOOL_BUFFER_SIZE: usize = 8 * 1024 * 1024;
 const DEFAULT_RAM_FRACTION_NUMERATOR: u64 = 7;
 const DEFAULT_RAM_FRACTION_DENOMINATOR: u64 = 10;
 
@@ -189,21 +183,13 @@ pub fn run(context: &PipelineContext) -> Result<(Vec<i64>, Vec<u32>), PipelineEr
 /// [`run`] on the plan's genotype files, opened.
 fn run_on(
     context: &PipelineContext,
-    mut sources: Vec<BedSource>,
+    sources: Vec<BedSource>,
 ) -> Result<(Vec<i64>, Vec<u32>), PipelineError> {
     let prep = &context.prep_result;
-    // The complex pass reads local files where they are. Any other source gives its rows once, in
-    // order, so the rows that pass needs are set aside as the engine reads them.
-    let complex = !prep.complex_rules.is_empty();
-    let spools = complex && !Input::of(&sources).any_order;
-    let spool = if spools { Some(Spool::create(prep)?) } else { None };
-    let spool_path = spool.as_ref().map(|spool| spool.path.clone());
-
-    let wanted = engine::wanted_rows(prep, spools);
-    let total = wanted.len() as u64;
+    let total = prep.required_bim_indices.len() as u64;
     let scored = Arc::new(AtomicU64::new(0));
     let bar = create_progress_bar(total, "Computing scores...");
-    let passed = thread::scope(|scope| {
+    let outcome = thread::scope(|scope| {
         let (progress_lifetime, completion) = bounded(0);
         let (count, shown) = (Arc::clone(&scored), bar.clone());
         scope.spawn(move || update_pipeline_progress(count, shown, total, completion));
@@ -213,35 +199,15 @@ fn run_on(
             split: context.split,
             scored: &scored,
         };
-        let passed = engine::run(prep, &sources, wanted, spool, &settings);
+        let outcome = engine::run(prep, &sources, &settings);
         drop(progress_lifetime);
-        passed
-    });
-    let (mut cells, mut counts, spool) = match passed {
-        Ok(passed) => passed,
-        Err(error) => {
-            if let Some(path) = spool_path
-                && let Err(e) = fs::remove_file(&path)
-            {
-                eprintln!("> Warning: Failed to delete complex spool {}: {e}", path.display());
-            }
-            return Err(error);
-        }
-    };
+        outcome
+    })?;
     bar.finish_with_message("Computation complete.");
-
-    if let Some(spool) = spool {
-        spool.resolve(prep, &mut cells, &mut counts)?;
-    } else if complex {
-        let resolver = match &prep.pipeline_kind {
-            PipelineKind::SingleFile(_) => ComplexVariantResolver::from_single_source(sources.swap_remove(0)),
-            PipelineKind::MultiFile(boundaries) => {
-                ComplexVariantResolver::from_multi_sources(sources, boundaries.clone())?
-            }
-        };
-        resolve_complex_variants(&resolver, prep, &mut cells, &mut counts)?;
+    if let Some(warning) = conflict_report(&outcome.conflicts, prep) {
+        eprintln!("{warning}");
     }
-    Ok((cells, counts))
+    Ok((outcome.cells, outcome.counts))
 }
 
 // ---------------------------------------------------------------------------------- progress
@@ -342,229 +308,31 @@ fn update_pipeline_progress(
     }
 }
 
-// ------------------------------------------------------------------------------------- spool
-
-/// The rows the complex pass reads, set aside on local disk while the engine reads them from a
-/// source that gives each row once. A row keeps only the bytes that hold scored people.
-pub(crate) struct Spool<'a> {
-    prep: &'a PreparationResult,
-    path: PathBuf,
-    writer: BufWriter<File>,
-    offsets: AHashMap<BimRowIndex, u64>,
-    row: Vec<u8>,
-}
-
-impl<'a> Spool<'a> {
-    fn create(prep: &'a PreparationResult) -> Result<Self, PipelineError> {
-        let genotypes = match &prep.pipeline_kind {
-            PipelineKind::SingleFile(path) => path,
-            PipelineKind::MultiFile(boundaries) => &boundaries[0].bed_path,
-        };
-        let (directory, stem) = derive_spool_destination(genotypes);
-        fs::create_dir_all(&directory).map_err(|e| {
-            PipelineError::Io(format!("Failed to create spool directory {}: {e}", directory.display()))
-        })?;
-        let path = directory.join(unique_spool_filename(&stem));
-        let file = File::create(&path)
-            .map_err(|e| PipelineError::Io(format!("Failed to create spool file {}: {e}", path.display())))?;
-        let rows = prep.required_is_complex().iter().filter(|&&flag| flag != 0).count();
-        eprintln!(
-            "> Spooling complex genotypes locally: {rows} variants, {} to {}",
-            format_bytes(rows.saturating_mul(prep.spool_bytes_per_variant() as usize)),
-            path.display()
-        );
-        Ok(Self {
-            prep,
-            path,
-            writer: BufWriter::with_capacity(SPOOL_BUFFER_SIZE, file),
-            offsets: AHashMap::with_capacity(rows),
-            row: Vec::new(),
-        })
-    }
-
-    /// Sets aside required row `row`, given its stored bytes from byte `start` on.
-    pub(crate) fn write(&mut self, row: u32, stored: &[u8], start: usize) -> Result<(), PipelineError> {
-        self.row.clear();
-        self.row.extend(self.prep.spool_compact_byte_index().iter().map(|&byte| stored[byte as usize - start]));
-        let offset = self.offsets.len() as u64 * self.row.len() as u64;
-        self.offsets.insert(self.prep.required_bim_indices[row as usize], offset);
-        self.writer
-            .write_all(&self.row)
-            .map_err(|e| PipelineError::Io(format!("Failed to write complex spool: {e}")))
-    }
-
-    /// Runs the complex pass over the rows set aside, and removes them.
-    fn resolve(
-        self,
-        prep: &Arc<PreparationResult>,
-        cells: &mut [i64],
-        counts: &mut [u32],
-    ) -> Result<(), PipelineError> {
-        let Self { path, mut writer, offsets, .. } = self;
-        let flushed =
-            writer.flush().map_err(|e| PipelineError::Io(format!("Failed to flush complex variant spool: {e}")));
-        // Closed as well as unmapped before it is unlinked, for the reason `with_spool` gives.
-        drop(writer);
-        let width = prep.spool_bytes_per_variant();
-        with_spool(
-            &path,
-            width,
-            |mmap| {
-                flushed?;
-                let resolver = ComplexVariantResolver::from_spool(
-                    Arc::new(mmap),
-                    offsets,
-                    width,
-                    Arc::new(prep.spool_dense_map().to_vec()),
-                );
-                resolve_complex_variants(&resolver, prep, cells, counts)
-            },
-            |path| fs::remove_file(path),
-        )
-    }
-}
-
-/// Maps the complex-variant spool at `path` read-only (one zero byte when no spooled row has
-/// bytes), hands the mapping to `resolve`, and removes the spool with `remove` once `resolve` has
-/// returned, whether or not it succeeded. `resolve` owns the mapping, so the mapping has ended when
-/// the spool is unlinked: on NFS a file unlinked while it is still mapped is silly-renamed to a
-/// `.nfsXXXX` file, which stayed in the output directory until the mapping ended, or for good if
-/// the process died first (#2395).
-fn with_spool<T>(
-    path: &Path,
-    spool_bytes_per_variant: u64,
-    resolve: impl FnOnce(Mmap) -> Result<T, PipelineError>,
-    remove: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<T, PipelineError> {
-    let resolved = map_spool(path, spool_bytes_per_variant).and_then(resolve);
-    let removed = remove(path);
-    let value = resolved?;
-    if let Err(e) = removed {
-        eprintln!(
-            "> Warning: Failed to delete complex spool {}: {}",
-            path.display(),
-            e
-        );
-    }
-    Ok(value)
-}
-
-fn map_spool(path: &Path, spool_bytes_per_variant: u64) -> Result<Mmap, PipelineError> {
-    if spool_bytes_per_variant == 0 {
-        let mut anon = MmapOptions::new().len(1).map_anon().map_err(|e| {
-            PipelineError::Io(format!(
-                "Failed to allocate anonymous mapping for empty complex spool: {e}"
-            ))
-        })?;
-        anon.copy_from_slice(&[0u8]);
-        return anon.make_read_only().map_err(|e| {
-            PipelineError::Io(format!(
-                "Failed to convert anonymous mapping to read-only: {e}"
-            ))
-        });
-    }
-    let spool_file = File::open(path).map_err(|e| {
-        PipelineError::Io(format!(
-            "Failed to open complex variant spool {}: {e}",
-            path.display()
-        ))
-    })?;
-    unsafe { Mmap::map(&spool_file) }.map_err(|e| {
-        PipelineError::Io(format!(
-            "Failed to memory-map complex variant spool {}: {e}",
-            path.display()
-        ))
-    })
-}
-
-fn derive_spool_destination(base_path: &Path) -> (PathBuf, String) {
-    let stem = base_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "gnomon_results".to_string());
-    if io::is_remote(base_path) {
-        (Path::new(".").to_path_buf(), stem)
-    } else {
-        let dir = match base_path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => Path::new(".").to_path_buf(),
-        };
-        (dir, stem)
-    }
-}
-
-fn unique_spool_filename(stem: &str) -> String {
-    let pid = process::id();
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_else(|_| Duration::from_secs(0));
-    let timestamp = now.as_nanos();
-    let random_component: u32 = rand::random();
-    format!(
-        "{}.{}.{}.{}.complex_spool.bin",
-        stem, pid, timestamp, random_component
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The spool is unlinked once no mapping of it is left, whether its rows resolved or not, and
-    /// it is unlinked either way (#2395).
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_spool_is_unmapped_before_it_is_unlinked() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cohort.1.2.3.complex_spool.bin");
-        for fails in [false, true] {
-            std::fs::write(&path, [1u8, 2, 3, 4]).unwrap();
-            let shown = std::fs::canonicalize(&path).unwrap();
-            let mapped = || std::fs::read_to_string("/proc/self/maps").unwrap().contains(shown.to_str().unwrap());
-            let result = with_spool(
-                &path,
-                4,
-                |mmap| {
-                    assert_eq!(&mmap[..], [1, 2, 3, 4]);
-                    assert!(mapped(), "the resolver reads the spool through its mapping");
-                    if fails { Err(PipelineError::Compute("resolution failed".into())) } else { Ok(()) }
-                },
-                |spool| {
-                    assert!(!mapped(), "the spool is still mapped when it is unlinked");
-                    std::fs::remove_file(spool)
-                },
-            );
-            assert_eq!(result.is_ok(), !fails);
-            assert!(!path.exists());
-        }
-    }
+    use crate::score::cells::ExactPlan;
+    use crate::score::types::{PersonSubset, PipelineKind};
+    use std::fs;
 
     fn memory_test_prep(people: usize, scores: usize) -> PreparationResult {
         let names: Vec<String> = (0..scores).map(|i| format!("S{i}")).collect();
-        PreparationResult::new(
-            crate::score::cells::ExactPlan::new(Vec::new(), &[], &[], &[0], &[], &names)
-                .expect("empty plan"),
-            vec![],
-            vec![0],
-            vec![],
-            vec![],
-            names,
-            vec![0; scores],
-            crate::score::types::PersonSubset::All,
-            vec![],
-            people,
-            people,
-            0,
-            0,
-            people.div_ceil(4) as u64,
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            vec![],
-            0,
-            PipelineKind::SingleFile(PathBuf::from("memory-test")),
-        )
+        PreparationResult {
+            exact: ExactPlan::new(Vec::new(), &[], &[], &[0], &[], &names).expect("empty plan"),
+            sparse_score_columns: vec![],
+            sparse_row_offsets: vec![0],
+            required_bim_indices: vec![],
+            complex_rules: vec![],
+            output_idx_to_fam_idx: vec![],
+            score_names: names,
+            score_variant_counts: vec![0; scores],
+            person_subset: PersonSubset::All,
+            final_person_iids: vec![],
+            num_people_to_score: people,
+            total_variants_in_bim: 0,
+            bytes_per_variant: people.div_ceil(4) as u64,
+            pipeline_kind: PipelineKind::SingleFile("memory-test".into()),
+        }
     }
 
     #[test]
@@ -684,30 +452,8 @@ mod tests {
         }
     }
 
-    /// A `.bed` whose rows may each be read once and in order, as a remote or decoded one gives them.
-    struct Once {
-        bytes: Vec<u8>,
-        reached: std::sync::Mutex<u64>,
-    }
-
-    impl io::ByteRangeSource for Once {
-        fn len(&self) -> u64 {
-            self.bytes.len() as u64
-        }
-
-        fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), PipelineError> {
-            let mut reached = self.reached.lock().unwrap();
-            if offset < *reached {
-                return Err(PipelineError::Io(format!("byte {offset} was read already")));
-            }
-            *reached = offset + dst.len() as u64;
-            dst.copy_from_slice(&self.bytes[offset as usize..][..dst.len()]);
-            Ok(())
-        }
-    }
-
-    /// Sources that give each row once score as local files do, complex sites included, through a
-    /// spool that is gone afterwards, also when the genotypes turn out too short.
+    /// Sources that give each row once score as local files do, sites that read several rows
+    /// included, and say so when the genotypes turn out too short.
     #[test]
     fn sources_that_give_each_row_once_score_like_local_files() {
         let dir = tempfile::tempdir().unwrap();
@@ -746,12 +492,6 @@ mod tests {
         fs::write(&table, &weights).unwrap();
         let keep = dir.path().join("keep.txt");
         fs::write(&keep, (40..people).step_by(3).map(|i| format!("I{i}\n")).collect::<String>()).unwrap();
-        let spools = || {
-            fs::read_dir(dir.path())
-                .unwrap()
-                .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().contains("complex_spool"))
-                .count()
-        };
         for subset in [None, Some(keep.as_path())] {
             let prep = Arc::new(
                 crate::score::prepare::prepare_for_computation(
@@ -763,18 +503,13 @@ mod tests {
                 .unwrap(),
             );
             assert_eq!(prep.complex_rules.len(), rows / 9);
-            let once = |bytes: &[u8]| {
-                let source = Once { bytes: bytes.to_vec(), reached: std::sync::Mutex::new(0) };
-                vec![BedSource::from_byte_source(Arc::new(source))]
-            };
             let want = run(&PipelineContext::new(Arc::clone(&prep))).unwrap();
             for split in [Split::Decide, Split::Rows, Split::People] {
                 let mut context = PipelineContext::new(Arc::clone(&prep));
                 context.split = split;
-                assert!(run_on(&context, once(&bed)).unwrap() == want, "{split:?}");
-                let short = run_on(&context, once(&bed[..bed.len() - 1])).unwrap_err().to_string();
+                assert!(run_on(&context, io::once(bed.clone())).unwrap() == want, "{split:?}");
+                let short = run_on(&context, io::once(bed[..bed.len() - 1].to_vec())).unwrap_err().to_string();
                 assert!(short.contains("read past the end"), "{short}");
-                assert_eq!(spools(), 0, "{split:?}");
             }
         }
     }
@@ -805,25 +540,5 @@ mod tests {
         );
         worker.join().expect("worker");
         assert_eq!(observed_count.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn derive_spool_destination_remote_paths_default_to_current_dir() {
-        let (dir, stem) = derive_spool_destination(Path::new("gs://bucket/data/sample.bed"));
-        assert_eq!(dir, Path::new("."));
-        assert_eq!(stem, "sample");
-
-        let (dir_http, stem_http) =
-            derive_spool_destination(Path::new("https://example.com/study/run"));
-        assert_eq!(dir_http, Path::new("."));
-        assert_eq!(stem_http, "run");
-    }
-
-    #[test]
-    fn derive_spool_destination_local_paths_use_parent_directory() {
-        let path = Path::new("/tmp/project/cohort1.bed");
-        let (dir, stem) = derive_spool_destination(path);
-        assert_eq!(dir, Path::new("/tmp/project"));
-        assert_eq!(stem, "cohort1");
     }
 }

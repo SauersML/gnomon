@@ -20,7 +20,8 @@ pub(crate) const MAX_GROUPS: usize = 16;
 pub(crate) const TILE: usize = 2048;
 /// Calls in a word.
 pub(crate) const WORD_CALLS: usize = 32;
-const LOW_BITS: u64 = 0x5555_5555_5555_5555;
+/// The low bit of every call.
+pub(crate) const LOW_BITS: u64 = 0x5555_5555_5555_5555;
 /// A tile of a row that is not there: everyone's call is 00, which adds nothing.
 static ABSENT: [u8; TILE / 4] = [0; TILE / 4];
 

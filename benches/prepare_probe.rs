@@ -32,7 +32,7 @@ fn main() {
         println!(
             "rep={rep} ms={:.3} variants={}",
             elapsed.as_secs_f64() * 1000.0,
-            prep.num_reconciled_variants
+            prep.required_bim_indices.len()
         );
         if first.is_none() {
             first = Some(prep);

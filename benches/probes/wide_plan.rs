@@ -40,6 +40,6 @@ fn main() {
         println!("rep={rep} before_ms={:.3} after_ms={:.3} compute_ms={:.3} people={} scores={} matched={} nnz={}",
             before_time.as_secs_f64()*1000.0, after_time.as_secs_f64()*1000.0, compute.as_secs_f64()*1000.0,
             after_context.prep_result.num_people_to_score, after_context.prep_result.score_names.len(),
-            after_context.prep_result.num_reconciled_variants, after_context.prep_result.sparse_weights().len());
+            after_context.prep_result.required_bim_indices.len(), after_context.prep_result.sparse_weights().len());
     }
 }

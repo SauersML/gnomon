@@ -170,35 +170,20 @@ pub enum PersonSubset {
     Indices(Vec<u32>),
 }
 
-/// A "proof token" containing the complete, validated, and "compiled" blueprint for a
-/// polygenic score calculation.
-///
-/// The successful creation of this struct is a guarantee that all input files were
-/// valid and consistent. It contains the hyper-optimized data matrices that the
-/// compute engine will execute.
+/// A checked and compiled plan: what [`crate::score::prepare`] makes of the inputs and a run reads.
 #[derive(Debug)]
 pub struct PreparationResult {
-    // --- Private, compiled data matrices ---
-    // These fields are private to guarantee their invariants. They are created once
-    // by the `prepare` module and can only be read by downstream modules.
-    exact: ExactPlan,
-    sparse_score_columns: Vec<u32>,
-    sparse_row_offsets: Vec<u64>,
+    pub(crate) exact: ExactPlan,
+    pub(crate) sparse_score_columns: Vec<u32>,
+    pub(crate) sparse_row_offsets: Vec<u64>,
 
     // --- Public metadata & lookup tables ---
-    /// The sorted list of original `.bim` row indices for the "fast path."
-    /// This is used by the I/O producer to filter the `.bed` file for all
-    /// simple, unambiguous variants. The indices are global across all filesets.
+    /// The `.bim` rows a run reads, ascending and counted across all filesets: every row with a
+    /// weight, and every row of a site in `complex_rules`.
     pub required_bim_indices: Vec<BimRowIndex>,
-    /// A list of self-contained, grouped rules for variants that require complex,
-    /// deferred resolution (the "slow path"). Each rule represents one unique
-    /// complex variant and all scores that use it.
+    /// The sites whose doses read several rows, each with every score row that names an allele there.
     pub complex_rules: Vec<GroupedComplexRule>,
-    /// A map from a person's original .fam index to their compact output index.
-    /// `None` if the person is not in the scored subset.
-    pub person_fam_to_output_idx: Vec<Option<OutputPersonIndex>>,
     /// A map from the final, compact output index back to the original .fam file index.
-    /// This is a critical optimization for the variant-major path.
     pub output_idx_to_fam_idx: Vec<OriginalPersonIndex>,
     /// The names of the scores being calculated, corresponding to matrix columns.
     pub score_names: Vec<String>,
@@ -213,81 +198,15 @@ pub struct PreparationResult {
     pub final_person_iids: Vec<String>,
     /// The number of individuals that will actually be scored in this run.
     pub num_people_to_score: usize,
-    /// The total number of individuals found in the original .fam file.
-    pub total_people_in_fam: usize,
     /// The total number of variants found across all original .bim files.
     pub total_variants_in_bim: u64,
-    /// The number of variants successfully reconciled and included in the matrices.
-    /// This corresponds to the number of rows in the compiled matrices.
-    pub num_reconciled_variants: usize,
-    /// The number of bytes per variant in the .bed file, calculated as CEIL(total_people_in_fam / 4).
+    /// The number of bytes per variant in the .bed file: one for every four people of the .fam file.
     pub bytes_per_variant: u64,
-    /// Flags indicating whether the required BIM indices correspond to complex contexts.
-    required_is_complex: Vec<u8>,
-    /// Mapping of kept byte positions used for complex variant spooling.
-    /// Entries are sorted and unique to allow linear compaction during streaming.
-    spool_compact_byte_index: Vec<u32>,
-    /// Dense lookup table mapping original byte indices to compact spool indices.
-    spool_dense_map: Vec<i32>,
-    /// The number of bytes written per spooled variant row.
-    spool_bytes_per_variant: u64,
     /// The type-safe representation of the I/O pipeline strategy.
     pub pipeline_kind: PipelineKind,
 }
 
 impl PreparationResult {
-    /// The constructor is crate-private, enforcing the "Airlock" pattern.
-    /// Only the `prepare` module can construct this "proof token".
-    pub fn new(
-        exact: ExactPlan,
-        sparse_score_columns: Vec<u32>,
-        sparse_row_offsets: Vec<u64>,
-        required_bim_indices: Vec<BimRowIndex>,
-        complex_rules: Vec<GroupedComplexRule>,
-        score_names: Vec<String>,
-        score_variant_counts: Vec<u32>,
-        person_subset: PersonSubset,
-        final_person_iids: Vec<String>,
-        num_people_to_score: usize,
-        total_people_in_fam: usize,
-        total_variants_in_bim: u64,
-        num_reconciled_variants: usize,
-        bytes_per_variant: u64,
-        person_fam_to_output_idx: Vec<Option<OutputPersonIndex>>,
-        output_idx_to_fam_idx: Vec<OriginalPersonIndex>,
-        required_is_complex: Vec<u8>,
-        spool_compact_byte_index: Vec<u32>,
-        spool_dense_map: Vec<i32>,
-        spool_bytes_per_variant: u64,
-        pipeline_kind: PipelineKind,
-    ) -> Self {
-        Self {
-            exact,
-            sparse_score_columns,
-            sparse_row_offsets,
-            required_bim_indices,
-            complex_rules,
-            score_names,
-            score_variant_counts,
-            person_subset,
-            final_person_iids,
-            num_people_to_score,
-            total_people_in_fam,
-            total_variants_in_bim,
-            num_reconciled_variants,
-            bytes_per_variant,
-            person_fam_to_output_idx,
-            output_idx_to_fam_idx,
-            required_is_complex,
-            spool_compact_byte_index,
-            spool_dense_map,
-            spool_bytes_per_variant,
-            pipeline_kind,
-        }
-    }
-
-    // --- Public Getters for Private Data ---
-
     /// The plan's weights as exact integers, and the rounding of finished cells.
     #[inline(always)]
     pub fn exact(&self) -> &ExactPlan {
@@ -334,54 +253,6 @@ impl PreparationResult {
             .saturating_add(self.sparse_score_columns.capacity() * std::mem::size_of::<u32>())
             .saturating_add(self.sparse_row_offsets.capacity() * std::mem::size_of::<u64>())
     }
-
-    #[inline(always)]
-    pub fn sparse_row_range(&self, variant_idx: ReconciledVariantIndex) -> std::ops::Range<usize> {
-        let idx = variant_idx.0 as usize;
-        debug_assert!(idx + 1 < self.sparse_row_offsets.len());
-        let start = self.sparse_row_offsets[idx] as usize;
-        let end = self.sparse_row_offsets[idx + 1] as usize;
-        debug_assert!(end >= start);
-        debug_assert!(end <= self.sparse_score_columns.len());
-        start..end
-    }
-
-    #[inline(always)]
-    pub fn variant_csr_view(&self, reconciled_idx: ReconciledVariantIndex) -> VariantCsrView<'_> {
-        let range = self.sparse_row_range(reconciled_idx);
-        VariantCsrView {
-            score_columns: &self.sparse_score_columns[range.clone()],
-            first_entry: range.start,
-        }
-    }
-
-    #[inline(always)]
-    pub fn original_person_index_for_output(
-        &self,
-        output_idx: OutputPersonIndex,
-    ) -> OriginalPersonIndex {
-        self.output_idx_to_fam_idx[output_idx.0 as usize]
-    }
-
-    #[inline(always)]
-    pub fn required_is_complex(&self) -> &[u8] {
-        &self.required_is_complex
-    }
-
-    #[inline(always)]
-    pub fn spool_compact_byte_index(&self) -> &[u32] {
-        &self.spool_compact_byte_index
-    }
-
-    #[inline(always)]
-    pub fn spool_dense_map(&self) -> &[i32] {
-        &self.spool_dense_map
-    }
-
-    #[inline(always)]
-    pub fn spool_bytes_per_variant(&self) -> u64 {
-        self.spool_bytes_per_variant
-    }
 }
 
 // ========================================================================================
@@ -396,11 +267,6 @@ impl PreparationResult {
 #[repr(transparent)]
 pub struct OriginalPersonIndex(pub u32);
 
-/// An index into the compact, scored output person domain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct OutputPersonIndex(pub u32);
-
 /// An index into the original, full .bim file.
 /// This wraps a u64, which is sufficient for a virtually unlimited number of
 /// variants when merging filesets. This is a zero-cost abstraction.
@@ -408,56 +274,7 @@ pub struct OutputPersonIndex(pub u32);
 #[repr(transparent)]
 pub struct BimRowIndex(pub u64);
 
-/// An index into the reconciled variant rows.
-/// This wraps a u32, which is sufficient for >4 billion variants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct ReconciledVariantIndex(pub u32);
-
 /// An index corresponding to a specific score (a column in the conceptual matrix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct ScoreColumnIndex(pub usize);
-
-/// An index into the flattened CSR non-zero entry arrays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct CsrEntryIndex(pub usize);
-
-/// One matched CSR contribution for a variant: its score and its entry in the exact plan.
-#[derive(Debug, Clone, Copy)]
-pub struct CsrContribution {
-    pub score_column: ScoreColumnIndex,
-    pub entry: usize,
-}
-
-/// A read-only view over one variant's CSR contributions.
-#[derive(Debug, Clone, Copy)]
-pub struct VariantCsrView<'a> {
-    score_columns: &'a [u32],
-    first_entry: usize,
-}
-
-impl<'a> VariantCsrView<'a> {
-    #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.score_columns.is_empty()
-    }
-
-    #[inline(always)]
-    pub fn len(&self) -> usize {
-        self.score_columns.len()
-    }
-
-    /// Walks the row by index: an iterator adapter over the slice can stay out of line in
-    /// builds with several codegen units, a call per row visit in the scoring loops.
-    #[inline(always)]
-    pub fn iter(&self) -> impl Iterator<Item = CsrContribution> + 'a {
-        let score_columns = self.score_columns;
-        let first_entry = self.first_entry;
-        (0..score_columns.len()).map(move |i| CsrContribution {
-            score_column: ScoreColumnIndex(score_columns[i] as usize),
-            entry: first_entry + i,
-        })
-    }
-}

@@ -16,6 +16,7 @@ use ahash::AHashMap;
 use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::fmt;
+use std::ops::Range;
 
 const FLIPPED: u8 = 1;
 const COUNTED: u8 = 2;
@@ -40,7 +41,7 @@ const BAND_WORDS: usize = 5;
 
 /// Where a term goes in one person's lanes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Target {
+struct Target {
     lane: usize,
     split: Option<Split>,
 }
@@ -75,6 +76,31 @@ impl fmt::Display for PlanError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Invariant(message) | Self::Unrepresentable(message) => f.write_str(message),
+        }
+    }
+}
+
+/// What one row adds to one lane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LaneTerm {
+    pub(crate) lane: u32,
+    pub(crate) score: u32,
+    /// For PLINK calls 01, 10 and 11: missing, one dose and two. Call 00 adds nothing.
+    pub(crate) adds: [i64; 3],
+    /// Whether a missing call counts one missing for the score.
+    pub(crate) counts: bool,
+}
+
+/// Appends the lanes `target` takes `adds` in. Of two, the first counts the missing call.
+#[inline(always)]
+fn push_term(score: u32, target: Target, adds: [i128; 3], counts: bool, terms: &mut Vec<LaneTerm>) {
+    let lane = target.lane as u32;
+    match target.split {
+        None => terms.push(LaneTerm { lane, score, adds: adds.map(|add| add as i64), counts }),
+        Some(split) => {
+            let parts = adds.map(|add| split.parts(add));
+            terms.push(LaneTerm { lane, score, adds: parts.map(|(low, _)| low), counts });
+            terms.push(LaneTerm { lane: lane + 1, score, adds: parts.map(|(_, high)| high), counts: false });
         }
     }
 }
@@ -852,18 +878,10 @@ impl ExactPlan {
         self.stride
     }
 
-    /// Whether every score is one band in one lane without limbs, so score `s` is lane `s` and
-    /// [`Self::narrow_entry`] gives every entry.
+    /// Whether every score is one band in one lane without limbs, so score `s` is lane `s`.
     #[inline(always)]
     pub fn one_lane_per_score(&self) -> bool {
         self.one_lane_per_score
-    }
-
-    /// `entry`'s weight at its score's scale and whether it is flipped, for a plan with one lane per
-    /// score, where every weight fits i64.
-    #[inline(always)]
-    pub fn narrow_entry(&self, entry: usize) -> (i64, bool) {
-        (self.weights[entry], self.flags[entry] & FLIPPED != 0)
     }
 
     /// The bytes this plan holds on the heap: its per-entry vectors at their capacity, the wide
@@ -908,52 +926,42 @@ impl ExactPlan {
         }
     }
 
-    /// Whether `entry` is the first of its score in its row, so a missing call there counts.
+    /// What `entry` adds for PLINK codes 01, 10 and 11: the missing call's cancellation of the
+    /// flipped-allele baseline, one dose and two doses of its weight.
     #[inline(always)]
-    pub fn counts_missing(&self, entry: usize) -> bool {
-        self.flags[entry] & COUNTED != 0
-    }
-
-    /// Where the terms of `entry`, an entry of `score`, go.
-    #[inline(always)]
-    pub fn entry_target(&self, entry: usize, score: usize) -> Target {
-        self.scores[score].bands[self.band_of(entry, score)].target
-    }
-
-    /// What `entry` adds for PLINK codes [00, 01, 10, 11]: nothing, the missing call's
-    /// cancellation of the flipped-allele baseline, one dose and two doses of its weight.
-    #[inline(always)]
-    pub fn entry_terms(&self, entry: usize) -> [i128; 4] {
+    fn entry_terms(&self, entry: usize) -> [i128; 3] {
         let weight = self.weight(entry);
         let missing = if self.flags[entry] & FLIPPED != 0 {
             2 * weight
         } else {
             0
         };
-        [0, missing, weight, 2 * weight]
+        [missing, weight, 2 * weight]
     }
 
-    /// Calls `visit` with each lane that `entry`, an entry of `score`, adds to, and what it adds
-    /// there for PLINK codes 01, 10 and 11; code 00 adds nothing.
-    #[inline(always)]
-    pub(crate) fn for_each_lane_term(&self, entry: usize, score: usize, mut visit: impl FnMut(usize, [i64; 3])) {
+    /// Appends what the entries `entries` of one row, whose scores are `scores`, add to each lane.
+    pub(crate) fn push_entries(&self, entries: Range<usize>, scores: &[u32], terms: &mut Vec<LaneTerm>) {
+        let entries = entries.zip(scores);
         if self.one_lane_per_score {
-            let (weight, flipped) = self.narrow_entry(entry);
-            let two = weight.wrapping_mul(2);
-            visit(score, [if flipped { two } else { 0 }, weight, two]);
+            terms.extend(entries.map(|(entry, &score)| {
+                let (weight, flags) = (self.weights[entry], self.flags[entry]);
+                let two = weight.wrapping_mul(2);
+                let missing = if flags & FLIPPED != 0 { two } else { 0 };
+                LaneTerm { lane: score, score, adds: [missing, weight, two], counts: flags & COUNTED != 0 }
+            }));
             return;
         }
-        let Target { lane, split } = self.entry_target(entry, score);
-        let [_, missing, one, two] = self.entry_terms(entry);
-        let terms = [missing, one, two];
-        match split {
-            None => visit(lane, terms.map(|term| term as i64)),
-            Some(split) => {
-                let parts = terms.map(|term| split.parts(term));
-                visit(lane, parts.map(|(low, _)| low));
-                visit(lane + 1, parts.map(|(_, high)| high));
-            }
+        for (entry, &score) in entries {
+            let target = self.scores[score as usize].bands[self.band_of(entry, score as usize)].target;
+            push_term(score, target, self.entry_terms(entry), self.flags[entry] & COUNTED != 0, terms);
         }
+    }
+
+    /// Appends what a site's row, whose calls count the copies of the allele `weight` is for, adds
+    /// to `score`. An unknown dose adds nothing.
+    pub(crate) fn push_application(&self, score: usize, weight: f64, counts: bool, terms: &mut Vec<LaneTerm>) {
+        let (band, weight) = self.application_band(score, weight);
+        push_term(score as u32, self.scores[score].bands[band].target, [0, weight, 2 * weight], counts, terms);
     }
 
     /// The score each lane belongs to.
@@ -965,19 +973,6 @@ impl ExactPlan {
             }
         }
         lanes
-    }
-
-    /// Adds `term` to one person's lanes at `target`.
-    #[inline(always)]
-    pub fn add(&self, target: Target, term: i128, lanes: &mut [i64]) {
-        match target.split {
-            None => lanes[target.lane] = lanes[target.lane].wrapping_add(term as i64),
-            Some(split) => {
-                let (lo, hi) = split.parts(term);
-                lanes[target.lane] = lanes[target.lane].wrapping_add(lo);
-                lanes[target.lane + 1] = lanes[target.lane + 1].wrapping_add(hi);
-            }
-        }
     }
 
     /// The band of a complex application of `weight` to `score`.
@@ -992,16 +987,6 @@ impl ExactPlan {
         let scaled = scale_digits(digits, exponent, arithmetic.bands[band].places)
             .expect("the plan bounded every application's weight");
         (band, scaled)
-    }
-
-    /// Where a complex application of `weight` to `score` adds its terms.
-    pub fn complex_target(&self, score: usize, weight: f64) -> Target {
-        self.scores[score].bands[self.application_band(score, weight).0].target
-    }
-
-    /// The term a complex application of `weight` to `score` adds for `dose` copies.
-    pub fn complex_term(&self, score: usize, weight: f64, dose: u32) -> i128 {
-        self.application_band(score, weight).1 * i128::from(dose)
     }
 
     /// A band's finished value, baseline included, from one person's lanes.
@@ -1219,9 +1204,23 @@ mod tests {
     fn one_person(plan: &ExactPlan, codes: &[usize]) -> Vec<i64> {
         let mut lanes = vec![0i64; plan.stride()];
         for (entry, &code) in codes.iter().enumerate() {
-            plan.add(plan.entry_target(entry, 0), plan.entry_terms(entry)[code], &mut lanes);
+            add_call(plan, entry, 0, code, &mut lanes);
         }
         lanes
+    }
+
+    /// Adds what a call of `code` in `entry`, an entry of `score`, gives one person.
+    fn add_call(plan: &ExactPlan, entry: usize, score: u32, code: usize, lanes: &mut [i64]) {
+        let mut terms = Vec::new();
+        plan.push_entries(entry..entry + 1, &[score], &mut terms);
+        add_terms(&terms, code, lanes);
+    }
+
+    fn add_terms(terms: &[LaneTerm], code: usize, lanes: &mut [i64]) {
+        for term in terms.iter().filter(|_| code > 0) {
+            let lane = &mut lanes[term.lane as usize];
+            *lane = lane.wrapping_add(term.adds[code - 1]);
+        }
     }
 
     fn rows(count: usize) -> Vec<u64> {
@@ -1239,13 +1238,13 @@ mod tests {
         let plan = ExactPlan::new(weights.to_vec(), &corrections, &columns, &offsets, &[], &names(2))
             .expect("plan");
         assert_eq!(plan.stride(), 2);
-        assert!(plan.counts_missing(0) && !plan.counts_missing(1));
-        assert!(plan.counts_missing(2) && plan.counts_missing(3));
+        let mut terms = Vec::new();
+        plan.push_entries(0..4, &columns, &mut terms);
+        assert_eq!(terms.iter().map(|term| term.counts).collect::<Vec<_>>(), [true, false, true, true]);
         // Person: row 0 het, row 1 hom-alt.
         let mut lanes = vec![0i64; plan.stride()];
         for (entry, code) in [(0, 2), (1, 2), (2, 2), (3, 3)] {
-            let score = columns[entry] as usize;
-            plan.add(plan.entry_target(entry, score), plan.entry_terms(entry)[code], &mut lanes);
+            add_call(&plan, entry, columns[entry], code, &mut lanes);
         }
         // Score 0: 0.25 + (0.25 baseline - 0.125) = 0.375. Score 1: 1.5 + 0.002.
         assert_eq!(plan.sum(0, &lanes), 0.375);
@@ -1275,10 +1274,13 @@ mod tests {
     fn complex_terms_are_whole_doses_of_the_written_weight() {
         let plan = ExactPlan::new(Vec::new(), &[], &[], &[0], &[measured_rule(0.1)], &names(1)).expect("plan");
         let mut lanes = vec![0i64; plan.stride()];
-        plan.add(plan.complex_target(0, 0.1), plan.complex_term(0, 0.1, 2), &mut lanes);
-        plan.add(plan.complex_target(0, 0.1), plan.complex_term(0, 0.1, 1), &mut lanes);
+        let mut terms = Vec::new();
+        plan.push_application(0, 0.1, true, &mut terms);
+        assert_eq!(terms.iter().filter(|term| term.counts).count(), 1);
+        for code in [1, 2, 3] {
+            add_terms(&terms, code, &mut lanes);
+        }
         assert_eq!(plan.sum(0, &lanes), 0.3);
-        assert_eq!(plan.complex_term(0, 0.1, 1) * 3, plan.complex_term(0, 0.1, 3));
     }
 
     #[test]
@@ -1292,7 +1294,7 @@ mod tests {
         assert_eq!(plan.scores[0].bands.len(), 1);
         assert!(plan.scores[0].bands[0].target.split.is_some());
         let lanes = one_person(&plan, &vec![3; count]);
-        let exact: i128 = (0..count).map(|entry| plan.entry_terms(entry)[3]).sum();
+        let exact: i128 = (0..count).map(|entry| plan.entry_terms(entry)[2]).sum();
         assert_eq!(ExactPlan::band_value(&plan.scores[0].bands[0], &lanes), exact);
     }
 

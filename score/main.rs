@@ -1107,7 +1107,7 @@ fn run_preparation_phase(
         "> Preparation complete in {:.2?}. Found {} individuals to score and {} overlapping variants across {} score(s).",
         prep_phase_start.elapsed(),
         prep.num_people_to_score,
-        prep.num_reconciled_variants,
+        prep.required_bim_indices.len(),
         prep.score_names.len()
     );
 
