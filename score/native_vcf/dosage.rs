@@ -202,7 +202,7 @@ fn passes_one(value: Dose) -> bool {
 /// missing value. Without a stated ploidy the values may add up to two copies, and leave no REF
 /// dosage. A person of more than two copies has no dose. One value above one copy for a person of one
 /// says that the whole file counts such people twice, so it is an error.
-pub(super) fn dosage_from_values<I>(
+pub(crate) fn dosage_from_values<I>(
     values: I,
     alt_index: usize,
     alt_count: usize,
@@ -262,7 +262,7 @@ where
 /// dose or `None` for a missing value. They may pass one in all as ALT dosages may pass the ploidy
 /// ([`reference_dosage`]); a single one that does is no probability, so it is an error. A person of
 /// more than two copies has no dose.
-pub(super) fn gp_from_values<I>(
+pub(crate) fn gp_from_values<I>(
     actual_len: usize,
     parts: I,
     alt_index: usize,
