@@ -2387,16 +2387,15 @@ fn read_packed_fixed_width(
     Ok(out)
 }
 
+/// The bytes a difference list writes a sample number in: as many as the sample count takes, so
+/// two for 256 people, although the last of them is number 255.
 #[inline]
 fn sample_id_bytes(n_samples: usize) -> usize {
-    if n_samples <= (1 << 8) {
-        1
-    } else if n_samples <= (1 << 16) {
-        2
-    } else if n_samples <= (1 << 24) {
-        3
-    } else {
-        4
+    match n_samples {
+        0..=0xff => 1,
+        0x100..=0xffff => 2,
+        0x1_0000..=0xff_ffff => 3,
+        _ => 4,
     }
 }
 
@@ -5073,6 +5072,42 @@ mod tests {
             ..DosageCoercionReport::default()
         };
         assert_eq!(meter.report(), expected);
+    }
+
+    #[test]
+    fn difflist_ids_are_as_wide_as_the_sample_count() {
+        for (people, width) in [
+            (255, 1),
+            (256, 2),
+            (65_535, 2),
+            (65_536, 3),
+            ((1 << 24) - 1, 3),
+            (1 << 24, 4),
+        ] {
+            assert_eq!(sample_id_bytes(people), width, "{people} people");
+        }
+
+        // A variant that people 10, 15, 115 and 235 of 256 carry once and nobody else does.
+        let n = 256usize;
+        let record = vec![4u8, 10, 0, 0b01_01_01_01, 5, 100, 120];
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: 1,
+            n_samples: n as u32,
+            fmt_byte: 0,
+            block_offsets: vec![0],
+            rec_types: vec![4],
+            rec_lens: vec![record.len() as u32],
+        };
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(record));
+        let mut decoder = PgenDecoder::new(src, hdr, n, 1, vec![1]).unwrap();
+        let mut calls = vec![0u8; n];
+        decoder
+            .decode_variant_hardcalls(0, 1, &mut calls, None)
+            .unwrap();
+        let carriers: Vec<usize> = (0..n).filter(|&person| calls[person] != 0).collect();
+        assert_eq!(carriers, [10, 15, 115, 235]);
+        assert!(carriers.iter().all(|&person| calls[person] == 1));
     }
 
     #[test]
