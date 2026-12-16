@@ -18,6 +18,9 @@ A case is "right" only if something independent checked it. One that nothing che
 With --old, the report also has that version's time and memory, and names the results that changed. A
 change fails only where nothing independent checks the case.
 
+Times are measured one program at a time on the same processors, in the order old, new, plink2, plink2,
+new, old, and so on. The report has the processor type, the median and every single time.
+
 When you change the command line or an output file, change COMMANDS or OUTPUTS in the same commit, and
 put the old form in OLD_WORDS or OLD_OUTPUTS. An input that must be refused is a case with
 refuses=True. Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux when it is not
@@ -354,15 +357,20 @@ def find_plink2(given):
 
 # ------------------------------------------------------------------ running
 
+# Every program gets the first of these, as many as it has threads: elsewhere on the machine the same program can take
+# twice as long. Only Linux can tell and pin them.
+PROCESSORS = sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else []
+
 # A tiny parent, so that ru_maxrss is the program's and not inherited from this script's own heap.
 MEASURE = """
 import json, os, resource, sys, time
+if sys.argv[3]: os.sched_setaffinity(0, [int(p) for p in sys.argv[3].split(",")])
 start = time.time()
 pid = os.fork()
 if pid == 0:
     try:
         if int(sys.argv[2]): resource.setrlimit(resource.RLIMIT_AS, (int(sys.argv[2]) << 30,) * 2)
-        os.execv(sys.argv[3], sys.argv[3:])
+        os.execv(sys.argv[4], sys.argv[4:])
     finally: os._exit(127)
 _, status, use = os.wait4(pid, 0)
 unit = 1048576.0 if sys.platform == "darwin" else 1024.0
@@ -380,7 +388,8 @@ def run(command, cwd, threads, timeout, gigabytes=0):
     env.update({k: "http://127.0.0.1:9" for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")})
     note, log = os.path.join(cwd, ".measure.json"), os.path.join(cwd, ".log")
     with open(log, "wb") as out:
-        process = subprocess.Popen([sys.executable, "-S", "-c", MEASURE, note, str(gigabytes)] + command, cwd=cwd, env=env,
+        pinned = ",".join(map(str, PROCESSORS[:threads]))
+        process = subprocess.Popen([sys.executable, "-S", "-c", MEASURE, note, str(gigabytes), pinned] + command, cwd=cwd, env=env,
                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                    start_new_session=True)
         try:
@@ -567,22 +576,26 @@ def compare(kind, old, new, tolerance):
     return relative[worst], None
 
 
-def only(people, lines):
+def only(kind, people, lines):
     """A table without the rows of others. The first line may be a header without a '#'."""
-    return (l for i, l in enumerate(lines) if people is None or i == 0 or l[0] == "#" or l.split("\t", 1)[0] in people)
+    if people is None or kind == "variance":  # whose rows are not people
+        return lines
+    return (l for i, l in enumerate(lines) if i == 0 or l[0] == "#" or l.split("\t", 1)[0] in people)
 
 
 def self_check():
     """The comparisons must reject what they exist to catch, or a pass means nothing."""
     table = ["#N\tx", "#IID\tA_AVG\tA_MISSING_PCT", "p\t0.5\t1.5", "q\t-0.25\t0.0"]
     pcs = ["#IID\tPC1", "p\t1.0", "q\t-2.0"]
-    good = [("scores", table, table), ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t2.0"])]
+    fit = ["n_samples\t2", "total_variance\t1.5"]
+    good = [("scores", table, table), ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t2.0"]), ("variance", fit, only("variance", {"p", "q"}, fit))]
     bad = [("scores", table, table[:2] + ["p\t0.500000001\t1.5", table[3]]),
            ("scores", table, table[:2] + ["p\t0.5000000000000001\t1.5", table[3]]),
            ("scores", table, table[:2] + ["p\t0.5\t1.6", table[3]]), ("scores", table, table[:3]),
            ("scores", table, ["#N\ty"] + table[1:]), ("scores", table, [table[0], table[1], table[3], table[2]]),
            ("scores", table, table[:2] + ["p\tNaN\t1.5", table[3]]), ("scores", table[:2], table[:2]),
-           ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t-2.0"]), ("pcs", list(only({"p", "q"}, pcs)), pcs[:2])]
+           ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t-2.0"]), ("pcs", list(only("pcs", {"p", "q"}, pcs)), pcs[:2]),
+           ("variance", fit, [fit[0], "total_variance\t1.6"])]
     for nothing in ["NaN", "inf"]:
         same = [pcs[0], "p\t" + nothing, "q\t" + nothing]
         bad += [("pcs", same, same), ("scores", same, same)]
@@ -813,7 +826,7 @@ class Session(object):
             if kind in paths and wrong is None:
                 if not os.path.exists(os.path.join(other, paths[kind])):
                     return 1.0, "the run to compare with did not write " + paths[kind]
-                theirs = only(self.people_of(case), as_text(os.path.join(other, paths[kind])))
+                theirs = only(kind, self.people_of(case), as_text(os.path.join(other, paths[kind])))
                 # A PC fitted from another format may have the opposite sign. From the same file it may not: as a score.
                 how = "scores" if kind == "pcs" and case.steps[0][1] == case.like[0][1] else kind
                 gap, wrong = compare(how, theirs, as_text(os.path.join(place, path)), min(TOLERANCE[kind], ALONE_TOLERANCE))
@@ -826,11 +839,13 @@ class Session(object):
                     wrong = "%s is not the same file with %d threads" % (path, case.threads)
         return worst, wrong
 
-    def run_plink2(self, case):
+    def run_plink2(self, case, again=False):
         genotypes, table, flags, tolerance = case.plink2
         key = (case.size, genotypes, table, flags)
-        if key not in self.plink2_runs:
-            cwd = os.path.join(self.work, "plink2-%d" % len(self.plink2_runs))
+        if again or key not in self.plink2_runs:
+            if key in self.plink2_runs:
+                shutil.rmtree(os.path.dirname(self.plink2_runs[key][1]), ignore_errors=True)
+            cwd = tempfile.mkdtemp(prefix="plink2-", dir=self.work)
             data = self.data_for(case.size)
             link_tree(data, cwd, (genotypes + " " + flags).split() + [table or ""])
             if table is None:
@@ -842,9 +857,14 @@ class Session(object):
                     table, "-%d" % columns if columns > 4 else "")
                 output = "plink.sscore"
             command = "%s %s %s --threads %d --out plink" % (genotypes, task, flags, self.options.threads)
+            if self.options.cold:
+                drop_cache(cwd)
             result = run([self.plink2] + command.split(), cwd, self.options.threads, self.options.timeout)
             self.plink2_runs[key] = (result, os.path.join(cwd, output))
         return self.plink2_runs[key]
+
+
+PROGRAMS = ("old", "new", "plink2")
 
 
 def median(values):
@@ -868,10 +888,15 @@ def one_case(session, case, programs):
     if case.limits[1] and platform.system() != "Linux":
         return dict(row, status="NOT RUN", detail="it can take all memory, and only Linux lets us cap it")
     results, places = {}, {}
-    labels = sorted(programs)
+    labels = [which for which in PROGRAMS if which in programs]
+    # plink2's time for one of 5,000 scores says nothing.
+    turn = labels + ["plink2"] * bool(case.plink2 and session.plink2 and case.plink2[1] in (None, case.steps[-1][1].get("score")))
     for r in range(1 if case.size == "small" else options.repeat):
-        for which in labels if r % 2 == 0 else labels[::-1]:  # alternate the order, so drift hits both
+        for which in turn if r % 2 == 0 else turn[::-1]:  # one at a time, there and back, so drift hits all alike
             if which in results and results[which][-1]["code"] != 0:
+                continue
+            if which == "plink2":
+                results.setdefault(which, []).append(session.run_plink2(case, again=True)[0])
                 continue
             result, cwd = session.measure(which, programs[which], case, r)
             results.setdefault(which, []).append(result)
@@ -890,7 +915,7 @@ def one_case(session, case, programs):
     for which, runs in results.items():
         last = runs[-1]
         gone = [os.path.basename(p) for p in paths[which].values() if not os.path.exists(p)] \
-            if last["code"] == 0 and not case.refuses else []
+            if which in paths and last["code"] == 0 and not case.refuses else []
         row[which] = {"code": "no output" if gone else last["code"], "wall": median([x["wall"] for x in runs]),
                       "cpu": median([x["cpu"] for x in runs]), "mb": max(x["mb"] for x in runs),
                       "walls": [round(x["wall"], 3) for x in runs],
@@ -911,8 +936,6 @@ def one_case(session, case, programs):
             checks["the run it must agree with"] = session.compare_like("new", programs["new"], case, places["new"])
         if case.plink2 and session.plink2:
             result, path = session.run_plink2(case)
-            if case.plink2[1] in (None, case.steps[-1][1].get("score")):  # its time for one of 5,000 scores says nothing
-                row["plink2"] = {k: result[k] for k in ("code", "wall", "cpu", "mb")}
             check, kind = (compare_pca, "pcs") if case.plink2[1] is None else (compare_plink2, "scores")
             checks["plink2"] = check(ours[kind], path, case.plink2[3]) if result["code"] == 0 \
                 else (1.0, "plink2 failed: " + result["log"])
@@ -936,6 +959,15 @@ def one_case(session, case, programs):
     return row
 
 
+def machine(threads):
+    """What the times were measured on."""
+    kind = platform.processor() or platform.machine()
+    if os.path.exists("/proc/cpuinfo"):
+        with open("/proc/cpuinfo") as info:
+            kind = next((line.split(":", 1)[1].strip() for line in info if line.startswith("model name")), kind)
+    return "%d threads, %s, %s" % (threads, kind, "pinned to processors " + " ".join(map(str, PROCESSORS[:threads])) if PROCESSORS else "not pinned")
+
+
 def report(rows, header):
     lines = ["", header, ""]
     for size in ("small", "large", "huge"):
@@ -954,7 +986,11 @@ def report(rows, header):
                 show("old", "wall", "%.2f"), show("new", "wall", "%.2f"), ratio, show("plink2", "wall", "%.2f"),
                 show("old", "cpu", "%.1f"), show("new", "cpu", "%.1f"), show("old", "mb", "%.0f"),
                 show("new", "mb", "%.0f"), show("plink2", "mb", "%.0f")]) + " |")
-        lines.append("")
+        times = ["- %s: %s" % (r["case"], "; ".join("%s %s" % (w, " ".join("%.2f" % x for x in r[w]["walls"])) for w in PROGRAMS if w in r))
+                 for r in chosen if len(r.get("new", {}).get("walls", ())) > 1]
+        if times:
+            lines += ["", "The table has the median. Every time in seconds, run one at a time in the order %s, there and back:" % ", ".join(PROGRAMS), ""]
+        lines += times + [""]
     notes = []
     for r in rows:
         texts = [r.get("detail"), r.get("change") and "changed: " + r["change"]]
@@ -976,10 +1012,9 @@ def main():
     parser.add_argument("--size", choices=["small", "large", "all", "huge"], default="all",
                         help="all is small and large")
     parser.add_argument("--only", default="", help="regular expression over case names")
-    parser.add_argument("--repeat", type=int, default=3, help="runs of each large case (default 3; the median is reported)")
+    parser.add_argument("--repeat", type=int, default=4, help="runs of each large case (default 4), an even number")
     parser.add_argument("--cold", action="store_true", help="drop the inputs from the page cache before each run (Linux)")
-    parser.add_argument("--threads", type=int, default=len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity")
-                        else os.cpu_count())
+    parser.add_argument("--threads", type=int, default=len(PROCESSORS) or os.cpu_count())
     parser.add_argument("--timeout", type=int, default=900, help="seconds for one run (default 900)")
     parser.add_argument("--profile", default="release")
     parser.add_argument("--plink2", help="path, or none")
@@ -991,6 +1026,8 @@ def main():
     options = parser.parse_args()
     if not options.new or options.old == "":
         parser.error("an empty revision")
+    if options.repeat < 1 or options.repeat > 1 and options.repeat % 2:
+        parser.error("--repeat must be even, so that no program comes first more often than last")
     self_check()
     if options.compare:
         gap, wrong = compare("scores", *map(as_text, options.compare), tolerance=1e-10)
@@ -1012,15 +1049,14 @@ def main():
         for case in chosen:
             row = one_case(session, case, programs)
             rows.append(row)
-            time_of = lambda who: "%.2f s" % row[who]["wall"] if who in row else "-"
-            times = ["%s %.2f s" % (w, row[w]["wall"]) for w in ("old", "new", "plink2") if w in row]
+            times = ["%s %.2f s" % (w, row[w]["wall"]) for w in PROGRAMS if w in row]
             print("%-11s %-45s %s  %s" % (row["status"], case.name, "  ".join(times), (row.get("detail") or "")[:200]), flush=True)
             if options.json:
                 with open(options.json, "w") as out:
                     json.dump(rows, out, indent=1)
         revision = lambda spec: spec if spec != "." else git("rev-parse", "--short", "HEAD") + " (this checkout)"
-        print(report(rows, "%s%s, %d threads, %s" % (
-            "old %s, new " % revision(options.old) if options.old else "", revision(options.new), options.threads, platform.node())))
+        print(report(rows, "%s%s, %s" % (
+            "old %s, new " % revision(options.old) if options.old else "", revision(options.new), machine(options.threads))))
         return int(any(r["failed"] for r in rows))
     finally:
         if not options.work and not options.keep:
