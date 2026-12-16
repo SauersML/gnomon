@@ -19,7 +19,7 @@ pub(crate) mod written;
 pub use bed::BedCalls;
 pub use open::open_hard_calls;
 pub use pgen::PgenCalls;
-pub use variants::VariantCalls;
+pub use variants::{Progress, VariantCalls};
 
 pub use crate::adapt_plink2::GenomeBuild as Build;
 use crate::filters::FailedFilters;
@@ -165,6 +165,16 @@ impl SiteBatch<'_> {
     pub fn is_empty(&self) -> bool {
         self.pos.is_empty()
     }
+
+    /// The batch with calls of its own, to keep after the visit or to send to another thread.
+    pub fn into_owned(self) -> SiteBatch<'static> {
+        let Self { chrom, pos, alleles, record, declared, calls } = self;
+        let calls = match calls {
+            Calls::Hard { bytes, stride } => Calls::Hard { bytes: Cow::Owned(bytes.into_owned()), stride },
+            Calls::Dosed { digits } => Calls::Dosed { digits },
+        };
+        SiteBatch { chrom, pos, alleles, record, declared, calls }
+    }
 }
 
 /// The calls of a batch's rows, row after row.
@@ -243,7 +253,8 @@ pub trait CallSource {
 
     /// The highest position of any row on each chromosome, wanted or not, as the last
     /// [`for_each_batch`](Self::for_each_batch) found them: one past the end of a chromosome tells
-    /// that the files are of another build. Empty for files that do not list their rows by themselves.
+    /// that the files are of another build. Of a VCF or BCF they are those of the records that the pass
+    /// read, which an index may have led past others.
     fn highest(&self) -> &[(Chrom, u32)] {
         &[]
     }

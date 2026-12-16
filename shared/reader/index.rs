@@ -6,10 +6,14 @@
 //! do. In a sorted file they lie together: from the first record over the position's window on, and
 //! ahead of every record of a bin that begins past it. Two searches per window therefore give the
 //! one stretch of the file that holds them.
+//!
+//! A `.csi` keeps such an offset for each bin. It must be that of the first record over the bin's
+//! first window, as htslib writes it. With the first record filed in the bin instead, a long block
+//! that is filed in a wider one could be missed.
 
 use super::bgzf;
 use super::object::Object;
-use crate::files::VariantFormat;
+use super::VariantFormat;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};

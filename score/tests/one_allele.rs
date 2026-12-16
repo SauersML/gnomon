@@ -3,12 +3,10 @@
 //! score the same, and stand at the same place on a model's principal components, whether or not
 //! the file names the allele they lack.
 
-use super::cli_outputs::{SCORE_BIN, assert_success, run, with_suffix};
+use super::cli_outputs::{assert_success, command, with_suffix};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "linux")]
-use std::process::Command;
 use std::process::Output;
 use tempfile::tempdir;
 
@@ -149,18 +147,17 @@ fn score_with(dir: &Path, genotypes: &str, weights: &str, options: &[&OsStr]) ->
     fs::write(dir.join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
     let out = dir.join("out").join(genotypes);
     let (weights, genotypes) = (dir.join("w.tsv"), dir.join(genotypes));
-    let mut arguments = vec![
-        weights.as_os_str(),
-        genotypes.as_os_str(),
-        OsStr::new("--emit-components"),
-        OsStr::new("--out"),
-        out.as_os_str(),
-    ];
-    if genotypes.extension() == Some(OsStr::new("pgen")) {
-        arguments.extend(["--build", "38"].map(OsStr::new));
+    let mut command = command("score");
+    command
+        .current_dir(dir)
+        .args([&weights, &genotypes])
+        .args(["--emit-components", "--out"])
+        .arg(&out);
+    if genotypes.extension().is_some_and(|ext| ext == "pgen") {
+        command.args(["--build", "38"]);
     }
-    arguments.extend(options);
-    (run(SCORE_BIN, dir, &arguments), with_suffix(&out, "sscore"))
+    command.args(options);
+    (command.output().unwrap(), with_suffix(&out, "sscore"))
 }
 
 /// The output for a score with `count` variants and each person's sum and missing count.
@@ -304,11 +301,12 @@ fn model_and_places(rows: &[Row]) -> (String, Vec<[f64; 2]>) {
 /// Checks that `gnomon project` puts the people of `genotypes` at `places` on `model`.
 fn assert_places(genotypes: &Path, model: &str, places: &[[f64; 2]], what: &str) {
     fs::write(genotypes.with_extension("hwe.json"), model).unwrap();
-    let mut args = vec![OsStr::new("project"), genotypes.as_os_str()];
+    let mut command = command("project");
+    command.arg(genotypes);
     if genotypes.extension() == Some(OsStr::new("pgen")) {
-        args.extend(["--build", "38"].map(OsStr::new));
+        command.args(["--build", "38"]);
     }
-    let output = run(env!("CARGO_BIN_EXE_gnomon"), genotypes.parent().unwrap(), &args);
+    let output = command.output().unwrap();
     assert_success(&output);
     let matrix = fs::read(genotypes.with_extension("projection_scores.bin")).unwrap();
     let word = |at: usize| <[u8; 8]>::try_from(&matrix[at..at + 8]).unwrap();
@@ -590,8 +588,9 @@ fn bases(mut state: u64, len: usize) -> String {
 
 /// A man's consumer file, which writes what he carries and never an allele he lacks, scores and
 /// stands on a model's components as his PLINK and VCF files do: on the score's build, lifted to it,
-/// with calls placed on a panel, and written on the opposite strand. A file too short to show its
-/// build is refused.
+/// with calls placed on a panel, and written on the opposite strand. Each run says how many of its
+/// lines cannot be read. A file too short to show its build is refused, and so is one on another
+/// build than the score when the chain file that leads there cannot be read.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
@@ -668,7 +667,8 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             format!("chain 1000 chr{name} {from} + 0 {from} chr{name} {to} + {SHIFT} {to} {id}\n{from}\n\n")
         })
         .collect();
-    fs::write(chains.join("hg19ToHg38.over.chain"), chain).unwrap();
+    let chain_file = chains.join("hg19ToHg38.over.chain");
+    fs::write(&chain_file, chain).unwrap();
     let panel = dir.path().join("sites.vcf");
     let sites: String = rows[..2]
         .iter()
@@ -688,7 +688,12 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
         ("opposite", &filler[..], 0, true, None),
         ("opposite_lifted", &filler[..], SHIFT, true, None),
         ("too_short", &filler[..0], 0, false, None),
+        ("without_a_chain", &filler[..], SHIFT, false, None),
     ] {
+        if name == "without_a_chain" {
+            fs::remove_file(&chain_file).unwrap();
+            fs::create_dir(&chain_file).unwrap();
+        }
         let mut calls = String::from("# rsid\tchromosome\tposition\tgenotype\n");
         for (index, row) in filler.iter().chain(&rows).enumerate() {
             let (reference, alternate) = (row.reference, row.alternates[0]);
@@ -713,10 +718,12 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             let position = row.position as usize - shift;
             calls.push_str(&format!("rs{index}\t{}\t{position}\t{genotype}\n", row.chromosome));
         }
+        let broken = if name == "same_build" { 300 } else { 0 };
+        (0..broken).for_each(|index| calls.push_str(&format!("broken{index}\t1\t{}\n", 1001 + index)));
         let file = dir.path().join(format!("{name}.txt"));
         fs::write(&file, calls).unwrap();
         let out = dir.path().join("out").join(name);
-        let mut command = Command::new(SCORE_BIN);
+        let mut command = command("score");
         command
             .current_dir(dir.path())
             .env("XDG_CACHE_HOME", &cache)
@@ -730,13 +737,25 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             command.arg("--panel").arg(panel);
         }
         let output = command.output().unwrap();
-        if filler.is_empty() {
+        let advice = match name {
+            "too_short" => Some("--build GRCh37 or --build GRCh38"),
+            "without_a_chain" => Some("or add --build with the build that the file is on"),
+            _ => None,
+        };
+        if let Some(advice) = advice {
             let error = String::from_utf8_lossy(&output.stderr);
-            assert!(!output.status.success() && error.contains("--build GRCh37 or --build GRCh38"), "{error}");
+            assert!(!output.status.success() && error.contains(advice), "{error}");
+            assert!(!error.contains("--input-build"), "{error}");
             assert!(!with_suffix(&out, "sscore").exists());
             continue;
         }
         assert_success(&output);
+        // The second run takes the stored conversion.
+        for output in [&output, &command.output().unwrap()] {
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(said.contains("> Warning: 300 of 2707 record(s) of the input could not be read"), broken > 0, "{name}: {said}");
+            assert_eq!(said.contains("could not be read"), broken > 0, "{name}: {said}");
+        }
         // The converter names the person after the file.
         let want = want.replace("P1\t", &format!("{name}\t"));
         assert_eq!(fs::read_to_string(with_suffix(&out, "sscore")).unwrap(), want);

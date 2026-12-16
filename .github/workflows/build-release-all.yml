@@ -194,45 +194,27 @@ jobs:
           "${build_cmd[@]}"
           echo "::endgroup::"
 
-          package_one() {
-            local source_binary_name="$1"
-            local asset_prefix="$2"
-            local source_name="$source_binary_name"
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              source_name="${source_name}.exe"
-            fi
+          exe=""
+          [ "$RUNNER_OS" != "Windows" ] || exe=.exe
+          source_path="target/$(artifact_target_dir)/release/gnomon${exe}"
+          if [ ! -f "$source_path" ] && [ "$RUST_TARGET" != "$TARGET" ]; then
+            source_path="target/${TARGET}/release/gnomon${exe}"
+          fi
+          if [ ! -f "$source_path" ]; then
+            echo "::error::Built binary not found"
+            exit 1
+          fi
+          verify_glibc_floor "$source_path"
 
-            local asset_base="${asset_prefix}-${ASSET_SUFFIX}"
-            local source_path="target/$(artifact_target_dir)/release/${source_name}"
-            if [ ! -f "$source_path" ] && [ "$RUST_TARGET" != "$TARGET" ]; then
-              source_path="target/${TARGET}/release/${source_name}"
-            fi
-            if [ ! -f "$source_path" ]; then
-              echo "::error::Built binary not found for ${source_binary_name}"
-              return 1
-            fi
-
-            verify_glibc_floor "$source_path"
-
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              local packaged_binary="dist/${asset_base}.exe"
-              cp "$source_path" "$packaged_binary"
-              powershell -NoLogo -NoProfile -Command \
-                "Compress-Archive -Path '${packaged_binary}' -DestinationPath 'dist/${asset_base}.zip' -Force"
-              rm -f "$packaged_binary"
-            else
-              local packaged_binary="dist/${asset_base}"
-              cp "$source_path" "$packaged_binary"
-              tar -czf "dist/${asset_base}.tar.gz" -C dist "${asset_base}"
-              rm -f "$packaged_binary"
-            fi
-          }
-
-          package_one gnomon gnomon
-          package_one gnomon gnomon-map
-          package_one gnomon gnomon-score
-          package_one gnomon gnomon-terms
-          package_one gnomon gnomon-calibrate
+          asset="gnomon-${ASSET_SUFFIX}"
+          mkdir -p staging
+          cp "$source_path" "staging/${asset}${exe}"
+          if [ -n "$exe" ]; then
+            powershell -NoLogo -NoProfile -Command \
+              "Compress-Archive -Path 'staging/${asset}.exe' -DestinationPath 'dist/${asset}.zip' -Force"
+          else
+            tar -czf "dist/${asset}.tar.gz" -C staging "$asset"
+          fi
       - name: Upload Artifact
         if: always()
         uses: actions/upload-artifact@v4

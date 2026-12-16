@@ -10,7 +10,7 @@ use std::path::Path;
 
 use tempfile::tempdir;
 
-use super::cli_outputs::{SCORE_BIN, assert_success, run, stage_inputs};
+use super::cli_outputs::{assert_success, run, stage_inputs};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -76,7 +76,7 @@ fn score(
     let (genotypes, weights) = stage_inputs(dir)?;
     let mut args: Vec<&OsStr> = vec![weights.as_os_str(), genotypes.as_os_str()];
     args.extend(extra.iter().map(OsStr::new));
-    let output = run(SCORE_BIN, dir, &args);
+    let output = run("score", dir, &args);
     assert_success(&output);
     Ok((dir.join("cohort_w.sscore"), dir.join("cohort_w.blocks.tsv")))
 }
@@ -247,7 +247,7 @@ fn blocks_refuse_bad_partitions_and_existing_sidecars() -> TestResult {
     let failing = |args: &[&str]| {
         let mut all: Vec<&OsStr> = vec![weights.as_os_str(), genotypes.as_os_str()];
         all.extend(args.iter().map(OsStr::new));
-        let output = run(SCORE_BIN, tmp.path(), &all);
+        let output = run("score", tmp.path(), &all);
         assert!(!output.status.success(), "{args:?} must fail");
         assert!(
             !tmp.path().join("cohort_w.sscore").exists(),

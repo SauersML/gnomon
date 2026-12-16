@@ -1,4 +1,4 @@
-//! `--out PREFIX` and atomic publication, exercised through the real binaries on
+//! `--out PREFIX` and atomic publication, exercised through the real binary on
 //! the `data/testdata/ld` fixture (200 samples x 1500 variants).
 //!
 //! Each test stages its own copy of the inputs, and proves what a run wrote by
@@ -16,8 +16,12 @@ use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-pub(super) const SCORE_BIN: &str = env!("CARGO_BIN_EXE_gnomon-score");
-const TERMS_BIN: &str = env!("CARGO_BIN_EXE_gnomon-terms");
+/// `gnomon <name>`, for a test to add arguments to.
+pub(super) fn command(name: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gnomon"));
+    command.arg(name);
+    command
+}
 
 /// Copies the fixture fileset into `dir` as `cohort.{bed,bim,fam}` and writes a
 /// native score file `w.tsv` over every seventh variant. Returns the genotype
@@ -71,8 +75,8 @@ pub(super) fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-pub(super) fn run(binary: &str, cwd: &Path, args: &[&OsStr]) -> Output {
-    Command::new(binary)
+pub(super) fn run(name: &str, cwd: &Path, args: &[&OsStr]) -> Output {
+    command(name)
         .current_dir(cwd)
         .args(args)
         .output()
@@ -120,10 +124,9 @@ fn terms_out_writes_only_the_prefixed_sex_table() -> TestResult {
 
     let prefix = tmp.path().join("results").join("eur");
     assert_success(&run(
-        TERMS_BIN,
+        "sex",
         &work,
         &[
-            OsStr::new("--sex"),
             OsStr::new("--out"),
             prefix.as_os_str(),
             genotypes.as_os_str(),
@@ -142,9 +145,9 @@ fn terms_out_writes_only_the_prefixed_sex_table() -> TestResult {
     let default_inputs = tmp.path().join("default");
     let (default_genotypes, _) = stage_inputs(&default_inputs)?;
     assert_success(&run(
-        TERMS_BIN,
+        "sex",
         &work,
-        &[OsStr::new("--sex"), default_genotypes.as_os_str()],
+        &[default_genotypes.as_os_str()],
     ));
     assert_eq!(
         results[Path::new("eur.sex.tsv")],
@@ -164,10 +167,9 @@ fn terms_out_succeeds_on_a_read_only_input_directory() -> TestResult {
 
     let prefix = tmp.path().join("results").join("eur");
     assert_success(&run(
-        TERMS_BIN,
+        "sex",
         tmp.path(),
         &[
-            OsStr::new("--sex"),
             OsStr::new("--out"),
             prefix.as_os_str(),
             genotypes.as_os_str(),
@@ -192,14 +194,14 @@ fn concurrent_terms_runs_agree_and_leave_no_partial_table() -> TestResult {
     let mut commands: Vec<Command> = prefixes
         .iter()
         .map(|prefix| {
-            let mut command = Command::new(TERMS_BIN);
-            command.arg("--sex").arg("--out").arg(prefix).arg(&genotypes);
+            let mut command = command("sex");
+            command.arg("--out").arg(prefix).arg(&genotypes);
             command
         })
         .collect();
     for _ in 0..2 {
-        let mut command = Command::new(TERMS_BIN);
-        command.arg("--sex").arg(&genotypes);
+        let mut command = command("sex");
+        command.arg(&genotypes);
         commands.push(command);
     }
     let children = commands
@@ -240,10 +242,9 @@ fn terms_out_rejects_a_directory_or_remote_prefix() -> TestResult {
     let (genotypes, _) = stage_inputs(&tmp.path().join("inputs"))?;
     for prefix in ["results/", "gs://bucket/eur"] {
         let output = run(
-            TERMS_BIN,
+            "sex",
             tmp.path(),
             &[
-                OsStr::new("--sex"),
                 OsStr::new("--out"),
                 OsStr::new(prefix),
                 genotypes.as_os_str(),
@@ -268,7 +269,7 @@ fn score_out_writes_only_under_the_prefix_directory() -> TestResult {
 
     let prefix = tmp.path().join("results").join("eur");
     assert_success(&run(
-        SCORE_BIN,
+        "score",
         &work,
         &[
             score.as_os_str(),
@@ -294,7 +295,7 @@ fn score_out_writes_only_under_the_prefix_directory() -> TestResult {
     let default_inputs = tmp.path().join("default");
     let (default_genotypes, default_score) = stage_inputs(&default_inputs)?;
     assert_success(&run(
-        SCORE_BIN,
+        "score",
         &work,
         &[default_score.as_os_str(), default_genotypes.as_os_str()],
     ));
@@ -316,7 +317,7 @@ fn score_out_succeeds_on_a_read_only_input_directory() -> TestResult {
 
     let prefix = tmp.path().join("results").join("eur");
     assert_success(&run(
-        SCORE_BIN,
+        "score",
         tmp.path(),
         &[
             score.as_os_str(),
@@ -343,7 +344,7 @@ fn a_read_only_score_directory_is_scored() -> TestResult {
     let scores_before = snapshot(&scores);
     let cache_home = tmp.path().join("xdg-cache");
 
-    let output = Command::new(SCORE_BIN)
+    let output = command("score")
         .current_dir(tmp.path())
         .env("XDG_CACHE_HOME", &cache_home)
         .arg(&score)
@@ -372,7 +373,7 @@ fn concurrent_score_runs_with_different_out_prefixes_agree() -> TestResult {
     let children = prefixes
         .iter()
         .map(|prefix| {
-            Command::new(SCORE_BIN)
+            command("score")
                 .current_dir(tmp.path())
                 .arg(&score)
                 .arg(&genotypes)
@@ -446,7 +447,7 @@ fn a_score_file_updated_under_an_older_timestamp_is_scored_as_updated() -> TestR
         let sscore = inputs.join(&sscore_name);
         let cache_home = tmp.path().join("xdg").join(&stem);
         let score_run = |score: &Path, genotypes: &Path, cache_home: &Path| {
-            Command::new(SCORE_BIN)
+            command("score")
                 .current_dir(tmp.path())
                 .env("XDG_CACHE_HOME", cache_home)
                 .arg(score)
@@ -503,7 +504,7 @@ fn score_out_rejects_a_directory_or_remote_prefix() -> TestResult {
     let (genotypes, score) = stage_inputs(&tmp.path().join("inputs"))?;
     for prefix in ["results/", "gs://bucket/eur"] {
         let output = run(
-            SCORE_BIN,
+            "score",
             tmp.path(),
             &[
                 score.as_os_str(),
@@ -529,7 +530,7 @@ fn score_without_out_refuses_a_read_only_input_directory_before_scoring() -> Tes
     let _read_only = ReadOnly::new(&inputs);
     let before = snapshot(&inputs);
 
-    let output = Command::new(SCORE_BIN)
+    let output = command("score")
         .current_dir(tmp.path())
         .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
         .arg(&score)
@@ -558,7 +559,7 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
     let _read_only = ReadOnly::new(&inputs);
     let before = snapshot(&inputs);
 
-    let output = run(TERMS_BIN, tmp.path(), &[genotypes.as_os_str(), OsStr::new("--sex")]);
+    let output = run("sex", tmp.path(), &[genotypes.as_os_str()]);
 
     if output.status.success() {
         return Ok(());
@@ -568,7 +569,7 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
     assert!(stderr.contains("sex.tsv"), "{stderr}");
     assert!(stderr.contains("--out PREFIX"), "{stderr}");
     assert!(
-        !stderr.contains("Inferred Genome Build"),
+        !stderr.contains("Genome build:"),
         "inference ran before refusing: {stderr}"
     );
     assert_eq!(snapshot(&inputs), before);
@@ -604,7 +605,7 @@ fn a_directory_named_like_a_file_is_scored_to_the_end_of_every_part() -> TestRes
     let mut args = vec![weights.as_os_str(), parts.as_os_str()];
     args.extend(options);
     args.push(out.as_os_str());
-    assert_success(&run(SCORE_BIN, tmp.path(), &args));
+    assert_success(&run("score", tmp.path(), &args));
     let scores = fs::read_to_string(with_suffix(&out, "sscore"))?;
     assert_eq!(scores.lines().last(), Some("P1\t40.0\t0"), "{scores}");
     Ok(())
@@ -617,7 +618,7 @@ fn a_named_bed_is_scored_beside_a_directory_of_its_name() -> TestResult {
     let score_of = |genotypes: &Path, out: &str| {
         let out = tmp.path().join("results").join(out);
         let args = [score.as_os_str(), genotypes.as_os_str(), OsStr::new("--out"), out.as_os_str()];
-        assert_success(&run(SCORE_BIN, tmp.path(), &args));
+        assert_success(&run("score", tmp.path(), &args));
         fs::read_to_string(with_suffix(&out, "sscore"))
     };
     let bed = with_suffix(&genotypes, "bed");
@@ -643,7 +644,7 @@ fn a_named_member_says_which_fileset_is_scored() -> TestResult {
         let out = results.path().join("scores");
         let [out_flag, build_flag, build] = ["--out", "--build", "38"].map(OsStr::new);
         let args = [score.as_os_str(), genotypes.as_os_str(), out_flag, out.as_os_str(), build_flag, build];
-        assert_success(&run(SCORE_BIN, tmp.path(), &args));
+        assert_success(&run("score", tmp.path(), &args));
         fs::read_to_string(with_suffix(&out, "sscore"))
     };
     let bed = with_suffix(&genotypes, "bed");
@@ -675,7 +676,7 @@ fn score_names_a_missing_genotype_path_as_missing() -> TestResult {
     let (_, score) = stage_inputs(&tmp.path().join("inputs"))?;
     let missing = tmp.path().join("no_such_panel");
 
-    let output = run(SCORE_BIN, tmp.path(), &[score.as_os_str(), missing.as_os_str()]);
+    let output = run("score", tmp.path(), &[score.as_os_str(), missing.as_os_str()]);
 
     assert!(!output.status.success(), "a missing genotype path was accepted");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -721,7 +722,7 @@ fn score_says_which_filters_its_sites_failed() -> TestResult {
             if set_missing {
                 arguments.push(OsStr::new(option));
             }
-            let output = run(SCORE_BIN, dir.path(), &arguments);
+            let output = run("score", dir.path(), &arguments);
             assert_success(&output);
             let messages = String::from_utf8(output.stderr)?;
             let line = messages.lines().find(|line| line.contains("failed a filter"));
@@ -732,9 +733,49 @@ fn score_says_which_filters_its_sites_failed() -> TestResult {
     Ok(())
 }
 
+/// A run says once how many calls have a GP that adds up to much less than 1, a record of two ALTs as
+/// one, and nothing of rounded ones, of zeros alone or of a GP beside a DS.
+#[test]
+fn score_says_how_many_gps_add_up_to_too_little() -> TestResult {
+    let dir = tempdir()?;
+    let score = dir.path().join("S.tsv");
+    let weights = "1:100\tG\tA\t1\n1:200\tG\tA\t10\n1:300\tG\tA\t100\n1:300\tT\tA\t1000\n1:400\tG\tA\t10000\n";
+    fs::write(&score, format!("variant_id\teffect_allele\tother_allele\tS\n{weights}"))?;
+    let header = "##fileformat=VCFv4.3\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"Dosage\">\n\
+        ##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Probabilities\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\n";
+    let sound = "1\t200\t.\tA\tG\t.\t.\t.\tGT:GP\t0/1:0,0.9,0\t0/0:1,0,0\n\
+        1\t400\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/0:0:0.4,0.2,0.2\t0/1:1:0,0.5,0\n";
+    let short = "1\t100\t.\tA\tG\t.\t.\t.\tGT:GP\t0/1:0.4,0.2,0.2\t0/1:0,0,0\n\
+        1\t300\t.\tA\tG,T\t.\t.\t.\tGT:GP\t0/1:0.2,0.2,0,0,0,0\t1/2:.\n";
+    let warning = "> Warning: 2 call(s) at 2 site(s) have a GP that adds up to less than 0.9, and count by their shares of that sum. Examples: 1:100, 1:300";
+    let mut records: Vec<&str> = sound.lines().chain(short.lines()).collect();
+    records.sort_unstable();
+    let all = records.join("\n") + "\n";
+    for (name, records, said, rows) in [
+        ("sound", sound, None, "P1\t10.0\t0\nP2\t10000.0\t0\n"),
+        ("short", all.as_str(), Some(warning), "P1\t60.75\t0\nP2\t11101.0\t0\n"),
+    ] {
+        let vcf = dir.path().join(format!("{name}.vcf"));
+        fs::write(&vcf, format!("{header}{records}"))?;
+        let out = dir.path().join(name);
+        let mut arguments = vec![score.as_os_str(), vcf.as_os_str(), OsStr::new("--out"), out.as_os_str()];
+        arguments.extend(["--build", "38", "--emit-components"].map(OsStr::new));
+        let output = run("score", dir.path(), &arguments);
+        assert_success(&output);
+        let messages = String::from_utf8(output.stderr)?;
+        let lines: Vec<&str> = messages.lines().filter(|line| line.contains("have a GP")).collect();
+        assert_eq!(lines, Vec::from_iter(said), "{name}");
+        let scores = fs::read_to_string(with_suffix(&out, "sscore"))?;
+        assert!(scores.ends_with(rows), "{name}: {scores}");
+    }
+    Ok(())
+}
+
 /// A genome scores alike read directly, converted for a panel, and from the stored conversion, with
-/// the calls of its failed records and without, and each run says how many those are. None says
-/// what the person's sex is, or where they lack an allele.
+/// the calls of its failed records and without, and each run says how many those are, and that a
+/// call without a read is missing. None says what the person's sex is, or where they lack an allele.
 #[test]
 fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     let dir = tempdir()?;
@@ -743,6 +784,7 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
         ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Allele number\">\n\
         ##FILTER=<ID=q10,Description=\"Quality below 10\">\n\
         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n";
     let (mut sample, mut panel) = (header.to_string(), header.to_string());
     // The first row names an allele that no variant there has.
@@ -755,6 +797,9 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
         panel.push_str(&format!("1\t{position}\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n"));
         score.push_str(&format!("1:{position}\tG\tA\t1\n"));
     }
+    sample.push_str("1\t15100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/0:0\n");
+    panel.push_str("1\t15100\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n");
+    score.push_str("1:15100\tG\tA\t1\n");
     // No heterozygous call on X tells a man.
     for index in 0..200 {
         sample.push_str(&format!("X\t{}\t.\tA\tG\t50\tPASS\t.\tGT\t1/1\n", 3_000_000 + 10 * index));
@@ -765,8 +810,8 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     }
     let option = "--set-failed-calls-missing";
     for (missing, said, row) in [
-        (false, "Their calls count all the same", "sample\t2250.0\t0\n"),
-        (true, "Their calls are missing", "sample\t1500.0\t500\n"),
+        (false, "Their calls count all the same", "sample\t2250.0\t1\n"),
+        (true, "Their calls are missing", "sample\t1500.0\t501\n"),
     ] {
         for (name, panel) in [("direct", false), ("converted", true), ("stored", true)] {
             let out = format!("{name}_{missing}");
@@ -777,7 +822,7 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             if missing {
                 arguments.push(option);
             }
-            let output = run(SCORE_BIN, dir.path(), &arguments.iter().map(OsStr::new).collect::<Vec<_>>());
+            let output = run("score", dir.path(), &arguments.iter().map(OsStr::new).collect::<Vec<_>>());
             assert_success(&output);
             let messages = String::from_utf8([output.stdout, output.stderr].concat())?;
             assert_eq!(messages.contains("Using cached PLINK conversion"), name == "stored", "{messages}");
@@ -792,16 +837,80 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             assert!(!messages.to_lowercase().contains("male") && !messages.contains("1:100"), "{messages}");
             let line = messages.lines().find(|line| line.contains("failed a filter")).ok_or(messages.clone())?;
             assert!(line.contains("> 500 ") && line.contains("(q10 500)") && line.contains(said), "{out}: {line}");
+            let line = messages.lines().find(|line| line.contains("has no data for them")).ok_or(messages.clone())?;
+            assert!(line.starts_with("> Warning: 1 call(s) "), "{out}: {line}");
             let scores = fs::read_to_string(dir.path().join(format!("{out}.sscore")))?;
             assert!(scores.ends_with(row), "{out}: {scores}");
         }
     }
+    Ok(())
+}
 
-    // A file without a FILTER cannot say which of its calls failed one.
-    let (cohort, weights) = stage_inputs(&dir.path().join("plink"))?;
-    let output = run(SCORE_BIN, dir.path(), &[weights.as_os_str(), cohort.as_os_str(), OsStr::new(option)]);
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success() && error.contains("needs a VCF, BCF or .pgen"), "{error}");
+/// An option that would leave the scores as they are without it is refused, with what it is for.
+#[test]
+fn an_option_that_does_nothing_for_the_genotypes_is_refused() -> TestResult {
+    let dir = tempdir()?;
+    stage_inputs(dir.path())?;
+    for name in ["person.vcf", "genome.txt"] {
+        fs::write(dir.path().join(name), "")?;
+    }
+    let before = snapshot(dir.path());
+    for (genotypes, options, reason) in [
+        ("cohort", &["--panel", "panel.vcf"][..], "--panel places the calls of a consumer (DTC) text file"),
+        ("cohort.bed", &["--reference", "genome.fa"], "--reference is for a consumer (DTC) text file, a VCF or a BCF"),
+        ("cohort", &["--inferred-sex", "male"], "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel"),
+        ("person.vcf", &["--inferred-sex", "male"], "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel"),
+        // A file without a FILTER cannot say which of its calls failed one.
+        ("cohort", &["--set-failed-calls-missing"], "needs a VCF, BCF or .pgen"),
+        ("genome.txt", &["--set-failed-calls-missing"], "needs a VCF, BCF or .pgen"),
+    ] {
+        let arguments = [&["w.tsv", genotypes][..], options].concat();
+        let output = run("score", dir.path(), &arguments.iter().map(OsStr::new).collect::<Vec<_>>());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && error.contains(reason), "{genotypes} {options:?}: {error}");
+    }
+    assert!(snapshot(dir.path()) == before, "a refused run wrote or changed a file");
+    Ok(())
+}
+
+/// The genome that a conversion on GRCh37 takes by itself has the mitochondrion that `MT` stands for.
+/// UCSC's hg19 has an older one, and against it every call on MT is left out.
+#[cfg(unix)]
+#[test]
+fn a_panel_on_grch37_keeps_the_calls_on_mt() -> TestResult {
+    let dir = tempdir()?;
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=1,length=249250621>\n##contig=<ID=MT,length=16569>\n\
+        ##INFO=<ID=AC,Number=A,Type=Integer,Description=\"ALT count\">\n\
+        ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Allele number\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n";
+    let (mut sample, mut panel) = (header.to_string(), header.to_string());
+    // A conversion of fewer than a thousand variants is refused.
+    let filler = (0..1500).map(|index| ("1", 100 + 10 * index, "0/1"));
+    for (chromosome, position, genotype) in filler.chain([("MT", 100, "1"), ("MT", 200, "0")]) {
+        sample.push_str(&format!("{chromosome}\t{position}\t.\tA\tG\t50\tPASS\t.\tGT\t{genotype}\n"));
+        panel.push_str(&format!("{chromosome}\t{position}\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n"));
+    }
+    let score = "variant_id\teffect_allele\tother_allele\tS\nMT:100\tG\tA\t1\nMT:200\tG\tA\t10\n";
+    for (name, text) in [("sample.vcf", &*sample), ("panel.vcf", &*panel), ("S.tsv", score)] {
+        fs::write(dir.path().join(name), text)?;
+    }
+    // Stands for the genome that gnomon has downloaded, whose length the marker holds.
+    let genomes = dir.path().join(".gnomon/refs");
+    fs::create_dir_all(&genomes)?;
+    let genome = format!(">1\n{}\n>MT\n{}\n", "A".repeat(20_000), "A".repeat(16_569));
+    fs::write(genomes.join("human_g1k_v37.fasta.complete"), genome.len().to_string())?;
+    fs::write(genomes.join("human_g1k_v37.fasta"), genome)?;
+
+    let output = command("score")
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .args(["S.tsv", "sample.vcf", "--build", "GRCh37", "--panel", "panel.vcf"])
+        .args(["--inferred-sex", "male", "--emit-components", "--out", "result"])
+        .output()?;
+    assert_success(&output);
+    let scores = fs::read_to_string(dir.path().join("result.sscore"))?;
+    assert!(scores.ends_with("sample\t1.0\t0\n"), "{scores}");
     Ok(())
 }
 
@@ -816,7 +925,7 @@ fn a_pgen_without_a_build_is_refused_before_the_scores_are_read() -> TestResult 
     fs::create_dir(&no_scores)?;
     for input in ["cohort.chr22.pgen", "cohort.chr22"] {
         let input = tmp.path().join(input);
-        let output = run(SCORE_BIN, tmp.path(), &[no_scores.as_os_str(), input.as_os_str()]);
+        let output = run("score", tmp.path(), &[no_scores.as_os_str(), input.as_os_str()]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success() && stderr.contains("--build 37 or --build 38"), "{stderr}");
     }
@@ -829,7 +938,7 @@ fn a_pgen_without_a_build_is_refused_before_the_scores_are_read() -> TestResult 
 #[test]
 fn warnings_are_logged_to_stderr_and_never_to_stdout() -> TestResult {
     let tmp = tempdir()?;
-    let loud = Command::new(TERMS_BIN)
+    let loud = command("sex")
         .current_dir(tmp.path())
         .env("GNOMON_LOG_LEVEL", "loud")
         .arg("--help")
@@ -845,7 +954,7 @@ fn warnings_are_logged_to_stderr_and_never_to_stdout() -> TestResult {
         "a log record reached stdout"
     );
 
-    let valid = Command::new(TERMS_BIN)
+    let valid = command("sex")
         .current_dir(tmp.path())
         .env("GNOMON_LOG_LEVEL", "debug")
         .arg("--help")

@@ -88,6 +88,10 @@ impl Object {
         !matches!(self.access, RangeAccess::Streamed(_))
     }
 
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.access, RangeAccess::Local(_))
+    }
+
     /// Whether the object is remote and its ranges can be read in any order.
     pub(crate) fn is_remote(&self) -> bool {
         matches!(self.access, RangeAccess::Ranged(_))

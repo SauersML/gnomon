@@ -9,13 +9,12 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use gnomon::calls::{BedCalls, VariantCalls};
 use gnomon::score::run::{Dispatch, Options, Scored, Split, score};
 use gnomon::types::ScoreFiles;
 
-use super::cli_outputs::{SCORE_BIN, assert_success};
+use super::cli_outputs::{assert_success, command};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -766,7 +765,7 @@ fn a_banded_score_of_one_band_prints_its_exact_scores() -> TestResult {
     let weights = [(3i128, 50i128), (5, -25)];
     let dose = |call: u8| [Some(0i128), None, Some(1), Some(2)][usize::from(call)];
     for (components, out) in [(true, "sums"), (false, "averages")] {
-        let mut command = Command::new(SCORE_BIN);
+        let mut command = command("score");
         command
             .current_dir(dir.path())
             .env("GNOMON_CACHE_DIR", dir.path().join("cache"))
@@ -854,7 +853,7 @@ fn a_repeated_variant_scores_the_dose_its_records_agree_on_from_vcf_and_plink() 
         "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t0.5\n1:200\tT\tC\t1\n",
     )?;
     let score_input = |input: &str| {
-        Command::new(SCORE_BIN)
+        command("score")
             .current_dir(dir.path())
             .env("GNOMON_CACHE_DIR", dir.path().join("cache"))
             .arg("--out")
@@ -946,7 +945,7 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
                     S2\t1:200\tT\tC\tsame_variant\tC/T\n";
     for input in ["cohort", "cohort.vcf"] {
         let report = dir.path().join(format!("{}.unmatched.tsv", input.replace('.', "_")));
-        let output = Command::new(SCORE_BIN)
+        let output = command("score")
             .current_dir(dir.path())
             .env("GNOMON_CACHE_DIR", dir.path().join("cache"))
             .arg("--out")
@@ -983,7 +982,7 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         }
         // Rows naming one variant all match it. S1's six rows weigh 8.5, and G/A and A/. match with
         // 2.5; S2's five weigh 9, and three match with 6. A run without the report counts alike.
-        let output = Command::new(SCORE_BIN)
+        let output = command("score")
             .current_dir(dir.path())
             .env("GNOMON_CACHE_DIR", dir.path().join("cache"))
             .arg("--out")
@@ -1074,7 +1073,7 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
     fs::write(&vcf, fs::read_to_string(&vcf)?.replace(",length=249250621", ""))?;
     for (input, warned) in [(&*vcf, true), (&*cohort, false)] {
         let out = dir.path().join(format!("warned_{warned}"));
-        let output = Command::new(SCORE_BIN).args([&*score, input, Path::new("--out"), &out]).output()?;
+        let output = command("score").args([&*score, input, Path::new("--out"), &out]).output()?;
         assert_success(&output);
         let said = String::from_utf8_lossy(&output.stderr);
         assert_eq!(said.contains("no contig lengths") && said.contains("is on GRCh38"), warned, "{said}");

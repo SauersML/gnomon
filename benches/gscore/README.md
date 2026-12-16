@@ -108,35 +108,3 @@ It builds gscore and writes a random fixture with `make_fixture.py`:
 Output must be byte-identical across kernels, thread counts, partitions, I/O modes and
 a repeat run from the plan cache. Set `SCORE_ORACLE=<score_oracle binary>` to also
 require the native output to be within 1e-12 of the oracle.
-
-## Measurements
-
-Measured 2026-09-14 under sbatch on Genoa (EPYC 9534), against PLINK v2.0.0-a.7.5LM
-and gnomon 72665331. Values are medians of 3, wall seconds. "Bound" is `--kernel touch`,
-a pass over only the needed rows.
-
-| workload | machine | plink2 | gnomon first / repeat | gscore first / repeat | bound |
-|---|---|---|---|---|---|
-| array3200 × PGS004525 | -c 2 --mem 4G | 3.67 | 2.58 / 1.53 | 0.83 / 0.62 | 117 ms |
-| array3200 × PGS004525 | -c 8 --mem 16G | 1.60 | 2.04 / 0.86 | 0.45 / 0.35 | 39-70 ms |
-| array3200 × PGS004525 | -c 16 --mem 16G | 1.46 | 1.96 / 1.03 | 0.30 / 0.18 | 96 ms |
-| medium12800 × PGS004525 | -c 2 --mem 4G | 27.1 | 41.6 / 38.7 | 26.7 / 17.0 | 13.6 s |
-| medium12800 × PGS004525 | -c 8 --mem 16G | 3.26 | 2.98 / 2.69 | 0.89 / 0.85 | 161-188 ms |
-| medium12800 × PGS004525 | -c 16 --mem 16G | 3.18 | 2.78 / 1.81 | 0.49 / 0.43 | 236 ms |
-| c500k_10k × thin_m1000_k1 | -c 16 --mem 16G | 0.35 | 0.92 / 0.89 | 0.08 / 0.08 | 32 ms |
-| c500k_10k × thin_m1000_k32 | -c 16 --mem 16G | 1.89 | 3.51 / 3.49 | 1.55 / 1.48 | 48 ms |
-
-What the bound column means:
-
-- When the needed rows fit in the page cache, the bound is the page-touch pass, and 10x
-  plink2 is physically possible.
-- When they don't (medium12800 in 4 GB), storage throughput is the bound.
-- Wide outputs are bounded by the output write itself: about 450 MB for 500k × K=32.
-
-Catalog, array3200, -c 8 --mem 16G, one gscore pass against plink2 run once per score
-(20 scores sampled and extrapolated):
-
-| catalog | plink2 | gscore first / repeat | per-score speedup |
-|---|---|---|---|
-| 500 scores, 127k rows | about 71 s | 0.48 / 0.44 | 147x / 160x |
-| 5,000 scores, 13.4M rows | about 1,021 s | 6.44 / 5.26 | 158x / 194x |

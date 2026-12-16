@@ -1,4 +1,3 @@
-use crate::adapt_plink2::GenomeBuild;
 use crate::pipeline_error::PipelineError;
 use crate::reader::bgzf::{EOF_BLOCK, HEADER_LEN, block_len};
 use crate::range_fetch::{
@@ -20,26 +19,14 @@ use rustls::crypto::ring;
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
 const REMOTE_BLOCK_SIZE: usize = 8 * 1024 * 1024;
 
-/// Block size used when a remote object is read as a sparse set of small
-/// records rather than swept end to end -- notably a `.pgen`, where scoring
-/// touches only the variant records a score file matched.
-///
-/// Block size is the unit actually fetched, so it sets how many bytes are
-/// wasted around each wanted record. At the 8 MB default a scattered read
-/// pattern touches nearly every block and ends up transferring the whole
-/// object, which would give back exactly the advantage PGEN exists to provide.
-/// 256 KB is small enough to keep that waste bounded while still amortising
-/// per-request latency over a run of neighbouring records.
-const REMOTE_SPARSE_BLOCK_SIZE: usize = 256 * 1024;
 const REMOTE_READ_ATTEMPTS: usize = 4;
 const REMOTE_READ_INITIAL_BACKOFF_MS: u64 = 250;
 /// One stalled request must not hold a prefetch worker indefinitely.
@@ -73,35 +60,6 @@ fn requester_pays_media_url(
         .append_pair("alt", "media")
         .append_pair("userProject", billing_project);
     Ok(url)
-}
-
-#[derive(Debug)]
-pub struct ReadMetrics {
-    bytes_read: AtomicU64,
-    total_bytes: Option<u64>,
-}
-
-impl ReadMetrics {
-    pub fn new(total_bytes: Option<u64>) -> Self {
-        Self {
-            bytes_read: AtomicU64::new(0),
-            total_bytes,
-        }
-    }
-
-    pub fn record(&self, bytes: usize) {
-        if bytes > 0 {
-            self.bytes_read.fetch_add(bytes as u64, Ordering::Relaxed);
-        }
-    }
-
-    pub fn snapshot(&self) -> (u64, Option<u64>) {
-        (self.bytes_read.load(Ordering::Relaxed), self.total_bytes)
-    }
-
-    pub fn reset(&self) {
-        self.bytes_read.store(0, Ordering::Relaxed);
-    }
 }
 
 static RUNTIME_MANAGER: OnceLock<Arc<Runtime>> = OnceLock::new();
@@ -396,15 +354,7 @@ pub const PGEN_NEEDS_BUILD: &str =
 /// Creates a `BedSource` for the provided `.bed` path. Local paths are
 /// memory-mapped, while remote locations stream data directly from their
 /// backing storage.
-pub fn open_bed_source(
-    path: &Path,
-    genome_build: Option<GenomeBuild>,
-) -> Result<BedSource, PipelineError> {
-    if is_pgen_path(path) {
-        let genome_build =
-            genome_build.ok_or_else(|| PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))?;
-        return open_pgen_as_bed_source(path, genome_build);
-    }
+pub fn open_bed_source(path: &Path) -> Result<BedSource, PipelineError> {
     if is_gcs_path(path) {
         let uri = path
             .to_str()
@@ -501,54 +451,6 @@ fn range_clients(count: usize) -> Result<Vec<Client>, PipelineError> {
 /// True for a PLINK 2 genotype table (`.pgen`), local or remote.
 pub fn is_pgen_path(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "pgen")
-}
-
-/// Sibling `.pvar` / `.psam` for a `.pgen`, i.e. the rest of its fileset.
-///
-/// `Path::with_extension` is not used because a `gs://` URI is carried in a
-/// `Path` here and its bucket/object segments can contain dots.
-pub fn pgen_sidecar_paths(pgen: &Path) -> (PathBuf, PathBuf) {
-    let raw = pgen.to_string_lossy();
-    let stem = raw.strip_suffix(".pgen").unwrap_or(&raw);
-    (
-        PathBuf::from(format!("{stem}.pvar")),
-        PathBuf::from(format!("{stem}.psam")),
-    )
-}
-
-/// Opens a raw byte-range source for any supported location.
-///
-/// `remote_block_size` selects the fetch granularity for remote inputs. Local inputs
-/// ignore it because they are memory-mapped.
-fn open_byte_range_source(
-    path: &Path,
-    remote_block_size: Option<usize>,
-) -> Result<Arc<dyn ByteRangeSource>, PipelineError> {
-    if is_gcs_path(path) {
-        let uri = path
-            .to_str()
-            .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
-        let (bucket, object) = parse_gcs_uri(uri)?;
-        Ok(Arc::new(match remote_block_size {
-            Some(block_size) => {
-                RemoteByteRangeSource::with_block_size(&bucket, &object, block_size)?
-            }
-            None => RemoteByteRangeSource::new(&bucket, &object)?,
-        }))
-    } else if is_http_path(path) {
-        let url = path
-            .to_str()
-            .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
-        Ok(Arc::new(match remote_block_size {
-            Some(block_size) => HttpByteRangeSource::with_block_size(url, block_size)?,
-            None => HttpByteRangeSource::new(url)?,
-        }))
-    } else {
-        let file = File::open(path)
-            .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
-        let mmap = unsafe { Mmap::map(&file).map_err(|e| PipelineError::Io(e.to_string()))? };
-        Ok(Arc::new(MmapByteRangeSource::new(Arc::new(mmap))))
-    }
 }
 
 /// How a file or a remote object gives its bytes.
@@ -750,40 +652,6 @@ fn retry_http<T>(
     }
 }
 
-/// Presents a PLINK 2 fileset as a `BedSource`.
-///
-/// The `.pgen` is never localized: only the byte ranges of the variant records
-/// actually requested are fetched, which is the entire reason for reading PGEN
-/// rather than the equivalent `.bed` (a PGEN variant record is roughly an order
-/// of magnitude smaller than the fixed-stride `.bed` record it decodes to).
-fn open_pgen_as_bed_source(
-    pgen_path: &Path,
-    genome_build: GenomeBuild,
-) -> Result<BedSource, PipelineError> {
-    let (pvar_path, psam_path) = pgen_sidecar_paths(pgen_path);
-    // Sparse: scoring reads only the variant records a score file matched.
-    let pgen = open_byte_range_source(pgen_path, Some(REMOTE_SPARSE_BLOCK_SIZE))?;
-    let mut psam = open_text_source(&psam_path)?;
-    let pvar_for_factory = pvar_path.clone();
-    let pvar: crate::adapt_plink2::PvarFactory =
-        Arc::new(move || open_text_source(&pvar_for_factory));
-
-    // Only a local `.pvar` is read from its mapped file; a remote one streams.
-    let virtual_plink = crate::adapt_plink2::open_virtual_plink19_with_local_pvar(
-        pgen,
-        pvar,
-        local_path(&pvar_path),
-        &mut *psam,
-        genome_build,
-    )?;
-    Ok(BedSource::new(virtual_plink.bed_source(), None))
-}
-
-/// `path` when it names a file on this machine rather than a `gs://` or HTTP object.
-fn local_path(path: &Path) -> Option<&Path> {
-    (!is_gcs_path(path) && !is_http_path(path)).then_some(path)
-}
-
 pub fn validate_plink_bed_header(header: &[u8], path: &Path) -> Result<(), String> {
     if header.len() < 3 {
         return Err(format!(
@@ -809,53 +677,6 @@ pub fn validate_plink_bed_header(header: &[u8], path: &Path) -> Result<(), Strin
             "BED file '{}' has invalid PLINK mode byte {mode:#04x}; expected SNP-major mode 0x01.",
             path.display()
         )),
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VariantCompression {
-    Plain,
-    Bgzf,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VariantFormat {
-    Bcf,
-    Vcf,
-}
-
-/// The bytes of one VCF or BCF file, as they are stored.
-pub struct VariantSource {
-    reader: Box<dyn Read + Send>,
-    compression: VariantCompression,
-    format: VariantFormat,
-    metrics: Arc<ReadMetrics>,
-}
-
-impl VariantSource {
-    fn new(reader: Box<dyn Read + Send>, len: u64, compression: VariantCompression, format: VariantFormat) -> Self {
-        let metrics = Arc::new(ReadMetrics::new(Some(len)));
-        Self { reader, compression, format, metrics }
-    }
-
-    pub fn metrics(&self) -> Arc<ReadMetrics> {
-        Arc::clone(&self.metrics)
-    }
-
-    pub fn compression(&self) -> VariantCompression {
-        self.compression
-    }
-
-    pub fn format(&self) -> VariantFormat {
-        self.format
-    }
-}
-
-impl Read for VariantSource {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let bytes = self.reader.read(buf)?;
-        self.metrics.record(bytes);
-        Ok(bytes)
     }
 }
 
@@ -1028,31 +849,6 @@ pub fn list_variant_paths(path: &Path) -> Result<Vec<PathBuf>, PipelineError> {
     }
 }
 
-/// Opens the one VCF or BCF file at `path`.
-pub fn open_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
-    if is_gcs_path(path) {
-        return open_remote_variant_source(path);
-    }
-
-    if is_http_path(path) {
-        return open_http_variant_source(path);
-    }
-
-    open_local_variant_source(&only_file(path, list_variant_paths(path)?)?)
-}
-
-/// The one of `files` that `path` names. Several are refused: nothing here reads past the first.
-fn only_file<T>(path: &Path, mut files: Vec<T>) -> Result<T, PipelineError> {
-    if files.len() == 1 {
-        return Ok(files.remove(0));
-    }
-    Err(PipelineError::Io(format!(
-        "'{}' holds {} variant files, and only one can be read here. Join them first, for example with `bcftools concat`.",
-        path.display(),
-        files.len()
-    )))
-}
-
 pub(crate) fn is_gcs_path(path: &Path) -> bool {
     path.to_str()
         .map(|s| s.starts_with("gs://"))
@@ -1071,15 +867,6 @@ pub(crate) fn has_variant_extension(path: &Path) -> bool {
         || lower.ends_with(".vcf")
         || lower.ends_with(".vcf.gz")
         || lower.ends_with(".vcf.bgz")
-}
-
-fn infer_variant_format_from_path(path: &str) -> VariantFormat {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".bcf") {
-        VariantFormat::Bcf
-    } else {
-        VariantFormat::Vcf
-    }
 }
 
 fn compare_paths(a: &Path, b: &Path) -> std::cmp::Ordering {
@@ -1176,13 +963,6 @@ fn gather_local_variant_files(dir: &Path) -> Result<Vec<PathBuf>, PipelineError>
     Ok(files)
 }
 
-/// The error of a BGZF file without its end. Not `UnexpectedEof`, which noodles takes for the end
-/// of the file where it reads a block's header.
-fn cut_bgzf(name: impl std::fmt::Display) -> io::Error {
-    let message = format!("'{name}' is truncated: the empty block that ends every BGZF file is missing");
-    io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
 /// Refuses a BGZF file that was cut off between two blocks, or inside the header of one, which a
 /// decoder may take for the end. What is left of it inflates without an error, so the records past
 /// the cut would only seem absent. A cut further inside a block, and a file that goes on as plain
@@ -1213,96 +993,8 @@ pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
     if offset == 0 {
         return Ok(());
     }
-    Err(cut_bgzf(path.display()))
-}
-
-/// A remote BGZF file, whose end is seen only once it is read: gives an error there where
-/// [`refuse_cut_bgzf`] refuses a local one.
-struct WholeBgzf {
-    reader: Box<dyn Read + Send>,
-    name: String,
-    /// Whether all that was read is BGZF.
-    bgzf: bool,
-    /// The length of the last block that began, and how much of it is still to come.
-    block: u64,
-    rest: u64,
-    /// The first `held` bytes of the next block's header.
-    header: [u8; HEADER_LEN],
-    held: usize,
-}
-
-impl WholeBgzf {
-    fn new(reader: Box<dyn Read + Send>, name: String) -> Self {
-        Self { reader, name, bgzf: true, block: 0, rest: 0, header: [0; HEADER_LEN], held: 0 }
-    }
-
-    fn follow(&mut self, mut bytes: &[u8]) {
-        while self.bgzf && !bytes.is_empty() {
-            let passed = self.rest.min(bytes.len() as u64);
-            self.rest -= passed;
-            bytes = &bytes[passed as usize..];
-            let (taken, later) = bytes.split_at(bytes.len().min(HEADER_LEN - self.held));
-            self.header[self.held..][..taken.len()].copy_from_slice(taken);
-            self.held += taken.len();
-            bytes = later;
-            if self.held == HEADER_LEN {
-                self.held = 0;
-                self.block = block_len(&self.header).unwrap_or(0) as u64;
-                self.bgzf = self.block > 0;
-                self.rest = self.block.saturating_sub(HEADER_LEN as u64);
-            }
-        }
-    }
-
-    /// Whether the file ends here without its last block. No block that holds data is as short.
-    fn is_cut(&self) -> bool {
-        let whole = self.held == 0 && self.block == EOF_BLOCK.len() as u64;
-        self.bgzf && self.block > 0 && self.rest == 0 && !whole
-    }
-}
-
-impl Read for WholeBgzf {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let read = self.reader.read(buf)?;
-        if read == 0 && !buf.is_empty() && self.is_cut() {
-            return Err(cut_bgzf(&self.name));
-        }
-        self.follow(&buf[..read]);
-        Ok(read)
-    }
-}
-
-fn open_local_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
-    let mut file = File::open(path)
-        .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| PipelineError::Io(format!("Metadata for {}: {e}", path.display())))?;
-    let len = metadata.len();
-
-    let mut magic = [0u8; 2];
-    let bytes_read = file
-        .read(&mut magic)
-        .map_err(|e| PipelineError::Io(format!("Reading {}: {e}", path.display())))?;
-
-    let compression = if bytes_read == 2 && is_gzip_magic(&magic) {
-        refuse_cut_bgzf(&mut file, path).map_err(|e| PipelineError::Io(e.to_string()))?;
-        VariantCompression::Bgzf
-    } else {
-        VariantCompression::Plain
-    };
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| PipelineError::Io(format!("Seeking {}: {e}", path.display())))?;
-
-    let reader: Box<dyn Read + Send> = Box::new(BufReader::new(file));
-
-    let format = infer_variant_format_from_path(&path.to_string_lossy());
-
-    Ok(VariantSource::new(reader, len, compression, format))
-}
-
-fn is_gzip_magic(magic: &[u8; 2]) -> bool {
-    magic[0] == 0x1F && magic[1] == 0x8B
+    let message = format!("'{}' is truncated: the empty block that ends every BGZF file is missing", path.display());
+    Err(io::Error::new(io::ErrorKind::InvalidData, message))
 }
 
 fn parse_gcs_uri(uri: &str) -> Result<(String, String), PipelineError> {
@@ -1536,129 +1228,6 @@ fn no_remote_variant_objects_error(bucket: &str, prefix: &str) -> PipelineError 
         format!("gs://{bucket}/{prefix}")
     };
     PipelineError::Io(format!("No variant objects found under {location}"))
-}
-
-fn open_remote_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
-    let (bucket, objects) = resolve_remote_variant_objects(path)?;
-    let object = only_file(path, objects)?;
-    let path_display = format!("gs://{bucket}/{object}");
-    let (runtime, storage, len, user_project) =
-        create_remote_streaming_context(&bucket, &object)?;
-    let reader = GcsStreamingReader::new(
-        runtime,
-        storage,
-        format!("projects/_/buckets/{bucket}"),
-        object,
-        user_project,
-    );
-    open_sequential_variant_source(path_display, Box::new(reader), len)
-}
-
-fn open_http_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
-    ensure_rustls_provider();
-    let url = path
-        .to_str()
-        .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
-    let client = Client::builder()
-        .user_agent(HTTP_USER_AGENT)
-        .build()
-        .map_err(|e| PipelineError::Io(format!("Failed to build HTTP client: {e}")))?;
-    let len = fetch_http_length(&client, url)?;
-    let reader = HttpStreamingReader::new(client, url.to_string());
-    open_sequential_variant_source(url.to_string(), Box::new(reader), len)
-}
-
-fn create_remote_streaming_context(
-    bucket: &str,
-    object: &str,
-) -> Result<(Arc<Runtime>, Storage, u64, Option<String>), PipelineError> {
-    let runtime = get_shared_runtime()?;
-    let anonymous = default_gcs_credentials_unusable();
-    let (mut storage, control, _) = shared_gcs_clients(&runtime, anonymous)?;
-    let bucket_path = format!("projects/_/buckets/{bucket}");
-    let user_project = gcs_billing_project_from_env();
-    let metadata = match RemoteByteRangeSource::fetch_object_metadata(
-        &runtime,
-        &control,
-        &bucket_path,
-        object,
-    ) {
-        Ok(metadata) => metadata,
-        Err(err) if !anonymous && RemoteByteRangeSource::is_authentication_error(&err) => {
-            let err_msg = err.to_string();
-            debug!(
-                "Retrying metadata fetch for gs://{bucket}/{object} with anonymous credentials after authentication failure: {err_msg}"
-            );
-            note_default_gcs_credentials_unusable();
-            let (fallback_storage, fallback_control, _) = shared_gcs_clients(&runtime, true)
-            .map_err(|client_err| {
-                PipelineError::Io(format!(
-                    "Failed to initialize Cloud Storage clients with anonymous credentials after authentication failure: {client_err} (initial error: {err_msg})"
-                ))
-            })?;
-            storage = fallback_storage;
-            RemoteByteRangeSource::fetch_object_metadata(
-                &runtime,
-                &fallback_control,
-                &bucket_path,
-                object,
-            )
-            .map_err(|retry_err| {
-                PipelineError::Io(format!(
-                    "Failed to fetch metadata for gs://{bucket}/{object} with anonymous credentials: {retry_err} (initial error: {err_msg})"
-                ))
-            })?
-        }
-        Err(err) => {
-            return Err(PipelineError::Io(format!(
-                "Failed to fetch metadata for gs://{bucket}/{object}: {err}"
-            )));
-        }
-    };
-    if metadata.size < 0 {
-        return Err(PipelineError::Io(format!(
-            "Remote object gs://{bucket}/{object} reported negative size"
-        )));
-    }
-    Ok((runtime, storage, metadata.size as u64, user_project))
-}
-
-fn fetch_http_length(client: &Client, url: &str) -> Result<u64, PipelineError> {
-    match client.head(url).send() {
-        Ok(response) if response.status().is_success() => {
-            if let Some(len) =
-                HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH))
-            {
-                return Ok(len);
-            }
-        }
-        Ok(_) | Err(_) => {}
-    }
-
-    let response = client
-        .get(url)
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .map_err(|e| PipelineError::Io(format!("Failed to request HTTP range for {url}: {e:?}")))?;
-
-    if response.status() == StatusCode::PARTIAL_CONTENT
-        && let Some(total) =
-            HttpByteRangeSource::parse_content_range(response.headers().get(CONTENT_RANGE))
-    {
-        return Ok(total);
-    }
-
-    if response.status() == StatusCode::OK
-        && let Some(len) =
-            HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH))
-    {
-        return Ok(len);
-    }
-
-    let status = response.status();
-    Err(PipelineError::Io(format!(
-        "Failed to determine content length for {url}: HTTP {status}"
-    )))
 }
 
 struct MmapByteRangeSource {
@@ -1939,137 +1508,6 @@ impl TextSource for StreamingTextSource {
     }
 }
 
-struct GcsStreamingReader {
-    runtime: Arc<Runtime>,
-    storage: Storage,
-    bucket_path: String,
-    object: String,
-    user_project: Option<String>,
-    response: Option<google_cloud_storage::read_object::ReadObjectResponse>,
-    buffer: Vec<u8>,
-    cursor: usize,
-    done: bool,
-}
-
-impl GcsStreamingReader {
-    fn new(
-        runtime: Arc<Runtime>,
-        storage: Storage,
-        bucket_path: String,
-        object: String,
-        user_project: Option<String>,
-    ) -> Self {
-        Self {
-            runtime,
-            storage,
-            bucket_path,
-            object,
-            user_project,
-            response: None,
-            buffer: Vec::new(),
-            cursor: 0,
-            done: false,
-        }
-    }
-
-    fn start_response(&mut self) -> io::Result<()> {
-        if self.response.is_some() {
-            return Ok(());
-        }
-        let bucket_path = self.bucket_path.clone();
-        let object = self.object.clone();
-        let storage = self.storage.clone();
-        let user_project = self.user_project.clone();
-        let response = self.runtime.block_on(async move {
-            storage
-                .read_object(bucket_path.clone(), object.clone())
-                .send()
-                .await
-                .map_err(|e| {
-                    let msg = e.to_string();
-                    if user_project.is_none() && msg.to_lowercase().contains("requester pays") {
-                        io::Error::new(
-                            io::ErrorKind::Other,
-                            format!(
-                                "Requester Pays bucket requires a billing project. Set GOOGLE_PROJECT (or run `gcloud config set project ...`) and re-run. Original error: {msg}"
-                            ),
-                        )
-                    } else {
-                        io::Error::new(
-                            io::ErrorKind::Other,
-                            format!(
-                                "Failed to start read for gs://{}/{}: {msg}",
-                                bucket_path, object
-                            ),
-                        )
-                    }
-                })
-        })?;
-        self.response = Some(response);
-        Ok(())
-    }
-
-    fn fill_buffer(&mut self) -> io::Result<bool> {
-        if self.done {
-            return Ok(false);
-        }
-        self.start_response()?;
-        let response = self.response.as_mut().unwrap();
-        loop {
-            let chunk = self
-                .runtime
-                .block_on(async { response.next().await })
-                .transpose()
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::Other,
-                        format!(
-                            "Error streaming data from gs://{}/{}: {e}",
-                            self.bucket_path, self.object
-                        ),
-                    )
-                })?;
-            match chunk {
-                Some(bytes) => {
-                    if bytes.is_empty() {
-                        continue;
-                    }
-                    self.buffer = bytes.to_vec();
-                    self.cursor = 0;
-                    return Ok(true);
-                }
-                None => {
-                    self.done = true;
-                    return Ok(false);
-                }
-            }
-        }
-    }
-}
-
-impl Read for GcsStreamingReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let mut total = 0usize;
-        while total < buf.len() {
-            if self.cursor >= self.buffer.len() {
-                if !self.fill_buffer()? {
-                    break;
-                }
-            }
-            let available = self.buffer.len() - self.cursor;
-            let to_copy = available.min(buf.len() - total);
-            buf[total..total + to_copy]
-                .copy_from_slice(&self.buffer[self.cursor..self.cursor + to_copy]);
-            self.cursor += to_copy;
-            total += to_copy;
-        }
-        Ok(total)
-    }
-}
-
 /// Everything one range request needs, shared with prefetch workers.
 struct GcsSegmentFetcher {
     runtime: Arc<Runtime>,
@@ -2088,8 +1526,6 @@ struct GcsSegmentFetcher {
 struct RemoteByteRangeSource {
     fetcher: Arc<GcsSegmentFetcher>,
     cache: Mutex<RemoteCache>,
-    /// Fetch granularity. See `REMOTE_SPARSE_BLOCK_SIZE`.
-    block_size: usize,
 }
 
 /// Cloud Storage clients shared by every remote object this process opens: one set
@@ -2149,14 +1585,6 @@ fn note_default_gcs_credentials_unusable() {
 
 impl RemoteByteRangeSource {
     fn new(bucket: &str, object: &str) -> Result<Self, PipelineError> {
-        Self::with_block_size(bucket, object, REMOTE_BLOCK_SIZE)
-    }
-
-    fn with_block_size(
-        bucket: &str,
-        object: &str,
-        block_size: usize,
-    ) -> Result<Self, PipelineError> {
         let runtime = get_shared_runtime()?;
         let anonymous = default_gcs_credentials_unusable();
         let (mut storage, control, mut credentials) = shared_gcs_clients(&runtime, anonymous)?;
@@ -2215,8 +1643,7 @@ impl RemoteByteRangeSource {
                 len,
                 generation: metadata.generation,
             }),
-            cache: Mutex::new(RemoteCache::new(cache_capacity_for(block_size))),
-            block_size,
+            cache: Mutex::new(RemoteCache::new(REMOTE_CACHE_CAPACITY)),
         })
     }
 
@@ -2279,7 +1706,7 @@ impl RemoteByteRangeSource {
 
     fn block_length(&self, start: u64) -> usize {
         let remaining = self.fetcher.len.saturating_sub(start);
-        remaining.min(self.block_size as u64) as usize
+        remaining.min(REMOTE_BLOCK_SIZE as u64) as usize
     }
 
     fn ensure_block(&self, start: u64) -> Result<Arc<Vec<u8>>, PipelineError> {
@@ -2463,7 +1890,7 @@ impl ByteRangeSource for RemoteByteRangeSource {
         let mut remaining = dst.len();
         let mut cursor = 0usize;
         let mut current_offset = offset;
-        let block_size = self.block_size as u64;
+        let block_size = REMOTE_BLOCK_SIZE as u64;
 
         while remaining > 0 {
             let block_start = (current_offset / block_size) * block_size;
@@ -2483,9 +1910,8 @@ impl ByteRangeSource for RemoteByteRangeSource {
             remaining -= to_copy;
             current_offset += to_copy as u64;
 
-            // Read-ahead only pays off when the caller is sweeping the object.
-            // For sparse record reads it would double the bytes transferred.
-            if self.block_size == REMOTE_BLOCK_SIZE && within_block + to_copy == block.len() {
+            // Whoever reads to the end of a block most likely reads on.
+            if within_block + to_copy == block.len() {
                 let next_start = block_start + block_size;
                 if next_start < self.fetcher.len {
                     let _ = self.ensure_block(next_start);
@@ -2513,71 +1939,49 @@ fn upload_mark(headers: &HeaderMap) -> Option<String> {
     mark.to_str().ok().map(str::to_string)
 }
 
+fn fetch_http_length(client: &Client, url: &str) -> Result<u64, PipelineError> {
+    match client.head(url).send() {
+        Ok(response) if response.status().is_success() => {
+            if let Some(len) =
+                HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH))
+            {
+                return Ok(len);
+            }
+        }
+        Ok(_) | Err(_) => {}
+    }
+
+    let response = client
+        .get(url)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .map_err(|e| PipelineError::Io(format!("Failed to request HTTP range for {url}: {e:?}")))?;
+
+    if response.status() == StatusCode::PARTIAL_CONTENT
+        && let Some(total) =
+            HttpByteRangeSource::parse_content_range(response.headers().get(CONTENT_RANGE))
+    {
+        return Ok(total);
+    }
+
+    if response.status() == StatusCode::OK
+        && let Some(len) =
+            HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH))
+    {
+        return Ok(len);
+    }
+
+    let status = response.status();
+    Err(PipelineError::Io(format!(
+        "Failed to determine content length for {url}: HTTP {status}"
+    )))
+}
+
 struct HttpByteRangeSource {
     fetcher: Arc<HttpSegmentFetcher>,
     cache: Mutex<RemoteCache>,
-    /// Fetch granularity. See `REMOTE_SPARSE_BLOCK_SIZE`.
+    /// The bytes one request asks for.
     block_size: usize,
-}
-
-struct HttpStreamingReader {
-    client: Client,
-    url: String,
-    response: Option<reqwest::blocking::Response>,
-    done: bool,
-}
-
-impl HttpStreamingReader {
-    fn new(client: Client, url: String) -> Self {
-        Self {
-            client,
-            url,
-            response: None,
-            done: false,
-        }
-    }
-
-    fn start_response(&mut self) -> io::Result<()> {
-        if self.response.is_some() {
-            return Ok(());
-        }
-        let response = self.client.get(&self.url).send().map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("Failed to start HTTP read for {}: {e}", self.url),
-            )
-        })?;
-        if !response.status().is_success() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "HTTP read for {} returned unexpected status {}",
-                    self.url,
-                    response.status()
-                ),
-            ));
-        }
-        self.response = Some(response);
-        Ok(())
-    }
-}
-
-impl Read for HttpStreamingReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.done {
-            return Ok(0);
-        }
-        self.start_response()?;
-        let response = self.response.as_mut().unwrap();
-        let read = response.read(buf)?;
-        if read == 0 {
-            self.done = true;
-        }
-        Ok(read)
-    }
 }
 
 impl HttpByteRangeSource {
@@ -2601,14 +2005,14 @@ impl HttpByteRangeSource {
         })
     }
 
+    fn parse_content_range(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+        Self::parse_byte_content_range(header).map(|(_, _, total)| total)
+    }
+
     fn parse_content_length(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
         header
             .and_then(|value| value.to_str().ok())
             .and_then(|text| text.parse::<u64>().ok())
-    }
-
-    fn parse_content_range(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
-        Self::parse_byte_content_range(header).map(|(_, _, total)| total)
     }
 
     fn parse_byte_content_range(
@@ -2804,75 +2208,64 @@ impl ByteRangeSource for HttpByteRangeSource {
     }
 }
 
-struct PrefixReader<R: Read + Send> {
-    prefix: Vec<u8>,
-    offset: usize,
-    inner: R,
+struct HttpStreamingReader {
+    client: Client,
+    url: String,
+    response: Option<reqwest::blocking::Response>,
+    done: bool,
 }
 
-impl<R: Read + Send> PrefixReader<R> {
-    fn new(prefix: Vec<u8>, inner: R) -> Self {
+impl HttpStreamingReader {
+    fn new(client: Client, url: String) -> Self {
         Self {
-            prefix,
-            offset: 0,
-            inner,
+            client,
+            url,
+            response: None,
+            done: false,
         }
+    }
+
+    fn start_response(&mut self) -> io::Result<()> {
+        if self.response.is_some() {
+            return Ok(());
+        }
+        let response = self.client.get(&self.url).send().map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::Other,
+                format!("Failed to start HTTP read for {}: {e}", self.url),
+            )
+        })?;
+        if !response.status().is_success() {
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!(
+                    "HTTP read for {} returned unexpected status {}",
+                    self.url,
+                    response.status()
+                ),
+            ));
+        }
+        self.response = Some(response);
+        Ok(())
     }
 }
 
-impl<R: Read + Send> Read for PrefixReader<R> {
+impl Read for HttpStreamingReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if self.offset < self.prefix.len() {
-            let available = self.prefix.len() - self.offset;
-            let to_copy = available.min(buf.len());
-            buf[..to_copy].copy_from_slice(&self.prefix[self.offset..self.offset + to_copy]);
-            self.offset += to_copy;
-            return Ok(to_copy);
+        if self.done {
+            return Ok(0);
         }
-        self.inner.read(buf)
-    }
-}
-
-fn open_sequential_variant_source(
-    path_display: String,
-    reader: Box<dyn Read + Send>,
-    len: u64,
-) -> Result<VariantSource, PipelineError> {
-    let (reader, compression) = detect_compression_from_prefix(reader)
-        .map_err(|e| PipelineError::Io(format!("Error reading {path_display}: {e}")))?;
-    let format = infer_variant_format_from_path(&path_display);
-    let reader: Box<dyn Read + Send> = match compression {
-        VariantCompression::Bgzf => Box::new(WholeBgzf::new(reader, path_display)),
-        VariantCompression::Plain => reader,
-    };
-    Ok(VariantSource::new(reader, len, compression, format))
-}
-
-fn detect_compression_from_prefix(
-    mut reader: Box<dyn Read + Send>,
-) -> io::Result<(Box<dyn Read + Send>, VariantCompression)> {
-    let mut prefix = [0u8; 2];
-    let mut read = 0usize;
-    while read < 2 {
-        let n = reader.read(&mut prefix[read..])?;
-        if n == 0 {
-            break;
+        self.start_response()?;
+        let response = self.response.as_mut().unwrap();
+        let read = response.read(buf)?;
+        if read == 0 {
+            self.done = true;
         }
-        read += n;
+        Ok(read)
     }
-    let is_gzip = read == 2 && prefix[0] == 0x1F && prefix[1] == 0x8B;
-    let mut stored = Vec::with_capacity(read);
-    stored.extend_from_slice(&prefix[..read]);
-    let wrapped: Box<dyn Read + Send> = Box::new(PrefixReader::new(stored, reader));
-    let compression = if is_gzip {
-        VariantCompression::Bgzf
-    } else {
-        VariantCompression::Plain
-    };
-    Ok((wrapped, compression))
 }
 
 /// One block of a remote object, filled by the first reader that misses it. A reader
@@ -2945,27 +2338,6 @@ fn cached_block(
 
 #[cfg(test)]
 mod tests {
-    /// A remote PGEN's `.pvar` is streamed, never opened as a local file: its
-    /// variant plan reads the mapped file only for a path on this machine.
-    #[test]
-    fn only_a_path_on_this_machine_is_local() {
-        use super::*;
-        for remote in [
-            "gs://bucket/set.pvar",
-            "http://127.0.0.1:8/set.pvar",
-            "https://x/set.pvar",
-        ] {
-            assert_eq!(local_path(Path::new(remote)), None, "{remote}");
-        }
-        for local in ["set.pvar", "/data/set.pvar", "./gs/set.pvar"] {
-            assert_eq!(
-                local_path(Path::new(local)),
-                Some(Path::new(local)),
-                "{local}"
-            );
-        }
-    }
-
     /// The AoU whole-genome layout splits chrX into `chrX_par1`, `chrX_non_par`
     /// and `chrX_par2` objects. Named order streams the body before PAR1, which
     /// the position-sorted check rejects; chromosome order is PAR1, body, PAR2.
@@ -3037,7 +2409,7 @@ mod tests {
         let file = tempfile::Builder::new().suffix(".bed").tempfile().unwrap();
         std::fs::write(file.path(), &bed).unwrap();
         let rows: Vec<u64> = [0usize, 1, 2, 7, 8, 21, 39].map(|r| r as u64).to_vec();
-        let mapped = open_bed_source(file.path(), None).unwrap();
+        let mapped = open_bed_source(file.path()).unwrap();
         assert!(mapped.mapped_rows().is_some());
         for &row in &rows {
             let offset = 3 + row * row_bytes as u64;
@@ -3056,8 +2428,7 @@ mod tests {
     }
 
     use super::*;
-    use noodles_bgzf::io::Writer as BgzfWriter;
-    use std::io::{BufRead, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
@@ -3109,7 +2480,7 @@ mod tests {
                 "a".repeat(100_000)
             ),
         ]);
-        let source = open_bed_source(Path::new(&url), None).expect("remote BED");
+        let source = open_bed_source(Path::new(&url)).expect("remote BED");
         let source = source.with_read_plan(&[99], 100_000).expect("read plan");
         let mut bytes = [0; 4];
         source.read_at(9_999_999, &mut bytes).expect("required row tail");
@@ -3127,7 +2498,7 @@ mod tests {
             format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/{length}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n\u{006c}\u{001b}\u{0001}"),
             format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 200003-300002/{length}\r\nContent-Length: 100000\r\nConnection: close\r\n\r\n{}", "b".repeat(100_000)),
         ]);
-        let source = open_bed_source(Path::new(&url), None).expect("remote BED");
+        let source = open_bed_source(Path::new(&url)).expect("remote BED");
         assert!(source.supports_read_plan());
         let planned = source.with_read_plan(&[2], 100_000).expect("read plan");
         let mut row = vec![0; 100_000];
@@ -3140,7 +2511,7 @@ mod tests {
         let mut file = NamedTempFile::new().expect("local BED");
         file.write_all(&[0x6c, 0x1b, 0x01, 1, 2, 3, 4, 5, 6, 7, 8])
             .expect("write BED");
-        let local = open_bed_source(file.path(), None).expect("local BED");
+        let local = open_bed_source(file.path()).expect("local BED");
         assert!(!local.supports_read_plan());
         let unplanned = local.with_read_plan(&[1], 4).expect("no plan");
         let mut other_row = [0; 4];
@@ -3166,7 +2537,7 @@ mod tests {
                 body.len()
             ),
         ]);
-        let source = open_bed_source(Path::new(&url), None).expect("small remote BED");
+        let source = open_bed_source(Path::new(&url)).expect("small remote BED");
         server.join().expect("one length probe and one whole-object range");
         assert!(!source.supports_read_plan());
         // The payload is borrowed like a mapping, so decoding takes the local
@@ -3192,7 +2563,7 @@ mod tests {
         ] {
             let body = format!("{header}abcdefgh");
             std::fs::write(local.path(), &body).unwrap();
-            let error = open_bed_source(local.path(), None).expect_err("local header");
+            let error = open_bed_source(local.path()).expect_err("local header");
             assert!(error.to_string().contains(reason), "local: {error}");
 
             // A small remote object is checked from the one request that reads it whole.
@@ -3208,7 +2579,7 @@ mod tests {
                     body.len()
                 ),
             ]);
-            let error = open_bed_source(Path::new(&url), None).expect_err("small remote header");
+            let error = open_bed_source(Path::new(&url)).expect_err("small remote header");
             server.join().expect("HTTP server");
             assert!(error.to_string().contains(reason), "small remote: {error}");
 
@@ -3220,7 +2591,7 @@ mod tests {
                     "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/{length}\r\nContent-Length: 3\r\nConnection: close\r\n\r\n{header}"
                 ),
             ]);
-            let error = open_bed_source(Path::new(&url), None).expect_err("large remote header");
+            let error = open_bed_source(Path::new(&url)).expect_err("large remote header");
             server.join().expect("HTTP server");
             assert!(error.to_string().contains(reason), "large remote: {error}");
         }
@@ -3363,7 +2734,7 @@ mod tests {
     /// A failed fetch is every waiting reader's error, and the next read fetches afresh.
     #[test]
     fn readers_missing_one_block_at_once_share_one_fetch() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         const READERS: usize = 8;
         let cache = Mutex::new(RemoteCache::new(4));
         let fetches = AtomicUsize::new(0);
@@ -3486,59 +2857,6 @@ mod tests {
                 .expect("length"),
             8_589_934_592
         );
-    }
-
-    /// A stream that began a second file lost what it had read of it along with the header.
-    #[test]
-    fn a_folder_of_several_files_is_not_read_as_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
-        fs::write(dir.path().join("chr1.vcf"), text).unwrap();
-        let mut read = String::new();
-        open_variant_source(dir.path()).unwrap().read_to_string(&mut read).unwrap();
-        assert_eq!(read, text);
-        fs::write(dir.path().join("chr2.vcf"), text).unwrap();
-        let refused = open_variant_source(dir.path()).err().expect("two files").to_string();
-        assert!(refused.contains("holds 2 variant files"), "{refused}");
-    }
-
-    /// Of a remote file that was cut off, the end is an error by its name, however little is read
-    /// at once.
-    #[test]
-    fn a_remote_part_cut_between_two_blocks_is_an_error() {
-        let mut whole = Vec::new();
-        let mut writer = BgzfWriter::new(&mut whole);
-        for text in ["##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n", "1\t100\t.\tA\tG\t.\t.\t.\n"] {
-            writer.write_all(text.as_bytes()).unwrap();
-            writer.flush().unwrap();
-        }
-        drop(writer);
-        let last = whole.len() - EOF_BLOCK.len();
-        let read = |file: &[u8], step: usize| {
-            let (name, len) = ("gs://bucket/chr1.vcf.gz".to_string(), file.len() as u64);
-            let mut source = open_sequential_variant_source(name, Box::new(io::Cursor::new(file.to_vec())), len).unwrap();
-            let mut buffer = vec![0; step];
-            loop {
-                match source.read(&mut buffer) {
-                    Ok(0) => return None,
-                    Ok(_) => {}
-                    Err(error) => return Some(error.to_string()),
-                }
-            }
-        };
-        let mut gzip = flate2::write::GzEncoder::new(whole[..last].to_vec(), flate2::Compression::default());
-        gzip.write_all(b"1\t200\t.\tA\tG\t.\t.\t.\n").unwrap();
-        let goes_on_as_gzip = gzip.finish().unwrap();
-        for step in [1, 7, 4096] {
-            // What a decoder refuses, or reads to its end, is left to it.
-            for file in [&whole[..], &whole[..last - 1], &whole[..last + 18], &goes_on_as_gzip] {
-                assert_eq!(read(file, step), None);
-            }
-            for cut in [last, last + 1, last + 17] {
-                let error = read(&whole[..cut], step).expect("a cut file");
-                assert!(error.contains("gs://bucket/chr1.vcf.gz' is truncated"), "{cut}, {step}: {error}");
-            }
-        }
     }
 
     fn should_skip_remote_test(err: &PipelineError) -> bool {

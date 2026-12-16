@@ -130,6 +130,12 @@ pub(crate) fn pass(values: impl Iterator<Item = Dose> + Clone, ploidy: u8) -> bo
     2 * over > written_units.sum::<i128>().max(least)
 }
 
+/// Whether the probabilities `values` of a GP add up to less than 0.9, which their rounding does not
+/// explain.
+pub(crate) fn fall_short(values: &[Option<Dose>]) -> bool {
+    10 * values.iter().flatten().map(|value| value.units()).sum::<i128>() < 9 * COPY
+}
+
 /// What a field says of a person's copies of an ALT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Given {
@@ -207,8 +213,10 @@ impl Rule {
         })
     }
 
-    /// What a GP of these `values` says of ALT number `alt`. They may pass one in all as the values of a
-    /// DS may pass the ploidy; a single one that does is no probability, so it is an error.
+    /// What a GP of these `values` says of ALT number `alt`: its expected copies, given that one of the
+    /// genotypes is right. So each probability counts as its share of them all, as in PLINK 2, and zeros
+    /// alone say nothing. They may pass one in all as the values of a DS may pass the ploidy; a single
+    /// one that does is no probability, so it is an error.
     pub(crate) fn by_gp(self, alt: usize, values: &[Option<Dose>], ploidy: Option<u8>) -> Result<Given, String> {
         // Without an ALT there is one genotype, and its probability says no more than GT does.
         if self.alts == 0 || matches!(values, [] | [None]) {
@@ -229,7 +237,7 @@ impl Rule {
             return Err(self.wrong_count("GP", values));
         }
         if known.clone().any(|value| pass([value].into_iter(), 1)) {
-            return Err("a GP value is more than 1, so GP does not hold probabilities: VCF 4.2 and older define it as phred-scaled; remove GP from the file to score its GT".to_string());
+            return Err("a GP value is more than 1, so GP does not hold probabilities: VCF 4.2 and older define it as phred-scaled; remove GP from the file to use its GT".to_string());
         }
         if values.contains(&None) {
             return Ok(Given::Nothing);
@@ -237,13 +245,19 @@ impl Rule {
         if pass(known.clone(), 1) {
             return Ok(Given::Beyond);
         }
-        // Genotypes come by their second allele, and then by their first.
-        let genotypes = (0..=self.alts).flat_map(|second| {
+        let total: i128 = known.clone().map(Dose::units).sum();
+        if total == 0 {
+            return Ok(Given::Nothing);
+        }
+        // Genotypes come by their second allele, and then by their first. One allele counts twice.
+        let copies = (0..=self.alts).flat_map(|second| {
             let first = if ploidy == 1 { second } else { 0 };
-            (first..=second).map(move |first| (first, second))
+            (first..=second).map(move |first| i128::from(first == alt) + i128::from(second == alt))
         });
-        let copies = genotypes.map(|(first, second)| i128::from(ploidy == 2 && first == alt) + i128::from(second == alt));
-        Ok(Given::copies(known.zip(copies).map(|(value, copies)| value.units() * copies).sum(), ploidy))
+        let copies = COPY * known.zip(copies).map(|(value, copies)| value.units() * copies).sum::<i128>();
+        let (whole, rest) = (copies / total, copies % total);
+        let up = 2 * rest > total || (2 * rest == total && whole % 2 != 0);
+        Ok(Given::Copies((whole + i128::from(up)) as i32))
     }
 
     fn wrong_count(self, field: &str, values: &[Option<Dose>]) -> String {
@@ -407,11 +421,15 @@ mod tests {
             (&["0.1", "0.2", "0.7"], None, Copies(1_600_000_000)),
             (&["0.2", "0.8"], None, Copies(1_600_000_000)),
             (&["0.2", "0.8"], Some(1), Copies(1_600_000_000)),
-            // Probabilities may pass one in all by their rounding; no dose passes two copies.
-            (&["0.335", "0.335", "0.331"], Some(2), Copies(997_000_000)),
-            (&["0", "0.001", "1"], Some(2), Copies(2_000_000_000)),
+            // Probabilities may pass one in all by their rounding, or stay below it.
+            (&["0.335", "0.335", "0.331"], Some(2), Copies(996_003_996)),
+            (&["0", "0.001", "1"], Some(2), Copies(1_999_000_999)),
+            (&["0.3", "0.2", "0.1"], Some(2), Copies(666_666_667)),
+            (&["0.1", "0.2"], Some(1), Copies(1_333_333_333)),
+            (&["0", "0", "0"], Some(2), Nothing),
+            (&["0", "0.0"], None, Nothing),
             (&["1", "1e-40", "0"], Some(2), Copies(0)),
-            (&["0", "1.0000001", "0"], Some(2), Copies(1_000_000_100)),
+            (&["0", "1.0000001", "0"], Some(2), Copies(1_000_000_000)),
             (&["0", "0.1", "1"], Some(2), Beyond),
             (&["0", "1", "0", "0"], Some(3), Beyond),
             (&[".", ".", ".", "."], Some(3), Nothing),

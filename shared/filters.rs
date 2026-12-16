@@ -10,7 +10,7 @@ pub(crate) fn failed(filter: &str) -> &str {
 
 /// The sites a run read whose record failed a filter, and how many of them failed each. The
 /// converter's report names them as here.
-#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
 pub struct FailedFilters {
     #[serde(rename = "failed_filter_records")]
     sites: usize,

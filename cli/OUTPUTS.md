@@ -1,0 +1,104 @@
+# Output files
+
+Text tables are tab-separated with one header line, `NA` for a missing value, and one row
+per sample in input order. `PREFIX` is `--out`, or the default location of the command.
+
+## `score`
+
+`PREFIX.sscore`. Lines that start with `#` come first; the last of them is the header.
+
+| Column | Meaning |
+| --- | --- |
+| `#IID` | Individual ID |
+| `<SCORE>_AVG` | Sum of weight times effect-allele count, divided by the number of the score's variants the person has a call for; 0 when there is none |
+| `<SCORE>_MISSING_PCT` | Percentage of the score's matched variants without a call; 100 when none matched |
+
+`--emit-components` replaces the two with `<SCORE>_SUM` and `<SCORE>_MISSING_CT`, and adds
+one `#SCORE_VARIANT_COUNT <SCORE> <COUNT>` line per score, so that scores of separate regions
+can be added up. A score limited to a region has a `#REGION <SCORE> <INTERVAL>` line. Above the
+lines of each kind stands one with their column names: `#SCORE_VARIANT_COUNT SCORE COUNT` or
+`#REGION SCORE INTERVAL`.
+
+With `--leave-out-joint-rows`, a score that lost rows for an interaction, a haplotype or a
+diplotype has a line `#LEFT_OUT <SCORE> <ROWS> <SHARE_OF_ABSOLUTE_WEIGHT>`, below one with
+these column names.
+
+`--blocks` adds the same two columns per block, named `<SCORE>_b<ID>_...`, and
+`PREFIX.blocks.tsv` with `#BLOCK_ID`, `CHROM`, `START`, `END` (0-based, half-open) and `NAME`.
+
+`PREFIX.matched.tsv` says how much of each score the genotypes hold, whoever is in them: `#score`,
+`rows_matched`, `rows_unmatched`, and `unmatched_weight_share`, the share of the score's total
+absolute weight in the unmatched rows.
+
+`--unmatched-report FILE` has one row per weight that joined no variant: `#score`,
+`variant_id`, `effect_allele`, `other_allele`, `reason` and `alleles_seen` (`.` for none).
+
+## `sex`
+
+`PREFIX.sex.tsv`.
+
+| Column | Meaning |
+| --- | --- |
+| `IID` | Individual ID |
+| `Sex` | `male`, `female`, or `unknown` when the genotypes cannot tell |
+| `X_Copies` | `1` or `2` X chromosomes, or `NA` when the X does not tell |
+| `Y_Chromosome` | `present`, `absent`, or `NA` when the Y does not tell |
+| `X_AutoHet_Ratio` | Heterozygosity on X over heterozygosity on the autosomes |
+| `Y_Density` | Call rate on Y over call rate on the autosomes |
+| `Auto_Valid`, `Auto_Het` | Autosomal calls read, and how many were heterozygous |
+| `X_NonPAR_Valid`, `X_NonPAR_Het` | The same on X outside the pseudoautosomal regions |
+| `Y_NonPAR_Valid`, `Y_PAR_Valid` | Y calls outside and inside the pseudoautosomal regions |
+| `Build` | `GRCh37` or `GRCh38`, the build whose pseudoautosomal boundaries were used |
+
+## `project`
+
+`PREFIX.projection_scores.bin` holds a header of 32 bytes, the samples × components matrix as
+little-endian `f64` in column-major order, and the sample IDs.
+`PREFIX.projection_scores.metadata.json` gives the byte offset and meaning of every part, and
+is written last, so its presence means that the matrix is complete.
+
+`PREFIX.projection_scores.quality.tsv` says how well each person is placed.
+
+| Column | Meaning |
+| --- | --- |
+| `IID` | Individual ID |
+| `variants_used` | Variants of the model at which the person has a call |
+| `model_variants` | Variants of the model |
+| `noise_factor` | How many times larger a coordinate's standard error is than with a call at every variant, for the coordinate where that is most; `inf` for too few calls to place the person, whose coordinates are NaN |
+
+`--output-manifest FILE` writes a JSON object with the paths of the three files: `scores`,
+`scores_metadata` and `quality`.
+
+## `fit`
+
+| File | Content |
+| --- | --- |
+| `PREFIX.hwe.json` | The model |
+| `PREFIX.hwe.projection-model` | The model in the form that `project` maps; made again when it is missing |
+| `PREFIX.hwe_scores.bin`, `PREFIX.hwe_scores.metadata.json` | The fitted samples' coordinates, in the format of `project` |
+| `PREFIX.samples.tsv` | The samples used: `FID`, `IID`, `PAT`, `MAT`, `SEX`, `PHENOTYPE` |
+| `PREFIX.hwe_summary.tsv` | `metric` and `value`: counts, variance explained, and whether the solver converged |
+
+## `train` and `infer`
+
+`PREFIX.model.json` is the complete model. The columns of `PREFIX.predictions.tsv` depend on it.
+
+| Model | Columns |
+| --- | --- |
+| Binary phenotype | `sample_id`, `probit_index`, `standard_error_probit_index`, `prediction`, `probability_lower_95`, `probability_upper_95` |
+| Continuous phenotype | `sample_id`, `prediction`, `standard_error_mean`, `mean_lower_95`, `mean_upper_95`, `standard_deviation` |
+| Survival | `sample_id`, `age_entry`, `age_exit`, `cumulative_hazard_entry`, `cumulative_hazard_exit`, `net_risk_entry`, `net_risk_exit`, `conditional_risk`, `logit_risk`, `absolute_risk` |
+
+`prediction` is the probability or the mean of the phenotype, and `standard_deviation` how far
+people with the same predictors spread around that mean. `conditional_risk` is the risk
+between the two ages for a person free of the event at `age_entry`, and `net_risk_*` the risk up
+to each age. These are net risks: they assume that the competing event cannot occur.
+`absolute_risk` is the risk between the two ages when the competing event may come first. It is
+`NA` when the model has no fit of that event, and in a single row where a cumulative hazard falls
+between the two ages or the risk cannot be computed to 1e-6. Every risk is `NA` when the two ages
+leave the ages the model was trained on. `infer` warns in each case.
+
+## `model-keys` and `correctability`
+
+`model-keys` prints `model`, `genome_build`, `n_variants` and `variant_keys`.
+[`map/README.md`](../map/README.md#correctability-diagnostic) describes `correctability`.

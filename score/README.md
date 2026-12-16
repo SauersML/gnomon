@@ -69,8 +69,8 @@ read-only or shared directory. Concurrent runs on the same inputs are safe when 
 prefixes differ. DTC and `--panel` inputs are converted to PLINK into a
 `<stem>.<key>.gnomon_cache/` directory under `gnomon_score_cache/`.
 
-Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input,
-and so do the results. Each conversion is written to a private temporary directory and
+Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input.
+Each conversion is written to a private temporary directory and
 renamed into place as `g-<key>/` once complete. The key covers the source file's size
 and modification time and the `--build`, `--inferred-sex`, `--set-failed-calls-missing`,
 `--panel` and `--reference` in use, so a run never reads a partial conversion or one made
@@ -128,8 +128,10 @@ of an allele that is not named is missing.
 Joint calling can write `0/0` for someone the file has no reads for. Such a call is missing:
 one of the reference allele alone with a depth (DP) of 0, in any record of a VCF or BCF, and
 in one that names no other allele also with a MIN_DP, GQ or RGQ of 0. A person with a dosage
-of their own there (DS or GP), as imputation gives, keeps their call. The run says how many
-calls are missing for this, of how many people, and where. plink2 counts them as reference.
+of their own there (DS or GP), as imputation gives, keeps their call. A GP of zeros alone
+is no dosage, and `0/0` beside it is missing too: files made from Oxford's have it for a
+person without data. The run says how many calls are missing for this, of how many people,
+and where. plink2 counts those without reads as reference.
 
 A gVCF writes a stretch without variants as one record, a block, with the reference's base
 at the first position alone. `--reference GENOME.fa`, the genome the file was called on,
@@ -145,6 +147,8 @@ imputed cohorts often use the column for something else than wrong calls. The ru
 how many of the scored sites failed a filter, and which. `--set-failed-calls-missing`
 leaves their calls missing, dosages too, also with `--panel`. Use it for a single genome
 from a sequencing lab, where a failed record is a call the lab does not stand behind.
+The option is for the scores only: `gnomon all` projects the samples and calls their sex
+from these calls all the same.
 
 #### Reference panels
 
@@ -153,13 +157,18 @@ the panel's alleles at its site before scoring. A call that fits none of them, o
 only once complemented, is left missing, so an A/C call at a site the panel knows as A>G
 is never scored as A/G. Indels and sites the panel lacks pass through as called. The
 conversion reads a reference genome: `--reference PATH`, or a download without it.
+`--inferred-sex` states the person's sex, for a DTC file also without a panel; otherwise it is
+inferred from the file. A PLINK fileset is scored with the alleles it has. gnomon refuses
+these options where they would do nothing.
 
 Two header lines of an input VCF or BCF change this. `##pgsStrandFlipPrior=<p>` gives the
 probability that a site is reported on the other strand. From 0.01, a call that fits only
 once complemented is complemented; above 0, an A/T or C/G homozygote is kept, complemented
 or left missing by the panel's allele frequency. `##pgsAbsentGenotypes=HomRef` says the
 input is a complete call set, so the panel sites it does not mention are homozygous
-reference.
+reference. Such a file, and a gVCF, cannot be moved to GRCh38 and placed on a panel in one
+run: the two builds have different bases at some of the sites it leaves out. The run stops
+and asks for `--build GRCh37`, with a panel and score files on GRCh37.
 
 #### Per-block partial scores
 
@@ -246,6 +255,8 @@ has calls at, on Y and MT too; plink2's divides by their alleles.
 that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by
 rounding alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong,
 and the person counts as missing there, as with `GP` values that add up to more than 1.
+Ones that add up to less count by their share of the sum, as in plink2, and the run says
+how many calls have a sum below 0.9.
 Without a `GT` the limit is two copies. A `GT` of `.` beside a `DS` stands for two
 copies on chromosomes 1 to 22 and for one on X, Y and MT, where plink2 writes men's
 missing calls like that; write a woman's there as `./.`. A `DS` beside one allele runs
@@ -258,7 +269,9 @@ alone.
 
 Two values stop the run, because they say that the whole file counts in another way: a
 `DS` above 1 beside a `GT` of one allele (men's dosages on X written from 0 to 2), and a
-single `GP` above 1 (VCF 4.2 and older define `GP` as phred-scaled).
+single `GP` above 1 (VCF 4.2 and older define `GP` as phred-scaled). When the header
+itself calls `GP` phred-scaled, `GP` is not read: a person counts by their `DS` or `GT`,
+and a warning says so.
 
 #### Example:
 ```

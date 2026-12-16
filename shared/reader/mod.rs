@@ -19,7 +19,9 @@ pub(crate) mod records;
 pub(crate) mod stream;
 
 use crate::assembly::build_with_lengths;
-use crate::files::{VariantFormat, has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths};
+use crate::files::{
+    has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths, refuse_cut_bgzf,
+};
 use crate::pipeline_error::PipelineError;
 use crate::score::types::parse_chromosome_label;
 use crate::variant_header::{HeaderRead, read_bcf_header, read_vcf_header};
@@ -27,6 +29,7 @@ use index::{Index, Place};
 use object::Object;
 use records::{Layout, bcf_header_len, check_end, complete_records, vcf_header_len};
 use std::error::Error;
+use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -38,6 +41,12 @@ type BoxError = Box<dyn Error + Send + Sync>;
 /// Blocks inflated per rayon worker in one batch; a batch of plain text or gzip members reads as
 /// many blocks' worth of bytes.
 pub(crate) const BLOCKS_PER_WORKER: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum VariantFormat {
+    Bcf,
+    Vcf,
+}
 
 /// A VCF or BCF file open at its first record.
 pub(crate) struct VariantFile {
@@ -57,7 +66,7 @@ pub(crate) struct VariantFile {
 
 impl VariantFile {
     /// Opens the file or remote object at `path` and reads its header, whatever its name says of
-    /// its format and compression.
+    /// its format and compression. An error names the file.
     pub(crate) fn open(path: &Path) -> Result<Self, BoxError> {
         Self::read(Object::open(path)?)
     }
@@ -82,8 +91,13 @@ impl VariantFile {
 
     fn read(object: Object) -> Result<Self, BoxError> {
         let object = Arc::new(object);
-        let mut stream = InflatedStream::whole(Arc::clone(&object))?;
+        let unread = |err: io::Error| format!("Reading '{}': {err}", object.path().display());
+        let mut stream = InflatedStream::whole(Arc::clone(&object)).map_err(unread)?;
         let compressed = stream.is_bgzf();
+        // Known at once here, and for a remote file once all of it is read.
+        if compressed && object.is_local() {
+            refuse_cut_bgzf(&mut File::open(object.path())?, object.path())?;
+        }
         let mut text = Bytes::default();
         let mut at_end = false;
         // The header is read a block at first and twice as many each time after, so past its end
@@ -95,15 +109,15 @@ impl VariantFile {
             if let Some(found) = header_len(text.filled(), at_end) {
                 break found;
             }
-            at_end = !stream.fill(&mut text, blocks)?;
+            at_end = !stream.fill(&mut text, blocks).map_err(unread)?;
             blocks = (2 * blocks).min(most);
         };
         let bytes = &text.filled()[..len];
-        let header: HeaderRead = match format {
-            VariantFormat::Vcf => read_vcf_header(&mut noodles_vcf::io::Reader::new(bytes))?,
-            VariantFormat::Bcf => read_bcf_header(&mut noodles_bcf::io::Reader::from(bytes))?,
+        let header: io::Result<HeaderRead> = match format {
+            VariantFormat::Vcf => read_vcf_header(&mut noodles_vcf::io::Reader::new(bytes)),
+            VariantFormat::Bcf => read_bcf_header(&mut noodles_bcf::io::Reader::from(bytes)),
         };
-        let header = header.warned(object.path());
+        let header = header.map_err(unread)?.warned(object.path());
         text.consume(len);
         stream.release(&mut text, bgzf::MAX_DATA_LEN);
         Ok(Self {
@@ -124,6 +138,10 @@ impl VariantFile {
     /// Whether the header lists the FORMAT field `key`.
     pub(crate) fn lists_format(&self, key: &str) -> bool {
         self.header.formats().contains_key(key)
+    }
+
+    pub(crate) fn header(&self) -> &noodles_vcf::Header {
+        &self.header
     }
 
     pub(crate) fn sample_names(&self) -> impl ExactSizeIterator<Item = &String> {
@@ -184,7 +202,9 @@ impl VariantFile {
     }
 
     /// Gives `visit` what is left to read as batches of whole records, each with what gives the
-    /// place of a byte of it, unless the file cannot be read again from there.
+    /// place of a byte of it, unless the file cannot be read again from there. The next batch is read
+    /// while `visit` has one, so that neither waits for the other. The two hold as many blocks as one
+    /// batch does elsewhere. What is wrong with the next one is told once `visit` is through.
     pub(crate) fn for_each_batch(
         &mut self,
         mut visit: impl FnMut(Layout<'_>, &[u8], &dyn Fn(usize) -> Option<Place>) -> Result<(), PipelineError>,
@@ -193,35 +213,52 @@ impl VariantFile {
         let failed = |err: io::Error| PipelineError::Io(format!("'{}': {err}", path.display()));
         let samples = self.sample_names().len();
         let (compressed, seekable) = (self.compressed, self.object.serves_ranges());
-        let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER;
+        let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER / 2;
         let Self { format, header, stream, text, at_end, .. } = self;
         let layout = layout_of(*format, header);
+        let mut next = Bytes::default();
         loop {
             let (whole, broken) = complete_records(layout, text.filled(), *at_end);
             let ends = *at_end || broken;
             if ends {
                 check_end(layout, text.filled(), whole, broken, samples).map_err(failed)?;
             }
+            if whole == 0 {
+                if ends {
+                    return Ok(());
+                }
+                *at_end = !stream.fill(text, blocks).map_err(failed)?;
+                continue;
+            }
             let held = text.filled().len();
-            visit(layout, &text.filled()[..whole], &|offset| {
-                let (block, within) = stream.place(held - offset).filter(|_| seekable)?;
-                Some(if compressed {
-                    Place {
-                        block,
-                        within: within as usize,
-                    }
-                } else {
-                    Place {
-                        block: block + within,
-                        within: 0,
-                    }
+            let (records, rest) = text.filled().split_at(whole);
+            next.restart(rest);
+            let places = stream.places();
+            let mut more = Ok(false);
+            rayon::in_place_scope(|scope| {
+                if !ends {
+                    scope.spawn(|_| more = stream.fill(&mut next, blocks));
+                }
+                visit(layout, records, &|offset| {
+                    let (block, within) = places.at(held - offset).filter(|_| seekable)?;
+                    Some(if compressed {
+                        Place {
+                            block,
+                            within: within as usize,
+                        }
+                    } else {
+                        Place {
+                            block: block + within,
+                            within: 0,
+                        }
+                    })
                 })
             })?;
             if ends {
                 return Ok(());
             }
-            text.consume(whole);
-            *at_end = !stream.fill(text, blocks).map_err(failed)?;
+            *at_end = !more.map_err(failed)?;
+            std::mem::swap(text, &mut next);
         }
     }
 
@@ -454,6 +491,95 @@ pub(crate) mod tests {
         assert!(VariantFile::open(&PathBuf::from(format!("{address}/absent.vcf.gz"))).is_err());
     }
 
+    /// A file that ends between two blocks, or inside the header of one, is an error and not a
+    /// shorter file: on this machine, on a server that gives ranges and on one that does not, whether
+    /// the request that opens it gives all of it or not.
+    #[test]
+    fn a_file_cut_between_two_blocks_is_an_error() {
+        let read = |path: &Path| -> Result<usize, String> {
+            let mut file = VariantFile::open(path).map_err(|err| err.to_string())?;
+            file.scan();
+            let VariantFile { stream, text, .. } = &mut file;
+            while stream.fill(text, 7).map_err(|err| err.to_string())? {}
+            Ok(text.filled().len())
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("calls.vcf.gz");
+        for text in [vcf(100), vcf(20_000)] {
+            let whole = bgzf::compress(text.as_bytes(), 60_000);
+            let last = whole.len() - bgzf::EOF_BLOCK.len();
+            for end in [whole.len(), last, last + 1, last + 17] {
+                let file = whole[..end].to_vec();
+                std::fs::write(&path, &file).expect("write");
+                let remote = [true, false].map(|ranges| {
+                    let (address, _) = serve(vec![("/calls.vcf.gz", file.clone())], ranges);
+                    PathBuf::from(format!("{address}/calls.vcf.gz"))
+                });
+                for path in std::iter::once(&path).chain(&remote) {
+                    let given = read(path);
+                    if end == whole.len() {
+                        assert_eq!(given.expect("a whole file"), records(&text).len());
+                    } else {
+                        let refused = given.expect_err("a cut file");
+                        assert!(end > last || refused.contains("truncated"), "{end} of {}: {refused}", whole.len());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every record comes once and in order in batches read ahead of the one that is taken, with one
+    /// thread too, and each place leads back to its record. A damaged block far into the file is told
+    /// after the records ahead of it.
+    #[test]
+    fn a_batch_is_taken_while_the_next_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = vcf(60_000);
+        let blocks = bgzf::compress(text.as_bytes(), 60_000);
+        let mut damaged = blocks.clone();
+        let at = damaged.len() - 200_000;
+        damaged[at] ^= 1;
+        for (name, bytes, whole) in [("calls.vcf", text.as_bytes(), true), ("calls.vcf.gz", &blocks[..], true), ("damaged.vcf.gz", &damaged[..], false)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("write");
+            for threads in [1, 3] {
+                let (mut read, mut batches, mut starts) = (String::new(), 0, Vec::new());
+                let mut file = VariantFile::open(&path).expect("open");
+                file.scan();
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("a pool");
+                let (file, read_through) = pool.install(|| {
+                    let done = file.for_each_batch(|_, records, place| {
+                        let records = std::str::from_utf8(records).expect("text");
+                        batches += 1;
+                        for offset in [0, records[..records.len() - 1].rfind('\n').map_or(0, |end| end + 1)] {
+                            let line = records[offset..].lines().next().expect("a record");
+                            starts.push((place(offset).expect("a place"), line.to_string()));
+                        }
+                        read.push_str(records);
+                        Ok(())
+                    });
+                    (file, done)
+                });
+                assert!(batches > 2, "{name}: {batches} batches");
+                if whole {
+                    read_through.expect("a whole file");
+                    assert!(read == records(&text), "{name}, {threads} threads");
+                } else {
+                    assert!(read_through.expect_err("a damaged file").to_string().contains(name));
+                    assert!(!read.is_empty() && records(&text).starts_with(&read), "{name}, {threads} threads");
+                    continue;
+                }
+                for (place, line) in starts {
+                    let end = file.end();
+                    let mut again = VariantFile::open(&path).expect("open");
+                    again.read_only(vec![place..end]);
+                    again.at_end = !again.stream.fill(&mut again.text, 2).expect("fill");
+                    assert!(again.text.filled().starts_with(line.as_bytes()), "{name}: {line}");
+                }
+            }
+        }
+    }
+
     /// What a file holds says what it is, not its name.
     #[test]
     fn a_file_is_read_by_what_it_holds() {
@@ -471,8 +597,28 @@ pub(crate) mod tests {
             file.scan();
             assert_eq!(rest(&mut file), records(&text), "{name}");
         }
-        let empty = dir.path().join("empty.vcf");
-        std::fs::write(&empty, b"").expect("write");
-        assert!(VariantFile::open(&empty).is_err());
+    }
+
+    /// A file whose header cannot be read is refused by its name, which matters among the parts of
+    /// a directory. Of a local one it is known at once that its end is missing, of a remote one
+    /// here because the header is all it holds.
+    #[test]
+    fn a_file_without_a_whole_header_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut damaged = bgzf::compress(vcf(50).as_bytes(), 60_000);
+        damaged[40] ^= 1;
+        let mut cut = bgzf::compress(vcf(0).as_bytes(), 60_000);
+        cut.truncate(cut.len() - bgzf::EOF_BLOCK.len());
+        let (address, _) = serve(vec![("/cut.vcf.gz", cut.clone())], true);
+        let mut paths = vec![PathBuf::from(format!("{address}/cut.vcf.gz"))];
+        for (name, bytes) in [("empty.vcf", Vec::new()), ("damaged.vcf.gz", damaged), ("cut.vcf.gz", cut)] {
+            paths.push(dir.path().join(name));
+            std::fs::write(paths.last().expect("a path"), bytes).expect("write");
+        }
+        for path in paths {
+            let refused = VariantFile::open(&path).err().expect("no header").to_string();
+            assert_eq!(refused.matches(&path.display().to_string()).count(), 1, "{refused}");
+            assert!(!path.ends_with("cut.vcf.gz") || refused.contains("truncated"), "{refused}");
+        }
     }
 }

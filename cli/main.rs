@@ -1,464 +1,427 @@
+//! The `gnomon` command line.
+//!
+//! Standard output carries results only: a JSON document, or the path of a file
+//! that was written. Progress, notes and errors go to standard error. The exit
+//! status is 0 on success, 1 when the run failed, and 2 for a command line that
+//! cannot be run as written. See `cli/README.md` for every command and
+//! `cli/OUTPUTS.md` for every file.
+
 #![deny(unused_variables)]
 #![deny(dead_code)]
 #![deny(unused_imports)]
 #![deny(clippy::no_effect_underscore_binding)]
 
-use clap::ValueEnum;
-use clap::{Args, Parser};
-use clap::{CommandFactory, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use gnomon::adapt_plink2::GenomeBuild;
-use gnomon::calibrate::data::{detect_link_function, load_prediction_data, load_training_data};
-use gnomon::calibrate::estimate::{train_model, train_survival_model};
-use gnomon::calibrate::model::{PcSmoothConfig, SmoothConfig};
-use gnomon::calibrate::model::SurvivalModelConfig;
-use gnomon::calibrate::model::SurvivalTimeWiggleConfig;
-use gnomon::calibrate::model::{LatentLaw, ModelConfig, ModelFamily, TrainedModel};
-use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
-use gnomon::calibrate::survival_data::{
-    has_survival_columns, load_survival_prediction_data, load_survival_training_data,
+use gnomon::calibrate::estimate::train_model;
+use gnomon::calibrate::model::{
+    LatentLaw, ModelConfig, ModelFamily, PcSmoothConfig, SmoothConfig, SurvivalModelConfig,
+    SurvivalTimeWiggleConfig, TrainedModel,
 };
-use gnomon::map::LdWindow;
+use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
+use gnomon::calibrate::table::{has_survival_columns, load_prediction_table, load_training_table};
+use gnomon::map::{LdWindow, ProjectRequest};
 use gnomon::map::main as map_cli;
-use gnomon::terms::{infer_sex_to_tsv, infer_sex_to_tsv_at};
-use infer_sex::GenomeBuild as SexGenomeBuild;
-use ndarray::ArrayView1;
-use std::env;
+use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
+use gnomon::score::genotype_convert::{ConvertOptions, InputFormat, detect_input_format, ensure_plink_format};
+use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
+use gnomon::terms::{Sex, infer_sex_to_tsv, infer_sex_to_tsv_at};
+use std::error::Error;
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
-#[cfg(not(unix))]
-use std::process;
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
-use gnomon::score_main::{self, ScoreArgs};
+mod all;
 
-#[path = "all.rs"]
-mod all_cmd;
+type CliResult = Result<(), Box<dyn Error>>;
 
-#[derive(Args)]
-struct FitArgs {
-    /// Path to a PLINK 1 .bed fileset, a PLINK 2 .pgen fileset, a VCF/BCF file, or a
-    /// directory of VCF/BCF parts (.vcf, .vcf.gz, .vcf.bgz, .bcf)
-    #[arg(value_name = "GENOTYPE_PATH")]
-    genotype_path: PathBuf,
+/// The version and the release this binary was published in.
+static VERSION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{} ({})",
+        env!("CARGO_PKG_VERSION"),
+        option_env!("GNOMON_RELEASE_TAG").unwrap_or("development build")
+    )
+});
 
-    /// Genome build for PLINK 2 PGEN input (37 or 38)
-    #[arg(long)]
-    build: Option<String>,
-
-    /// Output prefix for every fit artifact (for example, results/eur).
-    /// Defaults to the genotype path's stem for interactive convenience.
-    #[arg(long, value_name = "PREFIX")]
-    out: Option<PathBuf>,
-
-    /// Optional variant list limiting SNVs used for PCA fitting
-    #[arg(long, value_name = "PATH")]
-    list: Option<PathBuf>,
-
-    /// Path to a file containing a list of individual IDs (IIDs) to include.
-    /// The PCA is then fitted on that subset alone — allele frequencies, the
-    /// MAF screen and LD weights all come from the retained samples.
-    #[arg(long, value_name = "PATH")]
-    keep: Option<PathBuf>,
-
-    /// Cap the number of variants the fit reads, as an evenly spaced subsample.
-    /// Every fit stage scales linearly in the variant count, and the leading
-    /// axes are estimated well before the last marker is read. Applies after
-    /// --list, and needs an indexed source (PLINK/PGEN). With --ld on such a
-    /// source it defaults to 100000.
-    #[arg(long, value_name = "N")]
-    markers: Option<usize>,
-
-    /// Number of principal components to retain when fitting the HWE PCA model
-    #[arg(long, value_name = "N")]
-    components: usize,
-
-    /// Number of worker threads used by the fit
-    #[arg(long, value_name = "N")]
-    threads: Option<NonZeroUsize>,
-
-    /// Emit the best available model when the eigensolver reaches its pass
-    /// limit. The model and summary remain explicitly marked unconverged.
-    #[arg(long)]
-    allow_unconverged: bool,
-
-    /// Ceiling on eigensolver genome passes before the fit stops and reports
-    /// its convergence. Defaults to 32; a fit still short at that point is
-    /// better diagnosed (cluster at the requested boundary, too few markers)
-    /// than scanned further.
-    #[arg(long, alias = "max_passes", value_name = "N")]
-    max_passes: Option<NonZeroUsize>,
-
-    /// Minimum observed minor allele frequency retained for PCA fitting
-    #[arg(long = "maf", value_name = "MAF")]
-    maf: Option<f64>,
-
-    /// Maximum observed missing-call fraction retained for PCA fitting, using
-    /// the same threshold convention as PLINK --geno
-    #[arg(long = "geno", value_name = "RATE")]
-    geno: Option<f64>,
-
-    /// Maximum observed missing-call fraction retained for PCA fitting, using
-    /// the same threshold convention and ordering as PLINK --mind
-    #[arg(long = "mind", value_name = "RATE")]
-    mind: Option<f64>,
-
-    /// Enable LD normalization when fitting the PCA model. Uses a 500 kbp window
-    /// unless --sites_window or --bp_window is given, and on a PLINK/PGEN source
-    /// without --markers keeps at most 100000 evenly spaced markers. A streamed
-    /// VCF/BCF keeps every variant it streams, or every --list variant it matches.
-    #[arg(long)]
-    ld: bool,
-
-    /// LD window expressed as the number of sites (must be odd)
-    #[arg(
-        long = "sites_window",
-        value_name = "SITES",
-        requires = "ld",
-        conflicts_with = "bp_window"
-    )]
-    sites_window: Option<usize>,
-
-    /// LD window expressed as the total span in base pairs
-    #[arg(
-        long = "bp_window",
-        value_name = "BP",
-        requires = "ld",
-        conflicts_with = "sites_window"
-    )]
-    bp_window: Option<u64>,
+#[derive(Parser)]
+#[command(
+    name = "gnomon",
+    version = VERSION.as_str(),
+    about = "Polygenic scores, genetic ancestry, sex inference and score calibration",
+    after_help = "Results go to files or standard output; progress and errors go to standard error.\n\
+                  Exit status: 0 success, 1 the run failed, 2 bad usage.",
+    arg_required_else_help = true
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
 }
 
-#[derive(Args)]
+#[derive(Subcommand)]
+enum Command {
+    /// Calculate polygenic scores: writes PREFIX.sscore
+    Score(ScoreArgs),
+    /// Project samples onto the axes of a PCA model: writes PREFIX.projection_scores.bin
+    Project(ProjectArgs),
+    /// Infer each sample's sex from its X and Y genotypes: writes PREFIX.sex.tsv
+    Sex(GenotypeArgs),
+    /// Run score, project and sex on one genotype input
+    All(AllArgs),
+    /// Fit a PCA model: writes PREFIX.hwe.json and its companions
+    Fit(FitArgs),
+    /// Train a calibration model on a table of phenotypes, scores and PCs: writes PREFIX.model.json
+    Train(TrainArgs),
+    /// Apply a calibration model to a table of scores and PCs: writes PREFIX.predictions.tsv
+    Infer(InferArgs),
+    /// Print the variant keys of a built-in PCA model as JSON
+    ModelKeys(ModelKeysArgs),
+    /// Print how far PCs can correct a given study design for population structure, as JSON
+    Correctability(CorrectabilityArgs),
+}
+
+/// What `project` and `sex` read, and where their results go.
+#[derive(Args, Clone)]
+struct GenotypeArgs {
+    /// PLINK 1 or PLINK 2 fileset, VCF or BCF, a directory of VCF/BCF parts, or a consumer (DTC)
+    /// text file
+    #[arg(value_name = "GENOTYPES")]
+    genotypes: PathBuf,
+
+    /// Prefix of the outputs [default: beside the genotypes]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
+    out: Option<PathBuf>,
+
+    /// Genome build: 37 or 38 [default: found in the input]. Required for PLINK 2 (.pgen) input
+    #[arg(long, value_parser = GenomeBuild::parse)]
+    build: Option<GenomeBuild>,
+
+    /// Reference genome FASTA for consumer (DTC) text input [default: downloaded]
+    #[arg(long, value_name = "FASTA")]
+    reference: Option<PathBuf>,
+}
+
+impl GenotypeArgs {
+    /// Replaces a consumer text file by the fileset that `gnomon score` makes of it and keeps,
+    /// and says whether it did. The results keep the names they have for any other input, which
+    /// makes no use of a reference genome.
+    fn convert_consumer_file(
+        &mut self,
+        panel: Option<&Path>,
+        inferred_sex: Option<Sex>,
+    ) -> Result<bool, Box<dyn Error>> {
+        let reference = self.reference.take();
+        if detect_input_format(&self.genotypes) != Some(InputFormat::Dtc) {
+            if reference.is_some() {
+                let genotypes = self.genotypes.display();
+                return Err(format!("--reference is for a consumer (DTC) text file, which '{genotypes}' is not: leave it out.").into());
+            }
+            return Ok(false);
+        }
+        if !self.genotypes.is_file() {
+            return Ok(false);
+        }
+        let cache_root = self.out.as_deref().map(score_main::cache_dir_beside);
+        let options = ConvertOptions {
+            reference: reference.as_deref(),
+            build: self.build,
+            panel,
+            sex: inferred_sex,
+            cache_root: cache_root.as_deref(),
+            ..ConvertOptions::default()
+        };
+        let fileset = ensure_plink_format(&self.genotypes, &options).map_err(|err| err as Box<dyn Error>)?;
+        let file = std::mem::replace(&mut self.genotypes, fileset);
+        self.out.get_or_insert(file.with_extension(""));
+        // Without a stated build the positions were lifted to GRCh38.
+        self.build.get_or_insert(GenomeBuild::Grch38);
+        Ok(true)
+    }
+}
+
+#[derive(Args, Clone)]
 struct ProjectArgs {
-    /// Path to a PLINK 1 .bed fileset, a PLINK 2 .pgen fileset, a VCF/BCF file, or a
-    /// directory of VCF/BCF parts (.vcf, .vcf.gz, .vcf.bgz, .bcf)
-    #[arg(value_name = "GENOTYPE_PATH")]
-    genotype_path: PathBuf,
+    #[command(flatten)]
+    input: GenotypeArgs,
 
-    /// Genome build for PLINK 2 PGEN input (37 or 38)
-    #[arg(long)]
-    build: Option<String>,
-
-    /// Use a built-in pre-trained model (downloads from GitHub if needed), or the .json
-    /// model at a path. Defaults to the <GENOTYPE>.hwe.json beside the genotype data
-    #[arg(long, value_name = "MODEL_NAME")]
+    /// Built-in model, downloaded once, or the path of a .json model [default: <GENOTYPES>.hwe.json]
+    #[arg(long, value_name = "MODEL")]
     model: Option<String>,
 
-    /// Write a JSON manifest describing the exact projection outputs that were created
-    #[arg(long, value_name = "PATH")]
+    /// Count everyone as homozygous for the reference allele at the model's variants that the
+    /// genotypes do not list, as for a VCF of variant sites only
+    #[arg(long)]
+    absent_is_reference: bool,
+
+    /// Also write a JSON list of the files created
+    #[arg(long, value_name = "FILE")]
     output_manifest: Option<PathBuf>,
 }
 
-#[derive(Args)]
-struct ModelKeysArgs {
-    /// Name of the built-in projection model to introspect (downloads if needed)
-    #[arg(value_name = "MODEL_NAME")]
-    model: String,
-}
-
-#[derive(Args)]
-struct CorrectabilityArgs {
-    /// JSON design containing cohort size, subgroup size, marker classes, and optional PGS risk inputs
-    #[arg(value_name = "DESIGN_JSON")]
-    design: PathBuf,
-}
-
-#[derive(Args)]
-struct TermsArgs {
-    /// Path to genotype dataset (PLINK .bed/.bim/.fam prefix or VCF/BCF file)
-    #[arg(value_name = "GENOTYPE_PATH")]
-    genotype_path: PathBuf,
-
-    /// Genome build for PLINK 2 PGEN input (37 or 38)
-    #[arg(long)]
-    build: Option<String>,
-
-    /// Run sex inference on the provided genotype dataset
-    #[arg(long)]
-    sex: bool,
-
-    /// Output prefix (for example, results/eur writes results/eur.sex.tsv).
-    /// Defaults to <GENOTYPE>.sex.tsv beside the genotype data.
-    #[arg(long, value_name = "PREFIX")]
-    out: Option<PathBuf>,
+impl ProjectArgs {
+    /// [`GenotypeArgs::convert_consumer_file`], with the model still sought beside the file.
+    fn convert_consumer_file(
+        &mut self,
+        panel: Option<&Path>,
+        inferred_sex: Option<Sex>,
+    ) -> CliResult {
+        let model = self.input.genotypes.with_extension("hwe.json");
+        if self.input.convert_consumer_file(panel, inferred_sex)? {
+            self.model
+                .get_or_insert_with(|| model.to_string_lossy().into_owned());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Args)]
 struct AllArgs {
-    /// Path to a single score file or a directory containing multiple score files.
-    #[arg(value_name = "SCORE_PATH")]
+    /// A score file, a directory of score files, or PGS Catalog IDs separated by commas
+    #[arg(value_name = "SCORES")]
     score: PathBuf,
 
-    /// Path to genotype data (PLINK .bed/.bim/.fam prefix, VCF, BCF, or DTC text file)
-    /// for score, project and terms.
-    #[arg(value_name = "GENOTYPE_PATH")]
-    input_path: PathBuf,
+    /// Genotypes in any format that score reads. A consumer DNA file is converted once for all three
+    #[arg(value_name = "GENOTYPES")]
+    genotypes: PathBuf,
 
-    /// HWE-PCA model used for projection: a built-in name (e.g. hwe_1kg_hgdp_gsa_v3) or
-    /// the path of a .json model.
-    /// Defaults to the <GENOTYPE>.hwe.json beside the genotype data, as in gnomon project.
-    #[arg(long, value_name = "MODEL_NAME")]
-    model: Option<String>,
-
-    /// Path to a file containing a list of individual IDs (IIDs) to include.
-    #[arg(long)]
-    keep: Option<PathBuf>,
-
-    /// Reference genome FASTA for DTC and --panel inputs (auto-downloaded if not provided).
-    #[arg(long)]
-    reference: Option<PathBuf>,
-
-    /// Force genome build (37 or 38); auto-detected if not provided.
-    #[arg(long)]
-    build: Option<String>,
-
-    /// Reference panel VCF whose alleles the converted SNV calls are placed on; a
-    /// call that fits none of its site's panel alleles is left missing.
-    #[arg(long)]
-    panel: Option<PathBuf>,
-
-    /// Write a JSON manifest describing the exact projection outputs that were created.
-    #[arg(long, value_name = "PATH")]
-    output_manifest: Option<PathBuf>,
-
-    /// Output prefix shared by every phase (for example, results/eur writes
-    /// results/eur.sscore, results/eur.projection_scores.bin and results/eur.sex.tsv).
-    /// Defaults to each subcommand's own names beside the genotype data.
-    #[arg(long, value_name = "PREFIX")]
+    /// Prefix of every output [default: each command's own name beside the genotypes]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     out: Option<PathBuf>,
 
-    /// Score a PGS Catalog file without its rows for an interaction, a haplotype or a diplotype
-    /// instead of refusing it, as in gnomon score.
+    /// Genome build: 37 or 38. Required for PLINK 2 (.pgen) input
+    #[arg(long, value_parser = GenomeBuild::parse)]
+    build: Option<GenomeBuild>,
+
+    #[command(flatten)]
+    inputs: ScoreInputs,
+
+    /// Built-in model to project onto, downloaded once, or the path of a .json model
+    /// [default: <GENOTYPES>.hwe.json]
+    #[arg(long, value_name = "MODEL")]
+    model: Option<String>,
+
+    /// Count everyone as homozygous for the reference allele at the projection model's variants that the
+    /// genotypes do not list, as for a VCF of variant sites only
     #[arg(long)]
-    leave_out_joint_rows: bool,
+    absent_is_reference: bool,
+
+    /// Also write a JSON list of the projection files created
+    #[arg(long, value_name = "FILE")]
+    output_manifest: Option<PathBuf>,
 }
 
-#[derive(Clone, ValueEnum)]
-enum ModelFamilyCli {
+#[derive(Args)]
+struct FitArgs {
+    /// PLINK 1 or PLINK 2 fileset, VCF or BCF, or a directory of VCF/BCF parts
+    #[arg(value_name = "GENOTYPES")]
+    genotypes: PathBuf,
+
+    /// Prefix of every output [default: beside the genotypes]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
+    out: Option<PathBuf>,
+
+    /// Genome build: 37 or 38. Required for PLINK 2 (.pgen) input
+    #[arg(long, value_parser = GenomeBuild::parse)]
+    build: Option<GenomeBuild>,
+
+    /// Number of principal components to fit
+    #[arg(long, value_name = "N")]
+    components: NonZeroUsize,
+
+    /// Fit on the variants listed in this file
+    #[arg(long, value_name = "FILE")]
+    list: Option<PathBuf>,
+
+    /// Fit on the individual IDs (IIDs) listed in this file
+    #[arg(long, value_name = "FILE")]
+    keep: Option<PathBuf>,
+
+    /// Fit on at most this many evenly spaced variants. Needs a PLINK 1 or PLINK 2 fileset
+    /// [default: all, or 100000 with --ld]
+    #[arg(long, value_name = "N")]
+    markers: Option<usize>,
+
+    /// Drop variants whose minor allele frequency is lower than this
+    #[arg(long, value_name = "FREQ", value_parser = |text: &str| fraction(text, 0.5))]
+    maf: Option<f64>,
+
+    /// Drop variants with a larger fraction of missing calls than this
+    #[arg(long, value_name = "RATE", value_parser = |text: &str| fraction(text, 1.0))]
+    geno: Option<f64>,
+
+    /// Drop samples with a larger fraction of missing calls than this
+    #[arg(long, value_name = "RATE", value_parser = |text: &str| fraction(text, 1.0))]
+    mind: Option<f64>,
+
+    /// Weight variants by their linkage disequilibrium, in windows of 500000 base pairs
+    #[arg(long)]
+    ld: bool,
+
+    /// LD window as an odd number of variants
+    #[arg(long, value_name = "N", requires = "ld", conflicts_with = "bp_window", value_parser = odd_count)]
+    sites_window: Option<usize>,
+
+    /// LD window in base pairs
+    #[arg(long, value_name = "BP", requires = "ld")]
+    bp_window: Option<u64>,
+
+    /// Worker threads [default: every CPU]
+    #[arg(long, value_name = "N")]
+    threads: Option<NonZeroUsize>,
+
+    /// Passes over the genotypes before the fit gives up [default: 32]
+    #[arg(long, value_name = "N")]
+    max_passes: Option<NonZeroUsize>,
+
+    /// Write the model even when the fit did not converge; its summary says so
+    #[arg(long)]
+    allow_unconverged: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum TrainFamily {
+    /// Survival when the table has survival columns, otherwise a model of the phenotype
+    Auto,
+    /// A model of a binary or continuous phenotype
     Gam,
+    /// A model of the age at an event
     Survival,
 }
 
-#[derive(Clone, ValueEnum)]
-enum LatentLawCli {
+#[derive(Clone, Copy, ValueEnum)]
+enum LatentLawArg {
+    /// The weighted law of the training scores
     Empirical,
+    /// The scores are already standard normal given the PCs
     StandardNormal,
-}
-
-impl From<LatentLawCli> for LatentLaw {
-    fn from(law: LatentLawCli) -> Self {
-        match law {
-            LatentLawCli::Empirical => LatentLaw::Empirical,
-            LatentLawCli::StandardNormal => LatentLaw::StandardNormal,
-        }
-    }
-}
-
-/// A removed iteration or tolerance flag refuses any value instead of being ignored.
-fn removed_solver_bound_flag(_value: &str) -> Result<String, String> {
-    Err("this flag was removed: gam derives every stop of the inner and outer solvers from its \
-         own convergence certificates, and calibrate sets no iteration cap or tolerance"
-        .to_string())
 }
 
 #[derive(Args)]
 struct TrainArgs {
-    #[arg(long, value_enum, default_value_t = ModelFamilyCli::Gam)]
-    model_family: ModelFamilyCli,
+    /// TSV, CSV or Parquet table with phenotype, score, sex and PC1, PC2, ... columns. A survival table
+    /// has age_entry, age_exit, event_target and event_competing in place of phenotype. A weights
+    /// column weights the rows
+    #[arg(value_name = "TABLE")]
+    table: String,
 
-    /// Path to training TSV file with phenotype,score,PC1,PC2,... columns
-    training_data: String,
-
-    /// Number of principal components to use from the data
+    /// Number of leading principal components to use
     #[arg(long, value_name = "N")]
     num_pcs: usize,
 
-    /// Number of centers of the Gaussian model's score smooth (at least 4)
-    #[arg(long, default_value = "10")]
+    /// Further columns that the risk and the score's effect may depend on, such as age. Numbers get
+    /// a smooth, a 0/1 column a linear effect, and text one effect per label. `infer` needs the same
+    /// columns
+    #[arg(long, value_name = "COLUMN,...", value_delimiter = ',')]
+    covariates: Vec<String>,
+
+    /// Write PREFIX.model.json [default: model.json in the working directory]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
+    out: Option<PathBuf>,
+
+    /// Kind of model
+    #[arg(long, value_enum, default_value_t = TrainFamily::Auto)]
+    model_family: TrainFamily,
+
+    /// Centers of the Gaussian model's score smooth, at least 4
+    #[arg(long, value_name = "N", default_value = "10")]
     pgs_centers: usize,
 
-    /// Law of the score the marginal-slope index is anchored on: the empirical
-    /// law of the training scores, or a declaration that the score is already
-    /// standard normal given the context
-    #[arg(long, value_enum, default_value_t = LatentLawCli::Empirical)]
-    latent_law: LatentLawCli,
+    /// Law of the score that a marginal-slope model is anchored on
+    #[arg(long, value_enum, default_value_t = LatentLawArg::Empirical)]
+    latent_law: LatentLawArg,
 
-    /// Removed; any value is refused
-    #[arg(long, hide = true, value_parser = removed_solver_bound_flag)]
-    max_iterations: Option<String>,
+    #[command(flatten)]
+    survival: SurvivalArgs,
+}
 
-    /// Removed; any value is refused
-    #[arg(long, hide = true, value_parser = removed_solver_bound_flag)]
-    convergence_tolerance: Option<String>,
-
-    /// Removed; any value is refused
-    #[arg(long, hide = true, value_parser = removed_solver_bound_flag)]
-    reml_max_iterations: Option<String>,
-
-    /// Removed; any value is refused
-    #[arg(long, hide = true, value_parser = removed_solver_bound_flag)]
-    reml_convergence_tolerance: Option<String>,
-
-    /// Number of internal knots for the survival baseline spline (gam's default when omitted)
-    #[arg(long)]
+#[derive(Args, PartialEq, Default)]
+#[command(next_help_heading = "Survival models only")]
+struct SurvivalArgs {
+    /// Internal knots of the baseline spline [default: gam's]
+    #[arg(long, value_name = "N")]
     survival_baseline_knots: Option<usize>,
 
-    /// Degree for the survival baseline spline (gam's default when omitted)
-    #[arg(long)]
+    /// Degree of the baseline spline [default: gam's]
+    #[arg(long, value_name = "N")]
     survival_baseline_degree: Option<usize>,
 
-    /// Add a smooth transformation of the survival baseline time coordinate
+    /// Add a smooth transformation of the baseline's time axis. Needs --latent-law standard-normal
     #[arg(long)]
     survival_time_wiggle: bool,
 
-    /// Number of internal knots for the baseline time-wiggle spline (gam's default when omitted)
-    #[arg(long)]
+    /// Internal knots of the time transformation [default: gam's]
+    #[arg(long, value_name = "N", requires = "survival_time_wiggle")]
     survival_time_wiggle_knots: Option<usize>,
 
-    /// Degree for the baseline time-wiggle spline (gam's default when omitted)
-    #[arg(long)]
+    /// Degree of the time transformation [default: gam's]
+    #[arg(long, value_name = "N", requires = "survival_time_wiggle")]
     survival_time_wiggle_degree: Option<usize>,
 
-    /// Difference-penalty order for the baseline time-wiggle spline (gam's default when omitted)
-    #[arg(long)]
+    /// Difference-penalty order of the time transformation [default: gam's]
+    #[arg(long, value_name = "N", requires = "survival_time_wiggle")]
     survival_time_wiggle_penalty_order: Option<usize>,
 
-    /// Penalize the nullspace of the baseline time-wiggle spline too (gam's default when omitted)
-    #[arg(long)]
+    /// Also penalize the null space of the time transformation
+    #[arg(long, requires = "survival_time_wiggle")]
     survival_time_wiggle_double_penalty: bool,
 }
 
 #[derive(Args)]
 struct InferArgs {
-    /// Path to test TSV file with sample_id,score,PC1,PC2,... columns (no phenotype needed). For a
-    /// survival model the columns are sample_id, age_entry, age_exit, pgs, sex, PC1, PC2, ..., and
-    /// absolute_risk is the risk over (age_entry, age_exit] when the competing event may come first;
-    /// conditional_risk, net_risk_entry and net_risk_exit are risks were it unable to occur
-    test_data: String,
+    /// TSV, CSV or Parquet table with sample_id, score, sex, PC1, PC2, ... and the model's covariates,
+    /// and age_entry and age_exit for a survival model
+    #[arg(value_name = "TABLE")]
+    table: String,
 
-    /// Path to the complete trained calibration model (.json)
-    #[arg(long)]
+    /// Model written by `gnomon train`
+    #[arg(long, value_name = "JSON")]
+    model: String,
+
+    /// Write PREFIX.predictions.tsv [default: predictions.tsv in the working directory]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ModelKeysArgs {
+    /// Built-in model, downloaded once
+    #[arg(value_name = "MODEL")]
     model: String,
 }
 
-#[derive(Parser)]
-#[command(
-    name = "gnomon",
-    about = "High-performance polygenic score calculation and calibration toolkit",
-    long_about = "A comprehensive toolkit for calculating polygenic scores from genotype data \
-                 and training GAM models for score calibration."
-)]
-struct FullCli {
-    #[command(subcommand)]
-    command: Option<FullCommands>,
+#[derive(Args)]
+struct CorrectabilityArgs {
+    /// Study design as JSON: cohort and subgroup sizes, marker classes, and optional score inputs
+    #[arg(value_name = "DESIGN_JSON")]
+    design: PathBuf,
 }
 
-#[derive(Subcommand)]
-enum FullCommands {
-    /// Calculate raw polygenic scores
-    Score(ScoreArgs),
-    /// Fit an HWE PCA model
-    Fit(FitArgs),
-    /// Project samples using an existing HWE PCA model
-    Project(ProjectArgs),
-    /// Print a built-in projection model's variant keys as JSON (to stdout)
-    ModelKeys(ModelKeysArgs),
-    /// Quantify frequency-resolved population-structure correctability
-    Correctability(CorrectabilityArgs),
-    /// Infer sample metadata terms
-    Terms(TermsArgs),
-    /// Train GAM calibration model
-    Train(TrainArgs),
-    /// Apply calibration model to new data
-    Infer(InferArgs),
-    /// Run score, project and terms on one genotype input, concurrently when memory allows.
-    All(AllArgs),
-    /// Display version and build information
-    Version,
+fn fraction(text: &str, max: f64) -> Result<f64, String> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|value| (0.0..=max).contains(value))
+        .ok_or_else(|| format!("expected a number from 0 to {max}"))
 }
 
-#[derive(Parser)]
-#[command(
-    name = "gnomon-score",
-    about = "Calculate raw polygenic scores from genotype data"
-)]
-struct ScoreCli {
-    #[command(flatten)]
-    args: ScoreArgs,
+fn odd_count(text: &str) -> Result<usize, String> {
+    text.parse::<usize>()
+        .ok()
+        .filter(|count| count % 2 == 1)
+        .ok_or_else(|| "expected an odd number".to_string())
 }
 
-#[derive(Parser)]
-#[command(name = "gnomon-map", about = "Fit or project HWE PCA models")]
-struct MapCli {
-    #[command(subcommand)]
-    command: Option<MapCommands>,
-}
-
-#[derive(Subcommand)]
-enum MapCommands {
-    Fit(FitArgs),
-    Project(ProjectArgs),
-    /// Print a built-in projection model's variant keys as JSON (to stdout)
-    ModelKeys(ModelKeysArgs),
-    /// Quantify frequency-resolved population-structure correctability
-    Correctability(CorrectabilityArgs),
-}
-
-#[derive(Parser)]
-#[command(
-    name = "gnomon-terms",
-    about = "Infer sample metadata terms from genotype data"
-)]
-struct TermsCli {
-    #[command(flatten)]
-    args: TermsArgs,
-}
-
-#[derive(Parser)]
-#[command(name = "gnomon-calibrate", about = "Train or apply calibration models")]
-struct CalibrateCli {
-    #[command(subcommand)]
-    command: Option<CalibrateCommands>,
-}
-
-#[derive(Subcommand)]
-enum CalibrateCommands {
-    Train(TrainArgs),
-    Infer(InferArgs),
-}
-
-/// Terminate the process without running C++ static destructors or atexit
-/// handlers.
+/// Ends the process without running atexit handlers or static destructors.
 ///
-/// Background: every meaningful artifact has already been flushed to disk
-/// by the time `main` returns. What a GPU-using dependency (gam's CUDA
-/// routes) leaves behind is the libcudart / cuBLAS / cudarc dlopen-based
-/// at-exit teardown,
-/// which on Linux occasionally interleaves with glibc and aborts the
-/// process with "double free or corruption (!prev)" *after* the run
-/// succeeded. Any wrapper using `subprocess.run(..., check=True)` or
-/// `set -e` sees that abort and reports a failure even though no work was
-/// lost.
-///
-/// `std::process::exit` does NOT solve this: it calls libc `exit()`,
-/// which runs every `__attribute__((destructor))` and C++ static
-/// destructor registered by the loaded shared libraries — including the
-/// CUDA stack's. `_exit()` (POSIX) skips all of those: it closes file
-/// descriptors and terminates. We flush stdio explicitly first, since
-/// `_exit` doesn't.
-///
-/// On Windows we fall back to `process::exit` because the CUDA crash
-/// hasn't been reported there and Windows uses a different shutdown
-/// path entirely.
-fn terminate_skipping_atexit(code: i32) -> ! {
+/// Every result is on disk by now. The CUDA libraries gam can load sometimes abort
+/// in their exit handlers on Linux ("double free or corruption"), which would report
+/// a finished run as failed. `std::process::exit` runs those handlers; `_exit` does
+/// not, so both output streams are flushed first.
+fn exit(code: i32) -> ! {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
-
     #[cfg(unix)]
     {
-        // POSIX `_exit`: skip atexit handlers, C++ static destructors,
-        // and stdio cleanup. Kernel reclaims GPU memory, pinned host
-        // buffers, memmaps, and rayon thread-pool state.
         unsafe extern "C" {
             fn _exit(status: i32) -> !;
         }
@@ -466,556 +429,270 @@ fn terminate_skipping_atexit(code: i32) -> ! {
     }
     #[cfg(not(unix))]
     {
-        process::exit(code)
+        std::process::exit(code)
     }
 }
 
 fn main() {
-    // Before anything else, so no library warning is ever dropped.
+    // First, so no library warning is ever dropped.
     gnomon::logging::install_stderr_logger();
-    let result = dispatch_current_binary();
-    match result {
-        Ok(()) => terminate_skipping_atexit(0),
+    let cli = Cli::parse();
+    match run(cli.command) {
+        Ok(()) => exit(0),
         Err(err) => {
             eprintln!("Error: {err}");
-            terminate_skipping_atexit(1);
+            exit(1);
         }
     }
 }
 
-fn dispatch_current_binary() -> Result<(), Box<dyn std::error::Error>> {
-    let binary_name = env::args_os()
-        .next()
-        .and_then(|path| {
-            std::path::PathBuf::from(path)
-                .file_name()
-                .map(|name| name.to_owned())
-        })
-        .and_then(|name| name.into_string().ok())
-        .ok_or("unable to determine binary name")?;
-
-    let binary_name = binary_name.strip_suffix(".exe").unwrap_or(&binary_name);
-    let entrypoint_name = release_entrypoint_name(binary_name)
-        .ok_or_else(|| format!("unsupported binary '{binary_name}' : not a gnomon binary name"))?;
-
-    match entrypoint_name {
-        "gnomon" => run_full_entrypoint(),
-        "gnomon-score" => run_score_entrypoint(),
-        "gnomon-map" => run_map_entrypoint(),
-        "gnomon-terms" => run_terms_entrypoint(),
-        "gnomon-calibrate" => run_calibrate_entrypoint(),
-        other => Err(format!("unsupported binary '{other}' for this feature set").into()),
-    }
-}
-
-fn release_entrypoint_name(binary_name: &str) -> Option<&'static str> {
-    match release_asset_base_name(binary_name) {
-        "gnomon" => Some("gnomon"),
-        "gnomon-map" => Some("gnomon-map"),
-        "gnomon-score" => Some("gnomon-score"),
-        "gnomon-terms" => Some("gnomon-terms"),
-        "gnomon-calibrate" => Some("gnomon-calibrate"),
-        _ => None,
-    }
-}
-
-fn release_asset_base_name(binary_name: &str) -> &str {
-    const RELEASE_SUFFIXES: [&str; 7] = [
-        "-linux-x64-v3",
-        "-linux-x64",
-        "-linux-arm64",
-        "-macos-arm64",
-        "-macos-intel",
-        "-windows-x64",
-        "-windows-arm64",
-    ];
-
-    RELEASE_SUFFIXES
-        .iter()
-        .find_map(|suffix| binary_name.strip_suffix(suffix))
-        .unwrap_or(binary_name)
-}
-
-fn run_full_entrypoint() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = FullCli::parse();
-    match cli.command {
-        Some(FullCommands::Score(args)) => run_score(args),
-        Some(FullCommands::Fit(args)) => run_map_fit(args),
-        Some(FullCommands::Project(args)) => run_map_project(args),
-        Some(FullCommands::ModelKeys(args)) => run_model_keys(args),
-        Some(FullCommands::Correctability(args)) => run_correctability(args),
-        Some(FullCommands::Terms(args)) => run_terms(args),
-        Some(FullCommands::Train(args)) => train(args),
-        Some(FullCommands::Infer(args)) => infer(args),
-        Some(FullCommands::All(args)) => run_all(args),
-        Some(FullCommands::Version) => {
-            print_version_info();
+fn run(command: Command) -> CliResult {
+    match command {
+        Command::Score(args) => run_score(args),
+        Command::Project(args) => run_project(args),
+        Command::Sex(args) => run_sex(args),
+        Command::All(args) => all::run(args),
+        Command::Fit(args) => run_fit(args),
+        Command::Train(args) => run_train(args),
+        Command::Infer(args) => run_infer(args),
+        Command::ModelKeys(args) => {
+            println!("{}", gnomon::map::project_command::model_variant_keys_json(&args.model)?);
             Ok(())
         }
-        None => {
-            FullCli::command().print_help()?;
-            println!();
+        Command::Correctability(args) => {
+            let json = gnomon::map::correctability::calculate_json_file(&args.design)?;
+            println!("{json}");
             Ok(())
         }
     }
 }
 
-fn run_score_entrypoint() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = ScoreCli::parse();
-    run_score(cli.args)
+fn run_score(args: ScoreArgs) -> CliResult {
+    let scores = score_main::run(args).map_err(|err| err as Box<dyn Error>)?;
+    println!("{}", scores.display());
+    Ok(())
 }
 
-fn run_map_entrypoint() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = MapCli::parse();
-    match cli.command {
-        Some(MapCommands::Fit(args)) => run_map_fit(args),
-        Some(MapCommands::Project(args)) => run_map_project(args),
-        Some(MapCommands::ModelKeys(args)) => run_model_keys(args),
-        Some(MapCommands::Correctability(args)) => run_correctability(args),
-        None => {
-            MapCli::command().print_help()?;
-            println!();
-            Ok(())
-        }
-    }
+fn run_project(mut args: ProjectArgs) -> CliResult {
+    args.convert_consumer_file(None, None)?;
+    let scores = map_cli::run(map_cli::MapCommand::Project(ProjectRequest {
+        genotype_path: args.input.genotypes,
+        genome_build: args.input.build,
+        model: args.model,
+        scores_path: args.input.out.map(|prefix| prefixed_path(&prefix, "projection_scores.bin")),
+        output_manifest: args.output_manifest,
+        absent_is_reference: args.absent_is_reference,
+    }))?;
+    println!("{}", scores.display());
+    Ok(())
 }
 
-fn run_terms_entrypoint() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = TermsCli::parse();
-    run_terms(cli.args)
+fn run_sex(mut args: GenotypeArgs) -> CliResult {
+    args.convert_consumer_file(None, None)?;
+    let table = match args.out {
+        Some(prefix) => infer_sex_to_tsv_at(
+            &args.genotypes,
+            args.build,
+            &prefixed_path(&prefix, "sex.tsv"),
+        )?,
+        None => infer_sex_to_tsv(&args.genotypes, args.build)?,
+    };
+    println!("{}", table.display());
+    Ok(())
 }
 
-fn run_calibrate_entrypoint() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = CalibrateCli::parse();
-    match cli.command {
-        Some(CalibrateCommands::Train(args)) => train(args),
-        Some(CalibrateCommands::Infer(args)) => infer(args),
-        None => {
-            CalibrateCli::command().print_help()?;
-            println!();
-            Ok(())
-        }
-    }
-}
-
-fn run_score(args: ScoreArgs) -> Result<(), Box<dyn std::error::Error>> {
-    score_main::run_gnomon(args).map_err(|err| err as Box<dyn std::error::Error>)
-}
-
-fn run_map_fit(args: FitArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
+fn run_fit(args: FitArgs) -> CliResult {
     if let Some(threads) = args.threads {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads.get())
             .build_global()
-            .map_err(|err| {
-                std::io::Error::other(format!(
-                    "could not enforce the --threads={} process-wide worker ceiling: {err}",
-                    threads.get()
-                ))
-            })?;
+            .map_err(|err| format!("could not limit the process to {threads} threads: {err}"))?;
     }
-
-    let maf = match args.maf {
-        Some(value) if value.is_finite() && (0.0..=0.5).contains(&value) => {
-            if value > 0.0 {
-                Some(value)
-            } else {
-                None
-            }
-        }
-        Some(_) => {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "--maf must be a finite value between 0 and 0.5",
-            )));
-        }
-        None => None,
-    };
-
-    let geno = match args.geno {
-        Some(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
-            if value < 1.0 {
-                Some(value)
-            } else {
-                None
-            }
-        }
-        Some(_) => {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "--geno must be a finite value between 0 and 1",
-            )));
-        }
-        None => None,
-    };
-
-    let mind = match args.mind {
-        Some(value) if value.is_finite() && (0.0..=1.0).contains(&value) => {
-            if value < 1.0 {
-                Some(value)
-            } else {
-                None
-            }
-        }
-        Some(_) => {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "--mind must be a finite value between 0 and 1",
-            )));
-        }
-        None => None,
-    };
-
-    let ld_window = if args.ld {
-        if let Some(bp) = args.bp_window {
-            Some(LdWindow::BasePairs(bp))
-        } else if let Some(window) = args.sites_window {
-            if window == 0 {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "--sites_window must be at least 1",
-                )));
-            }
-            if window % 2 == 0 {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "--sites_window must be an odd number",
-                )));
-            }
-            Some(LdWindow::Sites(window))
-        } else {
-            Some(LdWindow::BasePairs(500_000))
-        }
-    } else {
-        None
-    };
-
-    // `--ld` without `--markers` gets its default marker budget inside the fit,
-    // where the genotype source is known: only an indexed source can honour it.
-    map_cli::run(map_cli::MapCommand::Fit {
-        genotype_path: args.genotype_path,
-        genome_build,
+    let ld = args.ld.then(|| match (args.bp_window, args.sites_window) {
+        (Some(span), _) => LdWindow::BasePairs(span),
+        (None, Some(sites)) => LdWindow::Sites(sites),
+        (None, None) => LdWindow::BasePairs(500_000),
+    });
+    let model = map_cli::run(map_cli::MapCommand::Fit {
+        genotype_path: args.genotypes,
+        genome_build: args.build,
         output_prefix: args.out,
         variant_list: args.list,
         keep: args.keep,
         markers: args.markers,
-        components: args.components,
+        components: args.components.get(),
         threads: args.threads.map(NonZeroUsize::get),
         allow_unconverged: args.allow_unconverged,
         max_passes: args.max_passes.map(NonZeroUsize::get),
-        maf,
-        geno,
-        mind,
-        ld: ld_window,
-    })
-    .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
-}
-
-fn run_map_project(args: ProjectArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
-    map_cli::run(map_cli::MapCommand::Project {
-        genotype_path: args.genotype_path,
-        genome_build,
-        model: args.model,
-        output_manifest: args.output_manifest,
-    })
-    .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
-}
-
-fn run_model_keys(args: ModelKeysArgs) -> Result<(), Box<dyn std::error::Error>> {
-    // Emit only the JSON document on stdout (model loading / download chatter
-    // goes to stderr inside the loader), so callers can parse stdout directly.
-    let json = map_cli::model_variant_keys_json(&args.model)
-        .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
-    println!("{json}");
+        // The widest value of each threshold drops nothing, which is no filter.
+        maf: args.maf.filter(|&maf| maf > 0.0),
+        geno: args.geno.filter(|&rate| rate < 1.0),
+        mind: args.mind.filter(|&rate| rate < 1.0),
+        ld,
+    })?;
+    println!("{}", model.display());
     Ok(())
 }
 
-fn run_correctability(args: CorrectabilityArgs) -> Result<(), Box<dyn std::error::Error>> {
-    let json = gnomon::map::correctability::calculate_json_file(&args.design)
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error>)?;
-    println!("{json}");
-    Ok(())
-}
-
-fn run_terms(args: TermsArgs) -> Result<(), Box<dyn std::error::Error>> {
-    if !args.sex {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "No term inference selected. Use --sex to run sex inference.",
-        )));
+/// Where a calibration command writes: `PREFIX.<name>`, or `<name>` in the working
+/// directory. Refuses now, before the fit, a place that cannot be written.
+fn calibration_output(out: Option<&Path>, name: &str) -> std::io::Result<PathBuf> {
+    let path = out.map_or_else(|| PathBuf::from(name), |prefix| prefixed_path(prefix, name));
+    ensure_output_writable(&path)?;
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
     }
+    Ok(path)
+}
 
-    let genome_build = match args.build.as_deref().map(str::trim) {
-        None => None,
-        Some("37" | "GRCh37" | "grch37" | "hg19") => Some(SexGenomeBuild::Build37),
-        Some("38" | "GRCh38" | "grch38" | "hg38") => Some(SexGenomeBuild::Build38),
-        Some(value) => {
-            return Err(format!("Unsupported genome build '{value}'; expected 37 or 38").into());
-        }
+fn run_train(args: TrainArgs) -> CliResult {
+    let survival = match args.model_family {
+        TrainFamily::Survival => true,
+        TrainFamily::Gam => false,
+        TrainFamily::Auto => has_survival_columns(&args.table)?,
     };
-    let output_path = match args.out.as_deref() {
-        Some(prefix) => {
-            gnomon::output::validate_out_prefix(prefix)?;
-            let path = gnomon::output::prefixed_path(prefix, "sex.tsv");
-            infer_sex_to_tsv_at(&args.genotype_path, genome_build, &path)
-        }
-        None => infer_sex_to_tsv(&args.genotype_path, genome_build),
+    if !survival && args.survival != SurvivalArgs::default() {
+        return Err(format!(
+            "the --survival-* options need a survival model, but {} has no survival columns or --model-family gam was given",
+            args.table
+        )
+        .into());
     }
-    .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
-    println!("Sex inference results written to {}", output_path.display());
-    Ok(())
-}
-
-fn run_all(args: AllArgs) -> Result<(), Box<dyn std::error::Error>> {
-    all_cmd::run(all_cmd::AllOptions {
-        score: args.score,
-        input_path: args.input_path,
-        model: args.model,
-        keep: args.keep,
-        reference: args.reference,
-        build: args.build,
-        panel: args.panel,
-        output_manifest: args.output_manifest,
-        out: args.out,
-        leave_out_joint_rows: args.leave_out_joint_rows,
-    })
-}
-
-fn train(args: TrainArgs) -> Result<(), Box<dyn std::error::Error>> {
-    match args.model_family {
-        ModelFamilyCli::Gam => {
-            if has_survival_columns(&args.training_data)? {
-                println!(
-                    "[AUTO] Detected survival columns in {}; training survival model.",
-                    args.training_data
-                );
-                return train_survival_from_args(&args);
-            }
-
-            println!("Loading training data from: {}", args.training_data);
-            let data = load_training_data(&args.training_data, args.num_pcs)?;
-            println!(
-                "Loaded {} samples with {} PCs",
-                data.y.len(),
-                data.pcs.ncols()
-            );
-
-            let link_function = detect_link_function(data.y.view())?;
-            println!("Auto-detected link function: {link_function:?}");
-
-            let pgs_range = calculate_range(data.p.view());
-            let pc_ranges: Vec<(f64, f64)> = (0..data.pcs.ncols())
-                .map(|i| calculate_range(data.pcs.column(i)))
-                .collect();
-
-            println!("PGS range: ({:.3}, {:.3})", pgs_range.0, pgs_range.1);
-            println!(
-                "PC ranges: {}",
-                pc_ranges
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &(min, max))| format!("PC{}: ({:.3}, {:.3})", i + 1, min, max))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-
-            let pgs_basis_config = SmoothConfig { num_centers: args.pgs_centers };
-
-            println!("Training model with REML estimation of smoothing parameters");
-            let config = ModelConfig {
-                model_family: ModelFamily::Gam(link_function),
-                latent_law: args.latent_law.clone().into(),
-                pgs_basis_config,
-                pcs: PcSmoothConfig::for_pcs(args.num_pcs),
-                pgs_range,
-                ..Default::default()
-            };
-
-            println!("Training final model...");
-            let trained_model = train_model(&data, &config)?;
-            trained_model.save("model.json")?;
-            println!("Model saved to: model.json");
-        }
-        ModelFamilyCli::Survival => {
-            return train_survival_from_args(&args);
-        }
-    }
-
-    Ok(())
-}
-
-fn train_survival_from_args(args: &TrainArgs) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "Loading survival training data from: {}",
-        args.training_data
-    );
-    let bundle =
-        load_survival_training_data(&args.training_data, args.num_pcs)?;
-    println!(
-        "Loaded {} samples with {} PCs",
-        bundle.data.age_entry.len(),
-        bundle.data.pcs.ncols()
-    );
-
-    let time_wiggle = if args.survival_time_wiggle {
-        Some(SurvivalTimeWiggleConfig {
-            num_knots: args.survival_time_wiggle_knots,
-            degree: args.survival_time_wiggle_degree,
-            penalty_order: args.survival_time_wiggle_penalty_order,
-            double_penalty: args.survival_time_wiggle_double_penalty.then_some(true),
-        })
-    } else {
-        None
+    let output = calibration_output(args.out.as_deref(), "model.json")?;
+    let latent_law = match args.latent_law {
+        LatentLawArg::Empirical => LatentLaw::Empirical,
+        LatentLawArg::StandardNormal => LatentLaw::StandardNormal,
     };
-
-    if let Some(settings) = &time_wiggle {
-        println!(
-            "Enabling baseline time wiggle (knots={:?}, degree={:?}, penalty order={:?}; None is gam's default)",
-            settings.num_knots, settings.degree, settings.penalty_order
+    let table = load_training_table(&args.table, survival, args.num_pcs, &args.covariates)?;
+    if !table.ignored.is_empty() {
+        eprintln!(
+            "Not used: {}. Name a column with --covariates to use it.",
+            table.ignored.join(", ")
         );
     }
-
-    let survival_config = SurvivalModelConfig {
-        baseline_knots: args.survival_baseline_knots,
-        baseline_degree: args.survival_baseline_degree,
-        time_wiggle,
-    };
-
+    for role in table.covariate_roles() {
+        eprintln!("Covariate {role}");
+    }
+    eprintln!("Training on {} samples with {} PCs: {:?}", table.rows(), table.num_pcs, table.family);
+    let options = args.survival;
+    let time_wiggle = options
+        .survival_time_wiggle
+        .then_some(SurvivalTimeWiggleConfig {
+            num_knots: options.survival_time_wiggle_knots,
+            degree: options.survival_time_wiggle_degree,
+            penalty_order: options.survival_time_wiggle_penalty_order,
+            double_penalty: options.survival_time_wiggle_double_penalty.then_some(true),
+        });
     let config = ModelConfig {
-        model_family: ModelFamily::Survival,
-        pgs_basis_config: SmoothConfig { num_centers: args.pgs_centers },
-        pgs_range: calculate_range(bundle.data.pgs.view()),
-        pcs: PcSmoothConfig::for_pcs(bundle.data.pcs.ncols()),
-        latent_law: args.latent_law.clone().into(),
-        survival: Some(survival_config),
+        model_family: table.family.clone(),
+        pgs_basis_config: SmoothConfig {
+            num_centers: args.pgs_centers,
+        },
+        pcs: PcSmoothConfig::for_pcs(table.num_pcs),
+        covariates: table.covariates.clone(),
+        latent_law,
+        survival: SurvivalModelConfig {
+            baseline_knots: options.survival_baseline_knots,
+            baseline_degree: options.survival_baseline_degree,
+            time_wiggle,
+        },
     };
-
-    println!("Training survival model...");
-    let trained_model = train_survival_model(&bundle, &config)?;
-    if let Some(obstacle) = trained_model.absolute_risk_obstacle() {
+    let model = train_model(&table, &config)?;
+    if survival && let Some(obstacle) = model.absolute_risk_obstacle() {
         eprintln!("Warning: this model predicts net risk only, not absolute risk: {obstacle}");
     }
-    trained_model.save("model.json")?;
-    println!("Model saved to: model.json");
+    let path = output.to_str().ok_or("--out is not valid Unicode")?;
+    model.save(path)?;
+    println!("{path}");
     Ok(())
 }
 
-fn infer(args: InferArgs) -> Result<(), Box<dyn std::error::Error>> {
-    println!("Loading model from: {}", args.model);
-
+fn run_infer(args: InferArgs) -> CliResult {
+    let output = calibration_output(args.out.as_deref(), "predictions.tsv")?;
     let model = TrainedModel::load(&args.model)?;
-    let num_pcs = model.config.pcs.num_pcs;
-    println!("Model expects {num_pcs} PCs");
-
+    let table = load_prediction_table(&args.table, &model)?;
+    eprintln!("Predicting {} samples", table.sample_ids.len());
     match &model.config.model_family {
-        ModelFamily::Gam(link_function) => {
-            println!("Loading test data from: {}", args.test_data);
-            let data = load_prediction_data(&args.test_data, num_pcs)?;
-            println!("Loaded {} samples for prediction", data.p.len());
-
-            println!("Generating predictions with diagnostics...");
-            let p = model.predict_detailed(data.p.view(), data.sex.view(), data.pcs.view())?;
-
-            let output_path = "predictions.tsv";
-            write_predictions(
-                &mut std::fs::File::create(output_path)?,
-                &data.sample_ids,
-                p.signed_dist.as_ref(),
-                &p.eta,
-                &p.mean,
-                p.se_eta.as_ref(),
-                *link_function,
-            )?;
-            println!("Predictions saved to: {output_path}");
+        ModelFamily::Gam(_) => {
+            let prediction = model.predict(&table)?;
+            write_atomically(&output, |writer| {
+                write_predictions(writer, &table.sample_ids, &prediction)
+            })?;
         }
         ModelFamily::Survival => {
-            println!("Loading survival prediction data from: {}", args.test_data);
-            let data = load_survival_prediction_data(&args.test_data, num_pcs)?;
-            println!(
-                "Loaded {} samples for survival prediction",
-                data.age_entry.len()
-            );
-
-            println!("Generating survival predictions with diagnostics...");
-            let prediction = model.predict_survival(
-                data.age_entry.view(),
-                data.age_exit.view(),
-                data.pgs.view(),
-                data.sex.view(),
-                data.pcs.view(),
-            )?;
+            let prediction = model.predict_survival(&table)?;
             if let Some(obstacle) = model.absolute_risk_obstacle() {
                 eprintln!(
                     "Warning: absolute_risk is NA, and the other risks are net of the competing event: \
                      {obstacle}"
                 );
             }
-
-            let output_path = "predictions.tsv";
-            write_survival_predictions(
-                &mut std::fs::File::create(output_path)?,
-                &data,
-                &prediction,
-            )?;
-            println!("Predictions saved to: {output_path}");
+            write_atomically(&output, |writer| {
+                write_survival_predictions(writer, &table, &prediction)
+            })?;
         }
     }
-
+    println!("{}", output.display());
     Ok(())
 }
 
-fn calculate_range(data: ArrayView1<f64>) -> (f64, f64) {
-    let min_val = data
-        .iter()
-        .fold(f64::INFINITY, |acc, &value| acc.min(value));
-    let max_val = data
-        .iter()
-        .fold(f64::NEG_INFINITY, |acc, &value| acc.max(value));
-    (min_val, max_val)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use clap::error::ErrorKind;
 
-fn format_duration_ago(seconds: u64) -> String {
-    const UNITS: &[(u64, &str)] = &[
-        (365 * 24 * 3600, "years"),
-        (30 * 24 * 3600, "months"),
-        (7 * 24 * 3600, "weeks"),
-        (24 * 3600, "days"),
-        (3600, "hours"),
-        (60, "minutes"),
-    ];
-
-    for &(threshold, label) in UNITS {
-        if seconds >= threshold {
-            return format!("{:.1} {label} ago", seconds as f64 / threshold as f64);
+    fn refusal(args: &[&str]) -> ErrorKind {
+        match Cli::try_parse_from(args) {
+            Ok(_) => panic!("{args:?} was accepted"),
+            Err(err) => {
+                assert_eq!(err.exit_code(), 2, "{args:?}");
+                err.kind()
+            }
         }
     }
-    format!("{seconds} seconds ago")
-}
 
-fn print_version_info() {
-    let version = env!("CARGO_PKG_VERSION");
-    let release_tag = option_env!("GNOMON_RELEASE_TAG");
-    let build_timestamp: u64 = env!("GNOMON_BUILD_TIMESTAMP").parse().unwrap_or(0);
-
-    println!("gnomon {version}");
-
-    match release_tag {
-        Some(tag) => println!("Release: {tag}"),
-        None => println!("Release: development build"),
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
     }
 
-    if build_timestamp > 0 {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or(0);
-
-        if now > build_timestamp {
-            println!("Built: {}", format_duration_ago(now - build_timestamp));
-        } else {
-            println!("Built: just now");
+    #[test]
+    fn values_out_of_range_are_usage_errors() {
+        let fit = ["gnomon", "fit", "cohort", "--components", "4"];
+        for extra in [
+            &["--maf", "0.6"][..],
+            &["--geno", "1.1"],
+            &["--mind", "NaN"],
+            &["--ld", "--sites-window", "4"],
+            &["--build", "36"],
+            &["--out", "results/"],
+        ] {
+            assert_eq!(
+                refusal(&[&fit[..], extra].concat()),
+                ErrorKind::ValueValidation
+            );
         }
+        assert_eq!(
+            refusal(&[&fit[..], &["--sites-window", "5"]].concat()),
+            ErrorKind::MissingRequiredArgument
+        );
+    }
+
+    /// Without the option that enables it, a setting would be ignored in silence.
+    #[test]
+    fn a_time_wiggle_setting_needs_the_time_wiggle() {
+        assert_eq!(
+            refusal(&[
+                "gnomon",
+                "train",
+                "t.tsv",
+                "--num-pcs",
+                "2",
+                "--survival-time-wiggle-knots",
+                "5",
+            ]),
+            ErrorKind::MissingRequiredArgument
+        );
     }
 }
