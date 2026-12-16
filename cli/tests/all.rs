@@ -1,8 +1,10 @@
 //! `gnomon all` against the three subcommands it runs, through the real binary.
 //!
 //! Each test stages its inputs and a projection model fitted on them, runs
-//! `gnomon score`, `gnomon project` and `gnomon terms --sex` over one copy and
+//! `gnomon score`, `gnomon project` and `gnomon sex` over one copy and
 //! `gnomon all` over another, and compares what the two wrote byte for byte.
+
+mod calibrate;
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -167,7 +169,7 @@ fn stage_vcf(dir: &Path, n_samples: usize) -> TestResult {
     let mut rows: Vec<(String, u64)> = (0..2_600u64)
         .map(|i| ((1 + i * 22 / 2_600).to_string(), 1_000 + i * 10))
         .collect();
-    let mut x_positions: Vec<u64> = (0..700u64).map(|i| 5_000 + i * 224_000).collect();
+    let mut x_positions: Vec<u64> = (0..700u64).map(|i| 5_000 + i * 223_000).collect();
     x_positions.extend([
         10_000,
         10_001,
@@ -224,12 +226,12 @@ fn stage_vcf(dir: &Path, n_samples: usize) -> TestResult {
     Ok(())
 }
 
-/// Runs `gnomon score`, `gnomon project` and `gnomon terms --sex` over
+/// Runs `gnomon score`, `gnomon project` and `gnomon sex` over
 /// `genotypes` in `dir`, one after another, as a user would.
 fn run_separately(dir: &Path, genotypes: &str) {
     assert_success(&gnomon(dir, &["score", "w.tsv", genotypes], None));
     assert_success(&gnomon(dir, &["project", genotypes], None));
-    assert_success(&gnomon(dir, &["terms", genotypes, "--sex"], None));
+    assert_success(&gnomon(dir, &["sex", genotypes], None));
 }
 
 #[test]
@@ -249,8 +251,8 @@ fn all_writes_what_the_three_subcommands_write_on_plink() -> TestResult {
         copy_dir(&inputs, &all)?;
         let output = gnomon(&all, &["all", "w.tsv", "cohort"], Some(threads));
         assert_success(&output);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains(shape), "expected {shape:?}:\n{stdout}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(shape), "expected {shape:?}:\n{stderr}");
         assert_same_files(&all, &separate);
     }
     Ok(())
@@ -309,6 +311,146 @@ fn all_writes_what_the_three_subcommands_write_on_a_multi_sample_vcf() -> TestRe
     Ok(())
 }
 
+/// Stages the calls of one man as a consumer DNA file, `genome.txt`, and as
+/// `person.vcf`, on a made-up `reference.fa` that holds the first 3,000,000 bases of
+/// chromosomes 1, X and Y. Also stages a score file `w.tsv` over every seventh
+/// autosomal site and `cohort.hwe.json`, a model fitted on 40 people with the same
+/// sites. A third of his autosomal calls are homozygous for the reference base.
+fn stage_consumer(dir: &Path) -> TestResult {
+    const PEOPLE: usize = 40;
+    fs::create_dir_all(dir)?;
+    let bases = "ACGT".repeat(750_000);
+    fs::write(
+        dir.join("reference.fa"),
+        format!(">chr1\n{bases}\n>chrX\n{bases}\n>chrY\n{bases}\n"),
+    )?;
+
+    let header = "##fileformat=VCFv4.2\n\
+                  ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
+    let mut cohort = header.to_string();
+    for person in 0..PEOPLE {
+        cohort.push_str(&format!("\tS{person}"));
+    }
+    cohort.push('\n');
+    let mut person = format!("{header}\tgenome\n");
+    let mut consumer = String::from("rsid\tchromosome\tposition\tallele1\tallele2\n");
+    let mut score = String::from("variant_id\teffect_allele\tother_allele\tw\n");
+
+    let mut state = 0x853c_49e6_748f_ea9b_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    // Both sex chromosomes are past their pseudoautosomal region from 2,781,480 on.
+    let sites = (0..2_400).map(|i| ("1", 1_001 + i * 1_001));
+    let sites = sites.chain((0..300).map(|i| ("X", 2_800_001 + i * 501)));
+    let sites = sites.chain((0..100).map(|i| ("Y", 2_800_001 + i * 501)));
+    for (index, (chrom, position)) in sites.enumerate() {
+        let (base, other) = [("A", "G"), ("C", "T"), ("G", "A"), ("T", "C")][(position - 1) % 4];
+        let site = format!("{chrom}\t{position}\trs{index}\t{base}\t{other}\t.\tPASS\t.\tGT");
+        let mut call = |male: bool| match chrom {
+            "X" if male => [0, 2][(next() >> 20) as usize % 2],
+            "Y" => [0, 2][(next() >> 20) as usize % 2],
+            _ => (next() >> 20) as usize % 3,
+        };
+        cohort.push_str(&site);
+        for _ in 0..PEOPLE {
+            cohort.push_str(["\t0/0", "\t0/1", "\t1/1"][call(false)]);
+        }
+        cohort.push('\n');
+        // Every hundredth call is missing.
+        let (gt, first, second) = match call(true) {
+            _ if index % 100 == 99 => ("./.", "0", "0"),
+            0 => ("0/0", base, base),
+            1 => ("0/1", base, other),
+            _ => ("1/1", other, other),
+        };
+        person.push_str(&format!("{site}\t{gt}\n"));
+        consumer.push_str(&format!("rs{index}\t{chrom}\t{position}\t{first}\t{second}\n"));
+        if chrom == "1" && index % 7 == 0 {
+            let weight = (index % 13) as f64 * 0.25 - 1.5;
+            score.push_str(&format!("1:{position}\t{other}\t{base}\t{weight}\n"));
+        }
+    }
+    fs::write(dir.join("cohort.vcf"), cohort)?;
+    fs::write(dir.join("person.vcf"), person)?;
+    fs::write(dir.join("genome.txt"), consumer)?;
+    fs::write(dir.join("w.tsv"), score)?;
+    fit(dir, "cohort.vcf");
+    Ok(())
+}
+
+/// The two coordinates of the only person in a projection matrix.
+fn coordinates(scores: &Path) -> Result<[f64; 2], Box<dyn Error>> {
+    const HEADER: usize = 32;
+    let bytes = fs::read(scores)?;
+    let number = |at: usize| -> Result<u64, Box<dyn Error>> {
+        Ok(u64::from_le_bytes(bytes[at..at + 8].try_into()?))
+    };
+    assert_eq!((number(12)?, number(20)?), (1, 2), "rows and columns");
+    Ok([f64::from_bits(number(HEADER)?), f64::from_bits(number(HEADER + 8)?)])
+}
+
+/// `gnomon all` converts a consumer DNA file once and writes what the three commands
+/// write. The person's VCF, which names both alleles everywhere, gives the same place on
+/// the model's axes and the same counts of calls.
+#[test]
+fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("inputs");
+    stage_consumer(&dir)?;
+    let convert = ["--reference", "reference.fa", "--build", "38"];
+    let model = ["--model", "cohort.hwe.json"];
+    let run = |command: &[&str], options: &[&str], out: &str| {
+        let args = [command, &convert, options, &["--out", out]].concat();
+        let output = gnomon(&dir, &args, None);
+        assert_success(&output);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let stated = [&model[..], &["--inferred-sex", "female"]].concat();
+    for (options, out) in [(&model[..], "all/x"), (&stated[..], "stated/x")] {
+        let progress = run(&["all", "w.tsv", "genome.txt"], options, out);
+        assert_eq!(progress.matches("> Converting ").count(), 1, "{progress}");
+    }
+    run(&["score", "w.tsv", "genome.txt"], &[], "score/x");
+    run(&["project", "genome.txt"], &model, "project/x");
+    run(&["sex", "genome.txt"], &[], "sex/x");
+    run(&["project", "person.vcf"], &model, "vcf/x");
+    run(&["sex", "person.vcf"], &[], "vcf/x");
+
+    for (ours, theirs) in [
+        ("all/x.sscore", "score/x.sscore"),
+        ("all/x.projection_scores.bin", "project/x.projection_scores.bin"),
+        ("all/x.sex.tsv", "sex/x.sex.tsv"),
+        ("all/x.sex.tsv", "vcf/x.sex.tsv"),
+    ] {
+        let same = fs::read(dir.join(ours))? == fs::read(dir.join(theirs))?;
+        assert!(same, "{ours} and {theirs} differ");
+    }
+    let ours = coordinates(&dir.join("all/x.projection_scores.bin"))?;
+    let theirs = coordinates(&dir.join("vcf/x.projection_scores.bin"))?;
+    for (ours, theirs) in ours.iter().zip(theirs) {
+        assert!((ours - theirs).abs() < 1e-9, "{ours} against {theirs}");
+    }
+
+    // Without --out and --model, the names follow the consumer file's.
+    fs::copy(dir.join("cohort.hwe.json"), dir.join("genome.hwe.json"))?;
+    let args = [&["all", "w.tsv", "genome.txt"][..], &convert].concat();
+    assert_success(&gnomon(&dir, &args, None));
+    for (named, under_prefix) in [
+        ("genome_w.sscore", "all/x.sscore"),
+        ("genome.sex.tsv", "all/x.sex.tsv"),
+        ("genome.projection_scores.bin", "all/x.projection_scores.bin"),
+    ] {
+        let same = fs::read(dir.join(named))? == fs::read(dir.join(under_prefix))?;
+        assert!(same, "{named} and {under_prefix} differ");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
     let tmp = tempdir()?;
@@ -329,7 +471,7 @@ fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
             .status
             .success()
     );
-    assert_success(&gnomon(&separate, &["terms", "cohort", "--sex"], None));
+    assert_success(&gnomon(&separate, &["sex", "cohort"], None));
 
     for threads in [1, 4] {
         let all = tmp.path().join(format!("all-t{threads}"));
@@ -339,21 +481,14 @@ fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
             !output.status.success(),
             "gnomon all exited 0 with a failed phase"
         );
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stdout.contains("[all] project phase: FAILED"), "{stdout}");
-        for phase in ["score", "terms"] {
-            assert!(
-                stdout.contains(&format!("[all] {phase} phase: ")),
-                "{stdout}"
-            );
-            assert!(
-                !stdout.contains(&format!("[all] {phase} phase: FAILED")),
-                "{stdout}"
-            );
+        assert!(stderr.contains("[all] project: FAILED"), "{stderr}");
+        for phase in ["score", "sex"] {
+            assert!(stderr.contains(&format!("[all] {phase}: done")), "{stderr}");
         }
         assert!(
-            stderr.contains("1 of 3 gnomon all phases failed (project: "),
+            stderr.contains("1 of 3 phases failed (project: "),
             "{stderr}"
         );
         assert_same_files(&all, &separate);

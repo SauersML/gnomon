@@ -708,10 +708,10 @@ mod tests {
             ("/cg/job/cgroup.procs", "10\n11\n"),
             ("/cg/job/step/cgroup.procs", "12\n14\n"),
             ("/cg/other/cgroup.procs", "13\n"),
-            ("/proc/10/comm", "gnomon-score\n"),
+            ("/proc/10/comm", "gnomon\n"),
             ("/proc/11/comm", "bash\n"),
-            ("/proc/12/comm", "gnomon-score\n"),
-            ("/proc/13/comm", "gnomon-score\n"),
+            ("/proc/12/comm", "gnomon\n"),
+            ("/proc/13/comm", "gnomon\n"),
         ];
         let children = |directory: &std::path::Path| -> std::io::Result<Vec<std::path::PathBuf>> {
             Ok(match directory.to_str() {

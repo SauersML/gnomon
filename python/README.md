@@ -16,8 +16,10 @@ pip install gnomon-pgs
 ```python
 import gnomon
 
-# Compute raw polygenic scores. The result is the input prefix beside which
-# the engine writes its score artifacts.
+# Every function that writes takes `out`, a prefix, and returns the path of its
+# main file. Without `out` the files go beside the genotypes.
+
+# Compute raw polygenic scores.
 gnomon.score(
     "PGS004536,PGS001320",
     "/data/cohort/arrays",
@@ -26,6 +28,7 @@ gnomon.score(
     panel="/cache/1kg_panel.vcf",
     inferred_sex="male",
     emit_components=False,
+    out="/data/cohort/results",
 )
 
 # Project genotypes onto a built-in HWE-PCA model.
@@ -36,8 +39,9 @@ gnomon.project(
     output_manifest="/data/cohort/projection.json",
 )
 
-# Write inferred-sex terms or return the first sample's call directly.
-gnomon.terms("/data/cohort/arrays", sex=True)
+# Write every sample's sex to /data/cohort/results.sex.tsv, or return the first
+# sample's: "male", "female" or "unknown".
+gnomon.sex("/data/cohort/arrays", out="/data/cohort/results")
 gnomon.infer_sex("/data/cohort/arrays")
 
 # Return a built-in model's variant-key document as JSON.

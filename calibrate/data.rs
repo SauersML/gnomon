@@ -282,9 +282,7 @@ mod internal {
         required_cols.push("sex".to_string());
         required_cols.extend_from_slice(&pc_names);
 
-        println!("Loading data from '{path}'");
         let df = read_tsv(path)?;
-        println!("Successfully loaded data file.");
 
         let minimum_rows = if include_phenotype { MINIMUM_ROWS } else { 1 };
         if df.height() < minimum_rows {
