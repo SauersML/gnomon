@@ -1180,6 +1180,7 @@ mod tests {
     use super::super::tests::cohort_files;
     use super::super::*;
     use super::{BoxError, Bytes, InflatedStream, Layout, for_each_line, score_source};
+    use crate::keep::kept_people;
     use flate2::Crc;
     use std::io::Write as _;
 
