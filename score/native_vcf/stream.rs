@@ -1013,7 +1013,8 @@ impl Bytes {
 /// and checked against their recorded lengths and CRC32s. From the first bytes
 /// that do not form a well-formed BGZF block (plain gzip members, truncated or
 /// corrupt blocks, trailing garbage), the rest of the stream is read through
-/// `MultiGzDecoder`. Plain input is read as it is.
+/// `MultiGzDecoder`. BGZF that ends in another block than the empty one was cut
+/// off, and is an error. Plain input is read as it is.
 struct InflatedStream {
     input: Input,
     /// Compressed bytes read from a BGZF source; those before `start` are inflated.
@@ -1021,6 +1022,8 @@ struct InflatedStream {
     start: usize,
     source_done: bool,
     frames: Vec<Frame>,
+    /// Whether the last block read is empty, as the one that ends a file is.
+    last_is_empty: bool,
     /// What the gzip decoder a stream fell back to holds: the compressed bytes it was handed and
     /// its own buffers, within a source read.
     fallback: usize,
@@ -1050,6 +1053,7 @@ impl InflatedStream {
             start: 0,
             source_done: false,
             frames: Vec::new(),
+            last_is_empty: false,
             fallback: 0,
         }
     }
@@ -1157,7 +1161,16 @@ impl InflatedStream {
             return Ok(true);
         }
         self.start = offset;
+        if let Some(frame) = self.frames.last() {
+            self.last_is_empty = frame.data_len == 0;
+        }
         if at_end {
+            if !self.last_is_empty {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the file is truncated: the empty block that ends every BGZF file is missing",
+                ));
+            }
             self.input = Input::Done;
         }
         Ok(!self.frames.is_empty() || !at_end)
@@ -2033,6 +2046,32 @@ mod tests {
             bytes.extend_from_slice(&u32::try_from(chunk.len()).expect("ISIZE").to_le_bytes());
         }
         bytes
+    }
+
+    /// A source that ends after a whole block of data, as a remote file cut there does, is an
+    /// error after that block, wherever the batches end.
+    #[test]
+    fn a_stream_without_its_empty_last_block_is_truncated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("text.vcf.gz");
+        let text = [b'a'; 1000];
+        for blocks in [1, 3, 10, 64] {
+            std::fs::write(&path, bgzf_bytes(&text, 100)).expect("write bgzf");
+            let source = open_variant_source(&path).expect("a whole file opens");
+            let file = std::fs::OpenOptions::new().write(true).open(&path).expect("open");
+            let cut = file.metadata().expect("metadata").len() - bgzf_bytes(&[], 1).len() as u64;
+            file.set_len(cut).expect("cut");
+            let mut stream = InflatedStream::new(source);
+            let mut bytes = Bytes::default();
+            let error = loop {
+                match stream.fill(&mut bytes, blocks) {
+                    Ok(more) => assert!(more, "read to its end without an error"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+            assert_eq!(bytes.filled(), text);
+        }
     }
 
     /// A fill appends at most its count of BGZF blocks, or as many blocks' worth of plain text: the
