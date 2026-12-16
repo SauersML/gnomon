@@ -8,15 +8,16 @@ use crate::score::reformat;
 use crate::score::types::{GenomicRegion, parse_chromosome_label};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
+use reqwest::StatusCode;
 use reqwest::blocking::Client;
 use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs;
 use std::io;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 // ========================================================================================
 //                              Public API
@@ -261,6 +262,50 @@ mod tests {
         assert_eq!(third_region.end, 2000);
     }
 
+    /// Answers one connection with each of `answers` in turn.
+    fn serve(answers: &'static [&'static str]) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/PGS000001.txt.gz", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for answer in answers {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = BufReader::new(&mut stream).lines();
+                while request.next().is_some_and(|line| !line.unwrap().is_empty()) {}
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        (url, server)
+    }
+
+    #[test]
+    fn a_download_is_tried_again_when_its_failure_may_pass() {
+        const WHOLE: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nscores";
+        const CUT_SHORT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsco";
+        const BUSY: &str = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const MISSING: &str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let dir = tempdir().unwrap();
+        let destination = dir.path().join("PGS000001.txt.gz");
+        let client = Client::new();
+        let attempt = |answers: &'static [&'static str], waits: &[Duration]| {
+            let (url, server) = serve(answers);
+            let result = download(&client, &url, &destination, waits);
+            server.join().unwrap();
+            result.map_err(|error| error.to_string())
+        };
+
+        attempt(&["", BUSY, CUT_SHORT, WHOLE], &[Duration::ZERO; 3]).unwrap();
+        assert_eq!(fs::read_to_string(&destination).unwrap(), "scores");
+        fs::remove_file(&destination).unwrap();
+
+        let error = attempt(&[BUSY, CUT_SHORT], &[Duration::ZERO]).unwrap_err();
+        assert!(error.contains("PGS000001"), "{error}");
+        // The server is gone after one answer, so a second attempt would fail to connect.
+        let error = attempt(&[MISSING], &[Duration::ZERO]).unwrap_err();
+        assert!(error.contains("404"), "{error}");
+        assert!(!destination.exists());
+    }
+
     #[test]
     fn resolve_and_download_scores_errors_on_conflicting_regions() {
         let dir = tempdir().unwrap();
@@ -273,6 +318,64 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("conflicting regions"));
     }
+}
+
+/// Pauses between attempts at a download: the PGS Catalog's server can refuse connections for a
+/// minute or two.
+const RETRY_WAITS: [Duration; 4] =
+    [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60)];
+
+/// Downloads `url` to `destination`, trying again after each of `waits` as long as the failure is
+/// one that may pass.
+fn download(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+    waits: &[Duration],
+) -> Result<(), DownloadError> {
+    for &wait in waits {
+        match download_once(client, url, destination) {
+            Err((error, true)) => {
+                eprintln!("> {error}. Trying again in {} s.", wait.as_secs());
+                std::thread::sleep(wait);
+            }
+            finished => return finished.map_err(|(error, _)| error),
+        }
+    }
+    download_once(client, url, destination).map_err(|(error, _)| error)
+}
+
+/// The innermost reason of an error, such as a refused connection.
+fn root_cause(error: &dyn Error) -> String {
+    std::iter::successors(Some(error), |error| error.source()).last().unwrap_or(error).to_string()
+}
+
+/// One attempt, and whether its failure may pass: one of the connection or of the server, but not
+/// a missing file or a full disk.
+fn download_once(
+    client: &Client,
+    url: &str,
+    destination: &Path,
+) -> Result<(), (DownloadError, bool)> {
+    let network = |reason: String| DownloadError::Network(format!("{url}: {reason}"));
+    let mut response = client.get(url).send().map_err(|error| (network(root_cause(&error)), true))?;
+    let status = response.status();
+    if !status.is_success() {
+        let may_pass = status.is_server_error()
+            || matches!(status, StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS);
+        return Err((network(format!("status {status}")), may_pass));
+    }
+    // The file takes its name only once it is complete, so a later run cannot take part of a
+    // download for the whole.
+    crate::output::write_atomically(destination, |file| io::copy(&mut response, file).map(|_| ()))
+        .map_err(|error| {
+            // Reading the response fails with an error of the HTTP client, and writing does not.
+            if error.get_ref().is_some_and(|source| source.is::<reqwest::Error>()) {
+                (network(root_cause(&error)), true)
+            } else {
+                (DownloadError::Io(error, destination.to_path_buf()), false)
+            }
+        })
 }
 
 /// Orchestrates the parallel download of all specified missing PGS IDs.
@@ -308,53 +411,12 @@ fn download_missing_files(
             let pb = multi.add(ProgressBar::new_spinner());
             pb.set_style(style.clone());
             pb.set_message(format!("Downloading {id}..."));
-            pb.enable_steady_tick(std::time::Duration::from_millis(100));
+            pb.enable_steady_tick(Duration::from_millis(100));
 
-            let mut response = client
-                .get(&url)
-                .send()
-                .map_err(|e| DownloadError::Network(format!("Failed to initiate download for {id}: {e}")))?;
-
-            if !response.status().is_success() {
-                let status = response.status();
-                pb.finish_with_message(format!("Failed: {status}"));
-                return Err(DownloadError::Network(format!(
-                    "Download failed for {id} with status {status}"
-                )));
+            if let Err(error) = download(&client, &url, &temp_gz_path, &RETRY_WAITS) {
+                pb.finish_with_message(format!("Failed: {id}"));
+                return Err(error);
             }
-
-            // The body takes its real name only once complete: an interrupted
-            // download used to leave a truncated `{id}.txt.gz` that every later run
-            // took as already downloaded, then failed to decompress.
-            let mut network_error = None;
-            let written = crate::output::write_atomically(&temp_gz_path, |file| {
-                // Copy with progress
-                let mut buf = [0; 8192];
-                use std::io::Read;
-                loop {
-                    let n = match response.read(&mut buf) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            network_error =
-                                Some(format!("Failed reading response for {id}: {e}"));
-                            return Err(io::Error::other("download interrupted"));
-                        }
-                    };
-                    if n == 0 {
-                        break;
-                    }
-                    file.write_all(&buf[..n])?;
-                    // Since we don't know total size for gzip stream comfortably from all servers, just spinner
-                }
-                Ok(())
-            });
-            if let Err(e) = written {
-                return Err(match network_error {
-                    Some(message) => DownloadError::Network(message),
-                    None => DownloadError::Io(e, temp_gz_path.clone()),
-                });
-            }
-
             pb.finish_with_message(format!("Downloaded {id}"));
             Ok((temp_gz_path, final_native_path))
         })
