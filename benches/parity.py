@@ -13,6 +13,7 @@
 Scores must equal the exact answers that parity_data.py works out, and agree with plink2. Other
 results are held to plink2, to what the data was made from, or to another run that must give the same:
 another format, one thread, one person alone. Nothing excuses a case. The exit code is 1 if one fails.
+A case is "right" only if something independent checked it. One that nothing checks has only "ran".
 
 With --old, the report also has that version's time and memory, and names the results that changed. A
 change fails only where nothing independent checks the case.
@@ -186,12 +187,15 @@ def cases():
             add("all/%s" % geno, "small", projected(geno)[:1] + [("all", {"geno": geno, "score": "clean.tsv"}, "")],
                 like=projected(geno), truth={"scores": "clean.expected", "sex": "sex.txt"})
     add("fit/split.bed/one-thread", "small", [fit("split.bed")], like=[fit("split.bed")], threads=1)
-    for name, flags in [("screens", "--maf 0.05 --geno 0.05 --mind 0.2"), ("all-sites", ""),
-                        ("ld", "--ld"), ("ld-sites", "--ld --sites_window 21"), ("markers", "--markers 2000"),
-                        ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp_window 100000")]:
-        add("fit/split.bed/" + name, "small", [fit("split.bed", flags)])
-        if "--ld" in flags:
-            add("project/split.bed/" + name, "small", [fit("split.bed", flags), ("project", {"geno": "split.bed"}, "")])
+    # A screen must give what the people and sites give that pass it by counting.
+    for name, flags, same in [
+            ("screens", "--list sites.txt --maf 0.05 --geno 0.05 --mind 0.2", "--list screened.txt --keep present.txt"),
+            ("all-sites", "", None), ("ld", "--ld", None), ("ld-sites", "--ld --sites_window 21", None), ("markers", "--markers 2000", None),
+            ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp_window 100000",
+             "--keep half.txt --list half_screened.txt --ld --bp_window 100000")]:
+        for what, then in [("fit", []), ("project", [("project", {"geno": "split.bed"}, "")])][:2 if "--ld" in flags else 1]:
+            add("%s/split.bed/%s" % (what, name), "small", [fit("split.bed", flags)] + then,
+                like=[fit("split.bed", same)] + then if same else None)
 
     # The last fit is on 100 markers, where one person lacks more calls than people do on average.
     project = lambda geno: ("project", {"geno": geno}, "")
@@ -878,9 +882,9 @@ def one_case(session, case, programs):
                     if kind in paths["old"] else "the old version does not write it"
                 changed.update({kind: wrong} if wrong else {})
             row["change"] = "; ".join("%s: %s" % pair for pair in sorted(changed.items()))
-        row.update(status="CHANGED" if alone & set(changed) else "right",
+        row.update(status="CHANGED" if alone & set(changed) else "right" if set(ours) - alone or case.says else "ran",
                    detail="nothing independent checks: " + ", ".join(sorted(alone)) if alone else "")
-    if any(wrong for _, wrong in checks.values()) and row["status"] in ("right", "CHANGED", "refused"):
+    if any(wrong for _, wrong in checks.values()) and row["status"] in ("right", "ran", "CHANGED", "refused"):
         row["status"] = "WRONG"
     row.update(checks=checks, failed=row["status"] in ("WRONG", "FAILS", "NOT REFUSED", "CHANGED"))
     for place in places.values():

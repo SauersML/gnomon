@@ -594,9 +594,26 @@ def small(root):
     phased(root)
     uncarried(root)
 
-    write(root + "/half.txt", "".join(p + "\n" for i, p in enumerate(people) if i // POPULATIONS // 2 % 2))  # of both sexes
-    write(root + "/sites.txt", "".join("%s\t%d\n" % (s.chrom, s.pos) for s in biallelic[::2]))
-    write(root + "/sites.ids", "".join(s.id + "\n" for s in biallelic[::2]))
+    listed = biallelic[::2]
+    half = [i for i in range(n) if i // POPULATIONS // 2 % 2]  # of both sexes
+    write(root + "/half.txt", "".join(people[i] + "\n" for i in half))
+    write(root + "/sites.txt", "".join("%s\t%d\n" % (s.chrom, s.pos) for s in listed))
+    write(root + "/sites.ids", "".join(s.id + "\n" for s in listed))
+
+    def screen(name, kept, common, called):
+        """The sites of sites.txt with an allele frequency from 1/common up and 1/called missing at most, among these people."""
+        with open(root + "/" + name, "w") as out:
+            for s in listed:
+                calls = [s.calls[i] for i in kept if s.calls[i] is not None]
+                copies, alleles = sum(map(sum, calls)), 2 * len(calls)
+                if calls and common * min(copies, alleles - copies) >= alleles and called * (len(kept) - len(calls)) <= len(kept):
+                    out.write("%s\t%d\n" % (s.chrom, s.pos))
+
+    present = [i for i in range(n) if 5 * sum(s.calls[i] is None for s in listed) <= len(listed)]
+    assert 0 < len(present) < n
+    write(root + "/present.txt", "".join(people[i] + "\n" for i in present))
+    screen("screened.txt", present, 20, 20)
+    screen("half_screened.txt", half, 50, 0)
     calibration(root, rng, 1200, 2)
 
 
