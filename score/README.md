@@ -121,8 +121,9 @@ failed. Calls that failed one count like any others: reference panels and impute
 often use the column for something else than wrong calls. The run says how many of the
 scored sites failed a filter, and which. `--set-failed-calls-missing` leaves their calls
 missing, dosages too, also with `--panel`. Use it for a single genome from a sequencing
-lab, where a failed record is a call the lab does not stand behind. The FILTER column of a
-`.pvar` is not read.
+lab, where a failed record is a call the lab does not stand behind. The option is for the
+scores only: `gnomon all` projects the samples and calls their sex from these calls all the
+same. The FILTER column of a `.pvar` is not read.
 
 #### Reference panels
 
