@@ -1134,6 +1134,39 @@ mod tests {
         }
     }
 
+    /// Someone with a third allele has it instead of the one a record is not about. So
+    /// they stand at one place whether a VCF gives a site's ALTs in one record or in one
+    /// each, or a `.bed` holds what was made of either.
+    #[test]
+    fn a_third_allele_reads_alike_in_one_record_in_two_and_in_a_bed() {
+        let fixture = Fixture::new(snps(VARIANTS));
+        let calls = cohort(1, VARIANTS, 2);
+        let third = |at: usize, calls: &[f64]| at % 20 == 0 && calls[0] == 1.0;
+        assert!((0..VARIANTS).any(|at| third(at, &calls[at..])));
+        let bed = fixture.bed("third.bed", &calls, &fixture.keys);
+        let one = fixture.vcf("one.vcf", &calls, |at, reference, alternate, own| {
+            if !third(at, own) {
+                return diploid(at, reference, alternate, own);
+            }
+            Some(format!("{reference}\t{alternate},T\t.\t.\t.\tGT\t1/2"))
+        });
+        let two = fixture.vcf("two.vcf", &calls, |at, reference, alternate, own| {
+            let first = diploid(at, reference, alternate, own)?;
+            if !third(at, own) {
+                return Some(first);
+            }
+            let second = diploid(at, reference, "T", own)?;
+            let position = fixture.keys[at].position;
+            Some(format!("{first}\n1\t{position}\t.\t{second}"))
+        });
+        let expected = fixture.project(&bed).unwrap();
+        for path in [&one, &two] {
+            let found = fixture.project(path).unwrap();
+            assert_close(&found.scores, &expected.scores);
+            assert_eq!(found.quality, expected.quality, "{}", path.display());
+        }
+    }
+
     /// A file of variant sites leaves out exactly the calls that are homozygous for
     /// the reference. Treating those as missing moves everyone, so it is refused, and
     /// with the flag it gives what the full file gives.
