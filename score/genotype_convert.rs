@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::files::refuse_cut_bgzf;
+use crate::filters::FailedFilters;
 use crate::terms::infer_first_sample_sex;
 
 /// Where each reference genome can be downloaded, the most reliable first.
@@ -412,13 +413,15 @@ const CACHE_PARAMS_FILE: &str = "conversion_params.txt";
 /// Fingerprint of what changes a conversion of the same input: the converter, the build, the sex,
 /// and the panel and reference, where one replaced under its old name is another one. Without a
 /// stated build the input's own is found and lifted to GRCh38; `GRCh38` takes the positions as they
-/// are. The sex goes into the .fam, and when the converter lifts, it also leaves out a woman's Y
-/// records. The version is raised whenever the converter's output changes.
+/// are. The calls of records that failed a filter count or are missing. The sex goes into the .fam,
+/// and when the converter lifts, it also leaves out a woman's Y records. The version is raised
+/// whenever the converter's output changes.
 fn cache_params_fingerprint(
     build: Option<&str>,
     panel: Option<&Path>,
     reference: Option<&Path>,
     sex: Option<Sex>,
+    set_failed_calls_missing: bool,
 ) -> String {
     let found = "found in the input";
     let build = build.unwrap_or(found);
@@ -430,7 +433,11 @@ fn cache_params_fingerprint(
         },
         None => String::new(),
     };
-    format!("v7\nbuild={build}\nsex={sex}\npanel={}\nreference={}\n", named(panel), named(reference))
+    format!(
+        "v7\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
+        named(panel),
+        named(reference)
+    )
 }
 
 /// A file's size and modification time in nanoseconds, which tell it from an edited one.
@@ -498,17 +505,31 @@ fn is_generation_valid(generation: &Path, fingerprint: &str) -> bool {
             .is_ok_and(|found| found == fingerprint)
 }
 
+/// The report the converter wrote beside its files.
+fn conversion_report(conversion: &Path) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+    let path = conversion.join("genotypes_report.json");
+    fs::read(&path)
+        .map_err(|err| err.to_string())
+        .and_then(|report| serde_json::from_slice(&report).map_err(|err| err.to_string()))
+        .map_err(|reason| format!("The conversion report '{}' cannot be read: {reason}", path.display()).into())
+}
+
+/// Says how many records of a VCF or BCF failed a filter, from the report of its conversion.
+fn report_failed_filters(conversion: &Path, missing: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut report = conversion_report(conversion)?;
+    let failed: FailedFilters = serde_json::from_value(report["statistics"].take())?;
+    failed.report("converted", missing);
+    Ok(())
+}
+
 /// Refuses a conversion to another genome build than its input's that moved no position. The
 /// converter only logs that it could not load the chain file that maps one build to the other, and
 /// writes the input's own positions. Its report names the build it found, and `standardize` is true
 /// there exactly when it had the chain file, because no caller here asks for it.
 fn require_lifted(conversion: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let path = conversion.join("genotypes_report.json");
-    let unreadable = |reason: String| format!("The conversion report '{}' cannot be read: {reason}", path.display());
-    let report = fs::read(&path).map_err(|err| unreadable(err.to_string()))?;
-    let report: serde_json::Value = serde_json::from_slice(&report).map_err(|err| unreadable(err.to_string()))?;
+    let report = conversion_report(conversion)?;
     let text = |field: &str| report.pointer(field).and_then(serde_json::Value::as_str);
-    let target = text("/reference/assembly").ok_or_else(|| unreadable("it names no assembly".to_string()))?;
+    let target = text("/reference/assembly").ok_or("The conversion report names no assembly.")?;
     match text("/build_detection/detected_build") {
         Some(found) if found != target && report["standardize"] != true => Err(format!(
             "The input is on {found}, and its positions could not be moved to {target}, because the UCSC chain file that maps one to the other could not be loaded. Its scores would be read at the wrong positions. Run again with a network connection, or keep the input's positions with --build {found} and use score files on that build."
@@ -755,6 +776,8 @@ pub struct EnsurePlinkOptions {
     /// that already ran sex inference upstream on the pre-imputed VCF and
     /// would otherwise pay the ~4min full-VCF scan again.
     pub inferred_sex: Option<Sex>,
+    /// Leave the calls of VCF and BCF records missing that failed a filter.
+    pub set_failed_calls_missing: bool,
 }
 
 /// Ensures the input is in PLINK format, converting from VCF/BCF/DTC if necessary.
@@ -864,7 +887,9 @@ pub fn ensure_plink_format_in(
 
             // Check cache validity
             let stated_sex = options.inferred_sex.or(options.skip_sex_inference.then_some(Sex::Unknown));
-            let cache_fingerprint = cache_params_fingerprint(build, panel, reference, stated_sex);
+            let set_failed_calls_missing = options.set_failed_calls_missing;
+            let cache_fingerprint =
+                cache_params_fingerprint(build, panel, reference, stated_sex, set_failed_calls_missing);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -874,6 +899,7 @@ pub fn ensure_plink_format_in(
                     "> Using cached PLINK conversion from '{}'",
                     generation.display()
                 );
+                report_failed_filters(&generation, set_failed_calls_missing)?;
                 return Ok(cache_prefix);
             }
 
@@ -937,7 +963,7 @@ pub fn ensure_plink_format_in(
                     assembly,
                     input_build: build.map(|b| b.to_string()),
                     include_reference_sites: true,
-                    set_failed_calls_missing: false,
+                    set_failed_calls_missing,
                     sex: Some(inferred_sex),
                     par_boundaries: None,
                     standardize: false,
@@ -962,13 +988,14 @@ pub fn ensure_plink_format_in(
                 "> Conversion complete. Cache stored at '{}'",
                 generation.display()
             );
+            report_failed_filters(&generation, set_failed_calls_missing)?;
 
             Ok(cache_prefix)
         }
         InputFormat::Dtc => {
             // Check cache validity
             // The converter finds the sex of a consumer file itself.
-            let cache_fingerprint = cache_params_fingerprint(build, panel, reference, None);
+            let cache_fingerprint = cache_params_fingerprint(build, panel, reference, None, false);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -1448,7 +1475,7 @@ mod tests {
         let file = dir.path().join("panel.vcf");
         fs::write(&file, b"one").expect("write");
         let fingerprints = || [(Some(&*file), None), (None, Some(&*file))]
-            .map(|(panel, reference)| cache_params_fingerprint(None, panel, reference, None));
+            .map(|(panel, reference)| cache_params_fingerprint(None, panel, reference, None, false));
         let before = fingerprints();
         assert_eq!(before, fingerprints());
         assert_ne!(before[0], before[1]);
@@ -1459,8 +1486,9 @@ mod tests {
 
     #[test]
     fn a_stated_build_or_sex_is_another_conversion_than_the_one_found_in_the_input() {
-        let stated = |build, sex| cache_params_fingerprint(build, None, None, sex);
+        let stated = |build, sex| cache_params_fingerprint(build, None, None, sex, false);
         let conversions = [
+            cache_params_fingerprint(None, None, None, None, true),
             stated(None, None),
             stated(Some("GRCh37"), None),
             stated(Some("GRCh38"), None),
