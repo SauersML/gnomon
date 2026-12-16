@@ -11,7 +11,7 @@
 
 The file has truth.parquet's rows, keys and order, with the cif and death columns null outside each rule's survival
 frame. A 1-y horizon from the same run must match truth.parquet's cif_1y to 1e-8 (the grids differ) before anything
-is written. Prints one JSON line per file, with its sha256, and exits non-zero if any set was refused. MSI only; one
+is written. Prints one JSON line per file, with its sha256, and exits non-zero if any set was refused. Cluster only; one
 core.
 """
 from __future__ import annotations
