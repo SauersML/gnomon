@@ -158,6 +158,8 @@ def cases():
     for geno, size in [("people256.bed", "small"), ("people256.pgen", "small"), ("phased.vcf", "small"), ("phased.pgen", "small"),
                        ("people65536.bed", "large"), ("people65536.pgen", "large")]:
         add("score/" + geno, size, score(geno, stem(geno) + ".tsv"), truth=stem(geno) + ".expected")
+    add("score/beside.pgen", "small", score("beside.pgen", "people256.tsv"), truth="people256.expected",  # beside.bed is of others
+        files=[("named." + e, "beside." + e) for e in ("bed", "bim", "fam")])
     add("score/fixed.pgen", "small", score("fixed.pgen", "people256.tsv"), truth="people256.expected")  # of fixed width
     for table in ["few", "clean"]:  # beside a .tbi, so only some of the file need be read
         add("score/indexed.vcf.gz/" + table, "small", score("indexed.vcf.gz", table + ".tsv"), truth=table + ".expected")
@@ -378,12 +380,24 @@ def run(command, cwd, threads, timeout, gigabytes=0):
     return result
 
 
+FILESETS = {".bed": (".bed", ".bim", ".fam"), ".pgen": (".pgen", ".pvar", ".psam")}
+
+
+def is_named(name, word):
+    """Whether a word of a command line needs the file. A word with a format needs no other format of that name:
+    a program that read the .bed instead of the .pgen it was given would go unnoticed."""
+    base, others = stem(word), ()
+    if base != word:
+        others = tuple(e for ext, members in FILESETS.items() if ext != word[len(base):] for e in members)
+    return name == base or name.startswith(base + ".") and not name.endswith(others)
+
+
 def link_tree(source, target, words=None):
     """Hard links, so a program that writes beside its input writes in its own directory. With words,
     those of a command line, only the files it names."""
     os.makedirs(target, exist_ok=True)
     for name in os.listdir(source):
-        if words is not None and not any(name == stem(w) or name.startswith(stem(w) + ".") for w in words):
+        if words is not None and not any(is_named(name, w) for w in words):
             continue
         a, b = os.path.join(source, name), os.path.join(target, name)
         if os.path.isdir(a):
@@ -663,7 +677,7 @@ class Session(object):
         if self.plink2 is None:
             return
         steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --split-par hg38 --make-pgen --out joined",
-                           "--bfile people256 --make-pgen --out people256",
+                           "--bfile people256 --make-pgen --out people256", "--bfile people256 --make-pgen --out beside",
                            "--bfile people256 --make-pgen format=2 --out fixed", "--vcf phased.vcf --make-pgen --out phased"],
                  "large": ["--bfile cohort --make-pgen --out cohort",
                            "--bfile cohort --keep tenth.txt --export vcf bgz --out tenth",
