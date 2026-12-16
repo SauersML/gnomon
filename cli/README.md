@@ -27,9 +27,10 @@ every file and column. More on each step:
   leaves the input's directory alone. Without it, outputs go beside the genotypes, or to
   the working directory for remote genotypes and for `train` and `infer`.
 - **`--build 37|38`** names the genome build. PLINK 2 (`.pgen`) input needs it.
-- **Consumer DNA text files** (23andMe, AncestryDNA) are converted to a PLINK fileset, which
-  `score`, `project`, `sex` and `all` share and keep in `<GENOTYPES>.gnomon_cache`, or in
-  `gnomon_score_cache` beside `PREFIX`.
+- **Consumer DNA text files** (23andMe, AncestryDNA) end in `.txt` or `.csv`, or in `.txt.gz` or
+  `.csv.gz`. A `.zip` is read too when it holds one such file. They are converted to a PLINK
+  fileset, which `score`, `project`, `sex` and `all` share and keep in `<GENOTYPES>.gnomon_cache`,
+  or in `gnomon_score_cache` beside `PREFIX`.
 - **Standard output** carries results only: the path of the command's main file (one line for
   each phase of `all`), or the JSON of `model-keys` and `correctability`. Progress and errors go to
   standard error.

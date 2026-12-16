@@ -23,6 +23,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zip::ZipArchive;
+use zip::result::ZipError;
 
 use crate::adapt_plink2::GenomeBuild;
 use crate::filters::FailedFilters;
@@ -65,6 +67,33 @@ fn to_convert_sex(sex: Sex) -> convert_genome::cli::Sex {
     }
 }
 
+/// How the name of a consumer (DTC) text file ends. A ZIP archive of one such file is read too.
+const CONSUMER_TEXT: [&str; 4] = [".txt", ".csv", ".txt.gz", ".csv.gz"];
+
+/// The path of a VCF, BCF or consumer file without the extension of its format.
+pub fn without_format_extension(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let lower = name.to_ascii_lowercase();
+    [".vcf.bgz", ".vcf.gz", ".bcf.bgz", ".bcf.gz", ".vcf", ".bcf", ".zip"]
+        .iter()
+        .chain(&CONSUMER_TEXT)
+        .find(|extension| lower.ends_with(**extension) && lower.len() > extension.len())
+        .map_or_else(
+            || path.to_path_buf(),
+            |extension| path.with_file_name(&name[..name.len() - extension.len()]),
+        )
+}
+
+/// The format of the genotypes at `path`, or an error that names the formats there are.
+pub fn require_input_format(path: &Path) -> Result<InputFormat, String> {
+    detect_input_format(path).ok_or_else(|| {
+        format!(
+            "Could not determine input format for '{}'. Expected PLINK (.bed/.bim/.fam or .pgen/.pvar/.psam), VCF (.vcf, .vcf.gz), BCF (.bcf), or consumer (DTC) text (.txt or .csv, also as .gz or .zip).",
+            path.display()
+        )
+    })
+}
+
 /// Detects the input format based on file extension.
 ///
 /// Returns `None` if the format cannot be determined.
@@ -86,7 +115,7 @@ pub fn detect_input_format(path: &Path) -> Option<InputFormat> {
     }
 
     // Check for DTC text format (must check before PLINK prefix detection)
-    if path_str.ends_with(".txt") || path_str.ends_with(".csv") {
+    if path_str.ends_with(".zip") || CONSUMER_TEXT.iter().any(|extension| path_str.ends_with(extension)) {
         return Some(InputFormat::Dtc);
     }
 
@@ -365,23 +394,12 @@ fn count_fasta_sequences(path: &Path) -> io::Result<usize> {
 /// `{parent}/{stem}.gnomon_cache/`
 fn get_cache_dir(input_path: &Path) -> PathBuf {
     let parent = input_path.parent().unwrap_or(Path::new("."));
-    parent.join(format!("{}.gnomon_cache", cache_stem(input_path)))
+    parent.join(format!("{}.gnomon_cache", stem_of(input_path)))
 }
 
-/// The input's file name without its extension, and without `.vcf` for `.vcf.gz`.
-fn cache_stem(input_path: &Path) -> String {
-    input_path
-        .file_stem()
-        .map(|s| {
-            // Handle .vcf.gz by stripping the .vcf part too
-            let s_str = s.to_string_lossy();
-            if s_str.ends_with(".vcf") {
-                s_str[..s_str.len() - 4].to_string()
-            } else {
-                s_str.to_string()
-            }
-        })
-        .unwrap_or_else(|| "converted".to_string())
+/// The input's file name without the extension of its format.
+fn stem_of(input_path: &Path) -> String {
+    without_format_extension(input_path).file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// Where the conversion cache for `input_path` lives: beside the input, or under
@@ -394,7 +412,7 @@ fn conversion_cache_dir(input_path: &Path, cache_root: Option<&Path>) -> PathBuf
     };
     let canonical = fs::canonicalize(input_path).unwrap_or_else(|_| input_path.to_path_buf());
     let key = hex::encode(&Sha256::digest(canonical.as_os_str().as_encoded_bytes())[..8]);
-    root.join(format!("{}.{key}.gnomon_cache", cache_stem(input_path)))
+    root.join(format!("{}.{key}.gnomon_cache", stem_of(input_path)))
 }
 
 /// File recording the conversion parameters a cache was produced under.
@@ -770,6 +788,34 @@ fn prune_superseded_generations(cache_dir: &Path, current: &Path, fingerprint: &
     }
 }
 
+/// Writes the text file in the ZIP `archive` to `unpacked`. The converter reads archives too, but only
+/// the first file of each, so one with a file for every chromosome would lose the others.
+fn unpack_consumer_file(archive: &Path, unpacked: &Path) -> Result<(), String> {
+    let refused = |why: String| {
+        format!("'{}' {why}. Unpack it and give gnomon the text file with the genotypes.", archive.display())
+    };
+    let damaged = |err: ZipError| {
+        format!("'{}' could not be unpacked ({err}). Copy it again from its source.", archive.display())
+    };
+    let mut files = File::open(archive).map_err(ZipError::from).and_then(ZipArchive::new).map_err(damaged)?;
+    // macOS adds a folder of its own.
+    let names: Vec<String> = files
+        .file_names()
+        .filter(|name| !name.ends_with('/') && !name.starts_with("__MACOSX/"))
+        .map(str::to_string)
+        .collect();
+    let [name] = &names[..] else {
+        return Err(refused(format!("holds {} files, and only an archive of one is read", names.len())));
+    };
+    let lower = name.to_ascii_lowercase();
+    if !CONSUMER_TEXT.iter().any(|extension| lower.ends_with(extension)) {
+        return Err(refused(format!("holds '{name}', which is not a .txt or .csv file")));
+    }
+    let mut text = files.by_name(name).map_err(damaged)?;
+    let copied = File::create(unpacked).and_then(|mut file| io::copy(&mut text, &mut file));
+    copied.map(|_| ()).map_err(|err| damaged(err.into()))
+}
+
 /// The number of samples a VCF or BCF header lists.
 fn variant_file_sample_count(path: &Path) -> Result<usize, Box<dyn Error + Send + Sync>> {
     Ok(VariantFile::open(path)?.sample_names().len())
@@ -807,13 +853,7 @@ pub fn ensure_plink_format(
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let ConvertOptions { reference, build, panel, sex, set_failed_calls_missing, cache_root } = *options;
     let build_name = build.map(GenomeBuild::name);
-    let format = detect_input_format(input_path).ok_or_else(|| {
-        format!(
-            "Could not determine input format for '{}'. \
-             Expected PLINK (.bed/.bim/.fam), VCF (.vcf, .vcf.gz), BCF (.bcf), or DTC text (.txt).",
-            input_path.display()
-        )
-    })?;
+    let format = require_input_format(input_path)?;
 
     match format {
         InputFormat::Plink => Ok(input_path.to_path_buf()),
@@ -947,25 +987,27 @@ pub fn ensure_plink_format(
             eprintln!("> Detected format: DTC text file");
             eprintln!("> Using genome build: {}", assembly);
 
-            // Get reference genome - use provided path or auto-download
-            let reference_path = match reference {
-                Some(path) => {
-                    eprintln!("> Using provided reference: {}", path.display());
-                    path.to_path_buf()
-                }
-                None => {
-                    // Magic: auto-download reference genome
-                    ensure_reference_genome(&assembly)?
-                }
-            };
-
-            eprintln!("> Converting {} to PLINK format...", input_path.display());
-
             publish_generation(&generation, &cache_fingerprint, |staging| {
+                // Before a reference is downloaded for an archive that is refused.
+                let zipped = input_path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip"));
+                let unpacked = zipped.then(|| staging.join("unpacked"));
+                if let Some(unpacked) = &unpacked {
+                    unpack_consumer_file(input_path, unpacked)?;
+                }
+                let reference_path = match reference {
+                    Some(path) => {
+                        eprintln!("> Using provided reference: {}", path.display());
+                        path.to_path_buf()
+                    }
+                    None => ensure_reference_genome(&assembly)?,
+                };
+
+                eprintln!("> Converting {} to PLINK format...", input_path.display());
+
                 // A man has two copies of the pseudoautosomal regions of X.
                 let par_boundaries = ParBoundaries::new(&assembly);
                 let config = ConversionConfig {
-                    input: input_path.to_path_buf(),
+                    input: unpacked.as_deref().unwrap_or(input_path).to_path_buf(),
                     input_format: ConvertInputFormat::Dtc,
                     input_origin: input_path.display().to_string(),
                     reference_fasta: Some(reference_path.clone()),
@@ -975,10 +1017,7 @@ pub fn ensure_plink_format(
                     output: staging.join("genotypes"),
                     output_dir: None,
                     output_format: OutputFormat::Plink,
-                    sample_id: input_path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "sample".to_string()),
+                    sample_id: stem_of(input_path),
                     assembly,
                     input_build: build_name.map(str::to_string),
                     include_reference_sites: true,
@@ -1000,6 +1039,9 @@ pub fn ensure_plink_format(
 
                 // Run conversion
                 run_converter(config)?;
+                if let Some(unpacked) = &unpacked {
+                    fs::remove_file(unpacked)?;
+                }
                 Ok(())
             })?;
             prune_superseded_generations(&cache_dir, &generation, &cache_fingerprint);
@@ -1260,6 +1302,10 @@ mod tests {
             detect_input_format(Path::new("/path/to/ancestry_data.csv")),
             Some(InputFormat::Dtc)
         );
+        for packed in ["person.txt.gz", "person.CSV.gz", "person.zip"] {
+            assert_eq!(detect_input_format(Path::new(packed)), Some(InputFormat::Dtc), "{packed}");
+            assert_eq!(stem_of(Path::new(packed)), "person");
+        }
     }
 
     #[test]
@@ -1278,6 +1324,34 @@ mod tests {
     fn test_cache_dir_dtc() {
         let cache = get_cache_dir(Path::new("/data/23andme_raw.txt"));
         assert_eq!(cache, Path::new("/data/23andme_raw.gnomon_cache"));
+    }
+
+    #[test]
+    fn a_zip_is_read_when_it_holds_one_consumer_text_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (archive, unpacked) = (dir.path().join("person.zip"), dir.path().join("unpacked"));
+        let unpack = |names: &[&str], kept: usize| {
+            let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+            for name in names {
+                writer.start_file(*name, Default::default()).expect("entry");
+                writer.write_all(name.as_bytes()).expect("text");
+            }
+            let bytes = writer.finish().expect("archive").into_inner();
+            fs::write(&archive, &bytes[..bytes.len() / kept]).expect("write");
+            unpack_consumer_file(&archive, &unpacked)
+        };
+        unpack(&["__MACOSX/raw/._genome.txt", "raw/", "raw/genome.txt"], 1).expect("one file");
+        assert_eq!(fs::read_to_string(&unpacked).expect("text"), "raw/genome.txt");
+
+        for (names, kept, expected) in [
+            (&["chr1.txt", "chr2.txt"][..], 1, "holds 2 files"),
+            (&["person.vcf"], 1, "holds 'person.vcf', which is not a .txt or .csv file"),
+            (&["raw/"], 1, "holds 0 files"),
+            (&["genome.txt"], 2, "could not be unpacked"),
+        ] {
+            let message = unpack(names, kept).expect_err(expected);
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
