@@ -13,6 +13,7 @@ use convert_genome::conversion::{
     DEFAULT_MAX_PARSE_ERROR_RATIO, DEFAULT_MIN_BUILD_CONFIDENCE, DEFAULT_MIN_EMITTED_VARIANTS,
 };
 use convert_genome::input::InputFormat as ConvertInputFormat;
+use convert_genome::reference::ParBoundaries;
 use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 
 // Re-export the underlying Sex enum so callers (e.g. `score/main.rs`) can
@@ -521,10 +522,10 @@ fn cache_params_fingerprint(
     let reference = reference
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    // convert_genome 0.3.5 replaced the panel's per-allele strand rescue with one
-    // decision per site, so a v1 panel conversion can hold calls on the wrong allele.
-    let version = if panel.is_empty() { "v1" } else { "v2" };
-    format!("{version}\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
+    // The version is raised whenever the same input converts differently than before. A v1
+    // conversion can hold a panel's calls on the wrong allele, v1 and v2 lack the
+    // homozygous reference calls, and v3 lacks the X, Y and mitochondrial calls of lifted files.
+    format!("v4\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
 }
 
 /// Staging directory names tried before giving up. A collision needs another
@@ -575,6 +576,27 @@ fn is_generation_valid(generation: &Path, fingerprint: &str) -> bool {
             .all(|name| generation.join(name).is_file())
         && fs::read_to_string(generation.join(CACHE_PARAMS_FILE))
             .is_ok_and(|found| found == fingerprint)
+        && require_lifted(generation).is_ok()
+}
+
+/// Refuses a conversion to another genome build than its input's that moved no position. The
+/// converter only logs that it could not load the chain file that maps one build to the other, and
+/// writes the input's own positions. Its report names the build it found, and `standardize` is true
+/// there exactly when it had the chain file, because no caller here asks for it.
+fn require_lifted(conversion: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let path = conversion.join("genotypes_report.json");
+    let unreadable = |reason: String| format!("The conversion report '{}' cannot be read: {reason}", path.display());
+    let report = fs::read(&path).map_err(|err| unreadable(err.to_string()))?;
+    let report: serde_json::Value = serde_json::from_slice(&report).map_err(|err| unreadable(err.to_string()))?;
+    let text = |field: &str| report.pointer(field).and_then(serde_json::Value::as_str);
+    let target = text("/reference/assembly").ok_or_else(|| unreadable("it names no assembly".to_string()))?;
+    match text("/build_detection/detected_build") {
+        Some(found) if found != target && report["standardize"] != true => Err(format!(
+            "The input is on {found}, and its positions could not be moved to {target}, because the UCSC chain file that maps one to the other could not be loaded. Its scores would be read at the wrong positions. Run again with a network connection, or keep the input's positions with --build {found} and use score files on that build."
+        )
+        .into()),
+        _ => Ok(()),
+    }
 }
 
 /// Converts into a private staging directory inside the cache directory, fsyncs every
@@ -606,6 +628,7 @@ where
     let staging = create_staging_dir(cache_dir, generation)?;
     let staged = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
         convert(&staging)?;
+        require_lifted(&staging)?;
         fs::write(staging.join(CACHE_PARAMS_FILE), fingerprint)?;
         // The converter does not fsync. Make every file durable before the rename can
         // publish it, so a crash cannot leave a generation of truncated files.
@@ -905,15 +928,7 @@ pub fn ensure_plink_format_in(
     })?;
 
     match format {
-        InputFormat::Plink => {
-            // Already PLINK format, return the prefix
-            let prefix = if input_path.extension().is_some_and(|ext| ext == "bed") {
-                input_path.with_extension("")
-            } else {
-                input_path.to_path_buf()
-            };
-            Ok(prefix)
-        }
+        InputFormat::Plink => Ok(input_path.to_path_buf()),
         InputFormat::Vcf | InputFormat::Bcf => {
             // Conversion writes one genome, so a cohort would be merged into a single
             // sample. Refuse before anything else, a cached conversion included.
@@ -994,12 +1009,12 @@ pub fn ensure_plink_format_in(
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: "sample".to_string(),
                     assembly,
                     input_build: build.map(|b| b.to_string()),
-                    include_reference_sites: false,
+                    include_reference_sites: true,
                     sex: Some(inferred_sex),
                     par_boundaries: None,
                     standardize: false,
@@ -1063,6 +1078,8 @@ pub fn ensure_plink_format_in(
             eprintln!("> Converting {} to PLINK format...", input_path.display());
 
             publish_generation(&generation, &cache_fingerprint, |staging| {
+                // A man has two copies of the pseudoautosomal regions of X.
+                let par_boundaries = ParBoundaries::new(&assembly);
                 let config = ConversionConfig {
                     input: input_path.to_path_buf(),
                     input_format: ConvertInputFormat::Dtc,
@@ -1072,7 +1089,7 @@ pub fn ensure_plink_format_in(
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: input_path
                         .file_stem()
@@ -1080,9 +1097,9 @@ pub fn ensure_plink_format_in(
                         .unwrap_or_else(|| "sample".to_string()),
                     assembly,
                     input_build: build.map(|b| b.to_string()),
-                    include_reference_sites: false,
+                    include_reference_sites: true,
                     sex: None,
-                    par_boundaries: None,
+                    par_boundaries,
                     standardize: false,
                     panel: panel.map(|p| p.to_path_buf()),
                     // Clinical-safety gates: reject a conversion that silently
@@ -1360,11 +1377,41 @@ mod tests {
         assert_eq!(cache, Path::new("/data/23andme_raw.gnomon_cache"));
     }
 
-    fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    /// A conversion to GRCh38 of an input on build `found`, with the report the converter writes.
+    fn fake_conversion_of(found: &str, lifted: bool, staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
         for name in ["genotypes.bed", "genotypes.bim", "genotypes.fam"] {
             fs::write(staging.join(name), name)?;
         }
-        Ok(())
+        let report = serde_json::json!({
+            "reference": {"assembly": "GRCh38"},
+            "standardize": lifted,
+            "build_detection": {"detected_build": found, "hg19_match_rate": null},
+        });
+        Ok(fs::write(staging.join("genotypes_report.json"), report.to_string())?)
+    }
+
+    fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+        fake_conversion_of("GRCh38", false, staging)
+    }
+
+    #[test]
+    fn a_conversion_that_should_have_lifted_and_did_not_is_neither_published_nor_reused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("sample.gnomon_cache");
+        let generation = cache_dir.join("g-0");
+        let error = publish_generation(&generation, "v1\n", |staging| fake_conversion_of("GRCh37", false, staging))
+            .expect_err("GRCh37 positions are not GRCh38 ones")
+            .to_string();
+        assert!(error.contains("is on GRCh37") && error.contains("--build GRCh37"), "{error}");
+        assert!(entry_names(&cache_dir).is_empty());
+
+        // One stored by an earlier version is replaced.
+        publish_generation(&generation, "v1\n", fake_conversion).expect("publish");
+        fake_conversion_of("GRCh37", false, &generation).expect("the earlier version's files");
+        assert!(!is_generation_valid(&generation, "v1\n"));
+        publish_generation(&generation, "v1\n", |staging| fake_conversion_of("GRCh37", true, staging)).expect("publish");
+        assert!(is_generation_valid(&generation, "v1\n"));
+        assert_eq!(entry_names(&cache_dir), ["g-0"]);
     }
 
     fn entry_names(dir: &Path) -> Vec<String> {
@@ -1471,10 +1518,8 @@ mod tests {
         assert_eq!(generation, generation_dir(&cache_dir, &missing, "v1\n"));
         for version in ["first", "second"] {
             publish_generation(&generation, "v1\n", |staging| {
-                for name in ["genotypes.bed", "genotypes.bim", "genotypes.fam"] {
-                    fs::write(staging.join(name), version)?;
-                }
-                Ok(())
+                fake_conversion(staging)?;
+                Ok(fs::write(staging.join("genotypes.bed"), version)?)
             })
             .expect("publish");
             assert!(!is_generation_valid(&generation, "v1\n"));
@@ -1618,6 +1663,46 @@ mod tests {
             cache_dir.join("genotypes.bed").is_file(),
             "a legacy file was removed"
         );
+    }
+
+    /// Every call of a consumer file is converted: homozygous reference, heterozygous and
+    /// homozygous for the other allele in turn, and one no-call.
+    #[test]
+    fn a_consumer_files_homozygous_reference_calls_are_converted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (reference, input) = (dir.path().join("ref.fa"), dir.path().join("genome.txt"));
+        fs::write(&reference, format!(">chr1\n{}\n", "ACGT".repeat(600))).expect("write");
+        let mut text = String::from("rsid\tchromosome\tposition\tallele1\tallele2\n");
+        let mut expected = Vec::new();
+        for (index, (base, other)) in
+            [("A", "G"), ("C", "T"), ("G", "A"), ("T", "C")].into_iter().cycle().take(1801).enumerate()
+        {
+            let position = index + 1;
+            // The .bim alleles, REF first, and the .bed code: 0 is two REF, 2 one, 3 none.
+            let (calls, alleles, code) = match index % 3 {
+                _ if index == 1800 => (["0", "0"], [base, "0"], 1),
+                0 => ([base, base], [base, "0"], 0),
+                1 => ([base, other], [base, other], 2),
+                _ => ([other, other], [base, other], 3),
+            };
+            text.push_str(&format!("rs{position}\t1\t{position}\t{}\t{}\n", calls[0], calls[1]));
+            expected.push((position.to_string(), alleles.map(String::from), code));
+        }
+        fs::write(&input, text).expect("write");
+
+        let prefix =
+            ensure_plink_format(&input, Some(&reference), Some("GRCh38"), None).expect("convert");
+        let bim = fs::read_to_string(prefix.with_extension("bim")).expect("read .bim");
+        let bed = fs::read(prefix.with_extension("bed")).expect("read .bed");
+        let converted: Vec<_> = bim
+            .lines()
+            .zip(&bed[3..])
+            .map(|(row, &code)| {
+                let fields: Vec<&str> = row.split_whitespace().collect();
+                (fields[3].to_string(), [fields[4], fields[5]].map(String::from), code & 3)
+            })
+            .collect();
+        assert_eq!(converted, expected);
     }
 
     #[test]

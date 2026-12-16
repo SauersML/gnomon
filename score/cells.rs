@@ -1370,6 +1370,7 @@ mod tests {
             possible_contexts: (0..3)
                 .map(|row| (BimRowIndex(row), "A".to_string(), "G".to_string()))
                 .collect(),
+            one_allele: 0,
             score_applications: vec![ScoreInfo {
                 effect_allele: "G".to_string(),
                 other_allele: "A".to_string(),

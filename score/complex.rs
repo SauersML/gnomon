@@ -29,6 +29,8 @@ pub(crate) struct SitePlan {
     variants: Vec<usize>,
     /// Whether each row's ALT is its allele 1: its REF is allele 2.
     alternate_is_allele1: Vec<bool>,
+    /// How many rows name both of their alleles. The ones after them hold one allele alone.
+    naming: usize,
     pub(crate) derived: Vec<DerivedRow>,
 }
 
@@ -132,6 +134,7 @@ impl SitePlan {
             variants: site.row_variants().to_vec(),
             // A row whose first written allele, allele 2, is its REF has allele 1 as its ALT.
             alternate_is_allele1: site.first_is_reference().to_vec(),
+            naming: contexts.len() - rule.one_allele,
             derived,
         })
     }
@@ -139,8 +142,10 @@ impl SitePlan {
     /// Makes the derived rows of `people` people from the packed calls of the site's rows, one after
     /// another in `out`, and adds whose calls disagree to `conflicts`. A variant's copies of its ALT
     /// are the one value its called rows agree on: its rows are measurements of one quantity, and a
-    /// missing call is no measurement. The site's REF copies are the ploidy, two on a `.bed`, less
-    /// every ALT's at the site; a variant's own REF copies are two less its ALT's.
+    /// missing call is no measurement. A row holding one allele alone, which may be a probe for
+    /// another allele than the variant's, is read where no other row has a call. The site's REF
+    /// copies are the ploidy, two on a `.bed`, less every ALT's at the site; a variant's own REF
+    /// copies are two less its ALT's.
     pub(crate) fn derive(&self, rows: &[&[u8]], people: usize, out: &mut [u8], conflicts: &mut Vec<Conflict>) {
         let words = people.div_ceil(WORD_CALLS);
         let variants = self.variants.iter().max().map_or(0, |last| last + 1);
@@ -150,13 +155,14 @@ impl SitePlan {
             let left = people - word * WORD_CALLS;
             let within = if left < WORD_CALLS { LOW_BITS & ((1 << (2 * left)) - 1) } else { LOW_BITS };
             measured.fill(Measured::default());
-            for ((row, &variant), &alternate_is_allele1) in
-                rows.iter().zip(&self.variants).zip(&self.alternate_is_allele1)
-            {
+            for (context, row) in rows.iter().enumerate() {
                 let calls = u64::from_le_bytes(row.as_chunks::<8>().0[word]);
-                let called = (!calls | (calls >> 1)) & within;
-                let calls = if alternate_is_allele1 { calls } else { exchanged(calls) };
-                let state = &mut measured[variant];
+                let state = &mut measured[self.variants[context]];
+                let mut called = (!calls | (calls >> 1)) & within;
+                if context >= self.naming {
+                    called &= !state.called;
+                }
+                let calls = if self.alternate_is_allele1[context] { calls } else { exchanged(calls) };
                 let differs = calls ^ state.calls;
                 state.disagree |= state.called & called & (differs | (differs >> 1));
                 state.calls |= calls & both(called & !state.called);
@@ -385,6 +391,7 @@ mod tests {
                 rules.push(GroupedComplexRule {
                     locus_chr_pos: ("22".to_string(), 1000 + rule_idx),
                     possible_contexts,
+                    one_allele: rng.below(num_contexts),
                     score_applications,
                     reference_declared: false,
                 });
@@ -395,6 +402,7 @@ mod tests {
                 possible_contexts: (0..6)
                     .map(|variant| (BimRowIndex(variant), "G".to_string(), "A".to_string()))
                     .collect(),
+                one_allele: 0,
                 score_applications: vec![
                     ScoreInfo {
                         effect_allele: "G".to_string(),
@@ -493,7 +501,10 @@ mod tests {
                     };
                     // A row whose REF is allele 2 has allele 1 as its ALT.
                     let copies = if site.first_is_reference()[context] { allele1 } else { 2 - allele1 };
-                    called[site.row_variants()[context]].push(copies);
+                    let called = &mut called[site.row_variants()[context]];
+                    if called.is_empty() || context < rows.len() - rule.one_allele {
+                        called.push(copies);
+                    }
                 }
                 // Each variant's copies: Some(Ok) when its calls agree, Some(Err) when they do not.
                 let copies: Vec<Option<Result<u32, ()>>> = called
@@ -625,6 +636,7 @@ mod tests {
                 .enumerate()
                 .map(|(row, (allele1, allele2, _))| (BimRowIndex(row as u64), allele1.to_string(), allele2.to_string()))
                 .collect(),
+            one_allele: 0,
             score_applications: applications
                 .iter()
                 .map(|&(effect, other, weight)| ScoreInfo {
