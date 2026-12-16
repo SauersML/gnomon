@@ -3,7 +3,8 @@
 //! Runs `score`, `project`, and `terms --sex` against one genotype input. Every
 //! phase calls its subcommand's own entry point on the original input, so each
 //! output is the file that subcommand writes, at the path it uses by default or
-//! under `--out PREFIX`. Nothing is converted first: an input a phase cannot read
+//! under `--out PREFIX`. Only a consumer DNA text file is converted first, once for
+//! all three, because `project` and `terms` read none. An input a phase cannot read
 //! fails that phase, as it fails the subcommand, while the other phases still run
 //! and write their outputs.
 //!
@@ -21,6 +22,10 @@ use gnomon::adapt_plink2::GenomeBuild;
 use gnomon::map::main::run_project_with_output;
 use gnomon::map::prefit;
 use gnomon::output::{prefixed_path, validate_out_prefix};
+use gnomon::score::genotype_convert::{
+    EnsurePlinkOptions, InputFormat, detect_input_format, ensure_plink_format_in,
+};
+use gnomon::score_main::score_cache_dir;
 
 /// Fully-expanded arguments for the `gnomon all` subcommand. Kept as a plain
 /// struct (rather than a `clap::Args`) so the CLI layer owns parsing and the
@@ -30,11 +35,11 @@ pub struct AllOptions {
     /// `SCORE_PATH` positional: path to one score file, a directory of score
     /// files, or a comma-separated `PGS...` identifier list.
     pub score: PathBuf,
-    /// `GENOTYPE_PATH` positional, given unchanged to every phase.
+    /// `GENOTYPE_PATH` positional.
     pub input_path: PathBuf,
-    /// Built-in HWE-PCA model name used for projection (e.g.
-    /// `hwe_1kg_hgdp_gsa_v3`). Without one, projection reads the
-    /// `<GENOTYPE>.hwe.json` beside the genotype data, as `gnomon project` does.
+    /// Built-in HWE-PCA model name (e.g. `hwe_1kg_hgdp_gsa_v3`) or `.json` path used
+    /// for projection. Without one, projection reads the `<GENOTYPE>.hwe.json`
+    /// beside the genotype data, as `gnomon project` does.
     pub model: Option<String>,
     /// Optional PLINK `--keep` sample list forwarded to score.
     pub keep: Option<PathBuf>,
@@ -104,6 +109,35 @@ pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
         validate_out_prefix(prefix)?;
     }
 
+    // What project and terms are given. For a consumer file that is its conversion,
+    // which the score phase then finds stored under the same key.
+    let mut read = opts.clone();
+    if opts.input_path.is_file()
+        && detect_input_format(&opts.input_path) == Some(InputFormat::Dtc)
+    {
+        let cache_root = opts
+            .out
+            .as_deref()
+            .and_then(|out| score_cache_dir(Some(out), &opts.score));
+        read.input_path = ensure_plink_format_in(
+            &opts.input_path,
+            opts.reference.as_deref(),
+            opts.build.as_deref(),
+            opts.panel.as_deref(),
+            EnsurePlinkOptions::default(),
+            cache_root.as_deref(),
+        )
+        .map_err(|err| err as Box<dyn std::error::Error>)?;
+        // A file whose build is not stated is converted to GRCh38.
+        read.build.get_or_insert_with(|| "38".to_string());
+        // Their results and the model keep the names they have for any other input.
+        let beside = opts.input_path.with_extension("");
+        let model = prefixed_path(&beside, "hwe.json");
+        read.model
+            .get_or_insert_with(|| model.to_string_lossy().into_owned());
+        read.out.get_or_insert(beside);
+    }
+
     // --- score: `gnomon score SCORE GENOTYPE [--out PREFIX]` ---
     let score_phase = || {
         run_phase("score", || {
@@ -128,22 +162,22 @@ pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
 
     // --- project: `gnomon project GENOTYPE`, which has no --out of its own ---
     let project_phase = || {
-        run_phase("project", || match opts.out.as_deref() {
+        run_phase("project", || match read.out.as_deref() {
             None => super::run_map_project(super::ProjectArgs {
-                genotype_path: opts.input_path.clone(),
-                build: opts.build.clone(),
-                model: opts.model.clone(),
-                output_manifest: opts.output_manifest.clone(),
+                genotype_path: read.input_path.clone(),
+                build: read.build.clone(),
+                model: read.model.clone(),
+                output_manifest: read.output_manifest.clone(),
             }),
             // Under a prefix the scores take the name score and terms give their
             // outputs.
             Some(prefix) => {
-                let genome_build = opts.build.as_deref().map(GenomeBuild::parse).transpose()?;
+                let genome_build = read.build.as_deref().map(GenomeBuild::parse).transpose()?;
                 run_project_with_output(
-                    &opts.input_path,
+                    &read.input_path,
                     genome_build,
-                    opts.model.as_deref(),
-                    opts.output_manifest.as_deref(),
+                    read.model.as_deref(),
+                    read.output_manifest.as_deref(),
                     &prefixed_path(prefix, "projection_scores.bin"),
                 )
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
@@ -155,10 +189,10 @@ pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
     let terms_phase = || {
         run_phase("terms", || {
             super::run_terms(super::TermsArgs {
-                genotype_path: opts.input_path.clone(),
-                build: opts.build.clone(),
+                genotype_path: read.input_path.clone(),
+                build: read.build.clone(),
                 sex: true,
-                out: opts.out.clone(),
+                out: read.out.clone(),
             })
         })
     };
@@ -236,6 +270,7 @@ fn phase_overlap(genotypes: &Path, model: Option<&str>) -> Result<usize, String>
         .map_err(|_| format!("{} is not a local PLINK fileset", genotypes.display()))?
         .len();
     let model_json = match model {
+        Some(path) if path.ends_with(".json") => PathBuf::from(path),
         Some(name) => {
             let info =
                 prefit::lookup_model(name).ok_or_else(|| format!("unknown model '{name}'"))?;

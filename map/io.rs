@@ -723,9 +723,17 @@ pub fn load_projection_model_from_path(
     Ok(model)
 }
 
+/// The model beside `dataset`.
 pub fn load_hwe_model(dataset: &GenotypeDataset) -> Result<HwePcaModel, DatasetOutputError> {
-    let model_path = dataset.output_path("hwe.json");
-    let model = load_projection_model_from_path(&model_path)?;
+    load_hwe_model_at(&dataset.output_path("hwe.json"), dataset)
+}
+
+/// The model at `model_path`, to project `dataset` with.
+pub fn load_hwe_model_at(
+    model_path: &Path,
+    dataset: &GenotypeDataset,
+) -> Result<HwePcaModel, DatasetOutputError> {
+    let model = load_projection_model_from_path(model_path)?;
 
     if let Some(keys) = model.variant_keys() {
         if keys.len() != model.n_variants() {
@@ -2463,6 +2471,8 @@ struct ModelKeySelector<'a> {
     /// orientation already holds: two dataset rows at one locus with the same
     /// allele pair reversed. The convention settles which row is the variant.
     contested: Vec<ContestedRecord>,
+    /// Records at a requested position that name one allele, with their rows.
+    one_allele: Vec<(usize, VariantKey)>,
 }
 
 /// True when the two alleles are one insertion or deletion: different lengths,
@@ -2472,6 +2482,11 @@ struct ModelKeySelector<'a> {
 fn is_indel_pair(alleles: &(String, String)) -> bool {
     let (a, b) = alleles;
     a.len() != b.len() && (a.starts_with(b.as_str()) || b.starts_with(a.as_str()))
+}
+
+/// Whether a `.bim` writes this for an allele that nobody in it carries.
+fn is_unnamed(allele: &str) -> bool {
+    matches!(allele, "0" | ".")
 }
 
 /// A dataset record matching a model variant that an earlier record of the
@@ -2533,6 +2548,7 @@ impl<'a> ModelKeySelector<'a> {
             swap_matches: 0,
             ambiguous: Vec::new(),
             contested: Vec::new(),
+            one_allele: Vec::new(),
         }
     }
 
@@ -2543,6 +2559,7 @@ impl<'a> ModelKeySelector<'a> {
             .get(&(key.chromosome.as_str(), key.position))
             .copied()
             .unwrap_or(usize::MAX);
+        let requested_position = slot != usize::MAX;
         let (mut exact, mut wildcard, mut swap) = (None, None, None);
         while slot != usize::MAX {
             let requested = self.unique_keys[slot];
@@ -2603,8 +2620,47 @@ impl<'a> ModelKeySelector<'a> {
                     kind,
                 });
             }
+        } else if requested_position
+            && let Some((a, b)) = &key.alleles
+            && is_unnamed(a) != is_unnamed(b)
+        {
+            self.one_allele.push((self.dataset_index, key));
         }
         self.dataset_index += 1;
+    }
+
+    /// Gives each record that names one allele to a SNP with that allele, unless a
+    /// record that names both alleles is that SNP. Everyone called there has two
+    /// copies of the allele, so the other one adds nothing. An indel's shorter allele
+    /// also begins its longer one, so there the name does not tell what people carry.
+    fn place_one_allele_records(&mut self) {
+        for (dataset_index, key) in std::mem::take(&mut self.one_allele) {
+            let Some((a, b)) = key.alleles.clone() else {
+                continue;
+            };
+            let mut slot = self.positions[&(key.chromosome.as_str(), key.position)];
+            while slot != usize::MAX {
+                if self.matched_indices[slot].is_none()
+                    && let Some((r, s)) = &self.unique_keys[slot].alleles
+                    && r.len() == 1
+                    && s.len() == 1
+                {
+                    let fits = |first: &str, second: &str| {
+                        (is_unnamed(first) || first == r) && (is_unnamed(second) || second == s)
+                    };
+                    let kind = if fits(&a, &b) {
+                        Some(MatchKind::Exact)
+                    } else {
+                        fits(&b, &a).then_some(MatchKind::Swap)
+                    };
+                    if let Some(kind) = kind {
+                        self.assign(slot, kind, key, dataset_index);
+                        break;
+                    }
+                }
+                slot = self.next_at_position[slot];
+            }
+        }
     }
 
     /// The allele-order convention the unambiguous matches show, if any.
@@ -2762,6 +2818,7 @@ impl<'a> ModelKeySelector<'a> {
     fn finish(mut self) -> VariantSelection {
         self.resolve_contested();
         self.resolve_ambiguous();
+        self.place_one_allele_records();
         let Self {
             unique_keys,
             matched_indices,
@@ -7140,6 +7197,48 @@ mod tests {
         let no_convention = select(50);
         assert_eq!(no_convention.indices[100], 100, "the first claim stands");
         assert_eq!(no_convention.match_kinds[100], MatchKind::Exact);
+    }
+
+    /// A .bim row that names one allele is a model's SNP with that allele, in either
+    /// place. It gives way to a row that names both, and is never an indel.
+    #[test]
+    fn a_row_that_names_one_allele_is_a_snp_that_has_it() {
+        use super::ModelKeySelector;
+        use crate::map::variant_filter::{MatchKind, VariantKey};
+
+        let key = |position, a, b| VariantKey::new_with_alleles("1", position, a, b);
+        let requested = [
+            key(100, "A", "G"),
+            key(200, "A", "G"),
+            key(300, "A", "G"),
+            key(400, "A", "G"),
+            key(500, "A", "G"),
+            key(600, "T", "TA"),
+        ];
+        let mut selector = ModelKeySelector::new(&requested);
+        for row in [
+            key(100, "A", "0"),
+            key(200, "G", "0"),
+            key(300, "0", "G"),
+            key(400, "C", "0"),
+            key(500, "A", "0"),
+            key(500, "G", "A"),
+            key(600, "T", "0"),
+        ] {
+            selector.observe(row);
+        }
+        let found = selector.finish();
+        assert_eq!(found.indices, [0, 1, 2, 5]);
+        assert_eq!(
+            found.match_kinds,
+            [
+                MatchKind::Exact,
+                MatchKind::Swap,
+                MatchKind::Exact,
+                MatchKind::Swap
+            ]
+        );
+        assert_eq!(found.missing, [requested[3].clone(), requested[5].clone()]);
     }
 
     /// Under a decisive reversed convention, a lone row matching an indel in
