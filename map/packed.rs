@@ -65,8 +65,10 @@ const CALLS_PER_WORD: usize = 32;
 const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
 
 /// Bound on the error of a single-precision product, relative to the norm of
-/// the operator, that callers may plan with.
-pub(crate) const SINGLE_PRODUCT_ERROR: f64 = 1.0e-6;
+/// the operator, that callers may plan with. Ordinary blocks stay near 2e-7. The
+/// worst is a constant column, whose running sums grow without cancelling: it
+/// was 3e-6 off on 2,107 samples by 2,125 independent variants.
+pub(crate) const SINGLE_PRODUCT_ERROR: f64 = 1.0e-5;
 
 /// The arithmetic of the running sums; see the module documentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

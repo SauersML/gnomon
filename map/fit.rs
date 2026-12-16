@@ -46,6 +46,11 @@ pub const EIGENVALUE_EPSILON: f64 = 1.0e-9;
 /// matched 1,024's throughput while cutting the decode-buffer working set.
 pub const DEFAULT_BLOCK_WIDTH: usize = 512;
 const DENSE_EIGEN_FALLBACK_THRESHOLD: usize = 64;
+
+/// Genotypes below which every pass stays in double precision: a pass over so few
+/// is short either way, and the answer can as well be exact to roundoff.
+const COARSE_MIN_CALLS: usize = 1 << 24;
+
 /// Samples above which the dense reference is never selected, whatever the work
 /// estimate says: past this its n³ eigendecomposition is minutes to hours and
 /// its n×n allocation is hundreds of megabytes duplicating data the streaming
@@ -2774,6 +2779,13 @@ where
         self.n_samples
     }
 
+    /// The error of a single-precision packed product, for a problem large
+    /// enough that such a product saves time worth having.
+    fn coarse_error(&self) -> Option<f64> {
+        let calls = self.n_samples().saturating_mul(self.observed_variants);
+        (calls >= COARSE_MIN_CALLS).then_some(SINGLE_PRODUCT_ERROR)
+    }
+
     /// Counts one more pass and tells the progress display.
     fn begin_pass(&self, passes: &AtomicUsize, max_passes: usize) {
         let pass = passes.fetch_add(1, AtomicOrdering::Relaxed) + 1;
@@ -3107,7 +3119,7 @@ where
     }
 
     fn coarse_error(&self) -> Option<f64> {
-        self.packed.then_some(SINGLE_PRODUCT_ERROR)
+        self.packed.then(|| self.inner.coarse_error()).flatten()
     }
 
     fn apply_block_coarse(
@@ -3332,7 +3344,7 @@ where
     }
 
     fn coarse_error(&self) -> Option<f64> {
-        Some(SINGLE_PRODUCT_ERROR)
+        self.inner.coarse_error()
     }
 
     fn apply_block_coarse(
@@ -5435,11 +5447,7 @@ mod tests {
                 match FaerLlt::new(system.as_ref(), Side::Lower) {
                     Ok(factor) => {
                         let weight_sq = factor.solve(rhs.as_ref())[(center, 0)];
-                        weight = if !weight_sq.is_finite() || weight_sq <= 0.0 {
-                            1.0
-                        } else {
-                            weight_sq.sqrt().max(MIN_LD_WEIGHT)
-                        };
+                        weight = ld_weight_from_solution(weight_sq);
                         break;
                     }
                     Err(_) => ridge *= 10.0,
@@ -6444,11 +6452,7 @@ mod tests {
                     let rhs = Mat::<f64>::from_fn(size, 1, |_, _| 1.0);
                     if let Ok(factor) = FaerLlt::new(system.as_ref(), Side::Lower) {
                         let weight_sq = factor.solve(rhs.as_ref())[(centre - range.start, 0)];
-                        expected = if !weight_sq.is_finite() || weight_sq <= 0.0 {
-                            1.0
-                        } else {
-                            weight_sq.sqrt().max(MIN_LD_WEIGHT)
-                        };
+                        expected = ld_weight_from_solution(weight_sq);
                         break;
                     }
                     ridge *= 10.0;
@@ -7301,11 +7305,12 @@ mod tests {
         let mut source = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
         let mut cached = CachedVariantBlockSource::new(&mut source, 1 << 30);
 
-        // A cache still being filled has no view to offer.
+        // A cache still being filled would have no view to offer.
         assert!(cached.hard_call_packed().is_some());
         let mut block = vec![0.0; N_SAMPLES * 4];
         assert_eq!(cached.next_block_into(4, &mut block).expect("block"), 4);
         assert!(cached.hard_call_packed().is_some());
+        cached.reset().expect("reset");
         assert_eq!(drain_source(&mut cached, 4), data);
     }
 
