@@ -130,6 +130,12 @@ pub(crate) fn pass(values: impl Iterator<Item = Dose> + Clone, ploidy: u8) -> bo
     2 * over > written_units.sum::<i128>().max(least)
 }
 
+/// Whether the probabilities `values` of a GP add up to less than 0.9, which their rounding does not
+/// explain.
+pub(crate) fn fall_short(values: &[Option<Dose>]) -> bool {
+    10 * values.iter().flatten().map(|value| value.units()).sum::<i128>() < 9 * COPY
+}
+
 /// What a field says of a person's copies of an ALT.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Given {
