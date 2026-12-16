@@ -1382,7 +1382,7 @@ mod tests {
                 samples.clear();
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt = ScoredAlt::new(draws.below(3), 3, 1);
+            let alt = ScoredAlt::new(draws.below(3), 3, (1, 1));
 
             let mut codes = Vec::new();
             let fast = vcf_gt_calls(&samples, alt, kept, &mut codes);
@@ -1443,7 +1443,7 @@ mod tests {
                 });
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt = ScoredAlt::new(draws.below(3), 3, 1);
+            let alt = ScoredAlt::new(draws.below(3), 3, (1, 1));
 
             let mut codes = Vec::new();
             let fast = vcf_gt_calls(&samples, alt, kept, &mut codes)
@@ -1495,7 +1495,7 @@ mod tests {
                 samples.push('\t');
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt = ScoredAlt::new(draws.below(alt_count), alt_count, [1, 23][draws.below(2)]);
+            let alt = ScoredAlt::new(draws.below(alt_count), alt_count, ([1, 23][draws.below(2)], 5_000_100));
             let ref_effect_error = || asks_for_ref(alt.index).then(|| String::from("REF-effect rule"));
 
             let mut fast_dosages = Doses::default();

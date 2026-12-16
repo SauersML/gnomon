@@ -202,15 +202,17 @@ copy of each. Two copies on Y or MT count as one. The sex in a `.fam` or `.psam`
 #### VCF and BCF dosages
 
 `DS` and `GP` values are read to nine decimal places. A REF effect allele has the copies
-that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by rounding
-alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong, and the
-person counts as missing there, as with `GP` values that add up to more than 1. Without a
-`GT` the limit is two copies. A `GT` of `.` beside a `DS` stands for two copies on
-chromosomes 1 to 22 and for one on X, Y and MT, where plink2 writes men's missing calls
-like that; write a woman's there as `./.`. A `DS` beside one allele runs from 0 to 1 and
-counts twice; one on X, Y or MT without a `GT` stops the run, since its scale is unknown. A person whose `GT` has more than two alleles
-counts as missing: a score is defined for one or two copies. A warning gives the number of
-such doses. When each ALT has a record of its own, a weight on an ALT reads that record
+that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by
+rounding alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong,
+and the person counts as missing there, as with `GP` values that add up to more than 1.
+Without a `GT` the limit is two copies. A `GT` of `.` beside a `DS` stands for two
+copies on chromosomes 1 to 22 and for one on X, Y and MT, where plink2 writes men's
+missing calls like that; write a woman's there as `./.`. A `DS` beside one allele runs
+from 0 to 1 and counts twice. One on X, Y or MT without a `GT` leaves the person
+missing, since its scale is unknown. The pseudoautosomal region at the start of X counts
+as chromosomes 1 to 22 do. A person whose `GT` has more than two alleles counts as
+missing: a score is defined for one or two copies. A warning gives the number of such
+doses. When each ALT has a record of its own, a weight on an ALT reads that record
 alone.
 
 Two values stop the run, because they say that the whole file counts in another way: a
