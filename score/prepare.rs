@@ -72,6 +72,8 @@ struct KeyedBimRecord {
     bim_row_index: BimRowIndex,
     allele1: Allele,
     allele2: Allele,
+    /// Whether the row holds one allele alone, and the other is [`UNSEEN`] or stands for it.
+    one_allele: bool,
     /// Whether allele 2 is the REF as the genotypes write it: a `.pvar` does, and the virtual
     /// `.bim` rows of a `.pgen` carry it there; a `.bim` writes no REF.
     reference_declared: bool,
@@ -671,7 +673,8 @@ impl JoinOutputs {
         // A (variant, score) pair is one matched variant of the score. It adds from its variant's
         // own row alone when one row measures the variant and the pair does not name the site's
         // REF. Otherwise it is resolved per person from the site's rows: several rows of a variant
-        // are measurements that must agree, and the site's REF dose is the ploidy less every
+        // are measurements that must agree, but for those holding one allele alone, which count
+        // where the others have no call, and the site's REF dose is the ploidy less every
         // ALT's copies. So is a variant whose genotypes are another's too, which the plan, holding
         // one row for them, would count as one missing call.
         scored.sort_by_key(|(allele, score)| (allele.variant(), score.score_column_index));
@@ -714,12 +717,15 @@ impl JoinOutputs {
         }
         let has_complex = !complex.is_empty();
         if has_complex {
+            let (naming, one_allele): (Vec<_>, Vec<_>) = bim_group.iter().partition(|bim| !bim.one_allele);
             self.final_complex_rules.push(GroupedComplexRule {
                 locus_chr_pos: (chromosome, key.1),
-                possible_contexts: bim_group
+                possible_contexts: naming
                     .iter()
+                    .chain(&one_allele)
                     .map(|bim| (bim.bim_row_index, bim.allele1.to_string(), bim.allele2.to_string()))
                     .collect(),
+                one_allele: one_allele.len(),
                 score_applications: complex,
                 reference_declared: reference_declared(bim_group),
             });
@@ -999,23 +1005,20 @@ fn name_unseen_alleles<'g>(
     bim_group: &'g [KeyedBimRecord],
     score_group: &[KeyedScoreRecord],
 ) -> Cow<'g, [KeyedBimRecord]> {
-    let unseen = |allele: &Allele| allele.as_str() == UNSEEN;
-    if !bim_group.iter().any(|row| unseen(&row.allele1) || unseen(&row.allele2)) {
+    if !bim_group.iter().any(|row| row.one_allele) {
         return Cow::Borrowed(bim_group);
     }
     let mut rows = Vec::with_capacity(bim_group.len());
     for row in bim_group {
-        let known = match (unseen(&row.allele1), unseen(&row.allele2)) {
-            (true, false) => &row.allele2,
-            (false, true) => &row.allele1,
-            _ => {
-                rows.push(row.clone());
-                continue;
-            }
-        };
+        if !row.one_allele {
+            rows.push(row.clone());
+            continue;
+        }
+        let first_is_unseen = row.allele1.as_str() == UNSEEN;
+        let known = if first_is_unseen { &row.allele2 } else { &row.allele1 };
         for allele in unseen_alleles(known.as_str(), score_group.iter().map(KeyedScoreRecord::alleles)) {
             let mut named = row.clone();
-            if unseen(&row.allele1) {
+            if first_is_unseen {
                 named.allele1 = Allele::new(allele);
             } else {
                 named.allele2 = Allele::new(allele);
