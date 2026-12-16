@@ -1872,10 +1872,8 @@ pub fn load_builtin_model(name: &str) -> Result<HwePcaModel, MapDriverError> {
 /// Resolve a built-in projection model by name and return the variant keys it
 /// was fit on, exactly as gnomon's own projection code resolves them.
 ///
-/// This is the canonical source of a projection model's marker set. Callers
-/// (e.g. the pgsEngine site-subset builder) previously read a hand-rolled JSON
-/// sidecar (`~/.gnomon/models/<model>.json`) that may not exist; routing through
-/// gnomon's real model loader removes that drift and the resulting FileNotFound.
+/// This is the canonical source of a projection model's marker set: a
+/// `~/.gnomon/models/<model>.json` sidecar may not exist.
 ///
 /// Returns an empty vector if the model carries no explicit variant keys
 /// (positional-only models). Use [`model_variant_keys_json`] for a stable,

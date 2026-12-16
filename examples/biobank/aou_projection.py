@@ -47,7 +47,7 @@ class PrefixReader:
 
 
 def extract_projection(stream, output):
-    """Select the leading PC member of pgsEngine's sorted feature archive.
+    """Select the leading PC member of a sorted feature archive.
 
     The source object generation fixes the archive. Deliberately stop at this
     member: reading the subsequent score bank adds no information to the PCs.

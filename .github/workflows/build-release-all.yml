@@ -9,7 +9,6 @@ on:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '**/*.rs'
-      - 'install.sh'
       - '.github/workflows/build-release-all.yml'
   workflow_dispatch:
 
@@ -22,8 +21,7 @@ concurrency:
   # One group per branch, and a build in progress is never cancelled: a
   # push to main must not kill the in-flight release build for the
   # previous commit, or a fast push cadence leaves no commit with a
-  # published release and install.sh keeps falling back to a much older
-  # binary. GitHub keeps only the newest pending run in a group, so main
+  # published release. GitHub keeps only the newest pending run in a group, so main
   # has at most one release build running and one waiting, and the one
   # waiting is always the newest commit. Grouping by SHA instead started
   # a separate 7-leg build for every push, and those piled up without
@@ -43,7 +41,7 @@ jobs:
       matrix:
         include:
           # MacOS ARM (Apple Silicon) - GH Actions uses M1
-          - os: macos-14
+          - os: macos-15
             target: aarch64-apple-darwin
             asset_suffix: macos-arm64
             cpu: apple-m1
@@ -117,14 +115,10 @@ jobs:
         if: matrix.use_zig == true
         shell: bash
         run: |
-          python3 -m pip install --user ziglang
+          # Pinned: zig 0.17's clang rejects the -mevex512 that 0.16 needs below.
+          python3 -m pip install --user ziglang==0.16.0
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          cargo +nightly install cargo-zigbuild --locked
-
-      - name: Enable vendored OpenSSL for old-glibc Linux builds
-        if: matrix.use_zig == true
-        shell: bash
-        run: cargo +nightly add openssl@0.10.79 --features vendored
+          cargo +nightly install cargo-zigbuild --version 0.23.4 --locked
 
       - name: Build and package binaries
         shell: bash
@@ -193,9 +187,8 @@ jobs:
             build_cmd+=(zigbuild)
           else
             build_cmd+=(build)
-            build_cmd+=(--locked)
           fi
-          build_cmd+=(--release --target "$TARGET" --bin gnomon)
+          build_cmd+=(--locked --release --target "$TARGET" --bin gnomon)
 
           echo "::group::Build release binaries"
           "${build_cmd[@]}"
@@ -278,4 +271,8 @@ jobs:
           tag_name: ${{ steps.tag.outputs.release_tag }}
           name: Release ${{ steps.tag.outputs.release_tag }}
           files: artifacts/**/*
+          # install.sh gives new users the latest release, which a prerelease never is.
+          # Once this commit has passed the test suite and the parity harness:
+          #   gh release edit main-<sha> --prerelease=false --latest
+          prerelease: true
           fail_on_unmatched_files: true

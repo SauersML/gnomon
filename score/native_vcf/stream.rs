@@ -1393,23 +1393,21 @@ mod tests {
     #[global_allocator]
     static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-    /// Scores `path` with the rules of `score_path` within a budget of `budget` bytes, read while
-    /// this process holds nothing it counts, and gives what the run added to the heap at most.
+    /// Scores `path` with the rules of the scores `names` within a budget of `budget` bytes, read
+    /// while this process holds nothing it counts, and gives what the run added to the heap at most.
     fn counted_run(
         path: &Path,
-        score_path: &Path,
+        names: &[String],
+        rules: &ScoreRules,
         budget: usize,
-        report: bool,
     ) -> (Result<NativeVcfScoreResult, BoxError>, usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let scored = load_score_rules(std::slice::from_ref(&score_path.to_path_buf()), None, report)
-            .and_then(|(names, rules)| Ok((names, rules, open_variant_source(path)?)));
-        let (names, rules, source) = match scored {
-            Ok(scored) => scored,
-            Err(err) => return (Err(err), 0),
+        let source = match open_variant_source(path) {
+            Ok(source) => source,
+            Err(err) => return (Err(err.into()), 0),
         };
         let base = std::sync::atomic::AtomicIsize::new(0);
-        let result = score_source(source, path, None, names, &rules, || {
+        let result = score_source(source, path, None, names.to_vec(), rules, || {
             let live = LIVE.load(Relaxed);
             base.store(live, Relaxed);
             PEAK.store(live, Relaxed);
@@ -1548,24 +1546,31 @@ mod tests {
             let score_path = case.join("score.gnomon.tsv");
             std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele{names}\n{rows}"))
                 .expect("write score");
+            let (names, rules) =
+                load_score_rules(std::slice::from_ref(&score_path), None, reported).expect("rules");
             for path in cohort_files(&case, &format!("{}{body}", header(samples))) {
-                let (unbounded, unbounded_added) = counted_run(&path, &score_path, usize::MAX / 2, reported);
+                let run = |budget: usize| counted_run(&path, &names, &rules, budget);
+                let (unbounded, unbounded_added) = run(usize::MAX / 2);
                 let unbounded = unbounded.unwrap_or_else(|err| panic!("{name} {path:?}: {err}"));
                 // Each C/A row's two weights, the one weight at each position without a record, and the
                 // G/A row's S1 weight, whose variant the A/G row there names first.
                 let expected_lines = reported.then_some(300 * 2 + 300 + 300);
                 assert_eq!(unbounded.report.as_ref().map(|report| report.lines.len()), expected_lines, "{name} {path:?}");
-                let (refused, added) = counted_run(&path, &score_path, 1 << 10, reported);
+                let (refused, added) = run(1 << 10);
                 let refused = refused.expect_err("a budget below the sums");
                 assert!(refused.to_string().starts_with("Scoring requires at least"), "{name} {path:?}: {refused}");
                 assert!(added < 1 << 10, "{name} {path:?}: {added} bytes allocated before refusing");
                 // The least budget that runs the cohort, between one that refuses and one that runs.
-                let (mut low, mut high) = (1usize << 10, 1usize << 40);
+                // The bracket is found by doubling, as a refusal costs far less than a run.
+                let (mut low, mut high) = (1usize << 10, 1usize << 11);
+                while run(high).0.is_err() {
+                    (low, high) = (high, 2 * high);
+                }
                 while high - low > 1 {
                     let mid = low + (high - low) / 2;
-                    if counted_run(&path, &score_path, mid, reported).0.is_ok() { high = mid } else { low = mid }
+                    if run(mid).0.is_ok() { high = mid } else { low = mid }
                 }
-                let (below, _) = counted_run(&path, &score_path, high - 1, reported);
+                let (below, _) = run(high - 1);
                 let below = below.expect_err("one byte below the least budget");
                 let message = below.to_string();
                 assert!(
@@ -1576,7 +1581,7 @@ mod tests {
                 );
                 let mut report = Vec::new();
                 for budget in [high, high + high / 2, 3 * high] {
-                    let (bounded, added) = counted_run(&path, &score_path, budget, reported);
+                    let (bounded, added) = run(budget);
                     let bounded = bounded.unwrap_or_else(|err| panic!("{name} {path:?} at {budget}: {err}"));
                     // The budget charges the workers' stacks too, which are not on the heap.
                     let heap = budget - stacks;

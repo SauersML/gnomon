@@ -1,512 +1,224 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+# Installs a published gnomon binary.
+#
+#   curl -fsSL https://raw.githubusercontent.com/SauersML/gnomon/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/SauersML/gnomon/main/install.sh | bash -s -- --release main-<sha>
+#
+# Nothing on the system changes until the archive has matched the SHA-256 that
+# GitHub publishes for it and the binary inside has run. The binary is then
+# renamed over the installed one, so an interrupted or failed run leaves the
+# previous installation working. Everything runs from main(), called on the last
+# line, so a truncated download of this script does nothing.
+set -euo pipefail
 
-# ==============================================================================
-#  gnomon Universal Installer
-# ==============================================================================
-#  Installs the latest release of gnomon for your platform.
-#  Repo: https://github.com/SauersML/gnomon
-# ==============================================================================
+REPO="SauersML/gnomon"
+API="https://api.github.com/repos/${REPO}/releases"
 
-# --- Colors & Styles ---
-BOLD="\033[1m"
-GREEN="\033[1;32m"
-CYAN="\033[1;36m"
-YELLOW="\033[1;33m"
-RED="\033[1;31m"
-RESET="\033[0m"
+usage() {
+    cat <<'EOF'
+Usage: install.sh [--release TAG] [--dir DIR] [--binary NAME] [--no-modify-path]
 
-# --- Icons ---
-ICON_CHECK="${GREEN}✔${RESET}"
-ICON_CROSS="${RED}✘${RESET}"
-ICON_INFO="${CYAN}ℹ${RESET}"
-ICON_PKG="${YELLOW}📦${RESET}"
-ICON_ROCK="${GREEN}🚀${RESET}"
+  --release TAG       Install exactly this release, for example main-<40-digit commit>.
+                      Default: the latest release that passed the full checks.
+  --dir DIR           Install into DIR. Default: ~/.local/bin (~/bin on Windows).
+  --binary NAME       Install under another published name: gnomon (default), gnomon-score,
+                      gnomon-map, gnomon-terms or gnomon-calibrate.
+  --no-modify-path    Never edit a shell startup file; print the line to add instead.
+  -h, --help          Show this help.
 
-# --- Configuration ---
-REPO_OWNER="SauersML"
-REPO_NAME="gnomon"
-BINARY_NAME="gnomon"
-# Default to user-local install (no sudo required, works everywhere)
-INSTALL_DIR="$HOME/.local/bin"
+Environment:
+  GNOMON_INSTALL_MAIN_SHA    Same as --release main-<value>.
+  GITHUB_TOKEN or GH_TOKEN   Used for the GitHub API request, which is rate limited without one.
 
-log_info() { echo -e "${ICON_INFO}  $1"; }
-log_success() { echo -e "${ICON_CHECK}  $1"; }
-log_error() { echo -e "${ICON_CROSS}  ${RED}$1${RESET}"; }
-log_header() { echo -e "\n${BOLD}${CYAN}=== $1 ===${RESET}\n"; }
-
-ORIGINAL_ARGS=("$@")
-
-print_usage() {
-    cat <<EOF
-Usage: ./install.sh [--binary BINARY]
-
-BINARY can be one of:
-  gnomon
-  gnomon-map
-  gnomon-score
-  gnomon-terms
-  gnomon-calibrate
-
-Short names are also accepted:
-  map, score, terms, calibrate
-
-If no --binary option is provided, installs gnomon.
+Exit status: 0 installed; 1 nothing was installed or changed; 2 bad usage.
 EOF
 }
 
-normalize_binary_name() {
-    case "$1" in
-        ""|gnomon) echo "gnomon" ;;
-        map|gnomon-map) echo "gnomon-map" ;;
-        score|gnomon-score) echo "gnomon-score" ;;
-        terms|gnomon-terms) echo "gnomon-terms" ;;
-        calibrate|gnomon-calibrate) echo "gnomon-calibrate" ;;
-        *) return 1 ;;
+say() { printf '%s\n' "$*" >&2; }
+die() { printf 'install.sh: %s\n' "$*" >&2; exit 1; }
+bad_usage() { printf 'install.sh: %s\n\n' "$*" >&2; usage >&2; exit 2; }
+
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is required but was not found."; }
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum < "$1" | cut -d ' ' -f 1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 < "$1" | cut -d ' ' -f 1
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 -r < "$1" | cut -d ' ' -f 1
+    else
+        die "no SHA-256 tool found (sha256sum, shasum or openssl), so the download cannot be verified."
+    fi
+}
+
+# The token goes through a pipe, not an argument that other users could list.
+api_get() {
+    local token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
+    { [ -z "$token" ] || printf 'header = "Authorization: Bearer %s"\n' "$token"; } |
+        curl --config - -fsSL --proto '=https' --retry 5 --retry-delay 2 \
+            --connect-timeout 10 --max-time 60 -H 'Accept: application/vnd.github+json' "$1"
+}
+
+# Reads a release's JSON and prints "tag asset sha256 url" for the first of the
+# wanted assets, in the order given, that it has.
+select_asset() {
+    tr -d '\r' | tr ',' '\n' | awk -F '"' -v wanted="$*" '
+        BEGIN { count = split(wanted, names, " "); best = count + 1 }
+        $2 == "tag_name" { tag = $4 }
+        $2 == "name" { name = $4 }
+        $2 == "digest" { digest = $4 }
+        $2 == "browser_download_url" {
+            for (i = 1; i < best; i++) if (name == names[i]) { best = i; found = tag " " name " " (digest == "" ? "none" : digest) " " $4 }
+            digest = ""
+        }
+        END { if (best <= count) print found }'
+}
+
+# Release assets for this machine, best first.
+platform_assets() {
+    local name="$1" os arch flags flag
+    os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+    arch="$(uname -m | tr '[:upper:]' '[:lower:]')"
+    case "$os" in
+        mingw*|msys*|cygwin*)
+            # Git Bash often runs emulated on ARM and then reports x86_64.
+            case "${PROCESSOR_ARCHITECTURE:-} ${PROCESSOR_ARCHITEW6432:-} $os" in
+                *ARM64*|*arm64*) arch=arm64 ;;
+            esac
+            os=windows ;;
+    esac
+    case "$os/$arch" in
+        linux/x86_64)
+            flags=" $(grep -m 1 '^flags' /proc/cpuinfo 2>/dev/null || true) "
+            flags="${flags/ abm / lzcnt }"
+            for flag in avx avx2 fma bmi1 bmi2 movbe xsave lzcnt; do
+                case "$flags" in *" $flag "*) ;; *) flags="" ;; esac
+            done
+            [ -z "$flags" ] || echo "${name}-linux-x64-v3.tar.gz"
+            echo "${name}-linux-x64.tar.gz" ;;
+        linux/aarch64|linux/arm64) echo "${name}-linux-arm64.tar.gz" ;;
+        darwin/x86_64) echo "${name}-macos-intel.tar.gz" ;;
+        darwin/arm64) echo "${name}-macos-arm64.tar.gz" ;;
+        windows/x86_64) echo "${name}-windows-x64.zip" ;;
+        windows/arm64|windows/aarch64) echo "${name}-windows-arm64.zip" ;;
+        *) die "no binary is published for ${os}/${arch}. Build from source: https://github.com/${REPO}#build-from-source" ;;
     esac
 }
 
-REQUESTED_BINARY="gnomon"
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --binary)
-            if [ $# -lt 2 ]; then
-                log_error "--binary requires a value."
-                print_usage
-                exit 1
-            fi
-            REQUESTED_BINARY="$2"
-            shift 2
-            ;;
-        -h|--help)
-            print_usage
-            exit 0
-            ;;
-        *)
-            log_error "Unknown argument: $1"
-            print_usage
-            exit 1
-            ;;
+# Adds the install directory to PATH in the login shell's startup file, or prints
+# the line to add.
+offer_path() {
+    local dir="$1" modify="$2" rc="" line
+    case ":$PATH:" in *":$dir:"*) return 0 ;; esac
+    line="export PATH=\"$dir:\$PATH\""
+    case "$(basename "${SHELL:-}")" in
+        zsh) rc="${ZDOTDIR:-$HOME}/.zshrc" ;;
+        bash) rc="$HOME/.bashrc" ;;
     esac
-done
-
-if ! BINARY_NAME="$(normalize_binary_name "$REQUESTED_BINARY")"; then
-    log_error "Unsupported binary selection: ${REQUESTED_BINARY}"
-    print_usage
-    exit 1
-fi
-
-# --- 0. Bootstrap Latest Installer Script ---
-# Raw GitHub content for branch refs can be stale due to caches.
-# To avoid running an outdated installer body, resolve main -> commit SHA
-# and execute install.sh at that immutable commit exactly once.
-bootstrap_latest_installer() {
-    if [ -n "${GNOMON_INSTALL_BOOTSTRAPPED:-}" ]; then
-        return 0
-    fi
-
-    local api_url="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/commits/main"
-    local script_sha_url=""
-    local sha=""
-    local response=""
-    local tmp_script=""
-    # A user-supplied GNOMON_INSTALL_MAIN_SHA is an explicit, strict pin: run the
-    # installer body from exactly that commit and target exactly its release.
-    # Without one, resolve main HEAD but let the body fall back to the latest
-    # available binary release (HEAD's release may not be published yet).
-    local pinned_sha="${GNOMON_INSTALL_MAIN_SHA:-}"
-
-    local curl_args=(-fsSL --retry 5 --retry-delay 2 --retry-connrefused --connect-timeout 5 --max-time 20)
-    if [ -n "$GITHUB_TOKEN" ]; then
-        curl_args+=(-H "Authorization: token $GITHUB_TOKEN")
-    elif [ -n "$GH_TOKEN" ]; then
-        curl_args+=(-H "Authorization: token $GH_TOKEN")
-    fi
-
-    if [ -n "$pinned_sha" ]; then
-        sha="$pinned_sha"
+    if [ "$modify" = yes ] && [ -n "$rc" ]; then
+        if ! grep -Fqs "$line" "$rc"; then
+            printf '\n# gnomon\n%s\n' "$line" >> "$rc" || { say "Could not edit $rc. Add this line yourself: $line"; return 0; }
+        fi
+        say "$dir is on PATH through $rc. Open a new terminal, or run: source $rc"
     else
-        response="$(curl "${curl_args[@]}" "$api_url" 2>/dev/null || true)"
-        sha="$(echo "$response" | sed -n 's/^[[:space:]]*"sha":[[:space:]]*"\([0-9a-f]\{40\}\)".*/\1/p' | head -n 1)"
+        say "$dir is not on PATH. Add this line to your shell startup file: $line"
     fi
-
-    if [ -z "$sha" ]; then
-        log_info "Could not resolve latest main commit SHA; continuing with current installer body."
-        return 0
-    fi
-
-    script_sha_url="https://raw.githubusercontent.com/${REPO_OWNER}/${REPO_NAME}/${sha}/install.sh"
-    tmp_script="$(mktemp)"
-    if ! curl "${curl_args[@]}" "$script_sha_url" -o "$tmp_script" 2>/dev/null; then
-        rm -f "$tmp_script"
-        log_info "Could not fetch installer at commit ${sha}; continuing with current installer body."
-        return 0
-    fi
-
-    if ! head -n 1 "$tmp_script" | grep -q '^#!/'; then
-        rm -f "$tmp_script"
-        log_info "Fetched installer looked invalid; continuing with current installer body."
-        return 0
-    fi
-
-    log_info "Refreshing installer from main commit ${sha}."
-    if [ -n "$pinned_sha" ]; then
-        GNOMON_INSTALL_BOOTSTRAPPED=1 GNOMON_INSTALL_MAIN_SHA="$sha" bash "$tmp_script" "$@"
-    else
-        GNOMON_INSTALL_BOOTSTRAPPED=1 GNOMON_INSTALL_BOOTSTRAP_SHA="$sha" bash "$tmp_script" "$@"
-    fi
-    local rc=$?
-    rm -f "$tmp_script"
-    exit $rc
 }
 
-bootstrap_latest_installer "${ORIGINAL_ARGS[@]}"
-
-# --- 1. Detect Platform ---
-log_header "Detecting Platform"
-
-OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
-ARCH="$(uname -m | tr '[:upper:]' '[:lower:]')"
-
-if [[ "$OS" == mingw* ]] || [[ "$OS" == msys* ]] || [[ "$OS" == cygwin* ]]; then
-    log_info "Raw Git Bash detection (uname): $OS / $ARCH"
-    log_info "Windows Env: PROCESSOR_ARCHITECTURE='$PROCESSOR_ARCHITECTURE', PROCESSOR_ARCHITEW6432='$PROCESSOR_ARCHITEW6432'"
-fi
-
-TARGET_ASSET=""
-ASSET_CANDIDATES=()
-
-linux_x64_v3_supported() {
-    if [ ! -r /proc/cpuinfo ]; then
-        return 1
-    fi
-
-    local flags
-    flags="$(grep -m 1 '^flags[[:space:]]*:' /proc/cpuinfo 2>/dev/null || true)"
-    [ -n "$flags" ] || return 1
-
-    for required in avx avx2 fma bmi1 bmi2 movbe xsave; do
-        case " $flags " in
-            *" ${required} "*) ;;
-            *) return 1 ;;
+main() {
+    local release="" dir="" name=gnomon modify_path=yes
+    [ -z "${GNOMON_INSTALL_MAIN_SHA:-}" ] || release="main-${GNOMON_INSTALL_MAIN_SHA}"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --release|--dir|--binary)
+                [ $# -ge 2 ] && [ -n "$2" ] || bad_usage "$1 needs a value."
+                case "$1" in --release) release="$2" ;; --dir) dir="$2" ;; --binary) name="gnomon-${2#gnomon-}" ;; esac
+                shift 2 ;;
+            --no-modify-path) modify_path=no; shift ;;
+            -h|--help) usage; exit 0 ;;
+            *) bad_usage "unknown argument '$1'." ;;
         esac
     done
-
-    case " $flags " in
-        *" lzcnt "*|*" abm "*) return 0 ;;
-        *) return 1 ;;
+    case "$name" in
+        gnomon|gnomon-score|gnomon-map|gnomon-terms|gnomon-calibrate) ;;
+        gnomon-gnomon) name=gnomon ;;
+        *) bad_usage "no binary named '${name#gnomon-}' is published." ;;
     esac
-}
+    case "$release" in *[!A-Za-z0-9._-]*) bad_usage "'$release' is not a release tag." ;; esac
 
-case "$OS" in
-    linux)
-        case "$ARCH" in
-            x86_64)
-                if linux_x64_v3_supported; then
-                    ASSET_CANDIDATES=(
-                        "${BINARY_NAME}-linux-x64-v3.tar.gz"
-                        "${BINARY_NAME}-linux-x64.tar.gz"
-                    )
-                else
-                    ASSET_CANDIDATES=("${BINARY_NAME}-linux-x64.tar.gz")
-                fi
-                ;;
-            aarch64) ASSET_CANDIDATES=("${BINARY_NAME}-linux-arm64.tar.gz") ;;
-            *)
-                log_error "Unsupported Linux architecture: $ARCH"
-                exit 1
-                ;;
-        esac
-        ;;
-    darwin)
-        case "$ARCH" in
-            x86_64) ASSET_CANDIDATES=("${BINARY_NAME}-macos-intel.tar.gz") ;;
-            arm64)  ASSET_CANDIDATES=("${BINARY_NAME}-macos-arm64.tar.gz") ;;
-            *)
-                log_error "Unsupported macOS architecture: $ARCH"
-                exit 1
-                ;;
-        esac
-        ;;
-    mingw*|msys*|cygwin*)
-        RAW_OS="$OS"
-        OS="windows"
-        INSTALL_DIR="$HOME/bin"
-        
-        # Check for Windows ARM64 environment variables (Git Bash often runs as x64 emulated)
-        # Fallback: check if uname string contains "arm64" (e.g. mingw64_nt-10.0-26200-arm64)
-        if [[ "$PROCESSOR_ARCHITECTURE" == "ARM64" ]] || \
-           [[ "$PROCESSOR_ARCHITEW6432" == "ARM64" ]] || \
-           [[ "$RAW_OS" == *"arm64"* ]]; then
-            ARCH="aarch64"
-            log_info "Detected Windows ARM64 environment."
-        fi
+    need curl; need awk; need tr; need mktemp
+    local assets wanted=()
+    assets="$(platform_assets "$name")"
+    while IFS= read -r asset; do wanted+=("$asset"); done <<< "$assets"
+    case "$assets" in *.zip) need unzip ;; *) need tar ;; esac
 
-        case "$ARCH" in
-            x86_64) ASSET_CANDIDATES=("${BINARY_NAME}-windows-x64.zip") ;;
-            aarch64|arm64) ASSET_CANDIDATES=("${BINARY_NAME}-windows-arm64.zip") ;;
-            *)
-                log_error "Unsupported Windows architecture: $ARCH"
-                exit 1
-                ;;
-        esac
-        ;;
-    *)
-        log_error "Unsupported OS: $OS"
-        exit 1
-        ;;
-esac
+    # The list of releases, and the tag of main's newest commit, also give prereleases:
+    # builds that have not passed the full checks. "latest" never does.
+    local url="${API}/latest" json picked
+    [ -z "$release" ] || url="${API}/tags/${release}"
+    json="$(api_get "$url")" ||
+        die "could not read ${url}. ${release:+Check that the release exists. }If this is GitHub's rate limit, set GITHUB_TOKEN and retry."
+    picked="$(select_asset "${wanted[@]}" <<< "$json")"
+    [ -n "$picked" ] ||
+        die "found no ${wanted[*]} in ${release:-the latest release}. See https://github.com/${REPO}/releases"
+    local tag asset digest download
+    read -r tag asset digest download <<< "$picked"
+    case "$digest" in
+        sha256:????????????????????????????????????????????????????????????????) ;;
+        *) die "GitHub publishes no SHA-256 for ${asset} in ${tag}, so it cannot be verified. Choose a newer --release." ;;
+    esac
+    case "$download" in
+        "https://github.com/${REPO}/releases/download/${tag}/"*) ;;
+        *) die "unexpected download location for ${asset}: ${download}" ;;
+    esac
 
-TARGET_ASSET="${ASSET_CANDIDATES[0]}"
+    WORK="$(mktemp -d)"
+    STAGED=""
+    trap 'rm -rf "$WORK"; [ -z "$STAGED" ] || rm -f "$STAGED"' EXIT
+    say "Downloading ${asset} from release ${tag}"
+    curl -fsSL --proto '=https' --retry 5 --retry-delay 3 --connect-timeout 10 --max-time 900 \
+        -o "${WORK}/archive" "$download" || die "the download failed; nothing was installed."
+    local actual
+    actual="$(sha256_of "${WORK}/archive")"
+    [ "$actual" = "${digest#sha256:}" ] ||
+        die "SHA-256 mismatch for ${asset}: expected ${digest#sha256:}, got ${actual}. Nothing was installed; retry, and report it if it repeats."
+    say "SHA-256 verified: ${actual}"
 
-log_success "Detected: ${BOLD}${OS}/${ARCH}${RESET}"
-log_info "Selected binary: ${BOLD}${BINARY_NAME}${RESET}"
-if [ "${#ASSET_CANDIDATES[@]}" -gt 1 ]; then
-    log_info "Compatible release assets: ${BOLD}${ASSET_CANDIDATES[*]}${RESET}"
-else
-    log_info "Target release asset: ${BOLD}${TARGET_ASSET}${RESET}"
-fi
+    # Only the one expected file is extracted.
+    local member exe=""
+    case "$asset" in
+        *.zip) exe=.exe; member="${asset%.zip}.exe"
+            unzip -q "${WORK}/archive" "$member" -d "$WORK" || die "${asset} does not contain ${member}." ;;
+        *) member="${asset%.tar.gz}"
+            tar -xzf "${WORK}/archive" -C "$WORK" "$member" || die "${asset} does not contain ${member}." ;;
+    esac
+    chmod +x "${WORK}/${member}"
+    local complaint
+    complaint="$("${WORK}/${member}" --help 2>&1 >/dev/null)" ||
+        die "the ${tag} binary does not run on this machine; nothing was installed. ${complaint}"
 
-# --- 2. Find Latest Published Binary Release ---
-log_header "Checking Published Binary Releases"
-
-# When a caller explicitly supplies GNOMON_INSTALL_MAIN_SHA, install exactly
-# that commit-addressed release and refuse to substitute another (silently
-# swapping in a different main-* release reintroduces fixed bugs). A
-# bootstrap-resolved SHA (GNOMON_INSTALL_BOOTSTRAP_SHA) merely points at main
-# HEAD, whose binary release may not be published yet, so it is allowed to fall
-# back to the latest available binary release.
-PINNED_SHA="${GNOMON_INSTALL_MAIN_SHA:-}"
-TARGET_SHA="${PINNED_SHA:-${GNOMON_INSTALL_BOOTSTRAP_SHA:-}}"
-if [ -n "$TARGET_SHA" ]; then
-    RELEASE_TAG="main-${TARGET_SHA}"
-    RELEASE_API_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/tags/${RELEASE_TAG}?_=$(date +%s)"
-else
-    RELEASE_TAG=""
-    RELEASE_API_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest?_=$(date +%s)"
-fi
-RELEASES_API_URL="https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases?per_page=100&_=$(date +%s)"
-
-CURL_ARGS=(-sL --retry 5 --retry-delay 2 --retry-connrefused --connect-timeout 5 --max-time 20 -H "Cache-Control: no-cache" -H "Pragma: no-cache")
-if [ -n "$GITHUB_TOKEN" ]; then
-    log_info "Using GITHUB_TOKEN for authenticated API request."
-    CURL_ARGS+=(-H "Authorization: token $GITHUB_TOKEN")
-elif [ -n "$GH_TOKEN" ]; then
-    log_info "Using GH_TOKEN for authenticated API request."
-    CURL_ARGS+=(-H "Authorization: token $GH_TOKEN")
-fi
-
-DOWNLOAD_URL=""
-RELEASE_RESPONSE=""
-
-select_download_url() {
-    DOWNLOAD_URL=""
-    for candidate in "${ASSET_CANDIDATES[@]}"; do
-        log_info "Looking for release asset ${BOLD}${candidate}${RESET}."
-        DOWNLOAD_URL="$(echo "$RELEASE_RESPONSE" | \
-            grep -F "browser_download_url" | \
-            grep -F "$candidate" | \
-            cut -d '"' -f 4 | \
-            head -n 1)"
-        if [ -n "$DOWNLOAD_URL" ]; then
-            TARGET_ASSET="$candidate"
-            return 0
-        fi
-    done
-    return 1
-}
-
-resolve_release_response() {
-    if [ -n "$RELEASE_TAG" ]; then
-        log_info "Resolving release ${BOLD}${RELEASE_TAG}${RESET}."
-    else
-        log_info "Resolving latest published release."
+    if [ -z "$dir" ]; then
+        dir="$HOME/.local/bin"
+        [ -z "$exe" ] || dir="$HOME/bin"
     fi
+    mkdir -p "$dir" || die "could not create ${dir}; choose another with --dir."
+    dir="$(cd "$dir" && pwd)"
+    local target="${dir}/${name}${exe}"
+    # Staged beside the target, so the final step is one rename.
+    STAGED="${dir}/.${name}.install.$$"
+    cp "${WORK}/${member}" "$STAGED" || die "could not write to ${dir}; choose another with --dir."
+    chmod 755 "$STAGED"
+    mv -f "$STAGED" "$target" || die "could not replace ${target}; is it running?"
+    STAGED=""
+    say "Installed ${target} (${tag})"
 
-    RELEASE_RESPONSE="$(curl "${CURL_ARGS[@]}" "${RELEASE_API_URL}" || true)"
-    if [ -z "$RELEASE_TAG" ]; then
-        RELEASE_TAG="$(echo "$RELEASE_RESPONSE" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    offer_path "$dir" "$modify_path"
+    local found
+    found="$(command -v "$name" || true)"
+    if [ -n "$found" ] && ! [ "$found" -ef "$target" ] && ! [ "${found}${exe}" -ef "$target" ]; then
+        say "Warning: '${name}' currently runs ${found}, not the new ${target}. Remove it, or put ${dir} first in PATH."
     fi
 }
 
-resolve_release_response
-select_download_url || true
-
-if [ -z "$DOWNLOAD_URL" ] && [ -n "$PINNED_SHA" ]; then
-    log_error "Release ${RELEASE_TAG} did not provide a compatible asset."
-    log_error "Expected one of: ${ASSET_CANDIDATES[*]}"
-    log_error "Refusing to install a different release for explicit GNOMON_INSTALL_MAIN_SHA."
-    exit 1
-fi
-
-if [ -z "$DOWNLOAD_URL" ]; then
-    # The resolved release (main HEAD, or "latest") has no compatible asset --
-    # e.g. its binary build has not published yet, or it is not a binary
-    # release. Fall back to the newest published release that does carry a
-    # compatible asset. Only reached when the SHA was not an explicit user pin.
-    log_info "Resolved release has no compatible asset; scanning recent published binary releases."
-    RELEASE_RESPONSE="$(curl "${CURL_ARGS[@]}" "${RELEASES_API_URL}" || true)"
-    if select_download_url; then
-        RELEASE_TAG="$(echo "$DOWNLOAD_URL" | sed -n 's#.*/download/\([^/]*\)/.*#\1#p' | head -n 1)"
-    fi
-fi
-
-if [ -z "$RELEASE_TAG" ]; then
-    RELEASE_TAG="$(echo "$RELEASE_RESPONSE" | sed -n 's/^[[:space:]]*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-fi
-
-if [ -z "$DOWNLOAD_URL" ]; then
-    log_error "Could not find a compatible binary asset in the selected release."
-    log_error "Expected one of: ${ASSET_CANDIDATES[*]}"
-    log_error "GitHub API Response Preview:"
-    echo "$RELEASE_RESPONSE" | head -n 20
-    log_error "..."
-    if [ -n "$RELEASE_TAG" ]; then
-        log_error "Please check https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/tag/${RELEASE_TAG} manually."
-    else
-        log_error "Please check https://github.com/${REPO_OWNER}/${REPO_NAME}/releases manually."
-    fi
-    exit 1
-fi
-
-log_success "Using published binary release."
-if [ -n "$RELEASE_TAG" ]; then
-    log_info "Selected release tag: ${BOLD}${RELEASE_TAG}${RESET}"
-fi
-log_info "Selected release asset: ${BOLD}${TARGET_ASSET}${RESET}"
-log_info "Download URL: ${DOWNLOAD_URL}"
-
-# --- 3. Download & Install ---
-log_header "Installing ${BINARY_NAME}"
-
-TEMP_DIR=$(mktemp -d)
-trap 'rm -rf "$TEMP_DIR"' EXIT
-
-ARCHIVE_PATH="${TEMP_DIR}/${TARGET_ASSET}"
-
-log_info "${ICON_PKG} Downloading..."
-curl -L --progress-bar --retry 5 --retry-delay 3 --retry-connrefused --connect-timeout 10 --max-time 300 -o "$ARCHIVE_PATH" "$DOWNLOAD_URL"
-
-log_info "Extracting..."
-if [[ "$TARGET_ASSET" == *.zip ]]; then
-    unzip -q "$ARCHIVE_PATH" -d "$TEMP_DIR"
-else
-    tar -xzf "$ARCHIVE_PATH" -C "$TEMP_DIR"
-fi
-
-# Determine binary location after extraction.
-# The binary inside the tarball is named identically to the asset (minus extensions)
-# e.g. gnomon-map-macos-arm64.tar.gz -> gnomon-map-macos-arm64
-if [[ "$TARGET_ASSET" == *.zip ]]; then
-    INTERNAL_BIN_NAME="${TARGET_ASSET%.zip}.exe"
-    DEST_BINARY_NAME="${BINARY_NAME}.exe"
-else
-    INTERNAL_BIN_NAME="${TARGET_ASSET%.tar.gz}"
-    DEST_BINARY_NAME="${BINARY_NAME}"
-fi
-
-# Search for this specific file
-SOURCE_BIN=$(find "$TEMP_DIR" -type f -name "${INTERNAL_BIN_NAME}" | head -n 1)
-
-# Fallback: if not found, look for any executable file that is not the archive itself
-# For Windows, look for .exe
-if [ -z "$SOURCE_BIN" ] || [ ! -f "$SOURCE_BIN" ]; then
-    log_info "Exact match not found. Searching for executable..."
-    if [[ "$OS" == "windows" ]]; then
-         SOURCE_BIN=$(find "$TEMP_DIR" -type f -name "*.exe" | head -n 1)
-    else
-         SOURCE_BIN=$(find "$TEMP_DIR" -type f -perm +111 ! -name "*.*" | head -n 1)
-    fi
-fi
-
-if [ -z "$SOURCE_BIN" ] || [ ! -f "$SOURCE_BIN" ]; then
-    log_error "Binary not found in extracted archive."
-    log_error "Contents of extraction: $(ls -R "$TEMP_DIR")"
-    exit 1
-fi
-
-log_info "Installing to ${INSTALL_DIR}..."
-
-# Create install dir if it doesn't exist
-if [ ! -d "$INSTALL_DIR" ]; then
-    log_info "Creating directory ${INSTALL_DIR}..."
-    mkdir -p "$INSTALL_DIR" || {
-         log_error "Failed to create ${INSTALL_DIR}."
-         exit 1
-    }
-fi
-
-mv "$SOURCE_BIN" "${INSTALL_DIR}/${DEST_BINARY_NAME}"
-chmod +x "${INSTALL_DIR}/${DEST_BINARY_NAME}"
-
-# --- 4. Verify ---
-log_header "Verification"
-
-INSTALLED_BIN="${INSTALL_DIR}/${DEST_BINARY_NAME}"
-
-# Test the binary directly from install path
-if [ -x "$INSTALLED_BIN" ] && "$INSTALLED_BIN" --help >/dev/null 2>&1; then
-    log_success "Successfully installed ${BINARY_NAME}!"
-
-    # If another binary with the same name earlier in PATH shadows this install, update it too when writable.
-    PATH_BIN="$(command -v "$BINARY_NAME" 2>/dev/null || true)"
-    if [ -n "$PATH_BIN" ] && [ "$PATH_BIN" != "$INSTALLED_BIN" ]; then
-        log_info "Detected another ${BINARY_NAME} in PATH before ${INSTALL_DIR}: ${PATH_BIN}"
-
-        # On Git Bash/Windows, `command -v` may return .../gnomon while the
-        # installed file is .../gnomon.exe; these can be the exact same file.
-        SAME_FILE=0
-        if [ -e "$PATH_BIN" ] && [ -e "$INSTALLED_BIN" ] && [ "$PATH_BIN" -ef "$INSTALLED_BIN" ]; then
-            SAME_FILE=1
-        elif [[ "$OS" == "windows" ]] && [[ "$INSTALLED_BIN" == *.exe ]]; then
-            # Git Bash often reports extensionless command paths (e.g. .../gnomon)
-            # even when the underlying file is .../gnomon.exe.
-            PATH_BIN_EXE="${PATH_BIN}.exe"
-            if [ "$PATH_BIN_EXE" = "$INSTALLED_BIN" ]; then
-                SAME_FILE=1
-            elif [ -e "$PATH_BIN_EXE" ] && [ "$PATH_BIN_EXE" -ef "$INSTALLED_BIN" ]; then
-                SAME_FILE=1
-            fi
-        fi
-
-        if [ "$SAME_FILE" -eq 1 ]; then
-            log_info "PATH binary already resolves to installed binary; skipping shadow update."
-        elif [ -w "$PATH_BIN" ]; then
-            cp "$INSTALLED_BIN" "$PATH_BIN"
-            chmod +x "$PATH_BIN"
-            log_success "Updated shadowing binary at ${PATH_BIN}"
-        else
-            log_info "Cannot overwrite ${PATH_BIN} (not writable). Use ${INSTALLED_BIN} directly or adjust PATH."
-        fi
-    fi
-    
-    # Check if install dir is in PATH
-    if [[ ":$PATH:" == *":$INSTALL_DIR:"* ]]; then
-        echo -e "\n${ICON_ROCK}  ${BOLD}Run '${BINARY_NAME} --help' to get started!${RESET}\n"
-    else
-        # Auto-add to PATH in shell config
-        PATH_LINE="export PATH=\"${INSTALL_DIR}:\$PATH\""
-        
-        # Determine which shell config to update
-        if [ -n "$ZSH_VERSION" ] || [[ "$SHELL" == *"zsh"* ]]; then
-            SHELL_RC="$HOME/.zshrc"
-        else
-            SHELL_RC="$HOME/.bashrc"
-        fi
-        
-        # Check if already in config (avoid duplicates)
-        if ! grep -Fq "$INSTALL_DIR" "$SHELL_RC" 2>/dev/null; then
-            echo "" >> "$SHELL_RC"
-            echo "# Added by gnomon installer" >> "$SHELL_RC"
-            echo "$PATH_LINE" >> "$SHELL_RC"
-            log_success "Added ${INSTALL_DIR} to PATH in ${SHELL_RC}"
-        fi
-        
-        echo -e "\n${ICON_ROCK}  ${BOLD}Restart your terminal or run: source ${SHELL_RC}${RESET}"
-        echo -e "    Then run: ${BOLD}${BINARY_NAME} --help${RESET}\n"
-    fi
-else
-    log_error "Binary installed but failed to run."
-    log_info "Try running: ${INSTALLED_BIN} --help"
-    exit 1
-fi
+main "$@"

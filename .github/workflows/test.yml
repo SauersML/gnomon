@@ -265,7 +265,7 @@ jobs:
   # runs here on Apple silicon, which also covers the not(target_os = "linux")
   # fallbacks macOS users get. calibrate stays in its own Linux partition.
   macos_arm_tests:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       RUSTFLAGS: '-C target-cpu=apple-m1'
@@ -284,6 +284,8 @@ jobs:
 
       - name: Install cargo-nextest
         run: |
+          # The image's Homebrew rustup leaves this directory uncreated.
+          mkdir -p ${CARGO_HOME:-~/.cargo}/bin
           curl -LsSf https://get.nexte.st/latest/mac | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
 
       - name: Run the library tests on arm64 macOS
