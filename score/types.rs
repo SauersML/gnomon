@@ -177,7 +177,7 @@ pub struct PreparationResult {
     pub(crate) sparse_score_columns: Vec<u32>,
     pub(crate) sparse_row_offsets: Vec<u64>,
 
-    // --- Public metadata & lookup tables ---
+// ------------ Public metadata & lookup tables
     /// The `.bim` rows a run reads, ascending and counted across all filesets: every row with a
     /// weight, and every row of a site in `complex_rules`.
     pub required_bim_indices: Vec<BimRowIndex>,

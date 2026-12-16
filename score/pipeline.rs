@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 const DEFAULT_RAM_FRACTION_NUMERATOR: u64 = 7;
 const DEFAULT_RAM_FRACTION_DENOMINATOR: u64 = 10;
 
-// ------------------------------------------------------------------------------ memory budget
+// ------------ memory budget
 
 #[derive(Debug, Clone, Copy)]
 pub struct MemoryBudget {
@@ -148,7 +148,7 @@ pub(crate) fn thread_stack_bytes() -> usize {
         .unwrap_or(2 << 20)
 }
 
-// -------------------------------------------------------------------------------------- runs
+// ------------ runs
 
 /// A prepared plan and how to run it.
 pub struct PipelineContext {
@@ -210,7 +210,7 @@ fn run_on(
     Ok((outcome.cells, outcome.counts))
 }
 
-// ---------------------------------------------------------------------------------- progress
+// ------------ progress
 
 fn create_progress_bar(len: u64, message: &str) -> ProgressBar {
     let draw_target = if std::io::stderr().is_terminal() {

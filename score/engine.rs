@@ -67,7 +67,7 @@ pub enum Split {
     People,
 }
 
-// ------------------------------------------------------------------ the scored people's calls
+// ------------ the scored people's calls
 
 /// Where the scored people sit in a stored row.
 struct Cohort {
@@ -148,7 +148,8 @@ impl Cohort {
         self.count.div_ceil(WORD_CALLS) * 8
     }
 
-    /// Packs the scored people's calls from `stored`, the row's bytes from `start`. What is past the last person is zero.
+    /// Packs the scored people's calls from `stored`, the row's bytes from `start`. What is past the
+    /// last person is zero.
     fn pack(&self, stored: &[u8], out: &mut [u8]) {
         match &self.pick {
             Pick::Everyone => {
@@ -183,7 +184,7 @@ impl Cohort {
     }
 }
 
-// --------------------------------------------------------------------------- reading batches
+// ------------ reading batches
 
 /// The rows a run reads, handed out a batch at a time.
 struct Genotypes<'a> {
@@ -399,7 +400,7 @@ fn read_runs(
     Ok(())
 }
 
-// -------------------------------------------------------------------------- planning a batch
+// ------------ planning a batch
 
 /// A batch of rows: their packed calls and how each is scored. Reused from batch to batch.
 struct Batch<const W: usize> {
@@ -671,7 +672,7 @@ impl Tally {
     }
 }
 
-// --------------------------------------------------------------------------- scoring a batch
+// ------------ scoring a batch
 
 /// The cells and missing counts that several threads add to at once, each to its own places.
 struct Cells<'a> {
@@ -882,7 +883,7 @@ impl<const W: usize> Scorer<'_, W> {
     }
 }
 
-// ----------------------------------------------------------------------------- a run's shape
+// ------------ a run's shape
 
 /// How a run divides its work, and what it holds in memory at once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1033,7 +1034,7 @@ pub(crate) fn plan_shape(
     }
 }
 
-// -------------------------------------------------------------------------------------- runs
+// ------------ runs
 
 /// The lanes a block takes in a plan of `lanes`.
 fn block_width(lanes: usize) -> usize {
@@ -1208,7 +1209,10 @@ fn read_ahead<const W: usize>(
             // Room for each, and the other end is open.
             let _ = free_tx.send(Batch::new(prep));
         }
-        for _ in 0..shape.readers {
+        // The closure takes the readers' ends with it: the batches end when the readers do, and the
+        // readers when nothing is left that could hand them a batch, which after an error is when
+        // this function returns.
+        (0..shape.readers).for_each(move |_| {
             let (full, free) = (full_tx.clone(), free_rx.clone());
             threads.spawn(move || {
                 for mut batch in free {
@@ -1225,11 +1229,7 @@ fn read_ahead<const W: usize>(
                     }
                 }
             });
-        }
-        // Only the readers hold these ends now: the batches end when the readers do. In the same
-        // way the readers end when nothing is left that could hand them a batch, which after an
-        // error is when this function returns.
-        std::mem::drop((full_tx, free_rx));
+        });
         if shape.own == 0 {
             let scratch: Vec<_> = (0..rayon::current_num_threads().max(1)).map(|_| Mutex::new(JobScratch::new())).collect();
             let mut part = Part::new(prep);
@@ -1239,7 +1239,7 @@ fn read_ahead<const W: usize>(
             return Ok(vec![part]);
         }
         let workers: Vec<_> = (0..shape.own)
-            .map(|_| {
+            .map(move |_| {
                 let (full, free) = (full_rx.clone(), free_tx.clone());
                 threads.spawn(move || -> Result<Part, PipelineError> {
                     let mut part = Part::new(prep);
@@ -1251,7 +1251,6 @@ fn read_ahead<const W: usize>(
                 })
             })
             .collect();
-        std::mem::drop((full_rx, free_tx));
         workers
             .into_iter()
             .map(|worker| {
