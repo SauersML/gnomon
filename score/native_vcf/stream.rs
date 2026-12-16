@@ -28,7 +28,7 @@ use std::io::{self, Cursor, Read};
 use std::ops::{ControlFlow, Range};
 use std::path::Path;
 use std::simd::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::AtomicBool;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
