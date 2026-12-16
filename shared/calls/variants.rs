@@ -709,7 +709,8 @@ impl Dosage {
         Ok(())
     }
 
-    /// The copies of ALT number `alt`, or `None` when the field is missing.
+    /// The copies of ALT number `alt`, or `None` when the field is missing or a GP of zeros alone, which
+    /// files made from Oxford's have for a person without data.
     fn copies(self, values: &[Option<f64>], alts: usize, alt: usize) -> Result<Option<f64>, String> {
         if matches!(values, [] | [None]) {
             return Ok(None);
@@ -733,7 +734,9 @@ impl Dosage {
                 }
                 let genotypes = (0..=alts).flat_map(|b| (if haploid { b } else { 0 }..=b).map(move |a| (a, b)));
                 let copies = |(a, b)| f64::from(u8::from(a == alt) + u8::from(b == alt));
-                Ok(genotypes.zip(values).map(|(genotype, value)| value.map(|value| value * copies(genotype))).sum())
+                let total: Option<f64> = values.iter().copied().sum();
+                let counted: Option<f64> = genotypes.zip(values).map(|(genotype, value)| value.map(|value| value * copies(genotype))).sum();
+                Ok(counted.zip(total).filter(|(_, total)| *total > 0.0).map(|(counted, total)| counted / total))
             }
         }
     }
@@ -1147,6 +1150,10 @@ mod tests {
         // Three genotypes of one ALT, or two of a haploid person, and six of two ALTs.
         assert_eq!(read("1", "GP", "G", &["0,1,0", "0.5,0.5,0", "0,0.04,0.96", "0,1", "1,0"]), Ok(vec![
             vec![Some(1), None, Some(2), Some(2), Some(0)],
+        ]));
+        // Zeros alone are no genotype, and what is missing from a sum of one is not the REF's.
+        assert_eq!(read("1", "GP", "G", &["0,0,0", "0,0", "0,0.5,0", "0,0.02,0.2", "0.5,0,0"]), Ok(vec![
+            vec![None, None, Some(1), Some(2), Some(0)],
         ]));
         assert_eq!(read("1", "GP", "G,T", &["0,0,0,0,1,0", "0,0,0,0,0,1"]), Ok(vec![
             vec![Some(1), Some(0)],
