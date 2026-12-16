@@ -478,9 +478,9 @@ Because the biobank and the single individual are standardized on the same refer
 **Coordinates.** With `V` the loadings of the variants a sample has calls for and
 `y` its standardized calls, its coordinates are the least-squares solution
 `(VᵀV)⁻¹ Vᵀy`. A missing variant leaves both factors, so it makes a coordinate
-noisier without pulling it towards zero. `noise_factor` in the quality table is the
-standard error of the sample's least certain coordinate, relative to a sample with
-every model variant. A sample whose calls do not determine every coordinate gets
+noisier without pulling it towards zero. `noise_factor` in the quality table says how
+many times larger a coordinate's standard error is than with every model variant, for
+the coordinate where that is most. A sample whose calls do not determine every coordinate gets
 `NaN` in all of them and a factor of `inf`.
 
 A sample's coordinates depend on its own calls, on the model and on how the file

@@ -647,6 +647,7 @@ fn all_out_writes_nothing_beside_a_read_only_input_directory() -> TestResult {
         "cohort_w.matched.tsv",
         "cohort.projection_scores.bin",
         "cohort.projection_scores.metadata.json",
+        "cohort.projection_scores.quality.tsv",
         "cohort.sex.tsv",
     ] {
         fs::rename(inputs.join(standalone), separate.join(standalone))?;
@@ -686,6 +687,10 @@ fn all_out_writes_nothing_beside_a_read_only_input_directory() -> TestResult {
         (
             "projection_scores.metadata.json",
             "cohort.projection_scores.metadata.json",
+        ),
+        (
+            "projection_scores.quality.tsv",
+            "cohort.projection_scores.quality.tsv",
         ),
         ("sex.tsv", "cohort.sex.tsv"),
     ] {

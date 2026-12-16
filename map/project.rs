@@ -299,8 +299,8 @@ pub struct Projection {
     pub scores: Vec<f64>,
     /// Model variants each person has a call for.
     pub used: Vec<usize>,
-    /// How many times larger the standard error of each person's least certain
-    /// coordinate is than with every variant of the model.
+    /// How many times larger the standard error of a person's coordinate is than with
+    /// every variant of the model, for the coordinate where that is most.
     pub noise: Vec<f64>,
 }
 

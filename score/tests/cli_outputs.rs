@@ -245,7 +245,7 @@ fn terms_out_rejects_a_directory_or_remote_prefix() -> TestResult {
             "sex",
             tmp.path(),
             &[
-                    OsStr::new("--out"),
+                OsStr::new("--out"),
                 OsStr::new(prefix),
                 genotypes.as_os_str(),
             ],

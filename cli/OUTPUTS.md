@@ -64,7 +64,7 @@ is written last, so its presence means that the matrix is complete.
 | `IID` | Individual ID |
 | `variants_used` | Variants of the model at which the person has a call |
 | `model_variants` | Variants of the model |
-| `noise_factor` | Noise in the least certain coordinate, over that of a person with a call at every variant; `inf` for too few calls to place the person, whose coordinates are NaN |
+| `noise_factor` | How many times larger a coordinate's standard error is than with a call at every variant, for the coordinate where that is most; `inf` for too few calls to place the person, whose coordinates are NaN |
 
 `--output-manifest FILE` writes a JSON object with the paths of the three files: `scores`,
 `scores_metadata` and `quality`.

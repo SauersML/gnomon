@@ -167,7 +167,7 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
     );
     noise.sort_unstable_by(f64::total_cmp);
     eprintln!(
-        "Noise in the least certain coordinate, against a person with every model variant: {:.2} times at the median, {:.2} at most",
+        "Noise in the coordinate where it grows most, against a person with every model variant: {:.2} times at the median, {:.2} at most",
         noise[people / 2],
         noise[people - 1]
     );
