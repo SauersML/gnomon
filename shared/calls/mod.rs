@@ -6,6 +6,7 @@
 //! at a position come in one batch, so a caller can settle a site from its batch alone.
 
 mod bed;
+mod fetched;
 mod pgen;
 mod rows;
 

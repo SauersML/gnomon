@@ -93,14 +93,9 @@ impl Object {
         matches!(self.access, RangeAccess::Ranged(_))
     }
 
-    /// Whether the request that opened a remote object gave the `len` bytes at `offset`.
-    pub(crate) fn holds(&self, offset: u64, len: usize) -> bool {
-        offset.saturating_add(len as u64) <= self.first.len() as u64
-    }
-
     /// A reader that fetches `ranges`, which ascend and are disjoint, of a remote object ahead of
     /// its caller. `None` for another object, and when the opening request gave them all.
-    pub(crate) fn read_ahead(&self, mut ranges: Vec<Range<u64>>) -> Option<PlannedReader> {
+    fn read_ahead(&self, mut ranges: Vec<Range<u64>>) -> Option<PlannedReader> {
         let RangeAccess::Ranged(fetch) = &self.access else {
             return None;
         };
