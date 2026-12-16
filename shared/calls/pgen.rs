@@ -124,7 +124,7 @@ impl PgenCalls {
                     let message = format!("it holds {} bytes, not the {expected} its .pvar and .psam ask for", fileset.pgen.len);
                     return Err(failed(path, message));
                 }
-                if alts.iter().any(|&alts| alts != 1) {
+                if alts.iter().any(|&alts| alts > 1) {
                     return Err(failed(path, "it is a .bed, which holds one ALT a variant, but its .pvar lists others"));
                 }
                 records.push(Records::Bed);
