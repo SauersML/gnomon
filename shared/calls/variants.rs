@@ -3,9 +3,9 @@
 //! A score counts a person's DS, or without one the GP, or without that the GT. The rules are those
 //! of `score/native_vcf`. Rows stay codes, four people a byte, as long as no record has dosages.
 //!
-//! The first pass over a file that asks where its rows are also keeps where one record in each
-//! 64 KiB of it lies. A later pass for some positions then reads only the stretches between the
-//! kept records on either side of them, with or without an index beside the file.
+//! A pass over all of a file also keeps where one record in each 64 KiB of it lies. A later pass
+//! for some positions then reads only the stretches between the kept records on either side of
+//! them, with or without an index beside the file.
 //!
 //! A gVCF writes a stretch without variants as one record, a block, whose calls hold at every
 //! position up to its END. A pass for some positions gives them there too, each as a row of one
@@ -34,6 +34,10 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::simd::prelude::*;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Bytes that a row takes beside its calls, for its position, its record and its alleles.
+const SITE_BYTES: usize = 32;
 
 /// Bytes of records from one kept place to the next.
 const MARK_GAP: usize = 1 << 16;
@@ -46,7 +50,22 @@ const COPIES: [u8; 3] = [0, 2, 3];
 /// The dosage of a call by its code, in billionths of a copy.
 const DOSES: [i32; 4] = [0, i32::MIN, 1_000_000_000, 2_000_000_000];
 
+/// How far a pass has come.
+#[derive(Debug, Default)]
+pub struct Progress {
+    read: AtomicU64,
+    total: Option<u64>,
+}
+
+impl Progress {
+    /// The bytes of the files that the pass has read, and how many there are, if that is known.
+    pub fn bytes(&self) -> (u64, Option<u64>) {
+        (self.read.load(Ordering::Relaxed), self.total)
+    }
+}
+
 /// One cohort in a VCF or BCF file, or in a directory of them, such as one for each chromosome.
+#[derive(Clone)]
 pub struct VariantCalls {
     samples: Vec<Sample>,
     /// Each file, with where its records lie once a pass has kept that.
@@ -61,6 +80,9 @@ pub struct VariantCalls {
     failed_missing: bool,
     /// The genome the files were called on.
     reference: Option<Arc<Reference>>,
+    /// Whether a position inside a block is given without a base from the genome too.
+    unknown_bases: bool,
+    progress: Arc<Progress>,
     /// As in [`CallSource::in_blocks`] and [`CallSource::failed_filters`].
     in_blocks: Positions,
     failed_filters: FailedFilters,
@@ -68,7 +90,7 @@ pub struct VariantCalls {
 
 /// Places of a file's records, ascending: that of its first record, and then of one after every
 /// [`MARK_GAP`] bytes or so.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Marks {
     /// The chromosomes in the order of the file, one for each run of records.
     runs: Vec<Chrom>,
@@ -128,11 +150,21 @@ impl Marks {
     }
 }
 
+/// What a pass reads of the wanted rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reads {
+    /// Where those with an ALT lie.
+    Loci,
+    /// Their positions and alleles.
+    Sites,
+    /// Their calls as well.
+    Calls,
+}
+
 /// What a pass reads of the records.
 struct Pass<'p> {
     wanted: Option<&'p Positions>,
-    /// Whether it reads the calls of the wanted rows, or only where all rows with an ALT lie.
-    calls: bool,
+    reads: Reads,
     people: usize,
     /// The number of each person.
     everyone: &'p [usize],
@@ -241,7 +273,7 @@ struct Block {
 #[derive(Default)]
 struct Part {
     runs: Vec<Run>,
-    /// Each row's position. What follows is empty in a pass without calls.
+    /// Each row's position. What follows is empty in a pass for the loci alone.
     pos: Vec<u32>,
     alleles: Alleles,
     /// Whether each row is the first of its record.
@@ -365,7 +397,7 @@ impl<'p> PartReader<'p> {
             return Err(out_of_order(&run.chrom, run.last, pos));
         }
         run.last = pos;
-        if !self.pass.calls && offset >= self.next_mark {
+        if self.pass.wanted.is_none() && offset >= self.next_mark {
             let run = self.part.runs.len() - 1;
             self.part.marks.push(Mark { run, pos, reach: pos, place: offset });
             self.next_mark = offset + MARK_GAP;
@@ -376,7 +408,7 @@ impl<'p> PartReader<'p> {
     /// Finds the wanted positions that a record at `pos`, which names no ALT, gives its calls for as
     /// well: those after its REF, `first`, up to `last`.
     fn covers(&mut self, pos: u32, first: &str, last: u32) -> Result<Range<usize>, String> {
-        if !self.pass.calls {
+        if self.pass.wanted.is_none() {
             let mark = self.part.marks.last_mut().expect("a run starts with a mark");
             mark.reach = mark.reach.max(last);
         }
@@ -522,9 +554,16 @@ impl<'p> PartReader<'p> {
         // Every ALT keeps its number, which the calls name it by.
         let alts = alts.split(',').filter(|_| !matches!(alts, "" | "."));
         let shape = self.shape(alts.clone().count());
-        if !self.pass.calls {
-            self.add_loci(position, alts.filter(|alt| *alt != ".").count());
-            return Ok(());
+        match self.pass.reads {
+            Reads::Loci => {
+                self.add_loci(position, alts.filter(|alt| *alt != ".").count());
+                return Ok(());
+            }
+            Reads::Sites => {
+                self.add(position, first, alts.filter(|_| !one_allele));
+                return Ok(());
+            }
+            Reads::Calls => {}
         }
         let (Some(_), Some(format)) = (info, field()) else {
             return Err(format!("{chrom}:{pos} has no FORMAT column"));
@@ -566,13 +605,13 @@ impl<'p> PartReader<'p> {
             .map_err(|_| format!("a record on {chrom} is at position {}", i64::from(int(4)) + 1))?;
         let wanted = self.meets(chrom, pos, offset)?;
         let alleles = usize::from(u16::from_le_bytes([fixed[18], fixed[19]]));
-        if wanted && !self.pass.calls {
+        if wanted && self.pass.reads == Reads::Loci {
             self.add_loci(pos, alleles.saturating_sub(1));
         }
         // The record's length on the reference counts a block's positions.
         let last = pos.saturating_add(u32::try_from(int(8)).unwrap_or(0)).saturating_sub(1);
         let may_cover = !self.pass.hard && alleles < 3 && last > pos;
-        if !may_cover && !(wanted && self.pass.calls) {
+        if !may_cover && !(wanted && self.pass.reads != Reads::Loci) {
             return Ok(());
         }
         let at_site = |problem: &dyn Display| format!("{chrom}:{pos}: {problem}");
@@ -586,7 +625,11 @@ impl<'p> PartReader<'p> {
         };
         let one_allele = !self.pass.hard && matches!(alts, [] | [_]) && names_no_alternate(alts.first().unwrap_or(&""));
         let covers = if one_allele { self.covers(pos, first, last)? } else { 0..0 };
-        if !self.pass.calls || (!wanted && covers.is_empty()) {
+        if self.pass.reads == Reads::Loci || (!wanted && covers.is_empty()) {
+            return Ok(());
+        }
+        if self.pass.reads == Reads::Sites {
+            self.add(pos, first, alts.iter().copied().filter(|_| !one_allele));
             return Ok(());
         }
         let people = self.pass.people;
@@ -1247,18 +1290,20 @@ impl VariantCalls {
         let names: Vec<String> = samples.iter().map(|sample| sample.iid.clone()).collect();
         let dosed = |file: &VariantFile| file.lists_format("DS") || file.lists_format("GP");
         let build = |file: &VariantFile| file.build().map(|build| if build == 37 { Build::Grch37 } else { Build::Grch38 });
-        let (mut dosages, mut told) = (dosed(&first), build(&first));
+        let len = |file: &VariantFile| Some(file.end().block).filter(|len| *len < u64::MAX);
+        let (mut dosages, mut told, mut total) = (dosed(&first), build(&first), len(&first));
         let listed: Vec<Result<_, PipelineError>> = others
             .par_iter()
             .map(|path| {
                 let file = VariantFile::open(path).map_err(|err| failed(path, err))?;
                 check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
-                Ok((dosed(&file), build(&file)))
+                Ok((dosed(&file), build(&file), len(&file)))
             })
             .collect();
         for (path, listed) in others.iter().zip(listed) {
-            let (dosed, of_file) = listed?;
+            let (dosed, of_file, len) = listed?;
             dosages |= dosed;
+            total = total.zip(len).map(|(total, len)| total + len);
             if told.is_some() && of_file.is_some() && told != of_file {
                 return Err(failed(path, "its contig lengths are of another genome build than those of the files before it"));
             }
@@ -1273,6 +1318,8 @@ impl VariantCalls {
             build: told,
             failed_missing: false,
             reference: None,
+            unknown_bases: false,
+            progress: Arc::new(Progress { read: AtomicU64::new(0), total }),
             in_blocks: Positions::default(),
             failed_filters: FailedFilters::default(),
         })
@@ -1290,6 +1337,27 @@ impl VariantCalls {
         Ok(Self { reference, ..self })
     }
 
+    /// The same rows, and those inside a gVCF's blocks also where no genome gives the base, which
+    /// is `N` then.
+    pub fn with_unknown_bases(self) -> Self {
+        Self { unknown_bases: true, ..self }
+    }
+
+    /// How far the pass that runs has come, also for another thread to look at.
+    pub fn progress(&self) -> Arc<Progress> {
+        Arc::clone(&self.progress)
+    }
+
+    /// Gives `visit` every row without its calls, in batches as [`CallSource::for_each_batch`] does:
+    /// their calls are hard calls of no bytes. Records without an ALT have rows too.
+    pub fn for_each_site(
+        &mut self,
+        budget: usize,
+        visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError> {
+        self.give(None, Reads::Sites, budget, visit)
+    }
+
     /// The same rows as hard calls: by the GT, and where a record has none, those that PLINK 2 makes
     /// of the dosages.
     pub fn hard_calls(self) -> Self {
@@ -1305,6 +1373,7 @@ impl VariantCalls {
         let names: Vec<String> = self.samples.iter().map(|sample| sample.iid.clone()).collect();
         let tasks = rayon::current_num_threads().max(1) * 4;
         let mut order = Order::default();
+        let mut before = 0u64;
         for (path, kept) in &mut self.files {
             let mut file = VariantFile::open(path).map_err(|err| failed(path, err))?;
             check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
@@ -1313,8 +1382,10 @@ impl VariantCalls {
                 (Some(wanted), None) => file.seek(|name| wanted.on(&Chrom::parse(name))),
                 (None, _) => file.scan(),
             }
-            let mut marks = (!pass.calls).then(Marks::default);
+            let mut marks = pass.wanted.is_none().then(Marks::default);
             file.for_each_batch(|layout, text, place| {
+                let read = place(0).map_or(0, |place| place.block);
+                self.progress.read.store(before.saturating_add(read), Ordering::Relaxed);
                 let ranges = parts(layout, text, tasks);
                 let read: Vec<Result<Part, String>> = ranges
                     .par_iter()
@@ -1330,10 +1401,58 @@ impl VariantCalls {
                 }
                 Ok(())
             })?;
-            if !pass.calls {
+            if pass.wanted.is_none() {
                 *kept = marks;
             }
+            before = before.saturating_add(file.end().block);
         }
+        self.progress.read.store(self.progress.total.unwrap_or(0), Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Gives `visit` what a pass reads of the rows at the `wanted` positions, or of all.
+    fn give(
+        &mut self,
+        wanted: Option<&Positions>,
+        reads: Reads,
+        budget: usize,
+        visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError> {
+        let people = if reads == Reads::Calls { self.samples.len() } else { 0 };
+        let everyone: Vec<usize> = (0..people).collect();
+        let reference = self.reference.clone();
+        let pass = Pass {
+            wanted,
+            reads,
+            people,
+            everyone: &everyone,
+            hard: self.hard,
+            dosages: self.dosages,
+            failed_missing: self.failed_missing,
+            reference: reference.as_deref(),
+        };
+        let mut giving = Giving {
+            held: Held::default(),
+            people,
+            budget,
+            visit,
+            beyond: LeftOut::default(),
+            without_data: LeftOut::default(),
+            failed_filters: FailedFilters::default(),
+            chrom: None,
+            blocks: Vec::new(),
+            wanted,
+            reference: reference.as_deref(),
+            unknown_bases: self.unknown_bases,
+            in_blocks: Vec::new(),
+        };
+        self.read(&pass, |part| giving.take(part))?;
+        giving.inside_blocks(None)?;
+        giving.beyond.warn("the dosages add up to more copies than the person has, the call has more than two alleles, or a DS on X, Y or MT has no GT beside it that tells whether it counts a man's copies to 1 or to 2 (add GT to the file)");
+        giving.without_data.warn("the file has no data for them: a DP, MIN_DP, GQ or RGQ of 0");
+        giving.held.give(people.div_ceil(4), giving.visit)?;
+        self.in_blocks = giving.in_blocks.into_iter().collect();
+        self.failed_filters = giving.failed_filters;
         Ok(())
     }
 }
@@ -1422,6 +1541,8 @@ struct Giving<'v> {
     blocks: Vec<Covering>,
     wanted: Option<&'v Positions>,
     reference: Option<&'v Reference>,
+    /// As in [`VariantCalls`].
+    unknown_bases: bool,
     /// The positions inside blocks where the genome gives no base.
     in_blocks: Vec<(Chrom, u32)>,
 }
@@ -1471,6 +1592,7 @@ impl Giving<'_> {
             }
             let genome = self.reference.zip(chrom.number());
             let base = genome.and_then(|(genome, number)| genome.base(number, position));
+            let base = base.or(self.unknown_bases.then_some("N"));
             for block in blocks.iter_mut().filter(|block| block.covers.start == next) {
                 block.covers.start += 1;
                 if pos == Some(position) {
@@ -1498,7 +1620,7 @@ impl Giving<'_> {
         let held = &mut self.held;
         let stride = self.people.div_ceil(4);
         let bytes = if calls.dosed || held.calls.dosed { self.people * size_of::<i32>() } else { stride };
-        let full = held.pos.last() != Some(&pos) && (held.pos.len() + 1) * bytes > self.budget;
+        let full = held.pos.last() != Some(&pos) && (held.pos.len() + 1) * (bytes + SITE_BYTES) > self.budget;
         if full || held.chrom != self.chrom {
             held.give(stride, self.visit)?;
             held.chrom.clone_from(&self.chrom);
@@ -1529,7 +1651,7 @@ impl CallSource for VariantCalls {
         let mut loci = Vec::new();
         let pass = Pass {
             wanted: None,
-            calls: false,
+            reads: Reads::Loci,
             people: self.samples.len(),
             everyone: &[],
             hard: self.hard,
@@ -1555,41 +1677,7 @@ impl CallSource for VariantCalls {
         budget: usize,
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
-        let people = self.samples.len();
-        let everyone: Vec<usize> = (0..people).collect();
-        let reference = self.reference.clone();
-        let pass = Pass {
-            wanted,
-            calls: true,
-            people,
-            everyone: &everyone,
-            hard: self.hard,
-            dosages: self.dosages,
-            failed_missing: self.failed_missing,
-            reference: reference.as_deref(),
-        };
-        let mut giving = Giving {
-            held: Held::default(),
-            people,
-            budget,
-            visit,
-            beyond: LeftOut::default(),
-            without_data: LeftOut::default(),
-            failed_filters: FailedFilters::default(),
-            chrom: None,
-            blocks: Vec::new(),
-            wanted,
-            reference: reference.as_deref(),
-            in_blocks: Vec::new(),
-        };
-        self.read(&pass, |part| giving.take(part))?;
-        giving.inside_blocks(None)?;
-        giving.beyond.warn("the dosages add up to more copies than the person has, the call has more than two alleles, or a DS on X, Y or MT has no GT beside it that tells whether it counts a man's copies to 1 or to 2 (add GT to the file)");
-        giving.without_data.warn("the file has no data for them: a DP, MIN_DP, GQ or RGQ of 0");
-        giving.held.give(people.div_ceil(4), giving.visit)?;
-        self.in_blocks = giving.in_blocks.into_iter().collect();
-        self.failed_filters = giving.failed_filters;
-        Ok(())
+        self.give(wanted, Reads::Calls, budget, visit)
     }
 
     fn in_blocks(&self) -> Option<&Positions> {
@@ -1758,6 +1846,27 @@ mod tests {
             std::fs::write(&path, bytes).expect("write");
             let mut source = VariantCalls::open(&path).expect("open").hard_calls();
             assert_eq!(source.samples().len(), PEOPLE);
+            let progress = source.progress();
+            let len = std::fs::metadata(&path).expect("file").len();
+            assert_eq!(progress.bytes(), (0, Some(len)), "{name}");
+            for budget in [1, 4_000, 1 << 20] {
+                let (mut sites, mut records) = (Vec::new(), 0);
+                source
+                    .for_each_site(budget, &mut |batch| {
+                        assert!(matches!(&batch.calls, Calls::Hard { bytes, stride: 0 } if bytes.is_empty()));
+                        for row in 0..batch.len() {
+                            let (first, second) = batch.alleles.get(row);
+                            sites.push((batch.chrom.to_string(), batch.pos[row], first.to_string(), second.to_string(), records + batch.record[row]));
+                        }
+                        records = sites.last().map_or(0, |site: &(_, _, _, _, u32)| site.4 + 1);
+                        Ok(())
+                    })
+                    .expect("read");
+                let whole = rows.iter().map(|(chrom, pos, first, second, record, _)| (chrom.clone(), *pos, first.clone(), second.clone(), *record));
+                assert!(whole.eq(sites), "{name}, {budget}");
+            }
+            assert_eq!(progress.bytes(), (len, Some(len)), "{name}");
+            assert_eq!(source.files[0].1.is_some(), name != "gzip.vcf.gz", "{name}");
             for budget in [1, 100, 1 << 20] {
                 assert!(told(&mut source, None, budget).expect("read") == rows, "{name}, {budget}");
             }
@@ -2004,6 +2113,22 @@ mod tests {
             let rows = told(&mut source, Some(&wanted), 100).expect("read");
             assert_eq!(rows.iter().map(|row| row.1).collect::<Vec<_>>(), [150, 150, 200]);
             assert_eq!(source.in_blocks(), Some(&on(&[120, 165, 166, 199, 300]).into_iter().collect()));
+            let mut source = source.with_unknown_bases();
+            let rows = told(&mut source, Some(&wanted), 100).expect("read");
+            let unknown = [
+                row(120, "N", ".", first),
+                row(150, "C", "T", [some(1), some(0), some(2)]),
+                row(150, "C", "<NON_REF>", [some(0); 3]),
+                row(165, "N", ".", first),
+                row(165, "N", ".", [some(0), some(0), None]),
+                row(166, "N", ".", first),
+                row(166, "N", ".", [some(0), some(0), None]),
+                row(199, "N", ".", first),
+                row(200, "G", "A", [some(0), some(1), None]),
+                row(300, "N", ".", [some(0); 3]),
+            ];
+            assert_eq!(rows.iter().map(own).collect::<Vec<_>>(), unknown);
+            assert_eq!(source.in_blocks(), Some(&Positions::default()));
             // Hard calls name each ALT as the file does, and tell of no block.
             let mut source = source.hard_calls();
             let rows = told(&mut source, Some(&wanted), 100).expect("read");

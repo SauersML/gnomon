@@ -16,7 +16,7 @@ mod variants;
 pub use bed::BedCalls;
 pub use open::open_hard_calls;
 pub use pgen::PgenCalls;
-pub use variants::VariantCalls;
+pub use variants::{Progress, VariantCalls};
 
 pub use crate::adapt_plink2::GenomeBuild as Build;
 use crate::filters::FailedFilters;
@@ -151,6 +151,16 @@ impl SiteBatch<'_> {
 
     pub fn is_empty(&self) -> bool {
         self.pos.is_empty()
+    }
+
+    /// The batch with calls of its own, to keep after the visit or to send to another thread.
+    pub fn into_owned(self) -> SiteBatch<'static> {
+        let Self { chrom, pos, alleles, record, declared, calls } = self;
+        let calls = match calls {
+            Calls::Hard { bytes, stride } => Calls::Hard { bytes: Cow::Owned(bytes.into_owned()), stride },
+            Calls::Dosed { digits } => Calls::Dosed { digits },
+        };
+        SiteBatch { chrom, pos, alleles, record, declared, calls }
     }
 }
 
