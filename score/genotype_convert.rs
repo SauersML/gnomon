@@ -30,46 +30,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::terms::infer_first_sample_sex;
 
-/// Reference genome sources: (FASTA URL, optional FAI URL)
-/// Sources with pre-built .fai indexes are preferred as they're more reliable
-const GRCH37_SOURCES: &[(&str, Option<&str>)] = &[
-    // 1000 Genomes - has pre-built index (most reliable)
-    (
-        "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.gz",
-        Some(
-            "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.fai",
-        ),
-    ),
-    // Hail (Google Cloud) - fast, has index
-    (
-        "https://storage.googleapis.com/hail-common/references/human_g1k_v37.fasta.gz",
-        Some("https://storage.googleapis.com/hail-common/references/human_g1k_v37.fasta.fai"),
-    ),
-    // Illumina DRAGEN S3 - uncompressed, no index
-    (
-        "https://ilmn-dragen-giab-samples.s3.amazonaws.com/FASTA/GRCh37.fa",
-        None,
-    ),
+/// Where each reference genome can be downloaded, the most reliable first.
+const GRCH37_SOURCES: &[&str] = &[
+    "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.gz",
+    "https://storage.googleapis.com/hail-common/references/human_g1k_v37.fasta.gz",
+    "https://ilmn-dragen-giab-samples.s3.amazonaws.com/FASTA/GRCh37.fa",
 ];
 
-const GRCH38_SOURCES: &[(&str, Option<&str>)] = &[
-    // Ensembl indexed - has pre-built index (most reliable)
-    (
-        "https://ftp.ensembl.org/pub/current_fasta/homo_sapiens/dna_index/Homo_sapiens.GRCh38.dna.toplevel.fa.gz",
-        Some(
-            "https://ftp.ensembl.org/pub/current_fasta/homo_sapiens/dna_index/Homo_sapiens.GRCh38.dna.toplevel.fa.gz.fai",
-        ),
-    ),
-    // UCSC - fast, no index
-    (
-        "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/latest/hg38.fa.gz",
-        None,
-    ),
-    // Illumina DRAGEN S3 - uncompressed, no index
-    (
-        "https://ilmn-dragen-giab-samples.s3.amazonaws.com/FASTA/hg38.fa",
-        None,
-    ),
+const GRCH38_SOURCES: &[&str] = &[
+    "https://ftp.ensembl.org/pub/current_fasta/homo_sapiens/dna_index/Homo_sapiens.GRCh38.dna.toplevel.fa.gz",
+    "https://hgdownload.soe.ucsc.edu/goldenPath/hg38/bigZips/latest/hg38.fa.gz",
+    "https://ilmn-dragen-giab-samples.s3.amazonaws.com/FASTA/hg38.fa",
 ];
 
 /// Supported input formats for genotype data.
@@ -172,7 +143,6 @@ fn get_gnomon_cache_dir() -> PathBuf {
 /// Ensures a reference genome is available, downloading if necessary.
 ///
 /// Tries multiple mirror URLs with fallback if one fails.
-/// Downloads both FASTA and .fai index when available.
 /// Returns the path to the uncompressed reference FASTA file.
 fn ensure_reference_genome(build: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let cache_dir = get_gnomon_cache_dir().join("refs");
@@ -216,58 +186,37 @@ fn ensure_reference_genome(build: &str) -> Result<PathBuf, Box<dyn Error + Send 
     eprintln!("> Reference genome not found locally.");
     eprintln!("> Downloading {} reference (~900MB)...", build);
 
-    // Try each source until one works
+    // Runs that start together each download into a directory of their own.
+    sweep_abandoned_staging(&cache_dir, &host_key(), process_alive, STAGING_ABANDONED_AFTER);
+    let staging = create_staging_dir(&cache_dir, Path::new("g-reference"))?;
+    let published = download_reference(sources, &staging.join(canonical_filename), &ref_path);
+    let _ = fs::remove_dir_all(&staging);
+    published?;
+    eprintln!("> Reference genome cached at: {}", ref_path.display());
+    Ok(ref_path)
+}
+
+/// Downloads the first of `sources` that works to `temp_path` and publishes it as `ref_path`. The
+/// converter writes the index.
+fn download_reference(
+    sources: &[&str],
+    temp_path: &Path,
+    ref_path: &Path,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut last_error = String::new();
-    for (i, (fasta_url, fai_url)) in sources.iter().enumerate() {
+    for (i, fasta_url) in sources.iter().enumerate() {
         eprintln!("> Trying source {}/{}: {}", i + 1, sources.len(), fasta_url);
-
-        // Download .fai index first if available (small file, fast)
-        if let Some(fai_url) = fai_url {
-            eprintln!("> Downloading index file...");
-            if let Err(e) = download_file(fai_url, &fai_path) {
-                eprintln!("> Warning: Failed to download index: {}", e);
-                // Continue anyway - we'll try to create the index later
+        let published = download_with_progress(fasta_url, temp_path).and_then(|()| {
+            if fasta_url.ends_with(".gz") {
+                eprintln!("> Decompressing reference genome...");
+                decompress_gz(temp_path, ref_path)
+            } else {
+                Ok(fs::rename(temp_path, ref_path)?)
             }
-        }
-
-        // Download FASTA to temp file
-        let temp_path = if fasta_url.ends_with(".gz") {
-            cache_dir.join(format!("{}.gz.tmp", canonical_filename))
-        } else {
-            cache_dir.join(format!("{}.tmp", canonical_filename))
-        };
-
-        match download_with_progress(fasta_url, &temp_path) {
-            Ok(()) => {
-                // Decompress if needed
-                if fasta_url.ends_with(".gz") {
-                    eprintln!("> Decompressing reference genome...");
-                    match decompress_gz(&temp_path, &ref_path) {
-                        Ok(()) => {
-                            let _ = fs::remove_file(&temp_path);
-                            mark_reference_complete(&ref_path)?;
-                            eprintln!("> Reference genome cached at: {}", ref_path.display());
-                            return Ok(ref_path);
-                        }
-                        Err(e) => {
-                            let _ = fs::remove_file(&temp_path);
-                            let _ = fs::remove_file(&fai_path);
-                            last_error = format!("Decompression failed: {}", e);
-                            eprintln!("> {}. Trying next source...", last_error);
-                            continue;
-                        }
-                    }
-                } else {
-                    // Just rename the temp file
-                    fs::rename(&temp_path, &ref_path)?;
-                    mark_reference_complete(&ref_path)?;
-                    eprintln!("> Reference genome cached at: {}", ref_path.display());
-                    return Ok(ref_path);
-                }
-            }
+        });
+        match published {
+            Ok(()) => return Ok(mark_reference_complete(ref_path)?),
             Err(e) => {
-                let _ = fs::remove_file(&temp_path);
-                let _ = fs::remove_file(&fai_path);
                 last_error = e.to_string();
                 eprintln!("> Source failed: {}. Trying next...", last_error);
             }
@@ -280,19 +229,6 @@ fn ensure_reference_genome(build: &str) -> Result<PathBuf, Box<dyn Error + Send 
         last_error
     )
     .into())
-}
-
-/// Simple file download without progress (for small files like .fai)
-fn download_file(url: &str, dest: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let response = ureq::get(url)
-        .call()
-        .map_err(|e| format!("Download failed: {}", e))?;
-    let mut reader = response.into_reader();
-    crate::output::write_atomically(dest, |writer| {
-        io::copy(&mut reader, writer)?;
-        Ok(())
-    })?;
-    Ok(())
 }
 
 /// The empty block that ends every complete BGZF file (SAM/BAM specification).
@@ -349,10 +285,7 @@ fn download_with_progress(url: &str, dest: &Path) -> Result<(), Box<dyn Error + 
 
     let mut reader = response.into_reader();
 
-    // Write to a temporary file first, then rename
-    let temp_path = dest.with_extension("tmp");
-    let file = File::create(&temp_path)?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::new(File::create(dest)?);
 
     let mut buffer = [0u8; 65536]; // 64KB buffer
     let mut downloaded: u64 = 0;
@@ -377,18 +310,12 @@ fn download_with_progress(url: &str, dest: &Path) -> Result<(), Box<dyn Error + 
     }
 
     writer.flush()?;
-    drop(writer);
     if let Some(total) = content_length
         && downloaded != total
     {
-        let _ = fs::remove_file(&temp_path);
         return Err(format!("Download of {url} ended after {downloaded} of {total} bytes").into());
     }
     eprintln!("\r> Download complete.          ");
-
-    // Atomic rename
-    fs::rename(&temp_path, dest)?;
-
     Ok(())
 }
 
@@ -503,28 +430,31 @@ pub fn default_output_prefix(input_path: &Path) -> Option<PathBuf> {
 /// File recording the conversion parameters a cache was produced under.
 const CACHE_PARAMS_FILE: &str = "conversion_params.txt";
 
-/// Fingerprint of the conversion parameters that change the cached output.
-///
-/// The mtime check alone is unsafe: re-running the same input with a different
-/// genome build, strand-harmonization panel, or reference produces different
-/// genotypes, but the source file is untouched, so a stale cache would be
-/// silently reused. Including these in a fingerprint forces re-conversion when
-/// any of them changes. `build` is resolved through the same `GRCh38` default the
-/// conversion uses, so `None` and an explicit `GRCh38` share a cache.
+/// Fingerprint of what changes a conversion of the same input: the converter, the build, and the
+/// panel and reference, where one replaced under its old name is another one. Without a stated build
+/// the input's own is found and lifted to GRCh38; `GRCh38` takes the positions as they are. The
+/// version is raised whenever the converter's output changes.
 fn cache_params_fingerprint(
     build: Option<&str>,
     panel: Option<&Path>,
     reference: Option<&Path>,
 ) -> String {
-    let assembly = build.unwrap_or("GRCh38");
-    let panel = panel.map(|p| p.display().to_string()).unwrap_or_default();
-    let reference = reference
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    // convert_genome 0.3.5 replaced the panel's per-allele strand rescue with one
-    // decision per site, so a v1 panel conversion can hold calls on the wrong allele.
-    let version = if panel.is_empty() { "v1" } else { "v2" };
-    format!("{version}\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
+    let build = build.unwrap_or("found in the input");
+    let named = |path: Option<&Path>| match path {
+        Some(path) => match file_identity(path) {
+            Some((len, modified)) => format!("{} {len} {modified}", path.display()),
+            None => path.display().to_string(),
+        },
+        None => String::new(),
+    };
+    format!("v3\nbuild={build}\npanel={}\nreference={}\n", named(panel), named(reference))
+}
+
+/// A file's size and modification time in nanoseconds, which tell it from an edited one.
+fn file_identity(path: &Path) -> Option<(u64, u128)> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((metadata.len(), modified.as_nanos()))
 }
 
 /// Staging directory names tried before giving up. A collision needs another
@@ -545,11 +475,7 @@ fn generation_dir(cache_dir: &Path, source_path: &Path, fingerprint: &str) -> Pa
     let mut hasher = Sha256::new();
     hasher.update((fingerprint.len() as u64).to_le_bytes());
     hasher.update(fingerprint.as_bytes());
-    let identity = fs::metadata(source_path).ok().and_then(|metadata| {
-        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-        Some((metadata.len(), modified.as_nanos()))
-    });
-    let prefix = match identity {
+    let prefix = match file_identity(source_path) {
         Some((len, modified_nanos)) => {
             hasher.update(len.to_le_bytes());
             hasher.update(modified_nanos.to_le_bytes());
@@ -575,6 +501,26 @@ fn is_generation_valid(generation: &Path, fingerprint: &str) -> bool {
             .all(|name| generation.join(name).is_file())
         && fs::read_to_string(generation.join(CACHE_PARAMS_FILE))
             .is_ok_and(|found| found == fingerprint)
+}
+
+/// Refuses a conversion to another genome build than its input's that moved no position. The
+/// converter only logs that it could not load the chain file that maps one build to the other, and
+/// writes the input's own positions. Its report names the build it found, and `standardize` is true
+/// there exactly when it had the chain file, because no caller here asks for it.
+fn require_lifted(conversion: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let path = conversion.join("genotypes_report.json");
+    let unreadable = |reason: String| format!("The conversion report '{}' cannot be read: {reason}", path.display());
+    let report = fs::read(&path).map_err(|err| unreadable(err.to_string()))?;
+    let report: serde_json::Value = serde_json::from_slice(&report).map_err(|err| unreadable(err.to_string()))?;
+    let text = |field: &str| report.pointer(field).and_then(serde_json::Value::as_str);
+    let target = text("/reference/assembly").ok_or_else(|| unreadable("it names no assembly".to_string()))?;
+    match text("/build_detection/detected_build") {
+        Some(found) if found != target && report["standardize"] != true => Err(format!(
+            "The input is on {found}, and its positions could not be moved to {target}, because the UCSC chain file that maps one to the other could not be loaded. Its scores would be read at the wrong positions. Run again with a network connection, or keep the input's positions with --build {found} and use score files on that build."
+        )
+        .into()),
+        _ => Ok(()),
+    }
 }
 
 /// Converts into a private staging directory inside the cache directory, fsyncs every
@@ -606,6 +552,7 @@ where
     let staging = create_staging_dir(cache_dir, generation)?;
     let staged = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
         convert(&staging)?;
+        require_lifted(&staging)?;
         fs::write(staging.join(CACHE_PARAMS_FILE), fingerprint)?;
         // The converter does not fsync. Make every file durable before the rename can
         // publish it, so a crash cannot leave a generation of truncated files.
@@ -809,7 +756,7 @@ pub struct EnsurePlinkOptions {
     /// Pre-computed sex to use instead of running `infer_first_sample_sex` on
     /// VCF/BCF inputs. When `Some`, the VCF-scan is skipped and this value is
     /// written into the FAM file directly. Takes precedence over
-    /// `skip_sex_inference`. Intended for pipelines (e.g. pgsEngine gather)
+    /// `skip_sex_inference`. Intended for pipelines
     /// that already ran sex inference upstream on the pre-imputed VCF and
     /// would otherwise pay the ~4min full-VCF scan again.
     pub inferred_sex: Option<Sex>,
@@ -1105,10 +1052,6 @@ pub fn ensure_plink_format_in(
                 "> Conversion complete. Cache stored at '{}'",
                 generation.display()
             );
-            eprintln!(
-                "> Note: Using raw genotyped data. Missing variants will be mean-imputed during scoring."
-            );
-
             Ok(cache_prefix)
         }
     }
@@ -1360,11 +1303,37 @@ mod tests {
         assert_eq!(cache, Path::new("/data/23andme_raw.gnomon_cache"));
     }
 
-    fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    /// A conversion to GRCh38 of an input on build `found`, with the report the converter writes.
+    fn fake_conversion_of(found: &str, lifted: bool, staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
         for name in ["genotypes.bed", "genotypes.bim", "genotypes.fam"] {
             fs::write(staging.join(name), name)?;
         }
-        Ok(())
+        let report = serde_json::json!({
+            "reference": {"assembly": "GRCh38"},
+            "standardize": lifted,
+            "build_detection": {"detected_build": found, "hg19_match_rate": null},
+        });
+        Ok(fs::write(staging.join("genotypes_report.json"), report.to_string())?)
+    }
+
+    fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+        fake_conversion_of("GRCh38", false, staging)
+    }
+
+    #[test]
+    fn a_conversion_that_should_have_lifted_and_did_not_is_not_published() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("sample.gnomon_cache");
+        let generation = cache_dir.join("g-0");
+        let error = publish_generation(&generation, "v1\n", |staging| fake_conversion_of("GRCh37", false, staging))
+            .expect_err("GRCh37 positions are not GRCh38 ones")
+            .to_string();
+        assert!(error.contains("is on GRCh37") && error.contains("--build GRCh37"), "{error}");
+        assert!(entry_names(&cache_dir).is_empty());
+
+        publish_generation(&generation, "v1\n", |staging| fake_conversion_of("GRCh37", true, staging)).expect("publish");
+        assert!(is_generation_valid(&generation, "v1\n"));
+        assert_eq!(entry_names(&cache_dir), ["g-0"]);
     }
 
     fn entry_names(dir: &Path) -> Vec<String> {
@@ -1463,6 +1432,28 @@ mod tests {
     }
 
     #[test]
+    fn a_panel_or_reference_replaced_under_its_name_is_another_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("panel.vcf");
+        fs::write(&file, b"one").expect("write");
+        let fingerprints = || [(Some(&*file), None), (None, Some(&*file))]
+            .map(|(panel, reference)| cache_params_fingerprint(None, panel, reference));
+        let before = fingerprints();
+        assert_eq!(before, fingerprints());
+        assert_ne!(before[0], before[1]);
+        fs::write(&file, b"another").expect("write");
+        let after = fingerprints();
+        assert!(before[0] != after[0] && before[1] != after[1]);
+    }
+
+    #[test]
+    fn a_stated_build_is_another_conversion_than_the_one_found_in_the_input() {
+        let stated = |build| cache_params_fingerprint(build, None, None);
+        assert_ne!(stated(None), stated(Some("GRCh38")));
+        assert_ne!(stated(Some("GRCh37")), stated(Some("GRCh38")));
+    }
+
+    #[test]
     fn an_unidentified_source_is_never_served_and_is_replaced() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache_dir = dir.path().join("remote.gnomon_cache");
@@ -1471,10 +1462,8 @@ mod tests {
         assert_eq!(generation, generation_dir(&cache_dir, &missing, "v1\n"));
         for version in ["first", "second"] {
             publish_generation(&generation, "v1\n", |staging| {
-                for name in ["genotypes.bed", "genotypes.bim", "genotypes.fam"] {
-                    fs::write(staging.join(name), version)?;
-                }
-                Ok(())
+                fake_conversion(staging)?;
+                Ok(fs::write(staging.join("genotypes.bed"), version)?)
             })
             .expect("publish");
             assert!(!is_generation_valid(&generation, "v1\n"));

@@ -42,7 +42,7 @@ use std::time::Instant;
 /// command line via `--inferred-sex`, `gnomon score` skips its own full-VCF
 /// sex-inference scan during the VCF→PLINK conversion (a ~4min pass on a
 /// whole-genome imputed VCF) and writes the supplied value into the FAM file
-/// directly. Intended for callers (e.g. pgsEngine's `gather` stage) that
+/// directly. Intended for callers that
 /// already ran sex inference on a smaller upstream VCF and would otherwise
 /// pay the cost twice.
 #[derive(Copy, Clone, Debug, ValueEnum)]
