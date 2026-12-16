@@ -58,13 +58,6 @@ impl Coverage {
     /// How many scores a run prints the account of; its file holds them all.
     const PRINTED: usize = 5;
 
-    pub(crate) fn new(scores: usize) -> Self {
-        Self {
-            all: vec![Rows::default(); scores],
-            matched: vec![Rows::default(); scores],
-        }
-    }
-
     /// The share of `score`'s absolute weight that its unmatched rows hold. The two sums round
     /// apart, so the counts say when it is nothing or all.
     fn unmatched_share(&self, score: usize) -> f64 {

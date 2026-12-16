@@ -1384,7 +1384,7 @@ fn format_score_rows<V: ScoreValues>(
 
 #[cfg(test)]
 mod output_tests {
-    use super::{F64Sums, write_score_rows, write_scores_to_file};
+    use super::{F64Sums, JointRows, write_score_rows, write_scores_to_file};
     use std::fs;
 
     /// The copies an older version left in a directory are not score files of their own.

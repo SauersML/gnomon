@@ -973,7 +973,8 @@ fn site_need(rows: usize, runs: usize) -> usize {
         allocation_bytes(runs.saturating_mul(size_of::<(usize, bool)>())),
         each(size_of::<u64>()),
         each(size_of::<&DosageColumn>()),
-        each(size_of::<(usize, usize)>()),
+        // The rows by variant, as they are found and once more as a gVCF's are added.
+        each(size_of::<(usize, bool, usize)>()).saturating_mul(3),
         grown(1, size_of::<(usize, usize)>()),
         grown(rows, size_of::<&DosageColumn>()),
     ]
@@ -2572,6 +2573,13 @@ fn site_column(
         .enumerate()
         .map(|(row, (&variant, (_, allele)))| (variant, allele.one_allele, row))
         .collect();
+    // A gVCF's last ALT stands for every allele its record does not name. Whoever has a call in a
+    // record that names none has no copy of it.
+    let any_allele = |row: usize| !alleles[row].1.one_allele && names_no_alternate(&rows[row].1);
+    if let Some(any) = (0..rows.len()).find(|&row| any_allele(row)) {
+        let variant = site.row_variants()[any];
+        by_variant.extend((0..rows.len()).filter(|&row| alleles[row].1.one_allele).map(|row| (variant, true, row)));
+    }
     by_variant.sort_unstable();
     let by_record: Vec<(usize, usize)> = rows
         .chunk_by(|a, b| a.0 == b.0)
@@ -5112,9 +5120,9 @@ mod tests {
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
                 let score_of = |keep: Option<&Path>| {
                     let report = dir.path().join("unmatched.tsv");
-                    let files = std::slice::from_ref(&score);
+                    let files = ScoreFiles::new(std::slice::from_ref(&score));
                     let result = pool
-                        .install(|| score_vcf_streaming_reporting(path, files, keep, None, Some(&genome), Some(&report)))
+                        .install(|| score_vcf_streaming_reporting(path, &files, keep, Some(&genome), Some(&report)))
                         .expect("score");
                     assert_eq!(result.score_variant_counts, [6]);
                     assert_eq!(
@@ -5454,8 +5462,8 @@ mod tests {
             let absent = if effect_only.is_empty() { "" } else { "S\t1:100\tT\t.\tno_allele_pair\tA/G,A/G\n" };
             let report = format!("{columns}S\t1:100\tG\tA\tseveral_alleles\t{seen}\n{absent}");
             for path in cohort_files(dir.path(), &format!("{header}{records}")) {
-                let files = std::slice::from_ref(&score_path);
-                let result = score_vcf_streaming_reporting(&path, files, None, None, None, Some(&report_path)).expect("score");
+                let files = ScoreFiles::new(std::slice::from_ref(&score_path));
+                let result = score_vcf_streaming_reporting(&path, &files, None, None, Some(&report_path)).expect("score");
                 assert_eq!(result.sums(), [1.0, 2.0], "{records}, {path:?}");
                 assert_eq!(result.score_variant_counts, [1], "{records}, {path:?}");
                 assert_eq!(std::fs::read_to_string(&report_path).expect("report"), report, "{path:?}");
