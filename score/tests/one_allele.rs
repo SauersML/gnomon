@@ -1,6 +1,6 @@
 //! Sites where a file holds one allele alone, because nobody in it carries another: `0` in a
-//! `.bim`, an ALT of `.` in a VCF or `.pvar`. The same people must score the same whether or not
-//! the file names the allele they lack.
+//! `.bim`, an ALT of `.` in a VCF or `.pvar`. The same people must score the same, and stand at the
+//! same place on a model's principal components, whether or not the file names the allele they lack.
 
 use super::cli_outputs::{SCORE_BIN, assert_success, run, with_suffix};
 use std::ffi::OsStr;
@@ -12,6 +12,7 @@ use tempfile::tempdir;
 
 /// Everyone's calls at one site, as copies of ALT (`None` is a missing call), with the alleles
 /// score rows know there.
+#[derive(Clone, Copy)]
 struct Row {
     chromosome: &'static str,
     position: u32,
@@ -180,6 +181,128 @@ fn assert_formats_score(rows: &[Row], sex: u8, unseen: Unseen, weights: &str, wa
     assert_eq!(score(dir.path(), "P.vcf", weights), want, "VCF, unseen alleles {unseen:?}");
 }
 
+/// A made-up model of two components over every ALT of `rows`, as `gnomon fit` writes one, and the
+/// place of each person on them, worked out here: the least-squares solution over their calls.
+fn model_and_places(rows: &[Row]) -> (String, Vec<[f64; 2]>) {
+    let sites: Vec<(Row, &str)> =
+        rows.iter().flat_map(|row| row.alternates.iter().map(move |alternate| (*row, *alternate))).collect();
+    let size = (sites.len() as f64).sqrt();
+    let loadings = |site: usize| [1.0 / size, if site % 2 == 0 { 1.0 / size } else { -1.0 / size }];
+    let frequency = |site: usize| 0.1 + 0.1 * (site % 8) as f64;
+    let scale = |site: usize| (2.0 * frequency(site) * (1.0 - frequency(site))).sqrt();
+    let list = |value: &dyn Fn(usize) -> f64| {
+        let values: Vec<String> = (0..sites.len()).map(|site| format!("{:e}", value(site))).collect();
+        values.join(",")
+    };
+    let keys: Vec<String> = sites
+        .iter()
+        .map(|(row, alternate)| {
+            let Row { chromosome, position, reference, .. } = row;
+            format!(r#"{{"chromosome":"{chromosome}","position":{position},"alleles":["{reference}","{alternate}"]}}"#)
+        })
+        .collect();
+    let model = format!(
+        r#"{{"n_samples":100,"n_variants":{count},"scaler":{{"frequencies":[{}],"scales":[{}]}},"eigenvalues":[2.0,1.0],"singular_values":[14.0,10.0],"loadings":{{"nrows":{count},"ncols":2,"data":[{},{}]}},"component_weighted_norms_sq":[1.0,1.0],"variant_keys":[{}]}}"#,
+        list(&frequency),
+        list(&scale),
+        list(&|site| loadings(site)[0]),
+        list(&|site| loadings(site)[1]),
+        keys.join(","),
+        count = sites.len(),
+    );
+    let place = |person: usize| {
+        let ([mut aa, mut ab, mut bb], [mut ya, mut yb]) = ([0.0; 3], [0.0; 2]);
+        for (site, (row, _)) in sites.iter().enumerate() {
+            if let Some(copies) = row.copies[person] {
+                let [a, b] = loadings(site);
+                let value = (f64::from(copies) - 2.0 * frequency(site)) / scale(site);
+                (aa, ab, bb) = (aa + a * a, ab + a * b, bb + b * b);
+                (ya, yb) = (ya + a * value, yb + b * value);
+            }
+        }
+        let determinant = aa * bb - ab * ab;
+        [(ya * bb - yb * ab) / determinant, (yb * aa - ya * ab) / determinant]
+    };
+    (model, (0..rows[0].copies.len()).map(place).collect())
+}
+
+/// Checks that `gnomon project` puts the people of `genotypes` at `places` on `model`.
+fn assert_places(genotypes: &Path, model: &str, places: &[[f64; 2]], what: &str) {
+    fs::write(genotypes.with_extension("hwe.json"), model).unwrap();
+    let mut args = vec![OsStr::new("project"), genotypes.as_os_str()];
+    if genotypes.extension() == Some(OsStr::new("pgen")) {
+        args.extend(["--build", "38"].map(OsStr::new));
+    }
+    let output = run(env!("CARGO_BIN_EXE_gnomon"), genotypes.parent().unwrap(), &args);
+    assert_success(&output);
+    let matrix = fs::read(genotypes.with_extension("projection_scores.bin")).unwrap();
+    let word = |at: usize| <[u8; 8]>::try_from(&matrix[at..at + 8]).unwrap();
+    let shape = [12, 20].map(|at| u64::from_le_bytes(word(at)) as usize);
+    assert_eq!(shape, [places.len(), 2], "{what}");
+    for (person, place) in places.iter().enumerate() {
+        for (component, expected) in place.iter().enumerate() {
+            let score = f64::from_le_bytes(word(32 + 8 * (component * places.len() + person)));
+            assert!(
+                (score - expected).abs() < 1e-10,
+                "{what}, person {person}, component {component}: {score} instead of {expected}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+}
+
+/// Every way to write `rows` puts the people at the same place on a model's components.
+fn assert_every_format_places(rows: &[Row], sex: u8) {
+    let (model, places) = model_and_places(rows);
+    for unseen in [Unseen::Named, Unseen::Unnamed] {
+        let dir = tempdir().unwrap();
+        write_plink(dir.path(), rows, sex, unseen);
+        assert_places(&dir.path().join("P.bed"), &model, &places, &format!("PLINK, unseen alleles {unseen:?}"));
+        write_pgen(dir.path(), rows, sex, unseen);
+        assert_places(&dir.path().join("Q.pgen"), &model, &places, &format!("PLINK 2, unseen alleles {unseen:?}"));
+        write_vcf(dir.path(), rows, ["0/0", "0/1", "1/1"], unseen);
+        assert_places(&dir.path().join("P.vcf"), &model, &places, &format!("VCF, unseen alleles {unseen:?}"));
+    }
+}
+
+/// People who all carry one allele at some of a model's sites, on either side of it, at a site with
+/// two of the model's SNPs, and with calls missing.
+#[test]
+fn people_stand_at_one_place_whether_or_not_the_allele_they_lack_is_named() {
+    let rows = [
+        row(1010, "A", &["G"], &[Some(0), Some(0), None]),
+        row(1040, "C", &["T"], &[Some(0), Some(1), Some(2)]),
+        row(1070, "G", &["A"], &[Some(2), Some(2), Some(2)]),
+        row(1100, "T", &["C", "G"], &[Some(0), Some(0), Some(0)]),
+        row(1130, "A", &["T"], &[Some(0), Some(0), Some(0)]),
+        row(1160, "C", &["A"], &[Some(1), Some(0), None]),
+        row(1190, "G", &["C"], &[Some(2), Some(2), None]),
+    ];
+    assert_every_format_places(&rows, 0);
+}
+
+/// A man's X, called in a VCF as one allele or as two copies of it.
+#[test]
+fn a_mans_x_puts_him_at_one_place_however_a_vcf_calls_it() {
+    let x = |position, reference, alternates, copies| Row {
+        chromosome: "X",
+        ..row(position, reference, alternates, copies)
+    };
+    let rows = [
+        x(5_000_000, "A", &["G"], &[Some(0)]),
+        x(5_000_100, "C", &["T"], &[Some(2)]),
+        x(5_000_200, "G", &["A"], &[Some(2)]),
+        x(5_000_300, "T", &["C"], &[Some(0)]),
+    ];
+    assert_every_format_places(&rows, 1);
+    let (model, places) = model_and_places(&rows);
+    for unseen in [Unseen::Named, Unseen::Unnamed] {
+        let dir = tempdir().unwrap();
+        write_vcf(dir.path(), &rows, ["0", "?", "1"], unseen);
+        assert_places(&dir.path().join("P.vcf"), &model, &places, &format!("one allele, unseen {unseen:?}"));
+    }
+}
+
 /// One person, with the effect allele on either side, a palindrome, two copies of the ALT, a
 /// missing call, and two rows of one score that put different alleles beside the one the person
 /// carries, which are two variants of the score.
@@ -284,9 +407,10 @@ fn bases(mut state: u64, len: usize) -> String {
     (0..len).map(next).collect()
 }
 
-/// A man's consumer file, which writes what he carries and never an allele he lacks, scores as his
-/// PLINK and VCF files do: on the score's build, lifted to it, with calls placed on a panel, and
-/// written on the opposite strand. A file too short to show its build is refused.
+/// A man's consumer file, which writes what he carries and never an allele he lacks, scores and
+/// stands on a model's components as his PLINK and VCF files do: on the score's build, lifted to it,
+/// with calls placed on a panel, and written on the opposite strand. A file too short to show its
+/// build is refused.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
@@ -342,6 +466,9 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
     let filler: Vec<Row> = (0..2400u32)
         .map(|index| site("1", 2000 + 20 * index, false, if index % 2 == 0 { &[Some(0)] } else { &[Some(1)] }))
         .collect();
+    let everything = [&rows[..5], &filler[..], &rows[5..]].concat();
+    assert_every_format_places(&everything, 1);
+    let (model, places) = model_and_places(&everything);
     let dir = tempdir().unwrap();
     let cache = dir.path().join("cache");
     let references = cache.join("convert_genome/refs");
@@ -432,5 +559,17 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
         // The converter names the person after the file.
         let want = want.replace("P1\t", &format!("{name}\t"));
         assert_eq!(fs::read_to_string(with_suffix(&out, "sscore")).unwrap(), want);
+        let folders = |of: &Path| -> Vec<_> {
+            fs::read_dir(of).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.is_dir()).collect()
+        };
+        // The conversion is in a folder of its own in the cache named after the file.
+        let converted = folders(&dir.path().join("out/gnomon_score_cache"))
+            .into_iter()
+            .filter(|cache| cache.file_name().unwrap().to_string_lossy().starts_with(&format!("{name}.")))
+            .flat_map(|cache| folders(&cache))
+            .map(|conversion| conversion.join("genotypes.bed"))
+            .find(|bed| bed.is_file())
+            .unwrap();
+        assert_places(&converted, &model, &places, name);
     }
 }
