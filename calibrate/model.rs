@@ -8,7 +8,7 @@ use gam::families::survival::predict::fit_result_from_saved_model_for_prediction
 use gam::predict::{FittedModelPredictExt, PosteriorMeanOptions};
 
 use crate::calibrate::runtime::on_gam_pool;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -132,12 +132,6 @@ pub struct SurvivalModelConfig {
     pub time_wiggle: Option<SurvivalTimeWiggleConfig>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SurvivalRiskType {
-    Net,
-    Crude,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ModelFamily {
     Gam(LinkFunction),
@@ -202,11 +196,18 @@ pub struct TrainedModel {
     pub(super) format_version: u32,
     pub config: ModelConfig,
     pub saved: FittedModelPayload,
+    /// A survival model's fit of the competing event, which absolute risk needs beside `saved`, the
+    /// target event's. `None` when the training rows hold no competing event, when gam refused the
+    /// fit, and in every other model family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub competing: Option<FittedModelPayload>,
 }
 
-/// Version 3 smooths the PCs jointly. Version 2 fitted one smooth per PC; such a
+/// Version 4 may carry the competing event's fit; version 3, the first with one joint smooth of the
+/// PCs, is read as a version 4 bundle without it. Version 2 fitted one smooth per PC; such a
 /// bundle is refused by name at load, never read.
-pub(super) const MODEL_BUNDLE_VERSION: u32 = 3;
+pub(super) const MODEL_BUNDLE_VERSION: u32 = 4;
+const JOINT_PC_BUNDLE_VERSION: u32 = 3;
 const PER_PC_BUNDLE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,14 +223,17 @@ pub struct SurvivalPrediction {
     pub cumulative_hazard_entry: Array1<f64>,
     pub cumulative_hazard_exit: Array1<f64>,
     /// `1 − exp(−H)` of the target event's cause-specific hazard at entry and
-    /// exit: net risk, the risk were the competing event censoring independent
-    /// of it, not the cumulative incidence the competing event lowers (#2384).
+    /// exit: net risk, the risk were the competing event unable to occur.
     pub net_risk_entry: Array1<f64>,
     pub net_risk_exit: Array1<f64>,
+    /// Net risk over the window, for a person event-free at entry.
     pub conditional_risk: Array1<f64>,
     pub logit_risk: Array1<f64>,
     pub logit_risk_se: Option<Array1<f64>>,
-    pub logit_risk_design: Option<Array2<f64>>,
+    /// The probability that a person event-free at entry has the target event by
+    /// exit, given that the competing event may come first; `None` from a model
+    /// without the competing event's fit.
+    pub absolute_risk: Option<Array1<f64>>,
 }
 
 #[derive(Debug)]
@@ -443,19 +447,21 @@ fn with_predictor<R>(
 
 impl TrainedModel {
     fn validate(&self) -> Result<(), ModelError> {
-        if self.format_version != MODEL_BUNDLE_VERSION {
+        if !(JOINT_PC_BUNDLE_VERSION..=MODEL_BUNDLE_VERSION).contains(&self.format_version) {
             return Err(ModelError::Serde(format!(
                 "unsupported calibration model version {}; expected {MODEL_BUNDLE_VERSION}",
                 self.format_version
             )));
         }
-        let saved = FittedModel::from_payload(self.saved.clone());
-        saved
-            .validate_for_persistence()
-            .map_err(|error| ModelError::Serde(error.to_string()))?;
-        saved
-            .validate_numeric_finiteness()
-            .map_err(|error| ModelError::Serde(error.to_string()))?;
+        for payload in std::iter::once(&self.saved).chain(&self.competing) {
+            let saved = FittedModel::from_payload(payload.clone());
+            saved
+                .validate_for_persistence()
+                .map_err(|error| ModelError::Serde(error.to_string()))?;
+            saved
+                .validate_numeric_finiteness()
+                .map_err(|error| ModelError::Serde(error.to_string()))?;
+        }
         Ok(())
     }
 
@@ -504,13 +510,14 @@ impl TrainedModel {
             return Err(ModelError::Serde(format!(
                 "{path} is a version {PER_PC_BUNDLE_VERSION} calibration bundle, which fits one smooth per \
                  principal component; gnomon no longer fits or predicts that model. Retrain it: \
-                 version {MODEL_BUNDLE_VERSION} smooths the PCs jointly."
+                 this gnomon smooths the PCs jointly."
             )));
         }
-        if version != Some(u64::from(MODEL_BUNDLE_VERSION)) {
+        let readable = u64::from(JOINT_PC_BUNDLE_VERSION)..=u64::from(MODEL_BUNDLE_VERSION);
+        if !version.is_some_and(|version| readable.contains(&version)) {
             return Err(ModelError::Serde(format!(
-                "{path} is calibration bundle version {}; this gnomon reads version \
-                 {MODEL_BUNDLE_VERSION}",
+                "{path} is calibration bundle version {}; this gnomon reads versions \
+                 {JOINT_PC_BUNDLE_VERSION} to {MODEL_BUNDLE_VERSION}",
                 version.map_or_else(|| "(none)".to_string(), |version| version.to_string())
             )));
         }
@@ -575,6 +582,7 @@ impl TrainedModel {
         self.predict_mean(p_new, sex_new, pcs_new)
     }
 
+    /// Each row's risk of the target event over its own `(age_entry, age_exit]`.
     pub fn predict_survival(
         &self,
         age_entry: ArrayView1<f64>,
@@ -582,7 +590,6 @@ impl TrainedModel {
         p_new: ArrayView1<f64>,
         sex_new: ArrayView1<f64>,
         pcs_new: ArrayView2<f64>,
-        risk_type: SurvivalRiskType,
     ) -> Result<SurvivalPrediction, ModelError> {
         let n = p_new.len();
         if age_entry.len() != n || age_exit.len() != n || sex_new.len() != n || pcs_new.nrows() != n
@@ -601,93 +608,199 @@ impl TrainedModel {
             ));
         }
 
-        // Build a (covariate) data matrix in training-header order, then
-        // append entry/exit time columns under whatever names the SavedModel
-        // recorded as `survival_entry` / `survival_exit`.
-        let (cov_data, mut col_map) = build_predict_data(&self.saved, p_new, sex_new, pcs_new)?;
-        let entry_name = self.saved.survival_entry.clone().ok_or_else(|| {
-            ModelError::Predict("survival model is missing entry column metadata".into())
-        })?;
-        let exit_name = self.saved.survival_exit.clone().ok_or_else(|| {
-            ModelError::Predict("survival model is missing exit column metadata".into())
-        })?;
-        let n_cov = cov_data.ncols();
-        let mut data = Array2::<f64>::zeros((n, n_cov + 2));
-        if n_cov > 0 {
-            data.slice_mut(ndarray::s![.., 0..n_cov]).assign(&cov_data);
+        let target = CauseHazard::new(&self.saved, age_entry, p_new, sex_new, pcs_new)?;
+        let rows: Vec<usize> = (0..n).collect();
+        let mut prediction = survival_risks_from_hazards(
+            target.cumulative(&rows, age_entry)?,
+            target.cumulative(&rows, age_exit)?,
+        )?;
+        if let Some(saved) = &self.competing {
+            let competing = CauseHazard::new(saved, age_entry, p_new, sex_new, pcs_new)?;
+            prediction.absolute_risk = Some(absolute_risks(age_entry, age_exit, |rows, ages| {
+                Ok([target.cumulative(rows, ages)?, competing.cumulative(rows, ages)?])
+            })?);
         }
-        data.column_mut(n_cov).assign(&age_entry);
-        data.column_mut(n_cov + 1).assign(&age_exit);
-        col_map.insert(entry_name, n_cov);
-        col_map.insert(exit_name, n_cov + 1);
-
-        // Crude (cause-specific competing-risk) survival prediction would
-        // need a companion-mortality model that gam's one-hazard predictor
-        // does not surface end-to-end (its CLI rejects `spec=crude` for the
-        // same reason). Refuse early with a clear error rather than
-        // panicking partway through prediction.
-        if matches!(risk_type, SurvivalRiskType::Crude) {
-            return Err(ModelError::Predict(
-                "crude (competing-risk) survival prediction is not supported by gam's \
-                 one-hazard predictor; refit / export a net survival model and combine \
-                 cause-specific hazards externally"
-                    .to_string(),
-            ));
-        }
-
-        let model = FittedModel::from_payload(self.saved.clone());
-        let primary_offset = Array1::<f64>::zeros(n);
-        let noise_offset = Array1::<f64>::zeros(n);
-
-        // Per-row exit cumulative hazard (one column at age_exit). The plug-in
-        // estimand keeps entry and exit hazards on one coefficient vector, so
-        // their difference is a conditional risk.
-        let exit_req = SurvivalPredictRequest {
-            model: &model,
-            data: data.view(),
-            col_map: &col_map,
-            training_headers: model.payload().training_headers.as_ref(),
-            primary_offset: &primary_offset,
-            noise_offset: &noise_offset,
-            time_grid: None,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        };
-        let exit_result =
-            on_gam_pool(|| predict_survival(exit_req, SurvivalPredictionCovarianceMode::Conditional))
-                .map_err(ModelError::Predict)?
-                .map_err(|error| ModelError::Predict(error.to_string()))?;
-        let cumulative_hazard_exit = exit_result.cumulative_hazard.column(0).to_owned();
-
-        // Per-row entry cumulative hazard. gam's predict_survival evaluates
-        // every row at `age_exit` (per_row_eval) when `time_grid` is None;
-        // to extract the hazard at each row's entry time we swap age_exit
-        // for age_entry in the predict matrix and call again. Calling twice
-        // is the idiomatic API surface here — gam doesn't expose a per-row
-        // grid.
-        let mut entry_data = data.clone();
-        for i in 0..n {
-            entry_data[[i, n_cov + 1]] = age_entry[i];
-        }
-        let entry_req = SurvivalPredictRequest {
-            model: &model,
-            data: entry_data.view(),
-            col_map: &col_map,
-            training_headers: model.payload().training_headers.as_ref(),
-            primary_offset: &primary_offset,
-            noise_offset: &noise_offset,
-            time_grid: None,
-            with_uncertainty: false,
-            estimand: SurvivalPredictEstimand::Plugin,
-        };
-        let entry_result =
-            on_gam_pool(|| predict_survival(entry_req, SurvivalPredictionCovarianceMode::Conditional))
-                .map_err(ModelError::Predict)?
-                .map_err(|error| ModelError::Predict(error.to_string()))?;
-        let cumulative_hazard_entry = entry_result.cumulative_hazard.column(0).to_owned();
-
-        survival_risks_from_hazards(cumulative_hazard_entry, cumulative_hazard_exit)
+        Ok(prediction)
     }
+}
+
+/// One cause's saved hazard model beside its prediction table: the covariates in training order, then
+/// each row's entry and exit age.
+struct CauseHazard {
+    model: FittedModel,
+    table: Array2<f64>,
+    columns: HashMap<String, usize>,
+}
+
+impl CauseHazard {
+    fn new(
+        saved: &FittedModelPayload,
+        age_entry: ArrayView1<f64>,
+        p: ArrayView1<f64>,
+        sex: ArrayView1<f64>,
+        pcs: ArrayView2<f64>,
+    ) -> Result<Self, ModelError> {
+        let (covariates, mut columns) = build_predict_data(saved, p, sex, pcs)?;
+        let entry = covariates.ncols();
+        for (name, role, index) in [
+            (&saved.survival_entry, "entry", entry),
+            (&saved.survival_exit, "exit", entry + 1),
+        ] {
+            let name = name.clone().ok_or_else(|| {
+                ModelError::Predict(format!("survival model is missing {role} column metadata"))
+            })?;
+            columns.insert(name, index);
+        }
+        let mut table = Array2::<f64>::zeros((p.len(), entry + 2));
+        table.slice_mut(s![.., ..entry]).assign(&covariates);
+        table.column_mut(entry).assign(&age_entry);
+        Ok(Self { model: FittedModel::from_payload(saved.clone()), table, columns })
+    }
+
+    /// gam's plug-in cumulative hazard of each listed row at its own age. The plug-in estimand reads
+    /// every age off one coefficient vector, so hazards at two ages difference to a conditional risk.
+    fn cumulative(&self, rows: &[usize], ages: ArrayView1<f64>) -> Result<Array1<f64>, ModelError> {
+        let mut table = self.table.select(Axis(0), rows);
+        let exit = table.ncols() - 1;
+        table.column_mut(exit).assign(&ages);
+        let offset = Array1::<f64>::zeros(rows.len());
+        let request = SurvivalPredictRequest {
+            model: &self.model,
+            data: table.view(),
+            col_map: &self.columns,
+            training_headers: self.model.payload().training_headers.as_ref(),
+            primary_offset: &offset,
+            noise_offset: &offset,
+            // Without a grid gam evaluates every row at its exit column.
+            time_grid: None,
+            with_uncertainty: false,
+            estimand: SurvivalPredictEstimand::Plugin,
+        };
+        let prediction =
+            on_gam_pool(|| predict_survival(request, SurvivalPredictionCovarianceMode::Conditional))
+                .map_err(ModelError::Predict)?
+                .map_err(|error| ModelError::Predict(error.to_string()))?;
+        Ok(prediction.cumulative_hazard.column(0).to_owned())
+    }
+}
+
+/// The most that halving every cell of a row's age window may still move its absolute risk when the
+/// integration stops.
+const ABSOLUTE_RISK_TOLERANCE: f64 = 1e-6;
+/// The fewest and the most cells of an age window.
+const WINDOW_CELLS: std::ops::RangeInclusive<usize> = 16..=4096;
+
+/// Each row's probability of the target event in `(age_entry, age_exit]` given no event of either
+/// kind by `age_entry`:
+///
+/// `∫ exp(−ΔH_target(u) − ΔH_competing(u)) dH_target(u)`, with `ΔH` the hazard accumulated since entry.
+///
+/// `cumulative_hazards` returns both causes' cumulative hazards, target first, of the listed rows at
+/// the given ages. Only cumulative hazards enter: over a cell of the window the fall in event-free
+/// survival is exact, and `share_rule` splits it between the causes. Its error is quadratic in the
+/// cell width, so a mesh and its halves extrapolate to a quartic one. Every row halves its own cells
+/// until it settles, so its risk does not depend on the rows predicted beside it.
+fn absolute_risks(
+    age_entry: ArrayView1<f64>,
+    age_exit: ArrayView1<f64>,
+    cumulative_hazards: impl Fn(&[usize], ArrayView1<f64>) -> Result<[Array1<f64>; 2], ModelError>,
+) -> Result<Array1<f64>, ModelError> {
+    let mut risks = Array1::zeros(age_entry.len());
+    // The rows still being refined, each with both hazards at its cell boundaries in age order.
+    let mut rows: Vec<usize> = (0..age_entry.len()).collect();
+    let mut curves: Vec<Vec<[f64; 2]>> = vec![Vec::new(); rows.len()];
+    let hazards_at = |rows: &[usize], numerator: usize, cells: usize| {
+        let fraction = numerator as f64 / cells as f64;
+        let ages: Array1<f64> = rows
+            .iter()
+            .map(|&row| age_entry[row] + fraction * (age_exit[row] - age_entry[row]))
+            .collect();
+        cumulative_hazards(rows, ages.view())
+    };
+    let mut cells = *WINDOW_CELLS.start();
+    for boundary in 0..=cells {
+        let [target, competing] = hazards_at(&rows, boundary, cells)?;
+        for (index, curve) in curves.iter_mut().enumerate() {
+            curve.push([target[index], competing[index]]);
+        }
+    }
+    loop {
+        let mut open_rows = Vec::new();
+        let mut open_curves = Vec::new();
+        for (row, curve) in rows.into_iter().zip(curves) {
+            if let Some(cell) = curve.windows(2).position(|ends| !hazards_accumulate(&ends[0], &ends[1])) {
+                return Err(ModelError::Predict(format!(
+                    "a cumulative hazard at row {} is not finite or falls between ages {} and {}",
+                    row + 1,
+                    age_entry[row],
+                    age_entry[row]
+                        + (cell + 1) as f64 / cells as f64 * (age_exit[row] - age_entry[row]),
+                )));
+            }
+            let [quarter, half, full] = [4, 2, 1].map(|stride| share_rule(&curve, stride));
+            let extrapolated = full + (full - half) / 3.0;
+            if (extrapolated - (half + (half - quarter) / 3.0)).abs() <= ABSOLUTE_RISK_TOLERANCE {
+                risks[row] = extrapolated;
+            } else {
+                open_rows.push(row);
+                open_curves.push(curve);
+            }
+        }
+        rows = open_rows;
+        if rows.is_empty() {
+            return Ok(risks);
+        }
+        cells *= 2;
+        if !WINDOW_CELLS.contains(&cells) {
+            return Err(ModelError::Predict(format!(
+                "the absolute risk at row {} did not settle to {ABSOLUTE_RISK_TOLERANCE} over {} cells of its age window",
+                rows[0] + 1,
+                WINDOW_CELLS.end()
+            )));
+        }
+        // Halving keeps every boundary and adds the odd ones of the finer mesh.
+        curves = open_curves;
+        let mut middles: Vec<Vec<[f64; 2]>> = vec![Vec::with_capacity(cells / 2); rows.len()];
+        for boundary in (1..cells).step_by(2) {
+            let [target, competing] = hazards_at(&rows, boundary, cells)?;
+            for (index, middle) in middles.iter_mut().enumerate() {
+                middle.push([target[index], competing[index]]);
+            }
+        }
+        for (curve, middle) in curves.iter_mut().zip(middles) {
+            let mut refined: Vec<[f64; 2]> = Vec::with_capacity(cells + 1);
+            for (boundary, middle) in curve.iter().zip(middle) {
+                refined.extend([*boundary, middle]);
+            }
+            refined.extend(curve.last());
+            *curve = refined;
+        }
+    }
+}
+
+/// Whether both cumulative hazards are finite at the later age and no lower there than at the earlier
+/// one, up to rounding.
+fn hazards_accumulate(earlier: &[f64; 2], later: &[f64; 2]) -> bool {
+    earlier.iter().zip(later).all(|(&earlier, &later)| {
+        later.is_finite() && later - earlier >= -1e-12 * (1.0 + earlier.abs())
+    })
+}
+
+/// The target events per person event-free at the first boundary, over cells of `stride` steps of
+/// `curve`, with each cell's events split between the causes in proportion to the hazard each
+/// accumulates over it.
+fn share_rule(curve: &[[f64; 2]], stride: usize) -> f64 {
+    let mut event_free = 1.0f64;
+    let mut events = 0.0;
+    for cell in curve.windows(stride + 1).step_by(stride) {
+        let [target, competing] = [0, 1].map(|cause| cell[stride][cause] - cell[0][cause]);
+        let hazard = target + competing;
+        if hazard > 0.0 {
+            events += event_free * -(-hazard).exp_m1() * (target / hazard);
+            event_free *= (-hazard).exp();
+        }
+    }
+    events
 }
 
 fn survival_risks_from_hazards(
@@ -726,7 +839,7 @@ fn survival_risks_from_hazards(
         conditional_risk,
         logit_risk,
         logit_risk_se: None,
-        logit_risk_design: None,
+        absolute_risk: None,
     })
 }
 
@@ -768,6 +881,161 @@ mod tests {
         ] {
             assert!(survival_risks_from_hazards(array![entry], array![exit]).is_err());
         }
+    }
+
+    /// A cause-specific hazard with `exp(−H(t)) = Φ(−η(t))`,
+    /// `η(t) = √(1 + b²)·(c·(ln t − ln m) + γ·sex) + b·z`: the law calibrate's survival model fits,
+    /// for a score `z ~ N(0, 1)`.
+    struct ProbitCause {
+        slope: f64,
+        steepness: f64,
+        median_age: f64,
+        sex_effect: f64,
+    }
+
+    impl ProbitCause {
+        fn cumulative_hazard(&self, age: f64, z: f64, sex: f64) -> f64 {
+            let index = self.steepness * (age / self.median_age).ln() + self.sex_effect * sex;
+            let eta = (1.0 + self.slope * self.slope).sqrt() * index + self.slope * z;
+            -gam::probability::normal_cdf(-eta).ln()
+        }
+
+        /// The age at which the cumulative hazard reaches `hazard`, by bisection.
+        fn age_at(&self, hazard: f64, z: f64, sex: f64) -> f64 {
+            let (mut low, mut high) = (1.0, 1e4);
+            for _ in 0..80 {
+                let middle = 0.5 * (low + high);
+                if self.cumulative_hazard(middle, z, sex) < hazard {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            0.5 * (low + high)
+        }
+    }
+
+    const TARGET: ProbitCause =
+        ProbitCause { slope: 0.6, steepness: 2.2, median_age: 95.0, sex_effect: 0.2 };
+    const DEATH: ProbitCause =
+        ProbitCause { slope: 0.1, steepness: 4.0, median_age: 88.0, sex_effect: 0.3 };
+
+    /// #2384's simulation: 20,000 people event-free at 60 and followed to 80, whose target event and
+    /// death come from two known hazards. The absolute risk of those hazards must match the share who
+    /// have the target event first, overall and in every fifth of the score; the net risk must not.
+    #[test]
+    fn absolute_risk_matches_simulated_incidence_under_a_competing_event() {
+        use rand::{RngExt, SeedableRng};
+
+        let n = 20_000;
+        let (entry, exit) = (60.0, 80.0);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(2384);
+        let sexes: Vec<f64> = (0..n).map(|person| (person % 2) as f64).collect();
+        // Scores ascend through the normal quantiles, so each fifth of them is a slice.
+        let scores: Vec<f64> = (0..n)
+            .map(|person| {
+                gam::probability::standard_normal_quantile((person as f64 + 0.5) / n as f64)
+                    .expect("a quantile in (0, 1)")
+            })
+            .collect();
+        let had_target: Vec<f64> = (0..n)
+            .map(|person| {
+                let (z, sex) = (scores[person], sexes[person]);
+                let [target, death] = [&TARGET, &DEATH].map(|cause| {
+                    // An event-free person's further hazard until an event is a unit exponential.
+                    let further = -(1.0 - rng.random::<f64>()).ln();
+                    cause.age_at(cause.cumulative_hazard(entry, z, sex) + further, z, sex)
+                });
+                f64::from(u8::from(target <= exit && target < death))
+            })
+            .collect();
+
+        let (entries, exits) = (Array1::from_elem(n, entry), Array1::from_elem(n, exit));
+        let absolute = absolute_risks(entries.view(), exits.view(), |rows, ages| {
+            Ok([&TARGET, &DEATH].map(|cause| {
+                rows.iter()
+                    .zip(ages.iter())
+                    .map(|(&row, &age)| cause.cumulative_hazard(age, scores[row], sexes[row]))
+                    .collect::<Array1<f64>>()
+            }))
+        })
+        .expect("absolute risks");
+        let net: Vec<f64> = (0..n)
+            .map(|person| {
+                let hazard = |age| TARGET.cumulative_hazard(age, scores[person], sexes[person]);
+                -(hazard(entry) - hazard(exit)).exp_m1()
+            })
+            .collect();
+        assert!(absolute.iter().zip(&net).all(|(absolute, net)| absolute < net));
+
+        // (observed − expected) over its standard deviation if the risks are the truth.
+        let z_score = |risks: &[f64], people: std::ops::Range<usize>| {
+            let (mut excess, mut variance) = (0.0, 0.0);
+            for person in people {
+                excess += had_target[person] - risks[person];
+                variance += risks[person] * (1.0 - risks[person]);
+            }
+            excess / f64::sqrt(variance)
+        };
+        let absolute = absolute.to_vec();
+        for fifth in 0..5 {
+            let z = z_score(&absolute, fifth * n / 5..(fifth + 1) * n / 5);
+            assert!(z.abs() < 4.0, "score fifth {fifth}: z = {z}");
+        }
+        let (absolute_z, net_z) = (z_score(&absolute, 0..n), z_score(&net, 0..n));
+        assert!(absolute_z.abs() < 4.0, "absolute risk: z = {absolute_z}");
+        assert!(net_z < -10.0, "net risk: z = {net_z}");
+    }
+
+    #[test]
+    fn absolute_risk_integrates_to_its_tolerance_and_equals_net_risk_without_a_competing_hazard() {
+        // Proportional hazards share every cell in one ratio, so the integral is closed form.
+        let (entries, exits) = (array![0.0, 40.0, 60.0, 0.0], array![80.0, 41.0, 60.0, 110.0]);
+        let gompertz = |age: f64| 1e-4 * (0.09 * age).exp_m1();
+        let risk = |competing: f64| {
+            absolute_risks(entries.view(), exits.view(), |rows, ages| {
+                assert_eq!(rows.len(), ages.len());
+                Ok([ages.mapv(gompertz), ages.mapv(|age| competing * gompertz(age))])
+            })
+            .expect("absolute risks")
+        };
+        for (row, (&entry, &exit)) in entries.iter().zip(exits.iter()).enumerate() {
+            let accumulated = gompertz(exit) - gompertz(entry);
+            assert!((risk(0.0)[row] - -(-accumulated).exp_m1()).abs() < 1e-12);
+            assert!((risk(3.0)[row] - -(-4.0 * accumulated).exp_m1() / 4.0).abs() < 1e-12);
+        }
+
+        // Two causes of different shapes, against Simpson's rule on the density in closed form.
+        let hazards = |age: f64| [(age / 90.0).powi(3), (age / 80.0).powi(7)];
+        let crude = absolute_risks(array![0.0].view(), array![80.0].view(), |rows, ages| {
+            assert_eq!(rows, [0]);
+            Ok([0, 1].map(|cause| ages.mapv(|age| hazards(age)[cause])))
+        })
+        .expect("absolute risk");
+        let density = |age: f64| {
+            let [target, competing] = hazards(age);
+            (-target - competing).exp() * 3.0 * age.powi(2) / 90.0f64.powi(3)
+        };
+        let step = 80.0 / 20_000.0;
+        let simpson: f64 = (0..10_000)
+            .map(|panel| {
+                let left = 2.0 * step * f64::from(panel);
+                step / 3.0
+                    * (density(left) + 4.0 * density(left + step) + density(left + 2.0 * step))
+            })
+            .sum();
+        assert!((crude[0] - simpson).abs() < ABSOLUTE_RISK_TOLERANCE, "{} vs {simpson}", crude[0]);
+    }
+
+    #[test]
+    fn absolute_risk_refuses_a_falling_cumulative_hazard_by_row_and_age() {
+        let error = absolute_risks(array![50.0, 60.0].view(), array![58.0, 68.0].view(), |rows, ages| {
+            let falling = |(&row, &age): (&usize, &f64)| if row == 1 { -age } else { age };
+            Ok([ages.to_owned(), rows.iter().zip(ages.iter()).map(falling).collect()])
+        })
+        .expect_err("a falling hazard")
+        .to_string();
+        assert!(error.contains("row 2 ") && error.contains("ages 60 and 60.5"), "{error}");
     }
 
     #[test]

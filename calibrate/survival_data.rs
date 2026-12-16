@@ -1,10 +1,9 @@
 use crate::calibrate::survival::{
-    CovariateViews, SurvivalError, SurvivalPredictionInputs, SurvivalTrainingData,
-    validate_survival_inputs,
+    SurvivalError, SurvivalTrainingData, validate_survival_predictors, validate_survival_training,
 };
 use ndarray::{Array1, Array2};
 use polars::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 use thiserror::Error;
@@ -30,14 +29,6 @@ pub enum SurvivalDataError {
     },
     #[error("Missing or null values were found in the column '{0}'.")]
     MissingValues(String),
-    #[error(
-        "Column '{column_name}' has {found} rows but {expected} were expected based on age_entry."
-    )]
-    LengthMismatch {
-        column_name: String,
-        expected: usize,
-        found: usize,
-    },
     #[error("Validation error: {0}")]
     Validation(#[from] SurvivalError),
 }
@@ -48,371 +39,103 @@ pub struct SurvivalTrainingBundle {
     pub data: SurvivalTrainingData,
 }
 
-/// Owned arrays backing `SurvivalPredictionInputs` alongside the raw covariates.
+/// The rows of a prediction table: each person's identifier, age window and predictors.
 #[derive(Debug)]
 pub struct SurvivalPredictionData {
     /// Each row's identifier, from the required `sample_id` column exactly as written.
     pub sample_ids: Vec<String>,
     pub age_entry: Array1<f64>,
     pub age_exit: Array1<f64>,
-    pub event_target: Array1<u8>,
-    pub event_competing: Array1<u8>,
-    pub sample_weight: Array1<f64>,
     pub pgs: Array1<f64>,
     pub sex: Array1<f64>,
     pub pcs: Array2<f64>,
-    pub extra_static_covariates: Array2<f64>,
-    pub extra_static_names: Vec<String>,
 }
 
-impl SurvivalPredictionData {
-    /// Borrow the owned arrays as `SurvivalPredictionInputs` suitable for scoring.
-    pub fn as_inputs(&self) -> SurvivalPredictionInputs<'_> {
-        SurvivalPredictionInputs {
-            age_entry: self.age_entry.view(),
-            age_exit: self.age_exit.view(),
-            event_target: self.event_target.view(),
-            event_competing: self.event_competing.view(),
-            sample_weight: self.sample_weight.view(),
-            covariates: CovariateViews {
-                pgs: self.pgs.view(),
-                sex: self.sex.view(),
-                pcs: self.pcs.view(),
-                static_covariates: self.extra_static_covariates.view(),
-            },
-        }
-    }
-}
-
-/// Minimal prediction-only covariates without outcome columns.
-/// Use this for inference when you don't have outcome data (age_exit, events).
-#[derive(Debug)]
-pub struct SurvivalPredictionCovariates {
-    pub age_entry: Array1<f64>,
-    pub pgs: Array1<f64>,
-    pub sex: Array1<f64>,
-    pub pcs: Array2<f64>,
-    pub extra_static_covariates: Array2<f64>,
-    pub extra_static_names: Vec<String>,
-}
-
-impl SurvivalPredictionCovariates {
-    /// Get covariates as a flat array for a single individual at index `i`.
-    /// Layout: [pgs, sex, pcs..., extra_static...]
-    pub fn covariates_for(&self, i: usize) -> Array1<f64> {
-        let n_pcs = self.pcs.ncols();
-        let n_extra = self.extra_static_covariates.ncols();
-        let mut cov = Array1::<f64>::zeros(2 + n_pcs + n_extra);
-        cov[0] = self.pgs[i];
-        cov[1] = self.sex[i];
-        for (j, val) in self.pcs.row(i).iter().enumerate() {
-            cov[2 + j] = *val;
-        }
-        for (j, val) in self.extra_static_covariates.row(i).iter().enumerate() {
-            cov[2 + n_pcs + j] = *val;
-        }
-        cov
-    }
-}
+/// The columns a prediction needs, and those only training reads. A prediction table may hold the
+/// second kind; they are ignored.
+const PREDICTION_COLUMNS: [&str; 5] = ["sample_id", "age_entry", "age_exit", "pgs", "sex"];
+const TRAINING_COLUMNS: [&str; 3] = ["event_target", "event_competing", "sample_weight"];
 
 /// Load and validate survival training data from a TSV or Parquet file.
 pub fn load_survival_training_data(
     path: &str,
     num_pcs: usize,
 ) -> Result<SurvivalTrainingBundle, SurvivalDataError> {
-    let arrays = read_survival_arrays(path, num_pcs, false)?;
-
-    validate_survival_inputs(
-        arrays.age_entry.view(),
-        arrays.age_exit.view(),
-        arrays.event_target.view(),
-        arrays.event_competing.view(),
-        arrays.sample_weight.view(),
-        arrays.pgs.view(),
-        arrays.sex.view(),
-        arrays.pcs.view(),
-        arrays.extra_static_covariates.view(),
-    )?;
-
-    Ok(SurvivalTrainingBundle {
-        data: SurvivalTrainingData {
-            age_entry: arrays.age_entry,
-            age_exit: arrays.age_exit,
-            event_target: arrays.event_target,
-            event_competing: arrays.event_competing,
-            sample_weight: arrays.sample_weight,
-            pgs: arrays.pgs,
-            sex: arrays.sex,
-            pcs: arrays.pcs,
-            extra_static_covariates: arrays.extra_static_covariates,
-            extra_static_names: arrays.extra_static_names,
-        },
-    })
+    let (df, names) = read_survival_table(path)?;
+    let age_entry = extract_f64_column(&df, &names, "age_entry")?;
+    let sample_weight = if names.contains_key("sample_weight") {
+        extract_f64_column(&df, &names, "sample_weight")?
+    } else {
+        Array1::ones(age_entry.len())
+    };
+    let data = SurvivalTrainingData {
+        age_entry,
+        age_exit: extract_f64_column(&df, &names, "age_exit")?,
+        event_target: extract_event_column(&df, &names, "event_target")?,
+        event_competing: extract_event_column(&df, &names, "event_competing")?,
+        sample_weight,
+        pgs: extract_f64_column(&df, &names, "pgs")?,
+        sex: extract_f64_column(&df, &names, "sex")?,
+        pcs: extract_pcs(&df, &names, num_pcs)?,
+    };
+    validate_survival_training(&data)?;
+    Ok(SurvivalTrainingBundle { data })
 }
 
-/// Load survival prediction data from a TSV or Parquet file, validating the arrays and
-/// preparing owned covariate storage.
-///
-/// **Note:** This function requires outcome columns (age_exit, event_target, event_competing)
-/// which are typically not available at prediction time. For inference without outcomes,
-/// use [`load_survival_prediction_covariates`] instead.
+/// Load the rows to predict from a TSV or Parquet file. Each row's risk is over its own
+/// `(age_entry, age_exit]`, so no outcome is needed.
 pub fn load_survival_prediction_data(
     path: &str,
     num_pcs: usize,
 ) -> Result<SurvivalPredictionData, SurvivalDataError> {
-    let arrays = read_survival_arrays(path, num_pcs, true)?;
-
-    validate_survival_inputs(
-        arrays.age_entry.view(),
-        arrays.age_exit.view(),
-        arrays.event_target.view(),
-        arrays.event_competing.view(),
-        arrays.sample_weight.view(),
-        arrays.pgs.view(),
-        arrays.sex.view(),
-        arrays.pcs.view(),
-        arrays.extra_static_covariates.view(),
+    let (df, names) = read_survival_table(path)?;
+    let data = SurvivalPredictionData {
+        sample_ids: extract_sample_ids(&df, &names)?,
+        age_entry: extract_f64_column(&df, &names, "age_entry")?,
+        age_exit: extract_f64_column(&df, &names, "age_exit")?,
+        pgs: extract_f64_column(&df, &names, "pgs")?,
+        sex: extract_f64_column(&df, &names, "sex")?,
+        pcs: extract_pcs(&df, &names, num_pcs)?,
+    };
+    validate_survival_predictors(
+        data.age_entry.view(),
+        data.age_exit.view(),
+        data.pgs.view(),
+        data.sex.view(),
+        data.pcs.view(),
     )?;
-
-    Ok(SurvivalPredictionData {
-        sample_ids: arrays.sample_ids,
-        age_entry: arrays.age_entry,
-        age_exit: arrays.age_exit,
-        event_target: arrays.event_target,
-        event_competing: arrays.event_competing,
-        sample_weight: arrays.sample_weight,
-        pgs: arrays.pgs,
-        sex: arrays.sex,
-        pcs: arrays.pcs,
-        extra_static_covariates: arrays.extra_static_covariates,
-        extra_static_names: arrays.extra_static_names,
-    })
+    Ok(data)
 }
 
-/// Load prediction covariates from a TSV or Parquet file without requiring outcome columns.
-///
-/// This is the recommended function for inference when you don't have outcome data
-/// (age_exit, event_target, event_competing) available.
-pub fn load_survival_prediction_covariates(
+/// The table and its columns by lower-case name. A column that is no survival input is refused; the
+/// table may hold more principal components than the model uses.
+fn read_survival_table(
     path: &str,
-    num_pcs: usize,
-) -> Result<SurvivalPredictionCovariates, SurvivalDataError> {
+) -> Result<(DataFrame, HashMap<String, String>), SurvivalDataError> {
     let df = read_tabular(path)?;
-    let name_map = build_case_insensitive_map(
-        df.get_column_names()
-            .into_iter()
-            .map(|name| name.as_str().to_string()),
-    );
-    let mut used_columns = HashSet::new();
-
-    let age_entry = extract_f64_column(&df, &name_map, "age_entry")?;
-    if let Some(actual) = name_map.get("age_entry") {
-        used_columns.insert(actual.clone());
-    }
-    let n = age_entry.len();
-
-    let pgs = extract_f64_column(&df, &name_map, "pgs")?;
-    if let Some(actual) = name_map.get("pgs") {
-        used_columns.insert(actual.clone());
-    }
-    let sex = extract_f64_column(&df, &name_map, "sex")?;
-    if let Some(actual) = name_map.get("sex") {
-        used_columns.insert(actual.clone());
-    }
-
-    // Validate lengths
-    if pgs.len() != n {
-        return Err(SurvivalDataError::LengthMismatch {
-            column_name: "pgs".to_string(),
-            expected: n,
-            found: pgs.len(),
-        });
-    }
-    if sex.len() != n {
-        return Err(SurvivalDataError::LengthMismatch {
-            column_name: "sex".to_string(),
-            expected: n,
-            found: sex.len(),
-        });
-    }
-
-    // Load PC columns
-    let mut pc_columns = Vec::with_capacity(num_pcs);
-    for idx in 0..num_pcs {
-        let key = format!("pc{}", idx + 1);
-        let values = extract_f64_column(&df, &name_map, &key)?;
-        if values.len() != n {
-            let actual = name_map
-                .get(&key.to_lowercase())
-                .cloned()
-                .unwrap_or(key.clone());
-            return Err(SurvivalDataError::LengthMismatch {
-                column_name: actual,
-                expected: n,
-                found: values.len(),
-            });
-        }
-        if let Some(actual) = name_map.get(&key.to_ascii_lowercase()) {
-            used_columns.insert(actual.clone());
-        }
-        pc_columns.push(values);
-    }
-
-    let mut pcs = Array2::<f64>::zeros((n, num_pcs));
-    for (j, column) in pc_columns.into_iter().enumerate() {
-        pcs.column_mut(j).assign(&column);
-    }
-
-    // Skip known outcome columns if present
-    for skip in &[
-        "age_exit",
-        "event_target",
-        "event_competing",
-        "sample_weight",
-    ] {
-        if let Some(actual) = name_map.get(&skip.to_ascii_lowercase()) {
-            used_columns.insert(actual.clone());
-        }
-    }
-
-    reject_extra_covariates(&df, &used_columns)?;
-
-    Ok(SurvivalPredictionCovariates {
-        age_entry,
-        pgs,
-        sex,
-        pcs,
-        extra_static_covariates: Array2::zeros((n, 0)),
-        extra_static_names: Vec::new(),
-    })
-}
-
-#[derive(Debug)]
-struct SurvivalArrays {
-    /// Empty unless the caller asked for identifiers.
-    sample_ids: Vec<String>,
-    age_entry: Array1<f64>,
-    age_exit: Array1<f64>,
-    event_target: Array1<u8>,
-    event_competing: Array1<u8>,
-    sample_weight: Array1<f64>,
-    pgs: Array1<f64>,
-    sex: Array1<f64>,
-    pcs: Array2<f64>,
-    extra_static_covariates: Array2<f64>,
-    extra_static_names: Vec<String>,
-}
-
-fn reject_extra_covariates(df: &DataFrame, used_columns: &HashSet<String>) -> Result<(), SurvivalDataError> {
+    let names = build_case_insensitive_map(df.get_column_names());
     for name in df.get_column_names() {
-        if !used_columns.contains(name.as_str()) && !name.eq_ignore_ascii_case("sample_id") {
+        let key = name.as_str().to_ascii_lowercase();
+        let known = PREDICTION_COLUMNS.contains(&key.as_str())
+            || TRAINING_COLUMNS.contains(&key.as_str())
+            || key.strip_prefix("pc").is_some_and(|index| index.parse::<usize>().is_ok());
+        if !known {
             return Err(SurvivalDataError::UnsupportedCovariate(name.to_string()));
         }
     }
-    Ok(())
+    Ok((df, names))
 }
 
-/// `identifiers` reads the `sample_id` column; training leaves it unread.
-fn read_survival_arrays(
-    path: &str,
+fn extract_pcs(
+    df: &DataFrame,
+    names: &HashMap<String, String>,
     num_pcs: usize,
-    identifiers: bool,
-) -> Result<SurvivalArrays, SurvivalDataError> {
-    let df = read_tabular(path)?;
-    let name_map = build_case_insensitive_map(
-        df.get_column_names()
-            .into_iter()
-            .map(|name| name.as_str().to_string()),
-    );
-    let mut used_columns = HashSet::new();
-
-    let age_entry = extract_f64_column(&df, &name_map, "age_entry")?;
-    if let Some(actual) = name_map.get("age_entry") {
-        used_columns.insert(actual.clone());
+) -> Result<Array2<f64>, SurvivalDataError> {
+    let mut pcs = Array2::zeros((df.height(), num_pcs));
+    for (index, mut column) in pcs.columns_mut().into_iter().enumerate() {
+        column.assign(&extract_f64_column(df, names, &format!("pc{}", index + 1))?);
     }
-    let age_exit = extract_f64_column(&df, &name_map, "age_exit")?;
-    if let Some(actual) = name_map.get("age_exit") {
-        used_columns.insert(actual.clone());
-    }
-    let event_target = extract_u8_column(&df, &name_map, "event_target")?;
-    if let Some(actual) = name_map.get("event_target") {
-        used_columns.insert(actual.clone());
-    }
-    let event_competing = extract_u8_column(&df, &name_map, "event_competing")?;
-    if let Some(actual) = name_map.get("event_competing") {
-        used_columns.insert(actual.clone());
-    }
-    let pgs = extract_f64_column(&df, &name_map, "pgs")?;
-    if let Some(actual) = name_map.get("pgs") {
-        used_columns.insert(actual.clone());
-    }
-    let sex = extract_f64_column(&df, &name_map, "sex")?;
-    if let Some(actual) = name_map.get("sex") {
-        used_columns.insert(actual.clone());
-    }
-
-    let n = age_entry.len();
-    let sample_weight = if let Some(name) = name_map.get("sample_weight") {
-        let weights = extract_f64_column(&df, &name_map, "sample_weight")?;
-        if weights.len() != n {
-            return Err(SurvivalDataError::LengthMismatch {
-                column_name: name.clone(),
-                expected: n,
-                found: weights.len(),
-            });
-        }
-        used_columns.insert(name.clone());
-        weights
-    } else {
-        Array1::from_elem(n, 1.0)
-    };
-
-    let mut pc_columns = Vec::with_capacity(num_pcs);
-    for idx in 0..num_pcs {
-        let key = format!("pc{}", idx + 1);
-        let values = extract_f64_column(&df, &name_map, &key)?;
-        if values.len() != n {
-            let actual = name_map
-                .get(&key.to_lowercase())
-                .cloned()
-                .unwrap_or(key.clone());
-            return Err(SurvivalDataError::LengthMismatch {
-                column_name: actual,
-                expected: n,
-                found: values.len(),
-            });
-        }
-        if let Some(actual) = name_map.get(&key.to_ascii_lowercase()) {
-            used_columns.insert(actual.clone());
-        }
-        pc_columns.push(values);
-    }
-
-    let mut pcs = Array2::<f64>::zeros((n, num_pcs));
-    for (j, column) in pc_columns.into_iter().enumerate() {
-        pcs.column_mut(j).assign(&column);
-    }
-
-    reject_extra_covariates(&df, &used_columns)?;
-    let sample_ids = if identifiers {
-        extract_sample_ids(&df, &name_map)?
-    } else {
-        Vec::new()
-    };
-
-    Ok(SurvivalArrays {
-        sample_ids,
-        age_entry,
-        age_exit,
-        event_target,
-        event_competing,
-        sample_weight,
-        pgs,
-        sex,
-        pcs,
-        extra_static_covariates: Array2::zeros((n, 0)),
-        extra_static_names: Vec::new(),
-    })
+    Ok(pcs)
 }
 
 /// The rows' identifiers: the required `sample_id` column (any case) exactly as
@@ -526,41 +249,17 @@ fn extract_f64_column(
     Ok(Array1::from_iter(values.into_no_null_iter()))
 }
 
-fn extract_u8_column(
+/// A 0/1 event indicator; any other value, fractions included, is refused.
+fn extract_event_column(
     df: &DataFrame,
     map: &HashMap<String, String>,
     key: &str,
 ) -> Result<Array1<u8>, SurvivalDataError> {
-    let actual = map
-        .get(&key.to_ascii_lowercase())
-        .ok_or_else(|| SurvivalDataError::ColumnNotFound(key.to_string()))?;
-    let series = df
-        .column(actual)
-        .map_err(|_| SurvivalDataError::ColumnNotFound(actual.clone()))?;
-    let dtype = series.dtype().clone();
-    let casted = series
-        .cast(&DataType::Int64)
-        .map_err(|_| SurvivalDataError::ColumnWrongType {
-            column_name: actual.clone(),
-            expected_type: "integer",
-            found_type: dtype.to_string(),
-        })?;
-    let values = casted.i64().expect("casted to i64");
-    if values.null_count() > 0 {
-        return Err(SurvivalDataError::MissingValues(actual.clone()));
+    let values = extract_f64_column(df, map, key)?;
+    if values.iter().any(|value| *value != 0.0 && *value != 1.0) {
+        return Err(SurvivalError::InvalidEventFlag.into());
     }
-    let mut result = Array1::<u8>::zeros(values.len());
-    for (idx, value) in values.into_no_null_iter().enumerate() {
-        if value < 0 || value > u8::MAX as i64 {
-            return Err(SurvivalDataError::ColumnWrongType {
-                column_name: actual.clone(),
-                expected_type: "integer",
-                found_type: dtype.to_string(),
-            });
-        }
-        result[idx] = value as u8;
-    }
-    Ok(result)
+    Ok(values.mapv(|value| value as u8))
 }
 
 #[cfg(test)]
@@ -637,9 +336,54 @@ mod tests {
         let file = write_parquet(&df);
         let prediction = load_survival_prediction_data(file.path().to_str().unwrap(), 2)
             .expect("load prediction");
-        let inputs = prediction.as_inputs();
-        assert_eq!(inputs.covariates.pgs.len(), 3);
-        assert_eq!(inputs.age_exit.len(), 3);
+        assert_eq!(prediction.pgs.len(), 3);
+        assert_eq!(prediction.age_exit.len(), 3);
+    }
+
+    #[test]
+    fn a_prediction_table_needs_no_outcomes_and_may_hold_more_pcs() {
+        let mut df = sample_dataframe();
+        for outcome in TRAINING_COLUMNS {
+            df.drop_in_place(outcome).expect("drop an outcome column");
+        }
+        let file = write_tsv(&df);
+        let path = file.path().to_str().expect("path");
+        let data = load_survival_prediction_data(path, 1).expect("load prediction");
+        assert_eq!(data.pcs.column(0).to_vec(), [0.5, 0.6, 0.7]);
+        assert_eq!(data.pcs.ncols(), 1);
+        assert!(matches!(
+            load_survival_training_data(path, 1),
+            Err(SurvivalDataError::ColumnNotFound(name)) if name == "event_target"
+        ));
+    }
+
+    #[test]
+    fn sex_and_event_codes_outside_zero_one_are_refused() {
+        let mut plink_sex = sample_dataframe();
+        plink_sex.with_column(Series::new("sex".into(), vec![1i32, 2, 1])).expect("recode sex");
+        let file = write_tsv(&plink_sex);
+        let path = file.path().to_str().expect("path");
+        let training = load_survival_training_data(path, 2).expect_err("1/2 sex coding");
+        let prediction = load_survival_prediction_data(path, 2).expect_err("1/2 sex coding");
+        for error in [training, prediction] {
+            assert!(
+                matches!(
+                    error,
+                    SurvivalDataError::Validation(SurvivalError::InvalidSexCoding { row: 2, value }) if value == 2.0
+                ),
+                "{error}"
+            );
+        }
+
+        let mut fractional = sample_dataframe();
+        fractional
+            .with_column(Series::new("event_target".into(), vec![0.5, 0.0, 0.0]))
+            .expect("replace the events");
+        let file = write_tsv(&fractional);
+        assert!(matches!(
+            load_survival_training_data(file.path().to_str().expect("path"), 2),
+            Err(SurvivalDataError::Validation(SurvivalError::InvalidEventFlag))
+        ));
     }
 
     #[test]
@@ -650,7 +394,6 @@ mod tests {
         let path = file.path().to_str().expect("path");
         assert!(matches!(load_survival_training_data(path, 2), Err(SurvivalDataError::UnsupportedCovariate(name)) if name == "bmi"));
         assert!(matches!(load_survival_prediction_data(path, 2), Err(SurvivalDataError::UnsupportedCovariate(name)) if name == "bmi"));
-        assert!(matches!(load_survival_prediction_covariates(path, 2), Err(SurvivalDataError::UnsupportedCovariate(name)) if name == "bmi"));
     }
 
     #[test]
@@ -688,9 +431,9 @@ mod tests {
             net_risk_entry: risks.clone(),
             net_risk_exit: risks.clone(),
             conditional_risk: risks.clone(),
-            logit_risk: risks,
+            logit_risk: risks.clone(),
             logit_risk_se: None,
-            logit_risk_design: None,
+            absolute_risk: Some(risks),
         };
         let mut table = Vec::new();
         write_survival_predictions(&mut table, &data, &prediction).expect("write the table");
@@ -703,7 +446,13 @@ mod tests {
         assert_eq!(written, ids);
         let header = table.lines().next().expect("header");
         assert!(header.contains("\tnet_risk_entry\tnet_risk_exit\t"), "{header}");
-        assert!(!header.contains("cumulative_incidence"), "{header}");
+        assert!(header.ends_with("\tabsolute_risk"), "{header}");
+        assert!(table.lines().nth(2).expect("a row").ends_with("\t0.2"), "{table}");
+        let without = SurvivalPrediction { absolute_risk: None, ..prediction };
+        let mut table = Vec::new();
+        write_survival_predictions(&mut table, &data, &without).expect("write the table");
+        let table = String::from_utf8(table).expect("utf-8");
+        assert!(table.lines().skip(1).all(|line| line.ends_with("\tNA")), "{table}");
 
         let mut unnamed = sample_dataframe();
         unnamed.drop_in_place("sample_id").expect("drop the identifiers");

@@ -20,9 +20,11 @@ pub const CONTINUOUS_PREDICTION_HEADER: &str =
     "sample_id\thull_signed_distance\tprediction\tstandard_error_mean\tmean_lower_95\tmean_upper_95";
 
 /// Columns of the survival table. `net_risk_*` is `1 − exp(−H)` of the target
-/// event's cause-specific hazard: the risk were the competing event censoring
-/// independent of it, not its cumulative incidence (#2384).
-pub const SURVIVAL_PREDICTION_HEADER: &str = "sample_id\tage_entry\tage_exit\tcumulative_hazard_entry\tcumulative_hazard_exit\tnet_risk_entry\tnet_risk_exit\tconditional_risk\tlogit_risk\tlogit_risk_standard_error";
+/// event's cause-specific hazard and `conditional_risk` the same over the window:
+/// the risk were the competing event unable to occur. `absolute_risk` is the
+/// window's risk with the competing event in play, `NA` from a model without a
+/// competing-event fit.
+pub const SURVIVAL_PREDICTION_HEADER: &str = "sample_id\tage_entry\tage_exit\tcumulative_hazard_entry\tcumulative_hazard_exit\tnet_risk_entry\tnet_risk_exit\tconditional_risk\tlogit_risk\tlogit_risk_standard_error\tabsolute_risk";
 
 const Z_975: f64 = 1.959964;
 
@@ -108,10 +110,11 @@ pub fn write_survival_predictions(
 ) -> io::Result<()> {
     writeln!(out, "{SURVIVAL_PREDICTION_HEADER}")?;
     for index in 0..prediction.conditional_risk.len() {
-        let se = prediction
-            .logit_risk_se
-            .as_ref()
-            .map_or_else(|| "NA".to_string(), |values| values[index].to_string());
+        let or_na = |values: &Option<Array1<f64>>| {
+            values.as_ref().map_or_else(|| "NA".to_string(), |values| values[index].to_string())
+        };
+        let se = or_na(&prediction.logit_risk_se);
+        let absolute_risk = or_na(&prediction.absolute_risk);
         write_row(
             out,
             &[
@@ -125,6 +128,7 @@ pub fn write_survival_predictions(
                 &prediction.conditional_risk[index],
                 &prediction.logit_risk[index],
                 &se,
+                &absolute_risk,
             ],
         )?;
     }

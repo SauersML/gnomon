@@ -74,9 +74,11 @@ Apply a previously trained calibration model to new samples and saves prediction
 as `predictions.tsv`.
 For a binary model the table holds `probit_index` (the model's mean is
 `Φ(probit_index)`) and `prediction`; for a survival model it holds each row's
-`sample_id`, the cumulative hazards, `net_risk_entry`/`net_risk_exit` (net risk
-under independent censoring by the competing event, not cumulative incidence) and
-`conditional_risk`.
+`sample_id`, the cumulative hazards, `net_risk_entry`/`net_risk_exit` and
+`conditional_risk` (net risks: what the risk would be if the competing event could
+not occur), and `absolute_risk`, the probability that a person event-free at
+`age_entry` has the target event by `age_exit` when the competing event may come
+first. `absolute_risk` is `NA` from a model trained without competing events.
 
 Required arguments:
 - `test_data`: path to a TSV file with `sample_id`, score and PC columns; a table

@@ -11,7 +11,6 @@ use gnomon::calibrate::data::{detect_link_function, load_prediction_data, load_t
 use gnomon::calibrate::estimate::{train_model, train_survival_model};
 use gnomon::calibrate::model::{PcSmoothConfig, SmoothConfig};
 use gnomon::calibrate::model::SurvivalModelConfig;
-use gnomon::calibrate::model::SurvivalRiskType;
 use gnomon::calibrate::model::SurvivalTimeWiggleConfig;
 use gnomon::calibrate::model::{LatentLaw, ModelConfig, ModelFamily, TrainedModel};
 use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
@@ -389,9 +388,10 @@ struct TrainArgs {
 
 #[derive(Args)]
 struct InferArgs {
-    /// Path to test TSV file with sample_id,score,PC1,PC2,... columns (no phenotype needed). A
-    /// survival model writes net risk (net_risk_entry, net_risk_exit): the competing
-    /// event is treated as independent censoring, so it is not cumulative incidence
+    /// Path to test TSV file with sample_id,score,PC1,PC2,... columns (no phenotype needed). For a
+    /// survival model the columns are sample_id, age_entry, age_exit, pgs, sex, PC1, PC2, ..., and
+    /// absolute_risk is the risk over (age_entry, age_exit] when the competing event may come first;
+    /// conditional_risk, net_risk_entry and net_risk_exit are risks were it unable to occur
     test_data: String,
 
     /// Path to the complete trained calibration model (.json)
@@ -966,6 +966,9 @@ fn train_survival_from_args(args: &TrainArgs) -> Result<(), Box<dyn std::error::
 
     println!("Training survival model...");
     let trained_model = train_survival_model(&bundle, &config)?;
+    if trained_model.competing.is_none() {
+        println!("The model has no fit of the competing event and will predict net risk only.");
+    }
     trained_model.save("model.json")?;
     println!("Model saved to: model.json");
     Ok(())
@@ -1014,8 +1017,13 @@ fn infer(args: InferArgs) -> Result<(), Box<dyn std::error::Error>> {
                 data.pgs.view(),
                 data.sex.view(),
                 data.pcs.view(),
-                SurvivalRiskType::Net,
             )?;
+            if prediction.absolute_risk.is_none() {
+                println!(
+                    "absolute_risk is NA: this model has no fit of the competing event, which training \
+                     makes when event_competing marks one. The other risks are net of it."
+                );
+            }
 
             let output_path = "predictions.tsv";
             write_survival_predictions(

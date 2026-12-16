@@ -28,6 +28,10 @@ pub enum SurvivalError {
     CovariateDimensionMismatch,
     #[error("covariate values must be finite")]
     NonFiniteCovariate,
+    #[error(
+        "The 'sex' column must be coded 0/1; row {row} holds {value}. Recode 1/2 (PLINK) as 0/1, and drop rows of unknown sex."
+    )]
+    InvalidSexCoding { row: usize, value: f64 },
 }
 
 /// Frequency-weighted survival training data bundle.
@@ -43,92 +47,66 @@ pub struct SurvivalTrainingData {
     pub pgs: Array1<f64>,
     pub sex: Array1<f64>,
     pub pcs: Array2<f64>,
-    pub extra_static_covariates: Array2<f64>,
-    pub extra_static_names: Vec<String>,
-}
-
-#[derive(Clone)]
-pub struct CovariateViews<'a> {
-    pub pgs: ArrayView1<'a, f64>,
-    pub sex: ArrayView1<'a, f64>,
-    pub pcs: ArrayView2<'a, f64>,
-    pub static_covariates: ArrayView2<'a, f64>,
-}
-
-/// Prediction-time inputs as borrowed views.
-pub struct SurvivalPredictionInputs<'a> {
-    pub age_entry: ArrayView1<'a, f64>,
-    pub age_exit: ArrayView1<'a, f64>,
-    pub event_target: ArrayView1<'a, u8>,
-    pub event_competing: ArrayView1<'a, u8>,
-    pub sample_weight: ArrayView1<'a, f64>,
-    pub covariates: CovariateViews<'a>,
 }
 
 /// Re-export the bundle defined in `survival_data` so callers can grab it
 /// from the `survival` module too — matches the spec.
 pub use crate::calibrate::survival_data::SurvivalTrainingBundle;
 
-pub fn validate_survival_inputs(
+/// The rows a survival model predicts: an age window and the predictors.
+pub fn validate_survival_predictors(
     age_entry: ArrayView1<f64>,
     age_exit: ArrayView1<f64>,
-    event_target: ArrayView1<u8>,
-    event_competing: ArrayView1<u8>,
-    sample_weight: ArrayView1<f64>,
     pgs: ArrayView1<f64>,
     sex: ArrayView1<f64>,
     pcs: ArrayView2<f64>,
-    extra_static: ArrayView2<f64>,
 ) -> Result<(), SurvivalError> {
     let n = age_entry.len();
     if n == 0 {
         return Err(SurvivalError::EmptyAgeVector);
     }
-    let dimension_mismatch = age_exit.len() != n
-        || event_target.len() != n
-        || event_competing.len() != n
-        || sample_weight.len() != n
-        || pgs.len() != n
-        || sex.len() != n
-        || pcs.nrows() != n
-        || extra_static.nrows() != n;
-    if dimension_mismatch {
+    if age_exit.len() != n || pgs.len() != n || sex.len() != n || pcs.nrows() != n {
         return Err(SurvivalError::CovariateDimensionMismatch);
     }
+    if age_entry.iter().chain(age_exit.iter()).any(|age| !age.is_finite()) {
+        return Err(SurvivalError::NonFiniteAge);
+    }
+    if age_entry.iter().zip(age_exit.iter()).any(|(entry, exit)| entry >= exit) {
+        return Err(SurvivalError::InvalidAgeOrder);
+    }
+    if pgs.iter().chain(sex.iter()).chain(pcs.iter()).any(|value| !value.is_finite()) {
+        return Err(SurvivalError::NonFiniteCovariate);
+    }
+    // gam clips a predictor to its training range, so a 1/2 coding would be predicted as all one
+    // sex by a model trained on 0/1.
+    if let Some((row, &value)) = sex.iter().enumerate().find(|(_, value)| **value != 0.0 && **value != 1.0) {
+        return Err(SurvivalError::InvalidSexCoding { row: row + 1, value });
+    }
+    Ok(())
+}
 
-    for i in 0..n {
-        let entry = age_entry[i];
-        let exit = age_exit[i];
-        if !entry.is_finite() || !exit.is_finite() {
-            return Err(SurvivalError::NonFiniteAge);
-        }
-        if !(entry < exit) {
-            return Err(SurvivalError::InvalidAgeOrder);
-        }
-        if event_target[i] > 1 || event_competing[i] > 1 {
+pub fn validate_survival_training(data: &SurvivalTrainingData) -> Result<(), SurvivalError> {
+    validate_survival_predictors(
+        data.age_entry.view(),
+        data.age_exit.view(),
+        data.pgs.view(),
+        data.sex.view(),
+        data.pcs.view(),
+    )?;
+    let n = data.age_entry.len();
+    if data.event_target.len() != n || data.event_competing.len() != n || data.sample_weight.len() != n {
+        return Err(SurvivalError::CovariateDimensionMismatch);
+    }
+    for (&target, &competing) in data.event_target.iter().zip(data.event_competing.iter()) {
+        if target > 1 || competing > 1 {
             return Err(SurvivalError::InvalidEventFlag);
         }
-        if event_target[i] == 1 && event_competing[i] == 1 {
+        if target == 1 && competing == 1 {
             return Err(SurvivalError::ConflictingEvents);
         }
-        let w = sample_weight[i];
-        if !w.is_finite() || w < 0.0 {
-            return Err(SurvivalError::InvalidSampleWeight);
-        }
-        if !pgs[i].is_finite() || !sex[i].is_finite() {
-            return Err(SurvivalError::NonFiniteCovariate);
-        }
-        for j in 0..pcs.ncols() {
-            if !pcs[[i, j]].is_finite() {
-                return Err(SurvivalError::NonFiniteCovariate);
-            }
-        }
-        for j in 0..extra_static.ncols() {
-            if !extra_static[[i, j]].is_finite() {
-                return Err(SurvivalError::NonFiniteCovariate);
-            }
-        }
     }
-
+    if data.sample_weight.iter().any(|weight| !weight.is_finite() || *weight < 0.0) {
+        return Err(SurvivalError::InvalidSampleWeight);
+    }
     Ok(())
 }
