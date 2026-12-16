@@ -1,7 +1,7 @@
 use super::fit::{
     DEFAULT_BLOCK_WIDTH, FitOptions, HardCallPacked, HwePcaError, HwePcaModel, LdConfig, LdWindow,
-    PrecomputedVariantStatistics, SampleSubsetSource, StreamingVariantFilterSource,
-    VariantBlockSource, for_each_block, variant_moments_pass_qc,
+    SampleSubsetSource, StreamingVariantFilterSource, VariantBlockSource, VariantStatistics,
+    for_each_block, variant_moments_pass_qc,
 };
 use super::io::{
     DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
@@ -443,7 +443,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
     // important consequences for biobank fits: positional LD windows are built
     // from the exact post-QC marker list, and later solver passes recover the
     // packed hard-call path instead of repeating row-wise filtering.
-    let mut precomputed_variant_statistics = None;
+    let mut variant_statistics = None;
     if indexed && filters_variants {
         let mut source = open_source(&selection_plan, keep_indices.as_deref())?;
         progress.on_stage_start(FitProgressStage::VariantQc, source.n_variants());
@@ -462,7 +462,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
                         )
                     })?;
             stage_progress.finish();
-            precomputed_variant_statistics = Some(statistics);
+            variant_statistics = Some(statistics);
             retained
         } else {
             let mut source = StreamingVariantFilterSource::new(source, maf, geno)?;
@@ -499,7 +499,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
     let fit_options = FitOptions {
         allow_unconverged,
         max_passes,
-        precomputed_variant_statistics,
+        variant_statistics,
         ld: ld.map(|window| LdConfig {
             window: Some(window),
             ..LdConfig::default()
@@ -799,7 +799,7 @@ fn packed_variant_filter(
     min_maf: Option<f64>,
     max_missing_rate: Option<f64>,
     progress: Option<&StageProgressHandle<AdaptiveFitProgress>>,
-) -> Option<(Vec<usize>, PrecomputedVariantStatistics)> {
+) -> Option<(Vec<usize>, VariantStatistics)> {
     let moments = packed.all_moments(n_samples, progress)?;
     let retained: Vec<usize> = (0..moments.len())
         .filter(|&variant| {
@@ -807,8 +807,7 @@ fn packed_variant_filter(
             variant_moments_pass_qc(sum, calls, n_samples, min_maf, max_missing_rate)
         })
         .collect();
-    let statistics =
-        PrecomputedVariantStatistics::from_moments(n_samples, &pick(&moments, &retained));
+    let statistics = VariantStatistics::from_moments(&pick(&moments, &retained));
     Some((retained, statistics))
 }
 

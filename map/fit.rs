@@ -280,7 +280,8 @@ fn covariance_computation_mode(
 #[derive(Clone, Debug, Default)]
 pub struct FitOptions {
     pub ld: Option<LdConfig>,
-    pub(crate) precomputed_variant_statistics: Option<PrecomputedVariantStatistics>,
+    /// Taken while deciding which variants the fit sees, from the same samples.
+    pub(crate) variant_statistics: Option<VariantStatistics>,
     /// Accept a fit whose eigensolver stopped short of its tolerance.
     ///
     /// The default refuses, and the default is the honest answer: an
@@ -299,44 +300,6 @@ pub struct FitOptions {
     /// Ceiling on eigensolver genome passes; `None` takes
     /// [`BlockKrylovParams::DEFAULT_MAX_PASSES`].
     pub max_passes: Option<usize>,
-}
-
-/// Variant moments already computed against the exact sample and marker stream
-/// the fit will consume. Indexed FIT QC produces these while deciding which
-/// markers survive, so carrying them into the matrix-free fit removes a
-/// redundant packed BED pass without changing any floating-point arithmetic.
-#[derive(Clone, Debug)]
-pub(crate) struct PrecomputedVariantStatistics {
-    n_samples: usize,
-    scaler: HweScaler,
-    standardized_sums_sq: Vec<f64>,
-}
-
-impl PrecomputedVariantStatistics {
-    pub(crate) fn from_moments(n_samples: usize, moments: &[(f64, f64, usize)]) -> Self {
-        let mut statistics = VariantStatistics::default();
-        statistics.push_moments(moments);
-        let (scaler, standardized_sums_sq) = statistics.into_parts();
-        Self {
-            n_samples,
-            scaler,
-            standardized_sums_sq,
-        }
-    }
-
-    fn matches(&self, n_samples: usize, n_variants: usize) -> bool {
-        self.n_samples == n_samples
-            && self.scaler.variant_scales().len() == n_variants
-            && self.standardized_sums_sq.len() == n_variants
-    }
-
-    fn cloned_parts(&self) -> (HweScaler, Vec<f64>, usize) {
-        (
-            self.scaler.clone(),
-            self.standardized_sums_sq.clone(),
-            self.standardized_sums_sq.len(),
-        )
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1412,7 +1375,7 @@ impl fmt::Display for HwePcaError {
 
 impl Error for HwePcaError {}
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HweScaler {
     frequencies: Vec<f64>,
     scales: Vec<f64>,
@@ -1440,38 +1403,32 @@ impl HweScaler {
         variant_range: Range<usize>,
         par: Par,
     ) {
-        let start = variant_range.start;
-        let end = variant_range.end;
-        let freqs = &self.frequencies[start..end];
-        let scales = &self.scales[start..end];
-        standardize_block_impl(block, freqs, scales, par);
-    }
-}
-
-fn standardize_block_impl(block: MatMut<'_, f64>, freqs: &[f64], scales: &[f64], par: Par) {
-    let standardize = |variant: usize, column: ColMut<'_, f64>| {
-        let mean = 2.0 * freqs[variant];
-        let inv = scales[variant].max(HWE_SCALE_FLOOR).recip();
-        let column = column
-            .try_as_col_major_mut()
-            .expect("a genotype block's columns are contiguous");
-        for value in column.as_slice_mut() {
-            *value = if value.is_finite() {
-                (*value - mean) * inv
-            } else {
-                0.0
-            };
-        }
-    };
-    let block = block.subcols_mut(0, freqs.len());
-    if freqs.len() >= 32 && par.degree() > 1 {
-        block
-            .par_col_iter_mut()
-            .enumerate()
-            .for_each(|(variant, column)| standardize(variant, column));
-    } else {
-        for (variant, column) in block.col_iter_mut().enumerate() {
-            standardize(variant, column);
+        let freqs = &self.frequencies[variant_range.clone()];
+        let scales = &self.scales[variant_range];
+        let standardize = |variant: usize, column: ColMut<'_, f64>| {
+            let mean = 2.0 * freqs[variant];
+            let inv = scales[variant].max(HWE_SCALE_FLOOR).recip();
+            let column = column
+                .try_as_col_major_mut()
+                .expect("a genotype block's columns are contiguous");
+            for value in column.as_slice_mut() {
+                *value = if value.is_finite() {
+                    (*value - mean) * inv
+                } else {
+                    0.0
+                };
+            }
+        };
+        let block = block.subcols_mut(0, freqs.len());
+        if freqs.len() >= 32 && par.degree() > 1 {
+            block
+                .par_col_iter_mut()
+                .enumerate()
+                .for_each(|(variant, column)| standardize(variant, column));
+        } else {
+            for (variant, column) in block.col_iter_mut().enumerate() {
+                standardize(variant, column);
+            }
         }
     }
 }
@@ -1499,10 +1456,9 @@ pub(crate) fn apply_ld_weights(
 }
 
 /// What the fit keeps of every variant's own distribution, in stream order.
-#[derive(Default)]
-struct VariantStatistics {
-    frequencies: Vec<f64>,
-    scales: Vec<f64>,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct VariantStatistics {
+    scaler: HweScaler,
     standardized_sums_sq: Vec<f64>,
 }
 
@@ -1537,12 +1493,22 @@ fn finite_moments(column: ColRef<'_, f64>) -> (f64, f64, usize) {
 }
 
 impl VariantStatistics {
+    pub(crate) fn from_moments(moments: &[(f64, f64, usize)]) -> Self {
+        let mut statistics = Self::default();
+        statistics.push_moments(moments);
+        statistics
+    }
+
+    fn len(&self) -> usize {
+        self.standardized_sums_sq.len()
+    }
+
     fn push_moments(&mut self, moments: &[(f64, f64, usize)]) {
         for &(sum, sum_sq, calls) in moments {
             let (frequency, scale, standardized_sum_sq) =
                 finalize_variant_moments(sum, sum_sq, calls);
-            self.frequencies.push(frequency);
-            self.scales.push(scale);
+            self.scaler.frequencies.push(frequency);
+            self.scaler.scales.push(scale);
             self.standardized_sums_sq.push(standardized_sum_sq);
         }
     }
@@ -1554,13 +1520,6 @@ impl VariantStatistics {
             block.col_iter().map(finite_moments).collect()
         };
         self.push_moments(&moments);
-    }
-
-    fn into_parts(self) -> (HweScaler, Vec<f64>) {
-        (
-            HweScaler::new(self.frequencies, self.scales),
-            self.standardized_sums_sq,
-        )
     }
 }
 
@@ -1849,9 +1808,9 @@ impl HwePcaModel {
         // The LD pass comes first and takes every variant's statistics on the
         // way: the scaler and the variant count the fit needs next, which would
         // cost another traversal to compute again to the same bits.
-        let (ld_weights_arc, ld_weights, ld_pass_stats) = if let Some(windows) = ld_windows {
-            let (ld_scaler, ld_standardized_sums_sq, ld_observed_variants, ld_weights_computed) =
-                compute_stats_and_ld_weights(
+        let (ld_statistics, ld_weights) = match ld_windows {
+            Some(windows) => {
+                let (statistics, weights) = compute_stats_and_ld_weights(
                     source,
                     block_capacity,
                     windows,
@@ -1859,35 +1818,32 @@ impl HwePcaModel {
                     progress,
                     par,
                 )?;
-            let ld_arc = Arc::<[f64]>::from(ld_weights_computed.weights.clone().into_boxed_slice());
-            (
-                Some(ld_arc),
-                Some(ld_weights_computed),
-                Some((ld_scaler, ld_standardized_sums_sq, ld_observed_variants)),
-            )
-        } else {
-            (None, None, None)
+                (Some(statistics), Some(weights))
+            }
+            None => (None, None),
         };
+        let ld_weights_arc = ld_weights
+            .as_ref()
+            .map(|ld| Arc::<[f64]>::from(ld.weights.as_slice()));
 
         // Choose between dense and matrix-free paths
-        let (mut decomposition, scaler, standardized_sums_sq, observed_variants) = match gram_mode {
+        let (mut decomposition, statistics) = match gram_mode {
             CovarianceComputationMode::Dense => {
                 // PATH A: Dense - the exact reference solve, for problems small
                 // enough that forming C is the cheaper way to get it.
                 //
-                // This path does not reuse `ld_pass_stats`: it recomputes the
+                // This path does not reuse the LD pass's: it recomputes the
                 // statistics inside the traversal it has to make anyway to
                 // accumulate the covariance, so there is no pass to save, and
                 // the fused loop stays a single self-contained pass.
-                let (scaler, standardized_sums_sq, observed_variants, covariance) =
-                    compute_stats_and_covariance_blockwise(
-                        source,
-                        block_capacity,
-                        par,
-                        progress,
-                        n_variants_hint,
-                        ld_weights_arc.clone(),
-                    )?;
+                let (statistics, covariance) = compute_stats_and_covariance_blockwise(
+                    source,
+                    block_capacity,
+                    par,
+                    progress,
+                    n_variants_hint,
+                    ld_weights_arc.clone(),
+                )?;
 
                 let (values, vectors) =
                     leading_eigenpairs(covariance.as_ref(), 1.0, target_components)?;
@@ -1898,12 +1854,7 @@ impl HwePcaModel {
                     factor_products: None,
                 };
 
-                (
-                    decomposition,
-                    scaler,
-                    standardized_sums_sq,
-                    observed_variants,
-                )
+                (decomposition, statistics)
             }
             CovarianceComputationMode::Partial => {
                 // PATH B: Matrix-free - For biobank-scale datasets
@@ -1913,33 +1864,29 @@ impl HwePcaModel {
                     gram_bytes.unwrap_or(usize::MAX)
                 );
 
-                // Statistics: reused from the LD pass when there was one,
-                // computed in a pass of their own when there was not.
-                let (scaler, standardized_sums_sq, observed_variants) = match (
-                    ld_pass_stats,
-                    options.precomputed_variant_statistics.as_ref(),
-                ) {
-                    (Some(stats), _) => stats,
-                    (None, Some(stats)) if stats.matches(n_samples, n_variants_hint) => {
+                // Statistics: reused from the LD pass or from the variant
+                // filters, computed in a pass of their own when there was neither.
+                let stats_progress = StageProgressHandle::new(
+                    Arc::clone(progress),
+                    FitProgressStage::AlleleStatistics,
+                );
+                let statistics = match (ld_statistics, &options.variant_statistics) {
+                    (Some(statistics), _) => statistics,
+                    (None, Some(statistics)) => {
+                        if statistics.len() != n_variants_hint {
+                            return Err(HwePcaError::InvalidInput(
+                                "precomputed variant statistics do not match the fit source",
+                            ));
+                        }
                         progress
                             .on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
-                        progress
-                            .on_stage_advance(FitProgressStage::AlleleStatistics, n_variants_hint);
-                        progress.on_stage_finish(FitProgressStage::AlleleStatistics);
-                        stats.cloned_parts()
-                    }
-                    (None, Some(_)) => {
-                        return Err(HwePcaError::InvalidInput(
-                            "precomputed variant statistics do not match the fit source",
-                        ));
+                        stats_progress.advance(n_variants_hint);
+                        stats_progress.finish();
+                        statistics.clone()
                     }
                     (None, None) => {
                         progress
                             .on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
-                        let stats_progress = StageProgressHandle::new(
-                            Arc::clone(progress),
-                            FitProgressStage::AlleleStatistics,
-                        );
                         compute_variant_statistics(source, block_capacity, par, stats_progress)?
                     }
                 };
@@ -1947,7 +1894,7 @@ impl HwePcaModel {
                 // Every adaptive solver application is one complete genome
                 // pass. The handle lives in the operator so decoded-block
                 // completion, rather than mere reads, drives the pass ETA.
-                progress.on_stage_start(FitProgressStage::GramMatrix, observed_variants);
+                progress.on_stage_start(FitProgressStage::GramMatrix, statistics.len());
                 let gram_progress_handle = Some(StageProgressHandle::new(
                     Arc::clone(progress),
                     FitProgressStage::GramMatrix,
@@ -1956,8 +1903,8 @@ impl HwePcaModel {
                     source,
                     block_capacity,
                     product_chunk,
-                    observed_variants,
-                    scaler.clone(),
+                    statistics.len(),
+                    statistics.scaler.clone(),
                     ld_weights_arc.clone(),
                     gram_progress_handle,
                 );
@@ -1972,23 +1919,15 @@ impl HwePcaModel {
 
                 progress.on_stage_finish(FitProgressStage::GramMatrix);
 
-                (
-                    decomposition_result?,
-                    scaler,
-                    standardized_sums_sq,
-                    observed_variants,
-                )
+                (decomposition_result?, statistics)
             }
         };
 
-        let variant_count = scaler.variant_scales().len();
-        debug_assert_eq!(variant_count, observed_variants);
-        if variant_count == 0 {
-            return Err(HwePcaError::InvalidInput(
-                "HWE PCA requires at least one variant",
-            ));
-        }
-
+        let VariantStatistics {
+            scaler,
+            standardized_sums_sq,
+        } = statistics;
+        let variant_count = standardized_sums_sq.len();
         log::info!("Observed {} variants during PCA fitting", variant_count);
 
         if decomposition.values.is_empty() {
@@ -3247,7 +3186,7 @@ fn compute_variant_statistics<S, P>(
     block_capacity: usize,
     par: Par,
     progress: StageProgressHandle<P>,
-) -> Result<(HweScaler, Vec<f64>, usize), HwePcaError>
+) -> Result<VariantStatistics, HwePcaError>
 where
     S: VariantBlockSource,
     S::Error: Error + Send + Sync + 'static,
@@ -3258,7 +3197,7 @@ where
     source
         .reset()
         .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-    let n_variants = if let Some(packed) = source.hard_call_packed() {
+    if let Some(packed) = source.hard_call_packed() {
         let moments =
             packed
                 .all_moments(n_samples, Some(&progress))
@@ -3267,18 +3206,16 @@ where
                 ))?;
         statistics.push_moments(&moments);
         progress.finish();
-        moments.len()
     } else {
         for_each_block(source, block_capacity, &progress, |_, values| {
             statistics.push_block(as_columns(values, n_samples).as_ref(), par);
             Ok(())
-        })?
-    };
-    if n_variants == 0 {
+        })?;
+    }
+    if statistics.len() == 0 {
         return Err(HwePcaError::InvalidInput(NO_VARIANTS));
     }
-    let (scaler, standardized_sums_sq) = statistics.into_parts();
-    Ok((scaler, standardized_sums_sq, n_variants))
+    Ok(statistics)
 }
 
 fn build_sample_scores(n_samples: usize, decomposition: &Eigenpairs) -> (Vec<f64>, Mat<f64>) {
@@ -3310,7 +3247,7 @@ fn compute_stats_and_covariance_blockwise<S, P>(
     progress: &Arc<P>,
     n_variants_hint: usize,
     ld_weights: Option<Arc<[f64]>>,
-) -> Result<(HweScaler, Vec<f64>, usize, Mat<f64>), HwePcaError>
+) -> Result<(VariantStatistics, Mat<f64>), HwePcaError>
 where
     S: VariantBlockSource,
     S::Error: Error + Send + Sync + 'static,
@@ -3325,26 +3262,23 @@ where
     progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
     let stats_progress =
         StageProgressHandle::new(Arc::clone(progress), FitProgressStage::AlleleStatistics);
-    let processed = for_each_block(source, block_capacity, &stats_progress, |start, values| {
+    for_each_block(source, block_capacity, &stats_progress, |start, values| {
         let mut block = as_columns(values, n_samples);
         let variants = start..start + block.ncols();
         if n_variants_hint > 0 && variants.end > n_variants_hint {
             return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
         }
         statistics.push_block(block.as_ref(), par);
-        standardize_block_impl(
-            block.rb_mut(),
-            &statistics.frequencies[variants.clone()],
-            &statistics.scales[variants.clone()],
-            par,
-        );
+        statistics
+            .scaler
+            .standardize_block(block.rb_mut(), variants.clone(), par);
         if let Some(weights) = &ld_weights {
             apply_ld_weights(block.rb_mut(), variants, weights);
         }
         add_gram_lower(covariance.as_mut(), block.as_ref());
         Ok(())
     })?;
-    if processed == 0 {
+    if statistics.len() == 0 {
         return Err(HwePcaError::InvalidInput(NO_VARIANTS));
     }
     let scale = 1.0 / (n_samples as f64 - 1.0);
@@ -3355,8 +3289,7 @@ where
     }
     progress.on_stage_start(FitProgressStage::GramMatrix, 0);
     progress.on_stage_finish(FitProgressStage::GramMatrix);
-    let (scaler, standardized_sums_sq) = statistics.into_parts();
-    Ok((scaler, standardized_sums_sq, processed, covariance))
+    Ok((statistics, covariance))
 }
 
 fn compute_stats_and_ld_weights<S, P>(
@@ -3366,7 +3299,7 @@ fn compute_stats_and_ld_weights<S, P>(
     n_variants_hint: usize,
     progress: &Arc<P>,
     par: Par,
-) -> Result<(HweScaler, Vec<f64>, usize, LdWeights), HwePcaError>
+) -> Result<(VariantStatistics, LdWeights), HwePcaError>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
@@ -3450,7 +3383,7 @@ where
                 return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
             }
             statistics.push_block(block.as_ref(), par);
-            let frequencies = &statistics.frequencies[variants];
+            let frequencies = &statistics.scaler.frequencies[variants];
             stream.push_block(block.as_ref(), frequencies, &ld_progress, par)
         })?
     };
@@ -3469,8 +3402,7 @@ where
     };
     ld_progress.set_total(processed);
     ld_progress.finish();
-    let (scaler, standardized_sums_sq) = statistics.into_parts();
-    Ok((scaler, standardized_sums_sq, processed, weights))
+    Ok((statistics, weights))
 }
 
 /// Variants are pushed into the LD stream this many at a time, so that the
@@ -5944,8 +5876,11 @@ mod tests {
                     par,
                 );
             }
-            let (scaler, sums_sq) = statistics.into_parts();
-            (scaler.frequencies, scaler.scales, sums_sq)
+            let HweScaler {
+                frequencies,
+                scales,
+            } = statistics.scaler;
+            (frequencies, scales, statistics.standardized_sums_sq)
         };
         let whole = parts(N_VARIANTS, Par::Seq);
         assert_eq!(whole.0.len(), N_VARIANTS);
@@ -5991,7 +5926,10 @@ mod tests {
         let mut statistics = VariantStatistics::default();
         let block = MatRef::from_column_major_slice(&data, n_samples, n_variants);
         statistics.push_block(block, Par::Seq);
-        let (scaler, standardized_sums_sq) = statistics.into_parts();
+        let VariantStatistics {
+            scaler,
+            standardized_sums_sq,
+        } = statistics;
 
         let mut standardized =
             MatMut::from_column_major_slice_mut(&mut data, n_samples, n_variants);
@@ -6129,24 +6067,6 @@ mod tests {
             selected.sample_missing_counts::<NoopFitProgress>(3, None),
             Some(vec![2, 2, 1])
         );
-    }
-
-    #[test]
-    fn precomputed_variant_statistics_preserve_exact_moment_finalization() {
-        let moments = [(3.0, 5.0, 2), (0.0, 0.0, 0), (4.0, 6.0, 3)];
-        let statistics = PrecomputedVariantStatistics::from_moments(7, &moments);
-        assert!(statistics.matches(7, moments.len()));
-        assert!(!statistics.matches(8, moments.len()));
-
-        let (scaler, standardized_sums_sq, observed) = statistics.cloned_parts();
-        assert_eq!(observed, moments.len());
-        for (variant, &(sum, sum_sq, calls)) in moments.iter().enumerate() {
-            let (frequency, scale, standardized_sum_sq) =
-                finalize_variant_moments(sum, sum_sq, calls);
-            assert_eq!(scaler.allele_frequencies()[variant], frequency);
-            assert_eq!(scaler.variant_scales()[variant], scale);
-            assert_eq!(standardized_sums_sq[variant], standardized_sum_sq);
-        }
     }
 
     #[test]
