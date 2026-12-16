@@ -553,7 +553,10 @@ pub(crate) mod tests {
                         batches += 1;
                         for offset in [0, records[..records.len() - 1].rfind('\n').map_or(0, |end| end + 1)] {
                             let line = records[offset..].lines().next().expect("a record");
-                            starts.push((place(offset).expect("a place"), line.to_string()));
+                            // From a damaged block on, the file cannot be read again from a place in it.
+                            let place = place(offset);
+                            assert!(place.is_some() || !whole, "{name}, {threads} threads: no place for {line}");
+                            starts.extend(place.map(|place| (place, line.to_string())));
                         }
                         read.push_str(records);
                         Ok(())
