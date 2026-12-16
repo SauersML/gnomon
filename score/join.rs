@@ -8,7 +8,7 @@
 //! at most two copies in all. Anybody else has a missing call in it. A row that holds one allele
 //! alone fills in where no other row of the variant has a call.
 
-use crate::calls::{Calls, SiteBatch, Unit};
+use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::native_vcf::dosage::{Dose, reference_dosage};
 use crate::score::prepare::{EffectOnlyMatches, blocks::BlockPartition};
 use crate::score::site::{RowMatch, Site, SiteAllele, UNSEEN, names_no_single_other_allele, unseen_alleles};
@@ -93,6 +93,12 @@ impl<'w> Join<'w> {
     ) -> Self {
         let columns = scores * blocks.map_or(1, BlockPartition::columns_per_score);
         Self { weights, pairs, people, blocks, found: Found::new(scores, columns, unmatched) }
+    }
+
+    /// Where the weights lie, and so what to read of the genotypes.
+    pub(crate) fn positions(&self) -> Positions {
+        let sites = self.weights.chunk_by(|a, b| a.key() == b.key());
+        sites.map(|site| (Chrom::Number(site[0].chromosome), site[0].position)).collect()
     }
 
     /// Matches the weights at the positions of `rows`, which hold every row of `batch` at each of
@@ -593,7 +599,7 @@ impl Conflicts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calls::{Alleles, Chrom};
+    use crate::calls::Alleles;
     use crate::score::exact::{nearest_f64, read_decimal};
     use std::borrow::Cow;
 
@@ -930,6 +936,7 @@ mod tests {
         }
         for order in [["2", "10"], ["10", "2"]] {
             let mut join = Join::new(&weights, &pairs, 1, 1, None, true);
+            assert_eq!(join.positions().on(&Chrom::parse("10")), [7, 8]);
             for label in order {
                 let mut batch = batch_of(&[(7, vec![(0, "C", "T", vec![Some(1)])])], true, None);
                 batch.chrom = Chrom::parse(label);
