@@ -3,7 +3,7 @@
 
 use crate::adapt_plink2::GenomeBuild;
 use crate::pipeline_error::PipelineError;
-use crate::score::complex::conflict_report;
+use crate::score::complex::{conflict_report, plan_sites};
 use crate::score::engine::{self, Input, Settings};
 pub use crate::score::engine::{Dispatch, Split};
 use crate::score::io::{self, BedSource};
@@ -111,7 +111,8 @@ pub fn preflight_memory(
     prep_result: &PreparationResult,
     memory_budget: MemoryBudget,
 ) -> Result<(), PipelineError> {
-    let (_, bytes) = engine::plan_shape(prep_result, memory_budget, Split::Decide, Input::UNOPENED)?;
+    let sites = plan_sites(prep_result)?;
+    let (_, bytes) = engine::plan_shape(prep_result, &sites, memory_budget, Split::Decide, Input::UNOPENED)?;
     eprintln!(
         "> Memory budget: {}; scoring is expected to hold {}.",
         format_bytes(memory_budget.max_ram_bytes()),
@@ -510,6 +511,50 @@ mod tests {
                 assert!(run_on(&context, io::once(bed.clone())).unwrap() == want, "{split:?}");
                 let short = run_on(&context, io::once(bed[..bed.len() - 1].to_vec())).unwrap_err().to_string();
                 assert!(short.contains("read past the end"), "{short}");
+            }
+        }
+    }
+
+    /// With the least memory that will do, a run has three batches of a few rows, so its reader waits
+    /// again and again for the workers to hand one back. It must end on one thread and on two, from a
+    /// file read in place and from one the pool helps to decode.
+    #[test]
+    fn a_tight_run_ends_on_one_and_on_two_threads() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata");
+        let dir = tempfile::tempdir().unwrap();
+        let mut rows = String::from("variant_id\teffect_allele\tother_allele\tS\tT\n");
+        for (row, line) in fs::read_to_string(data.join("ld.bim")).unwrap().lines().enumerate() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let (position, one, two) = (fields[3], fields[4], fields[5]);
+            rows.push_str(&format!("{}:{position}\t{one}\t{two}\t0.{row}\t-1.{row}\n", fields[0]));
+        }
+        let table = dir.path().join("weights.tsv");
+        fs::write(&table, rows).unwrap();
+        let mut want = None;
+        for name in ["ld", "ld_p"] {
+            let prep = Arc::new(
+                crate::score::prepare::prepare_for_computation(
+                    &[data.join(name)],
+                    std::slice::from_ref(&table),
+                    None,
+                    None,
+                )
+                .unwrap(),
+            );
+            for threads in [1, 2] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                let mut bytes = 1 << 20;
+                let got = loop {
+                    let budget = MemoryBudget::of(bytes, 0);
+                    let mut context = PipelineContext::with_budget(Arc::clone(&prep), budget, Some(GenomeBuild::Grch38));
+                    context.split = Split::People;
+                    match pool.install(|| run(&context)) {
+                        Ok(got) => break got,
+                        Err(error) => assert!(error.to_string().contains("memory budget"), "{error}"),
+                    }
+                    bytes += 64 << 10;
+                };
+                assert!(want.get_or_insert_with(|| got.clone()) == &got, "{name} on {threads} threads");
             }
         }
     }

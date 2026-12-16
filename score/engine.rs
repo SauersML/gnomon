@@ -13,7 +13,7 @@
 
 use crate::pipeline_error::PipelineError;
 use crate::score::cells::{ExactPlan, LaneTerm};
-use crate::score::complex::{Conflict, SitePlan, plan_sites};
+use crate::score::complex::{Conflict, DerivedRow, SitePlan, plan_sites};
 use crate::score::io::BedSource;
 use crate::score::kernel::{
     GROUP_ROWS, RowTerms, Scratch, WORD_CALLS, add_rows, for_each_other, sample_codes, unpack,
@@ -32,9 +32,9 @@ use std::sync::{Mutex, PoisonError};
 const JOB_PEOPLE: usize = 8192;
 /// The most cell bytes the workers' own copies may take together before they share one.
 const OWN_CELL_BYTES: usize = 256 << 20;
-/// Bytes of a batch a worker reads for itself, which should stay in its cache until scored.
-const OWN_BATCH_BYTES: usize = 2 << 20;
-/// Bytes of a batch the workers share.
+/// Bytes of rows in a batch a worker reads for itself, which should stay in its cache until scored.
+const OWN_BATCH_BYTES: usize = 4 << 20;
+/// Bytes of rows in a batch the workers share.
 const SHARED_BATCH_BYTES: usize = 32 << 20;
 const MAX_BATCH_ROWS: usize = 4096;
 /// Bytes one read takes at most, when it covers more than one row.
@@ -195,7 +195,10 @@ struct Genotypes<'a> {
     cohort: Cohort,
     /// In the order of their last rows. A site belongs to the batch that reads that row.
     sites: Vec<SitePlan>,
-    batch_rows: usize,
+    /// The row each batch ends before.
+    ends: Vec<u32>,
+    /// The most room a batch keeps from one use to the next.
+    keep: usize,
     next: AtomicUsize,
     /// With files that give each row once, what later batches need of earlier ones.
     ahead: Option<Mutex<Ahead>>,
@@ -239,14 +242,16 @@ impl Ahead {
 impl Genotypes<'_> {
     /// Fills `batch` with the next rows; false when there are none. After an error there are none.
     fn next<const W: usize>(&self, batch: &mut Batch<W>) -> Result<bool, PipelineError> {
-        let required = self.prep.required_bim_indices.len();
-        let start = self.next.fetch_add(self.batch_rows, Ordering::Relaxed).min(required);
-        let end = required.min(start + self.batch_rows);
-        if start == end {
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        let Some(&end) = self.ends.get(index) else {
             return Ok(false);
+        };
+        let start = if index == 0 { 0 } else { self.ends[index - 1] };
+        if batch.room() > self.keep {
+            let mut large = std::mem::replace(batch, Batch::new(self.prep));
+            batch.tally.absorb(&mut large.tally);
         }
-        self.load(batch, start as u32..end as u32)
-            .inspect_err(|_| self.next.store(required, Ordering::Relaxed))?;
+        self.load(batch, start..end).inspect_err(|_| self.next.store(self.ends.len(), Ordering::Relaxed))?;
         Ok(true)
     }
 
@@ -264,9 +269,7 @@ impl Genotypes<'_> {
         batch.rows.extend(own.clone());
         let read = batch.rows.len() * row_bytes;
         let made = sites.iter().map(|site| site.derived.len()).sum::<usize>() * row_bytes;
-        if batch.calls.len() < read + made {
-            batch.calls.resize(read + made, 0);
-        }
+        lengthen(&mut batch.calls, read + made);
         let mut ahead = self.ahead.as_ref().map(|ahead| ahead.lock().unwrap_or_else(PoisonError::into_inner));
         let earlier = batch.earlier;
         if let Some(ahead) = &ahead {
@@ -328,9 +331,10 @@ impl Genotypes<'_> {
                 for offset in &mut batch.offsets {
                     *offset -= self.cohort.start as u64;
                 }
-                batch.stored.resize((end - at) * whole, 0);
-                bed.read_rows_positional(&batch.offsets, whole, &mut batch.stored)?;
-                for (slot, stored) in batch.stored.chunks_exact(whole).enumerate() {
+                lengthen(&mut batch.stored, (end - at) * whole);
+                let stored = &mut batch.stored[..(end - at) * whole];
+                bed.read_rows_positional(&batch.offsets, whole, stored)?;
+                for (slot, stored) in stored.chunks_exact(whole).enumerate() {
                     pack(slot, &[0], &stored[self.cohort.start..]);
                 }
             }
@@ -366,6 +370,14 @@ impl Input {
     }
 }
 
+/// Makes `bytes` hold at least `len`, in no more room than that takes or was there.
+fn lengthen(bytes: &mut Vec<u8>, len: usize) {
+    if bytes.len() < len {
+        bytes.reserve_exact(len - bytes.len());
+        bytes.resize(len, 0);
+    }
+}
+
 /// Reads `span` bytes at each of `offsets`, joining rows that lie together into one read, and
 /// gives each read to `pack`: the slot of its first row, its rows' offsets and its bytes.
 fn read_runs(
@@ -390,9 +402,7 @@ fn read_runs(
             end += 1;
         }
         let bytes = (reach - offsets[start]) as usize;
-        if stored.len() < bytes {
-            stored.resize(bytes, 0);
-        }
+        lengthen(stored, bytes);
         bed.read_at_positional(offsets[start], &mut stored[..bytes])?;
         pack(start, &offsets[start..end], &stored[..bytes]);
         start = end;
@@ -414,28 +424,34 @@ struct Batch<const W: usize> {
     calls: Vec<u8>,
     offsets: Vec<u64>,
     stored: Vec<u8>,
-    blocks: Vec<Block<W>>,
-    /// The blocks that hold rows of this batch.
-    used: Vec<u32>,
+    tables: Tables<W>,
     walks: Vec<Walk>,
     walk_terms: Vec<WalkTerm>,
     /// Over every batch since it was taken.
     tally: Tally,
 }
 
-/// `W` neighboring lanes, and the batch's rows with weights in them.
-struct Block<const W: usize> {
-    /// Slots of the batch.
+/// The rows of a batch that tables score. A block is `W` neighboring lanes; each row takes a place
+/// in every block it has weights in, and the places of one block lie together.
+struct Tables<const W: usize> {
+    /// Each place's slot of the batch, ascending within a block.
     rows: Vec<u32>,
     terms: Vec<RowTerms<W>>,
-    /// Whether a missing call counts, 0 or 1 a lane.
+    /// Whether a missing call counts, 0 or 1 a lane: of a score's entries in a row only the first
+    /// counts it.
     counted: Vec<[i64; W]>,
     passes: Vec<Pass>,
+    /// The blocks that hold rows, and the passes over each.
+    blocks: Vec<(usize, Range<usize>)>,
+    /// For each block of the plan: the last slot seen with weights in it, and the place its next
+    /// row takes.
+    last: Vec<u32>,
+    next: Vec<usize>,
 }
 
 /// Rows whose sums and missing counts fit one lane together, the count in the low bits.
 struct Pass {
-    rows: Range<usize>,
+    places: Range<usize>,
     count_bits: u32,
 }
 
@@ -480,36 +496,108 @@ fn count_bits(rows: usize) -> u32 {
     usize::BITS - rows.leading_zeros()
 }
 
-impl<const W: usize> Block<W> {
-    fn clear(&mut self) {
-        self.rows.clear();
-        self.terms.clear();
-        self.counted.clear();
-        self.passes.clear();
+/// Makes `values` hold `len` times `value`, in no more room than that takes or was there.
+fn renew<T: Clone>(values: &mut Vec<T>, len: usize, value: T) {
+    values.clear();
+    values.reserve_exact(len);
+    values.resize(len, value);
+}
+
+impl<const W: usize> Tables<W> {
+    /// The bytes its places have room for.
+    fn room(&self) -> usize {
+        self.rows.capacity() * size_of::<u32>()
+            + self.terms.capacity() * size_of::<RowTerms<W>>()
+            + self.counted.capacity() * size_of::<[i64; W]>()
     }
 
-    /// The terms of the row at `slot`, which is the last one added or comes after it.
-    fn row(&mut self, slot: u32) -> (&mut RowTerms<W>, &mut [i64; W]) {
-        if self.rows.last() != Some(&slot) {
-            self.rows.push(slot);
-            self.terms.push([[0; W]; 4]);
-            self.counted.push([0; W]);
+    fn new(lanes: usize) -> Self {
+        let blocks = lanes.div_ceil(W);
+        Self {
+            rows: Vec::new(),
+            terms: Vec::new(),
+            counted: Vec::new(),
+            passes: Vec::new(),
+            blocks: Vec::new(),
+            last: vec![u32::MAX; blocks],
+            next: vec![0; blocks + 1],
         }
-        let last = self.rows.len() - 1;
-        (&mut self.terms[last], &mut self.counted[last])
     }
 
-    /// Divides the rows into the fewest passes in order whose sums stay clear of their counts, and
-    /// packs the terms for them. Gives each group of rows too large for any pass to `spill`.
-    fn pack(&mut self, mut spill: impl FnMut(u32, &RowTerms<W>, &[i64; W])) {
+    fn clear(&mut self) {
+        self.passes.clear();
+        self.blocks.clear();
+        self.last.fill(u32::MAX);
+        self.next.fill(0);
+    }
+
+    /// Counts the row at `slot` in every block that `terms` reach.
+    fn count(&mut self, slot: u32, terms: &[LaneTerm]) {
+        for term in terms {
+            let block = term.lane as usize / W;
+            if self.last[block] != slot {
+                self.last[block] = slot;
+                self.next[block + 1] += 1;
+            }
+        }
+    }
+
+    /// Makes places for the rows counted, which are then added in the same order.
+    fn make_places(&mut self) {
+        let mut places = 0;
+        for next in &mut self.next {
+            places += *next;
+            *next = places;
+        }
+        self.last.fill(u32::MAX);
+        renew(&mut self.rows, places, 0);
+        renew(&mut self.terms, places, [[0; W]; 4]);
+        renew(&mut self.counted, places, [0; W]);
+    }
+
+    fn add(&mut self, slot: u32, terms: &[LaneTerm]) {
+        for term in terms {
+            let (block, lane) = (term.lane as usize / W, term.lane as usize % W);
+            if self.last[block] != slot {
+                self.last[block] = slot;
+                self.rows[self.next[block]] = slot;
+                self.next[block] += 1;
+            }
+            let place = self.next[block] - 1;
+            for (sum, add) in self.terms[place][1..].iter_mut().zip(term.adds) {
+                sum[lane] = sum[lane].wrapping_add(add);
+            }
+            self.counted[place][lane] += i64::from(term.counts);
+        }
+    }
+
+    /// Divides every block's rows into passes. Gives each group of rows too large for any pass to
+    /// `spill`: the block, the slot and what it adds.
+    fn pack(&mut self, mut spill: impl FnMut(usize, u32, &RowTerms<W>, &[i64; W])) {
+        let mut start = 0;
+        for block in 0..self.last.len() {
+            // Every place is taken, so the place a block's next row would take is where it ends.
+            let end = self.next[block];
+            if start < end {
+                let first = self.passes.len();
+                self.pack_block(start..end, |slot, terms, counted| spill(block, slot, terms, counted));
+                self.blocks.push((block, first..self.passes.len()));
+            }
+            start = end;
+        }
+    }
+
+    /// Divides a block's places into the fewest passes in order whose sums stay clear of their
+    /// counts, and packs the terms for them.
+    fn pack_block(&mut self, places: Range<usize>, mut spill: impl FnMut(u32, &RowTerms<W>, &[i64; W])) {
         let fits = |bounds: &[u64; W], rows: usize| {
             bounds.iter().all(|bound| bound.leading_zeros() >= count_bits(rows) + 2)
         };
-        let mut start = 0;
+        let mut start = places.start;
         let mut bounds = [0u64; W];
-        let mut at = 0;
-        while at < self.rows.len() {
-            let end = self.rows.len().min(at + GROUP_ROWS);
+        let mut at = start;
+        while at < places.end {
+            let end = places.end.min(at + GROUP_ROWS);
             let mut with = bounds;
             for terms in &self.terms[at..end] {
                 for (lane, bound) in with.iter_mut().enumerate() {
@@ -525,8 +613,8 @@ impl<const W: usize> Block<W> {
             if start < at {
                 self.close(start..at);
             } else {
-                for row in at..end {
-                    spill(self.rows[row], &self.terms[row], &self.counted[row]);
+                for place in at..end {
+                    spill(self.rows[place], &self.terms[place], &self.counted[place]);
                 }
                 at = end;
             }
@@ -538,9 +626,9 @@ impl<const W: usize> Block<W> {
         }
     }
 
-    fn close(&mut self, rows: Range<usize>) {
-        let count_bits = count_bits(rows.len());
-        for (terms, counted) in self.terms[rows.clone()].iter_mut().zip(&self.counted[rows.clone()]) {
+    fn close(&mut self, places: Range<usize>) {
+        let count_bits = count_bits(places.len());
+        for (terms, counted) in self.terms[places.clone()].iter_mut().zip(&self.counted[places.clone()]) {
             for (lane, &counted) in counted.iter().enumerate() {
                 for code in &mut *terms {
                     code[lane] <<= count_bits;
@@ -548,13 +636,12 @@ impl<const W: usize> Block<W> {
                 terms[1][lane] += counted;
             }
         }
-        self.passes.push(Pass { rows, count_bits });
+        self.passes.push(Pass { places, count_bits });
     }
 }
 
 impl<const W: usize> Batch<W> {
     fn new(prep: &PreparationResult) -> Self {
-        let blocks = prep.exact().stride().div_ceil(W);
         Self {
             rows: Vec::new(),
             earlier: 0,
@@ -562,10 +649,7 @@ impl<const W: usize> Batch<W> {
             calls: Vec::new(),
             offsets: Vec::new(),
             stored: Vec::new(),
-            blocks: (0..blocks)
-                .map(|_| Block { rows: Vec::new(), terms: Vec::new(), counted: Vec::new(), passes: Vec::new() })
-                .collect(),
-            used: Vec::new(),
+            tables: Tables::new(prep.exact().stride()),
             walks: Vec::new(),
             walk_terms: Vec::new(),
             tally: Tally::new(prep),
@@ -577,76 +661,83 @@ impl<const W: usize> Batch<W> {
         (self.rows.len() - self.earlier) as u64
     }
 
+    /// The bytes its buffers have room for.
+    fn room(&self) -> usize {
+        self.calls.capacity()
+            + self.stored.capacity()
+            + self.tables.room()
+            + self.walks.capacity() * size_of::<Walk>()
+            + self.walk_terms.capacity() * size_of::<WalkTerm>()
+    }
+
     /// Decides how each row is scored and lays its weights out for that.
     fn plan(&mut self, scorer: &Scorer<'_, W>, sites: &[SitePlan]) {
-        for block in self.used.drain(..) {
-            self.blocks[block as usize].clear();
-        }
         self.walks.clear();
         self.walk_terms.clear();
+        self.tables.clear();
+        let made: Vec<&DerivedRow> = sites[self.sites.clone()].iter().flat_map(|site| &site.derived).collect();
         let mut terms = Vec::new();
-        for slot in self.earlier..self.rows.len() {
-            let offsets = &scorer.prep.sparse_row_offsets()[self.rows[slot] as usize..][..2];
-            let entries = offsets[0] as usize..offsets[1] as usize;
-            terms.clear();
-            scorer.exact.push_entries(entries.clone(), &scorer.prep.sparse_score_columns()[entries], &mut terms);
-            self.plan_row(slot, &terms, scorer);
+        let mut tabled = Vec::new();
+        for slot in self.earlier..self.rows.len() + made.len() {
+            self.row_terms(slot, &made, scorer, &mut terms);
+            if !terms.is_empty() && !self.walk(slot, &terms, scorer) {
+                self.tables.count(slot as u32, &terms);
+                tabled.push(slot);
+            }
         }
-        let made = sites[self.sites.clone()].iter().flat_map(|site| &site.derived);
-        for (slot, row) in (self.rows.len()..).zip(made) {
-            self.plan_row(slot, &row.terms, scorer);
+        self.tables.make_places();
+        for slot in tabled {
+            self.row_terms(slot, &made, scorer, &mut terms);
+            self.tables.add(slot as u32, &terms);
         }
-        for &block in &self.used {
-            self.blocks[block as usize].pack(|slot, terms, counted| {
-                let first = self.walk_terms.len();
-                for lane in 0..W {
-                    if counted[lane] != 0 || terms.iter().any(|code| code[lane] != 0) {
-                        let at = block as usize * W + lane;
-                        self.walk_terms.push(WalkTerm {
-                            lane: at as u32,
-                            score: scorer.lane_scores[at],
-                            adds: [0, terms[1][lane], terms[2][lane], terms[3][lane]],
-                            counts: [0, counted[lane] as u32, 0, 0],
-                        });
-                    }
+        self.tables.pack(|block, slot, terms, counted| {
+            let first = self.walk_terms.len();
+            for lane in 0..W {
+                if counted[lane] != 0 || terms.iter().any(|code| code[lane] != 0) {
+                    let at = block * W + lane;
+                    self.walk_terms.push(WalkTerm {
+                        lane: at as u32,
+                        score: scorer.lane_scores[at],
+                        adds: [0, terms[1][lane], terms[2][lane], terms[3][lane]],
+                        counts: [0, counted[lane] as u32, 0, 0],
+                    });
                 }
-                self.walks.push(Walk { slot, usual: 0, terms: first..self.walk_terms.len() });
-            });
+            }
+            self.walks.push(Walk { slot, usual: 0, terms: first..self.walk_terms.len() });
+        });
+    }
+
+    /// What the row at `slot` adds: a required row, or one of those `made` of the sites.
+    fn row_terms(&self, slot: usize, made: &[&DerivedRow], scorer: &Scorer<'_, W>, terms: &mut Vec<LaneTerm>) {
+        terms.clear();
+        if let Some(&row) = self.rows.get(slot) {
+            let ends = &scorer.prep.sparse_row_offsets()[row as usize..][..2];
+            let entries = ends[0] as usize..ends[1] as usize;
+            scorer.exact.push_entries(entries.clone(), &scorer.prep.sparse_score_columns()[entries], terms);
+        } else {
+            terms.extend_from_slice(&made[slot - self.rows.len()].terms);
         }
     }
 
-    fn plan_row(&mut self, slot: usize, terms: &[LaneTerm], scorer: &Scorer<'_, W>) {
-        if terms.is_empty() {
-            return;
-        }
+    /// Plans a walk of the row at `slot` and returns true, unless tables score it faster.
+    fn walk(&mut self, slot: usize, terms: &[LaneTerm], scorer: &Scorer<'_, W>) -> bool {
         let codes = sample_codes(&self.calls[slot * scorer.row_bytes..][..scorer.row_bytes], scorer.people);
         let usual = (0..4).max_by_key(|&code| codes[code]).unwrap_or(0);
         let sampled: u64 = codes.iter().sum();
         let others = sampled - codes[usual];
         let block_of = |term: &LaneTerm| term.lane as usize / W;
         let blocks = 1 + terms.windows(2).filter(|pair| block_of(&pair[0]) != block_of(&pair[1])).count();
-        if scorer.walks(others as f64 / sampled as f64, terms.len(), blocks) {
-            let first = self.walk_terms.len();
-            self.walk_terms.extend(terms.iter().map(|term| self.tally.center(term, usual)));
-            if others == 0 && sampled == scorer.people as u64 {
-                self.walk_terms.truncate(first);
-            } else {
-                self.walks.push(Walk { slot: slot as u32, usual: usual as u8, terms: first..self.walk_terms.len() });
-            }
-            return;
+        if !scorer.walks(others as f64 / sampled as f64, terms.len(), blocks) {
+            return false;
         }
-        for term in terms {
-            let block = &mut self.blocks[block_of(term)];
-            if block.rows.is_empty() {
-                self.used.push(block_of(term) as u32);
-            }
-            let (sums, counts) = block.row(slot as u32);
-            let lane = term.lane as usize % W;
-            for (sum, add) in sums[1..].iter_mut().zip(term.adds) {
-                sum[lane] = sum[lane].wrapping_add(add);
-            }
-            counts[lane] += i64::from(term.counts);
+        let first = self.walk_terms.len();
+        self.walk_terms.extend(terms.iter().map(|term| self.tally.center(term, usual)));
+        if others == 0 && sampled == scorer.people as u64 {
+            self.walk_terms.truncate(first);
+        } else {
+            self.walks.push(Walk { slot: slot as u32, usual: usual as u8, terms: first..self.walk_terms.len() });
         }
+        true
     }
 }
 
@@ -806,7 +897,7 @@ impl<const W: usize> Scorer<'_, W> {
     }
 
     fn table_jobs(&self, batch: &Batch<W>) -> usize {
-        batch.used.len() * self.people.div_ceil(JOB_PEOPLE)
+        batch.tables.blocks.len() * self.people.div_ceil(JOB_PEOPLE)
     }
 
     /// Every walked row for one range of people, which no other walk job has.
@@ -842,18 +933,18 @@ impl<const W: usize> Scorer<'_, W> {
     /// One block's rows for one range of people, a pair no other table job has.
     fn table_job(&self, batch: &Batch<W>, job: usize, cells: &Cells<'_>, scratch: &mut JobScratch<W>) {
         let ranges = self.people.div_ceil(JOB_PEOPLE);
-        let index = batch.used[job / ranges] as usize;
-        let block = &batch.blocks[index];
+        let tables = &batch.tables;
+        let (block, passes) = &tables.blocks[job / ranges];
         let first = job % ranges * JOB_PEOPLE;
         let people = JOB_PEOPLE.min(self.people - first);
-        let lanes = index * W..self.lane_scores.len().min((index + 1) * W);
+        let lanes = block * W..self.lane_scores.len().min((block + 1) * W);
         // One lane a score, so a block's lanes and counts are the same places.
         let paired = self.exact.one_lane_per_score();
         scratch.sums.resize(people.max(scratch.sums.len()), [0; W]);
         let sums = &mut scratch.sums[..people];
-        for pass in &block.passes {
+        for pass in &tables.passes[passes.clone()] {
             sums.fill([0; W]);
-            let (rows, terms) = (&block.rows[pass.rows.clone()], &block.terms[pass.rows.clone()]);
+            let (rows, terms) = (&tables.rows[pass.places.clone()], &tables.terms[pass.places.clone()]);
             add_rows(&batch.calls, self.row_bytes, rows, terms, first, sums, &mut scratch.kernel);
             for (at, sum) in sums.iter().enumerate() {
                 let person = first + at;
@@ -893,7 +984,8 @@ pub(crate) struct Shape {
     /// Threads that read ahead; 0 when each worker reads its own batches.
     readers: usize,
     batches: usize,
-    batch_rows: usize,
+    /// The most the rows of a batch take.
+    batch_bytes: usize,
 }
 
 /// The sizes a run's shape follows from.
@@ -901,36 +993,28 @@ pub(crate) struct Shape {
 struct Sizes {
     /// One set of cells and counts.
     cells: usize,
-    /// What each row of a batch holds.
-    row: usize,
-    /// What a batch reads at once, beside its rows.
-    read: usize,
+    /// What the rows take in a batch, all of them and the largest.
+    rows: usize,
+    largest: usize,
+    /// What a batch holds beside its rows.
+    beside: usize,
     /// A worker's table buffers.
     scratch: usize,
     /// The stack of a thread the run starts. The pool's are there already.
     stack: usize,
     /// The score plan, and what else the process and the files' readers hold.
     fixed: usize,
-    rows: usize,
     threads: usize,
     any_order: bool,
 }
 
 impl Sizes {
-    fn of(prep: &PreparationResult, budget: MemoryBudget, input: Input) -> Self {
+    fn of(prep: &PreparationResult, sites: &[SitePlan], budget: MemoryBudget, input: Input) -> Self {
         let exact = prep.exact();
         let people = prep.num_people_to_score;
         let width = block_width(exact.stride());
-        let rows = prep.required_bim_indices.len();
-        // A site reads its rows, perhaps a second time, and makes one for each allele a score names,
-        // of one variant or of the whole site.
-        let (mut entries, mut slots) = (prep.sparse_score_columns().len(), rows);
-        for rule in &prep.complex_rules {
-            let (read, named) = (rule.possible_contexts.len(), rule.score_applications.len());
-            entries += named;
-            slots += read + named.min(4 * read);
-        }
-        let blocks = entries.div_ceil(rows.max(1)).min(exact.stride().div_ceil(width));
+        let (rows, largest) = row_costs(prep, sites, input.any_order)
+            .fold((0usize, 0), |(rows, largest), row| (rows.saturating_add(row), row.max(largest)));
         let stored = usize::try_from(prep.bytes_per_variant).unwrap_or(usize::MAX);
         let lane_bytes = people.saturating_mul(exact.stride()).saturating_mul(size_of::<i64>());
         let count_bytes = people.saturating_mul(prep.score_names.len()).saturating_mul(size_of::<u32>());
@@ -941,19 +1025,17 @@ impl Sizes {
         };
         Self {
             cells: lane_bytes.saturating_add(count_bytes),
-            // A block's terms and counted flags sit in vectors that may hold twice what they need.
-            row: (people.div_ceil(WORD_CALLS) * 8)
-                .saturating_mul(slots)
-                .div_ceil(rows.max(1))
-                .saturating_add(if input.any_order { 0 } else { stored })
-                .saturating_add(blocks * 2 * 5 * width * size_of::<i64>() + 64),
-            read: if input.any_order { READ_BYTES.max(stored).min(rows.saturating_mul(stored)) } else { 0 },
+            rows,
+            largest,
+            // The bytes of a read, the tally, and each block's place in the tables.
+            beside: (if input.any_order { READ_BYTES.max(stored) } else { 0 })
+                + exact.stride() * (size_of::<i64>() + 12)
+                + prep.score_names.len() * size_of::<u32>(),
             scratch: tables + JOB_PEOPLE.min(people) * width * size_of::<i64>(),
             stack: thread_stack_bytes(),
             // The budget is read after preparation, so what that left resident is not free, but
             // counts toward the peak; the plan is part of it.
             fixed: prep.csr_heap_bytes().max(budget.resident_bytes()).saturating_add(input.held),
-            rows: rows.max(1),
             threads: rayon::current_num_threads().max(1),
             any_order: input.any_order,
         }
@@ -963,7 +1045,8 @@ impl Sizes {
         // The monitor that shows progress, the readers, and the workers beside them that are not
         // the pool's.
         let started = 1 + shape.readers + if shape.readers > 0 { shape.own } else { 0 };
-        let batch = shape.batch_rows.saturating_mul(self.row).saturating_add(self.read);
+        // A batch may fill all it may keep of the last ones, and then need as much of another kind.
+        let batch = shape.batch_bytes.saturating_mul(2).saturating_add(self.beside);
         self.cells
             .saturating_mul(shape.own.max(1))
             .saturating_add(batch.saturating_mul(shape.batches))
@@ -972,10 +1055,10 @@ impl Sizes {
             .saturating_add(self.fixed)
     }
 
-    /// Rows of a batch of about `bytes`: whole table steps, and enough batches for every thread.
-    fn batch_rows(&self, bytes: usize, batches: usize) -> usize {
-        let rows = (bytes / self.row).min(self.rows.div_ceil(batches)).clamp(GROUP_ROWS, MAX_BATCH_ROWS);
-        if rows >= 64 { rows / 64 * 64 } else { rows / GROUP_ROWS * GROUP_ROWS }
+    /// The bytes nearest to `bytes` that a batch can keep to: room for a table's rows, however
+    /// large, and no more than all rows take.
+    fn batch_bytes(&self, bytes: usize) -> usize {
+        bytes.max(self.largest.saturating_mul(GROUP_ROWS)).min(self.rows)
     }
 
     /// The fastest shape within `budget` bytes, or the least any shape needs.
@@ -987,14 +1070,15 @@ impl Sizes {
                 own: workers,
                 readers,
                 batches: workers + 2 * readers,
-                batch_rows: self.batch_rows(OWN_BATCH_BYTES, 4 * workers),
+                // Enough batches that the workers end together.
+                batch_bytes: self.batch_bytes(OWN_BATCH_BYTES.min(self.rows / (4 * workers))),
             }
         };
         let shared = |readers: usize, bytes: usize| Shape {
             own: 0,
             readers,
             batches: readers + 2,
-            batch_rows: self.batch_rows(bytes, 1),
+            batch_bytes: self.batch_bytes(bytes),
         };
         let mut shapes = Vec::new();
         if split == Split::Rows
@@ -1011,15 +1095,65 @@ impl Sizes {
     }
 }
 
+/// What each required row takes in the batch that scores it: its calls, its planned weights, and the
+/// rows its sites read again and make.
+fn row_costs(prep: &PreparationResult, sites: &[SitePlan], any_order: bool) -> impl Iterator<Item = usize> {
+    let exact = prep.exact();
+    let width = block_width(exact.stride());
+    let blocks = exact.stride().div_ceil(width);
+    let entry_lanes = if exact.one_lane_per_score() { 1 } else { 2 };
+    let calls = prep.num_people_to_score.div_ceil(WORD_CALLS) * 8;
+    // A file that gives its rows once gives a batch's all together.
+    let stored = if any_order { 0 } else { usize::try_from(prep.bytes_per_variant).unwrap_or(usize::MAX) };
+    let planned = move |terms: usize| {
+        // A walk's terms sit in a vector that may hold twice what it needs.
+        let walked = 2 * terms * size_of::<WalkTerm>();
+        let tabled = terms.min(blocks) * (size_of::<u32>() + 5 * width * size_of::<i64>());
+        2 * size_of::<Walk>() + walked.max(tabled)
+    };
+    let mut sites = sites.iter().peekable();
+    prep.sparse_row_offsets().windows(2).enumerate().map(move |(row, ends)| {
+        let entries = (ends[1] - ends[0]) as usize;
+        let mut cost = calls.saturating_add(stored).saturating_add(planned(entries * entry_lanes));
+        while let Some(site) = sites.next_if(|site| site.last as usize == row) {
+            cost = cost.saturating_add(site.rows.len().saturating_mul(calls));
+            for made in &site.derived {
+                cost = cost.saturating_add(calls).saturating_add(planned(made.terms.len()));
+            }
+        }
+        cost
+    })
+}
+
+/// The row each batch ends before, when the rows of one may take `bytes`.
+fn batch_ends(costs: impl Iterator<Item = usize>, bytes: usize) -> Vec<u32> {
+    let mut ends = Vec::new();
+    let (mut start, mut end, mut held) = (0u32, 0u32, 0usize);
+    for cost in costs {
+        let full = held.saturating_add(cost) > bytes || (end - start) as usize == MAX_BATCH_ROWS;
+        if full && start < end {
+            ends.push(end);
+            (start, held) = (end, 0);
+        }
+        held = held.saturating_add(cost);
+        end += 1;
+    }
+    if start < end {
+        ends.push(end);
+    }
+    ends
+}
+
 /// The shape a run takes within `budget`, with what it is expected to hold at its peak; an error
 /// when no shape fits.
 pub(crate) fn plan_shape(
     prep: &PreparationResult,
+    sites: &[SitePlan],
     budget: MemoryBudget,
     split: Split,
     input: Input,
 ) -> Result<(Shape, usize), PipelineError> {
-    let sizes = Sizes::of(prep, budget, input);
+    let sizes = Sizes::of(prep, sites, budget, input);
     match sizes.shape(split, budget.max_ram_bytes()) {
         Ok(shape) => Ok((shape, sizes.bytes(shape))),
         Err(least) => Err(PipelineError::Compute(format!(
@@ -1136,7 +1270,7 @@ fn run_blocks<const W: usize>(
     if let Some(ahead) = &ahead {
         input.held = input.held.saturating_add(ahead.most().saturating_mul(cohort.row_bytes()));
     }
-    let (shape, _) = plan_shape(prep, settings.budget, settings.split, input)?;
+    let (shape, _) = plan_shape(prep, &sites, settings.budget, settings.split, input)?;
     let scorer = Scorer::<W> {
         prep,
         exact: prep.exact(),
@@ -1145,6 +1279,7 @@ fn run_blocks<const W: usize>(
         dispatch: settings.dispatch,
         lane_scores: prep.exact().lane_scores(),
     };
+    let ends = batch_ends(row_costs(prep, &sites, input.any_order), shape.batch_bytes);
     let genotypes = Genotypes {
         prep,
         sources,
@@ -1154,7 +1289,8 @@ fn run_blocks<const W: usize>(
         },
         cohort,
         sites,
-        batch_rows: shape.batch_rows,
+        ends,
+        keep: shape.batch_bytes + if input.any_order { READ_BYTES.max(prep.bytes_per_variant as usize) } else { 0 },
         next: AtomicUsize::new(0),
         ahead: ahead.map(Mutex::new),
     };
@@ -1345,14 +1481,14 @@ mod tests {
         for (size, rows, most_passes, spilled) in
             [(1i64 << 20, 4000usize, 1usize, 0usize), (1 << 50, 4000, 400, 0), (-(1 << 50), 40, 5, 0), (1 << 61, 10, 0, 10)]
         {
-            let mut block = Block::<4> {
+            let mut block = Tables::<4> {
                 rows: (0..rows as u32).collect(),
                 terms: vec![term(size); rows],
                 counted: vec![[1, 1, 0, 0]; rows],
-                passes: Vec::new(),
+                ..Tables::new(4)
             };
             let mut spills = 0;
-            block.pack(|_, terms, counted| {
+            block.pack_block(0..rows, |_, terms, counted| {
                 assert_eq!((terms, counted), (&term(size), &[1, 1, 0, 0]));
                 spills += 1;
             });
@@ -1360,12 +1496,12 @@ mod tests {
             assert!(block.passes.len() <= most_passes, "{} passes at {size}", block.passes.len());
             let mut covered = 0;
             for pass in &block.passes {
-                assert_eq!(pass.rows.start, covered);
-                covered = pass.rows.end;
+                assert_eq!(pass.places.start, covered);
+                covered = pass.places.end;
                 // Everyone missing everywhere, then everyone with two doses.
-                for (code, want_count) in [(1usize, pass.rows.len() as u32), (3, 0)] {
-                    let lane = block.terms[pass.rows.clone()].iter().fold(0i64, |sum, terms| sum + terms[code][0]);
-                    assert_eq!(unpack(lane, pass.count_bits), (2 * size * pass.rows.len() as i64, want_count));
+                for (code, want_count) in [(1usize, pass.places.len() as u32), (3, 0)] {
+                    let lane = block.terms[pass.places.clone()].iter().fold(0i64, |sum, terms| sum + terms[code][0]);
+                    assert_eq!(unpack(lane, pass.count_bits), (2 * size * pass.places.len() as i64, want_count));
                 }
             }
             assert_eq!(covered + spilled, rows);
@@ -1376,12 +1512,12 @@ mod tests {
     fn a_shape_shares_cells_once_copies_are_large_and_shrinks_to_the_budget() {
         let sizes = Sizes {
             cells: 1 << 20,
-            row: 1000,
-            read: 1 << 20,
+            rows: 1_000_000_000,
+            largest: 1000,
+            beside: 1 << 20,
             scratch: 1 << 18,
             stack: 2 << 20,
             fixed: 0,
-            rows: 1_000_000,
             threads: 16,
             any_order: true,
         };
@@ -1396,5 +1532,66 @@ mod tests {
         assert!(least > 1 << 30 && many.shape(Split::Decide, least).is_ok());
         let one_reader = Sizes { any_order: false, ..sizes }.shape(Split::Decide, usize::MAX).unwrap();
         assert_eq!((one_reader.own, one_reader.readers), (16, 1));
+    }
+
+    /// Where every score has a weight in every row, a batch must end long before it does where few
+    /// have: its buffers hold no more than the plan charges, whatever came before.
+    #[test]
+    fn a_batch_holds_no_more_than_its_rows_are_charged() {
+        let (people, scores, sparse, dense) = (300usize, 200u32, 3000u32, 60u32);
+        let columns: Vec<u32> = (0..sparse).map(|row| row % scores).chain((0..dense).flat_map(|_| 0..scores)).collect();
+        let ends = (0..=sparse).chain((1..=dense).map(|row| sparse + row * scores));
+        let offsets: Vec<u64> = ends.map(u64::from).collect();
+        let names: Vec<String> = (0..scores).map(|score| format!("S{score}")).collect();
+        let rows = (sparse + dense) as usize;
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let mut bed = vec![0x6c, 0x1b, 0x01];
+        bed.extend((0..rows * people.div_ceil(4)).map(|_| rng.next() as u8));
+        let zeros = vec![0.0; columns.len()];
+        let prep = PreparationResult {
+            exact: ExactPlan::new(vec![0.5; columns.len()], &zeros, &columns, &offsets, &[], &names).unwrap(),
+            sparse_score_columns: columns,
+            sparse_row_offsets: offsets,
+            required_bim_indices: (0..rows as u64).map(crate::score::types::BimRowIndex).collect(),
+            complex_rules: Vec::new(),
+            score_variant_counts: vec![0; names.len()],
+            score_names: names,
+            person_subset: PersonSubset::All,
+            final_person_iids: Vec::new(),
+            num_people_to_score: people,
+            total_variants_in_bim: rows as u64,
+            bytes_per_variant: people.div_ceil(4) as u64,
+            pipeline_kind: PipelineKind::SingleFile("test".into()),
+        };
+        let bytes = 256 << 10;
+        for dispatch in [Dispatch::Decide, Dispatch::Dense, Dispatch::Sparse] {
+            let sources = crate::score::io::once(bed.clone());
+            let genotypes = Genotypes {
+                prep: &prep,
+                sources: &sources,
+                starts: vec![0],
+                cohort: Cohort::new(&prep),
+                sites: Vec::new(),
+                ends: batch_ends(row_costs(&prep, &[], false), bytes),
+                keep: bytes,
+                next: AtomicUsize::new(0),
+                ahead: Some(Mutex::new(Ahead::new(&[]))),
+            };
+            let scorer = Scorer::<8> {
+                prep: &prep,
+                exact: prep.exact(),
+                people,
+                row_bytes: genotypes.cohort.row_bytes(),
+                dispatch,
+                lane_scores: prep.exact().lane_scores(),
+            };
+            let (mut batch, mut scored) = (Batch::<8>::new(&prep), 0);
+            while genotypes.next(&mut batch).unwrap() {
+                batch.plan(&scorer, &[]);
+                scored += batch.scored();
+                assert!(batch.room() <= 2 * bytes, "{} bytes at row {scored}, {dispatch:?}", batch.room());
+            }
+            assert_eq!(scored, rows as u64);
+        }
     }
 }

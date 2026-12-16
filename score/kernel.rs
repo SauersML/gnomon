@@ -236,7 +236,7 @@ pub(crate) fn sample_codes(row: &[u8], people: usize) -> [u64; 4] {
             counts[1] += (high & !low).count_ones();
             counts[2] += (low & high).count_ones();
         }
-        // Calls past the last person are zeros, so only code 00 has to leave them out.
+        // Calls after the last person are zeros, so only code 00 has to leave them out.
         let calls = people.min(end * WORD_CALLS) - start * WORD_CALLS;
         codes[0] += calls as u64 - counts.iter().map(|&count| u64::from(count)).sum::<u64>();
         for (code, count) in codes[1..].iter_mut().zip(counts) {
