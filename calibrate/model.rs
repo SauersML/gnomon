@@ -213,6 +213,13 @@ pub enum CompetingFit {
     Refused(String),
 }
 
+/// gam's own test that a fit can be saved and predicted from; a fit it returns can still fail it.
+pub(super) fn check_fit(payload: &FittedModelPayload) -> Result<(), String> {
+    let model = FittedModel::from_payload(payload.clone());
+    model.validate_for_persistence().map_err(|error| error.to_string())?;
+    model.validate_numeric_finiteness().map_err(|error| error.to_string())
+}
+
 /// Version 4 may carry the competing event's fit; version 3, the first with one joint smooth of the
 /// PCs, is read as a version 4 bundle without it. Version 2 fitted one smooth per PC; such a
 /// bundle is refused by name at load, never read.
@@ -468,13 +475,7 @@ impl TrainedModel {
             CompetingFit::None | CompetingFit::Refused(_) => None,
         };
         for payload in std::iter::once(&self.saved).chain(competing) {
-            let saved = FittedModel::from_payload(payload.clone());
-            saved
-                .validate_for_persistence()
-                .map_err(|error| ModelError::Serde(error.to_string()))?;
-            saved
-                .validate_numeric_finiteness()
-                .map_err(|error| ModelError::Serde(error.to_string()))?;
+            check_fit(payload).map_err(ModelError::Serde)?;
         }
         Ok(())
     }
