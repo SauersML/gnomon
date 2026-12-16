@@ -53,8 +53,8 @@ pub(crate) struct Join<'w> {
 /// What a stretch of the genotypes says of the weights there.
 #[derive(Debug)]
 pub(crate) struct Found {
-    /// The weights from the stretch's first position to its last.
-    weights: Range<usize>,
+    /// The weights from the first position to the last of each stretch.
+    weights: Vec<Range<usize>>,
     /// For each score, the variants it is matched to, and its rows that name an allele of them.
     pub(crate) matched: Vec<u32>,
     pub(crate) rows: Vec<Rows>,
@@ -67,7 +67,7 @@ pub(crate) struct Found {
 impl Found {
     fn new(scores: usize, unmatched: bool) -> Self {
         Self {
-            weights: 0..0,
+            weights: Vec::new(),
             matched: vec![0; scores],
             rows: vec![Rows::default(); scores],
             effect_only: EffectOnlyMatches::default(),
@@ -91,7 +91,7 @@ impl<'w> Join<'w> {
 
     /// Matches the weights at the positions of `rows`, which hold every row of `batch` at each of
     /// them. The dosages of the batch count `unit`. Stretches of the genotypes may be matched at once,
-    /// in any order; [`Join::take`] then puts together what they found.
+    /// in any order; [`Join::take`] puts together what they found.
     pub(crate) fn rows(
         &self,
         batch: &SiteBatch<'_>,
@@ -118,7 +118,7 @@ impl<'w> Join<'w> {
                 }
                 next += here;
             }
-            found.weights = start..next;
+            found.weights.push(start..next);
         }
         let Plan { mut terms, recipes, .. } = plan;
         terms.sort_by_key(|term| (term.row, term.column));
@@ -139,12 +139,11 @@ impl<'w> Join<'w> {
         (Joined { made, terms }, found)
     }
 
-    /// Adds what a stretch of the genotypes has. The stretches come in genome order.
+    /// Adds what a stretch of the genotypes has, in any order: a VCF may keep chromosome 10 ahead of 2.
+    /// The warnings give their examples in the order the stretches come.
     pub(crate) fn take(&mut self, found: Found) {
-        let passed = self.found.weights.end;
         let all = &mut self.found;
-        pass(self.weights, passed..found.weights.start.max(passed), self.pairs, &mut all.unmatched);
-        all.weights.end = found.weights.end.max(passed);
+        all.weights.extend(found.weights);
         all.matched.iter_mut().zip(found.matched).for_each(|(all, matched)| *all += matched);
         for (all, rows) in all.rows.iter_mut().zip(found.rows) {
             all.count += rows.count;
@@ -157,10 +156,16 @@ impl<'w> Join<'w> {
         }
     }
 
-    /// What all stretches found, with the weights after the last of them.
+    /// What all stretches found, with the weights that lie in none of them.
     pub(crate) fn finish(mut self) -> Found {
-        let rest = self.found.weights.end..self.weights.len();
-        pass(self.weights, rest, self.pairs, &mut self.found.unmatched);
+        let mut held = std::mem::take(&mut self.found.weights);
+        held.sort_unstable_by_key(|weights| (weights.start, weights.end));
+        held.push(self.weights.len()..self.weights.len());
+        let mut next = 0;
+        for weights in held {
+            pass(self.weights, next..weights.start, self.pairs, &mut self.found.unmatched);
+            next = weights.end;
+        }
         self.found
     }
 
@@ -618,6 +623,15 @@ mod tests {
         joined
     }
 
+    /// The lines of the report of the weights that `found` leaves out.
+    fn left_out(found: Found, scores: &[&str]) -> Vec<String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("unmatched.tsv");
+        let names: Vec<String> = scores.iter().map(|name| name.to_string()).collect();
+        found.unmatched.expect("the report").write(&path, &names).expect("write");
+        std::fs::read_to_string(&path).expect("read").lines().skip(1).map(str::to_string).collect()
+    }
+
     /// Each person's sum and missing count for each column.
     fn scored(batch: &SiteBatch<'_>, joined: &Joined, unit: Unit, people: usize, columns: usize) -> Vec<Vec<(f64, u32)>> {
         let one = match unit {
@@ -855,12 +869,8 @@ mod tests {
             assert_eq!(terms, [(1, true, true), (1, false, false), (2, false, true)], "{parts:?}");
             let found = join.finish();
             assert_eq!((&found.matched[..], found.rows[0]), (&[2][..], Rows { count: 3, weight: 3.0 }), "{parts:?}");
-            let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("unmatched.tsv");
-            found.unmatched.expect("the report").write(&path, &["S".to_string()]).expect("write");
-            let text = std::fs::read_to_string(&path).expect("read");
             assert_eq!(
-                text.lines().skip(1).collect::<Vec<_>>(),
+                left_out(found, &["S"]),
                 [
                     "S\t1:5\tT\tC\tno_variant_at_position\t.",
                     "S\t1:7\tA\tC\tno_allele_pair\tC/T",
@@ -868,6 +878,30 @@ mod tests {
                     "S\t1:9\tT\tC\tno_variant_at_position\t.",
                 ],
                 "{parts:?}"
+            );
+        }
+    }
+
+    /// A file may keep chromosome 10 ahead of 2: the weights between them are not unmatched for that.
+    #[test]
+    fn chromosomes_in_any_order_leave_the_same_weights_out() {
+        let (mut weights, pairs) = weights_of(&[7, 7, 8, 7].map(|position| (position, "T", "C", 0, 1.0)));
+        for (weight, chromosome) in weights.iter_mut().zip([2, 10, 10, 11]) {
+            weight.chromosome = chromosome;
+        }
+        for order in [["2", "10"], ["10", "2"]] {
+            let mut join = Join::new(&weights, &pairs, 1, 1, true);
+            for label in order {
+                let mut batch = batch_of(&[(7, vec![(0, "C", "T", vec![Some(1)])])], true, None);
+                batch.chrom = Chrom::parse(label);
+                assert_eq!(whole(&mut join, &batch, Unit::Decimal(0)).terms.len(), 1);
+            }
+            let found = join.finish();
+            assert_eq!(found.matched, [2], "{order:?}");
+            assert_eq!(
+                left_out(found, &["S"]),
+                ["S\t10:8\tT\tC\tno_variant_at_position\t.", "S\t11:7\tT\tC\tno_variant_at_position\t."],
+                "{order:?}"
             );
         }
     }
@@ -880,19 +914,15 @@ mod tests {
         let row = |record, alt, copies| (record, "C", alt, vec![Some(copies)]);
         let insertions = (vec![row(0, "CA", 0), row(1, "CAA", 1), row(2, "G", 1)], false);
         let twice = (vec![row(0, "T", 0), row(0, "T", 1), row(0, "G", 1)], true);
-        for ((layout, declared), left_out) in [(insertions, ["CA\tC", "C\tG"]), (twice, ["T\tC", "C\tG"])] {
+        for ((layout, declared), several) in [(insertions, ["CA\tC", "C\tG"]), (twice, ["T\tC", "C\tG"])] {
             let batch = batch_of(&[(7, layout)], declared, None);
             let mut join = Join::new(&weights, &pairs, 2, 1, true);
             let joined = whole(&mut join, &batch, Unit::Decimal(0));
-            assert_eq!(scored(&batch, &joined, Unit::Decimal(0), 1, 2), [[(1.0, 0), (0.0, 0)]], "{left_out:?}");
-            let dir = tempfile::tempdir().expect("tempdir");
-            let path = dir.path().join("unmatched.tsv");
-            let names = ["R".to_string(), "S".to_string()];
-            join.finish().unmatched.expect("the report").write(&path, &names).expect("write");
-            let text = std::fs::read_to_string(&path).expect("read");
-            let several: Vec<&str> = text.lines().filter(|line| line.contains("\tseveral_alleles\t")).collect();
-            assert_eq!(several.len(), 2, "{text}");
-            assert!(several.iter().zip(left_out).all(|(line, alleles)| line.contains(alleles)), "{text}");
+            assert_eq!(scored(&batch, &joined, Unit::Decimal(0), 1, 2), [[(1.0, 0), (0.0, 0)]], "{several:?}");
+            let mut lines = left_out(join.finish(), &["R", "S"]);
+            lines.retain(|line| line.contains("\tseveral_alleles\t"));
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines.iter().zip(several).all(|(line, alleles)| line.contains(alleles)), "{lines:?}");
         }
     }
 
