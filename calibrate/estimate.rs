@@ -564,21 +564,29 @@ fn train_survival_model_on_pool(
         let dataset = encoded_dataset(&columns);
         fit_payload(formula.clone(), &dataset, fit_config.clone(), num_predictors)
     };
-    let saved = fit_cause(&data.event_target)?;
     let has_competing_event = data
         .event_competing
         .iter()
         .zip(data.sample_weight.iter())
         .any(|(&event, &weight)| event == 1 && weight > 0.0);
+    // One fit leaves most of a machine's cores idle, so the causes are fitted side by side on gam's
+    // pool, each a root computation as in gam's own multistart. Neither sees the other's results.
+    let (saved, competing) = gam::parallel::fan_out(|| {
+        rayon::join(
+            || gam::parallel::as_root(|| fit_cause(&data.event_target)),
+            || {
+                has_competing_event
+                    .then(|| gam::parallel::as_root(|| fit_cause(&data.event_competing)))
+            },
+        )
+    });
     // The target event's model stands on its own: without the competing one it still gives net risk,
     // and it keeps the reason why there is no absolute risk.
-    let competing = if !has_competing_event {
-        CompetingFit::None
-    } else {
-        match fit_cause(&data.event_competing) {
-            Ok(payload) => CompetingFit::Fitted(payload),
-            Err(error) => CompetingFit::Refused(error.to_string()),
-        }
+    let saved = saved?;
+    let competing = match competing {
+        None => CompetingFit::None,
+        Some(Ok(payload)) => CompetingFit::Fitted(payload),
+        Some(Err(error)) => CompetingFit::Refused(error.to_string()),
     };
     Ok(TrainedModel {
         format_version: MODEL_BUNDLE_VERSION,
