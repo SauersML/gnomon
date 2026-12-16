@@ -904,6 +904,11 @@ fn normalize_score_files(
         })
         .collect();
 
+    let errors = reformat_results.iter().filter_map(|result| result.as_ref().err());
+    if let Some(error) = reformat::ReformatError::not_additive(errors) {
+        return Err(error.into());
+    }
+
     // The native headers are read in parallel as well; duplicates are then checked
     // in file order.
     let names: Vec<Option<Result<Vec<String>, BoxError>>> = reformat_results

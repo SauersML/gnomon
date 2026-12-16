@@ -138,10 +138,11 @@ pub fn resolve_and_download_scores(
         files_to_reformat.len()
     );
 
-    let reformatted = files_to_reformat
+    type Reformatted = (Option<PathBuf>, Option<reformat::SkipSummary>);
+    let reformatted: Vec<Result<Reformatted, DownloadError>> = files_to_reformat
         .into_par_iter()
         .map(
-            |(input_path, final_native_path)| -> Result<(Option<PathBuf>, Option<reformat::SkipSummary>), DownloadError> {
+            |(input_path, final_native_path)| {
                 let outcome = reformat::reformat_pgs_file(&input_path, &final_native_path)
                     .map_err(DownloadError::Reformat)?;
 
@@ -164,11 +165,19 @@ pub fn resolve_and_download_scores(
                 }
             },
         )
-        .collect::<Result<Vec<(Option<PathBuf>, Option<reformat::SkipSummary>)>, _>>()?;
+        .collect();
+    let errors = reformatted.iter().filter_map(|result| match result {
+        Err(DownloadError::Reformat(error)) => Some(error),
+        _ => None,
+    });
+    if let Some(error) = reformat::ReformatError::not_additive(errors) {
+        return Err(DownloadError::Reformat(error).into());
+    }
 
     let mut new_native_paths = Vec::with_capacity(reformatted.len());
     let mut skip_summaries = Vec::new();
-    for (path, summary) in reformatted {
+    for result in reformatted {
+        let (path, summary) = result?;
         if let Some(path) = path {
             new_native_paths.push(path);
         }
