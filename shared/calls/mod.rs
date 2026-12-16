@@ -155,9 +155,8 @@ pub enum Calls<'a> {
     /// 0 for none, 2 for one, 3 for two and 1 for a missing call. A row takes `stride` bytes, and
     /// the codes past its last person are 0.
     Hard { bytes: Cow<'a, [u8]>, stride: usize },
-    /// Copies of the second allele: each person's count of the source's unit, or `i32::MIN` for a
-    /// missing dosage. None is negative or over two copies by more than a millionth of one, which
-    /// is what the rounding of a VCF may add.
+    /// Copies of the second allele: each person's count of the source's unit, from 0 to exactly two
+    /// copies, or `i32::MIN` for a missing dosage. A source cuts what rounding put above that.
     Dosed { digits: Vec<i32> },
 }
 
