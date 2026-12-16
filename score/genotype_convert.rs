@@ -13,6 +13,7 @@ use convert_genome::conversion::{
     DEFAULT_MAX_PARSE_ERROR_RATIO, DEFAULT_MIN_BUILD_CONFIDENCE, DEFAULT_MIN_EMITTED_VARIANTS,
 };
 use convert_genome::input::InputFormat as ConvertInputFormat;
+use convert_genome::inference::UnclearBuild;
 use convert_genome::reference::ParBoundaries;
 use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 
@@ -449,8 +450,10 @@ fn cache_params_fingerprint(
         None => String::new(),
     };
     // A v1 conversion can hold a panel's calls on the wrong allele, v1 and v2 lack the
-    // homozygous reference calls, and v3 and v4 lack calls on X, Y or the mitochondrial genome.
-    format!("v5\nbuild={build}\nsex={sex}\npanel={}\nreference={}\n", named(panel), named(reference))
+    // homozygous reference calls, v3 and v4 lack calls on X, Y or the mitochondrial genome, and v4
+    // can take a file written on the opposite strand for one of the other build. v5 named both
+    // of the last two changes.
+    format!("v6\nbuild={build}\nsex={sex}\npanel={}\nreference={}\n", named(panel), named(reference))
 }
 
 /// A file's size and modification time in nanoseconds, which tell it from an edited one.
@@ -458,6 +461,18 @@ fn file_identity(path: &Path) -> Option<(u64, u128)> {
     let metadata = fs::metadata(path).ok()?;
     let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     Some((metadata.len(), modified.as_nanos()))
+}
+
+/// Runs the converter. An input whose build it cannot tell stops, naming the option that states it.
+fn run_converter(config: ConversionConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+    match convert_dtc_file(config) {
+        Ok(_) => Ok(()),
+        Err(error) if error.is::<UnclearBuild>() => Err(format!(
+            "{error} Use --build GRCh37 or --build GRCh38. The positions then stay as they are, so score files and models have to be on that build too."
+        )
+        .into()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Staging directory names tried before giving up. A collision needs another
@@ -942,7 +957,7 @@ pub fn ensure_plink_format_in(
                 };
 
                 // Run conversion
-                convert_dtc_file(config)?;
+                run_converter(config)?;
                 Ok(())
             })?;
             prune_superseded_generations(&cache_dir, &generation, &cache_fingerprint);
@@ -1026,7 +1041,7 @@ pub fn ensure_plink_format_in(
                 };
 
                 // Run conversion
-                convert_dtc_file(config)?;
+                run_converter(config)?;
                 Ok(())
             })?;
             prune_superseded_generations(&cache_dir, &generation, &cache_fingerprint);

@@ -7,7 +7,7 @@ use crate::score::pipeline::MemoryBudget;
 use crate::score::prepare::EffectOnlyMatches;
 use crate::score::reference::Reference;
 use crate::score::site::{
-    RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
+    DATA_FIELDS, RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, chromosome_label, parse_chromosome_label, weight_per_copy};
 use crate::score::unmatched::{Coverage, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
@@ -568,6 +568,13 @@ impl<'a> RecordAccumulator<'a> {
         self.totals.apply(self.rules_by_key);
     }
 
+    /// Gives back the queues of the batches applied so far.
+    fn release(&mut self) {
+        self.totals.unapplied = Vec::new();
+        self.totals.unapplied_runs = Vec::new();
+        self.totals.unapplied_weights = Vec::new();
+    }
+
     /// What the accumulator holds between batches besides [`RecordAccumulator::bytes`]: the
     /// records taken at a position not yet decided and those waiting inside blocks, the buffers of
     /// its queues, which keep their size once emptied, and with `--unmatched-report`, the alleles seen kept so far.
@@ -973,7 +980,8 @@ fn site_need(rows: usize, runs: usize) -> usize {
         allocation_bytes(runs.saturating_mul(size_of::<(usize, bool)>())),
         each(size_of::<u64>()),
         each(size_of::<&DosageColumn>()),
-        each(size_of::<(usize, usize)>()),
+        // The rows by variant, as they are found and once more as a gVCF's are added.
+        each(size_of::<(usize, bool, usize)>()).saturating_mul(3),
         grown(1, size_of::<(usize, usize)>()),
         grown(rows, size_of::<&DosageColumn>()),
     ]
@@ -2572,6 +2580,13 @@ fn site_column(
         .enumerate()
         .map(|(row, (&variant, (_, allele)))| (variant, allele.one_allele, row))
         .collect();
+    // A gVCF's last ALT stands for every allele its record does not name. Whoever has a call in a
+    // record that names none has no copy of it.
+    let any_allele = |row: usize| !alleles[row].1.one_allele && names_no_alternate(&rows[row].1);
+    if let Some(any) = (0..rows.len()).find(|&row| any_allele(row)) {
+        let variant = site.row_variants()[any];
+        by_variant.extend((0..rows.len()).filter(|&row| alleles[row].1.one_allele).map(|row| (variant, true, row)));
+    }
     by_variant.sort_unstable();
     let by_record: Vec<(usize, usize)> = rows
         .chunk_by(|a, b| a.0 == b.0)
@@ -3034,11 +3049,14 @@ fn decode_vcf_line(
         });
     }
     let mut record = noodles_vcf::Record::default();
-    let fit = VcfReader::new(line)
+    let mut fit = VcfReader::new(line)
         .read_record(&mut record)
         .map_err(Into::into)
         .and_then(|_| decode_scored_record(&record, inside, context, decoded, share));
     share.give(read);
+    if let Ok(Fit::Beyond { need, .. }) = &mut fit {
+        *need = need.saturating_add(read);
+    }
     fit
 }
 
@@ -3198,11 +3216,6 @@ fn decode_scored_fields(
     decoded.without_data = without_data;
     Ok(Fit::Decoded)
 }
-
-/// The FORMAT fields of which a 0 says that there was no data for a person's call. GATK writes a
-/// stretch without reads as 0/0 with 0 in all of them, and gives RGQ in place of GQ where nobody has
-/// a variant.
-pub(crate) const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
 
 /// Gives `drop_call` everyone whose call in a record that names no ALT has no data, returning how
 /// many of them it says had a call.
@@ -5122,9 +5135,9 @@ pub(crate) mod tests {
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
                 let score_of = |keep: Option<&Path>| {
                     let report = dir.path().join("unmatched.tsv");
-                    let files = std::slice::from_ref(&score);
+                    let files = ScoreFiles::new(std::slice::from_ref(&score));
                     let result = pool
-                        .install(|| score_vcf_streaming_reporting(path, files, keep, None, Some(&genome), Some(&report)))
+                        .install(|| score_vcf_streaming_reporting(path, &files, keep, Some(&genome), Some(&report)))
                         .expect("score");
                     assert_eq!(result.score_variant_counts, [6]);
                     assert_eq!(
@@ -5464,8 +5477,8 @@ pub(crate) mod tests {
             let absent = if effect_only.is_empty() { "" } else { "S\t1:100\tT\t.\tno_allele_pair\tA/G,A/G\n" };
             let report = format!("{columns}S\t1:100\tG\tA\tseveral_alleles\t{seen}\n{absent}");
             for path in cohort_files(dir.path(), &format!("{header}{records}")) {
-                let files = std::slice::from_ref(&score_path);
-                let result = score_vcf_streaming_reporting(&path, files, None, None, None, Some(&report_path)).expect("score");
+                let files = ScoreFiles::new(std::slice::from_ref(&score_path));
+                let result = score_vcf_streaming_reporting(&path, &files, None, None, Some(&report_path)).expect("score");
                 assert_eq!(result.sums(), [1.0, 2.0], "{records}, {path:?}");
                 assert_eq!(result.score_variant_counts, [1], "{records}, {path:?}");
                 assert_eq!(std::fs::read_to_string(&report_path).expect("report"), report, "{path:?}");
@@ -7173,7 +7186,8 @@ pub(crate) mod tests {
     }
 
     /// A gVCF's block that starts index windows ahead of a scored position inside it is found
-    /// through the index, in a file whose last block, damaged here, is then not read.
+    /// through the index, also when a shorter one starts and ends inside it, in a file whose last
+    /// block, damaged here, is then not read.
     #[test]
     fn an_index_leads_to_the_blocks_around_scored_positions() {
         use crate::reader::index::tests::{index_bcf, index_vcf};
@@ -7191,6 +7205,10 @@ pub(crate) mod tests {
         for block in 0..3_000 {
             let end = start + [20, 900, 40_000, 3, 200_000][block % 5];
             text.push_str(&format!("chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0\n"));
+            if end - start >= 40_000 {
+                let (start, end) = (start + 100, start + 200);
+                text.push_str(&format!("chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0\n"));
+            }
             if matches!(block % 700, 2 | 304) {
                 score.push_str(&format!("1:{end}\tG\tA\t1\n"));
                 hidden.push_str(&format!("S\t1:{end}\tG\tA\tin_reference_block\t.\n"));
