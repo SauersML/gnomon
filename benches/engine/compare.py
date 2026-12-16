@@ -64,7 +64,7 @@ def run(binary, score, genotypes, keep, out):
     with open(out + ".log", "wb") as log:
         child = subprocess.Popen(command, stdout=log, stderr=log)
         _, status, usage = os.wait4(child.pid, 0)
-        child.returncode = os.waitstatus_to_exitcode(status)
+        child.returncode = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -os.WTERMSIG(status)
     wall = time.monotonic() - began
     text = open(out + ".log", errors="replace").read()
     if child.returncode != 0:
@@ -111,14 +111,14 @@ def main():
                 f.writelines(f"I{p * 7 + 3}\n" for p in range(kept))
         warm(prefix + ".bed")
         reference = None
-        for kind_of_run, repeats in (("first", 1), ("again", args.repeats)) + ((("cold", 1),) if args.cold else ()):
+        for turn_kind, repeats in (("first", 1), ("again", args.repeats)) + ((("cold", 1),) if args.cold else ()):
             measured = {name: [] for name, _ in builds}
             for turn in range(repeats):
                 for name, binary in builds:
                     folder = os.path.join(args.work, "out", case, name)
                     os.makedirs(folder, exist_ok=True)
-                    out = os.path.join(folder, f"{kind_of_run}{turn}")
-                    if kind_of_run == "cold":
+                    out = os.path.join(folder, f"{turn_kind}{turn}")
+                    if turn_kind == "cold":
                         forget(prefix + ".bed")
                     measured[name].append(run(binary, score, prefix, keep, out))
                     if reference is None:
@@ -126,7 +126,7 @@ def main():
                         os.rename(out + ".sscore", reference)
                     else:
                         if not same(out + ".sscore", reference):
-                            print(f"DIFFERENT OUTPUT: {case} {kind_of_run} {name}")
+                            print(f"DIFFERENT OUTPUT: {case} {turn_kind} {name}")
                             different = True
                         os.remove(out + ".sscore")
             for name, _ in builds:
@@ -136,7 +136,7 @@ def main():
                     for stage, _ in STAGES
                 )
                 print(
-                    f"{case:14} {kind_of_run:6} {name:8} {statistics.median(walls):8.3f} {statistics.median(cpus):8.2f}"
+                    f"{case:14} {turn_kind:6} {name:8} {statistics.median(walls):8.3f} {statistics.median(cpus):8.2f}"
                     f" {max(peaks):8.0f}  {parts}",
                     flush=True,
                 )
