@@ -867,6 +867,9 @@ fn train(args: TrainArgs) -> Result<(), Box<dyn std::error::Error>> {
             table.ignored.join(", ")
         );
     }
+    for role in table.covariate_roles() {
+        println!("Covariate {role}");
+    }
     let time_wiggle = args.survival_time_wiggle.then_some(SurvivalTimeWiggleConfig {
         num_knots: args.survival_time_wiggle_knots,
         degree: args.survival_time_wiggle_degree,

@@ -26,8 +26,14 @@ use crate::calibrate::model::{ModelFamily, TrainedModel};
 const SAMPLE_ID_COLUMN: &str = "sample_id";
 const SURVIVAL_OUTCOMES: [&str; 4] =
     [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, EVENT_COLUMN, COMPETING_EVENT_COLUMN];
-/// Names survival tables used to have. Reading such a table without them would drop its weights.
-const RENAMED: [(&str, &str); 2] = [("pgs", SCORE_COLUMN), ("sample_weight", WEIGHT_COLUMN)];
+/// Other spellings, in any case, of a column that would be missed: a table's weights are optional,
+/// so without this a misspelt column would give an unweighted fit.
+const MISSPELT: [(&str, &str); 4] = [
+    ("pgs", SCORE_COLUMN),
+    ("sample_weight", WEIGHT_COLUMN),
+    ("weight", WEIGHT_COLUMN),
+    ("weights", WEIGHT_COLUMN),
+];
 const MINIMUM_TRAINING_ROWS: usize = 20;
 
 #[derive(Debug, Error)]
@@ -56,6 +62,19 @@ pub struct TrainingTable {
 impl TrainingTable {
     pub fn rows(&self) -> usize {
         self.data.values.nrows()
+    }
+
+    /// How each covariate enters the model, for the user to check against what they meant.
+    pub fn covariate_roles(&self) -> Vec<String> {
+        let covariates = self.data.schema.columns.iter().skip(2 + self.num_pcs);
+        covariates
+            .take(self.covariates.len())
+            .map(|SchemaColumn { name, kind, levels }| match kind {
+                ColumnKindTag::Continuous => format!("{name}: smooth"),
+                ColumnKindTag::Binary => format!("{name}: linear, 0 or 1"),
+                ColumnKindTag::Categorical => format!("{name}: {} labels", levels.len()),
+            })
+            .collect()
     }
 }
 
@@ -186,13 +205,13 @@ fn column_names(path: &Path) -> Result<Vec<String>, TableError> {
         Err(error) => return Err(error.into()),
         Ok(table) => table.headers,
     };
-    let has = |name: &str| names.iter().any(|column| column == name);
-    match RENAMED.iter().find(|(old, new)| has(old) && !has(new)) {
-        Some((old, new)) => {
-            Err(TableError::Refused(format!("the column '{old}' is now called '{new}'; rename it")))
+    for (other, name) in MISSPELT {
+        let found = names.iter().find(|column| column.eq_ignore_ascii_case(other));
+        if let Some(found) = found.filter(|_| !names.iter().any(|column| column == name)) {
+            return Err(TableError::Refused(format!("rename the column '{found}' to '{name}'")));
         }
-        None => Ok(names),
     }
+    Ok(names)
 }
 
 fn number(name: &str) -> SchemaColumn {
@@ -212,6 +231,7 @@ fn in_order(
         let Some(index) = names.iter().position(|name| *name == found.name) else { continue };
         values.column_mut(index).assign(&from);
         if covariates.contains(&found.name) {
+            check_labels(found, from)?;
             columns[index] = found.clone();
         } else if found.kind == ColumnKindTag::Categorical {
             return Err(TableError::Refused(format!("'{}' holds text, not numbers", found.name)));
@@ -223,6 +243,24 @@ fn in_order(
         column_kinds: columns.iter().map(|column| column.kind).collect(),
         schema: DataSchema { columns },
     })
+}
+
+/// gam makes a column with any text in it a set of labels, its numbers and missing cells included.
+/// One stray cell would then turn an age into thousands of labels, and `NA` would be a place.
+fn check_labels(covariate: &SchemaColumn, codes: ArrayView1<f64>) -> Result<(), TableError> {
+    let SchemaColumn { name, levels, .. } = covariate;
+    let refuse_label = |wrong: &dyn Fn(&str) -> bool, reason: String| {
+        let code = levels.iter().position(|label| wrong(label));
+        code.map_or(Ok(()), |code| refuse_row(codes.len(), |row| codes[row] == code as f64, &reason))
+    };
+    let is_missing = |label: &str| ["NA", "N/A", "NULL"].contains(&label.to_uppercase().as_str());
+    let is_number = |label: &str| label.parse::<f64>().is_ok();
+    refuse_label(&is_missing, format!("'{name}' is missing"))?;
+    if levels.iter().any(|label| is_number(label)) {
+        let reason = format!("'{name}' holds text here and numbers elsewhere");
+        refuse_label(&|label| !is_number(label), reason)?;
+    }
+    Ok(())
 }
 
 /// Refuses the table at its first row that is `wrong`.
@@ -251,8 +289,17 @@ fn check_ages(data: &EncodedDataset) -> Result<(), TableError> {
 
 /// Binary (the probit marginal-slope fit) exactly when the phenotype takes the values 0 and 1, and
 /// continuous (the Gaussian location-scale fit) from three values up. Any other pair is a binary
-/// trait in another coding, which must not be fitted as a continuous one.
+/// trait in another coding, which must not be fitted as a continuous one, and so is one with
+/// PLINK's -9 for a missing phenotype.
 fn link_of(phenotype: ArrayView1<f64>) -> Result<LinkFunction, TableError> {
+    let codes = [-9.0, 0.0, 1.0, 2.0];
+    if phenotype.iter().all(|value| codes.contains(value)) {
+        refuse_row(
+            phenotype.len(),
+            |row| phenotype[row] == -9.0,
+            "'phenotype' is -9, PLINK's code for missing. Drop these rows and code the rest 0/1",
+        )?;
+    }
     let mut distinct: Vec<f64> = Vec::with_capacity(3);
     for &value in phenotype {
         if !distinct.contains(&value) {
@@ -353,6 +400,10 @@ pub(super) mod tests {
         use ColumnKindTag::{Binary, Categorical, Continuous};
         assert_eq!(table.data.column_kinds[..7], [Continuous, Continuous, Continuous, Continuous, Categorical, Continuous, Binary]);
         assert_eq!(table.data.schema.columns[4].levels, ["east", "north", "south"]);
+        assert_eq!(
+            table.covariate_roles(),
+            ["site: 3 labels", "age: smooth", "smoker: linear, 0 or 1"]
+        );
 
         let table = train_on(&binary(), false, 1, &[]).expect("a table");
         assert_eq!(table.ignored, ["PC2", "age", "site", "smoker"]);
@@ -366,7 +417,7 @@ pub(super) mod tests {
         let at = |bad: usize, wrong: &'static str, right: &'static str| {
             cells(24, move |row| if row == bad { wrong } else { right })
         };
-        let refusals: [(Columns, bool, &str); 14] = [
+        let refusals: [(Columns, bool, &str); 16] = [
             (with(binary(), "score", at(6, "NaN", "1")), false, "score"),
             (with(binary(), "PC1", at(6, "NA", "1.5")), false, "PC1"),
             (with(binary(), "score", at(6, "high", "1")), false, "'score' holds text"),
@@ -375,7 +426,9 @@ pub(super) mod tests {
             (with(binary(), "phenotype", cells(24, |_| 0)), false, "the same in every row"),
             (with(binary(), "weights", at(6, "-1", "1")), false, "row 7: 'weights' is negative"),
             (with(binary(), "weights", cells(24, |_| 0)), false, "every weight is 0"),
-            (with(binary(), "sample_weight", cells(24, |_| 2)), false, "is now called 'weights'"),
+            (with(binary(), "phenotype", cells(24, |row| [0, 1, -9][row % 3])), false, "row 3: 'phenotype' is -9"),
+            (with(binary(), "sample_weight", cells(24, |_| 2)), false, "rename the column 'sample_weight' to 'weights'"),
+            (with(binary(), "Weights", cells(24, |_| 2)), false, "rename the column 'Weights' to 'weights'"),
             (binary(), true, "age_entry"),
             (with(survival(), "sex", at(6, "2", "1")), true, "row 7: 'sex' must be 0 or 1"),
             (with(survival(), "age_exit", at(0, "40", "90")), true, "row 1: 'age_exit' must be"),
@@ -391,6 +444,14 @@ pub(super) mod tests {
         let few: Columns = binary().into_iter().map(|(name, cells)| (name, cells[..19].to_vec())).collect();
         let error = train_on(&few, false, 0, &[]).expect_err("19 rows").to_string();
         assert!(error.contains("at least 20 rows; the table has 19"), "{error}");
+        for (cell, reason) in [("na", "row 7: 'site' is missing"), ("4", "row 1: 'site' holds text here and numbers")] {
+            let site = cells(24, |row| if row == 6 { cell } else { "north" });
+            let error = train_on(&with(binary(), "site", site), false, 0, &["site"]).expect_err(reason);
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        let age = cells(24, |row| if row == 6 { "unknown".to_string() } else { (40 + row).to_string() });
+        let error = train_on(&with(binary(), "age", age), false, 0, &["age"]).expect_err("a stray cell");
+        assert!(error.to_string().contains("row 7: 'age' holds text here and numbers"), "{error}");
         for covariate in ["score", "PC1", "phenotype", "weights", "age_entry", "a`b"] {
             let error = train_on(&binary(), false, 2, &[covariate]).expect_err(covariate).to_string();
             assert!(error.contains("cannot be a covariate"), "{error}");

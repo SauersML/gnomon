@@ -33,7 +33,9 @@ c(x) = β₀ + γ_sex·sex + f(PC₁, …, PC_k) + g₁(covariate₁) + …
 
 `--covariates age,site` (`ModelConfig::covariates`) adds columns of the training
 table. The column decides the term: gam's default smooth `s(x)` for numbers, a
-linear effect for a 0/1 column, one effect per label for text. The same terms enter
+linear effect for a 0/1 column, one effect per label for text. Numbers that are only
+codes, such as a site from 1 to 5, need a letter in front to be labels. Training prints
+how each covariate enters, and refuses a column that mixes numbers and text. The same terms enter
 the slope of a marginal-slope model, so the score's effect may depend on them too.
 
 `f` is one joint Duchon smooth over the leading `k` principal components
@@ -277,7 +279,7 @@ non-finite or non-numeric cell in a column that is read is refused by name.
 | `sex` | 0 or 1; any other coding (PLINK's 1/2) is refused | the same |
 | `PC1`…`PCk` | the `--num-pcs` leading components | the same |
 | covariates | those `--covariates` names | the same, with labels seen in training |
-| `phenotype` | 0/1, or a continuous trait of three or more values | not read |
+| `phenotype` | 0/1, or a continuous trait of three or more values; PLINK's 1/2 and -9 are refused | not read |
 | `age_entry`, `age_exit` | survival: the ages a person was followed between | survival: the window of the risk |
 | `event_target`, `event_competing` | survival: 0/1, at most one of them 1 | not read |
 | `weights` | optional, not negative | not read |
