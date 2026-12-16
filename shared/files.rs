@@ -16,7 +16,7 @@ use noodles_vcf::io::Reader as VcfReader;
 use reqwest::StatusCode;
 use reqwest::Url;
 use reqwest::blocking::Client;
-use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderMap, LAST_MODIFIED, RANGE};
 use rustls::crypto::ring;
 use std::collections::{HashMap, VecDeque};
 use std::env;
@@ -2503,6 +2503,8 @@ struct GcsSegmentFetcher {
     object: String,
     user_project: Option<String>,
     len: u64,
+    /// The upload that was opened, so that a later one is never read in its place.
+    generation: i64,
 }
 
 struct RemoteByteRangeSource {
@@ -2633,6 +2635,7 @@ impl RemoteByteRangeSource {
                 object: object.to_string(),
                 user_project,
                 len,
+                generation: metadata.generation,
             }),
             cache: Mutex::new(RemoteCache::new(cache_capacity_for(block_size))),
             block_size,
@@ -2753,7 +2756,11 @@ impl GcsSegmentFetcher {
                         ),
                     });
                 headers.and_then(|headers| {
-                    let url = requester_pays_media_url(&bucket, &object, project)?;
+                    let mut url = requester_pays_media_url(&bucket, &object, project)?;
+                    if self.generation > 0 {
+                        url.query_pairs_mut()
+                            .append_pair("generation", &self.generation.to_string());
+                    }
                     let end = start + length as u64 - 1;
                     let response = http_client
                         .get(url)
@@ -2785,9 +2792,13 @@ impl GcsSegmentFetcher {
                 })
             } else {
                 runtime.block_on(async {
-                    let mut response = storage
+                    let mut request = storage
                         .read_object(bucket_path.clone(), object.clone())
-                        .set_read_range(ReadRange::segment(start, length as u64))
+                        .set_read_range(ReadRange::segment(start, length as u64));
+                    if self.generation > 0 {
+                        request = request.set_generation(self.generation);
+                    }
+                    let mut response = request
                         .send()
                         .await
                         .map_err(|error| error.to_string())?;
@@ -2913,6 +2924,15 @@ struct HttpSegmentFetcher {
     client: Client,
     url: String,
     len: u64,
+    /// What the first answer said of when the object was uploaded.
+    upload: OnceLock<String>,
+}
+
+/// What tells one upload of an object from another in an answer's headers, if its server says.
+/// The time comes first: the servers behind one address may each make their own entity tags.
+fn upload_mark(headers: &HeaderMap) -> Option<String> {
+    let mark = headers.get(LAST_MODIFIED).or_else(|| headers.get(ETAG))?;
+    mark.to_str().ok().map(str::to_string)
 }
 
 struct HttpByteRangeSource {
@@ -2996,6 +3016,7 @@ impl HttpByteRangeSource {
                 client,
                 url: url.to_string(),
                 len,
+                upload: OnceLock::new(),
             }),
             cache: Mutex::new(RemoteCache::new(cache_capacity_for(block_size))),
             block_size,
@@ -3096,6 +3117,15 @@ impl HttpSegmentFetcher {
                 self.url,
                 self.len,
                 response.headers().get(CONTENT_RANGE)
+            ));
+            return Err((error, false));
+        }
+        if let Some(mark) = upload_mark(response.headers())
+            && *self.upload.get_or_init(|| mark.clone()) != mark
+        {
+            let error = PipelineError::Io(format!(
+                "{} was uploaded again while it was read; run the command again",
+                self.url
             ));
             return Err((error, false));
         }
@@ -4045,6 +4075,38 @@ mod tests {
         assert_eq!(remote_pgen_block_size(2_000, 1_000_000), 2 * 1024 * 1024);
         assert_eq!(remote_pgen_block_size(10_000, 1_000_000), 8 * 1024 * 1024);
         assert_eq!(remote_pgen_block_size(10_000, 0), 256 * 1024);
+    }
+
+    /// Two uploads of one length differ in nothing but their marks, so a range of the second
+    /// must not be joined to a range of the first.
+    #[test]
+    fn an_object_uploaded_again_while_it_is_read_is_refused() {
+        for (first, second, replaced) in [
+            ("Last-Modified: Tue, 01 Dec 2026 10:00:00 GMT", "Last-Modified: Tue, 01 Dec 2026 10:05:00 GMT", true),
+            ("ETag: \"a\"", "ETag: \"b\"", true),
+            ("ETag: \"a\"", "ETag: \"a\"", false),
+            ("Server: plain", "Server: plain", false),
+        ] {
+            let range = |mark: &str, bytes: &str, body: &str| {
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {bytes}/8\r\nContent-Length: 4\r\n{mark}\r\nConnection: close\r\n\r\n{body}"
+                )
+            };
+            let (url, server) = serve_http_responses(vec![
+                "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n".to_string(),
+                range(first, "0-3", "abcd"),
+                range(second, "4-7", "EFGH"),
+            ]);
+            let source = HttpByteRangeSource::with_block_size(&url, 4).expect("source");
+            let mut bytes = [0u8; 4];
+            source.read_at(0, &mut bytes).expect("the first range");
+            let read = source.read_at(4, &mut bytes);
+            server.join().expect("HTTP server");
+            match read {
+                Ok(()) => assert!(!replaced && &bytes == b"EFGH", "{first} then {second}"),
+                Err(error) => assert!(replaced && error.to_string().contains("uploaded again"), "{error}"),
+            }
+        }
     }
 
     #[test]
