@@ -1,3 +1,4 @@
+use crate::reader::VariantFile;
 use crate::score::cells::{
     add_limbs, compare_limbs, limbs_of, round_decimal, round_long, shift_decimal, subtract_limbs,
 };
@@ -9,10 +10,8 @@ use crate::score::site::{
 };
 use crate::score::types::{GenomicRegion, parse_chromosome_label};
 use crate::score::unmatched::{Line, Unmatched, alleles_seen, same_variant, write_report};
-use crate::shared::files::open_variant_source;
 use ahash::{AHashMap, AHashSet};
 use flate2::read::MultiGzDecoder;
-use libdeflater::Decompressor;
 use memchr::memchr;
 use noodles_vcf::header::record::value::map::format::{Number as FormatNumber, Type as FormatType};
 use noodles_vcf::io::Reader as VcfReader;
@@ -33,7 +32,6 @@ use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{Mask, Select, i64x8, simd_swizzle, u8x8, u8x16, u8x32, u8x64, u32x8, u64x8};
 
-mod crc;
 mod dosage;
 mod stream;
 
@@ -360,9 +358,8 @@ pub fn score_vcf_streaming_reporting(
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
     let (score_names, rules_by_key) =
         load_score_rules(native_score_files, score_regions, unmatched_report.is_some())?;
-    let source = open_variant_source(input_path)?;
-    let mut result =
-        stream::score_source(source, input_path, keep, score_names, &rules_by_key, MemoryBudget::default)?;
+    let (file, parts) = VariantFile::open_parts(input_path)?;
+    let mut result = stream::score_files(file, &parts, keep, score_names, &rules_by_key, MemoryBudget::default)?;
     if let (Some(path), Some(report)) = (unmatched_report, result.report.take()) {
         report
             .write(path, &rules_by_key, &result.score_names)
@@ -4703,7 +4700,9 @@ fn resolve_keep_indices(
     let mut indices: Vec<usize> = requested.into_iter().collect();
     indices.sort_unstable();
     Ok(indices)
-}fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error + Send + Sync>> {
+}
+
+fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error + Send + Sync>> {
     let file = File::open(path)?;
     if path
         .extension()
@@ -4715,40 +4714,6 @@ fn resolve_keep_indices(
     } else {
         Ok(Box::new(BufReader::new(file)))
     }
-}
-
-const BGZF_HEADER_LEN: usize = 18;
-const BGZF_TRAILER_LEN: usize = 8;
-/// Largest uncompressed payload a BGZF block may carry.
-const BGZF_MAX_DATA_LEN: usize = 1 << 16;
-
-fn is_bgzf_header(header: &[u8]) -> bool {
-    header[..4] == [0x1f, 0x8b, 0x08, 0x04]
-        && header[10..12] == [0x06, 0x00]
-        && header[12..14] == *b"BC"
-        && header[14..16] == [0x02, 0x00]
-}
-
-/// Inflates one canonical BGZF block into `block`, which is as long as the
-/// block's recorded length, checking that length and the CRC32.
-fn inflate_bgzf_block(
-    frame: &[u8],
-    decompressor: &mut Decompressor,
-    block: &mut [u8],
-) -> io::Result<()> {
-    let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message.to_string());
-    let (header_and_data, trailer) = frame.split_at(frame.len() - BGZF_TRAILER_LEN);
-    let crc32 = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    let written = decompressor
-        .deflate_decompress(&header_and_data[BGZF_HEADER_LEN..], block)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    if written != block.len() {
-        return Err(invalid("BGZF block is shorter than its recorded length"));
-    }
-    if crc::crc32(block) != crc32 {
-        return Err(invalid("BGZF block data checksum mismatch"));
-    }
-    Ok(())
 }
 
 /// Whether `score_vcf_streaming` would read this record line without error and
@@ -4793,7 +4758,9 @@ fn is_skippable_record(line: &[u8], ascii: bool, rules_by_key: &ScoreRules) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::bgzf;
     use flate2::Crc;
+    use libdeflater::Decompressor;
     use noodles_bcf::io::Reader as BcfReader;
     use std::collections::HashMap;
     use std::io::{Cursor, Write};
@@ -5688,7 +5655,7 @@ mod tests {
         let compressed = encoder.finish().expect("finish deflate");
         let mut crc = Crc::new();
         crc.update(data);
-        let block_len = BGZF_HEADER_LEN + compressed.len() + BGZF_TRAILER_LEN;
+        let block_len = bgzf::HEADER_LEN + compressed.len() + bgzf::TRAILER_LEN;
         let mut block = vec![
             0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, b'B', b'C',
             0x02, 0x00,
@@ -5867,7 +5834,7 @@ mod tests {
 
         let mut corrupt: Vec<Vec<u8>> = plain_bcf.chunks(64).map(bgzf_block).collect();
         let middle = corrupt.len() / 2;
-        let crc_offset = corrupt[middle].len() - BGZF_TRAILER_LEN;
+        let crc_offset = corrupt[middle].len() - bgzf::TRAILER_LEN;
         corrupt[middle][crc_offset] ^= 0xff;
         let corrupt_path = dir.path().join("cohort.corrupt.bcf");
         std::fs::write(&corrupt_path, corrupt.concat()).expect("write corrupt bcf");
@@ -6586,7 +6553,7 @@ mod tests {
         let blocks: Vec<Vec<u8>> = vcf.as_bytes().chunks(512).map(bgzf_block).collect();
         let mut corrupt = blocks.clone();
         let middle = corrupt.len() / 2;
-        let crc_offset = corrupt[middle].len() - BGZF_TRAILER_LEN;
+        let crc_offset = corrupt[middle].len() - bgzf::TRAILER_LEN;
         corrupt[middle][crc_offset] ^= 0xff;
         let mut truncated = blocks.concat();
         truncated.truncate(truncated.len() - 100);
@@ -6606,6 +6573,121 @@ mod tests {
                 "{label}"
             );
         }
+
+        // Text cut inside its last line, whose record no score names.
+        let path = dir.path().join("cut.vcf");
+        std::fs::write(&path, format!("{vcf}22\t999999\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\t0")).expect("write vcf");
+        let refused = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
+            .expect_err("a cut line")
+            .to_string();
+        assert!(refused.contains("truncated"), "{refused}");
+    }
+
+    /// A sorted cohort of 3,000 records on each of two chromosomes, with a deletion that spans
+    /// several index windows ahead of every scored position, and a score of ten of them.
+    fn sorted_cohort() -> (String, String) {
+        let mut vcf = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr2>\n##contig=<ID=chr9>\n##contig=<ID=chr10>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\n",
+        );
+        let mut score = String::from("variant_id\teffect_allele\tother_allele\tScoreA\n");
+        for chromosome in [2, 10] {
+            for record in 0..3_000usize {
+                let position = 1_000 + 700 * record;
+                let reference = if record % 600 == 299 { "A".repeat(40_000) } else { "A".to_string() };
+                vcf.push_str(&format!("chr{chromosome}\t{position}\t.\t{reference}\tG\t.\tPASS\t.\tGT"));
+                for sample in 0..3 {
+                    vcf.push_str(["\t0/0", "\t0/1", "\t1/1", "\t./.", "\t1|0"][(record * 7 + sample * 3) % 5]);
+                }
+                vcf.push('\n');
+                if record % 600 == 300 {
+                    score.push_str(&format!("{chromosome}:{position}\tG\tA\t0.{}\n", record + 1));
+                }
+            }
+        }
+        (vcf, score)
+    }
+
+    /// A file with an index scores as the same file without one does, from the blocks its index
+    /// gives alone: a damaged block elsewhere is not read. An index of other data is not used, and
+    /// a file cut between two blocks is refused with its index as without it.
+    #[test]
+    fn an_index_leaves_scores_as_they_are_and_unscored_blocks_unread() {
+        use crate::reader::index::tests::{index_bcf, index_vcf};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (text, score) = sorted_cohort();
+        let score_path = dir.path().join("score.gnomon.tsv");
+        std::fs::write(&score_path, &score).expect("write score");
+        let [plain, _, bcf] = cohort_files(dir.path(), &text);
+        let score_of = |path: &Path| score_vcf_streaming(path, std::slice::from_ref(&score_path), None, None);
+        let expected = score_of(&plain).expect("plain score");
+        assert_eq!(expected.matched_variants, 10);
+
+        let block_len = 2_000;
+        let bcf_data = bgzf::inflate_all(&std::fs::read(&bcf).expect("read bcf")).expect("inflate bcf");
+        let vcf_file = bgzf::compress(text.as_bytes(), block_len);
+        let bcf_file = bgzf::compress(&bcf_data, block_len);
+        let cases = [
+            ("a.vcf.gz", "tbi", &vcf_file, index_vcf(&text, &vcf_file, block_len, None)),
+            ("b.vcf.gz", "csi", &vcf_file, index_vcf(&text, &vcf_file, block_len, Some((14, 5)))),
+            ("c.bcf", "csi", &bcf_file, index_bcf(&bcf_data, &bcf_file, block_len)),
+        ];
+        for (name, extension, file, index) in cases {
+            let path = dir.path().join(name);
+            let index_path = dir.path().join(format!("{name}.{extension}"));
+            // The last block of data holds no scored record.
+            let mut damaged = file.clone();
+            let crc = damaged.len() - bgzf::EOF_BLOCK.len() - bgzf::TRAILER_LEN;
+            damaged[crc] ^= 1;
+            std::fs::write(&path, &damaged).expect("write damaged");
+            assert!(score_of(&path).is_err(), "{name}: read whole, the damage is met");
+            std::fs::write(&index_path, &index).expect("write index");
+            assert_same_native_result(&expected, &score_of(&path).expect("indexed score"), name);
+
+            // Cut between two blocks, the file no longer ends where its index says.
+            std::fs::write(&path, &file[..file.len() - bgzf::EOF_BLOCK.len()]).expect("write cut");
+            let refused = score_of(&path).expect_err("cut").to_string();
+            assert!(refused.contains("truncated") && refused.contains(name), "{refused}");
+
+            // An index of a shorter file says nothing of what follows it.
+            std::fs::write(&path, file).expect("write whole");
+            let other = "##fileformat=VCFv4.2\nchr2\t5\t.\tA\tC\n";
+            let of_other = index_vcf(other, &bgzf::compress(other.as_bytes(), 100), 100, Some((14, 5)));
+            std::fs::write(&index_path, of_other).expect("write other index");
+            assert_same_native_result(&expected, &score_of(&path).expect("whole score"), name);
+        }
+    }
+
+    /// The VCF and BCF files of a directory score as one file of their records does, and files that
+    /// do not list the same samples are refused.
+    #[test]
+    fn a_directory_of_parts_scores_as_one_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (text, score) = sorted_cohort();
+        let score_path = dir.path().join("score.gnomon.tsv");
+        std::fs::write(&score_path, &score).expect("write score");
+        let whole = dir.path().join("whole.vcf");
+        std::fs::write(&whole, &text).expect("write vcf");
+        let score_of = |path: &Path| score_vcf_streaming(path, std::slice::from_ref(&score_path), None, None);
+        let expected = score_of(&whole).expect("whole score");
+
+        let first_record = text.find("\nchr2").expect("a record") + 1;
+        let second = text.find("\nchr10").expect("the second chromosome") + 1;
+        let header = &text[..first_record];
+        let parts = dir.path().join("parts");
+        std::fs::create_dir(&parts).expect("create directory");
+        let first_part = bgzf::compress(text[..second].as_bytes(), 3_000);
+        std::fs::write(parts.join("cohort.chr2.vcf.gz"), first_part).expect("write part");
+        let last = parts.join("cohort.chr10.vcf");
+        std::fs::write(&last, format!("{header}{}", &text[second..])).expect("write part");
+        assert_same_native_result(&expected, &score_of(&parts).expect("score of parts"), "parts");
+
+        let renamed = header.replace("\ts1\ts2", "\ts2\ts1");
+        std::fs::write(&last, format!("{renamed}{}", &text[second..])).expect("write part");
+        let refused = score_of(&parts).expect_err("other samples").to_string();
+        assert!(refused.contains("does not list the samples"), "{refused}");
     }
 
     /// A block that inflates to its recorded length but whose data disagree with
@@ -6619,7 +6701,7 @@ mod tests {
         let block = bgzf_block_with(&data, flate2::Compression::none());
         let mut decompressor = Decompressor::new();
         let mut inflated = vec![0u8; data.len()];
-        inflate_bgzf_block(&block, &mut decompressor, &mut inflated)
+        bgzf::inflate(&block, &mut decompressor, &mut inflated)
             .expect("the block as written inflates");
         assert_eq!(inflated, data);
         for start in [1000, 50_000] {
@@ -6630,7 +6712,7 @@ mod tests {
                 + 10;
             let mut corrupt = block.clone();
             corrupt[offset] ^= 0x20;
-            let err = inflate_bgzf_block(&corrupt, &mut decompressor, &mut inflated)
+            let err = bgzf::inflate(&corrupt, &mut decompressor, &mut inflated)
                 .expect_err("a changed byte fails the CRC32 check");
             assert!(err.to_string().contains("checksum mismatch"), "{err}");
         }

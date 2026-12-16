@@ -7,35 +7,30 @@
 //! one-record-at-a-time scan, and the first error raised is that scan's.
 
 use super::{
-    BGZF_HEADER_LEN, BGZF_MAX_DATA_LEN, BGZF_TRAILER_LEN, DecodeContext, DecodedRecord, Fit,
-    NativeVcfScoreResult, RecordAccumulator, ScoreRules, Share, decode_scored_bcf_record,
-    decode_vcf_line, grown_bytes, inflate_bgzf_block, is_bgzf_header, is_skippable_record,
-    native_result, resolve_keep_indices,
+    DecodeContext, DecodedRecord, Fit, NativeVcfScoreResult, RecordAccumulator, ScoreRules, Share,
+    decode_scored_bcf_record, decode_vcf_line, grown_bytes, is_skippable_record, native_result,
+    resolve_keep_indices,
 };
+use crate::files::VariantFormat;
+use crate::reader::bgzf::MAX_DATA_LEN;
+use crate::reader::records::{Layout, bcf_record_len, check_end, complete_records, for_each_line, parts, read_u32};
+use crate::reader::stream::{Bytes, InflatedStream, SOURCE_READ_LEN};
+use crate::reader::{BLOCKS_PER_WORKER, VariantFile, check_same_samples};
 use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::types::parse_chromosome_label;
-use crate::shared::files::{VariantCompression, VariantFormat, VariantSource};
-use flate2::read::MultiGzDecoder;
-use libdeflater::Decompressor;
-use memchr::{memchr, memrchr};
+use memchr::memchr;
 use noodles_bcf::io::Reader as BcfReader;
-use noodles_vcf::io::Reader as VcfReader;
 use rayon::prelude::*;
+use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::error::Error;
-use std::io::{self, Cursor, Read};
-use std::ops::Range;
-use std::path::Path;
-use std::simd::prelude::*;
+use std::io;
+use std::path::{Path, PathBuf};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
-/// Blocks inflated per rayon worker in one batch; a batch of plain text or gzip members reads as
-/// many blocks' worth of bytes.
-const BGZF_BLOCKS_PER_WORKER: usize = 64;
 /// Parts a batch is cut into per rayon worker, so one slow part leaves few workers idle.
 const PARTS_PER_WORKER: usize = 4;
-/// Bytes requested from the source per read: compressed bytes of BGZF, or text.
-const SOURCE_READ_LEN: usize = 1 << 20;
 
 /// What the text and compressed buffers hold: the bytes each has touched, which it keeps, and
 /// the bytes it may hold before it moves to a larger buffer.
@@ -45,6 +40,19 @@ struct Buffers {
     text_capacity: usize,
     compressed: usize,
     compressed_capacity: usize,
+}
+
+impl Buffers {
+    /// What `text` and the compressed bytes of `stream` hold.
+    fn of(stream: &InflatedStream, text: &Bytes) -> Self {
+        let (compressed, compressed_capacity) = stream.compressed();
+        Self {
+            text: text.touched(),
+            text_capacity: text.capacity(),
+            compressed,
+            compressed_capacity,
+        }
+    }
 }
 
 /// The bytes a buffer that has touched `held` bytes of `capacity` holds once it holds `needed`:
@@ -57,9 +65,9 @@ fn buffer_bytes(held: usize, capacity: usize, needed: usize) -> usize {
 ///
 /// A run holds what the process held when the budget was read (the score rules, the header, the
 /// kept people), the accumulator's sums and queues ([`RecordAccumulator::bytes`]), the stacks of
-/// the pool's workers, the text buffer, a BGZF batch's compressed blocks with the source read
-/// ahead, what the accumulator holds between batches, and the decoded records of a batch. Each
-/// scored record is counted before any of it is allocated ([`super::scored_record_need`]), so a
+/// the pool's workers, what is fetched ahead of a remote file's reader, the text buffer, a BGZF
+/// batch's compressed blocks with the source read ahead, what the accumulator holds between
+/// batches, and the decoded records of a batch. Each scored record is counted before any of it is allocated ([`super::scored_record_need`]), so a
 /// batch holds what its part of the budget holds, and one that meets a record beyond it stops
 /// there. A batch is decoded while the one before it is taken, so what that batch's records took
 /// of their shares counts as held while the next is sized and decoded. A batch is read at a size
@@ -70,6 +78,8 @@ struct MemoryCharge {
     budget: MemoryBudget,
     sums: usize,
     stacks: usize,
+    /// The most bytes fetched ahead of a remote file's reader, with their threads' stacks.
+    fetched_ahead: usize,
     bgzf: bool,
     people: usize,
     scores: usize,
@@ -88,6 +98,7 @@ impl MemoryCharge {
         budget: MemoryBudget,
         layout: Layout<'_>,
         bgzf: bool,
+        fetched_ahead: usize,
         samples: usize,
         people: usize,
         scores: usize,
@@ -99,6 +110,7 @@ impl MemoryCharge {
             budget,
             sums: RecordAccumulator::bytes(people, scores, rules_by_key),
             stacks: threads.saturating_mul(thread_stack_bytes()),
+            fetched_ahead,
             bgzf,
             people,
             scores,
@@ -113,14 +125,14 @@ impl MemoryCharge {
     /// What a batch of `blocks` BGZF blocks holds to inflate them: its compressed blocks, the part
     /// of a block and the read ahead the last batch left, and one more read; each block's frame,
     /// output and flag, within 128 bytes; and each worker's libdeflate decompressor, within
-    /// 32 KiB.
+    /// 32 KiB, with a block it inflates aside.
     fn compressed(&self, blocks: usize) -> usize {
         if self.bgzf {
             blocks
                 .saturating_add(1)
-                .saturating_mul(BGZF_MAX_DATA_LEN + 128)
+                .saturating_mul(MAX_DATA_LEN + 128)
                 .saturating_add(2 * SOURCE_READ_LEN)
-                .saturating_add(self.threads.saturating_mul(32 << 10))
+                .saturating_add(self.threads.saturating_mul((32 << 10) + MAX_DATA_LEN))
         } else {
             0
         }
@@ -143,6 +155,7 @@ impl MemoryCharge {
             .resident_bytes()
             .saturating_add(self.sums)
             .saturating_add(self.stacks)
+            .saturating_add(self.fetched_ahead)
             .saturating_add(held)
     }
 
@@ -159,7 +172,7 @@ impl MemoryCharge {
     /// text and a block read after it, and what a record at the least needy position needs.
     /// Nothing is allocated for either before this.
     fn check_floor(&self, buffers: Buffers) -> Result<(), BoxError> {
-        let text = self.shortest_record.saturating_add(BGZF_MAX_DATA_LEN);
+        let text = self.shortest_record.saturating_add(MAX_DATA_LEN);
         let batch = buffer_bytes(buffers.text, buffers.text_capacity, text)
             .saturating_add(buffer_bytes(buffers.compressed, buffers.compressed_capacity, self.compressed(1)))
             .saturating_add(super::part_need())
@@ -191,7 +204,7 @@ impl MemoryCharge {
     /// batch that cannot add a block refuses.
     fn blocks(&self, leftover: usize, buffers: Buffers, held: usize, limit: usize, carried: bool) -> Result<usize, BoxError> {
         let fits = |blocks: usize| {
-            self.required(leftover.saturating_add(blocks * BGZF_MAX_DATA_LEN), blocks, buffers, held)
+            self.required(leftover.saturating_add(blocks * MAX_DATA_LEN), blocks, buffers, held)
                 <= self.budget.max_ram_bytes()
         };
         if fits(1) {
@@ -205,7 +218,7 @@ impl MemoryCharge {
         }
         let one = self
             .fixed(held)
-            .saturating_add(buffer_bytes(buffers.text, buffers.text_capacity, leftover.saturating_add(BGZF_MAX_DATA_LEN)))
+            .saturating_add(buffer_bytes(buffers.text, buffers.text_capacity, leftover.saturating_add(MAX_DATA_LEN)))
             .saturating_add(buffer_bytes(buffers.compressed, buffers.compressed_capacity, self.compressed(1)))
             .saturating_add(self.parts.saturating_mul(super::part_need()).saturating_add(self.least_need));
         if one <= self.budget.max_ram_bytes() {
@@ -258,55 +271,46 @@ fn shortest_record(layout: Layout<'_>, samples: usize) -> usize {
     }
 }
 
-/// Scores the records of `source` for the kept samples of its header.
-pub(super) fn score_source(
-    source: VariantSource,
-    input_path: &Path,
+/// The 1-based positions a score names on each chromosome, ascending.
+struct ScoredPositions(BTreeMap<u8, Vec<u32>>);
+
+impl ScoredPositions {
+    fn of(rules_by_key: &ScoreRules) -> Self {
+        let mut positions: BTreeMap<u8, Vec<u32>> = BTreeMap::new();
+        for &(chromosome, position) in rules_by_key.ranges.keys() {
+            positions.entry(chromosome).or_default().push(position);
+        }
+        for named in positions.values_mut() {
+            named.par_sort_unstable();
+        }
+        Self(positions)
+    }
+
+    /// Those on the sequence a file calls `name`.
+    fn on(&self, name: &str) -> &[u32] {
+        parse_chromosome_label(name)
+            .ok()
+            .and_then(|chromosome| self.0.get(&chromosome))
+            .map_or(&[][..], Vec::as_slice)
+    }
+}
+
+/// Scores the records of `file`, and of the files at `rest` after it, for the kept samples its
+/// header lists, which every one of them must.
+pub(super) fn score_files(
+    mut file: VariantFile,
+    rest: &[PathBuf],
     keep: Option<&Path>,
     score_names: Vec<String>,
     rules_by_key: &ScoreRules,
     budget: impl FnOnce() -> MemoryBudget,
 ) -> Result<NativeVcfScoreResult, BoxError> {
-    let format = source.format();
-    let bgzf = matches!(source.compression(), VariantCompression::Bgzf);
-    let threads = rayon::current_num_threads().max(1);
-    let mut stream = InflatedStream::new(source);
-    let mut bytes = Bytes::default();
-    let mut at_end = false;
-    let batch_blocks = threads * BGZF_BLOCKS_PER_WORKER;
-    // The header is read a block at first and twice as many each time after, so past its end it
-    // reads less than its own length and a block, and its scans total less than twice what it
-    // reads. Reading a whole batch each time put two batches of text in the first batch.
-    let mut header_blocks = 1usize;
-    let header_len = loop {
-        let len = match format {
-            VariantFormat::Vcf => vcf_header_len(bytes.filled(), at_end),
-            VariantFormat::Bcf => bcf_header_len(bytes.filled(), at_end),
-        };
-        if let Some(len) = len {
-            break len;
-        }
-        at_end = !stream.fill(&mut bytes, header_blocks)?;
-        header_blocks = (2 * header_blocks).min(batch_blocks);
-    };
-    let header_bytes = &bytes.filled()[..header_len];
-    let header = match format {
-        VariantFormat::Vcf => {
-            crate::variant_header::read_vcf_header(&mut VcfReader::new(header_bytes))?
-        }
-        VariantFormat::Bcf => {
-            crate::variant_header::read_bcf_header(&mut BcfReader::from(header_bytes))?
-        }
-    }
-    .warned(input_path);
-    bytes.consume(header_len);
-    let (layout, format_name) = match format {
-        VariantFormat::Vcf => (Layout::Vcf, "VCF"),
-        VariantFormat::Bcf => (Layout::Bcf(&header), "BCF"),
-    };
-
-    let all_samples: Vec<String> = header.sample_names().iter().cloned().collect();
+    let all_samples: Vec<String> = file.sample_names().cloned().collect();
     if all_samples.is_empty() {
+        let format_name = match file.format() {
+            VariantFormat::Vcf => "VCF",
+            VariantFormat::Bcf => "BCF",
+        };
         return Err(format!("{format_name} contains no samples.").into());
     }
     let kept_indices = resolve_keep_indices(keep, &all_samples)?;
@@ -314,57 +318,92 @@ pub(super) fn score_source(
         .iter()
         .map(|&idx| all_samples[idx].clone())
         .collect();
-
     let context = DecodeContext {
         rules_by_key,
         kept_indices: &kept_indices,
         score_names: &score_names,
     };
+    // They are sorted only for a file that has an index.
+    let positions = OnceCell::new();
+    let scored = || positions.get_or_init(|| ScoredPositions::of(rules_by_key));
+    file.seek(|name| scored().on(name));
     // What is held so far (rules, header, people) is read with the budget, before the sums and
     // the first batch are allocated; a run that cannot hold them refuses here.
+    let budget = budget();
+    let mut accumulator = None;
+    let mut rest = rest.iter();
+    loop {
+        scan_file(&mut file, all_samples.len(), &context, budget, &mut accumulator)?;
+        let Some(next) = rest.next() else { break };
+        file = VariantFile::open(next)?;
+        check_same_samples(&all_samples, &file)?;
+        file.seek(|name| scored().on(name));
+    }
+    let accumulator = accumulator.expect("a scanned file leaves its sums");
+    let (totals, report) = accumulator.finish()?;
+    Ok(native_result(totals, report, person_iids, score_names))
+}
+
+/// Takes the records of `file`, whose header lists `samples` people, into `accumulator`, which
+/// the first file's scan makes once its plan is known to fit the budget.
+fn scan_file<'a>(
+    file: &mut VariantFile,
+    samples: usize,
+    context: &DecodeContext<'a>,
+    budget: MemoryBudget,
+    accumulator: &mut Option<RecordAccumulator<'a>>,
+) -> Result<(), BoxError> {
+    let path = file.path().to_path_buf();
+    let (layout, stream, text, at_end) = file.split();
+    let threads = rayon::current_num_threads().max(1);
+    let batch_blocks = threads * BLOCKS_PER_WORKER;
+    let people = context.kept_indices.len();
     let charge = MemoryCharge::new(
-        budget(),
+        budget,
         layout,
-        bgzf,
-        all_samples.len(),
-        person_iids.len(),
-        score_names.len(),
-        rules_by_key,
+        stream.is_bgzf(),
+        stream.fetched_ahead(),
+        samples,
+        people,
+        context.score_names.len(),
+        context.rules_by_key,
         threads,
     );
-    charge.check_floor(stream.buffers(&bytes))?;
-    let empty = Buffers {
-        text: 0,
-        text_capacity: 0,
-        compressed: 0,
-        compressed_capacity: 0,
-    };
-    eprintln!(
-        "> Native plan: {} budget, {} for the sums, {} already resident, up to {} to decode a record, {} for a full batch of {batch_blocks} blocks.",
-        format_bytes(charge.budget.max_ram_bytes()),
-        format_bytes(charge.sums),
-        format_bytes(charge.budget.resident_bytes()),
-        format_bytes(charge.most_need),
-        format_bytes(charge.required(batch_blocks * BGZF_MAX_DATA_LEN, batch_blocks, empty, 0) - charge.fixed(0)),
-    );
-    let mut accumulator = RecordAccumulator::new(rules_by_key, &score_names, person_iids.len());
+    charge.check_floor(Buffers::of(stream, text))?;
+    if accumulator.is_none() {
+        let empty = Buffers {
+            text: 0,
+            text_capacity: 0,
+            compressed: 0,
+            compressed_capacity: 0,
+        };
+        eprintln!(
+            "> Native plan: {} budget, {} for the sums, {} already resident, up to {} to decode a record, {} for a full batch of {batch_blocks} blocks.",
+            format_bytes(charge.budget.max_ram_bytes()),
+            format_bytes(charge.sums),
+            format_bytes(charge.budget.resident_bytes()),
+            format_bytes(charge.most_need),
+            format_bytes(charge.required(batch_blocks * MAX_DATA_LEN, batch_blocks, empty, 0) - charge.fixed(0)),
+        );
+    }
+    let accumulator = accumulator
+        .get_or_insert_with(|| RecordAccumulator::new(context.rules_by_key, context.score_names, people));
     let mut reading = Reading {
-        stream,
-        bytes,
-        at_end,
         // The records the header's last block holds past the header are taken before more is
         // read, so that besides its new blocks a batch holds at most the part of one record the
         // last left.
-        read: false,
+        read: text.filled().is_empty(),
+        stream,
+        bytes: text,
+        at_end,
         carried: false,
         source_error: None,
     };
-    reading.read = reading.bytes.filled().is_empty();
     let plan = BatchPlan {
         charge: &charge,
         layout,
         batch_blocks,
-        context: &context,
+        context,
     };
     // Batch i is taken and applied while batch i + 1 is read, sized and decoded. Batch i + 1
     // starts once batch i is decoded and cut, so nothing past a cut is decoded ahead; it is sized
@@ -378,34 +417,28 @@ pub(super) fn score_source(
         let Batch {
             records,
             complete,
-            stops,
+            broken,
             ends,
             source_error,
             used,
         } = batch;
         let (taken, next) = if ends {
-            (take_batch(&mut accumulator, records), None)
+            (take_batch(accumulator, records), None)
         } else {
             let held = accumulator.held_bytes().saturating_add(used);
             let (taken, next) = rayon::join(
-                || take_batch(&mut accumulator, records),
+                || take_batch(accumulator, records),
                 || next_batch(&mut reading, &plan, held),
             );
             (taken, Some(next))
         };
         taken?;
         if let Some(err) = source_error {
-            return Err(err.into());
+            return Err(format!("Reading '{}': {err}", path.display()).into());
         }
         let Some(next) = next else {
-            let filled = reading.bytes.filled();
-            if matches!(layout, Layout::Bcf(_)) && !stops && complete < filled.len() {
-                // A final record cut short fails as noodles fails to read it.
-                BcfReader::from(&filled[complete..])
-                    .read_record(&mut noodles_bcf::Record::default())?;
-            }
-            let (totals, report) = accumulator.finish()?;
-            return Ok(native_result(totals, report, person_iids, score_names));
+            return check_end(layout, reading.bytes.filled(), complete, broken, samples)
+                .map_err(|err| format!("Reading '{}': {err}", path.display()).into());
         };
         batch = match next {
             Ok(next) => next,
@@ -415,10 +448,10 @@ pub(super) fn score_source(
 }
 
 /// The input as it is read: its stream and text, and what reading it has met.
-struct Reading {
-    stream: InflatedStream,
-    bytes: Bytes,
-    at_end: bool,
+struct Reading<'f> {
+    stream: &'f mut InflatedStream,
+    bytes: &'f mut Bytes,
+    at_end: &'f mut bool,
     /// Whether the next batch reads before it decodes.
     read: bool,
     /// Whether the text past the records taken holds complete records a cut batch left.
@@ -427,11 +460,11 @@ struct Reading {
 }
 
 /// What sizing and decoding a batch needs besides the input.
-struct BatchPlan<'a, 'h> {
+struct BatchPlan<'a, 'h, 'r> {
     charge: &'a MemoryCharge,
     layout: Layout<'h>,
     batch_blocks: usize,
-    context: &'a DecodeContext<'a>,
+    context: &'a DecodeContext<'r>,
 }
 
 /// One batch's records, decoded and cut, with what reading them met.
@@ -440,7 +473,8 @@ struct Batch {
     records: Vec<Vec<DecodedRecord>>,
     /// How many leading bytes of the text held the batch's complete records.
     complete: usize,
-    stops: bool,
+    /// Whether a record after them states that it is empty, which no record is.
+    broken: bool,
     /// Whether the scan ends with this batch: the input is exhausted or a read failed, and
     /// nothing it holds waits for the next. Its text is then left unconsumed.
     ends: bool,
@@ -456,8 +490,8 @@ struct Batch {
 /// the scan ends with it. A batch refused leaves the reading as a batch read with less held
 /// continues it: from the text it was refused in, or when no block fit, from before its read.
 fn next_batch(
-    reading: &mut Reading,
-    plan: &BatchPlan<'_, '_>,
+    reading: &mut Reading<'_>,
+    plan: &BatchPlan<'_, '_, '_>,
     held: usize,
 ) -> Result<Batch, BoxError> {
     let Reading {
@@ -470,25 +504,25 @@ fn next_batch(
     } = reading;
     let charge = plan.charge;
     let layout = plan.layout;
-    if !*at_end && source_error.is_none() && std::mem::replace(read, true) {
+    if !**at_end && source_error.is_none() && std::mem::replace(read, true) {
         let blocks = charge.blocks(
             bytes.filled().len(),
-            stream.buffers(bytes),
+            Buffers::of(stream, bytes),
             held,
             plan.batch_blocks,
             *carried,
         )?;
         if blocks > 0 {
             match stream.fill(bytes, blocks) {
-                Ok(more) => *at_end = !more,
+                Ok(more) => **at_end = !more,
                 Err(err) => *source_error = Some(err),
             }
         }
     }
-    let allowance = charge.decode_allowance(stream.buffers(bytes), held);
+    let allowance = charge.decode_allowance(Buffers::of(stream, bytes), held);
     let filled = bytes.filled();
     // A read that failed leaves its last record unread, as noodles leaves it.
-    let (complete, stops) = complete_records(layout, filled, *at_end);
+    let (complete, broken) = complete_records(layout, filled, **at_end);
     let records = &filled[..complete];
     // Each part may allocate its share of the allowance, by its share of the text.
     let ranges = parts(layout, records, charge.parts);
@@ -532,14 +566,14 @@ fn next_batch(
         taken = first;
     }
     *carried = taken < complete;
-    let ends = !*carried && (source_error.is_some() || *at_end || stops);
+    let ends = !*carried && (source_error.is_some() || **at_end || broken);
     if !ends {
         bytes.consume(taken);
     }
     Ok(Batch {
         records: kept,
         complete,
-        stops,
+        broken,
         ends,
         source_error: if ends { source_error.take() } else { None },
         used,
@@ -564,87 +598,6 @@ fn first_record_len(layout: Layout<'_>, records: &[u8]) -> usize {
         Layout::Vcf => memchr(b'\n', records).map_or(records.len(), |end| end + 1),
         Layout::Bcf(_) => bcf_record_len(records, 0),
     }
-}
-
-/// How records sit in inflated bytes.
-#[derive(Clone, Copy)]
-enum Layout<'h> {
-    /// Newline-terminated text lines.
-    Vcf,
-    /// Length-prefixed binary records under the header whose string maps they index.
-    Bcf(&'h noodles_vcf::Header),
-}
-
-/// How many leading bytes of `bytes` hold complete records, and whether the
-/// stream ends after them. At the end of input the last VCF line needs no
-/// newline. A BCF record whose site length is zero ends the stream, as noodles
-/// reads it.
-fn complete_records(layout: Layout<'_>, bytes: &[u8], at_end: bool) -> (usize, bool) {
-    match layout {
-        Layout::Vcf if at_end => (bytes.len(), false),
-        Layout::Vcf => (memrchr(b'\n', bytes).map_or(0, |last| last + 1), false),
-        Layout::Bcf(_) => {
-            let mut offset = 0usize;
-            loop {
-                let Some(site_len) = read_u32(bytes, offset) else {
-                    return (offset, false);
-                };
-                if site_len == 0 {
-                    return (offset, true);
-                }
-                let Some(samples_len) = read_u32(bytes, offset + 4) else {
-                    return (offset, false);
-                };
-                let end = offset + 8 + site_len + samples_len;
-                if end > bytes.len() {
-                    return (offset, false);
-                }
-                offset = end;
-            }
-        }
-    }
-}
-
-/// The little-endian `u32` at `offset`, when four bytes are there.
-fn read_u32(bytes: &[u8], offset: usize) -> Option<usize> {
-    let field: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
-    usize::try_from(u32::from_le_bytes(field)).ok()
-}
-
-/// The length of the complete BCF record at `offset`.
-fn bcf_record_len(bytes: &[u8], offset: usize) -> usize {
-    let site_len = read_u32(bytes, offset).expect("a complete record has a site length");
-    let samples_len = read_u32(bytes, offset + 4).expect("a complete record has a samples length");
-    8 + site_len + samples_len
-}
-
-/// Cuts complete records into about `count` parts of similar length, at record boundaries.
-fn parts(layout: Layout<'_>, bytes: &[u8], count: usize) -> Vec<Range<usize>> {
-    let target = bytes.len().div_ceil(count.max(1)).max(1);
-    let mut parts = Vec::with_capacity(count);
-    let mut start = 0usize;
-    while start < bytes.len() {
-        let end = match layout {
-            Layout::Vcf => {
-                let wanted = start + target;
-                if wanted >= bytes.len() {
-                    bytes.len()
-                } else {
-                    memchr(b'\n', &bytes[wanted - 1..]).map_or(bytes.len(), |offset| wanted + offset)
-                }
-            }
-            Layout::Bcf(_) => {
-                let mut end = start;
-                while end < bytes.len() && end - start < target {
-                    end += bcf_record_len(bytes, end);
-                }
-                end
-            }
-        };
-        parts.push(start..end);
-        start = end;
-    }
-    parts
 }
 
 /// Decodes one part's records that the scorer acts on: every record at a scored
@@ -724,53 +677,6 @@ fn keep_decoded(decoded: &mut Vec<DecodedRecord>, record: DecodedRecord) -> bool
     failed
 }
 
-/// Visits every line of `bytes`, with its newline when it has one, and whether
-/// the line holds only ASCII bytes, until `visit` returns `false`. One pass over
-/// sixty-four bytes at a time finds both the newlines and the bytes above 0x7f.
-fn for_each_line(bytes: &[u8], mut visit: impl FnMut(&[u8], bool) -> bool) {
-    let (chunks, rest) = bytes.as_chunks::<64>();
-    let mut line_start = 0usize;
-    // Whether the bytes of the open line scanned so far are ASCII.
-    let mut ascii = true;
-    for (index, chunk) in chunks.iter().enumerate() {
-        let base = index * 64;
-        let simd = u8x64::from_array(*chunk);
-        let high = simd.simd_ge(u8x64::splat(0x80)).to_bitmask();
-        let mut newlines = simd.simd_eq(u8x64::splat(b'\n')).to_bitmask();
-        while newlines != 0 {
-            let offset = newlines.trailing_zeros() as usize;
-            let from = line_start.saturating_sub(base);
-            let line_bits = (u64::MAX << from) & (u64::MAX >> (63 - offset));
-            let end = base + offset + 1;
-            if !visit(&bytes[line_start..end], ascii && (high & line_bits) == 0) {
-                return;
-            }
-            line_start = end;
-            ascii = true;
-            newlines &= newlines - 1;
-        }
-        let from = line_start.saturating_sub(base);
-        if from < 64 {
-            ascii &= (high >> from) == 0;
-        }
-    }
-    let base = chunks.len() * 64;
-    for (offset, &byte) in rest.iter().enumerate() {
-        ascii &= byte.is_ascii();
-        if byte == b'\n' {
-            let end = base + offset + 1;
-            if !visit(&bytes[line_start..end], ascii) {
-                return;
-            }
-            line_start = end;
-            ascii = true;
-        }
-    }
-    if line_start < bytes.len() {
-        visit(&bytes[line_start..], ascii);
-    }
-}
-
 /// Reads BCF records as noodles reads them, copying a record's samples only when
 /// the record is scored.
 #[derive(Default)]
@@ -830,285 +736,14 @@ impl BcfRecordReader {
     }
 }
 
-/// Where the VCF header in `bytes` ends: after the leading lines that start with
-/// '#', where noodles stops reading a header. `None` while more input could
-/// still extend it.
-fn vcf_header_len(bytes: &[u8], at_end: bool) -> Option<usize> {
-    let mut start = 0usize;
-    while start < bytes.len() {
-        if bytes[start] != b'#' {
-            return Some(start);
-        }
-        match memchr(b'\n', &bytes[start..]) {
-            Some(offset) => start += offset + 1,
-            None => break,
-        }
-    }
-    at_end.then_some(bytes.len())
-}
-
-/// Where the BCF header in `bytes` ends: after the magic number, the version and
-/// the length-prefixed text. `None` while more input could still complete it.
-fn bcf_header_len(bytes: &[u8], at_end: bool) -> Option<usize> {
-    read_u32(bytes, 5)
-        .map(|text_len| 9 + text_len)
-        .filter(|&len| len <= bytes.len())
-        .or(at_end.then_some(bytes.len()))
-}
-
-/// A byte buffer whose bytes past `len` stay allocated and initialised, so
-/// refilling it never clears memory it already holds.
-#[derive(Default)]
-struct Bytes {
-    buf: Vec<u8>,
-    len: usize,
-}
-
-impl Bytes {
-    fn filled(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-
-    /// `extra` writable bytes after the filled ones.
-    fn spare(&mut self, extra: usize) -> &mut [u8] {
-        let needed = self.len + extra;
-        if self.buf.len() < needed {
-            self.buf.resize(needed, 0);
-        }
-        &mut self.buf[self.len..needed]
-    }
-
-    /// Room for `extra` bytes after the filled ones, allocated but not touched, so the reads that
-    /// fill it touch only what they need and move the buffer at most once.
-    fn reserve(&mut self, extra: usize) {
-        self.buf.reserve((self.len + extra).saturating_sub(self.buf.len()));
-    }
-
-    fn commit(&mut self, amt: usize) {
-        self.len += amt;
-    }
-
-    /// Drops the first `amt` filled bytes.
-    fn consume(&mut self, amt: usize) {
-        self.buf.copy_within(amt..self.len, 0);
-        self.len -= amt;
-    }
-}
-
-/// A variant stream as batches of inflated bytes.
-///
-/// BGZF blocks are inflated in parallel, each into its own place in the batch,
-/// and checked against their recorded lengths and CRC32s. From the first bytes
-/// that do not form a well-formed BGZF block (plain gzip members, truncated or
-/// corrupt blocks, trailing garbage), the rest of the stream is read through
-/// `MultiGzDecoder`. Plain input is read as it is.
-struct InflatedStream {
-    input: Input,
-    /// Compressed bytes read from a BGZF source; those before `start` are inflated.
-    compressed: Bytes,
-    start: usize,
-    source_done: bool,
-    frames: Vec<Frame>,
-    /// What the gzip decoder a stream fell back to holds: the compressed bytes it was handed and
-    /// its own buffers, within a source read.
-    fallback: usize,
-}
-
-enum Input {
-    Bgzf(VariantSource),
-    Text(Box<dyn Read + Send>),
-    Done,
-}
-
-/// One canonical BGZF block in `InflatedStream::compressed`.
-struct Frame {
-    range: Range<usize>,
-    data_len: usize,
-}
-
-impl InflatedStream {
-    fn new(source: VariantSource) -> Self {
-        let input = match source.compression() {
-            VariantCompression::Bgzf => Input::Bgzf(source),
-            VariantCompression::Plain => Input::Text(Box::new(source)),
-        };
-        Self {
-            input,
-            compressed: Bytes::default(),
-            start: 0,
-            source_done: false,
-            frames: Vec::new(),
-            fallback: 0,
-        }
-    }
-
-    /// What `text` and this stream's buffers hold.
-    fn buffers(&self, text: &Bytes) -> Buffers {
-        Buffers {
-            text: text.buf.len(),
-            text_capacity: text.buf.capacity(),
-            compressed: self.compressed.buf.len().saturating_add(self.fallback),
-            compressed_capacity: self.compressed.buf.capacity(),
-        }
-    }
-
-    /// Appends at most `blocks` BGZF blocks of inflated bytes to `out`, or as many
-    /// blocks' worth of other bytes, returning `false` once the stream is exhausted.
-    fn fill(&mut self, out: &mut Bytes, blocks: usize) -> io::Result<bool> {
-        if let Input::Text(reader) = &mut self.input {
-            return read_text(reader.as_mut(), out, blocks * BGZF_MAX_DATA_LEN);
-        }
-        if matches!(self.input, Input::Done) {
-            return Ok(false);
-        }
-        self.fill_bgzf(out, blocks)
-    }
-
-    fn fill_bgzf(&mut self, out: &mut Bytes, batch_blocks: usize) -> io::Result<bool> {
-        self.compressed.consume(std::mem::take(&mut self.start));
-        self.frames.clear();
-        let mut offset = 0usize;
-        let mut total = 0usize;
-        let mut at_end = false;
-        // Where the stream stops being canonical BGZF, when it does in this batch.
-        let mut irregular = None;
-        while self.frames.len() < batch_blocks {
-            let available = self.available(offset + BGZF_HEADER_LEN)? - offset;
-            if available == 0 {
-                at_end = true;
-                break;
-            }
-            let header = &self.compressed.filled()[offset..];
-            if available < BGZF_HEADER_LEN || !is_bgzf_header(header) {
-                irregular = Some(offset);
-                break;
-            }
-            let block_len = usize::from(u16::from_le_bytes([header[16], header[17]])) + 1;
-            if block_len < BGZF_HEADER_LEN + BGZF_TRAILER_LEN
-                || self.available(offset + block_len)? < offset + block_len
-            {
-                irregular = Some(offset);
-                break;
-            }
-            let block = &self.compressed.filled()[offset..offset + block_len];
-            let data_len = read_u32(block, block_len - 4).expect("a block ends with its length");
-            if data_len > BGZF_MAX_DATA_LEN {
-                irregular = Some(offset);
-                break;
-            }
-            self.frames.push(Frame {
-                range: offset..offset + block_len,
-                data_len,
-            });
-            total += data_len;
-            offset += block_len;
-        }
-
-        let compressed = self.compressed.filled();
-        let mut outputs = Vec::with_capacity(self.frames.len());
-        let mut rest = out.spare(total);
-        for frame in &self.frames {
-            let (output, tail) = std::mem::take(&mut rest).split_at_mut(frame.data_len);
-            outputs.push(output);
-            rest = tail;
-        }
-        let inflated: Vec<bool> = self
-            .frames
-            .par_iter()
-            .zip(outputs)
-            .map_init(Decompressor::new, |decompressor, (frame, output)| {
-                inflate_bgzf_block(&compressed[frame.range.clone()], decompressor, output).is_ok()
-            })
-            .collect();
-        let failed = inflated.iter().position(|&ok| !ok);
-        let inflated_len: usize = self.frames[..failed.unwrap_or(self.frames.len())]
-            .iter()
-            .map(|frame| frame.data_len)
-            .sum();
-        out.commit(inflated_len);
-
-        if let Some(index) = failed {
-            irregular = Some(self.frames[index].range.start);
-        }
-        if let Some(start) = irregular {
-            self.fall_back(start);
-            return Ok(true);
-        }
-        self.start = offset;
-        if at_end {
-            self.input = Input::Done;
-        }
-        Ok(!self.frames.is_empty() || !at_end)
-    }
-
-    /// Reads from the source until `compressed` holds `len` bytes or the source
-    /// is exhausted, returning how many bytes it holds.
-    fn available(&mut self, len: usize) -> io::Result<usize> {
-        let Input::Bgzf(source) = &mut self.input else {
-            return Ok(self.compressed.len);
-        };
-        while self.compressed.len < len && !self.source_done {
-            let spare = self
-                .compressed
-                .spare(SOURCE_READ_LEN.max(len - self.compressed.len));
-            match source.read(spare) {
-                Ok(0) => self.source_done = true,
-                Ok(amt) => self.compressed.commit(amt),
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(err),
-            }
-        }
-        Ok(self.compressed.len)
-    }
-
-    /// Reads the stream from compressed offset `start` on through `MultiGzDecoder`.
-    fn fall_back(&mut self, start: usize) {
-        let Input::Bgzf(source) = std::mem::replace(&mut self.input, Input::Done) else {
-            unreachable!("only a BGZF stream falls back to gzip decoding");
-        };
-        // The compressed bytes move to the decoder in the buffer that holds them.
-        let Bytes { mut buf, len } = std::mem::take(&mut self.compressed);
-        self.fallback = buf.len().saturating_add(SOURCE_READ_LEN);
-        buf.truncate(len);
-        buf.drain(..start);
-        self.start = 0;
-        self.input = Input::Text(Box::new(MultiGzDecoder::new(
-            Cursor::new(buf).chain(source),
-        )));
-    }
-}
-
-/// Reads up to `len` bytes from `reader` into `out`, returning `false` when the
-/// reader was already exhausted. What a failing read leaves behind it is kept.
-///
-/// The room for `len` bytes is touched a source read at a time, so text shorter than a batch
-/// touches that text and at most one read more, not the batch (#2399).
-fn read_text(reader: &mut dyn Read, out: &mut Bytes, len: usize) -> io::Result<bool> {
-    out.reserve(len);
-    let mut filled = 0usize;
-    let result = loop {
-        if filled == len {
-            break Ok(());
-        }
-        match reader.read(out.spare(SOURCE_READ_LEN.min(len - filled))) {
-            Ok(0) => break Ok(()),
-            Ok(amt) => {
-                out.commit(amt);
-                filled += amt;
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => break Err(err),
-        }
-    };
-    result.map(|()| filled > 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::tests::cohort_files;
     use super::super::*;
-    use super::{BoxError, Bytes, InflatedStream, Layout, for_each_line, score_source};
-    use flate2::Crc;
+    use super::{BoxError, Bytes, InflatedStream, Layout, MAX_DATA_LEN, VariantFile, for_each_line, score_files};
+    use crate::reader::bgzf;
+    use crate::reader::object::Object;
+    use std::sync::Arc;
     use std::io::Write as _;
 
     /// SplitMix64 draws.
@@ -1150,9 +785,10 @@ mod tests {
         )
         .expect("write score");
         let (_, rules) = load_score_rules(std::slice::from_ref(&score_path), None, false).expect("rules");
-        let (samples, held, threads) = (10, 4096, 2);
+        let (samples, held, fetched, threads) = (10, 4096, 700, 2);
         let charge = |max| {
-            super::MemoryCharge::new(MemoryBudget::of(max, held), Layout::Vcf, true, samples, samples, 1, &rules, threads)
+            let budget = MemoryBudget::of(max, held);
+            super::MemoryCharge::new(budget, Layout::Vcf, true, fetched, samples, samples, 1, &rules, threads)
         };
         // The terms, stated apart from the code.
         let shortest = 17 + 2 * samples;
@@ -1160,9 +796,9 @@ mod tests {
         assert!(least < most, "the effect-only position needs less than the two-rule one");
         let parts = threads * 4;
         let planned = |text: usize| text / shortest * most + 4 * text + parts * part_need();
-        let compressed = |blocks: usize| (blocks + 1) * (65_536 + 128) + 2 * (1 << 20) + threads * (32 << 10);
+        let compressed = |blocks: usize| (blocks + 1) * (65_536 + 128) + 2 * (1 << 20) + threads * ((32 << 10) + 65_536);
         let fixed = |between: usize| {
-            held + RecordAccumulator::bytes(samples, 1, &rules) + threads * crate::score::pipeline::thread_stack_bytes() + between
+            held + fetched + RecordAccumulator::bytes(samples, 1, &rules) + threads * crate::score::pipeline::thread_stack_bytes() + between
         };
         let required = |text: usize, blocks: usize, between: usize| fixed(between) + text + compressed(blocks) + planned(text);
         assert_eq!(charge(usize::MAX).required(100_000, 2, EMPTY, 500), required(100_000, 2, 500));
@@ -1266,7 +902,7 @@ mod tests {
 
         let budget = 1 << 30;
         let limits = MemoryBudget::of(budget, 0);
-        let charge = super::MemoryCharge::new(limits, Layout::Vcf, false, 20, 20, 1, &rules, 1);
+        let charge = super::MemoryCharge::new(limits, Layout::Vcf, false, 0, 20, 20, 1, &rules, 1);
         let kept: Vec<usize> = (0..20).collect();
         let context = DecodeContext {
             rules_by_key: &rules,
@@ -1279,15 +915,16 @@ mod tests {
             batch_blocks: 1,
             context: &context,
         };
-        let mut stream = InflatedStream::new(open_variant_source(&path).expect("source"));
+        let mut stream = whole(&path);
         let mut bytes = Bytes::default();
         assert!(stream.fill(&mut bytes, 1).expect("read the header"));
         assert_eq!(bytes.filled(), header.as_bytes());
         bytes.consume(header.len());
+        let mut at_end = false;
         let mut reading = super::Reading {
-            stream,
-            bytes,
-            at_end: false,
+            stream: &mut stream,
+            bytes: &mut bytes,
+            at_end: &mut at_end,
             read: true,
             carried: false,
             source_error: None,
@@ -1402,12 +1039,12 @@ mod tests {
         budget: usize,
     ) -> (Result<NativeVcfScoreResult, BoxError>, usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let source = match open_variant_source(path) {
-            Ok(source) => source,
-            Err(err) => return (Err(err.into()), 0),
+        let file = match VariantFile::open(path) {
+            Ok(file) => file,
+            Err(err) => return (Err(err), 0),
         };
         let base = std::sync::atomic::AtomicIsize::new(0);
-        let result = score_source(source, path, None, names.to_vec(), rules, || {
+        let result = score_files(file, &[], None, names.to_vec(), rules, || {
             let live = LIVE.load(Relaxed);
             base.store(live, Relaxed);
             PEAK.store(live, Relaxed);
@@ -1881,27 +1518,10 @@ mod tests {
         alt_index == 1
     }
 
-    /// BGZF blocks of at most `block_len` uncompressed bytes, then the empty EOF block.
-    fn bgzf_bytes(text: &[u8], block_len: usize) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        for chunk in text.chunks(block_len).chain(std::iter::once(&[][..])) {
-            let mut encoder =
-                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
-            encoder.write_all(chunk).expect("deflate");
-            let compressed = encoder.finish().expect("finish deflate");
-            let mut crc = Crc::new();
-            crc.update(chunk);
-            let block_len = BGZF_HEADER_LEN + compressed.len() + BGZF_TRAILER_LEN;
-            bytes.extend_from_slice(&[
-                0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, b'B', b'C',
-                0x02, 0x00,
-            ]);
-            bytes.extend_from_slice(&u16::try_from(block_len - 1).expect("BSIZE").to_le_bytes());
-            bytes.extend_from_slice(&compressed);
-            bytes.extend_from_slice(&crc.sum().to_le_bytes());
-            bytes.extend_from_slice(&u32::try_from(chunk.len()).expect("ISIZE").to_le_bytes());
-        }
-        bytes
+    /// The file at `path` as a stream of all its bytes.
+    fn whole(path: &Path) -> InflatedStream {
+        let object = Object::open(path).expect("open");
+        InflatedStream::whole(Arc::new(object)).expect("read its first bytes")
     }
 
     /// A fill appends at most its count of BGZF blocks, or as many blocks' worth of plain text: the
@@ -1913,9 +1533,9 @@ mod tests {
         let plain = dir.path().join("text.vcf");
         let bgzf = dir.path().join("text.vcf.gz");
         std::fs::write(&plain, &text).expect("write text");
-        std::fs::write(&bgzf, bgzf_bytes(&text, 1000)).expect("write bgzf");
-        for (path, block) in [(plain, BGZF_MAX_DATA_LEN), (bgzf, 1000)] {
-            let mut stream = InflatedStream::new(open_variant_source(&path).expect("open"));
+        std::fs::write(&bgzf, bgzf::compress(&text, 1000)).expect("write bgzf");
+        for (path, block) in [(plain, MAX_DATA_LEN), (bgzf, 1000)] {
+            let mut stream = whole(&path);
             let mut bytes = Bytes::default();
             let mut read = 0;
             for blocks in [1, 2, 3] {
@@ -1939,16 +1559,16 @@ mod tests {
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&text).expect("gzip");
         std::fs::write(&members, encoder.finish().expect("finish gzip")).expect("write gzip");
-        let blocks = 6 * super::BGZF_BLOCKS_PER_WORKER;
+        let blocks = 6 * super::BLOCKS_PER_WORKER;
         for path in [plain, members] {
-            let mut stream = InflatedStream::new(open_variant_source(&path).expect("open"));
+            let mut stream = whole(&path);
             let mut bytes = Bytes::default();
             while stream.fill(&mut bytes, blocks).expect("fill") {
                 assert!(
-                    bytes.buf.len() <= bytes.len + super::SOURCE_READ_LEN,
+                    bytes.touched() <= bytes.filled().len() + super::SOURCE_READ_LEN,
                     "{path:?}: {} bytes touched for {} of text",
-                    bytes.buf.len(),
-                    bytes.len
+                    bytes.touched(),
+                    bytes.filled().len()
                 );
             }
             assert_eq!(bytes.filled(), &text[..], "{path:?}");
@@ -2173,7 +1793,7 @@ mod tests {
                         .build()
                         .expect("thread pool");
                     for block_len in [97, 4096, 65536] {
-                        std::fs::write(&bgzf_path, bgzf_bytes(vcf.as_bytes(), block_len))
+                        std::fs::write(&bgzf_path, bgzf::compress(vcf.as_bytes(), block_len))
                             .expect("write bgzf");
                         for path in [&vcf_path, &bgzf_path] {
                             let context = format!(

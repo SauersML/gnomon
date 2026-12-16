@@ -37,6 +37,9 @@ pub mod cpu;
 
 mod range_fetch;
 
+/// VCF and BCF files, local or remote, as batches of whole records.
+pub(crate) mod reader;
+
 pub mod shared {
     pub use super::files;
 }

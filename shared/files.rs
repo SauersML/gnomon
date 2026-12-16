@@ -821,6 +821,205 @@ fn open_byte_range_source(
     }
 }
 
+/// How a file or a remote object gives its bytes.
+pub(crate) enum RangeAccess {
+    Local(File),
+    /// One request a range.
+    Ranged(SegmentFetch),
+    /// A web server that does not serve ranges: each call streams the whole object.
+    Streamed(Box<dyn Fn() -> Box<dyn Read + Send> + Send + Sync>),
+}
+
+/// An object as [`open_object`] opens it.
+pub(crate) struct OpenedObject {
+    /// Its length, unless a server that streams it does not say.
+    pub(crate) len: Option<u64>,
+    pub(crate) access: RangeAccess,
+    /// A remote object's first bytes: as many as were asked for, or all it holds.
+    pub(crate) first: Vec<u8>,
+}
+
+/// Opens the file or remote object at `path`, with the first `first_len` bytes of a remote one:
+/// one request over HTTP, where the first range's answer gives the length too, and two to Cloud
+/// Storage.
+pub(crate) fn open_object(path: &Path, first_len: usize) -> Result<OpenedObject, PipelineError> {
+    if is_http_path(path) {
+        let url = path
+            .to_str()
+            .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
+        return open_http_object(url, first_len);
+    }
+    if !is_gcs_path(path) {
+        let file = File::open(path)
+            .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| PipelineError::Io(format!("Metadata for {}: {e}", path.display())))?;
+        return Ok(OpenedObject {
+            len: Some(metadata.len()),
+            access: RangeAccess::Local(file),
+            first: Vec::new(),
+        });
+    }
+    let uri = path
+        .to_str()
+        .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
+    let (bucket, object) = parse_gcs_uri(uri)?;
+    let remote = match RemoteByteRangeSource::new(&bucket, &object) {
+        Ok(remote) => remote,
+        Err(err) if !is_not_found_error(&err) && should_attempt_http_fallback(&err) => {
+            let opened = open_http_object(&gcs_http_fallback_url(&bucket, &object)?, first_len)
+                .map_err(|http_err| {
+                    PipelineError::Io(format!("{http_err} (after Cloud Storage error: {err})"))
+                })?;
+            warn!(
+                "Falling back to HTTPS access for gs://{bucket}/{object} after Cloud Storage error: {err}"
+            );
+            return Ok(opened);
+        }
+        Err(err) => return Err(err),
+    };
+    let fetcher = remote.fetcher;
+    let len = fetcher.len;
+    let first = match len.min(first_len as u64) as usize {
+        0 => Vec::new(),
+        length => fetcher.fetch(0, length)?,
+    };
+    Ok(OpenedObject {
+        len: Some(len),
+        access: RangeAccess::Ranged(Arc::new(move |start, length| fetcher.fetch(start, length))),
+        first,
+    })
+}
+
+fn open_http_object(url: &str, first_len: usize) -> Result<OpenedObject, PipelineError> {
+    ensure_rustls_provider();
+    let client = range_clients(1)?.remove(0);
+    let opened = retry_http(url, 0, || first_http_range(&client, url, first_len))?;
+    let (first, len, upload) = match opened {
+        FirstRange::Served { first, len, upload } => (first, len, upload),
+        FirstRange::Streams { len } => {
+            // The transfer of the whole object may take longer than one range is given.
+            let client = Client::builder()
+                .user_agent(HTTP_USER_AGENT)
+                .timeout(None::<Duration>)
+                .build()
+                .map_err(|e| PipelineError::Io(format!("Failed to build HTTP client: {e}")))?;
+            let url = url.to_string();
+            return Ok(OpenedObject {
+                len,
+                access: RangeAccess::Streamed(Box::new(move || {
+                    Box::new(HttpStreamingReader::new(client.clone(), url.clone()))
+                })),
+                first: Vec::new(),
+            });
+        }
+    };
+    let fetcher = HttpSegmentFetcher {
+        client,
+        url: url.to_string(),
+        len,
+        upload: upload.map_or_else(OnceLock::new, OnceLock::from),
+    };
+    Ok(OpenedObject {
+        len: Some(len),
+        access: RangeAccess::Ranged(Arc::new(move |start, length| fetcher.fetch(start, length))),
+        first,
+    })
+}
+
+/// How a web server answered the request for an object's first bytes.
+enum FirstRange {
+    /// The bytes, the object's length and its [`upload_mark`].
+    Served { first: Vec<u8>, len: u64, upload: Option<String> },
+    /// It would send the whole object, of `len` bytes when it says so.
+    Streams { len: Option<u64> },
+}
+
+/// Asks for the first `length` bytes of `url`, with whether a failure is worth retrying.
+fn first_http_range(
+    client: &Client,
+    url: &str,
+    length: usize,
+) -> Result<FirstRange, (PipelineError, bool)> {
+    let failed = |message: String, transient: bool| (PipelineError::Io(message), transient);
+    let response = client
+        .get(url)
+        .header(RANGE, format!("bytes=0-{}", length.max(1) - 1))
+        .send()
+        .map_err(|e| failed(format!("Failed to read HTTP range from {url}: {e:?}"), true))?;
+    let status = response.status();
+    if status == StatusCode::OK {
+        return Ok(FirstRange::Streams {
+            len: HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH)),
+        });
+    }
+    if status != StatusCode::PARTIAL_CONTENT {
+        return Err(failed(
+            format!("HTTP range request for {url} returned unexpected status {status}"),
+            is_transient_status(status),
+        ));
+    }
+    let range = HttpByteRangeSource::parse_byte_content_range(response.headers().get(CONTENT_RANGE));
+    let Some((0, end, len)) = range.filter(|&(_, end, len)| end + 1 == len.min(length.max(1) as u64)) else {
+        return Err(failed(
+            format!(
+                "HTTP range response for {url} has inconsistent Content-Range: {:?}",
+                response.headers().get(CONTENT_RANGE)
+            ),
+            false,
+        ));
+    };
+    let upload = upload_mark(response.headers());
+    let mut first = Vec::new();
+    response
+        .take(end + 2)
+        .read_to_end(&mut first)
+        .map_err(|e| failed(format!("Failed to read HTTP body from {url}: {e}"), true))?;
+    let expected = end + 1;
+    if first.len() as u64 != expected {
+        return Err(failed(
+            format!(
+                "HTTP range read from {url} has incorrect length: expected {expected} bytes, received {}",
+                first.len()
+            ),
+            (first.len() as u64) < expected,
+        ));
+    }
+    Ok(FirstRange::Served { first, len, upload })
+}
+
+/// Whether a server's refusal may pass: a 5xx, 408 or 429.
+fn is_transient_status(status: StatusCode) -> bool {
+    status.is_server_error()
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+}
+
+/// Makes a request until it succeeds, fails for good, or has failed
+/// [`REMOTE_READ_ATTEMPTS`] times, waiting twice as long after each failure.
+fn retry_http<T>(
+    url: &str,
+    start: u64,
+    mut request: impl FnMut() -> Result<T, (PipelineError, bool)>,
+) -> Result<T, PipelineError> {
+    let mut attempt = 1;
+    loop {
+        match request() {
+            Ok(answer) => return Ok(answer),
+            Err((error, true)) if attempt < REMOTE_READ_ATTEMPTS => {
+                let delay_ms = REMOTE_READ_INITIAL_BACKOFF_MS << (attempt - 1);
+                warn!(
+                    "HTTP range read attempt {attempt}/{REMOTE_READ_ATTEMPTS} failed at offset {start} for {url}: {error}; retrying in {delay_ms} ms"
+                );
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                attempt += 1;
+            }
+            Err((error, _)) => return Err(error),
+        }
+    }
+}
+
 /// Presents a PLINK 2 fileset as a `BedSource`.
 ///
 /// The `.pgen` is never localized: only the byte ranges of the variant records
@@ -1033,12 +1232,6 @@ impl VariantSource {
 
     pub fn format(&self) -> VariantFormat {
         self.format
-    }
-
-    /// Reads decompressed bytes from the concatenated variant streams into `buf`.
-    pub fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, PipelineError> {
-        self.read_internal(buf)
-            .map_err(|e| PipelineError::Io(format!("Error reading variant stream: {e}")))
     }
 }
 
@@ -1362,7 +1555,7 @@ pub fn open_variant_source(path: &Path) -> Result<VariantSource, PipelineError> 
     VariantSource::from_readers(readers)
 }
 
-fn is_gcs_path(path: &Path) -> bool {
+pub(crate) fn is_gcs_path(path: &Path) -> bool {
     path.to_str()
         .map(|s| s.starts_with("gs://"))
         .unwrap_or(false)
@@ -1374,7 +1567,7 @@ fn is_http_path(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn has_variant_extension(path: &Path) -> bool {
+pub(crate) fn has_variant_extension(path: &Path) -> bool {
     let lower = path.to_string_lossy().to_ascii_lowercase();
     lower.ends_with(".bcf")
         || lower.ends_with(".vcf")
@@ -1547,7 +1740,7 @@ fn normalize_gcs_prefix(object: &str) -> String {
     }
 }
 
-fn is_not_found_error(err: &PipelineError) -> bool {
+pub(crate) fn is_not_found_error(err: &PipelineError) -> bool {
     match err {
         PipelineError::Io(msg) => {
             let lower = msg.to_lowercase();
@@ -2883,22 +3076,7 @@ impl HttpSegmentFetcher {
     /// Storage reads. A response that shows the server does not serve this
     /// range fails at once.
     fn fetch(&self, start: u64, length: usize) -> Result<Vec<u8>, PipelineError> {
-        let mut attempt = 1;
-        loop {
-            match self.fetch_once(start, length) {
-                Ok(data) => return Ok(data),
-                Err((error, true)) if attempt < REMOTE_READ_ATTEMPTS => {
-                    let delay_ms = REMOTE_READ_INITIAL_BACKOFF_MS << (attempt - 1);
-                    warn!(
-                        "HTTP range read attempt {attempt}/{REMOTE_READ_ATTEMPTS} failed at offset {start} for {}: {error}; retrying in {delay_ms} ms",
-                        self.url
-                    );
-                    std::thread::sleep(Duration::from_millis(delay_ms));
-                    attempt += 1;
-                }
-                Err((error, _)) => return Err(error),
-            }
-        }
+        retry_http(&self.url, start, || self.fetch_once(start, length))
     }
 
     /// One range request, and whether its failure is worth retrying.
@@ -2922,14 +3100,11 @@ impl HttpSegmentFetcher {
             })?;
         let status = response.status();
         if status != StatusCode::PARTIAL_CONTENT {
-            let transient = status.is_server_error()
-                || status == StatusCode::REQUEST_TIMEOUT
-                || status == StatusCode::TOO_MANY_REQUESTS;
             let error = PipelineError::Io(format!(
                 "HTTP range request for {} returned unexpected status {status}",
                 self.url
             ));
-            return Err((error, transient));
+            return Err((error, is_transient_status(status)));
         }
         let actual_range =
             HttpByteRangeSource::parse_byte_content_range(response.headers().get(CONTENT_RANGE));
@@ -3921,7 +4096,8 @@ mod tests {
             ]);
             let source = HttpByteRangeSource::with_block_size(&url, 4).expect("source");
             let mut bytes = [0u8; 4];
-            source.read_at(0, &mut bytes).expect("the first range");
+            // One byte short of the block, whose end would fetch the next one ahead.
+            source.read_at(0, &mut bytes[..3]).expect("the first range");
             let read = source.read_at(4, &mut bytes);
             server.join().expect("HTTP server");
             match read {

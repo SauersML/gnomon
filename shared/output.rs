@@ -30,28 +30,10 @@ pub fn write_atomically<F>(dest: &Path, write: F) -> io::Result<()>
 where
     F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 {
-    publish(dest, write, true)
-}
-
-/// Like [`write_atomically`], but without the fsync. The rename still shows readers
-/// only complete files, but after a crash the published file may hold torn content.
-/// Use it only for a cache that verifies its own content when read and rebuilds on a
-/// mismatch; never for results.
-pub fn write_atomically_unsynced<F>(dest: &Path, write: F) -> io::Result<()>
-where
-    F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
-{
-    publish(dest, write, false)
-}
-
-fn publish<F>(dest: &Path, write: F, synced: bool) -> io::Result<()>
-where
-    F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
-{
     let mut file = AtomicFile::create(dest)?;
     // On an error the file is dropped uncommitted, which removes the temporary file.
     write(file.writer())?;
-    file.finish(synced)
+    file.commit()
 }
 
 /// A file being published, for writers that do not fit in one closure, such as a
@@ -104,10 +86,6 @@ impl AtomicFile {
 
     /// Publishes the file: flushes and fsyncs it, then renames it over the destination.
     pub fn commit(mut self) -> io::Result<()> {
-        self.finish(true)
-    }
-
-    fn finish(&mut self, synced: bool) -> io::Result<()> {
         let writer = self
             .writer
             .take()
@@ -116,9 +94,7 @@ impl AtomicFile {
             let file = writer
                 .into_inner()
                 .map_err(io::IntoInnerError::into_error)?;
-            if synced {
-                file.sync_all()?;
-            }
+            file.sync_all()?;
             drop(file);
             rename_replacing(&self.temp_path, &self.dest)
         })();
@@ -456,7 +432,7 @@ mod tests {
 
 #[cfg(test)]
 mod destination_tests {
-    use super::{AtomicFile, ensure_output_writable, rename_retrying, write_atomically_unsynced};
+    use super::{AtomicFile, ensure_output_writable, rename_retrying, write_atomically};
 
     #[test]
     fn a_publication_dropped_before_commit_leaves_the_destination_as_it_was() {
@@ -493,13 +469,12 @@ mod destination_tests {
     }
 
     #[test]
-    fn an_unsynced_publication_replaces_the_destination_whole() {
+    fn a_publication_replaces_the_destination_whole() {
         use std::io::Write;
         let dir = tempfile::tempdir().expect("tempdir");
         let dest = dir.path().join("plans").join("plan.bin");
-        write_atomically_unsynced(&dest, |writer| writer.write_all(b"first")).expect("publish");
-        write_atomically_unsynced(&dest, |writer| writer.write_all(b"second, longer"))
-            .expect("republish");
+        write_atomically(&dest, |writer| writer.write_all(b"first")).expect("publish");
+        write_atomically(&dest, |writer| writer.write_all(b"second, longer")).expect("republish");
         assert_eq!(fs::read(&dest).expect("read"), b"second, longer");
         let names: Vec<_> = fs::read_dir(dest.parent().expect("parent"))
             .expect("read_dir")
