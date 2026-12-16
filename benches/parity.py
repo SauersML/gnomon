@@ -133,6 +133,8 @@ def cases():
     add("score/consumer.txt", "small", score("consumer.txt", "clean.tsv", "--reference reference.fa"), truth="consumer.expected",
         files=[("reference.fa", ".cache/convert_genome/refs/hg38.fa"), ("reference.fa.gz", ".cache/check_build/hg38.fa.gz"),
                ("reference.fa", "Library/Caches/com.convert_genome.convert_genome/refs/hg38.fa")])
+    add("score/gvcf.vcf", "small", score("gvcf.vcf", "snps.tsv"), truth="gvcf.expected")
+    add("score/gvcf.vcf/genome", "small", score("gvcf.vcf", "snps.tsv", "--reference reference.fa"), truth="consumer.expected")
     # Sites where nobody carries the second allele: named all the same, or as 0 or a dot. For the latter plink2
     # gives the same sums, but leaves weights of the unnamed allele out of its count.
     for geno in ["named.bed", "zero.bed", "dot.vcf"]:

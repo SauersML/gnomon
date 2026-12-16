@@ -265,19 +265,41 @@ def small_scores(root, rng, sites, people, dosages):
         "rs%d\t%s\t%d\t%s\n" % (i, s.chrom, s.pos,
                                 "--" if s.calls[2] is None else "".join(s.alleles[a] for a in s.calls[2]))
         for i, s in enumerate(snps)))
-    told = {s.id for s in snps}
-    exact_scores(root + "/consumer.expected", [r for r in rows if r[0] in told], ["CLEAN"], [w for r, w in zip(rows, one) if r[0] in told],
-                 [people[2]], lambda site, allele, _: copies(site, allele, 2))
+
+    def one_person(name, told):
+        """The rows of clean.tsv that a file of person 2 answers, and their score."""
+        held = [(r, w) for r, w in zip(rows, one) if r[0] in told]
+        exact_scores(root + "/%s.expected" % name, [r for r, _ in held], ["CLEAN"], [w for _, w in held], [people[2]],
+                     lambda site, allele, _: copies(site, allele, 2))
+        return held
+
+    held = one_person("consumer", {s.id for s in snps})
+    native_scores(root + "/snps.tsv", [r for r, _ in held], ["CLEAN"], [w for _, w in held])
+    # The same person as a gVCF: a record for each site with an ALT, one without reads where the call is missing, and
+    # blocks for all between. A block names its first base alone, so only the genome answers the rows inside it.
+    records = []
     with open(root + "/reference.fa", "wb") as out:
         for c in ["1", "2", "22", "X", "Y"]:
-            contig = bytearray(b"ACGT" * (6100000 // 4))
-            for s in sites:
-                if s.chrom == c:
-                    contig[s.pos - 1:s.pos - 1 + len(s.alleles[0])] = s.alleles[0].encode()
+            contig, here = bytearray(b"ACGT" * (6100000 // 4)), [s for s in sites if s.chrom == c]
+            for s in here:
+                contig[s.pos - 1:s.pos - 1 + len(s.alleles[0])] = s.alleles[0].encode()
+            start = 10001
+            for s in [] if c in "XY" else [s for s in here if s.calls[2] is None or any(s.calls[2])]:
+                call = s.calls[2]
+                if s.pos > start:
+                    records.append((c, start, chr(contig[start - 1]), "<NON_REF>", "END=%d" % (s.pos - 1), "0/0:60:30"))
+                records.append((c, s.pos, s.alleles[0][0], "<NON_REF>", "END=%d" % s.pos, "0/0:0:0") if call is None else
+                               (c, s.pos, s.alleles[0], ",".join(s.alleles[1:] + ["<NON_REF>"]), ".", gt(call) + ":60:30"))
+                start = s.pos + 1
             out.write(b">" + c.encode() + b"\n")
             out.write(b"".join(contig[i:i + 60] + b"\n" for i in range(0, len(contig), 60)))
     with open(root + "/reference.fa", "rb") as text, gzip.GzipFile(root + "/reference.fa.gz", "wb", 1, mtime=0) as out:
         out.write(text.read())
+    more = "".join('##%s=<ID=%s,Number=1,Type=Integer,Description="%s">\n' % line for line in [
+        ("INFO", "END", "Last position"), ("FORMAT", "GQ", "Quality"), ("FORMAT", "DP", "Reads")])
+    write(root + "/gvcf.vcf", vcf_header(["1", "2", "22"], [people[2]], ["GT"]).replace("##FORMAT", more + "##FORMAT", 1)
+          + "".join("%s\t%d\t.\t%s\t%s\t.\t.\t%s\tGT:GQ:DP\t%s\n" % r for r in records))
+    one_person("gvcf", {s.id for s in snps} & {"%s:%d" % r[:2] for r in records})
 
     # catalog: PGS Catalog files, with the faults real ones have.
     os.mkdir(root + "/catalog")
