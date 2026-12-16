@@ -970,9 +970,7 @@ impl Bytes {
 /// A variant stream as batches of inflated bytes.
 ///
 /// BGZF blocks are inflated in parallel, each into its own place in the batch,
-/// and checked against their recorded lengths and CRC32s. The last of them must be
-/// the empty block that ends a whole BGZF file: one cut between two blocks reads
-/// without another sign, and would be scored without the rest. From the first bytes
+/// and checked against their recorded lengths and CRC32s. From the first bytes
 /// that do not form a well-formed BGZF block (plain gzip members, truncated or
 /// corrupt blocks, trailing garbage), the rest of the stream is read through
 /// `MultiGzDecoder`. Plain input is read as it is.
@@ -983,8 +981,6 @@ struct InflatedStream {
     start: usize,
     source_done: bool,
     frames: Vec<Frame>,
-    /// Whether the last block read is empty.
-    whole: bool,
     /// What the gzip decoder a stream fell back to holds: the compressed bytes it was handed and
     /// its own buffers, within a source read.
     fallback: usize,
@@ -1014,7 +1010,6 @@ impl InflatedStream {
             start: 0,
             source_done: false,
             frames: Vec::new(),
-            whole: false,
             fallback: 0,
         }
     }
@@ -1077,7 +1072,6 @@ impl InflatedStream {
                 range: offset..offset + block_len,
                 data_len,
             });
-            self.whole = data_len == 0;
             total += data_len;
             offset += block_len;
         }
@@ -1115,12 +1109,6 @@ impl InflatedStream {
         self.start = offset;
         if at_end {
             self.input = Input::Done;
-            if !self.whole {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the file is truncated: its last BGZF block is not the empty block that ends a whole BGZF file. Copy it again from its source",
-                ));
-            }
         }
         Ok(!self.frames.is_empty() || !at_end)
     }

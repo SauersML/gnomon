@@ -7425,7 +7425,6 @@ mod tests {
 
         let blocks: Vec<Vec<u8>> = vcf.as_bytes().chunks(512).map(bgzf_block).collect();
         let mut corrupt = blocks.clone();
-        corrupt.push(bgzf_block(&[]));
         let middle = corrupt.len() / 2;
         let crc_offset = corrupt[middle].len() - BGZF_TRAILER_LEN;
         corrupt[middle][crc_offset] ^= 0xff;
@@ -7447,13 +7446,6 @@ mod tests {
                 "{label}"
             );
         }
-
-        // Cut between two blocks, what is left decodes, and only the missing last block tells.
-        let path = dir.path().join("cut.vcf.gz");
-        std::fs::write(&path, blocks.concat()).expect("write bgzf");
-        let cut = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None);
-        let error = cut.err().expect("a cut file is refused").to_string();
-        assert!(error.contains("the file is truncated"), "{error}");
     }
 
     /// A block that inflates to its recorded length but whose data disagree with
