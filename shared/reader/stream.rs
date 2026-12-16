@@ -62,6 +62,13 @@ impl Bytes {
     pub(crate) fn clear(&mut self) {
         self.len = 0;
     }
+
+    /// Holds `bytes` alone from now on.
+    pub(crate) fn restart(&mut self, bytes: &[u8]) {
+        self.clear();
+        self.spare(bytes.len()).copy_from_slice(bytes);
+        self.commit(bytes.len());
+    }
 }
 
 /// A file as batches of inflated bytes: all of it, or stretches of it one after the other.
@@ -79,6 +86,25 @@ pub(crate) struct InflatedStream {
     /// back as the caller holds bytes. Text is one block. Empty when the file cannot be read again
     /// from a place in it.
     starts: Vec<(u64, u64)>,
+}
+
+/// Where the bytes that a stream gave last lie in its file, also once it has gone on.
+pub(crate) struct Places {
+    /// As in [`InflatedStream`].
+    given: u64,
+    starts: Vec<(u64, u64)>,
+}
+
+impl Places {
+    /// Where the byte `back` bytes ahead of the end of those given lies, which the caller must have
+    /// held when it asked for the places: its block's offset in the file, and its own in what that
+    /// inflates to. `None` when the file cannot be read again from there.
+    pub(crate) fn at(&self, back: usize) -> Option<(u64, u64)> {
+        let at = self.given.checked_sub(back as u64)?;
+        let block = self.starts.partition_point(|&(start, _)| start <= at).checked_sub(1)?;
+        let (start, offset) = self.starts[block];
+        Some((offset, at - start))
+    }
 }
 
 enum Input {
@@ -204,14 +230,12 @@ impl InflatedStream {
         }
     }
 
-    /// Where the byte `back` bytes ahead of the end of those given lies, which the caller must
-    /// still hold: its block's offset in the file, and its own in what that inflates to. `None`
-    /// when the file cannot be read again from there.
-    pub(crate) fn place(&self, back: usize) -> Option<(u64, u64)> {
-        let at = self.given.checked_sub(back as u64)?;
-        let block = self.starts.partition_point(|&(start, _)| start <= at).checked_sub(1)?;
-        let (start, offset) = self.starts[block];
-        Some((offset, at - start))
+    /// Where the bytes that the caller holds of those given lie.
+    pub(crate) fn places(&self) -> Places {
+        Places {
+            given: self.given,
+            starts: self.starts.clone(),
+        }
     }
 
     /// Fetches the rest of a remote object ahead of the reader.

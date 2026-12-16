@@ -196,7 +196,9 @@ impl VariantFile {
     }
 
     /// Gives `visit` what is left to read as batches of whole records, each with what gives the
-    /// place of a byte of it, unless the file cannot be read again from there.
+    /// place of a byte of it, unless the file cannot be read again from there. The next batch is read
+    /// while `visit` has one, so that neither waits for the other. The two hold as many blocks as one
+    /// batch does elsewhere. What is wrong with the next one is told once `visit` is through.
     pub(crate) fn for_each_batch(
         &mut self,
         mut visit: impl FnMut(Layout<'_>, &[u8], &dyn Fn(usize) -> Option<Place>) -> Result<(), PipelineError>,
@@ -205,35 +207,52 @@ impl VariantFile {
         let failed = |err: io::Error| PipelineError::Io(format!("'{}': {err}", path.display()));
         let samples = self.sample_names().len();
         let (compressed, seekable) = (self.compressed, self.object.serves_ranges());
-        let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER;
+        let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER / 2;
         let Self { format, header, stream, text, at_end, .. } = self;
         let layout = layout_of(*format, header);
+        let mut next = Bytes::default();
         loop {
             let (whole, broken) = complete_records(layout, text.filled(), *at_end);
             let ends = *at_end || broken;
             if ends {
                 check_end(layout, text.filled(), whole, broken, samples).map_err(failed)?;
             }
+            if whole == 0 {
+                if ends {
+                    return Ok(());
+                }
+                *at_end = !stream.fill(text, blocks).map_err(failed)?;
+                continue;
+            }
             let held = text.filled().len();
-            visit(layout, &text.filled()[..whole], &|offset| {
-                let (block, within) = stream.place(held - offset).filter(|_| seekable)?;
-                Some(if compressed {
-                    Place {
-                        block,
-                        within: within as usize,
-                    }
-                } else {
-                    Place {
-                        block: block + within,
-                        within: 0,
-                    }
+            let (records, rest) = text.filled().split_at(whole);
+            next.restart(rest);
+            let places = stream.places();
+            let mut more = Ok(false);
+            rayon::in_place_scope(|scope| {
+                if !ends {
+                    scope.spawn(|_| more = stream.fill(&mut next, blocks));
+                }
+                visit(layout, records, &|offset| {
+                    let (block, within) = places.at(held - offset).filter(|_| seekable)?;
+                    Some(if compressed {
+                        Place {
+                            block,
+                            within: within as usize,
+                        }
+                    } else {
+                        Place {
+                            block: block + within,
+                            within: 0,
+                        }
+                    })
                 })
             })?;
             if ends {
                 return Ok(());
             }
-            text.consume(whole);
-            *at_end = !stream.fill(text, blocks).map_err(failed)?;
+            *at_end = !more.map_err(failed)?;
+            std::mem::swap(text, &mut next);
         }
     }
 
@@ -498,6 +517,58 @@ pub(crate) mod tests {
                         let refused = given.expect_err("a cut file");
                         assert!(end > last || refused.contains("truncated"), "{end} of {}: {refused}", whole.len());
                     }
+                }
+            }
+        }
+    }
+
+    /// Every record comes once and in order in batches read ahead of the one that is taken, with one
+    /// thread too, and each place leads back to its record. A damaged block far into the file is told
+    /// after the records ahead of it.
+    #[test]
+    fn a_batch_is_taken_while_the_next_is_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = vcf(60_000);
+        let blocks = bgzf::compress(text.as_bytes(), 60_000);
+        let mut damaged = blocks.clone();
+        let at = damaged.len() - 200_000;
+        damaged[at] ^= 1;
+        for (name, bytes, whole) in [("calls.vcf", text.as_bytes(), true), ("calls.vcf.gz", &blocks[..], true), ("damaged.vcf.gz", &damaged[..], false)] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("write");
+            for threads in [1, 3] {
+                let (mut read, mut batches, mut starts) = (String::new(), 0, Vec::new());
+                let mut file = VariantFile::open(&path).expect("open");
+                file.scan();
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("a pool");
+                let (file, read_through) = pool.install(|| {
+                    let done = file.for_each_batch(|_, records, place| {
+                        let records = std::str::from_utf8(records).expect("text");
+                        batches += 1;
+                        for offset in [0, records[..records.len() - 1].rfind('\n').map_or(0, |end| end + 1)] {
+                            let line = records[offset..].lines().next().expect("a record");
+                            starts.push((place(offset).expect("a place"), line.to_string()));
+                        }
+                        read.push_str(records);
+                        Ok(())
+                    });
+                    (file, done)
+                });
+                assert!(batches > 2, "{name}: {batches} batches");
+                if whole {
+                    read_through.expect("a whole file");
+                    assert!(read == records(&text), "{name}, {threads} threads");
+                } else {
+                    assert!(read_through.expect_err("a damaged file").to_string().contains(name));
+                    assert!(!read.is_empty() && records(&text).starts_with(&read), "{name}, {threads} threads");
+                    continue;
+                }
+                for (place, line) in starts {
+                    let end = file.end();
+                    let mut again = VariantFile::open(&path).expect("open");
+                    again.read_only(vec![place..end]);
+                    again.at_end = !again.stream.fill(&mut again.text, 2).expect("fill");
+                    assert!(again.text.filled().starts_with(line.as_bytes()), "{name}: {line}");
                 }
             }
         }
