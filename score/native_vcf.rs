@@ -5304,9 +5304,9 @@ mod tests {
         let header = "##fileformat=VCFv4.2\n##contig=<ID=1>\n\
              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
              ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"ALT dosage\">\n\
-             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\ts4\n";
-        // Each person's DS of G, T and C: 2.01 in all, 2.02, 1.7, and 3.
-        let people = [["1.51", "0.50", "0"], ["1.52", "0.50", "0"], ["1.2", "0.5", "0"], ["2", "1", "0"]];
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\ts4\ts5\n";
+        // Each person's DS of G, T and C: 2.01 in all, 2.02, 1.7, 3, and 2.01 of one ALT.
+        let people = [["1.51", "0.50", "0"], ["1.52", "0.50", "0"], ["1.2", "0.5", "0"], ["2", "1", "0"], ["2.01", "0", "0"]];
         let record = |alts: &[usize]| {
             let bases: Vec<&str> = alts.iter().map(|&alt| ["G", "T", "C"][alt]).collect();
             let calls = people.map(|doses| {
@@ -5323,10 +5323,10 @@ mod tests {
             for path in cohort_files(dir.path(), &format!("{header}{body}")) {
                 let result = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
                     .unwrap_or_else(|err| panic!("{records:?}, {path:?}: {err}"));
-                for (sum, expected) in result.sums().iter().zip([0.0, 0.0, 0.3, 0.0]) {
+                for (sum, expected) in result.sums().iter().zip([0.0, 0.0, 0.3, 0.0, 0.0]) {
                     assert!((sum - expected).abs() < 1e-12, "{records:?}, {path:?}: {:?}", result.sums());
                 }
-                assert_eq!(result.missing_counts, [0, 1, 0, 1], "{records:?}, {path:?}");
+                assert_eq!(result.missing_counts, [0, 1, 0, 1, 1], "{records:?}, {path:?}");
             }
         }
     }
