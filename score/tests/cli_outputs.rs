@@ -838,7 +838,9 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             let line = messages.lines().find(|line| line.contains("failed a filter")).ok_or(messages.clone())?;
             assert!(line.contains("> 500 ") && line.contains("(q10 500)") && line.contains(said), "{out}: {line}");
             let line = messages.lines().find(|line| line.contains("has no data for them")).ok_or(messages.clone())?;
-            assert!(line.starts_with("> Warning: 1 call(s) "), "{out}: {line}");
+            // A conversion counts the records of its input.
+            let one = if panel { "> Warning: 1 record(s) " } else { "> Warning: 1 call(s) " };
+            assert!(line.starts_with(one), "{out}: {line}");
             let scores = fs::read_to_string(dir.path().join(format!("{out}.sscore")))?;
             assert!(scores.ends_with(row), "{out}: {scores}");
         }
