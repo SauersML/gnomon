@@ -179,6 +179,7 @@ impl<'a> GenotypeSeries<'a> {
 }
 
 /// One FORMAT series of a record: the values of every sample, one sample after the other.
+#[derive(Clone, Copy)]
 pub(crate) struct Series<'a> {
     /// The type of its values, by the number BCF gives it.
     pub(crate) kind: u8,

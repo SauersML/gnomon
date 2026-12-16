@@ -3205,7 +3205,8 @@ fn decode_scored_fields(
         .map_err(|err| at_site(fields.chromosome, pos, err))?;
         if one_allele {
             allele.column.drop_unnamed_copies();
-            without_data = drop_vcf_calls_without_data(fields.samples, context.kept_indices, &mut allele.column);
+            let drop_call = |person| allele.column.drop_call(person);
+            without_data = drop_vcf_calls_without_data(fields.samples, context.kept_indices, drop_call);
         }
         allele.scale = Some(allele.column.normalize());
         allele.one_allele = one_allele;
@@ -3220,9 +3221,13 @@ fn decode_scored_fields(
 /// a variant.
 pub(crate) const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
 
-/// Leaves missing everyone whose call in a record that names no ALT has no data, returning how many
-/// had a call.
-fn drop_vcf_calls_without_data(samples: &str, kept_indices: &[usize], column: &mut DosageColumn) -> usize {
+/// Gives `drop_call` everyone whose call in a record that names no ALT has no data, returning how
+/// many of them it says had a call.
+pub(crate) fn drop_vcf_calls_without_data(
+    samples: &str,
+    kept_indices: &[usize],
+    mut drop_call: impl FnMut(usize) -> bool,
+) -> usize {
     let fields = DATA_FIELDS.map(|name| vcf_format_keys(samples).position(|key| key == name));
     if fields.iter().all(Option::is_none) {
         return 0;
@@ -3239,22 +3244,23 @@ fn drop_vcf_calls_without_data(samples: &str, kept_indices: &[usize], column: &m
         kept.next();
         let number = |field: usize| sample.split(':').nth(field)?.parse::<f64>().ok();
         if fields.iter().flatten().any(|&field| number(field) == Some(0.0)) {
-            dropped += usize::from(column.drop_call(person));
+            dropped += usize::from(drop_call(person));
         }
     }
     dropped
 }
 
-/// [`drop_vcf_calls_without_data`] for a BCF record.
-fn drop_bcf_calls_without_data(
-    record: &noodles_bcf::Record,
+/// [`drop_vcf_calls_without_data`] for a BCF record, whose block of `format_count` FORMAT fields of
+/// `sample_count` people is `samples`.
+pub(crate) fn drop_bcf_calls_without_data(
+    samples: &[u8],
+    (format_count, sample_count): (usize, usize),
     header: &noodles_vcf::Header,
     kept_indices: &[usize],
-    column: &mut DosageColumn,
+    mut drop_call: impl FnMut(usize) -> bool,
 ) -> io::Result<usize> {
-    let samples = record.samples()?;
     let mut fields = [None; DATA_FIELDS.len()];
-    for_each_bcf_series(samples.as_ref(), samples.format_count(), samples.len(), header, |name, series| {
+    for_each_bcf_series(samples, format_count, sample_count, header, |name, series| {
         if series.width > 0
             && series.ty != BcfType::Character
             && let Some(field) = DATA_FIELDS.iter().position(|&field| field == name)
@@ -3263,10 +3269,10 @@ fn drop_bcf_calls_without_data(
         }
     })?;
     let mut dropped = 0;
-    for (person, &sample) in kept_indices.iter().enumerate().filter(|(_, sample)| **sample < samples.len()) {
+    for (person, &sample) in kept_indices.iter().enumerate().filter(|(_, sample)| **sample < sample_count) {
         let is_zero = |series: &BcfSeries<'_>| matches!(series.value(sample, 0), BcfValue::Value(number) if number == 0.0);
         if fields.iter().flatten().any(is_zero) {
-            dropped += usize::from(column.drop_call(person));
+            dropped += usize::from(drop_call(person));
         }
     }
     Ok(dropped)
@@ -3274,11 +3280,11 @@ fn drop_bcf_calls_without_data(
 
 /// The ALT of a record whose dosages a column holds.
 #[derive(Clone, Copy)]
-struct ScoredAlt {
+pub(crate) struct ScoredAlt {
     /// Its index in genotypes.
     index: usize,
     /// How many ALTs the record lists.
-    count: usize,
+    pub(crate) count: usize,
     /// The copies of a person whose genotype beside a DS is one missing allele: files write a
     /// missing call of two copies like that too, but on X, Y and MT it is a man's, as plink2
     /// writes it.
@@ -3288,7 +3294,7 @@ struct ScoredAlt {
 impl ScoredAlt {
     /// The ALT scored at `offset` in a record on `chromosome` listing `count` ALTs. With
     /// `one_allele`, every ALT the record is scored by is its first, the one it does not name.
-    fn new(offset: usize, count: usize, one_allele: bool, (chromosome, position): VariantKey) -> Self {
+    pub(crate) fn new(offset: usize, count: usize, one_allele: bool, (chromosome, position): VariantKey) -> Self {
         // The pseudoautosomal region at the start of X, as far as GRCh37 and GRCh38 share it. The one
         // at its end lies elsewhere in each.
         let everybody_has_two = chromosome <= 22 || (chromosome == 23 && position <= 2_699_520);
@@ -3456,7 +3462,11 @@ fn decode_scored_bcf_record(
         .map_err(|err| at_site(chromosome, pos, err))?;
         if one_allele {
             allele.column.drop_unnamed_copies();
-            without_data = drop_bcf_calls_without_data(record, header, context.kept_indices, &mut allele.column)?;
+            let samples = record.samples()?;
+            let counts = (samples.format_count(), samples.len());
+            let drop_call = |person| allele.column.drop_call(person);
+            without_data =
+                drop_bcf_calls_without_data(samples.as_ref(), counts, header, context.kept_indices, drop_call)?;
         }
         allele.scale = Some(allele.column.normalize());
         allele.one_allele = one_allele;
@@ -3561,7 +3571,7 @@ impl DecodedAltDosage {
 /// Visits each kept person's dosage of `alt` in a record's samples
 /// field (FORMAT, then the sample columns, as noodles' `Record::samples`
 /// returns them).
-fn for_each_vcf_dosage_best<F>(
+pub(crate) fn for_each_vcf_dosage_best<F>(
     samples: &str,
     alt: ScoredAlt,
     kept_indices: &[usize],
@@ -4230,7 +4240,7 @@ impl BcfSeries<'_> {
 
 /// How `for_each_bcf_dosage_best` reads a record's GT, DS and GP.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BcfDosageRoute {
+pub(crate) enum BcfDosageRoute {
     Typed,
     Text,
     Invalid,
@@ -4238,7 +4248,7 @@ enum BcfDosageRoute {
 
 /// The GT, DS and GP FORMAT fields of a BCF record, read from its typed values.
 #[derive(Debug, Default)]
-struct BcfDosageFields<'r> {
+pub(crate) struct BcfDosageFields<'r> {
     gt: Option<BcfSeries<'r>>,
     ds: Option<BcfSeries<'r>>,
     gp: Option<BcfSeries<'r>>,
@@ -4283,7 +4293,7 @@ fn for_each_bcf_series<'r>(
 
 impl<'r> BcfDosageFields<'r> {
     /// Reads the FORMAT fields that [`for_each_bcf_series`] visits, keeping the first GT, DS and GP.
-    fn read(
+    pub(crate) fn read(
         src: &'r [u8],
         format_count: usize,
         sample_count: usize,
@@ -4306,7 +4316,7 @@ impl<'r> BcfDosageFields<'r> {
     /// as its header defines it and, for DS and GP, holds at least one value per
     /// sample; through text when a DS or GP is a string under a string definition
     /// and GT (if any) is the Int8 noodles reads. Anything else is invalid.
-    fn route(&self, header: &noodles_vcf::Header) -> BcfDosageRoute {
+    pub(crate) fn route(&self, header: &noodles_vcf::Header) -> BcfDosageRoute {
         if self.gt.is_some_and(|gt| !gt.ty.is_integer()) {
             return BcfDosageRoute::Invalid;
         }
@@ -4339,7 +4349,7 @@ impl<'r> BcfDosageFields<'r> {
     /// Sample `sample`'s dosage of `alt`, as `decode_vcf_sample` reads the
     /// sample column of the same record.
     #[inline]
-    fn decode_sample(
+    pub(crate) fn decode_sample(
         &self,
         sample: usize,
         alt: ScoredAlt,
@@ -4566,7 +4576,7 @@ fn vcf_sample_columns(samples: &str) -> impl Iterator<Item = &str> {
 }
 
 #[inline]
-fn decode_vcf_sample(
+pub(crate) fn decode_vcf_sample(
     sample: &str,
     ds_index: Option<usize>,
     gp_index: Option<usize>,
@@ -4849,7 +4859,7 @@ fn info_end(fields: &[u8]) -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::reader::bgzf;
     use flate2::Crc;
@@ -5007,7 +5017,7 @@ mod tests {
     }
 
     /// Writes `vcf_text` to `<stem>.vcf` and the same records as BGZF BCF to `<stem>.bcf`.
-    fn write_vcf_and_bcf(dir: &Path, stem: &str, vcf_text: &str) -> (PathBuf, PathBuf) {
+    pub(crate) fn write_vcf_and_bcf(dir: &Path, stem: &str, vcf_text: &str) -> (PathBuf, PathBuf) {
         let [vcf, bcf] = ["vcf", "bcf"].map(|kind| dir.join(format!("{stem}.{kind}")));
         std::fs::write(&vcf, vcf_text).expect("write vcf");
         std::fs::write(&bcf, bgzf_bytes(&bcf_bytes(vcf_text), 1 << 15)).expect("write bcf");
