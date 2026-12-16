@@ -5,6 +5,7 @@
 // This file is ONLY for types that are SHARED BETWEEN FILES, not types that only are used in one file.
 
 use crate::score::cells::ExactPlan;
+use crate::score::unmatched::Coverage;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -36,7 +37,7 @@ pub fn parse_chromosome_label(label: &str) -> Result<u8, String> {
         Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &label[3..],
         _ => label,
     };
-    if let Ok(number) = name.parse() {
+    if let Ok(number) = name.parse::<u8>() {
         return Ok(if number == 25 { 23 } else { number });
     }
     [("X", 23), ("Y", 24), ("MT", 26), ("M", 26), ("XY", 23), ("PAR1", 23), ("PAR2", 23)]
@@ -58,6 +59,12 @@ pub fn chromosome_label(number: u8) -> String {
         26 => "MT".to_string(),
         n => n.to_string(),
     }
+}
+
+/// What one copy of an allele adds to a score that gives it `weight`. Everybody is written with two
+/// copies on every chromosome; on Y and MT the two are one, as `plink2 --score` counts them.
+pub fn weight_per_copy(chromosome: u8, weight: f64) -> f64 {
+    if matches!(chromosome, 24 | 26) { weight / 2.0 } else { weight }
 }
 
 #[cfg(test)]
@@ -214,6 +221,8 @@ pub struct PreparationResult {
     /// This is used as the denominator for per-variant-average and missing % calculations.
     /// The order matches `score_names`.
     pub score_variant_counts: Vec<u32>,
+    /// How many rows of each score, before `--blocks` splits it, the genotypes hold.
+    pub coverage: Coverage,
     /// The exact subset of individuals to be processed.
     pub person_subset: PersonSubset,
     /// The list of Individual IDs (IIDs) for the individuals being scored, in the
@@ -277,6 +286,7 @@ impl PreparationResult {
             complex_rules,
             score_names,
             score_variant_counts,
+            coverage: Coverage::default(),
             person_subset,
             final_person_iids,
             num_people_to_score,
