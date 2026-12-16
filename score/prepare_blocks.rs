@@ -645,7 +645,7 @@ mod tests {
             names: vec!["A".to_string(), "B".to_string()],
             // Per score: total, b0000, b0001, b0002, as the join counts them.
             counts: vec![2, 0, 1, 1, 2, 1, 1, 0],
-            coverage: Coverage::new(2),
+            coverage: Coverage::default(),
             flags: vec![0, 1, 0],
             starts: vec![0],
             total_variants: 3,

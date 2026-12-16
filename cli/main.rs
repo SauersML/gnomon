@@ -29,82 +29,10 @@ use std::path::PathBuf;
 #[cfg(not(unix))]
 use std::process;
 
-use gnomon::score_main;
+use gnomon::score_main::{self, ScoreArgs};
 
 #[path = "all.rs"]
 mod all_cmd;
-
-#[derive(Args)]
-struct ScoreArgs {
-    /// Path to a single score file or a directory containing multiple score files.
-    #[arg(value_name = "SCORE_PATH")]
-    score: PathBuf,
-
-    /// Path to a file containing a list of individual IDs (IIDs) to include.
-    #[arg(long)]
-    keep: Option<PathBuf>,
-
-    /// Path to genotype data (PLINK .bed/.bim/.fam prefix, VCF, BCF, or DTC text file)
-    #[arg(value_name = "GENOTYPE_PATH")]
-    input_path: PathBuf,
-
-    /// Output prefix (for example, results/eur writes results/eur.sscore).
-    /// Score-file caches stay under the prefix's directory.
-    /// Defaults to <GENOTYPE>_<SCORE>.sscore beside the genotype data.
-    #[arg(long, value_name = "PREFIX")]
-    out: Option<PathBuf>,
-
-    /// Reference genome FASTA, for DTC and --panel inputs (auto-downloaded if not provided) and for
-    /// the positions inside a gVCF's reference blocks (not scored without it)
-    #[arg(long)]
-    reference: Option<PathBuf>,
-
-    /// Genome build (37 or 38); required for PLINK 2 PGEN input
-    #[arg(long)]
-    build: Option<String>,
-
-    /// Reference panel VCF whose alleles the converted SNV calls are placed on; a
-    /// call that fits none of its site's panel alleles is left missing
-    #[arg(long)]
-    panel: Option<PathBuf>,
-
-    /// Pre-computed sample sex (`male`, `female`, or `unknown`). When set,
-    /// skips the VCF→PLINK step's internal full-VCF sex-inference scan and
-    /// writes the supplied value into the FAM file directly. Use this to
-    /// avoid a redundant ~4min whole-VCF sex scan when sex has already
-    /// been inferred upstream (e.g. on a smaller pre-imputed VCF).
-    #[arg(long, value_enum, value_name = "SEX")]
-    inferred_sex: Option<score_main::InferredSexArg>,
-
-    /// Emit raw sums and exact counts for aggregation across scored regions.
-    #[arg(long)]
-    emit_components: bool,
-
-    /// Also emit per-block partial scores: `chrom` splits every score by
-    /// chromosome; a BED file (0-based, half-open, non-overlapping rows) names
-    /// the blocks. Columns `<SCORE>_b<ID>_AVG` and `_MISSING_PCT` join the
-    /// unsplit ones, and `<OUTPUT>.blocks.tsv` maps block ids to intervals.
-    #[arg(long, value_name = "chrom|BED")]
-    blocks: Option<String>,
-
-    /// The most blocks --blocks may name; required above 500.
-    #[arg(long, value_name = "N", requires = "blocks")]
-    blocks_max: Option<usize>,
-
-    /// Write each weight of a score row that adds no variant to its score to PATH, one line a
-    /// weight, with why (no variant at the position, no allele pair there, several alleles, outside
-    /// the score's region, an N other allele, or a variant another row of the score names) and the
-    /// alleles the genotypes hold there. A score's rows are its variant count and its lines, and
-    /// every genotype format gives the same file where it declares, or its alleles read as, the same
-    /// REF.
-    #[arg(long, value_name = "PATH")]
-    unmatched_report: Option<PathBuf>,
-
-    /// Score a PGS Catalog file without its rows for an interaction, a haplotype or a diplotype
-    /// instead of refusing it. The output then says how many rows and how much weight are missing.
-    #[arg(long)]
-    leave_out_joint_rows: bool,
-}
 
 #[derive(Args)]
 struct FitArgs {
@@ -669,22 +597,7 @@ fn run_calibrate_entrypoint() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_score(args: ScoreArgs) -> Result<(), Box<dyn std::error::Error>> {
-    score_main::run_gnomon_with_args(
-        args.input_path,
-        args.score,
-        args.keep,
-        args.reference,
-        args.build,
-        args.panel,
-        args.inferred_sex,
-        args.emit_components,
-        args.out,
-        args.blocks,
-        args.blocks_max,
-        args.unmatched_report,
-        args.leave_out_joint_rows,
-    )
-    .map_err(|err| err as Box<dyn std::error::Error>)
+    score_main::run_gnomon(args).map_err(|err| err as Box<dyn std::error::Error>)
 }
 
 fn run_map_fit(args: FitArgs) -> Result<(), Box<dyn std::error::Error>> {
