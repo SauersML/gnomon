@@ -1026,22 +1026,9 @@ pub fn save_projection_output_manifest(
     Ok(())
 }
 
+/// Opens the projection matrix at `output_path` for writing. Its companion
+/// `.metadata.json` goes beside it.
 pub fn create_projection_matrix_sink(
-    dataset: &GenotypeDataset,
-    filename: &str,
-    rows: usize,
-    cols: usize,
-    kind: &'static str,
-) -> Result<ProjectionMatrixSink, DatasetOutputError> {
-    create_projection_matrix_sink_at(dataset, &dataset.output_path(filename), rows, cols, kind)
-}
-
-/// Same as [`create_projection_matrix_sink`], but writes the matrix (and its
-/// companion `.metadata.json`) at a caller-supplied absolute path instead of
-/// deriving the output location from the dataset's own
-/// [`GenotypeDataset::output_path`]. Used by `run_project_with_output`, which
-/// `gnomon all --out PREFIX` calls to write the scores under its prefix.
-pub fn create_projection_matrix_sink_at(
     dataset: &GenotypeDataset,
     output_path: &Path,
     rows: usize,
@@ -1814,15 +1801,6 @@ pub fn save_fit_summary_at(
 
     writer.flush()?;
     Ok(summary_path.to_path_buf())
-}
-
-/// Appends a fit-artifact suffix to a user-selected output prefix without
-/// interpreting dots in the prefix as a file extension.
-pub fn fit_artifact_path(prefix: &Path, suffix: &str) -> PathBuf {
-    let mut path = OsString::from(prefix.as_os_str());
-    path.push(".");
-    path.push(suffix);
-    PathBuf::from(path)
 }
 
 fn prepare_output_path(path: &Path) -> Result<(), io::Error> {
@@ -7275,14 +7253,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fit_artifacts_append_to_the_full_user_prefix() {
-        assert_eq!(
-            fit_artifact_path(Path::new("results/pop.eur"), "hwe_scores.bin"),
-            PathBuf::from("results/pop.eur.hwe_scores.bin")
-        );
-    }
-
     fn fake_bcf_header() -> Vec<u8> {
         let header_text =
             b"##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\n\0";
@@ -8626,9 +8596,9 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
             output_hint: OutputHint::LocalDirectory(dir.path().to_path_buf()),
         });
 
+        let output = dataset.output_path("projection_scores.bin");
         let mut sink =
-            create_projection_matrix_sink(&dataset, "projection_scores.bin", 2, 3, "scores")
-                .expect("create sink");
+            create_projection_matrix_sink(&dataset, &output, 2, 3, "scores").expect("create sink");
         {
             let mut matrix = sink.as_mat_mut().expect("matrix view");
             matrix[(0, 0)] = 1.25;

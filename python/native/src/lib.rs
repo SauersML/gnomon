@@ -23,7 +23,8 @@ use pyo3::prelude::*;
 
 use gnomon::adapt_plink2::GenomeBuild;
 use gnomon::map::main as map_cli;
-use gnomon::score_main;
+use gnomon::output::{parse_out_prefix, prefixed_path};
+use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
 use gnomon::terms::{Sex, infer_first_sample_sex, infer_sex_to_tsv, infer_sex_to_tsv_at};
 
 /// The genome build a caller names, as the CLI's `--build` reads it.
@@ -31,30 +32,34 @@ fn parse_build(value: Option<&str>) -> PyResult<Option<GenomeBuild>> {
     value
         .map(GenomeBuild::parse)
         .transpose()
-        .map_err(|err| PyValueError::new_err(err.to_string()))
+        .map_err(PyValueError::new_err)
 }
 
-/// Translate a caller-supplied sex string into the same `InferredSexArg` the
-/// CLI's `--inferred-sex` flag accepts. `None` preserves the full-VCF scan.
-fn parse_inferred_sex(value: Option<&str>) -> PyResult<Option<score_main::InferredSexArg>> {
-    match value {
-        None => Ok(None),
-        Some(raw) => match raw.to_ascii_lowercase().as_str() {
-            "male" => Ok(Some(score_main::InferredSexArg::Male)),
-            "female" => Ok(Some(score_main::InferredSexArg::Female)),
-            "unknown" => Ok(Some(score_main::InferredSexArg::Unknown)),
-            other => Err(PyValueError::new_err(format!(
-                "inferred_sex must be one of 'male', 'female', 'unknown' (got '{other}')"
-            ))),
-        },
-    }
+/// The output prefix a caller names, as the CLI's `--out` reads it.
+fn parse_out(value: Option<&str>) -> PyResult<Option<PathBuf>> {
+    value
+        .map(parse_out_prefix)
+        .transpose()
+        .map_err(PyValueError::new_err)
+}
+
+/// The sex a caller names, as the CLI's `--inferred-sex` reads it.
+fn parse_sex(value: &str) -> PyResult<Sex> {
+    [Sex::Male, Sex::Female, Sex::Unknown]
+        .into_iter()
+        .find(|sex| sex.label() == value)
+        .ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "inferred_sex must be 'male', 'female' or 'unknown', not '{value}'"
+            ))
+        })
 }
 
 /// Compute raw polygenic scores in-process.
 ///
-/// Mirrors `gnomon score <SCORE_PATH> <GENOTYPE_PATH> [flags]`. Returns the
-/// resolved `input_path` the scoring engine wrote its outputs alongside, as a
-/// string, so callers can locate the produced `.sscore` files.
+/// Mirrors `gnomon score <SCORES> <GENOTYPES> [flags]`. The scores go to
+/// `<out>.sscore`, or beside the genotypes when `out` is not given. Returns the
+/// path of that file.
 #[pyfunction]
 #[pyo3(signature = (
     score,
@@ -65,6 +70,7 @@ fn parse_inferred_sex(value: Option<&str>) -> PyResult<Option<score_main::Inferr
     panel = None,
     inferred_sex = None,
     emit_components = false,
+    out = None,
 ))]
 fn score(
     py: Python<'_>,
@@ -76,65 +82,60 @@ fn score(
     panel: Option<String>,
     inferred_sex: Option<String>,
     emit_components: bool,
+    out: Option<String>,
 ) -> PyResult<String> {
-    let input_path_buf = PathBuf::from(&input_path);
-    let inferred = parse_inferred_sex(inferred_sex.as_deref())?;
-    let score_buf = PathBuf::from(score);
-    let keep_buf = keep.map(PathBuf::from);
-    let reference_buf = reference.map(PathBuf::from);
-    let panel_buf = panel.map(PathBuf::from);
+    let args = ScoreArgs {
+        score: PathBuf::from(score),
+        genotypes: PathBuf::from(input_path),
+        out: parse_out(out.as_deref())?,
+        build: parse_build(build.as_deref())?,
+        inputs: ScoreInputs {
+            keep: keep.map(PathBuf::from),
+            reference: reference.map(PathBuf::from),
+            panel: panel.map(PathBuf::from),
+            inferred_sex: inferred_sex.as_deref().map(parse_sex).transpose()?,
+        },
+        emit_components,
+        blocks: None,
+        blocks_max: None,
+        unmatched_report: None,
+    };
 
     // Heavy work: release the GIL so other Python threads can run.
-    py.detach(|| {
-        score_main::run_gnomon_with_args(
-            input_path_buf,
-            score_buf,
-            keep_buf,
-            reference_buf,
-            build,
-            panel_buf,
-            inferred,
-            emit_components,
-            None,
-            None,
-            None,
-            None,
-        )
-    })
-    .map_err(|err| PyRuntimeError::new_err(format!("gnomon score failed: {err}")))?;
+    let scores = py
+        .detach(|| score_main::run(args))
+        .map_err(|err| PyRuntimeError::new_err(format!("gnomon score failed: {err}")))?;
 
-    Ok(input_path)
+    Ok(scores.display().to_string())
 }
 
 /// Project samples onto a built-in (or default) HWE-PCA model in-process.
 ///
-/// Mirrors `gnomon project <GENOTYPE_PATH> [--model NAME] [--output-manifest
-/// PATH]`. Returns the `output_manifest` path when one was requested, otherwise
-/// the `genotype_path` the projection outputs were written next to.
+/// Mirrors `gnomon project <GENOTYPES> [flags]`. The coordinates go to
+/// `<out>.projection_scores.bin`, or beside the genotypes when `out` is not given.
+/// Returns the path of that file.
 #[pyfunction]
-#[pyo3(signature = (genotype_path, build = None, model = None, output_manifest = None))]
+#[pyo3(signature = (genotype_path, build = None, model = None, output_manifest = None, out = None))]
 fn project(
     py: Python<'_>,
     genotype_path: String,
     build: Option<String>,
     model: Option<String>,
     output_manifest: Option<String>,
+    out: Option<String>,
 ) -> PyResult<String> {
-    let genotype_buf = PathBuf::from(&genotype_path);
-    let genome_build = parse_build(build.as_deref())?;
-    let manifest_buf = output_manifest.clone().map(PathBuf::from);
+    let command = map_cli::MapCommand::Project {
+        genotype_path: PathBuf::from(genotype_path),
+        genome_build: parse_build(build.as_deref())?,
+        output_prefix: parse_out(out.as_deref())?,
+        model,
+        output_manifest: output_manifest.map(PathBuf::from),
+    };
+    let scores = py
+        .detach(|| map_cli::run(command))
+        .map_err(|err| PyRuntimeError::new_err(format!("gnomon project failed: {err}")))?;
 
-    py.detach(|| {
-        map_cli::run(map_cli::MapCommand::Project {
-            genotype_path: genotype_buf,
-            genome_build,
-            model,
-            output_manifest: manifest_buf,
-        })
-    })
-    .map_err(|err| PyRuntimeError::new_err(format!("gnomon project failed: {err}")))?;
-
-    Ok(output_manifest.unwrap_or(genotype_path))
+    Ok(scores.display().to_string())
 }
 
 /// Infer every sample's sex in-process, writing the sex table.
@@ -151,13 +152,14 @@ fn sex(
     out: Option<String>,
 ) -> PyResult<String> {
     let genome_build = parse_build(build.as_deref())?;
+    let prefix = parse_out(out.as_deref())?;
     let genotype_buf = PathBuf::from(genotype_path);
     let table = py
-        .detach(|| match out {
+        .detach(|| match prefix {
             Some(prefix) => infer_sex_to_tsv_at(
                 &genotype_buf,
                 genome_build,
-                &PathBuf::from(format!("{prefix}.sex.tsv")),
+                &prefixed_path(&prefix, "sex.tsv"),
             ),
             None => infer_sex_to_tsv(&genotype_buf, genome_build),
         })

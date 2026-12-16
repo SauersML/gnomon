@@ -14,10 +14,12 @@
 //! karyotype such as X0 or XXY, have lost its Y in the sampled tissue, be a mixture
 //! of two people, or have one long homozygous X.
 
+use clap::ValueEnum;
+
 use crate::adapt_plink2::GenomeBuild;
 
 /// A sample's sex as its genotypes show it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Sex {
     Male,
     Female,

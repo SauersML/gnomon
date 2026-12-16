@@ -188,27 +188,20 @@ pub fn prefixed_path(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Rejects an `--out PREFIX` that cannot name local files: a remote URI, which
-/// std file I/O cannot write, or a directory such as `results/`, whose
+/// Reads an `--out PREFIX`. Refuses one that cannot name local files: a remote URI,
+/// which std file I/O cannot write, or a directory such as `results/`, whose
 /// artifacts would be hidden files like `results/.sscore`.
-pub fn validate_out_prefix(prefix: &Path) -> io::Result<()> {
-    let raw = prefix.as_os_str().to_string_lossy();
-    let reject = |reason: &str| -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "--out '{}' {reason}; pass a local file prefix such as results/cohort.",
-                prefix.display()
-            ),
-        ))
+pub fn parse_out_prefix(text: &str) -> Result<PathBuf, String> {
+    let prefix = PathBuf::from(text);
+    let remote = ["gs://", "http://", "https://"].iter().any(|scheme| text.starts_with(scheme));
+    let reason = if remote {
+        "is a remote location, but outputs are written locally"
+    } else if text.ends_with(std::path::is_separator) || prefix.file_name().is_none() {
+        "names a directory, not a file prefix"
+    } else {
+        return Ok(prefix);
     };
-    if raw.starts_with("gs://") || raw.starts_with("http://") || raw.starts_with("https://") {
-        return reject("is a remote location, but outputs are written locally");
-    }
-    if raw.is_empty() || raw.ends_with(std::path::is_separator) || prefix.file_name().is_none() {
-        return reject("names a directory, not a file prefix");
-    }
-    Ok(())
+    Err(format!("'{text}' {reason}; pass a local file prefix such as results/cohort"))
 }
 
 /// Fails fast, before any heavy work, when `path` could not be published: its
@@ -316,7 +309,7 @@ fn is_sharing_violation(_err: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{prefixed_path, validate_out_prefix, write_atomically};
+    use super::{parse_out_prefix, prefixed_path, write_atomically};
     use std::fs;
     use std::io::{self, Write};
     use std::path::Path;
@@ -336,11 +329,10 @@ mod tests {
     #[test]
     fn out_prefixes_must_name_local_files() {
         for accepted in ["results/eur", "eur", "../eur.chr22", "/abs/dir/eur"] {
-            validate_out_prefix(Path::new(accepted)).expect(accepted);
+            assert_eq!(parse_out_prefix(accepted).as_deref(), Ok(Path::new(accepted)));
         }
         for rejected in ["", "results/", ".", "..", "/", "gs://bucket/eur", "https://host/eur"] {
-            let err = validate_out_prefix(Path::new(rejected)).expect_err(rejected);
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rejected}");
+            parse_out_prefix(rejected).expect_err(rejected);
         }
     }
 
