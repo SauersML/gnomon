@@ -286,7 +286,13 @@ impl CallSource for PgenCalls {
         self.highest.clone_from(&found.chroms);
         self.failed_filters = std::mem::take(&mut found.failed_filters);
         let dosed = |row: &Row| !self.hard && self.filesets[row.fileset as usize].header.holds_dosages(row.record);
-        let len = |dosages| if dosages { people * size_of::<i32>() } else { self.stride };
+        // The records of a batch are in memory with its calls, and one with dosages may be far longer
+        // than the hard calls read from it.
+        let len = |row: &Row, dosages| {
+            let calls = if dosages { people * size_of::<i32>() } else { self.stride };
+            let record = self.filesets[row.fileset as usize].header.record_len(row.record);
+            calls + record.map_or(self.stride, |len| len as usize)
+        };
         let mut codes = Vec::new();
         let mut rest = &found.rows[..];
         while !rest.is_empty() {
@@ -452,6 +458,25 @@ mod tests {
             }
             assert_eq!(read_rows(&mut source, Some(&wanted), 1 << 20).0, expected, "{missing}");
             assert_eq!(source.failed_filters(), Some(&failed));
+        }
+    }
+
+    /// The records take 2, 7, 3 and 7 bytes on chromosome 2, the last of them for two rows, and a
+    /// row of hard calls takes 2.
+    #[test]
+    fn a_batch_counts_the_records_it_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("cohort");
+        write_fileset(&prefix);
+        let mut source = PgenCalls::open(&[prefix]).expect("open").hard_calls();
+        for (budget, expected) in [(12, &[1, 1, 1, 3][..]), (13, &[1, 2, 3]), (35, &[1, 2, 3]), (36, &[1, 5])] {
+            let mut lens = Vec::new();
+            let mut note = |batch: SiteBatch<'_>| {
+                lens.push(batch.len());
+                Ok(())
+            };
+            source.for_each_batch(None, budget, &mut note).expect("read");
+            assert_eq!(lens, expected, "{budget}");
         }
     }
 

@@ -316,9 +316,9 @@ fn people_with_different_calls_in_a_block_score_as_they_do_alone() {
     }
 }
 
-/// In a record that names no ALT, a reference call says nothing where the file gives no data for it: 0
-/// for the depth, the fewest reads or the genotype quality. A field that is not there decides nothing,
-/// and where an ALT is named the call counts as written.
+/// A reference call says nothing where the file gives no data for it: 0 for the depth or, in a record
+/// that names no ALT, for the fewest reads or the genotype quality. A field that is not there decides
+/// nothing.
 #[test]
 fn reference_calls_without_data_are_missing() {
     let dir = tempfile::tempdir().unwrap();
@@ -326,7 +326,7 @@ fn reference_calls_without_data_are_missing() {
         "1 100-199 A <NON_REF> GT:DP:GQ:MIN_DP:PL 0/0:0:0:0:0,0,0 0/0:30:81:27:0,81,1215 0/0:7:0:5:0,0,200",
         "1 200 C . GT:AD:DP:RGQ 0/0:0:0:0 0/0:9:9:27 0/0:7:7:0",
         "1 300 G <*> GT:DP ./.:5 0/0:4 0/0:.",
-        "1 400 T C,<NON_REF> GT:DP:GQ 0/0:0:0 0/0:12:30 0/0:0:0",
+        "1 400 T C,<NON_REF> GT:DP:GQ 0/0:0:0 0/0:12:30 0/0:5:0",
         "1 500 A <NON_REF> GT:GQ:MIN_DP 0/0:12:0 0/0:.:. 0/0:12:3",
         "1 600-650 A <NON_REF> GT 0/0 0/0 0/0",
         "X 5000000-5000100 C <NON_REF> GT:DP:GQ 0:0:0 0/0:9:30 0:9:0",
@@ -336,7 +336,7 @@ fn reference_calls_without_data_are_missing() {
                  X:5000000 C T 1000000; X:6000000 C T 10000000";
     for path in cohort_files(dir.path(), &text) {
         let scored = scores_of(&path, table).unwrap();
-        let expected = (vec![8], vec![5, 0, 3], vec![20_202_000.0, 22_222_222.0, 20_222_200.0]);
+        let expected = (vec![8], vec![6, 0, 3], vec![20_200_000.0, 22_222_222.0, 20_222_200.0]);
         assert_eq!(numbers(&scored), expected, "{path:?}");
     }
 }

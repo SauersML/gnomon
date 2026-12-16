@@ -103,28 +103,6 @@ impl VirtualPlink19 {
     }
 }
 
-/// A streaming virtual `.bim` over a `.pvar`, without touching the `.pgen`.
-///
-/// The transform is purely textual — split multiallelic ALTs, synthesise IDs,
-/// emit A1=ALT/A2=REF — so consumers that only need variant metadata (variant
-/// reconciliation, coverage QC) can avoid opening the genotype table at all.
-pub fn open_virtual_bim(pvar_path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
-    Ok(Box::new(StreamingVirtualBim::new(
-        open_text_source(pvar_path)?,
-        None,
-    )))
-}
-
-/// A virtual `.fam` over a `.psam`.
-///
-/// Sample counts are bounded by cohort size (hundreds of thousands), not
-/// variant count, so unlike the `.bim` this is materialized.
-pub fn open_virtual_fam(psam_path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
-    let mut psam = open_text_source(psam_path)?;
-    let info = PsamInfo::from_psam(&mut *psam)?;
-    Ok(Box::new(VirtualFam::from_rows(info.fam_rows)))
-}
-
 /// Open from filesystem paths. `.pvar` and `.psam` are opened with your existing
 /// `open_text_source`. The `.pgen` is opened as a local file here.
 /// If you need remote `.pgen` support, use `open_virtual_plink19_from_sources`
@@ -2020,6 +1998,12 @@ impl PgenHeader {
         self.rec_types
             .get(record as usize)
             .is_some_and(|kind| kind & 0b0110_0000 != 0)
+    }
+
+    /// How many bytes `record` takes, or `None` in a file whose records all take as many as their
+    /// hard calls.
+    pub(crate) fn record_len(&self, record: u32) -> Option<u32> {
+        self.rec_lens.get(record as usize).copied()
     }
 
     /// Whether any record stores dosages.
@@ -4266,7 +4250,7 @@ mod tests {
         let path = dir.path().join("cohort.pvar");
         let rows = |text: &str| {
             std::fs::write(&path, text).unwrap();
-            let mut bim = open_virtual_bim(&path).unwrap();
+            let mut bim = StreamingVirtualBim::new(open_text_source(&path).unwrap(), None);
             let mut rows = Vec::new();
             while let Some(row) = bim.next_line().unwrap() {
                 rows.push(str::from_utf8(row).unwrap().to_string());
