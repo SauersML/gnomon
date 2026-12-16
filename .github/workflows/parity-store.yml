@@ -1,0 +1,49 @@
+# Temporary: makes tests/parity.json.gz on the runner that will use it. Deleted once that file is in.
+name: Store parity results
+on:
+  push:
+    branches: [swarm/gnomon-bench]
+    paths: ['.github/workflows/parity-store.yml']
+permissions:
+  contents: read
+env:
+  RUSTFLAGS: '-C target-cpu=x86-64'
+  CARGO_BUILD_JOBS: 3
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+  OLD: 26da4ccdc175ed3bea725bac6f853bd155aa4392
+jobs:
+  store:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Store, and compare the old program with itself
+        run: python3 benches/parity.py --size small --new $OLD --save parity.json.gz --json small.json
+      - name: The same binary again
+        if: always()
+        run: python3 benches/parity.py --size small --new $OLD --stored parity.json.gz
+      - name: The BCF of the test data holds the genotypes of its VCF
+        if: always()
+        run: |
+          mkdir data && python3 benches/parity_data.py small data && cd data
+          P=$(ls ~/.cache/gnomon-parity/plink2-*[0-9a-f])
+          $P --bcf joined.bcf --update-sex sex.txt --make-pgen --out a > a.txt || tail a.txt
+          $P --vcf joined.vcf --update-sex sex.txt --make-pgen --out b > b.txt || tail b.txt
+          cmp a.pgen b.pgen
+          cmp <(grep -v '^##' a.pvar) <(grep -v '^##' b.pvar)
+      - name: A build for this machine's own CPU
+        if: always()
+        env:
+          RUSTFLAGS: '-C target-cpu=native'
+        run: python3 benches/parity.py --size small --new $OLD --stored parity.json.gz
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: parity
+          path: |
+            parity.json.gz
+            small.json

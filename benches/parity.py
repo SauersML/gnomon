@@ -241,12 +241,14 @@ def cache_dir():
 
 
 def build_key():
-    """The build uses this machine's own instructions, so a stored binary is for one CPU model and compiler."""
+    """A stored binary is for one CPU model, because of target-cpu=native, one compiler and one set of flags."""
     model = platform.processor() or platform.machine()
     if os.path.exists("/proc/cpuinfo"):
         with open("/proc/cpuinfo") as info:
             model = next((l.split(":", 1)[1].strip() for l in info if l.startswith("model name")), model)
-    return hashlib.sha256(model.encode() + subprocess.check_output(["rustc", "-V"], cwd=ROOT)).hexdigest()[:8]
+    flags = [k + v for k, v in sorted(os.environ.items()) if k == "RUSTFLAGS" or k.startswith("CARGO_PROFILE_")]
+    compiler = subprocess.check_output(["rustc", "-V"], cwd=ROOT, universal_newlines=True)
+    return hashlib.sha256("\n".join([model, compiler] + flags).encode()).hexdigest()[:8]
 
 
 def cargo_build(source, profile, target):
