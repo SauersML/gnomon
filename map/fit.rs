@@ -23,7 +23,7 @@ use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
 use faer::linalg::solvers::{Llt as FaerLlt, Solve as FaerSolve};
 use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
 use faer::prelude::ReborrowMut;
-use faer::{Accum, ColMut, Conj, Mat, MatMut, MatRef, Par, Side, unzip, zip};
+use faer::{Accum, ColMut, ColRef, Conj, Mat, MatMut, MatRef, Par, Side, unzip, zip};
 use rayon::prelude::*;
 use serde::de::Error as DeError;
 use serde::ser::SerializeStruct;
@@ -330,19 +330,12 @@ pub(crate) struct PrecomputedVariantStatistics {
 
 impl PrecomputedVariantStatistics {
     pub(crate) fn from_moments(n_samples: usize, moments: &[(f64, f64, usize)]) -> Self {
-        let mut frequencies = Vec::with_capacity(moments.len());
-        let mut scales = Vec::with_capacity(moments.len());
-        let mut standardized_sums_sq = Vec::with_capacity(moments.len());
-        for &(sum, sum_sq, calls) in moments {
-            let (frequency, scale, standardized_sum_sq) =
-                finalize_variant_moments(sum, sum_sq, calls);
-            frequencies.push(frequency);
-            scales.push(scale);
-            standardized_sums_sq.push(standardized_sum_sq);
-        }
+        let mut statistics = VariantStatistics::default();
+        statistics.push_moments(moments);
+        let (scaler, standardized_sums_sq) = statistics.into_parts();
         Self {
             n_samples,
-            scaler: HweScaler::new(frequencies, scales),
+            scaler,
             standardized_sums_sq,
         }
     }
@@ -1765,47 +1758,29 @@ impl HweScaler {
 }
 
 fn standardize_block_impl(block: MatMut<'_, f64>, freqs: &[f64], scales: &[f64], par: Par) {
-    let filled = freqs.len();
-
-    debug_assert_eq!(filled, block.ncols());
-    debug_assert_eq!(filled, scales.len());
-    let block = block.subcols_mut(0, filled);
-
-    let apply_standardization = |mut column: ColMut<'_, f64>, mean: f64, inv: f64| {
-        if inv == 0.0 {
-            column.fill(0.0);
-            return;
-        }
-
-        let contiguous = column
+    let standardize = |variant: usize, column: ColMut<'_, f64>| {
+        let mean = 2.0 * freqs[variant];
+        let inv = scales[variant].max(HWE_SCALE_FLOOR).recip();
+        let column = column
             .try_as_col_major_mut()
-            .expect("projection block column must be contiguous");
-        let values = contiguous.as_slice_mut();
-        standardize_column_simd(values, mean, inv);
+            .expect("a genotype block's columns are contiguous");
+        for value in column.as_slice_mut() {
+            *value = if value.is_finite() {
+                (*value - mean) * inv
+            } else {
+                0.0
+            };
+        }
     };
-
-    let use_parallel = filled >= 32 && par.degree() > 1;
-
-    if use_parallel {
+    let block = block.subcols_mut(0, freqs.len());
+    if freqs.len() >= 32 && par.degree() > 1 {
         block
             .par_col_iter_mut()
             .enumerate()
-            .for_each(|(idx, column)| {
-                let freq = freqs[idx];
-                let scale = scales[idx];
-                let mean = 2.0 * freq;
-                let denom = scale.max(HWE_SCALE_FLOOR);
-                let inv = if denom > 0.0 { denom.recip() } else { 0.0 };
-                apply_standardization(column, mean, inv);
-            });
+            .for_each(|(variant, column)| standardize(variant, column));
     } else {
-        for (idx, column) in block.col_iter_mut().enumerate() {
-            let freq = freqs[idx];
-            let scale = scales[idx];
-            let mean = 2.0 * freq;
-            let denom = scale.max(HWE_SCALE_FLOOR);
-            let inv = if denom > 0.0 { denom.recip() } else { 0.0 };
-            apply_standardization(column, mean, inv);
+        for (variant, column) in block.col_iter_mut().enumerate() {
+            standardize(variant, column);
         }
     }
 }
@@ -1832,15 +1807,12 @@ pub(crate) fn apply_ld_weights(
     }
 }
 
-struct VariantStatsCache {
+/// What the fit keeps of every variant's own distribution, in stream order.
+#[derive(Default)]
+struct VariantStatistics {
     frequencies: Vec<f64>,
     scales: Vec<f64>,
     standardized_sums_sq: Vec<f64>,
-    block_sums: Vec<f64>,
-    block_sums_sq: Vec<f64>,
-    block_calls: Vec<usize>,
-    finalized_len: Option<usize>,
-    write_pos: usize,
 }
 
 fn finalize_variant_moments(sum: f64, sum_sq: f64, calls: usize) -> (f64, f64, f64) {
@@ -1857,562 +1829,48 @@ fn finalize_variant_moments(sum: f64, sum_sq: f64, calls: usize) -> (f64, f64, f
     (allele_freq, scale, standardized_sum_sq)
 }
 
-impl VariantStatsCache {
-    fn new(block_capacity: usize, variant_capacity_hint: usize) -> Self {
-        let frequencies = Vec::with_capacity(variant_capacity_hint);
-        let scales = Vec::with_capacity(variant_capacity_hint);
-        let standardized_sums_sq = Vec::with_capacity(variant_capacity_hint);
-        Self {
-            frequencies,
-            scales,
-            standardized_sums_sq,
-            block_sums: vec![0.0; block_capacity],
-            block_sums_sq: vec![0.0; block_capacity],
-            block_calls: vec![0usize; block_capacity],
-            finalized_len: None,
-            write_pos: 0,
+/// `(sum, sum of squares, calls)` over the non-missing values of a column.
+fn finite_moments(column: ColRef<'_, f64>) -> (f64, f64, usize) {
+    let column = column
+        .try_as_col_major()
+        .expect("a genotype block's columns are contiguous");
+    let (mut sum, mut sum_sq, mut calls) = (0.0, 0.0, 0);
+    for value in column.as_slice() {
+        if value.is_finite() {
+            sum += value;
+            sum_sq += value * value;
+            calls += 1;
         }
     }
+    (sum, sum_sq, calls)
+}
 
-    fn is_finalized(&self) -> bool {
-        self.finalized_len.is_some()
-    }
-
-    fn ensure_statistics(&mut self, block: MatRef<'_, f64>, variant_range: Range<usize>, par: Par) {
-        if self.is_finalized() {
-            return;
-        }
-
-        assert!(variant_range.start == self.write_pos);
-
-        let filled = block.ncols();
-        {
-            let sums_slice = &mut self.block_sums[..filled];
-            let sums_sq_slice = &mut self.block_sums_sq[..filled];
-            let calls_slice = &mut self.block_calls[..filled];
-
-            let use_parallel = filled >= 32 && par.degree() > 1;
-
-            if use_parallel {
-                sums_slice
-                    .par_iter_mut()
-                    .zip(sums_sq_slice.par_iter_mut())
-                    .zip(calls_slice.par_iter_mut())
-                    .zip(block.par_col_iter())
-                    .for_each(|(((sum_slot, sum_sq_slot), calls_slot), column)| {
-                        let contiguous = column
-                            .try_as_col_major()
-                            .expect("variant block column must be contiguous");
-                        let (sum, sum_sq, calls) =
-                            sum_sum_sq_and_count_finite(contiguous.as_slice());
-                        *sum_slot = sum;
-                        *sum_sq_slot = sum_sq;
-                        *calls_slot = calls;
-                    });
-            } else {
-                sums_slice
-                    .iter_mut()
-                    .zip(sums_sq_slice.iter_mut())
-                    .zip(calls_slice.iter_mut())
-                    .zip(block.col_iter())
-                    .for_each(|(((sum_slot, sum_sq_slot), calls_slot), column)| {
-                        let contiguous = column
-                            .try_as_col_major()
-                            .expect("variant block column must be contiguous");
-                        let (sum, sum_sq, calls) =
-                            sum_sum_sq_and_count_finite(contiguous.as_slice());
-                        *sum_slot = sum;
-                        *sum_sq_slot = sum_sq;
-                        *calls_slot = calls;
-                    });
-            }
-        }
-
-        let end = variant_range.end;
-        self.ensure_capacity(end);
-
-        let freq_slice = &mut self.frequencies[variant_range.clone()];
-        let scale_slice = &mut self.scales[variant_range.clone()];
-        let standardized_sums_sq_slice = &mut self.standardized_sums_sq[variant_range.clone()];
-        let sums_slice = &self.block_sums[..filled];
-        let sums_sq_slice = &self.block_sums_sq[..filled];
-        let calls_slice = &self.block_calls[..filled];
-
-        for idx in 0..filled {
-            let sum = sums_slice[idx];
-            let sum_sq = sums_sq_slice[idx];
-            let calls = calls_slice[idx];
+impl VariantStatistics {
+    fn push_moments(&mut self, moments: &[(f64, f64, usize)]) {
+        for &(sum, sum_sq, calls) in moments {
             let (frequency, scale, standardized_sum_sq) =
                 finalize_variant_moments(sum, sum_sq, calls);
-            freq_slice[idx] = frequency;
-            scale_slice[idx] = scale;
-            standardized_sums_sq_slice[idx] = standardized_sum_sq;
+            self.frequencies.push(frequency);
+            self.scales.push(scale);
+            self.standardized_sums_sq.push(standardized_sum_sq);
         }
-
-        self.write_pos = end;
-
-        assert!(self.frequencies.len() >= end);
-        assert!(self.scales.len() >= end);
     }
 
-    fn finalize(&mut self) {
-        self.frequencies.truncate(self.write_pos);
-        self.scales.truncate(self.write_pos);
-        self.standardized_sums_sq.truncate(self.write_pos);
-        self.finalized_len = Some(self.write_pos);
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.finalized_len.unwrap_or(self.write_pos)
-    }
-
-    fn into_parts(self) -> Option<(HweScaler, Vec<f64>)> {
-        if self.finalized_len.is_some() {
-            Some((
-                HweScaler::new(self.frequencies, self.scales),
-                self.standardized_sums_sq,
-            ))
+    fn push_block(&mut self, block: MatRef<'_, f64>, par: Par) {
+        let moments: Vec<_> = if block.ncols() >= 32 && par.degree() > 1 {
+            block.par_col_iter().map(finite_moments).collect()
         } else {
-            None
-        }
-    }
-
-    fn ensure_capacity(&mut self, required: usize) {
-        if self.frequencies.len() >= required {
-            return;
-        }
-
-        let freq_capacity = self.frequencies.capacity();
-        if freq_capacity < required {
-            let block_capacity = self.block_sums.len();
-            let growth_from_capacity = freq_capacity + freq_capacity / 2;
-            let growth_from_block = self.write_pos.saturating_add(block_capacity);
-            let mut target = required
-                .max(growth_from_capacity)
-                .max(growth_from_block)
-                .max(1);
-
-            if target <= freq_capacity {
-                target = required;
-            }
-
-            let additional_capacity = target - freq_capacity;
-            self.frequencies.reserve_exact(additional_capacity);
-            self.scales.reserve_exact(additional_capacity);
-            self.standardized_sums_sq.reserve_exact(additional_capacity);
-        }
-
-        let additional = required - self.frequencies.len();
-        self.frequencies
-            .extend(std::iter::repeat_n(0.0, additional));
-        self.scales.extend(std::iter::repeat_n(0.0, additional));
-        self.standardized_sums_sq
-            .extend(std::iter::repeat_n(0.0, additional));
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-enum SimdLaneSelection {
-    Lanes4,
-    Lanes2,
-}
-
-#[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-const _: () = {
-    // Ensure the two-lane variant stays in use on targets that never select it at runtime.
-    let _ = SimdLaneSelection::Lanes2;
-};
-
-#[inline(always)]
-fn record_simd_lane_diagnostic(
-    stage: &'static str,
-    selection: SimdLaneSelection,
-) -> SimdLaneSelection {
-    log::debug!("SIMD lane selection stage {stage} -> {selection:?}");
-    selection
-}
-
-fn detected_simd_lane_selection() -> SimdLaneSelection {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        static DETECTED: OnceLock<SimdLaneSelection> = OnceLock::new();
-        return *DETECTED.get_or_init(|| {
-            let selection =
-                if cfg!(target_feature = "avx") && std::arch::is_x86_feature_detected!("avx") {
-                    SimdLaneSelection::Lanes4
-                } else {
-                    SimdLaneSelection::Lanes2
-                };
-            record_simd_lane_diagnostic("x86 runtime detection", selection)
-        });
-    }
-
-    #[cfg(all(
-        not(any(target_arch = "x86", target_arch = "x86_64")),
-        any(target_arch = "aarch64", target_arch = "wasm32")
-    ))]
-    {
-        record_simd_lane_diagnostic("default lanes4 architecture", SimdLaneSelection::Lanes4)
-    }
-
-    #[cfg(not(any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "wasm32"
-    )))]
-    {
-        return record_simd_lane_diagnostic("portable fallback", SimdLaneSelection::Lanes2);
-    }
-}
-
-#[inline(always)]
-fn standardize_column_simd(values: &mut [f64], mean: f64, inv: f64) {
-    match detected_simd_lane_selection() {
-        #[cfg(any(
-            target_feature = "avx",
-            target_arch = "aarch64",
-            target_arch = "wasm32"
-        ))]
-        SimdLaneSelection::Lanes4 => {
-            standardize_column_simd_lanes4(values, mean, inv);
-        }
-        _ => standardize_column_simd_impl_lanes2(values, mean, inv),
-    }
-}
-
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn standardize_column_simd_lanes4(values: &mut [f64], mean: f64, inv: f64) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    // SAFETY: The AVX-specific implementation is only compiled on x86 targets
-    // and this branch is taken after `detected_simd_lane_selection` confirmed
-    // that the CPU supports the required feature set.
-    unsafe {
-        standardize_column_simd_avx(values, mean, inv);
-    }
-
-    #[cfg(all(
-        not(any(target_arch = "x86", target_arch = "x86_64")),
-        any(target_arch = "aarch64", target_arch = "wasm32")
-    ))]
-    {
-        standardize_column_simd_impl_lanes4(values, mean, inv);
-    }
-}
-
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx")]
-/// # Safety
-/// The caller must ensure the current CPU supports AVX instructions. All call
-/// sites guard this by checking `std::arch::is_x86_feature_detected!("avx")` or
-/// by only invoking it in configurations where AVX is guaranteed to be present.
-unsafe fn standardize_column_simd_avx(values: &mut [f64], mean: f64, inv: f64) {
-    standardize_column_simd_impl_lanes4(values, mean, inv);
-}
-
-#[inline(always)]
-fn standardize_column_simd_impl_lanes2(values: &mut [f64], mean: f64, inv: f64) {
-    let (chunks, remainder) = values.as_chunks_mut::<2>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 2>::from_array(*chunk);
-        let lane_values = lane.to_array();
-        let mut result = [0.0; 2];
-        if lane_values[0].is_finite() {
-            result[0] = (lane_values[0] - mean) * inv;
-        }
-        if lane_values[1].is_finite() {
-            result[1] = (lane_values[1] - mean) * inv;
-        }
-        *chunk = result;
-    }
-
-    for value in remainder {
-        let raw = *value;
-        *value = if raw.is_finite() {
-            (raw - mean) * inv
-        } else {
-            0.0
+            block.col_iter().map(finite_moments).collect()
         };
-    }
-}
-
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn standardize_column_simd_impl_lanes4(values: &mut [f64], mean: f64, inv: f64) {
-    let (chunks, remainder) = values.as_chunks_mut::<4>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 4>::from_array(*chunk);
-        let lane_values = lane.to_array();
-        let mut result = [0.0; 4];
-        if lane_values[0].is_finite() {
-            result[0] = (lane_values[0] - mean) * inv;
-        }
-        if lane_values[1].is_finite() {
-            result[1] = (lane_values[1] - mean) * inv;
-        }
-        if lane_values[2].is_finite() {
-            result[2] = (lane_values[2] - mean) * inv;
-        }
-        if lane_values[3].is_finite() {
-            result[3] = (lane_values[3] - mean) * inv;
-        }
-        *chunk = result;
+        self.push_moments(&moments);
     }
 
-    for value in remainder {
-        let raw = *value;
-        *value = if raw.is_finite() {
-            (raw - mean) * inv
-        } else {
-            0.0
-        };
+    fn into_parts(self) -> (HweScaler, Vec<f64>) {
+        (
+            HweScaler::new(self.frequencies, self.scales),
+            self.standardized_sums_sq,
+        )
     }
-}
-
-#[cfg(test)]
-#[inline(always)]
-fn standardize_column_simd_full(values: &mut [f64], mean: f64, inv: f64) {
-    match detected_simd_lane_selection() {
-        #[cfg(any(
-            target_feature = "avx",
-            target_arch = "aarch64",
-            target_arch = "wasm32"
-        ))]
-        SimdLaneSelection::Lanes4 => {
-            standardize_column_simd_full_lanes4(values, mean, inv);
-        }
-        _ => standardize_column_simd_full_impl_lanes2(values, mean, inv),
-    }
-}
-
-#[cfg(test)]
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn standardize_column_simd_full_lanes4(values: &mut [f64], mean: f64, inv: f64) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    // SAFETY: The AVX path is only taken on x86 targets when the runtime lane
-    // selection confirmed AVX support.
-    unsafe {
-        standardize_column_simd_full_avx(values, mean, inv);
-    }
-
-    #[cfg(all(
-        not(any(target_arch = "x86", target_arch = "x86_64")),
-        any(target_arch = "aarch64", target_arch = "wasm32")
-    ))]
-    {
-        standardize_column_simd_full_impl_lanes4(values, mean, inv);
-    }
-}
-
-#[cfg(test)]
-#[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "avx"
-))]
-#[target_feature(enable = "avx")]
-/// # Safety
-/// Callers must guarantee AVX availability; runtime dispatch ensures that the
-/// function is only invoked when the CPU advertises the capability.
-unsafe fn standardize_column_simd_full_avx(values: &mut [f64], mean: f64, inv: f64) {
-    standardize_column_simd_full_impl_lanes4(values, mean, inv);
-}
-
-#[cfg(test)]
-#[inline(always)]
-fn standardize_column_simd_full_impl_lanes2(values: &mut [f64], mean: f64, inv: f64) {
-    let mean_simd = Simd::<f64, 2>::splat(mean);
-    let inv_simd = Simd::<f64, 2>::splat(inv);
-
-    let (chunks, remainder) = values.as_chunks_mut::<2>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 2>::from_array(*chunk);
-        let standardized = (lane - mean_simd) * inv_simd;
-        *chunk = standardized.to_array();
-    }
-
-    for value in remainder {
-        *value = (*value - mean) * inv;
-    }
-}
-
-#[cfg(test)]
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn standardize_column_simd_full_impl_lanes4(values: &mut [f64], mean: f64, inv: f64) {
-    let mean_simd = Simd::<f64, 4>::splat(mean);
-    let inv_simd = Simd::<f64, 4>::splat(inv);
-
-    let (chunks, remainder) = values.as_chunks_mut::<4>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 4>::from_array(*chunk);
-        let standardized = (lane - mean_simd) * inv_simd;
-        *chunk = standardized.to_array();
-    }
-
-    for value in remainder {
-        *value = (*value - mean) * inv;
-    }
-}
-
-#[inline(always)]
-fn sum_sum_sq_and_count_finite(values: &[f64]) -> (f64, f64, usize) {
-    match detected_simd_lane_selection() {
-        #[cfg(any(
-            target_feature = "avx",
-            target_arch = "aarch64",
-            target_arch = "wasm32"
-        ))]
-        SimdLaneSelection::Lanes4 => {
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-            // SAFETY: Runtime detection guaranteed AVX is present before
-            // dispatching to the specialized implementation.
-            unsafe {
-                return sum_sum_sq_and_count_finite_avx(values);
-            }
-
-            #[cfg(all(
-                not(any(target_arch = "x86", target_arch = "x86_64")),
-                any(target_arch = "aarch64", target_arch = "wasm32")
-            ))]
-            {
-                log::debug!(
-                    "Using generic four-lane moment implementation for non-x86 architecture"
-                );
-                sum_sum_sq_and_count_finite_impl_lanes4(values)
-            }
-
-            #[cfg(not(any(
-                target_arch = "x86",
-                target_arch = "x86_64",
-                target_arch = "aarch64",
-                target_arch = "wasm32"
-            )))]
-            {
-                log::warn!(
-                    "Falling back to two-lane moment implementation despite four-lane selection"
-                );
-                return sum_sum_sq_and_count_finite_impl_lanes2(values);
-            }
-        }
-        _ => sum_sum_sq_and_count_finite_impl_lanes2(values),
-    }
-}
-
-#[inline(always)]
-fn sum_sum_sq_and_count_finite_impl_lanes2(values: &[f64]) -> (f64, f64, usize) {
-    let mut sum = 0.0;
-    let mut sum_sq = 0.0;
-    let mut count = 0usize;
-
-    let (chunks, remainder) = values.as_chunks::<2>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 2>::from_array(*chunk);
-        let lane_values = lane.to_array();
-        if lane_values[0].is_finite() {
-            sum += lane_values[0];
-            sum_sq = lane_values[0].mul_add(lane_values[0], sum_sq);
-            count += 1;
-        }
-        if lane_values[1].is_finite() {
-            sum += lane_values[1];
-            sum_sq = lane_values[1].mul_add(lane_values[1], sum_sq);
-            count += 1;
-        }
-    }
-
-    for &value in remainder {
-        if value.is_finite() {
-            sum += value;
-            sum_sq = value.mul_add(value, sum_sq);
-            count += 1;
-        }
-    }
-
-    (sum, sum_sq, count)
-}
-
-#[cfg(any(
-    target_feature = "avx",
-    target_arch = "aarch64",
-    target_arch = "wasm32"
-))]
-#[inline(always)]
-fn sum_sum_sq_and_count_finite_impl_lanes4(values: &[f64]) -> (f64, f64, usize) {
-    let mut sum = 0.0;
-    let mut sum_sq = 0.0;
-    let mut count = 0usize;
-
-    let (chunks, remainder) = values.as_chunks::<4>();
-    for chunk in chunks {
-        let lane = Simd::<f64, 4>::from_array(*chunk);
-        let lane_values = lane.to_array();
-        if lane_values[0].is_finite() {
-            sum += lane_values[0];
-            sum_sq = lane_values[0].mul_add(lane_values[0], sum_sq);
-            count += 1;
-        }
-        if lane_values[1].is_finite() {
-            sum += lane_values[1];
-            sum_sq = lane_values[1].mul_add(lane_values[1], sum_sq);
-            count += 1;
-        }
-        if lane_values[2].is_finite() {
-            sum += lane_values[2];
-            sum_sq = lane_values[2].mul_add(lane_values[2], sum_sq);
-            count += 1;
-        }
-        if lane_values[3].is_finite() {
-            sum += lane_values[3];
-            sum_sq = lane_values[3].mul_add(lane_values[3], sum_sq);
-            count += 1;
-        }
-    }
-
-    for &value in remainder {
-        if value.is_finite() {
-            sum += value;
-            sum_sq = value.mul_add(value, sum_sq);
-            count += 1;
-        }
-    }
-
-    (sum, sum_sq, count)
-}
-
-#[cfg(all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "avx"
-))]
-#[target_feature(enable = "avx")]
-/// # Safety
-/// Callers must ensure AVX is supported by the running CPU. Runtime feature
-/// checks protect all invocations of this function.
-unsafe fn sum_sum_sq_and_count_finite_avx(values: &[f64]) -> (f64, f64, usize) {
-    sum_sum_sq_and_count_finite_impl_lanes4(values)
 }
 
 #[derive(Clone, Debug)]
@@ -2711,15 +2169,9 @@ impl HwePcaModel {
         );
         let source = &mut cached_source;
 
-        // Compute LD weights first if requested (applies to both paths).
-        //
-        // That pass streams every variant through a `VariantStatsCache`, so it
-        // ends holding exactly the scaler and observed-variant count the fit
-        // needs next — same source, same block width, same variant order, same
-        // `ensure_statistics` arithmetic, and the source cache it warmed serves
-        // both. Recomputing them costs a second full traversal of the genome to
-        // arrive at a bit-identical answer, which at 500k variants is not a
-        // micro-optimization but a whole redundant read of the dataset.
+        // The LD pass comes first and takes every variant's statistics on the
+        // way: the scaler and the variant count the fit needs next, which would
+        // cost another traversal to compute again to the same bits.
         let (ld_weights_arc, ld_weights, ld_pass_stats) = if let Some(ld_cfg) = ld_config {
             let (ld_scaler, ld_standardized_sums_sq, ld_observed_variants, ld_weights_computed) =
                 compute_stats_and_ld_weights(
@@ -2858,13 +2310,7 @@ impl HwePcaModel {
                             Arc::clone(progress),
                             FitProgressStage::AlleleStatistics,
                         );
-                        compute_variant_statistics(
-                            source,
-                            block_capacity,
-                            par,
-                            stats_progress,
-                            n_variants_hint,
-                        )?
+                        compute_variant_statistics(source, block_capacity, par, stats_progress)?
                     }
                 };
 
@@ -4205,157 +3651,116 @@ where
     }
 }
 
+const NO_VARIANTS: &str = "VariantBlockSource yielded no variants";
+const MORE_THAN_HINTED: &str = "VariantBlockSource returned more variants than reported hint";
+
+/// Reads `source` from its start and hands every decoded block to `consume` with
+/// the position of its first variant. Returns the number of variants, which is
+/// never 0. Progress is told in bytes where the source can, else in variants.
+fn for_each_block<S, P>(
+    source: &mut S,
+    block_capacity: usize,
+    progress: &StageProgressHandle<P>,
+    mut consume: impl FnMut(usize, MatMut<'_, f64>) -> Result<(), HwePcaError>,
+) -> Result<usize, HwePcaError>
+where
+    S: VariantBlockSource,
+    S::Error: Error + Send + Sync + 'static,
+    P: FitProgressObserver + Send + Sync,
+{
+    let failed = |err: S::Error| HwePcaError::Source(Box::new(err));
+    let (n_samples, hint) = (source.n_samples(), source.n_variants());
+    let mut storage = vec![0.0f64; n_samples * block_capacity];
+    let mut processed = 0usize;
+    source.reset().map_err(failed)?;
+    loop {
+        let filled = source
+            .next_block_into(block_capacity, &mut storage)
+            .map_err(failed)?;
+        if filled == 0 {
+            break;
+        }
+        let block = MatMut::from_column_major_slice_mut(
+            &mut storage[..n_samples * filled],
+            n_samples,
+            filled,
+        );
+        consume(processed, block)?;
+        processed += filled;
+        if let Some((read, total)) = source.progress_bytes() {
+            progress.advance_bytes(read, total);
+        } else if let Some((done, total)) = source.progress_variants() {
+            if let Some(total) = total {
+                progress.set_total(total);
+            } else if hint > 0 {
+                progress.estimate(hint);
+            }
+            progress.advance(done);
+        } else {
+            progress.advance(processed);
+        }
+    }
+    if let Some((_, Some(total))) = source.progress_variants() {
+        progress.set_total(total);
+    } else if source.progress_bytes().is_none() {
+        progress.set_total(processed);
+    }
+    progress.finish();
+    if processed == 0 {
+        return Err(HwePcaError::InvalidInput(NO_VARIANTS));
+    }
+    Ok(processed)
+}
+
 fn compute_variant_statistics<S, P>(
     source: &mut S,
     block_capacity: usize,
     par: Par,
     progress: StageProgressHandle<P>,
-    n_variants_hint: usize,
 ) -> Result<(HweScaler, Vec<f64>, usize), HwePcaError>
 where
     S: VariantBlockSource,
     S::Error: Error + Send + Sync + 'static,
     P: FitProgressObserver + Send + Sync,
 {
+    const BATCH: usize = 1_024;
     let n_samples = source.n_samples();
-
+    let mut statistics = VariantStatistics::default();
     source
         .reset()
         .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-    if let Some(packed) = source.hard_call_packed() {
+    let n_variants = if let Some(packed) = source.hard_call_packed() {
         let n_variants = packed.n_variants();
-        if n_variants == 0 {
-            progress.finish();
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource yielded no variants",
-            ));
-        }
-
-        let compute = |variant: usize| packed.moments(variant, n_samples);
-        let moments: Option<Vec<_>> = if n_variants >= 32 && par.degree() > 1 {
-            const BATCH: usize = 1_024;
-            let batches = n_variants.div_ceil(BATCH);
-            let chunks: Option<Vec<Vec<_>>> = (0..batches)
-                .into_par_iter()
-                .map(|batch| {
-                    let start = batch * BATCH;
-                    let end = (start + BATCH).min(n_variants);
-                    let values: Option<Vec<_>> = (start..end).map(compute).collect();
-                    if values.is_some() {
-                        progress.increment(end - start);
-                    }
-                    values
-                })
-                .collect();
-            chunks.map(|chunks| chunks.into_iter().flatten().collect())
-        } else {
-            let mut values = Vec::with_capacity(n_variants);
-            for variant in 0..n_variants {
-                let Some(moment) = compute(variant) else {
-                    return Err(HwePcaError::InvalidInput(
-                        "packed hard-call source contains an invalid variant selection",
-                    ));
-                };
-                values.push(moment);
-                if (variant + 1) % 1_024 == 0 || variant + 1 == n_variants {
-                    progress.advance(variant + 1);
-                }
-            }
-            Some(values)
-        };
-        let moments = moments.ok_or(HwePcaError::InvalidInput(
+        let batches: Option<Vec<Vec<_>>> = (0..n_variants.div_ceil(BATCH))
+            .into_par_iter()
+            .map(|batch| {
+                let variants = batch * BATCH..((batch + 1) * BATCH).min(n_variants);
+                progress.increment(variants.len());
+                variants
+                    .map(|variant| packed.moments(variant, n_samples))
+                    .collect()
+            })
+            .collect();
+        let batches = batches.ok_or(HwePcaError::InvalidInput(
             "packed hard-call source contains an invalid variant selection",
         ))?;
-
-        let mut frequencies = Vec::with_capacity(n_variants);
-        let mut scales = Vec::with_capacity(n_variants);
-        let mut standardized_sums_sq = Vec::with_capacity(n_variants);
-        for (sum, sum_sq, calls) in moments {
-            let (frequency, scale, standardized_sum_sq) =
-                finalize_variant_moments(sum, sum_sq, calls);
-            frequencies.push(frequency);
-            scales.push(scale);
-            standardized_sums_sq.push(standardized_sum_sq);
+        for moments in &batches {
+            statistics.push_moments(moments);
         }
-
         progress.set_total(n_variants);
         progress.finish();
-        return Ok((
-            HweScaler::new(frequencies, scales),
-            standardized_sums_sq,
-            n_variants,
-        ));
-    }
-
-    let mut stats = VariantStatsCache::new(block_capacity, n_variants_hint);
-    let mut block_storage = vec![0.0f64; n_samples * block_capacity];
-
-    let mut processed = 0usize;
-    let mut used_source_progress = false;
-
-    loop {
-        let filled = source
-            .next_block_into(block_capacity, &mut block_storage[..])
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-        if filled == 0 {
-            break;
+        if n_variants == 0 {
+            return Err(HwePcaError::InvalidInput(NO_VARIANTS));
         }
-
-        let end = processed
-            .checked_add(filled)
-            .ok_or(HwePcaError::InvalidInput(
-                "variant count overflow during statistics computation",
-            ))?;
-
-        let block = MatMut::from_column_major_slice_mut(
-            &mut block_storage[..n_samples * filled],
-            n_samples,
-            filled,
-        );
-
-        let variant_range = processed..end;
-        stats.ensure_statistics(block.as_ref(), variant_range.clone(), par);
-
-        processed = end;
-
-        if let Some((bytes_read, total_bytes)) = source.progress_bytes() {
-            used_source_progress = true;
-            progress.advance_bytes(bytes_read, total_bytes);
-        } else if let Some((work_done, total_work)) = source.progress_variants() {
-            used_source_progress = true;
-            if let Some(total) = total_work {
-                progress.set_total(total);
-            } else if n_variants_hint > 0 {
-                progress.estimate(n_variants_hint);
-            }
-            progress.advance(work_done);
-        } else {
-            progress.advance(processed);
-        }
-    }
-
-    if processed == 0 {
-        progress.finish();
-        return Err(HwePcaError::InvalidInput(
-            "VariantBlockSource yielded no variants",
-        ));
-    }
-
-    if let Some((_, Some(total))) = source.progress_variants() {
-        progress.set_total(total);
-    } else if !used_source_progress {
-        progress.set_total(processed);
-    }
-
-    stats.finalize();
-    let (scaler, standardized_sums_sq) = stats
-        .into_parts()
-        .expect("finalized statistics must produce a scaler");
-    progress.finish();
-
-    Ok((scaler, standardized_sums_sq, processed))
+        n_variants
+    } else {
+        for_each_block(source, block_capacity, &progress, |_, block| {
+            statistics.push_block(block.as_ref(), par);
+            Ok(())
+        })?
+    };
+    let (scaler, standardized_sums_sq) = statistics.into_parts();
+    Ok((scaler, standardized_sums_sq, n_variants))
 }
 
 fn build_sample_scores(n_samples: usize, decomposition: &Eigenpairs) -> (Vec<f64>, Mat<f64>) {
@@ -4378,12 +3783,8 @@ fn build_sample_scores(n_samples: usize, decomposition: &Eigenpairs) -> (Vec<f64
     (singular_values, sample_scores)
 }
 
-/// Computes both variant statistics and the covariance matrix in a single pass.
-/// This is a mathematically exact optimization that eliminates the need for separate passes.
-///
-/// Note: LD weights require a sliding window buffer for proper computation across blocks.
-/// The simple LD weight application here assumes weights are pre-computed or that blocks
-/// are large enough to contain the full LD window.
+/// The variant statistics and the lower triangle of the sample covariance
+/// `X·Xᵀ/(n−1)`, from one read of the source.
 fn compute_stats_and_covariance_blockwise<S, P>(
     source: &mut S,
     block_capacity: usize,
@@ -4398,130 +3799,43 @@ where
     P: FitProgressObserver + Send + Sync,
 {
     let n_samples = source.n_samples();
-
-    // Initialize statistics accumulator
-    let mut stats = VariantStatsCache::new(block_capacity, n_variants_hint);
-
-    // Initialize covariance matrix accumulator
+    let mut statistics = VariantStatistics::default();
     let mut covariance = Mat::<f64>::zeros(n_samples, n_samples);
-
-    // Block storage - reused for each block
-    let mut block_storage = vec![0.0f64; n_samples * block_capacity];
-
-    // Start progress tracking for combined pass
     progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
     let stats_progress =
         StageProgressHandle::new(Arc::clone(progress), FitProgressStage::AlleleStatistics);
-
-    source
-        .reset()
-        .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-    let mut processed = 0usize;
-    let mut used_source_progress = false;
-
-    // Single pass over all variants
-    loop {
-        let filled = source
-            .next_block_into(block_capacity, &mut block_storage[..])
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-        if filled == 0 {
-            break;
-        }
-
-        if n_variants_hint > 0 && processed + filled > n_variants_hint {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource returned more variants than reported hint",
-            ));
-        }
-
-        let mut block = MatMut::from_column_major_slice_mut(
-            &mut block_storage[..n_samples * filled],
-            n_samples,
-            filled,
-        );
-
-        let variant_range = processed..processed + filled;
-
-        // Step 1: Compute statistics for this block (handles NaN counting)
-        stats.ensure_statistics(block.as_ref(), variant_range.clone(), par);
-
-        // Step 2: Standardize block in-place using computed statistics
-        // This transforms raw genotypes (0,1,2,NaN) to standardized values
-        // The standardize_block_impl already handles NaN via SIMD masks (zeroing non-finite values)
-        let freqs = &stats.frequencies[variant_range.clone()];
-        let scales = &stats.scales[variant_range.clone()];
-        standardize_block_impl(block.rb_mut(), freqs, scales, par);
-
-        // Step 3: Apply LD weights if available (pre-computed weights used directly)
-        if let Some(weights) = &ld_weights {
-            apply_ld_weights(block.rb_mut(), variant_range.clone(), weights);
-        }
-
-        add_gram_lower(covariance.as_mut(), block.as_ref());
-
-        processed += filled;
-
-        // Update progress
-        if let Some((bytes_read, total_bytes)) = source.progress_bytes() {
-            used_source_progress = true;
-            stats_progress.advance_bytes(bytes_read, total_bytes);
-        } else if let Some((work_done, total_work)) = source.progress_variants() {
-            used_source_progress = true;
-            if let Some(total) = total_work {
-                stats_progress.set_total(total);
-            } else if n_variants_hint > 0 {
-                stats_progress.estimate(n_variants_hint);
+    let processed = for_each_block(
+        source,
+        block_capacity,
+        &stats_progress,
+        |start, mut block| {
+            let variants = start..start + block.ncols();
+            if n_variants_hint > 0 && variants.end > n_variants_hint {
+                return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
             }
-            stats_progress.advance(work_done);
-        } else {
-            stats_progress.advance(processed);
-        }
-    }
-
-    if processed == 0 {
-        stats_progress.finish();
-        return Err(HwePcaError::InvalidInput(
-            "VariantBlockSource yielded no variants",
-        ));
-    }
-
-    // Finalize progress
-    if let Some((_, Some(total))) = source.progress_variants() {
-        stats_progress.set_total(total);
-    } else if !used_source_progress {
-        stats_progress.set_total(processed);
-    }
-    stats_progress.finish();
-
-    // Finalize statistics
-    stats.finalize();
-    let (scaler, standardized_sums_sq) = stats
-        .into_parts()
-        .expect("finalized statistics must produce a scaler");
-
-    // Convert the accumulated Gram matrix (X·Xᵀ) into the sample covariance
-    // (X·Xᵀ / (n−1)). Without this, downstream eigenvalues would be inflated by
-    // a factor of (n−1) and disagree with the matrix-free and dense-operator
-    // paths, which scale via `operator.scale`.
-    let covariance_scale = if n_samples > 1 {
-        1.0 / ((n_samples - 1) as f64)
-    } else {
-        1.0
-    };
-    if covariance_scale != 1.0 {
-        for col in 0..n_samples {
-            for row in 0..n_samples {
-                covariance[(row, col)] *= covariance_scale;
+            statistics.push_block(block.as_ref(), par);
+            standardize_block_impl(
+                block.rb_mut(),
+                &statistics.frequencies[variants.clone()],
+                &statistics.scales[variants.clone()],
+                par,
+            );
+            if let Some(weights) = &ld_weights {
+                apply_ld_weights(block.rb_mut(), variants, weights);
             }
+            add_gram_lower(covariance.as_mut(), block.as_ref());
+            Ok(())
+        },
+    )?;
+    let scale = 1.0 / (n_samples as f64 - 1.0);
+    for col in 0..n_samples {
+        for row in col..n_samples {
+            covariance[(row, col)] *= scale;
         }
     }
-
-    // Mark Gram matrix stage as complete (it was done during the combined pass)
     progress.on_stage_start(FitProgressStage::GramMatrix, 0);
     progress.on_stage_finish(FitProgressStage::GramMatrix);
-
+    let (scaler, standardized_sums_sq) = statistics.into_parts();
     Ok((scaler, standardized_sums_sq, processed, covariance))
 }
 
@@ -4539,8 +3853,7 @@ where
     P: FitProgressObserver + Send + Sync + 'static,
 {
     let n_samples = source.n_samples();
-    let mut stats = VariantStatsCache::new(block_capacity, n_variants_hint);
-    let mut block_storage = vec![0.0f64; n_samples * block_capacity];
+    let mut statistics = VariantStatistics::default();
 
     progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
     let stats_progress =
@@ -4561,15 +3874,13 @@ where
     // again was most of the pass at biobank cohort sizes. The integers are the
     // same either way, so both routes finalize to the same bits. Row-subset
     // views keep the decoding path.
-    if let Some(packed) = source
+    let processed = if let Some(packed) = source
         .hard_call_packed()
         .filter(|packed| packed.sample_selection().is_none())
     {
         let processed = packed.n_variants();
         if n_variants_hint > 0 && processed > n_variants_hint {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource returned more variants than reported hint",
-            ));
+            return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
         }
         if processed != config.range_count() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
@@ -4577,13 +3888,10 @@ where
         if processed == 0 {
             stats_progress.finish();
             ld_progress.finish();
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource yielded no variants",
-            ));
+            return Err(HwePcaError::InvalidInput(NO_VARIANTS));
         }
 
         let parallel = par.degree() > 1;
-        let mut moments = Vec::with_capacity(processed);
         let mut chunk_start = 0usize;
         while chunk_start < processed {
             let chunk_end = (chunk_start + LD_PUSH_CHUNK).min(processed);
@@ -4608,121 +3916,42 @@ where
                     .map(encode)
                     .collect::<Result<_, _>>()?
             };
-            moments.extend(chunk_moments);
+            statistics.push_moments(&chunk_moments);
             stream.push_encoded(entries, &ld_progress, parallel)?;
             stats_progress.advance(chunk_end);
             chunk_start = chunk_end;
         }
 
-        let weights = stream.finish()?;
-        let PrecomputedVariantStatistics {
-            scaler,
-            standardized_sums_sq,
-            ..
-        } = PrecomputedVariantStatistics::from_moments(n_samples, &moments);
         stats_progress.set_total(processed);
         stats_progress.finish();
-        ld_progress.set_total(processed);
-        ld_progress.finish();
-
-        let weights = LdWeights {
-            weights,
-            window: config.window_capacity().max(1),
-            bp_window: config.bp_window(),
-            ridge: config.ridge,
-        };
-        return Ok((scaler, standardized_sums_sq, processed, weights));
-    }
-
-    let mut processed = 0usize;
-    let mut used_source_progress = false;
-
-    loop {
-        let filled = source
-            .next_block_into(block_capacity, &mut block_storage[..])
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-        if filled == 0 {
-            break;
-        }
-
-        if n_variants_hint > 0 && processed + filled > n_variants_hint {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource returned more variants than reported hint",
-            ));
-        }
-
-        let expected = config.range_count();
-        if processed + filled > expected {
-            return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-        }
-
-        let block = MatRef::from_column_major_slice(
-            &block_storage[..n_samples * filled],
-            n_samples,
-            filled,
-        );
-
-        let variant_range = processed..processed + filled;
-        stats.ensure_statistics(block, variant_range.clone(), par);
-
-        let freqs = &stats.frequencies[variant_range.clone()];
-        stream.push_block(block, freqs, &ld_progress, par)?;
-
-        processed += filled;
-
-        if let Some((bytes_read, total_bytes)) = source.progress_bytes() {
-            used_source_progress = true;
-            stats_progress.advance_bytes(bytes_read, total_bytes);
-        } else if let Some((work_done, total_work)) = source.progress_variants() {
-            used_source_progress = true;
-            if let Some(total) = total_work {
-                stats_progress.set_total(total);
-            } else if n_variants_hint > 0 {
-                stats_progress.estimate(n_variants_hint);
+        processed
+    } else {
+        for_each_block(source, block_capacity, &stats_progress, |start, block| {
+            let variants = start..start + block.ncols();
+            if n_variants_hint > 0 && variants.end > n_variants_hint {
+                return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
             }
-            stats_progress.advance(work_done);
-        } else {
-            stats_progress.advance(processed);
-        }
-    }
-
+            if variants.end > config.range_count() {
+                return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
+            }
+            statistics.push_block(block.as_ref(), par);
+            let frequencies = &statistics.frequencies[variants];
+            stream.push_block(block.as_ref(), frequencies, &ld_progress, par)
+        })?
+    };
     if processed != config.range_count() {
         return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
     }
 
-    if processed == 0 {
-        stats_progress.finish();
-        ld_progress.finish();
-        return Err(HwePcaError::InvalidInput(
-            "VariantBlockSource yielded no variants",
-        ));
-    }
-
-    let weights = stream.finish()?;
-
-    if let Some((_, Some(total))) = source.progress_variants() {
-        stats_progress.set_total(total);
-    } else if !used_source_progress {
-        stats_progress.set_total(processed);
-    }
-
-    stats.finalize();
-    let (scaler, standardized_sums_sq) = stats
-        .into_parts()
-        .expect("finalized statistics must produce a scaler");
-    stats_progress.finish();
-
-    ld_progress.set_total(processed);
-    ld_progress.finish();
-
     let weights = LdWeights {
-        weights,
+        weights: stream.finish()?,
         window: config.window_capacity().max(1),
         bp_window: config.bp_window(),
         ridge: config.ridge,
     };
-
+    ld_progress.set_total(processed);
+    ld_progress.finish();
+    let (scaler, standardized_sums_sq) = statistics.into_parts();
     Ok((scaler, standardized_sums_sq, processed, weights))
 }
 
@@ -6871,14 +6100,9 @@ mod tests {
             Arc::new(NoopFitProgress),
             FitProgressStage::AlleleStatistics,
         );
-        let (scaler, _, observed_variants) = compute_variant_statistics(
-            &mut source,
-            n_variants,
-            Par::Seq,
-            stats_progress,
-            n_variants,
-        )
-        .expect("variant statistics");
+        let (scaler, _, observed_variants) =
+            compute_variant_statistics(&mut source, n_variants, Par::Seq, stats_progress)
+                .expect("variant statistics");
         assert_eq!(observed_variants, n_variants);
 
         let config = LdResolvedConfig {
@@ -7008,9 +6232,8 @@ mod tests {
             Arc::new(NoopFitProgress),
             FitProgressStage::AlleleStatistics,
         );
-        let (scaler, _, observed) =
-            compute_variant_statistics(&mut source, 8, Par::Seq, progress, N_VARIANTS)
-                .expect("the first traversal succeeds");
+        let (scaler, _, observed) = compute_variant_statistics(&mut source, 8, Par::Seq, progress)
+            .expect("the first traversal succeeds");
         let operator = covariance_operator(&mut source, 8, observed, scaler);
         let error = compute_covariance_eigenpairs(&operator, Par::Seq, 3, None)
             .err()
@@ -7660,23 +6883,6 @@ mod tests {
     }
 
     #[test]
-    fn fast_path_matches_masked_when_no_missingness() {
-        let mut masked = (0..128)
-            .map(|i| f64::from(i % 7) * 0.25)
-            .collect::<Vec<_>>();
-        let mut fast = masked.clone();
-        let mean = 0.75;
-        let inv = 0.5;
-
-        standardize_column_simd(masked.as_mut_slice(), mean, inv);
-        standardize_column_simd_full(fast.as_mut_slice(), mean, inv);
-
-        for (lhs, rhs) in masked.iter().zip(fast.iter()) {
-            assert!((lhs - rhs).abs() < 1e-15);
-        }
-    }
-
-    #[test]
     fn negative_eigenvalues_do_not_produce_nan_scores() {
         let n_samples = 3;
         let eigenpairs = Eigenpairs {
@@ -7702,50 +6908,35 @@ mod tests {
         }
     }
 
+    /// Statistics do not depend on how the stream was cut into blocks or on
+    /// whether a block's columns were taken by several threads.
     #[test]
-    fn variant_stats_cache_grows_lazily() {
-        let block_capacity = 8;
-        let hint = 1 << 15;
-        let mut cache = VariantStatsCache::new(block_capacity, hint);
-        let par = Par::rayon(rayon::current_num_threads());
-        let n_samples = 4;
-
-        assert_eq!(cache.frequencies.len(), 0);
-        assert_eq!(cache.scales.len(), 0);
-
-        let first_block = Mat::from_fn(n_samples, 3, |row, col| (row + col) as f64);
-        cache.ensure_statistics(first_block.as_ref(), 0..3, par);
-        assert_eq!(cache.frequencies.len(), 3);
-        assert_eq!(cache.scales.len(), 3);
-        assert_eq!(cache.len(), 3);
-
-        let second_block = Mat::from_fn(n_samples, 2, |row, col| (row + col + 1) as f64);
-        cache.ensure_statistics(second_block.as_ref(), 3..5, par);
-        assert_eq!(cache.frequencies.len(), 5);
-        assert_eq!(cache.scales.len(), 5);
-        assert_eq!(cache.len(), 5);
-
-        cache.finalize();
-        assert_eq!(cache.len(), 5);
-        assert_eq!(cache.frequencies.len(), 5);
-        assert_eq!(cache.scales.len(), 5);
-    }
-
-    #[test]
-    fn variant_stats_cache_handles_zero_hint() {
-        let block_capacity = 4;
-        let mut cache = VariantStatsCache::new(block_capacity, 0);
-        let par = Par::rayon(rayon::current_num_threads());
-        let n_samples = 3;
-        let block = Mat::from_fn(n_samples, 2, |row, col| (row * 2 + col) as f64);
-
-        cache.ensure_statistics(block.as_ref(), 0..2, par);
-        assert_eq!(cache.frequencies.len(), 2);
-        assert_eq!(cache.scales.len(), 2);
-
-        cache.ensure_statistics(block.as_ref(), 2..4, par);
-        assert_eq!(cache.frequencies.len(), 4);
-        assert_eq!(cache.scales.len(), 4);
+    fn variant_statistics_do_not_depend_on_the_blocks() {
+        const N_SAMPLES: usize = 5;
+        const N_VARIANTS: usize = 70;
+        let data: Vec<f64> = (0..N_SAMPLES * N_VARIANTS)
+            .map(|index| match index * 7 % 13 {
+                12 => f64::NAN,
+                value => value as f64 / 6.0,
+            })
+            .collect();
+        let parts = |block: usize, par: Par| {
+            let mut statistics = VariantStatistics::default();
+            for columns in data.chunks(block * N_SAMPLES) {
+                let width = columns.len() / N_SAMPLES;
+                statistics.push_block(
+                    MatRef::from_column_major_slice(columns, N_SAMPLES, width),
+                    par,
+                );
+            }
+            let (scaler, sums_sq) = statistics.into_parts();
+            (scaler.frequencies, scaler.scales, sums_sq)
+        };
+        let whole = parts(N_VARIANTS, Par::Seq);
+        assert_eq!(whole.0.len(), N_VARIANTS);
+        for block in [1, 3, 40] {
+            assert_eq!(parts(block, Par::rayon(4)), whole);
+        }
     }
 
     #[test]
@@ -7782,11 +6973,10 @@ mod tests {
             f64::NAN,
             f64::NAN,
         ];
-        let mut cache = VariantStatsCache::new(n_variants, n_variants);
+        let mut statistics = VariantStatistics::default();
         let block = MatRef::from_column_major_slice(&data, n_samples, n_variants);
-        cache.ensure_statistics(block, 0..n_variants, Par::Seq);
-        cache.finalize();
-        let (scaler, standardized_sums_sq) = cache.into_parts().expect("finalized statistics");
+        statistics.push_block(block, Par::Seq);
+        let (scaler, standardized_sums_sq) = statistics.into_parts();
 
         let mut standardized =
             MatMut::from_column_major_slice_mut(&mut data, n_samples, n_variants);
@@ -8136,14 +7326,9 @@ mod tests {
             Arc::new(NoopFitProgress),
             FitProgressStage::AlleleStatistics,
         );
-        let (scaler, _, observed) = compute_variant_statistics(
-            &mut stats_source,
-            N_VARIANTS,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
+        let (scaler, _, observed) =
+            compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
+                .expect("variant statistics");
 
         let mut general_source =
             DenseBlockSource::new(&oriented, N_SAMPLES, N_VARIANTS).expect("general source");
@@ -8208,14 +7393,9 @@ mod tests {
             Arc::new(NoopFitProgress),
             FitProgressStage::AlleleStatistics,
         );
-        let (scaler, _, observed) = compute_variant_statistics(
-            &mut stats_source,
-            N_VARIANTS,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
+        let (scaler, _, observed) =
+            compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
+                .expect("variant statistics");
 
         let mut general_source =
             DenseBlockSource::new(&selected, n_samples, N_VARIANTS).expect("general source");
@@ -8310,14 +7490,9 @@ mod tests {
             Arc::new(NoopFitProgress),
             FitProgressStage::AlleleStatistics,
         );
-        let (scaler, _, observed_variants) = compute_variant_statistics(
-            &mut stats_source,
-            BLOCK_CAPACITY,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
+        let (scaler, _, observed_variants) =
+            compute_variant_statistics(&mut stats_source, BLOCK_CAPACITY, Par::Seq, stats_progress)
+                .expect("variant statistics");
         assert_eq!(observed_variants, N_VARIANTS);
 
         // General path: a source with no packed view at all, so the operator
@@ -8425,14 +7600,9 @@ mod tests {
                 Arc::new(NoopFitProgress),
                 FitProgressStage::AlleleStatistics,
             );
-            let (scaler, _, observed) = compute_variant_statistics(
-                &mut stats_source,
-                N_VARIANTS,
-                Par::Seq,
-                stats_progress,
-                N_VARIANTS,
-            )
-            .expect("variant statistics");
+            let (scaler, _, observed) =
+                compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
+                    .expect("variant statistics");
 
             let rhs = Mat::<f64>::from_fn(n_samples, WIDTH, |row, col| {
                 (((row * 31 + col * 17) % 29) as f64 - 14.0) / 7.0
@@ -8539,14 +7709,9 @@ mod tests {
             Arc::new(NoopFitProgress),
             FitProgressStage::AlleleStatistics,
         );
-        let (scaler, _, observed) = compute_variant_statistics(
-            &mut stats_source,
-            N_VARIANTS,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
+        let (scaler, _, observed) =
+            compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
+                .expect("variant statistics");
 
         let mut general_source =
             DenseBlockSource::new(&genotypes, N_SAMPLES, N_VARIANTS).expect("general source");
@@ -8660,14 +7825,9 @@ mod tests {
                 Arc::new(NoopFitProgress),
                 FitProgressStage::AlleleStatistics,
             );
-            let (scaler, _, observed) = compute_variant_statistics(
-                &mut stats_source,
-                N_VARIANTS,
-                Par::Seq,
-                stats_progress,
-                N_VARIANTS,
-            )
-            .expect("variant statistics");
+            let (scaler, _, observed) =
+                compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
+                    .expect("variant statistics");
 
             // Xᵀ, from the tile path's factor image of the identity.
             let mut general_source =
@@ -8802,14 +7962,9 @@ mod tests {
             Arc::new(NoopFitProgress),
             FitProgressStage::AlleleStatistics,
         );
-        let (scaler, _, observed) = compute_variant_statistics(
-            &mut stats_source,
-            N_VARIANTS,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
+        let (scaler, _, observed) =
+            compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
+                .expect("variant statistics");
 
         let mut general_source =
             DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("general source");
@@ -8992,14 +8147,9 @@ mod tests {
             Arc::new(NoopFitProgress),
             FitProgressStage::AlleleStatistics,
         );
-        let (scaler, _, observed_variants) = compute_variant_statistics(
-            &mut stats_source,
-            CHUNK,
-            Par::Seq,
-            stats_progress,
-            N_VARIANTS,
-        )
-        .expect("variant statistics");
+        let (scaler, _, observed_variants) =
+            compute_variant_statistics(&mut stats_source, CHUNK, Par::Seq, stats_progress)
+                .expect("variant statistics");
         assert_eq!(observed_variants, N_VARIANTS);
 
         let rhs = Mat::<f64>::from_fn(N_SAMPLES, 12, |row, col| {
