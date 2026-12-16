@@ -198,6 +198,11 @@ def cases():
         if geno != "vcfs":  # score reads one VCF, not a folder of them
             add("all/%s" % geno, "small", projected(geno)[:1] + [("all", {"geno": geno, "score": "clean.tsv"}, "")],
                 like=projected(geno), truth={"scores": "clean.expected", "sex": "sex.txt"})
+    for geno, told in [("unread.vcf", "has no data for them"), ("phred.vcf", "GP is not read")]:  # the calls of joined.vcf, written in other ways
+        add("score/" + geno, "small", score(geno, "clean.tsv"), truth="clean.expected", says=[told])
+        add("terms/" + geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"})
+        for what, steps in [("fit", lambda geno: [fit(geno, listed)]), ("project", projected)]:
+            add("%s/%s" % (what, geno), "small", steps(geno), like=steps("joined.vcf"))
     add("fit/split.bed/one-thread", "small", [fit("split.bed")], like=[fit("split.bed")], threads=1)
     # A screen must give what the people and sites give that pass it by counting.
     for name, flags, same in [

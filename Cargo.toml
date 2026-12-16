@@ -73,7 +73,7 @@ serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
 sysinfo = "0.30.12"
 
 # Built-in model download and caching
-ureq = "2.10"
+ureq = { version = "2.10", features = ["proxy-from-env"] }
 sha2 = "0.10"
 hex = "0.4"
 zstd = "0.13"
