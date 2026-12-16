@@ -257,8 +257,8 @@ fn a_mans_x_scores_alike_whether_or_not_the_allele_he_lacks_is_named() {
     let weights = "X:5000000\tA\tG\t1\nX:5000100\tT\tC\t10\nX:5000200\tA\tG\t100\n";
     assert_every_format_scores(&rows, 1, weights, &expected(3, &[("202.0", 0)]));
     // A VCF counts a haploid call as the one copy it writes, named ALT or not.
-    let dir = tempdir().unwrap();
     for unseen in [Unseen::Named, Unseen::Unnamed] {
+        let dir = tempdir().unwrap();
         write_vcf(dir.path(), &rows, ["0", "?", "1"], unseen);
         assert_eq!(score(dir.path(), "P.vcf", weights), expected(3, &[("101.0", 0)]));
     }
