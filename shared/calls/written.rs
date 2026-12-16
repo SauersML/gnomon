@@ -132,9 +132,10 @@ pub(crate) fn bcf_bytes(text: &str) -> Vec<u8> {
                 if name != "GT" {
                     return value.split(',').map(|value| value.parse().map_or(Slot::Missing, Slot::Value)).collect();
                 }
-                // An allele is stored as twice its number plus two, and one more after a `|`.
-                let mut phased = 0.0;
-                let alleles = value.split_inclusive(['/', '|']).map(|allele| {
+                // An allele is stored as twice its number plus two, and one more after a `|`, which may
+                // stand ahead of the first as well.
+                let mut phased = if value.starts_with('|') { 1.0 } else { 0.0 };
+                let alleles = value.trim_start_matches(['/', '|']).split_inclusive(['/', '|']).map(|allele| {
                     let number = allele.trim_end_matches(['/', '|']).parse::<f64>();
                     let stored = number.map_or(0.0, |number| 2.0 * number + 2.0) + phased;
                     phased = if allele.ends_with('|') { 1.0 } else { 0.0 };

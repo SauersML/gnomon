@@ -811,7 +811,7 @@ impl Columns for VcfColumns<'_> {
         let mut found = Vec::new();
         for_each_column(self.columns, people, |person, column| {
             let value = |field: usize| column.split(|&byte| byte == b':').nth(field).unwrap_or(b".");
-            let reference = value(gt).split(|byte| matches!(byte, b'/' | b'|')).all(|allele| allele == b"0");
+            let reference = alleles(value(gt)).split(|byte| matches!(byte, b'/' | b'|')).all(|allele| allele == b"0");
             let zero = |&field: &usize| {
                 let value = value(field);
                 value.starts_with(b"0") && text(value).is_ok_and(|value| value.parse::<f64>() == Ok(0.0))
@@ -1183,12 +1183,16 @@ impl Genotype {
 /// Why a GT that names an allele past the record's last is refused, as PLINK 2 refuses it.
 const UNLISTED: &str = "names an allele that the record does not list";
 
+/// The alleles of the GT `field`: a phase may stand ahead of the first as well.
+fn alleles(field: &[u8]) -> &[u8] {
+    field.strip_prefix(b"/").or(field.strip_prefix(b"|")).unwrap_or(field)
+}
+
 /// The GT `field` as far as ALT number `alt` goes, in a record whose last allele is number `most`, or
 /// what is wrong with it.
 fn call(field: &[u8], alt: usize, most: usize) -> Result<Genotype, &'static str> {
     let mut call = Genotype::default();
-    // A phase may stand ahead of the first allele as well.
-    let alleles = field.strip_prefix(b"/").or(field.strip_prefix(b"|")).unwrap_or(field);
+    let alleles = alleles(field);
     if alleles.is_empty() {
         return Ok(call);
     }
@@ -2183,6 +2187,7 @@ mod tests {
                 vec![[Some(500_000_000), Some(500_000_000), none, zero, two]],
                 Some(vec![[zero, zero, none, zero, two]]),
             ),
+            ("1\t400\t.\tA\tG\t.\t.\t.\tGT:DP\t/0/0:0\t|0|0:0\t/0/0:4\t|0|1:0\t|1|1:0", vec![[none, none, zero, one, two]], None),
             ("X\t3000000\t.\tA\tG\t.\t.\t.\tDP:GT\t0:0\t4:0\t0:1\t0:0/0\t3:0/1", vec![[none, zero, two, none, one]], None),
         ];
         let text: String = records.iter().map(|(line, ..)| format!("{line}\n")).collect();
