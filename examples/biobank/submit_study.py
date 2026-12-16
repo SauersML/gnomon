@@ -140,7 +140,7 @@ def submit(wb, args):
     if hashlib.sha256(scorer.read_bytes()).hexdigest() != (portable / "archive.sha256").read_text().split()[0]:
         raise ValueError("portable scorer archive checksum mismatch")
     scorer_sha = (portable / "scorer.sha256").read_text().split()[0]
-    scorer_uri = wb.stage_as(scorer, f"{wb.bucket}/artifacts/aou-training/gnomon-score-{scorer_sha}.tar.gz",
+    scorer_uri = wb.stage_as(scorer, f"{wb.bucket}/artifacts/aou-training/gnomon-{scorer_sha}.tar.gz",
                              reuse=True)
     weights = []
     for pgs in uncached:

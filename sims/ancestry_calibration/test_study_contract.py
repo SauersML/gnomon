@@ -1,4 +1,4 @@
-"""Failure and API contracts; run on MSI, without a scientific benchmark."""
+"""Failure and API contracts; run on the cluster, without a scientific benchmark."""
 import contextlib
 import io
 import json

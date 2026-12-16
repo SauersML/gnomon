@@ -194,45 +194,27 @@ jobs:
           "${build_cmd[@]}"
           echo "::endgroup::"
 
-          package_one() {
-            local source_binary_name="$1"
-            local asset_prefix="$2"
-            local source_name="$source_binary_name"
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              source_name="${source_name}.exe"
-            fi
+          exe=""
+          [ "$RUNNER_OS" != "Windows" ] || exe=.exe
+          source_path="target/$(artifact_target_dir)/release/gnomon${exe}"
+          if [ ! -f "$source_path" ] && [ "$RUST_TARGET" != "$TARGET" ]; then
+            source_path="target/${TARGET}/release/gnomon${exe}"
+          fi
+          if [ ! -f "$source_path" ]; then
+            echo "::error::Built binary not found"
+            exit 1
+          fi
+          verify_glibc_floor "$source_path"
 
-            local asset_base="${asset_prefix}-${ASSET_SUFFIX}"
-            local source_path="target/$(artifact_target_dir)/release/${source_name}"
-            if [ ! -f "$source_path" ] && [ "$RUST_TARGET" != "$TARGET" ]; then
-              source_path="target/${TARGET}/release/${source_name}"
-            fi
-            if [ ! -f "$source_path" ]; then
-              echo "::error::Built binary not found for ${source_binary_name}"
-              return 1
-            fi
-
-            verify_glibc_floor "$source_path"
-
-            if [ "$RUNNER_OS" = "Windows" ]; then
-              local packaged_binary="dist/${asset_base}.exe"
-              cp "$source_path" "$packaged_binary"
-              powershell -NoLogo -NoProfile -Command \
-                "Compress-Archive -Path '${packaged_binary}' -DestinationPath 'dist/${asset_base}.zip' -Force"
-              rm -f "$packaged_binary"
-            else
-              local packaged_binary="dist/${asset_base}"
-              cp "$source_path" "$packaged_binary"
-              tar -czf "dist/${asset_base}.tar.gz" -C dist "${asset_base}"
-              rm -f "$packaged_binary"
-            fi
-          }
-
-          package_one gnomon gnomon
-          package_one gnomon gnomon-map
-          package_one gnomon gnomon-score
-          package_one gnomon gnomon-terms
-          package_one gnomon gnomon-calibrate
+          asset="gnomon-${ASSET_SUFFIX}"
+          mkdir -p staging
+          cp "$source_path" "staging/${asset}${exe}"
+          if [ -n "$exe" ]; then
+            powershell -NoLogo -NoProfile -Command \
+              "Compress-Archive -Path 'staging/${asset}.exe' -DestinationPath 'dist/${asset}.zip' -Force"
+          else
+            tar -czf "dist/${asset}.tar.gz" -C staging "$asset"
+          fi
       - name: Upload Artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -261,9 +243,19 @@ jobs:
       - name: Display structure of downloaded files
         run: ls -R artifacts
 
-      - name: Generate release tag
+      # The release action makes a missing tag at the newest commit of main, which by now can be
+      # a later one than the commit that was built.
+      - name: Tag the built commit
         id: tag
-        run: echo "release_tag=main-${{ github.sha }}" >> $GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="main-$GITHUB_SHA"
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          refs="repos/$GITHUB_REPOSITORY/git"
+          gh api "$refs/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" --silent || true
+          [ "$(gh api "$refs/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA" ] ||
+            echo "::warning::$tag does not name the commit it was built from"
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

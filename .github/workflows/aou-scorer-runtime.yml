@@ -46,9 +46,7 @@ jobs:
       - name: Build the portable scorer
         run: |
           set -euo pipefail
-          # Do not compile mapping or model fitting into a binary that only
-          # performs genotype scoring.
-          # Source regressions run on MSI; changing the CPU target additionally
+          # Source regressions run on the cluster; changing the CPU target additionally
           # requires public-fixture parity before staging this artifact in AoU.
           cat > rustc-iteration.sh <<'SH'
           #!/bin/sh
@@ -57,7 +55,7 @@ jobs:
           chmod +x rustc-iteration.sh
           export RUSTC_WORKSPACE_WRAPPER="$PWD/rustc-iteration.sh"
           timeout --kill-after=10s 30m cargo +nightly-2026-09-10 build --locked --offline --release \
-            --bin gnomon-score
+            --bin gnomon
       - name: Preserve completed compilation after success or interruption
         if: always()
         uses: actions/cache/save@v4
@@ -70,13 +68,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir runtime
-          cp target/release/gnomon-score runtime/gnomon-score
+          cp target/release/gnomon runtime/gnomon
           docker pull python:3.12-slim-trixie
           docker image inspect python:3.12-slim-trixie --format '{{index .RepoDigests 0}}' > runtime-image.txt
           docker run --rm -v "$PWD/runtime:/runtime:ro" "$(cat runtime-image.txt)" \
-            /runtime/gnomon-score --help
-          sha256sum runtime/gnomon-score > scorer.sha256
-          tar -czf scorer.tar.gz -C runtime gnomon-score
+            /runtime/gnomon score --help
+          sha256sum runtime/gnomon > scorer.sha256
+          tar -czf scorer.tar.gz -C runtime gnomon
           sha256sum scorer.tar.gz > archive.sha256
       - name: Prove remote-range parity on the public fixture
         run: |
@@ -109,7 +107,7 @@ jobs:
           score() {
             directory=$1 genotype=$2
             shift 2
-            (cd "parity/$directory" && "$@" timeout --kill-after=5s 120s ../../runtime/gnomon-score \
+            (cd "parity/$directory" && "$@" timeout --kill-after=5s 120s ../../runtime/gnomon score \
               ../weights.tsv "$genotype" --keep ../keep.txt --emit-components 2> scorer.log \
               || { cat scorer.log; exit 1; })
           }

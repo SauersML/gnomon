@@ -23,8 +23,8 @@ use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSe
 use crate::pipeline_error::PipelineError;
 use crate::score::site::{DATA_FIELDS, UNSEEN, trimmed, unseen_allele};
 use crate::shared::files::{
-    BedSource, ReadMetrics, TextSource, VariantCompression, VariantFormat, VariantSource,
-    list_variant_paths, open_bed_source, open_text_source, open_variant_source,
+    BedSource, PGEN_NEEDS_BUILD, ReadMetrics, TextSource, VariantCompression, VariantFormat,
+    VariantSource, list_variant_paths, open_bed_source, open_text_source, open_variant_source,
 };
 use memmap2::{MmapMut, MmapOptions};
 use noodles_bcf::Record as BcfRecord;
@@ -232,10 +232,7 @@ impl GenotypeDataset {
         let path = resolved.as_deref().unwrap_or(path);
         if is_pgen_path(path) {
             let genome_build = genome_build.ok_or_else(|| {
-                PlinkIoError::Pipeline(PipelineError::Io(
-                    "PLINK 2 PGEN input requires an explicit genome build (--build 37 or --build 38)"
-                        .to_string(),
-                ))
+                PlinkIoError::Pipeline(PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))
             })?;
             let (dataset, rows) = PgenDataset::open_reading(path, genome_build, pvar_rows)?;
             return Ok((Self::Pgen(dataset), rows));
@@ -1048,22 +1045,9 @@ pub fn save_projection_output_manifest(
     Ok(())
 }
 
+/// Opens the projection matrix at `output_path` for writing. Its companion
+/// `.metadata.json` goes beside it.
 pub fn create_projection_matrix_sink(
-    dataset: &GenotypeDataset,
-    filename: &str,
-    rows: usize,
-    cols: usize,
-    kind: &'static str,
-) -> Result<ProjectionMatrixSink, DatasetOutputError> {
-    create_projection_matrix_sink_at(dataset, &dataset.output_path(filename), rows, cols, kind)
-}
-
-/// Same as [`create_projection_matrix_sink`], but writes the matrix (and its
-/// companion `.metadata.json`) at a caller-supplied absolute path instead of
-/// deriving the output location from the dataset's own
-/// [`GenotypeDataset::output_path`]. Used by `run_project_with_output`, which
-/// `gnomon all --out PREFIX` calls to write the scores under its prefix.
-pub fn create_projection_matrix_sink_at(
     dataset: &GenotypeDataset,
     output_path: &Path,
     rows: usize,
@@ -1836,15 +1820,6 @@ pub fn save_fit_summary_at(
 
     writer.flush()?;
     Ok(summary_path.to_path_buf())
-}
-
-/// Appends a fit-artifact suffix to a user-selected output prefix without
-/// interpreting dots in the prefix as a file extension.
-pub fn fit_artifact_path(prefix: &Path, suffix: &str) -> PathBuf {
-    let mut path = OsString::from(prefix.as_os_str());
-    path.push(".");
-    path.push(suffix);
-    PathBuf::from(path)
 }
 
 fn prepare_output_path(path: &Path) -> Result<(), io::Error> {
@@ -7326,14 +7301,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn fit_artifacts_append_to_the_full_user_prefix() {
-        assert_eq!(
-            fit_artifact_path(Path::new("results/pop.eur"), "hwe_scores.bin"),
-            PathBuf::from("results/pop.eur.hwe_scores.bin")
-        );
-    }
-
     fn fake_bcf_header() -> Vec<u8> {
         let header_text =
             b"##fileformat=VCFv4.3\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\n\0";
@@ -7466,8 +7433,8 @@ mod tests {
         }
     }
 
-    /// Serves `object` to HTTP range requests, one thread per connection, and
-    /// records every requested inclusive byte range.
+    /// Serves `object` over HTTP, one thread per connection, and records every
+    /// requested inclusive byte range, the whole object's too.
     fn serve_object_ranges(object: Vec<u8>) -> (String, Arc<std::sync::Mutex<Vec<(u64, u64)>>>) {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7517,7 +7484,11 @@ mod tests {
                                 response.extend_from_slice(&object[start as usize..=end as usize]);
                                 response
                             }
-                            None => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                            None => {
+                                log.lock().unwrap().push((0, len as u64 - 1));
+                                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                                [head.as_bytes(), &object[..]].concat()
+                            }
                         };
                         if writer.write_all(&response).is_err() {
                             return;
@@ -7987,34 +7958,8 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
-    #[test]
-    fn variant_source_skips_headers_when_concatenating_directory() {
-        let dir = tempdir().unwrap();
-        let files = [
-            ("chr2.bcf", vec![0x20]),
-            ("chr10.bcf", vec![0x10]),
-            ("chr1.bcf", vec![0x01]),
-        ];
-
-        for (name, payload) in &files {
-            let path = dir.path().join(name);
-            write_fake_bcf(&path, payload).unwrap();
-        }
-
-        let mut expected = fake_bcf_header();
-        expected.extend_from_slice(&[0x01]);
-        expected.extend_from_slice(&[0x20]);
-        expected.extend_from_slice(&[0x10]);
-
-        let source = open_variant_source(dir.path()).unwrap();
-        let bytes = read_all(source);
-
-        assert_eq!(bytes, expected);
-    }
-
     /// A folder with a part that is cut between two blocks is refused by that part's name,
-    /// wherever it stands: by the source, and by the dataset that a fit, a projection and the
-    /// sex check open.
+    /// wherever it stands, by the dataset that a fit, a projection and the sex check open.
     #[test]
     fn a_folder_with_a_part_cut_between_two_blocks_is_refused() {
         use crate::map::io::VcfLikeDataset;
@@ -8034,7 +7979,6 @@ mod tests {
             std::fs::write(&path, &whole).unwrap();
             parts.push((path, whole));
         }
-        open_variant_source(dir.path()).unwrap();
         VcfLikeDataset::open(dir.path()).unwrap();
         for ((path, whole), name) in parts.iter().zip(names) {
             let last = whole.len() - crate::files::BGZF_EOF_BLOCK.len();
@@ -8042,12 +7986,40 @@ mod tests {
             for cut in [last, last + 1, last + 17] {
                 std::fs::write(path, &whole[..cut]).unwrap();
                 let expected = format!("{name}' is truncated");
-                let source = open_variant_source(dir.path()).err().unwrap().to_string();
-                assert!(source.contains(&expected), "{cut}: {source}");
                 let dataset = VcfLikeDataset::open(dir.path()).err().unwrap().to_string();
                 assert!(dataset.contains(&expected), "{cut}: {dataset}");
             }
             std::fs::write(path, whole).unwrap();
+        }
+    }
+
+    /// Of a remote file only the reading tells that it was cut: the block that meets its end is an
+    /// error, not a shorter one.
+    #[test]
+    fn a_remote_file_cut_between_two_blocks_is_an_error() {
+        use crate::map::fit::VariantBlockSource;
+        use crate::map::io::VcfLikeDataset;
+
+        let header = "##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+        let mut whole = Vec::new();
+        let mut writer = noodles_bgzf::io::Writer::new(&mut whole);
+        for text in [header, "1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n", "1\t200\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\n"] {
+            writer.write_all(text.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
+        drop(writer);
+        let read = |object: &[u8]| {
+            let (url, _requests) = serve_object_ranges(object.to_vec());
+            let dataset = VcfLikeDataset::open(url.replace("remote.bed", "cohort.vcf.gz")).unwrap();
+            let mut source = dataset.block_source().unwrap();
+            source.next_block_into(3, &mut [0.0; 3])
+        };
+        assert_eq!(read(&whole).unwrap(), 2);
+        let last = whole.len() - crate::files::BGZF_EOF_BLOCK.len();
+        for cut in [last, last + 1, last + 17] {
+            let error = read(&whole[..cut]).unwrap_err().to_string();
+            assert!(error.contains("cohort.vcf.gz' is truncated"), "{cut}: {error}");
         }
     }
 
@@ -8707,9 +8679,9 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
             output_hint: OutputHint::LocalDirectory(dir.path().to_path_buf()),
         });
 
+        let output = dataset.output_path("projection_scores.bin");
         let mut sink =
-            create_projection_matrix_sink(&dataset, "projection_scores.bin", 2, 3, "scores")
-                .expect("create sink");
+            create_projection_matrix_sink(&dataset, &output, 2, 3, "scores").expect("create sink");
         {
             let mut matrix = sink.as_mat_mut().expect("matrix view");
             matrix[(0, 0)] = 1.25;

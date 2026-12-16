@@ -35,22 +35,6 @@ path = "cli/main.rs"
 name = "convert_genome"
 path = "cli/convert_genome.rs"
 
-[[bin]]
-name = "gnomon-score"
-path = "cli/main.rs"
-
-[[bin]]
-name = "gnomon-map"
-path = "cli/main.rs"
-
-[[bin]]
-name = "gnomon-terms"
-path = "cli/main.rs"
-
-[[bin]]
-name = "gnomon-calibrate"
-path = "cli/main.rs"
-
 [dependencies]
 gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "5a2cbcaebba1a1c8dd0bb7ce849db04cbc604c3b" }
 ahash = "0.8.12"
@@ -59,12 +43,10 @@ memmap2 = "0.9.8"
 rayon = "1.11.0"
 crossbeam-queue = "0.3.12"
 tokio = { version = "1.47.1", features = ["rt-multi-thread"] }
-num_cpus = "1.17.0"
 rand = "0.10.0"
 ryu = "1.0.20"
 crossbeam-channel = "0.5.15"
 natord = "1.0.9"
-bumpalo = { version = "3.19.0", features = ["collections"] }
 
 indicatif = "0.18"
 google-cloud-storage = "1.1.0"
@@ -75,8 +57,6 @@ parquet = { version = "59.3.0", default-features = false }
 ndarray = { version = "0.17.1", features = ["serde", "rayon"] }
 serde = { version = "1.0.228", features = ["derive"] }
 thiserror = "2.0.17"
-toml = "0.9.7"
-wolfe_bfgs = "0.2.2"
 log = "0.4.28"
 faer = "0.23.2"
 spindle = "0.2.6"
@@ -92,8 +72,6 @@ rustls = { version = "0.23.36", features = ["ring"] }
 # the fitted model's values.
 serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
 sysinfo = "0.30.12"
-ratatui = "0.30"
-crossterm = "0.28.1"
 
 # Built-in model download and caching
 ureq = "2.10"
@@ -105,8 +83,7 @@ dirs = "6.0"
 blake3 = "1.8.4"
 fs4 = "0.13.1"
 
-infer_sex = "0.1.0"
-convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "9b9de0337cea177d7d4c6aad48443c2fd19928a3" }
+convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "c0b34ed34a354030270fb9f2bf745caf3f235e06" }
 
 [profile.release]
 opt-level = 3
@@ -131,22 +108,19 @@ strip = false
 unused_variables = "deny"
 dead_code = "deny"
 unused_imports = "deny"
+unused_must_use = "deny"
+unused_mut = "deny"
+unused_assignments = "deny"
+unreachable_code = "deny"
 
 [dev-dependencies]
 # Only to build a dominated-plateau refusal in calibrate's error-mapping test; same rev as gam.
 gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "5a2cbcaebba1a1c8dd0bb7ce849db04cbc604c3b" }
 criterion = { version = "0.5", features = ["html_reports"] }
 rand = "0.10.0"
-rand_distr = "0.6.0"
 tempfile = "3.21"
 reqwest = { version = "0.12.8", default-features = false, features = ["blocking", "rustls-tls"] }
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
-logtest = "2"
-serial_test = "3.2.0"
-
-[build-dependencies]
-walkdir = "2.5.0"
-grep = "0.3.2"
 
 [[bench]]
 name = "path_benchmark"
