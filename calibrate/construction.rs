@@ -30,7 +30,7 @@ pub(crate) const EVENT_COLUMN: &str = "event_target";
 /// default kernel, unless `power` names one.
 fn duchon_smooth(columns: &[String], centers: usize, power: Option<f64>) -> String {
     let power = power.map_or_else(String::new, |power| format!(", power={power}"));
-    format!("s({}, type=duchon, centers={centers}{power})", columns.join(", "))
+    format!("s({}, bs=duchon, centers={centers}{power})", columns.join(", "))
 }
 
 /// The Gaussian model's smooth of the score. Its center count is explicit
@@ -152,9 +152,9 @@ mod tests {
         let pcs = PcSmoothConfig::for_pcs(3);
         assert_eq!(
             context_formula(&pcs),
-            "sex + s(PC1, PC2, PC3, type=duchon, centers=5)"
+            "sex + s(PC1, PC2, PC3, bs=duchon, centers=5)"
         );
-        assert_eq!(slope_formula(&pcs), "1 + s(PC1, PC2, PC3, type=duchon, centers=5)");
+        assert_eq!(slope_formula(&pcs), "1 + s(PC1, PC2, PC3, bs=duchon, centers=5)");
         let sixteen = PcSmoothConfig::for_pcs(16);
         assert_eq!((sixteen.context_centers, sixteen.slope_centers), (24, 20));
         assert_eq!(context_formula(&PcSmoothConfig::for_pcs(0)), "sex");
@@ -163,9 +163,9 @@ mod tests {
         powered.validate().expect("power 1 is admissible at 3 PCs");
         assert_eq!(
             slope_formula(&powered),
-            "1 + s(PC1, PC2, PC3, type=duchon, centers=5, power=1)"
+            "1 + s(PC1, PC2, PC3, bs=duchon, centers=5, power=1)"
         );
-        assert_eq!(score_smooth(&SmoothConfig { num_centers: 10 }), "s(score, type=duchon, centers=10)");
+        assert_eq!(score_smooth(&SmoothConfig { num_centers: 10 }), "s(score, bs=duchon, centers=10)");
         assert!(!context_formula(&pcs).contains(SCORE_COLUMN));
     }
 
