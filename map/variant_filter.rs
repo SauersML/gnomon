@@ -47,16 +47,23 @@ fn normalize_allele(allele: &str) -> String {
 }
 
 fn normalize_chromosome(chromosome: &str) -> String {
-    let normalized = chromosome.trim();
-    let normalized = if normalized
-        .get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("chr"))
-    {
-        &normalized[3..]
-    } else {
-        normalized
-    };
-    normalized.to_ascii_uppercase()
+    without_chr(chromosome).to_ascii_uppercase()
+}
+
+pub(crate) fn without_chr(chromosome: &str) -> &str {
+    let name = chromosome.trim();
+    match name.get(..3) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &name[3..],
+        _ => name,
+    }
+}
+
+/// Whether `chromosome` is one of 1 to 22, with or without `chr`. X, Y, MT, the
+/// pseudoautosomal codes, unplaced variants and other contigs are not.
+pub(crate) fn is_autosome(chromosome: &str) -> bool {
+    without_chr(chromosome)
+        .parse::<u8>()
+        .is_ok_and(|number| (1..=22).contains(&number))
 }
 
 #[derive(Debug)]
@@ -173,6 +180,13 @@ impl VariantFilter {
         Self { unique }
     }
 
+    /// Drops the variants outside the autosomes and returns how many those were.
+    pub(crate) fn retain_autosomes(&mut self) -> usize {
+        let requested = self.unique.len();
+        self.unique.retain(|key| is_autosome(&key.chromosome));
+        requested - self.unique.len()
+    }
+
     pub fn match_status(&self, key: &VariantKey) -> Option<MatchKind> {
         self.match_key(key).map(|(kind, _)| kind)
     }
@@ -240,6 +254,22 @@ mod tests {
     use super::*;
     use std::io::Write;
     use std::path::Path;
+
+    #[test]
+    fn autosomes_are_the_chromosomes_1_to_22() {
+        for name in ["1", "22", "chr7", "CHR07", " 10 "] {
+            assert!(is_autosome(name), "{name}");
+        }
+        for name in [
+            "0", "23", "25", "X", "chrXY", "Y", "MT", "chrM", "1_alt", "chr", "",
+        ] {
+            assert!(!is_autosome(name), "{name}");
+        }
+        let mut filter = parse_list("chr1 5\nX 5\nchrM 9\n22 7\n").expect("list");
+        assert_eq!(filter.retain_autosomes(), 2);
+        assert_eq!(filter.requested_unique(), 2);
+        assert!(filter.contains(&VariantKey::new("22", 7)));
+    }
 
     fn parse_list(contents: &str) -> Result<VariantFilter, VariantListError> {
         let mut file = tempfile::NamedTempFile::new().expect("variant list fixture");

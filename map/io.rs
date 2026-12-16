@@ -19,7 +19,9 @@ use crate::adapt_plink2::{
 };
 use crate::map::fit::{HwePcaModel, LdWeights, VariantBlockSource, for_each_packed_masked_code};
 use crate::map::project::ProjectionResult;
-use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
+use crate::map::variant_filter::{
+    MatchKind, VariantFilter, VariantKey, VariantSelection, is_autosome, without_chr,
+};
 use crate::pipeline_error::PipelineError;
 use crate::score::site::{DATA_FIELDS, UNSEEN, trimmed, unseen_allele};
 use crate::shared::files::{
@@ -1909,6 +1911,15 @@ impl DatasetBlockSource {
         match self {
             Self::Variants(source) => source.take_selection_outcome(),
             _ => None,
+        }
+    }
+
+    /// How many variants the last pass left out; see
+    /// [`VcfLikeVariantBlockSource::keep_autosomes`].
+    pub(crate) fn variants_left_out(&self) -> usize {
+        match self {
+            Self::Plink(_) => 0,
+            Self::Variants(source) => source.variants_left_out,
         }
     }
 }
@@ -3985,6 +3996,9 @@ pub struct VcfLikeVariantBlockSource {
     calls_over_dosages: bool,
     /// Whether a record without an ALT is a variant, with [`UNSEEN`] as its ALT.
     reference_records: bool,
+    autosomes_only: bool,
+    /// Variants of this pass outside the autosomes, where only those are kept.
+    variants_left_out: usize,
     sample_names: Arc<Vec<String>>,
     n_samples: usize,
     variant_count: Arc<VariantCountTracker>,
@@ -4653,6 +4667,8 @@ impl VcfLikeVariantBlockSource {
             prefer_ds: false,
             calls_over_dosages: false,
             reference_records,
+            autosomes_only: false,
+            variants_left_out: 0,
             sample_names,
             n_samples,
             variant_count,
@@ -4766,6 +4782,10 @@ impl VcfLikeVariantBlockSource {
             if !self.read_next_record()? {
                 self.stream_exhausted = true;
                 return Ok(None);
+            }
+            if self.autosomes_only && !is_autosome(self.current_chromosome()?) {
+                self.variants_left_out += self.count_current_alt_alleles()?;
+                continue;
             }
             self.current_alt_count = if cache_alt_alleles {
                 self.load_current_alt_alleles()?;
@@ -4899,6 +4919,7 @@ impl VariantBlockSource for VcfLikeVariantBlockSource {
         self.processed = 0;
         self.streamed_variants = 0;
         self.input_records = 0;
+        self.variants_left_out = 0;
         self.stream_exhausted = false;
         self.sorted_positions.clear();
         self.block_keys.clear();
@@ -5008,6 +5029,28 @@ impl VcfLikeVariantBlockSource {
     /// 1.0; plink2's VCF import reads the calls, and refuses the same records.
     pub fn read_calls_over_dosages(&mut self) {
         self.calls_over_dosages = true;
+    }
+
+    /// Passes over the records outside the autosomes without decoding them. Not
+    /// for a selection by index, which counts every variant of the file.
+    pub(crate) fn keep_autosomes(&mut self) {
+        self.autosomes_only = true;
+    }
+
+    /// The chromosome of the current record, as the file writes it.
+    fn current_chromosome(&self) -> Result<&str, VariantIoError> {
+        let Some(VariantFormat::Bcf) = self.format else {
+            return Ok(self.vcf_record.reference_sequence_name());
+        };
+        let header = self
+            .header
+            .as_ref()
+            .ok_or_else(|| VariantIoError::Decode("BCF header missing".to_string()))?;
+        self.bcf_record
+            .reference_sequence_name(header.string_maps())
+            .map_err(|err| {
+                VariantIoError::Decode(format!("failed to read BCF reference sequence: {err}"))
+            })
     }
 
     fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
@@ -5131,26 +5174,8 @@ impl VcfLikeVariantBlockSource {
     /// is on the 0..1 or the 0..2 scale, so a caller counting calls cannot read
     /// it. plink2 refuses to import such a record too.
     fn refuse_dosages_of_unknown_scale(&self) -> Result<(), VariantIoError> {
-        let chromosome = match self.format {
-            Some(VariantFormat::Bcf) => {
-                let header = self
-                    .header
-                    .as_ref()
-                    .ok_or_else(|| VariantIoError::Decode("BCF header missing".to_string()))?;
-                self.bcf_record
-                    .reference_sequence_name(header.string_maps())
-                    .map_err(|err| {
-                        VariantIoError::Decode(format!(
-                            "failed to read BCF reference sequence: {err}"
-                        ))
-                    })?
-            }
-            _ => self.vcf_record.reference_sequence_name(),
-        };
-        let label = match chromosome.get(..3) {
-            Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &chromosome[3..],
-            _ => chromosome,
-        };
+        let chromosome = self.current_chromosome()?;
+        let label = without_chr(chromosome);
         if ["X", "Y", "M", "MT", "23", "24", "26"]
             .iter()
             .any(|name| label.eq_ignore_ascii_case(name))
@@ -5261,18 +5286,7 @@ impl VcfLikeVariantBlockSource {
                 )))
             }
             Some(VariantFormat::Bcf) => {
-                let header = self
-                    .header
-                    .as_ref()
-                    .ok_or_else(|| VariantIoError::Decode("BCF header missing".to_string()))?;
-                let chrom = self
-                    .bcf_record
-                    .reference_sequence_name(header.string_maps())
-                    .map_err(|err| {
-                        VariantIoError::Decode(format!(
-                            "failed to read BCF reference sequence: {err}"
-                        ))
-                    })?;
+                let chrom = self.current_chromosome()?;
                 let Some(start) = self.bcf_record.variant_start() else {
                     return Ok(None);
                 };
