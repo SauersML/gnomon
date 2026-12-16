@@ -714,7 +714,9 @@ fn text(field: &[u8]) -> Result<&str, String> {
 }
 
 fn out_of_order(chrom: &Chrom, last: u32, pos: u32) -> String {
-    format!("{chrom}:{pos} comes after {chrom}:{last}; sort the file by position first, as bcftools sort does")
+    // Sorting alone leaves the contigs 23 and 25 of a VCF from PLINK apart.
+    let par = if *chrom == Chrom::parse("X") { ", with a PAR on a contig of its own renamed to X" } else { "" };
+    format!("{chrom}:{pos} comes after {chrom}:{last}; sort the file by position first, as bcftools sort does{par}")
 }
 
 /// Checks that the records of each chromosome ascend from part to part and from file to file.
@@ -2596,13 +2598,14 @@ mod tests {
             (line("1", "5", "0/1\t0/0\t0/0"), "1:5: it has the calls of 3 people, not of 2"),
             (line("1", "9", "0/1\t0/0") + &good, "1:5 comes after 1:9"),
             (good.clone() + &line("2", "5", "0/1\t0/0") + &good, "1:5 comes after 1:5"),
+            (line("23", "9", "0/1\t0/0") + &line("25", "5", "0/1\t0/0"), "bcftools sort does, with a PAR on a contig of its own"),
             (line("1", "5", "0/x\t0/0"), "1:5: '0/x' is not a genotype"),
             (line("1", "5", "0/1\t2/2"), "1:5: '2/2' names an allele that the record does not list"),
             (line("1", "five", "0/1\t0/0"), "'five' on 1 is not a position"),
             (good.clone() + "1\t6\n" + &good, "a line is not a record"),
             (good.clone() + "1\t6\t.\tA\tG\t.\t.\t.\tGT\t0/1", "it stops after 10 of 11 columns"),
         ] {
-            std::fs::write(&path, header(&["1", "2"], 2) + &records).expect("write");
+            std::fs::write(&path, header(&["1", "2", "23", "25"], 2) + &records).expect("write");
             let err = told(&mut VariantCalls::open(&path).expect("open").hard_calls(), None, 1 << 20).expect_err(problem);
             let err = err.to_string();
             let expected = problem.trim_start_matches("it ");
