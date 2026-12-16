@@ -582,10 +582,6 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
-
-        fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound
-        }
     }
 
     /// Random packed rows, padding slots included, with every code frequent.
