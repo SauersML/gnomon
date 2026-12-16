@@ -54,6 +54,8 @@ XXY, a lost Y, two mixed samples, or a long homozygous X.
 - **Genome build.** Positions that exist in only one of GRCh37 and GRCh38 settle it. Otherwise GRCh38
   or GRCh37 is assumed from the last X position, with a warning when that could change a call. A
   position that exists in neither is refused; `--build` overrides.
+- **Codes of the pseudoautosomal regions.** A row on `25`, `XY`, `PAR1` or `PAR2` is read at its
+  position on X. One that lies outside those regions in this build is left out, with any X row there.
 - **No autosomes.** Refused, because both answers are relative to them. An even sample of
   autosomal variants is read, as many as the X has, but at least 2,000 and at most 20,000.
 - **Dosages.** Genotype calls are read where a record has them. Otherwise a dosage within 0.1 of a
