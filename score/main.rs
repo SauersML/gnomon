@@ -1587,8 +1587,14 @@ fn write_scores_to_file<V: ScoreValues>(
             score_regions,
             emit_components,
         )?;
+        writer.flush()?;
+        let file = writer.get_mut();
         write_score_rows(
-            writer,
+            |text| {
+                file.write_all(text)?;
+                gnomon::output::begin_writeback(file);
+                Ok(())
+            },
             person_iids,
             score_variant_counts,
             values,
@@ -1732,8 +1738,8 @@ impl ScoreValues for F64Sums<'_> {
     }
 }
 
-/// Text formatted per block of `.sscore` rows. At most one block per worker
-/// thread is held at once, so the rows cost a few MiB beyond the scores
+/// Text formatted per block of `.sscore` rows. At most two blocks per worker
+/// thread are held at once, so the rows cost a few MiB beyond the scores
 /// themselves whatever the cohort size.
 const SCORE_ROW_BLOCK_BYTES: usize = 1 << 20;
 
@@ -1745,12 +1751,13 @@ fn score_rows_per_block(person_iids: &[String], num_scores: usize) -> usize {
     (SCORE_ROW_BLOCK_BYTES / row_bytes).max(1)
 }
 
-/// Writes one `.sscore` row per person from whole-cohort sums. Blocks of
-/// `rows_per_block` rows are formatted in parallel and written in order, so the
-/// bytes are exactly those of formatting the rows one at a time.
+/// Gives `write` one `.sscore` row per person from whole-cohort sums. Blocks of
+/// `rows_per_block` rows are formatted in parallel and written in order, each worker's
+/// next block while its last one is written, so the bytes are exactly those of
+/// formatting the rows one at a time.
 #[allow(clippy::too_many_arguments)]
-fn write_score_rows<W: Write, V: ScoreValues>(
-    writer: &mut W,
+fn write_score_rows<V: ScoreValues>(
+    mut write: impl FnMut(&[u8]) -> io::Result<()> + Send,
     person_iids: &[String],
     score_variant_counts: &[u32],
     values: &V,
@@ -1775,16 +1782,12 @@ fn write_score_rows<W: Write, V: ScoreValues>(
     }
 
     let rows_per_block = rows_per_block.max(1);
-    // The formatted text of one block per worker thread.
-    let mut blocks = vec![Vec::new(); rayon::current_num_threads().max(1)];
-    let batch_rows = rows_per_block.saturating_mul(blocks.len());
-    let mut batch_start = 0;
-    while batch_start < n_persons {
-        let batch_end = batch_start.saturating_add(batch_rows).min(n_persons);
+    let workers = rayon::current_num_threads().max(1);
+    let format = |blocks: &mut [Vec<u8>], first: usize| {
         blocks.par_iter_mut().enumerate().for_each(|(block, text)| {
             text.clear();
-            let start = batch_start + block * rows_per_block;
-            let end = start.saturating_add(rows_per_block).min(batch_end);
+            let start = first + block * rows_per_block;
+            let end = start.saturating_add(rows_per_block).min(n_persons);
             if start < end {
                 format_score_rows(
                     text,
@@ -1798,10 +1801,17 @@ fn write_score_rows<W: Write, V: ScoreValues>(
                 );
             }
         });
-        for text in blocks.iter() {
-            writer.write_all(text)?;
-        }
-        batch_start = batch_end;
+    };
+    let mut ready = vec![Vec::new(); workers];
+    let mut next = ready.clone();
+    format(&mut ready, 0);
+    for first in (0..n_persons).step_by(rows_per_block * workers) {
+        let (written, ()) = rayon::join(
+            || ready.iter().try_for_each(|text| write(text)),
+            || format(&mut next, first + rows_per_block * workers),
+        );
+        written?;
+        std::mem::swap(&mut ready, &mut next);
     }
     Ok(())
 }
@@ -2016,6 +2026,13 @@ mod output_tests {
         (iids, counts, sums, missing)
     }
 
+    fn append(written: &mut Vec<u8>) -> impl FnMut(&[u8]) -> std::io::Result<()> + Send {
+        move |text: &[u8]| {
+            written.extend_from_slice(text);
+            Ok(())
+        }
+    }
+
     #[test]
     fn score_rows_match_the_serial_writer_byte_for_byte() {
         let (iids, counts, sums, missing) = cohort(1_001, 3);
@@ -2024,7 +2041,7 @@ mod output_tests {
             for rows_per_block in [1, 2, 7, 1_000, 5_000] {
                 let mut written = Vec::new();
                 write_score_rows(
-                    &mut written,
+                    append(&mut written),
                     &iids,
                     &counts,
                     &F64Sums { sums: &sums },
@@ -2047,7 +2064,7 @@ mod output_tests {
         let (iids, counts, sums, missing) = cohort(10, 2);
         for (sums, missing) in [(&sums[..19], &missing[..]), (&sums[..], &missing[..19])] {
             let error = write_score_rows(
-                &mut Vec::new(),
+                append(&mut Vec::new()),
                 &iids,
                 &counts,
                 &F64Sums { sums },
@@ -2061,39 +2078,25 @@ mod output_tests {
         }
     }
 
-    /// Scores that stream in person blocks are written by calling write_score_rows once
-    /// per block with that block's slices; the concatenation must be the serial bytes.
     #[test]
-    fn rows_written_block_by_block_match_the_serial_writer() {
+    fn a_failed_write_ends_the_rows() {
         let (iids, counts, sums, missing) = cohort(1_001, 3);
-        for emit_components in [false, true] {
-            let expected = serial_rows(&iids, &counts, &sums, &missing, 3, emit_components);
-            for block in [1, 7, 333, 4_096] {
-                let mut written = Vec::new();
-                let mut first = 0;
-                while first < iids.len() {
-                    let n = block.min(iids.len() - first);
-                    write_score_rows(
-                        &mut written,
-                        &iids[first..first + n],
-                        &counts,
-                        &F64Sums {
-                            sums: &sums[first * 3..(first + n) * 3],
-                        },
-                        &missing[first * 3..(first + n) * 3],
-                        3,
-                        emit_components,
-                        5,
-                    )
-                    .expect("block rows should be written");
-                    first += n;
-                }
-                assert!(
-                    written == expected,
-                    "emit_components={emit_components} block={block}"
-                );
-            }
-        }
+        let mut left = 3;
+        let error = write_score_rows(
+            |_| {
+                left -= 1;
+                if left == 0 { Err(std::io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+            },
+            &iids,
+            &counts,
+            &F64Sums { sums: &sums },
+            &missing,
+            3,
+            false,
+            1,
+        )
+        .expect_err("a full disk must be reported");
+        assert_eq!((error.kind(), left), (std::io::ErrorKind::StorageFull, 0));
     }
 
     #[test]
