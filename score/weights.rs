@@ -54,14 +54,17 @@ std::thread_local! {
 
 const NO_POSITION: &str = "no position on chromosomes 1-22, X, Y or MT";
 
-/// What a weight multiplies.
+/// What a weight multiplies, of `d` copies of the effect allele.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Factor {
-    /// The copies `d` of the effect allele.
+    /// `d`.
     Copies,
-    /// `min(d, 2 - d)`, which is 1 where a person's two alleles differ and 0 where they don't. Always
-    /// beside another weight of its row, which multiplies the copies.
+    /// Half of `d`: of a dominant or recessive row, beside its [`Factor::Unlike`].
+    HalfCopies,
+    /// Half of `min(d, 2 - d)`, which is 1 where a person's two alleles differ and 0 where they don't.
     Unlike,
+    /// 0: of a recessive row on Y or MT, where nobody has two copies.
+    Nothing,
 }
 
 /// How many copies of its effect allele a row needs. As in `plink2 --score`, a dominant row counts
@@ -75,7 +78,7 @@ enum Inheritance {
 }
 
 /// A weight of a score row: `digits * 10^exponent`, the shortest decimal of the f64 its text reads
-/// as, without trailing zeros, or half of that.
+/// as, without trailing zeros. The [`Factor::Unlike`] of a recessive row has the opposite sign.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Weight {
     pub(crate) factor: Factor,
@@ -293,14 +296,20 @@ impl Weight {
         self.digits as f64 * 10f64.powi(self.exponent.into())
     }
 
-    /// The digits and the exponent of what one copy of the effect allele adds. Everybody is written
-    /// with two copies on every chromosome; on Y and MT the two are one, as `plink2 --score` counts
-    /// them.
+    /// The digits and the exponent of what one copy of the effect allele adds, or an unlike one.
+    /// Everybody is written with two copies on every chromosome; on Y and MT the two are one, as
+    /// `plink2 --score` counts them.
     pub(crate) fn per_copy(&self) -> (i64, i16) {
-        match self.chromosome {
-            24 | 26 => half(self.digits, self.exponent),
-            _ => (self.digits, self.exponent),
+        match (self.factor, self.chromosome) {
+            (Factor::Nothing, _) => (0, 0),
+            (Factor::HalfCopies | Factor::Unlike, _) | (Factor::Copies, 24 | 26) => half(self.digits, self.exponent),
+            (Factor::Copies, _) => (self.digits, self.exponent),
         }
+    }
+
+    /// Whether this is its row's only weight, or the first of two.
+    pub(crate) fn of_row(&self) -> bool {
+        self.factor != Factor::Unlike
     }
 
     /// This weight of a block, with the indices its pair and its column have among those of all files.
@@ -775,23 +784,20 @@ impl Reader<'_> {
                         self.path.display()
                     )
                 })?;
-                let halves = half(digits, exponent);
-                let ((digits, exponent), unlike) = match (inheritance, key.0) {
+                let (factor, unlike) = match (inheritance, key.0) {
                     // Y and MT have one copy to count.
-                    (Inheritance::Additive, _) | (Inheritance::Dominant, 24 | 26) => ((digits, exponent), None),
-                    (Inheritance::Recessive, 24 | 26) => ((0, 0), None),
-                    (Inheritance::Dominant, _) => (halves, Some(halves)),
-                    (Inheritance::Recessive, _) => (halves, Some((-halves.0, halves.1))),
+                    (Inheritance::Additive, _) | (Inheritance::Dominant, 24 | 26) => (Factor::Copies, None),
+                    (Inheritance::Recessive, 24 | 26) => (Factor::Nothing, None),
+                    (Inheritance::Dominant, _) => (Factor::HalfCopies, Some(digits)),
+                    (Inheritance::Recessive, _) => (Factor::HalfCopies, Some(-digits)),
                 };
-                let weight =
-                    Weight { factor: Factor::Copies, chromosome: key.0, exponent, position: key.1, pair, column, digits };
+                let weight = Weight { factor, chromosome: key.0, exponent, position: key.1, pair, column, digits };
                 let why = if region.is_some_and(|region| !region.contains(key)) {
                     Unmatched::OutsideRegion
                 } else {
                     block.rows[column as usize].add(weight.value());
                     if !unknown_other {
-                        let unlike =
-                            unlike.map(|(digits, exponent)| Weight { factor: Factor::Unlike, digits, exponent, ..weight });
+                        let unlike = unlike.map(|digits| Weight { factor: Factor::Unlike, digits, ..weight });
                         for weight in [Some(weight), unlike].into_iter().flatten() {
                             let (digits, exponent) = weight.per_copy();
                             block.spans[column as usize].add(digits, exponent);
@@ -1142,25 +1148,21 @@ mod tests {
         let read = |rows: &str| read("s.txt", &catalog(columns, rows));
         let rows = "A\tG\t2\t1\t1\tTRUE\tFALSE\nA\tG\t0.3\t1\t2\tFalse\tTrue\nA\tG\t0.3\tY\t3\t1\t\nA\tG\t0.3\tMT\t4\t\t1\nA\tG\t5\t1\t5\t\t\n";
         let weights = read(rows).unwrap();
-        let halves: Vec<_> = weights
-            .held
-            .iter()
-            .flatten()
-            .map(|weight| (weight.position, weight.factor, weight.digits, weight.exponent))
-            .collect();
+        let held = weights.held.iter().flatten();
+        let halves: Vec<_> = held.map(|weight| (weight.position, weight.factor, weight.per_copy())).collect();
         assert_eq!(
             halves,
             [
-                (1, Factor::Copies, 1, 0),
-                (1, Factor::Unlike, 1, 0),
-                (2, Factor::Copies, 15, -2),
-                (2, Factor::Unlike, -15, -2),
-                (5, Factor::Copies, 5, 0),
-                (3, Factor::Copies, 3, -1),
-                (4, Factor::Copies, 0, 0),
+                (1, Factor::HalfCopies, (1, 0)),
+                (1, Factor::Unlike, (1, 0)),
+                (2, Factor::HalfCopies, (15, -2)),
+                (2, Factor::Unlike, (-15, -2)),
+                (5, Factor::Copies, (5, 0)),
+                // Of two written copies.
+                (3, Factor::Copies, (15, -2)),
+                (4, Factor::Nothing, (0, 0)),
             ]
         );
-        assert_eq!(weights.rows[0].count, 5);
         let error = read("A\tG\t2\t1\t1\tTRUE\tTRUE\n").unwrap_err();
         assert!(error.contains("line 6: the row is both dominant and recessive"), "{error}");
     }

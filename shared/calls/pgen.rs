@@ -435,25 +435,6 @@ mod tests {
         assert_eq!(source.highest(), [(Chrom::parse("1"), 50), (Chrom::parse("2"), 300)]);
     }
 
-    /// The records take 2, 7, 3 and 7 bytes on chromosome 2, the last of them for two rows, and a
-    /// row of hard calls takes 2.
-    #[test]
-    fn a_batch_counts_the_records_it_reads() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let prefix = dir.path().join("cohort");
-        write_fileset(&prefix);
-        let mut source = PgenCalls::open(&[prefix]).expect("open").hard_calls();
-        for (budget, expected) in [(12, &[1, 1, 1, 3][..]), (13, &[1, 2, 3]), (35, &[1, 2, 3]), (36, &[1, 5])] {
-            let mut lens = Vec::new();
-            let mut note = |batch: SiteBatch<'_>| {
-                lens.push(batch.len());
-                Ok(())
-            };
-            source.for_each_batch(None, budget, &mut note).expect("read");
-            assert_eq!(lens, expected, "{budget}");
-        }
-    }
-
     /// A `.pvar` may say which of its records failed a filter. Their calls are given, or are missing.
     #[test]
     fn records_that_failed_a_filter_are_counted_and_can_be_missing() {
@@ -477,6 +458,25 @@ mod tests {
             }
             assert_eq!(read_rows(&mut source, Some(&wanted), 1 << 20).0, expected, "{missing}");
             assert_eq!(source.failed_filters(), Some(&failed));
+        }
+    }
+
+    /// The records take 2, 7, 3 and 7 bytes on chromosome 2, the last of them for two rows, and a
+    /// row of hard calls takes 2.
+    #[test]
+    fn a_batch_counts_the_records_it_reads() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("cohort");
+        write_fileset(&prefix);
+        let mut source = PgenCalls::open(&[prefix]).expect("open").hard_calls();
+        for (budget, expected) in [(12, &[1, 1, 1, 3][..]), (13, &[1, 2, 3]), (35, &[1, 2, 3]), (36, &[1, 5])] {
+            let mut lens = Vec::new();
+            let mut note = |batch: SiteBatch<'_>| {
+                lens.push(batch.len());
+                Ok(())
+            };
+            source.for_each_batch(None, budget, &mut note).expect("read");
+            assert_eq!(lens, expected, "{budget}");
         }
     }
 
