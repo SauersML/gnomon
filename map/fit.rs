@@ -4415,7 +4415,8 @@ where
 
         let result = catch_unwind(AssertUnwindSafe(|| {
             let stack = MemStack::new(&mut mem);
-            self.inner.apply_with_factor(out, factor, q, self.par, stack);
+            self.inner
+                .apply_with_factor(out, factor, q, self.par, stack);
         }));
 
         match result {
@@ -6542,6 +6543,17 @@ fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
     (numerator / denominator).max(0.0).min(1.0)
 }
 
+/// The multiplier of a marker whose window's system gives it `solution`.
+///
+/// The solution is the marker's share of the window's independent signal, and
+/// it turns negative when the neighbours already cover the marker more than
+/// once: r² = 0.3 with each of five mutually independent markers gives the
+/// tagged one −0.90. Such a marker adds nothing, so it takes the floor, not the
+/// weight 1 of a marker in linkage equilibrium with everything around it.
+fn ld_weight_from_solution(solution: f64) -> f64 {
+    solution.max(0.0).sqrt().max(MIN_LD_WEIGHT)
+}
+
 /// Solves the ridge-regularized LD system of one window and writes the weight
 /// of every centre that shares it: `weights[t]` is the centre at row
 /// `first_center + t`.
@@ -6611,16 +6623,7 @@ fn solve_ld_system(
             MemStack::new(&mut memory),
         );
         for (offset, weight) in weights.iter_mut().enumerate() {
-            let center = first_center + offset;
-            if center >= size {
-                *weight = 1.0;
-                continue;
-            }
-            let mut weight_sq = solution[(center, 0)];
-            if !weight_sq.is_finite() || weight_sq <= 0.0 {
-                weight_sq = 1.0;
-            }
-            *weight = weight_sq.sqrt().max(MIN_LD_WEIGHT);
+            *weight = ld_weight_from_solution(solution[(first_center + offset, 0)]);
         }
         return Ok(());
     }
@@ -7658,11 +7661,7 @@ mod tests {
                 match FaerLlt::new(system.as_ref(), Side::Lower) {
                     Ok(factor) => {
                         let weight_sq = factor.solve(rhs.as_ref())[(center, 0)];
-                        weight = if !weight_sq.is_finite() || weight_sq <= 0.0 {
-                            1.0
-                        } else {
-                            weight_sq.sqrt().max(MIN_LD_WEIGHT)
-                        };
+                        weight = ld_weight_from_solution(weight_sq);
                         break;
                     }
                     Err(_) => ridge *= 10.0,
@@ -8295,12 +8294,7 @@ mod tests {
         let factor = FaerLlt::new(system.as_ref(), Side::Lower)
             .expect("reference LD system must be positive definite");
         let solution = factor.solve(rhs.as_ref());
-        let weight_sq = solution[(center, 0)];
-        if !weight_sq.is_finite() || weight_sq <= 0.0 {
-            1.0
-        } else {
-            weight_sq.sqrt().max(MIN_LD_WEIGHT)
-        }
+        ld_weight_from_solution(solution[(center, 0)])
     }
 
     /// Runs `compute_ld_weights` over `data` and checks every weight against the
@@ -8390,6 +8384,28 @@ mod tests {
                 .any(|weight| (weight - isolated).abs() > 1.0e-6),
             "no pair in this dataset correlated, so the comparison proves nothing"
         );
+    }
+
+    #[test]
+    fn a_marker_its_neighbours_cover_takes_the_floor_and_not_full_weight() {
+        // Marker 0 has r² = 0.3 with five markers independent of each other.
+        const R2: f64 = 0.3;
+        let mut weights = [0.0f64; 6];
+        solve_ld_system(6, 0, &mut weights, DEFAULT_LD_RIDGE, |mut lower| {
+            for row in 1..6 {
+                lower[(row, 0)] = R2;
+            }
+            Ok(())
+        })
+        .expect("the pairs are at hand");
+        // w₀ = (d − 5r)/(d² − 5r²) and w_i = (1 − r·w₀)/d on the ridged diagonal d.
+        let d = 1.0 + DEFAULT_LD_RIDGE;
+        let center = (d - 5.0 * R2) / (d * d - 5.0 * R2 * R2);
+        assert!(center < -0.8);
+        assert_eq!(weights[0], MIN_LD_WEIGHT);
+        for &weight in &weights[1..] {
+            assert!((weight - ((1.0 - R2 * center) / d).sqrt()).abs() < 1.0e-12);
+        }
     }
 
     #[test]
@@ -8591,11 +8607,7 @@ mod tests {
                     let rhs = Mat::<f64>::from_fn(size, 1, |_, _| 1.0);
                     if let Ok(factor) = FaerLlt::new(system.as_ref(), Side::Lower) {
                         let weight_sq = factor.solve(rhs.as_ref())[(centre - range.start, 0)];
-                        expected = if !weight_sq.is_finite() || weight_sq <= 0.0 {
-                            1.0
-                        } else {
-                            weight_sq.sqrt().max(MIN_LD_WEIGHT)
-                        };
+                        expected = ld_weight_from_solution(weight_sq);
                         break;
                     }
                     ridge *= 10.0;
@@ -10861,7 +10873,9 @@ mod tests {
         )
         .expect("fit succeeds");
         assert!(matches!(
-            model.fit_diagnostics().map(|diagnostics| &diagnostics.solver),
+            model
+                .fit_diagnostics()
+                .map(|diagnostics| &diagnostics.solver),
             Some(FitSolver::BlockKrylov)
         ));
         let components = model.components();
@@ -10881,7 +10895,9 @@ mod tests {
         for variant in 0..VARIANTS {
             for component in 0..components {
                 let cross: f64 = (0..SAMPLES)
-                    .map(|sample| standardized[variant * SAMPLES + sample] * basis[(sample, component)])
+                    .map(|sample| {
+                        standardized[variant * SAMPLES + sample] * basis[(sample, component)]
+                    })
                     .sum();
                 let stored = loadings[(variant, component)] * model.singular_values()[component];
                 assert!(
@@ -11043,7 +11059,10 @@ mod tests {
             }
             let len = object.len();
             let (head, body) = if request.starts_with("HEAD") {
-                (format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"), &object[..0])
+                (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"),
+                    &object[..0],
+                )
             } else if let Some((start, end)) = range {
                 (
                     format!(
@@ -11053,7 +11072,10 @@ mod tests {
                     &object[start..=end],
                 )
             } else {
-                (format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"), object)
+                (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"),
+                    object,
+                )
             };
             if writer
                 .write_all(head.as_bytes())
