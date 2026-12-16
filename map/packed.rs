@@ -294,9 +294,9 @@ fn build_table(rows: &[&[f64; COLUMNS]], table: &mut [[f64; COLUMNS]; SUBSETS]) 
 /// `sums[i] ← sums[i] + table[once_i] + table[twice_i]`, with `once` the low
 /// byte of a mask and `twice` the high one.
 ///
-/// Written with vectors: from loops over the columns the compiler makes gathers
-/// and scatters across several sums when it may use AVX-512, and a processor can
-/// take many times longer for those than for the rows of the table.
+/// Written with vectors, which load whole rows of the table: from loops over the
+/// columns the compiler makes gathers and scatters across several sums when it
+/// may use AVX-512.
 #[inline(always)]
 fn accumulate(sums: &mut [[f64; COLUMNS]], masks: &[u16], table: &[[f64; COLUMNS]; SUBSETS]) {
     for (sum, &mask) in sums.iter_mut().zip(masks) {
