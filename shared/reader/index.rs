@@ -1,11 +1,11 @@
 //! Tabix (`.tbi`) and CSI (`.csi`) indexes of position-sorted BGZF files.
 //!
-//! An index files every record under the smallest bin that holds its whole span, and keeps where
-//! each bin's records lie in the file. A caller here asks for the records that start at given
-//! positions, not for those that overlap them, and in a sorted file those lie together: after
-//! every record of a bin that ends ahead of the position's window, and ahead of every record of a
-//! bin that begins past it. Two searches per window therefore give the one stretch of the file
-//! that can hold its records.
+//! An index files every record under the smallest bin that holds its whole span, keeps where each
+//! bin's records lie in the file, and says where the first record over a window starts. A caller
+//! here asks for the records that start at given positions or reach over them, as a gVCF's blocks
+//! do. In a sorted file they lie together: from the first record over the position's window on, and
+//! ahead of every record of a bin that begins past it. Two searches per window therefore give the
+//! one stretch of the file that holds them.
 
 use super::bgzf;
 use super::object::Object;
@@ -45,54 +45,39 @@ pub(crate) struct Index {
 /// Where the records of one sequence lie.
 #[derive(Debug, Default)]
 struct Sequence {
-    /// Each bin's last window, ascending, with where the records of every bin up to it end.
-    ends: Vec<(u64, u64)>,
+    /// Windows, ascending, with where the first record over each starts. No record over a window
+    /// after one of them starts ahead of that one's.
+    overlaps: Vec<(u64, u64)>,
     /// Each bin's first window, ascending, with where the records of every bin from it on start.
     starts: Vec<(u64, u64)>,
-    /// Where the first record overlapping each window starts, from a tabix index.
-    windows: Vec<u64>,
+    /// Where the last record ends.
+    end: u64,
 }
 
 impl Sequence {
-    /// The bins of a sequence as `(first window, last window, start, end)`.
-    fn new(bins: &[(u64, u64, u64, u64)], windows: Vec<u64>) -> Self {
-        let mut ends: Vec<(u64, u64)> = bins.iter().map(|&(_, last, _, end)| (last, end)).collect();
-        ends.sort_unstable();
-        let mut latest = 0;
-        for (_, end) in &mut ends {
-            latest = latest.max(*end);
-            *end = latest;
-        }
-        let mut starts: Vec<(u64, u64)> = bins.iter().map(|&(first, _, start, _)| (first, start)).collect();
-        starts.sort_unstable();
-        let mut earliest = u64::MAX;
-        for (_, start) in starts.iter_mut().rev() {
-            earliest = earliest.min(*start);
-            *start = earliest;
-        }
-        Self { ends, starts, windows }
-    }
-
-    /// The stretch of the file that holds every record starting in `window`, if any can.
+    /// The stretch of the file that holds every record over `window`, if any can.
     fn stretch(&self, window: u64) -> Option<Range<u64>> {
-        let after = self.ends.partition_point(|&(last, _)| last < window);
-        let start = match after.checked_sub(1) {
-            Some(bin) => self.ends[bin].1,
+        let known = self.overlaps.partition_point(|&(first, _)| first <= window);
+        let start = match known.checked_sub(1) {
+            Some(last) => self.overlaps[last].1,
             None => self.starts.first()?.1,
         };
-        let first_overlap = usize::try_from(window)
-            .ok()
-            .and_then(|window| self.windows.get(window))
-            .copied()
-            .unwrap_or(0);
-        let start = start.max(first_overlap);
         let past = self.starts.partition_point(|&(first, _)| first <= window);
-        let end = match self.starts.get(past) {
-            Some(&(_, start)) => start,
-            None => self.ends.last()?.1,
-        };
+        let end = self.starts.get(past).map_or(self.end, |&(_, start)| start);
         (start < end).then_some(start..end)
     }
+}
+
+/// The first window that `bin` holds in an index of `depth` levels under its first bin, or `None`
+/// for a number past the last bin, under which an index keeps counts.
+fn first_window(bin: u64, depth: u32) -> Option<u64> {
+    // Level `l` holds 8^l bins, the first numbered (8^l - 1) / 7.
+    let first_bin = |level: u32| ((1u64 << (3 * level)) - 1) / 7;
+    if bin >= first_bin(depth + 1) {
+        return None;
+    }
+    let level = (0..=depth).rev().find(|&level| first_bin(level) <= bin)?;
+    Some((bin - first_bin(level)) << (3 * (depth - level)))
 }
 
 impl Index {
@@ -164,43 +149,41 @@ impl Index {
         depth: u32,
         tabix: bool,
     ) -> io::Result<Self> {
-        // Level `l` holds 8^l bins, the first numbered (8^l - 1) / 7.
-        let first_bin = |level: u32| ((1u64 << (3 * level)) - 1) / 7;
         let mut read = Vec::new();
         for _ in 0..sequences {
-            let mut bins = Vec::new();
+            let mut sequence = Sequence::default();
             for _ in 0..fields.count()? {
-                let bin = u64::from(fields.u32()?);
-                if !tabix {
-                    fields.u64()?;
-                }
-                let mut stretch: Option<Range<u64>> = None;
+                let window = first_window(u64::from(fields.u32()?), depth);
+                // A CSI index says of each bin where the first record over its first window starts.
+                let overlap = if tabix { 0 } else { fields.u64()? };
+                let mut records: Option<Range<u64>> = None;
                 for _ in 0..fields.count()? {
                     let (start, end) = (fields.u64()?, fields.u64()?);
-                    let held = stretch.unwrap_or(start..end);
-                    stretch = Some(held.start.min(start)..held.end.max(end));
+                    let held = records.unwrap_or(start..end);
+                    records = Some(held.start.min(start)..held.end.max(end));
                 }
-                // The numbers past the last level hold counts, not records.
-                if bin >= first_bin(depth + 1) {
-                    continue;
-                }
-                let level = (0..=depth)
-                    .rev()
-                    .find(|&level| first_bin(level) <= bin)
-                    .expect("bin 0 is on level 0");
-                let width = 3 * (depth - level);
-                let first = (bin - first_bin(level)) << width;
-                if let Some(stretch) = stretch {
-                    bins.push((first, first + (1 << width) - 1, stretch.start, stretch.end));
+                if let (Some(window), Some(records)) = (window, records) {
+                    sequence.overlaps.push((window, overlap));
+                    sequence.starts.push((window, records.start));
+                    sequence.end = sequence.end.max(records.end);
                 }
             }
-            let mut windows = Vec::new();
             if tabix {
-                for _ in 0..fields.count()? {
-                    windows.push(fields.u64()?);
+                sequence.overlaps.clear();
+                for window in 0..fields.count()? {
+                    sequence.overlaps.push((window as u64, fields.u64()?));
                 }
             }
-            read.push(Sequence::new(&bins, windows));
+            // An index writes 0 where it knows of no record.
+            sequence.overlaps.retain(|&(_, start)| start > 0);
+            sequence.overlaps.sort_unstable();
+            sequence.starts.sort_unstable();
+            let mut earliest = u64::MAX;
+            for (_, start) in sequence.starts.iter_mut().rev() {
+                earliest = earliest.min(*start);
+                *start = earliest;
+            }
+            read.push(sequence);
         }
         Ok(Self {
             names,
@@ -211,12 +194,7 @@ impl Index {
 
     /// Where the last record the index knows ends.
     pub(crate) fn end(&self) -> Place {
-        let end = self
-            .sequences
-            .iter()
-            .filter_map(|sequence| sequence.ends.last())
-            .map(|&(_, end)| end)
-            .max();
+        let end = self.sequences.iter().map(|sequence| sequence.end).max();
         Place::of(end.unwrap_or(0))
     }
 
@@ -255,7 +233,7 @@ impl Index {
 
     /// The stretches of the file that hold every wanted record, ascending and disjoint, no two in
     /// one block. `contig` names a BCF's contigs by number, and `positions` gives the 1-based
-    /// positions, ascending, at which the records wanted of a sequence start.
+    /// positions of a sequence, ascending: the records that start at one or reach over it are wanted.
     pub(crate) fn stretches<'n, 'p>(
         &self,
         contig: impl Fn(usize) -> Option<&'n str>,
@@ -401,9 +379,11 @@ pub(crate) mod tests {
                 names.push(fields[0]);
             }
             let first = fields[1].parse::<u64>().expect("position") - 1;
+            let end = fields.get(7).and_then(|info| info.strip_prefix("END="));
+            let end = end.map_or(first + fields[3].len() as u64, |end| end.parse().expect("END"));
             records.push(Indexed {
                 sequence: names.len() - 1,
-                bases: first..first + fields[3].len() as u64,
+                bases: first..end,
                 bytes,
             });
         }
@@ -497,7 +477,8 @@ pub(crate) mod tests {
             for (bin, stretches) in bins.iter().chain([&counts]) {
                 u32s(&mut data, &[*bin as u32]);
                 if csi.is_some() {
-                    data.extend_from_slice(&0u64.to_le_bytes());
+                    let overlap = first_window(*bin, depth).map_or(0, |window| windows[window as usize]);
+                    data.extend_from_slice(&overlap.to_le_bytes());
                 }
                 u32s(&mut data, &[stretches.len() as u32]);
                 for (start, end) in stretches {
@@ -515,9 +496,9 @@ pub(crate) mod tests {
         bgzf::compress(&data, 60_000)
     }
 
-    /// Every record that starts at a wanted position lies in the stretches, and for a position
-    /// alone they are a small part of the file, over deletions that span windows, positions that
-    /// repeat, empty windows and two sequences.
+    /// Every record that starts at a wanted position or reaches over it lies in the stretches, and
+    /// for a position alone they are a small part of the file, over deletions that span windows
+    /// with other records inside them, positions that repeat, empty windows and two sequences.
     #[test]
     fn stretches_hold_every_wanted_record() {
         let mut text = String::from("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\n");
@@ -529,7 +510,7 @@ pub(crate) mod tests {
                 let reference = "A".repeat([1, 1, 1, 2, 30_000][(record % 5) as usize * usize::from(record % 40 < 5)]);
                 let start = text.len();
                 text.push_str(&format!("{chromosome}\t{position}\t.\t{reference}\tC\n"));
-                records.push((chromosome, position, start..text.len()));
+                records.push((chromosome, position, reference.len() as u32, start..text.len()));
             }
         }
         let block_len = 5_000;
@@ -546,7 +527,7 @@ pub(crate) mod tests {
                 let wanted: Vec<(&str, u32)> = records
                     .iter()
                     .step_by(step)
-                    .map(|&(chromosome, position, _)| (chromosome, position))
+                    .map(|&(chromosome, position, ..)| (chromosome, position))
                     .collect();
                 let of = |name: &str| -> Vec<u32> {
                     wanted.iter().filter(|(chromosome, _)| *chromosome == name).map(|&(_, position)| position).collect()
@@ -561,8 +542,10 @@ pub(crate) mod tests {
                     },
                 );
                 assert!(stretches.windows(2).all(|pair| pair[0].end.block < pair[1].start.block));
-                for (chromosome, position, bytes) in &records {
-                    if wanted.contains(&(*chromosome, *position)) {
+                for (chromosome, position, len, bytes) in &records {
+                    let on = if *chromosome == "chr1" { &first } else { &second };
+                    let next = on.get(on.partition_point(|wanted| wanted < position));
+                    if next.is_some_and(|wanted| *wanted < position + len) {
                         let (start, end) = (Place::of(place(bytes.start)), Place::of(place(bytes.end)));
                         assert!(
                             stretches.iter().any(|stretch| stretch.start <= start && end <= stretch.end),

@@ -495,6 +495,8 @@ pub(crate) struct PvarCols {
     pos: usize,
     refa: usize,
     alt: usize,
+    /// Whether no header line names the columns.
+    headerless: bool,
 }
 
 impl PvarCols {
@@ -538,31 +540,50 @@ impl PvarCols {
             pos,
             refa,
             alt,
+            headerless: false,
         })
     }
 
+    /// The columns of a `.pvar` without a header line, which PLINK 2 reads as those of a `.bim`: the
+    /// ALT stands before the REF. The third of six is the position in centimorgans.
     fn from_headerless(field_count: usize) -> Result<Self, PipelineError> {
         if field_count >= 6 {
             Ok(PvarCols {
                 chrom: 0,
                 id: 1,
                 pos: 3,
-                refa: 4,
-                alt: 5,
+                alt: 4,
+                refa: 5,
+                headerless: true,
             })
         } else if field_count == 5 {
             Ok(PvarCols {
                 chrom: 0,
                 id: 1,
                 pos: 2,
-                refa: 3,
-                alt: 4,
+                alt: 3,
+                refa: 4,
+                headerless: true,
             })
         } else {
             Err(PipelineError::Io(
                 "Headerless .pvar requires ≥5 columns".to_string(),
             ))
         }
+    }
+
+    /// Refuses a line that lists several ALTs under no header, as PLINK 2 does: its columns may be
+    /// in another order than a `.bim`'s.
+    fn check(self, line: &str, ascii: bool) -> Result<(), PipelineError> {
+        if self.headerless {
+            let fields = PvarFields::split(line, self, ascii);
+            if [fields.refa, fields.alt].into_iter().flatten().any(|allele| allele.contains(',')) {
+                return Err(ioerr(
+                    ".pvar lists several ALTs but has no header line; add the #CHROM line that names its columns",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1000,6 +1021,7 @@ impl PvarLayout {
                 derived
             }
         };
+        cols.check(trimmed, ascii)?;
         Ok(PvarLine::Data(trimmed, cols, ascii))
     }
 
@@ -1119,11 +1141,11 @@ fn piece_layouts(piece: &PvarPiece<'_>) -> (Option<PvarCols>, Option<PvarCols>) 
             continue;
         }
         let mut layout = PvarLayout { cols: from_unset };
-        if let Ok(read) = layout.read(line) {
-            if matches!(read, PvarLine::Header) {
-                last_header = layout.cols;
-            }
-            from_unset = layout.cols;
+        // A line that is refused for its ALTs has set the layout too.
+        let read = layout.read(line);
+        from_unset = layout.cols;
+        if matches!(read, Ok(PvarLine::Header)) {
+            last_header = layout.cols;
         }
     }
     (last_header, from_unset)
@@ -4254,7 +4276,7 @@ mod tests {
     /// the streaming reader accepts.
     #[test]
     fn pvar_pieces_render_the_streamed_virtual_bim() {
-        let texts: [&[u8]; 3] = [
+        let texts: [&[u8]; 4] = [
             b"##fileformat=PVARv1.0\n#CHROM\tPOS\tID\tREF\tALT\nchr1\t100\trs1\tA\tG\n\
               1  200 . AC A,T\r\n\n1\t300\trs3\tA\n1\x0b400\x0crs4 G T\n2\tx\trs5\tA\tC\n\
               4\t10\trs6\t\xff\tC\n5\xc2\xa011 rs7 A C,T\n#CHROM\tID\tPOS\tREF\tALT\n\
@@ -4262,6 +4284,7 @@ mod tests {
               8\trs11\t15\tA\tG",
             b"\n##meta\n22 rs1 0 13 A G\n\n\ny rs2 0 14 C T\n",
             b"1 2 3\n\xff\xfe\n22 rs1 13 A G\n#CHROM POS ID REF ALT\n3 30 rs3 G A\n",
+            b"1 rs1 0 10 A C,T\n1 rs2 20 G A\n1 rs3 0 30 G A\n",
         ];
         let dir = tempfile::tempdir().unwrap();
         for (file, text) in texts.iter().enumerate() {
@@ -4276,7 +4299,7 @@ mod tests {
                     Err(error) => expected.push(format!("error {error}")),
                 }
             }
-            // The headerless file reads cleanly; the other two refuse lines.
+            // The second file reads cleanly; the others hold lines that are refused.
             assert_eq!(
                 expected.iter().any(|item| item.starts_with("error")),
                 file != 1,
@@ -4316,6 +4339,31 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    /// Without a header line the ALT stands before the REF, as in a `.bim`, so a file and its copy
+    /// with a header that names those columns give the same rows.
+    #[test]
+    fn a_pvar_without_a_header_names_the_alt_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cohort.pvar");
+        let rows = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let mut bim = open_virtual_bim(&path).unwrap();
+            let mut rows = Vec::new();
+            while let Some(row) = bim.next_line().unwrap() {
+                rows.push(str::from_utf8(row).unwrap().to_string());
+            }
+            rows
+        };
+        // A `.bim` row counts its first allele, the ALT of a `.pvar`.
+        for (columns, lines) in [
+            ("ID CM POS ALT REF", "1 rs1 0 100 A G\n1 rs2 0 200 . T\n"),
+            ("ID POS ALT REF", "1 rs1 100 A G\n1 rs2 200 . T\n"),
+        ] {
+            assert_eq!(rows(lines), ["1\trs1\t0\t100\tA\tG", "1\trs2\t0\t200\t.\tT"], "{columns}");
+            assert_eq!(rows(lines), rows(&format!("#CHROM {columns}\n{lines}")), "{columns}");
         }
     }
 
@@ -4367,9 +4415,9 @@ mod tests {
                 "headerless.pvar",
                 concat!(
                     "chr1 rs1 0 100 A G\n",
-                    "chr1 . 0 200 A C,T\n",
+                    "chr1 . 0 200 C A\n",
                     "chrX rs3 0 3000000 A G\n",
-                    "Y rs4 0 4000000 A .\n",
+                    "Y rs4 0 4000000 . A\n",
                     "Y rs5 0 5000000 A T\n",
                 ),
             ),
@@ -4422,6 +4470,8 @@ mod tests {
                 "#CHROM\tPOS\tID\tREF\tALT\n1\t10\trs1\tA\tG\n1\t20\trs2\t\u{ff}\tG\n",
             ),
             ("short_headerless.pvar", "1 10 rs1 A\n"),
+            ("several_headerless.pvar", "1 rs1 0 10 G A\n1 rs2 0 20 C,T A\n"),
+            ("other_order_headerless.pvar", "1 rs1 0 10 A C,T\n"),
             ("comments_only.pvar", "##fileformat=PVARv1.0\n\n##a\n"),
             ("empty.pvar", ""),
         ];
@@ -4501,6 +4551,7 @@ mod tests {
                 header_cols = Some(derived);
                 derived
             };
+            cols.check(trimmed, trimmed.is_ascii())?;
             let fields = PvarFields::split(trimmed, cols, trimmed.is_ascii());
 
             let chrom_raw = fields
