@@ -262,6 +262,7 @@ pub(crate) mod tests {
                     let mut lines = BufReader::new(stream).lines();
                     while let Some(Ok(request)) = lines.next() {
                         let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+                        let asks_length = request.starts_with("HEAD ");
                         let mut range = None;
                         while let Some(Ok(line)) = lines.next()
                             && !line.is_empty()
@@ -286,6 +287,7 @@ pub(crate) mod tests {
                             (Some(file), _) => ("200 OK".to_string(), &file[..]),
                         };
                         let head = format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\n\r\n", body.len());
+                        let body = if asks_length { &[][..] } else { body };
                         if writer.write_all(head.as_bytes()).and_then(|()| writer.write_all(body)).is_err() {
                             return;
                         }

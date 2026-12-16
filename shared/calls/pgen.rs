@@ -66,6 +66,21 @@ impl Fetched {
         })
     }
 
+    /// Reads the header and the table of the records' lengths, which lies between it and the
+    /// first record, all at once.
+    fn header(&self) -> Result<PgenHeader, PipelineError> {
+        let mut start = [0u8; 20];
+        if self.len >= start.len() as u64 {
+            self.read_at(0, &mut start)
+                .map_err(|err| of_file(self.object.path(), err))?;
+            if let [_, _, 0x10 | 0x11, .., a, b, c, d, e, f, g, h] = start {
+                let first_record = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
+                self.hold(std::iter::once(0..first_record.min(self.len)).collect())?;
+            }
+        }
+        PgenHeader::parse(self).map_err(|err| of_file(self.object.path(), err))
+    }
+
     /// Reads `ranges`, in any order, and lets go of those it held.
     fn hold(&self, mut ranges: Vec<Range<u64>>) -> Result<(), PipelineError> {
         ranges.retain(|range| !range.is_empty());
@@ -89,6 +104,7 @@ impl Fetched {
     }
 }
 
+/// Its errors do not name the file: whoever decodes a record says which one it is.
 impl ByteRangeSource for Fetched {
     fn len(&self) -> u64 {
         self.len
@@ -97,7 +113,7 @@ impl ByteRangeSource for Fetched {
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), PipelineError> {
         let end = offset.saturating_add(dst.len() as u64);
         if end > self.len {
-            return Err(failed(self.object.path(), "it is truncated"));
+            return Err(PipelineError::Io("it is truncated".to_string()));
         }
         let held = self.held.read().expect("no reader of the batch panicked");
         let after = held.ranges.partition_point(|(range, _)| range.end < end);
@@ -108,7 +124,7 @@ impl ByteRangeSource for Fetched {
         }
         self.object
             .read_at(offset, dst)
-            .map_err(|err| failed(self.object.path(), err))
+            .map_err(|err| PipelineError::Io(err.to_string()))
     }
 }
 
@@ -143,11 +159,10 @@ impl PgenCalls {
                 },
             });
             agree(&mut samples, psam, people.collect())?;
-            let path = member("pgen");
-            let pgen = Fetched::open(&path)?;
+            let pgen = Fetched::open(&member("pgen"))?;
             filesets.push(Fileset {
                 pvar: member("pvar"),
-                header: PgenHeader::parse(&pgen).map_err(|err| of_file(&path, err))?,
+                header: pgen.header()?,
                 pgen: Arc::new(pgen),
             });
         }
@@ -339,6 +354,7 @@ impl CallSource for PgenCalls {
 mod tests {
     use super::super::Chrom;
     use super::*;
+    use crate::reader::tests::serve;
 
     /// Six people at five records, as plink2 stores them: codes, dosages for some, codes written
     /// against the record before, two ALTs with phase, and a rare variant.
@@ -434,6 +450,25 @@ mod tests {
         }
         let wanted: Positions = [(Chrom::parse("chr2"), 300), (Chrom::parse("3"), 50)].into_iter().collect();
         assert_eq!(read_rows(&mut source, Some(&wanted), 1 << 20).0.len(), 3);
+    }
+
+    /// A remote fileset gives the rows a local one does. A pass asks for its `.pvar` again, and for
+    /// nothing of a `.pgen` that the request which opened it gave whole.
+    #[test]
+    fn a_remote_fileset_gives_the_rows_of_a_local_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("cohort");
+        write_fileset(&prefix);
+        let served = [("/cohort.psam", "psam"), ("/cohort.pvar", "pvar"), ("/cohort.pgen", "pgen")]
+            .map(|(name, extension)| (name, std::fs::read(prefix.with_extension(extension)).expect("read")));
+        let (address, requests) = serve(served.to_vec(), true);
+        let mut remote = PgenCalls::open(&[PathBuf::from(format!("{address}/cohort"))]).expect("open");
+        let mut local = PgenCalls::open(&[prefix]).expect("open");
+        assert_eq!(remote.samples(), local.samples());
+        requests.lock().expect("log").clear();
+        assert_eq!(read_rows(&mut remote, None, 30), read_rows(&mut local, None, 30));
+        let log = requests.lock().expect("log").clone();
+        assert!(log.len() == 1 && log[0].0 == "/cohort.pvar", "{log:?}");
     }
 
     #[test]
