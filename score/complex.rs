@@ -95,7 +95,7 @@ impl SitePlan {
             .iter()
             .map(|score| match site.match_row(&score.effect_allele, &score.other_allele) {
                 RowMatch::Scores(allele) => Ok(allele),
-                RowMatch::NoVariant | RowMatch::Several(..) | RowMatch::Unread(_) => Err(PipelineError::Compute(format!(
+                RowMatch::NoVariant | RowMatch::Several => Err(PipelineError::Compute(format!(
                     "A plan's complex rule at {locus} holds a score row naming {} and {}, which name no one allele of its site.",
                     score.effect_allele, score.other_allele
                 ))),
@@ -269,6 +269,7 @@ mod tests {
             complex_rules: rules,
             score_names: names,
             score_variant_counts: vec![0; num_scores],
+            coverage: Default::default(),
             person_subset: PersonSubset::Indices(kept.to_vec()),
             final_person_iids: kept.iter().map(|person| format!("IID{person}")).collect(),
             num_people_to_score: kept.len(),

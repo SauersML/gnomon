@@ -397,6 +397,7 @@ fn all_out_writes_nothing_beside_a_read_only_input_directory() -> TestResult {
     fs::create_dir(&separate)?;
     for standalone in [
         "cohort_w.sscore",
+        "cohort_w.matched.tsv",
         "cohort.projection_scores.bin",
         "cohort.projection_scores.metadata.json",
         "cohort.sex.tsv",
@@ -433,6 +434,7 @@ fn all_out_writes_nothing_beside_a_read_only_input_directory() -> TestResult {
     // --out moves every output; it must not change any of them.
     for (suffix, standalone) in [
         ("sscore", "cohort_w.sscore"),
+        ("matched.tsv", "cohort_w.matched.tsv"),
         ("projection_scores.bin", "cohort.projection_scores.bin"),
         (
             "projection_scores.metadata.json",

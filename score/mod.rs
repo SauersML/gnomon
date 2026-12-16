@@ -11,5 +11,6 @@ pub mod pipeline;
 pub mod prepare;
 pub mod reformat;
 pub(crate) mod site;
+pub(crate) mod reference;
 pub(crate) mod unmatched;
 pub mod types;

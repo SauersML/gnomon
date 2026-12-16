@@ -326,6 +326,7 @@ mod tests {
             complex_rules: vec![],
             score_names: names,
             score_variant_counts: vec![0; scores],
+            coverage: Default::default(),
             person_subset: PersonSubset::All,
             final_person_iids: vec![],
             num_people_to_score: people,

@@ -13,11 +13,12 @@
 
 use super::cache::{PlanWeights, VariantPlan};
 use super::{PrepError, VariantKey, accumulate_baseline};
-use crate::score::types::{GroupedComplexRule, ScoreInfo, parse_chromosome_label};
+use crate::score::types::{GroupedComplexRule, ScoreInfo, chromosome_label, parse_chromosome_label};
 use std::io::{self, Write};
 use std::path::Path;
 
-/// Chromosome codes with a chromosome block of their own under `--blocks chrom`.
+/// Chromosome codes with a chromosome block of their own under `--blocks chrom`. No variant has
+/// code 25, PLINK's pseudoautosomal part of X; its block keeps MT's id at 26.
 const CHROMOSOME_CODES: std::ops::RangeInclusive<u8> = 1..=26;
 
 /// Block id of a variant outside every block of the partition.
@@ -58,7 +59,7 @@ pub struct BlockPartition {
 }
 
 impl BlockPartition {
-    /// `chrom`: one block per chromosome, ids 1-22, X = 23, Y = 24, XY = 25, MT = 26.
+    /// `chrom`: one block per chromosome, ids 1-22, X = 23, Y = 24, MT = 26.
     pub fn chromosomes() -> Self {
         let blocks = CHROMOSOME_CODES
             .map(|code| Block {
@@ -224,13 +225,8 @@ impl BlockPartition {
     }
 
     /// Whether an expanded column is a block partial rather than an unsplit score.
-    pub fn is_block_column(&self, column: usize) -> bool {
+    fn is_block_column(&self, column: usize) -> bool {
         column % self.columns_per_score() != 0
-    }
-
-    /// The `_MISSING_PCT` convention for every expanded column, by column index.
-    pub fn block_column_flags(&self, columns: usize) -> Vec<bool> {
-        (0..columns).map(|c| self.is_block_column(c)).collect()
     }
 
     /// One line for the log.
@@ -324,16 +320,6 @@ pub fn block_id(id: u32) -> String {
     format!("b{id:04}")
 }
 
-fn chromosome_label(code: u8) -> String {
-    match code {
-        23 => "X".to_string(),
-        24 => "Y".to_string(),
-        25 => "XY".to_string(),
-        26 => "MT".to_string(),
-        n => n.to_string(),
-    }
-}
-
 fn format_bytes(bytes: u128) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut value = bytes as f64;
@@ -352,9 +338,10 @@ fn format_bytes(bytes: u128) -> String {
 /// Expands a compiled plan over `partition`. `row_keys[r]` is the locus of CSR
 /// row `r`. Every entry `(score, weight, correction)` becomes that entry on the
 /// score's unsplit column plus a copy on the column of the row's block; complex
-/// rules gain a block application beside each of theirs. Unsplit columns keep
-/// the join's own counts and baselines, so they are exactly the plan without
-/// blocks; block columns take theirs from the rows they receive.
+/// rules gain a block application beside each of theirs. The join has counted the
+/// variants of every expanded column. Unsplit columns keep its baselines, so they
+/// are exactly the plan without blocks; block columns take theirs from the rows
+/// they receive.
 pub(super) fn expand_plan(
     plan: VariantPlan,
     row_keys: &[VariantKey],
@@ -378,13 +365,6 @@ pub(super) fn expand_plan(
         ));
     };
     let base_scores = plan.names.len();
-    if plan.counts.len() != base_scores || parsed_baseline.len() != base_scores {
-        return Err(PrepError::Invariant(format!(
-            "Block expansion: {base_scores} score names, {} counts, {} baselines.",
-            plan.counts.len(),
-            parsed_baseline.len()
-        )));
-    }
     let per_score = partition.columns_per_score();
     let columns = base_scores
         .checked_mul(per_score)
@@ -394,6 +374,13 @@ pub(super) fn expand_plan(
                 "{base_scores} scores x {per_score} columns per score exceed the column space"
             ))
         })?;
+    if plan.counts.len() != columns || parsed_baseline.len() != base_scores {
+        return Err(PrepError::Invariant(format!(
+            "Block expansion: {base_scores} score names in {columns} columns, {} counts, {} baselines.",
+            plan.counts.len(),
+            parsed_baseline.len()
+        )));
+    }
     let allocation = |what: &'static str| {
         move |e: std::collections::TryReserveError| {
             PrepError::Invariant(format!("Cannot allocate block-expanded {what}: {e}"))
@@ -418,10 +405,8 @@ pub(super) fn expand_plan(
         .map_err(allocation("offsets"))?;
     let mut baseline = vec![0.0f64; columns];
     let mut errors = vec![0.0f64; columns];
-    let mut counts = vec![0u32; columns];
     for score in 0..base_scores {
         baseline[score * per_score] = parsed_baseline[score];
-        counts[score * per_score] = plan.counts[score];
     }
     offsets.push(0);
     for row in 0..rows {
@@ -444,7 +429,6 @@ pub(super) fn expand_plan(
             weights.push(weight);
             corrections.push(correction);
             accumulate_baseline(&mut baseline[partial], &mut errors[partial], correction);
-            counts[partial] += 1;
         }
         offsets.push(expanded_columns.len() as u64);
     }
@@ -473,7 +457,6 @@ pub(super) fn expand_plan(
             }
             let total = score * per_score;
             let partial = total + 1 + block;
-            counts[partial] += 1;
             applications.push(ScoreInfo {
                 score_column_index: crate::score::types::ScoreColumnIndex(total),
                 ..application.clone()
@@ -502,7 +485,8 @@ pub(super) fn expand_plan(
         required: plan.required,
         complex,
         names: partition.column_names(&plan.names),
-        counts,
+        counts: plan.counts,
+        coverage: plan.coverage,
         starts: plan.starts,
         total_variants: plan.total_variants,
     })
@@ -512,6 +496,7 @@ pub(super) fn expand_plan(
 mod tests {
     use super::*;
     use crate::score::types::{BimRowIndex, ScoreColumnIndex};
+    use crate::score::unmatched::Coverage;
 
     fn bed(text: &str) -> BlockPartition {
         BlockPartition::from_bed_text(text).expect("valid BED")
@@ -578,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn column_names_and_flags_follow_the_layout() {
+    fn column_names_follow_the_layout() {
         let partition = bed("1\t0\t100\n1\t100\t200\n");
         let names = partition.column_names(&["A".to_string(), "B".to_string()]);
         assert_eq!(
@@ -586,10 +571,6 @@ mod tests {
             [
                 "A", "A_b0000", "A_b0001", "A_b0002", "B", "B_b0000", "B_b0001", "B_b0002"
             ]
-        );
-        assert_eq!(
-            partition.block_column_flags(8),
-            [false, true, true, true, false, true, true, true]
         );
     }
 
@@ -661,7 +642,9 @@ mod tests {
                 reference_declared: false,
             }],
             names: vec!["A".to_string(), "B".to_string()],
-            counts: vec![2, 2],
+            // Per score: total, b0000, b0001, b0002, as the join counts them.
+            counts: vec![2, 0, 1, 1, 2, 1, 1, 0],
+            coverage: Coverage::new(2),
             starts: vec![0],
             total_variants: 3,
         }
@@ -685,9 +668,8 @@ mod tests {
         };
         assert_eq!(weights, &[0.5, 0.5, -1.0, -1.0, 2.0, 2.0]);
         assert_eq!(corrections, &[0.0, 0.0, 2.0, 2.0, 0.25, 0.25]);
-        // Unsplit columns keep the join's values; blocks count what they hold,
-        // complex applications included.
-        assert_eq!(expanded.counts, [2, 0, 1, 1, 2, 1, 1, 0]);
+        // Every column keeps the join's count, and unsplit ones its baseline.
+        assert_eq!(expanded.counts, plan().counts);
         assert_eq!(baseline, &[0.0, 0.0, 0.0, 0.0, 2.25, 0.25, 2.0, 0.0]);
         assert_eq!(expanded.required, plan().required);
         let rule = &expanded.complex[0];

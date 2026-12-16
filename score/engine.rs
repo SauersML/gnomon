@@ -1546,6 +1546,7 @@ mod tests {
             required_bim_indices: (0..rows).map(crate::score::types::BimRowIndex).collect(),
             complex_rules: Vec::new(),
             score_variant_counts: vec![0; names.len()],
+            coverage: Default::default(),
             score_names: names,
             person_subset: PersonSubset::All,
             final_person_iids: Vec::new(),
