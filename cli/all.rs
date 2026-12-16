@@ -149,13 +149,7 @@ pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
                 reference: opts.reference.clone(),
                 build: opts.build.clone(),
                 panel: opts.panel.clone(),
-                // `gnomon all` carries no caller-provided sex; the terms phase
-                // infers it.
-                inferred_sex: None,
-                emit_components: false,
-                blocks: None,
-                blocks_max: None,
-                unmatched_report: None,
+                ..Default::default()
             })
         })
     };

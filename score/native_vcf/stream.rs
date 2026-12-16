@@ -10,8 +10,9 @@ use super::{
     BGZF_HEADER_LEN, BGZF_MAX_DATA_LEN, BGZF_TRAILER_LEN, Builds, DecodeContext, DecodedRecord, Fit, Inside,
     NativeVcfScoreResult, RecordAccumulator, ReferenceBlock, ScoreRules, Share, decode_scored_bcf_record,
     decode_vcf_line, grown_bytes, inflate_bgzf_block, is_bgzf_header, names_no_alternate,
-    native_result, resolve_keep_indices, scan_record,
+    native_result, scan_record,
 };
+use crate::keep::kept_people;
 use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::reference::Reference;
 use crate::score::types::parse_chromosome_label;
@@ -271,6 +272,7 @@ fn shortest_record(layout: Layout<'_>, samples: usize) -> usize {
 }
 
 /// Scores the records of `source` for the kept samples of its header.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn score_source(
     source: VariantSource,
     input_path: &Path,
@@ -278,7 +280,8 @@ pub(super) fn score_source(
     score_names: Vec<String>,
     rules_by_key: &ScoreRules,
     reference: Option<&Reference>,
-    builds: &Builds,
+    builds: Option<&Builds>,
+    set_failed_calls_missing: bool,
     budget: impl FnOnce() -> MemoryBudget,
 ) -> Result<NativeVcfScoreResult, BoxError> {
     let format = source.format();
@@ -296,7 +299,9 @@ pub(super) fn score_source(
         }
     }
     .warned(input_path);
-    builds.check(&header, input_path)?;
+    if let Some(builds) = builds {
+        builds.check(&header, input_path)?;
+    }
     reading.pass(header_len);
     let (layout, format_name) = match format {
         VariantFormat::Vcf => (Layout::Vcf, "VCF"),
@@ -307,7 +312,7 @@ pub(super) fn score_source(
     if all_samples.is_empty() {
         return Err(format!("{format_name} contains no samples.").into());
     }
-    let kept_indices = resolve_keep_indices(keep, &all_samples)?;
+    let kept_indices = kept_people(keep, all_samples.iter().map(String::as_str))?;
     let person_iids: Vec<String> = kept_indices
         .iter()
         .map(|&idx| all_samples[idx].clone())
@@ -319,6 +324,7 @@ pub(super) fn score_source(
         kept_indices: &kept_indices,
         score_names: &score_names,
         reference,
+        set_failed_calls_missing,
         in_block: &in_block,
     };
     // What is held so far (rules, header, people) is read with the budget, before the sums and
@@ -365,7 +371,7 @@ pub(super) fn score_source(
         }
         scanned => scanned,
     }?;
-    let (totals, report) = scanned.finish(&in_block)?;
+    let (totals, report) = scanned.finish(&context)?;
     Ok(native_result(totals, report, person_iids, score_names))
 }
 
@@ -1232,6 +1238,7 @@ mod tests {
     use super::super::tests::cohort_files;
     use super::super::*;
     use super::{BoxError, Bytes, InflatedStream, Layout, Refusal, for_each_line, score_source};
+    use crate::keep::kept_people;
     use flate2::Crc;
     use std::io::Write as _;
 
@@ -1399,6 +1406,7 @@ mod tests {
             kept_indices: &kept,
             score_names: &score_names,
             reference: None,
+            set_failed_calls_missing: false,
             in_block: &[],
         };
         let plan = super::BatchPlan {
@@ -1538,7 +1546,7 @@ mod tests {
             Err(err) => return (Err(err.into()), 0),
         };
         let base = std::sync::atomic::AtomicIsize::new(0);
-        let result = score_source(source, path, None, names.to_vec(), rules, None, &Builds::default(), || {
+        let result = score_source(source, path, None, names.to_vec(), rules, None, None, false, || {
             let live = LIVE.load(Relaxed);
             base.store(live, Relaxed);
             PEAK.store(live, Relaxed);
@@ -2255,7 +2263,7 @@ mod tests {
         let mut reader = VcfReader::new(BufReader::new(File::open(vcf_path)?));
         let header = crate::variant_header::read_vcf_header(&mut reader)?.header;
         let all_samples: Vec<String> = header.sample_names().iter().cloned().collect();
-        let kept_indices = resolve_keep_indices(keep, &all_samples)?;
+        let kept_indices = kept_people(keep, all_samples.iter().map(String::as_str))?;
         let person_iids = kept_indices
             .iter()
             .map(|&idx| all_samples[idx].clone())
@@ -2265,6 +2273,7 @@ mod tests {
             kept_indices: &kept_indices,
             score_names: &score_names,
             reference: None,
+            set_failed_calls_missing: false,
             in_block: &[],
         };
         let mut accumulator =
@@ -2279,7 +2288,7 @@ mod tests {
             accumulator.take(&mut decoded)?;
             accumulator.apply();
         }
-        let (totals, report) = accumulator.finish(&[])?;
+        let (totals, report) = accumulator.finish(&context)?;
         require_overlap(native_result(totals, report, person_iids, score_names), vcf_path)
     }
 
