@@ -590,6 +590,27 @@ fn is_generation_valid(generation: &Path, fingerprint: &str) -> bool {
             .all(|name| generation.join(name).is_file())
         && fs::read_to_string(generation.join(CACHE_PARAMS_FILE))
             .is_ok_and(|found| found == fingerprint)
+        && require_lifted(generation).is_ok()
+}
+
+/// Refuses a conversion to another genome build than its input's that moved no position. The
+/// converter only logs that it could not load the chain file that maps one build to the other, and
+/// writes the input's own positions. Its report names the build it found, and `standardize` is true
+/// there exactly when it had the chain file, because no caller here asks for it.
+fn require_lifted(conversion: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let path = conversion.join("genotypes_report.json");
+    let unreadable = |reason: String| format!("The conversion report '{}' cannot be read: {reason}", path.display());
+    let report = fs::read(&path).map_err(|err| unreadable(err.to_string()))?;
+    let report: serde_json::Value = serde_json::from_slice(&report).map_err(|err| unreadable(err.to_string()))?;
+    let text = |field: &str| report.pointer(field).and_then(serde_json::Value::as_str);
+    let target = text("/reference/assembly").ok_or_else(|| unreadable("it names no assembly".to_string()))?;
+    match text("/build_detection/detected_build") {
+        Some(found) if found != target && report["standardize"] != true => Err(format!(
+            "The input is on {found}, and its positions could not be moved to {target}, because the UCSC chain file that maps one to the other could not be loaded. Its scores would be read at the wrong positions. Run again with a network connection, or keep the input's positions with --build {found} and use score files on that build."
+        )
+        .into()),
+        _ => Ok(()),
+    }
 }
 
 /// Converts into a private staging directory inside the cache directory, fsyncs every
@@ -621,6 +642,7 @@ where
     let staging = create_staging_dir(cache_dir, generation)?;
     let staged = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
         convert(&staging)?;
+        require_lifted(&staging)?;
         fs::write(staging.join(CACHE_PARAMS_FILE), fingerprint)?;
         // The converter does not fsync. Make every file durable before the rename can
         // publish it, so a crash cannot leave a generation of truncated files.
@@ -1377,11 +1399,41 @@ mod tests {
         assert_eq!(cache, Path::new("/data/23andme_raw.gnomon_cache"));
     }
 
-    fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    /// A conversion to GRCh38 of an input on build `found`, with the report the converter writes.
+    fn fake_conversion_of(found: &str, lifted: bool, staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
         for name in ["genotypes.bed", "genotypes.bim", "genotypes.fam"] {
             fs::write(staging.join(name), name)?;
         }
-        Ok(())
+        let report = serde_json::json!({
+            "reference": {"assembly": "GRCh38"},
+            "standardize": lifted,
+            "build_detection": {"detected_build": found, "hg19_match_rate": null},
+        });
+        Ok(fs::write(staging.join("genotypes_report.json"), report.to_string())?)
+    }
+
+    fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+        fake_conversion_of("GRCh38", false, staging)
+    }
+
+    #[test]
+    fn a_conversion_that_should_have_lifted_and_did_not_is_neither_published_nor_reused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("sample.gnomon_cache");
+        let generation = cache_dir.join("g-0");
+        let error = publish_generation(&generation, "v1\n", |staging| fake_conversion_of("GRCh37", false, staging))
+            .expect_err("GRCh37 positions are not GRCh38 ones")
+            .to_string();
+        assert!(error.contains("is on GRCh37") && error.contains("--build GRCh37"), "{error}");
+        assert!(entry_names(&cache_dir).is_empty());
+
+        // One stored by an earlier version is replaced.
+        publish_generation(&generation, "v1\n", fake_conversion).expect("publish");
+        fake_conversion_of("GRCh37", false, &generation).expect("the earlier version's files");
+        assert!(!is_generation_valid(&generation, "v1\n"));
+        publish_generation(&generation, "v1\n", |staging| fake_conversion_of("GRCh37", true, staging)).expect("publish");
+        assert!(is_generation_valid(&generation, "v1\n"));
+        assert_eq!(entry_names(&cache_dir), ["g-0"]);
     }
 
     fn entry_names(dir: &Path) -> Vec<String> {
@@ -1488,10 +1540,8 @@ mod tests {
         assert_eq!(generation, generation_dir(&cache_dir, &missing, "v1\n"));
         for version in ["first", "second"] {
             publish_generation(&generation, "v1\n", |staging| {
-                for name in ["genotypes.bed", "genotypes.bim", "genotypes.fam"] {
-                    fs::write(staging.join(name), version)?;
-                }
-                Ok(())
+                fake_conversion(staging)?;
+                Ok(fs::write(staging.join("genotypes.bed"), version)?)
             })
             .expect("publish");
             assert!(!is_generation_valid(&generation, "v1\n"));
