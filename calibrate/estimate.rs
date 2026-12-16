@@ -19,7 +19,7 @@ use crate::calibrate::construction::{
     slope_formula,
 };
 use crate::calibrate::model::{
-    LatentLaw, MODEL_BUNDLE_VERSION, ModelConfig, ModelFamily, TrainedModel,
+    CompetingFit, LatentLaw, MODEL_BUNDLE_VERSION, ModelConfig, ModelFamily, TrainedModel,
 };
 use crate::calibrate::runtime::on_gam_pool;
 use crate::calibrate::table::{TrainingTable, column};
@@ -238,11 +238,12 @@ pub fn train_model(
     on_gam_pool(|| {
         let (saved, competing) = match (&config.model_family, &table.family) {
             (ModelFamily::Gam(LinkFunction::Probit), ModelFamily::Gam(LinkFunction::Probit)) => {
-                (fit_binary(&table.data, config)?, None)
+                (fit_binary(&table.data, config)?, CompetingFit::None)
             }
             (ModelFamily::Gam(LinkFunction::Identity), ModelFamily::Gam(_)) => {
                 let result = fit_gaussian_location_scale(&table.data, config)?;
-                (assemble_gaussian_location_scale(result, config, &table.data)?, None)
+                let saved = assemble_gaussian_location_scale(result, config, &table.data)?;
+                (saved, CompetingFit::None)
             }
             (ModelFamily::Survival, ModelFamily::Survival) => fit_survival(&table.data, config)?,
             (asked, given) => {
@@ -391,7 +392,7 @@ fn cubic_link_wiggle() -> LinkWiggleConfig {
 fn fit_survival(
     data: &EncodedDataset,
     config: &ModelConfig,
-) -> Result<(FittedModelPayload, Option<FittedModelPayload>), EstimationError> {
+) -> Result<(FittedModelPayload, CompetingFit), EstimationError> {
     let survival_cfg = &config.survival;
     if survival_cfg.time_wiggle.is_some() && config.latent_law == LatentLaw::Empirical {
         return Err(EstimationError::Domain(
@@ -439,18 +440,15 @@ fn fit_survival(
         .iter()
         .zip(column(data, WEIGHT_COLUMN))
         .any(|(&event, &weight)| event == 1.0 && weight > 0.0);
-    let competing = if has_competing_event {
-        // The target event's model stands on its own: without the competing one it still gives net
-        // risk, and prediction writes no absolute risk.
-        fit_cause(COMPETING_EVENT_COLUMN)
-            .inspect_err(|error| {
-                log::warn!(
-                    "the competing event's fit was refused, so this model will predict net risk but not absolute risk: {error}"
-                );
-            })
-            .ok()
+    // The target event's model stands on its own: without the competing one it still gives net risk,
+    // and it keeps the reason why there is no absolute risk.
+    let competing = if !has_competing_event {
+        CompetingFit::None
     } else {
-        None
+        match fit_cause(COMPETING_EVENT_COLUMN) {
+            Ok(payload) => CompetingFit::Fitted(payload),
+            Err(error) => CompetingFit::Refused(error.to_string()),
+        }
     };
     Ok((saved, competing))
 }
@@ -817,6 +815,7 @@ mod tests {
             }
             Err(error) => panic!("train survival model: {error}"),
         };
+        assert_eq!(model.absolute_risk_obstacle(), None);
         assert_eq!(model.saved.survival_entry.as_deref(), Some(AGE_ENTRY_COLUMN));
         assert_eq!(model.saved.survival_exit.as_deref(), Some(AGE_EXIT_COLUMN));
         assert_empirical_training_law(&model.saved, column(&table.data, "score"));
@@ -869,11 +868,19 @@ mod tests {
         columns[3].1.fill("0".to_string());
         let alone = train_on(&columns, true, 0, &[]).expect("a table without competing events");
         let model = train_model(&alone, &config).expect("train without competing events");
-        assert!(model.competing.is_none());
+        let obstacle = model.absolute_risk_obstacle().expect("no absolute risk");
+        assert!(obstacle.contains("without a competing event"), "{obstacle}");
         let net = model.predict_survival(&rows).expect("predict net risk");
         for (expected, actual) in before.conditional_risk.iter().zip(net.conditional_risk.iter()) {
             assert!((expected - actual).abs() < 1e-6, "{expected} vs {actual}");
         }
         assert!(net.absolute_risk.is_none());
+
+        // A refused fit keeps its reason in the bundle, for whoever predicts with it.
+        let refused = TrainedModel { competing: CompetingFit::Refused("no optimum".into()), ..model };
+        refused.save(path.to_str().expect("path")).expect("save a model with a refused fit");
+        let refused = TrainedModel::load(path.to_str().expect("path")).expect("load it");
+        let obstacle = refused.absolute_risk_obstacle().expect("no absolute risk");
+        assert!(obstacle.ends_with("could not be fitted in training: no optimum"), "{obstacle}");
     }
 }

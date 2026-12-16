@@ -153,11 +153,12 @@ window until its risk settles to 1e-6, so a person's risk does not depend on who
 predicted beside them.
 
 `absolute_risk` is `NA`, never the net risk, when the model has no fit of the
-competing event: no training row had one, or gam refused that fit (training warns
-and keeps the target event's model). The competing fit costs about as much as the
-target one; code `event_competing` as 0 to train for net risk only. It is also `NA` in
-a single row where a cumulative hazard falls over the age window or the integral does
-not settle; prediction warns with the count and the first such row.
+competing event: no training row had one, or gam refused that fit (the target event's
+model stays, and the bundle keeps gam's reason). `train` and `infer` both say which.
+The competing fit costs about as much as the target one; code `event_competing` as 0
+to train for net risk only. It is also `NA` in a single row where a cumulative hazard
+falls over the age window or the integral does not settle; prediction warns with the
+count and the first such row.
 
 ## Penalties and smoothing selection
 

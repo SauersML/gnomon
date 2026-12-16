@@ -202,16 +202,23 @@ pub struct TrainedModel {
     pub(super) gam_payload_version: u32,
     pub config: ModelConfig,
     pub saved: FittedModelPayload,
-    /// A survival model's fit of the competing event, which absolute risk needs beside `saved`, the
-    /// target event's. `None` when the training rows hold no competing event, when gam refused the
-    /// fit, and in every other model family.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub competing: Option<FittedModelPayload>,
+    /// The competing event's fit, which absolute risk needs beside `saved`, the target event's.
+    pub competing: CompetingFit,
 }
 
-/// Version 6 names the user's covariates and records the schema version of the gam models it holds. A bundle of another version, or
-/// holding gam models of another schema version, is refused at load: gam's fields have defaults, so
-/// it could otherwise be read with some of them silently absent.
+/// What a survival model knows of the competing event.
+#[derive(Clone, Serialize, Deserialize)]
+pub enum CompetingFit {
+    /// Training had no such event to fit. So in every other model family.
+    None,
+    Fitted(FittedModelPayload),
+    /// The fit failed, for this reason.
+    Refused(String),
+}
+
+/// Version 6 names the user's covariates and records the schema version of the gam models it holds.
+/// A bundle of another version, or holding gam models of another schema version, is refused at load:
+/// gam's fields have defaults, so it could otherwise be read with some of them silently absent.
 pub(super) const MODEL_BUNDLE_VERSION: u32 = 6;
 
 /// gam's point prediction: the linear predictor at the fitted coefficients, the
@@ -312,7 +319,11 @@ impl TrainedModel {
                 self.format_version
             )));
         }
-        for payload in std::iter::once(&self.saved).chain(&self.competing) {
+        let competing = match &self.competing {
+            CompetingFit::Fitted(payload) => Some(payload),
+            CompetingFit::None | CompetingFit::Refused(_) => None,
+        };
+        for payload in std::iter::once(&self.saved).chain(competing) {
             let saved = FittedModel::from_payload(payload.clone());
             saved
                 .validate_for_persistence()
@@ -346,6 +357,17 @@ impl TrainedModel {
             let _ = std::fs::remove_file(&pending);
         }
         result
+    }
+
+    /// Why this survival model gives no absolute risk; `None` if it gives one.
+    pub fn absolute_risk_obstacle(&self) -> Option<String> {
+        match &self.competing {
+            CompetingFit::Fitted(_) => None,
+            CompetingFit::None => Some("the model was trained without a competing event".into()),
+            CompetingFit::Refused(reason) => {
+                Some(format!("the competing event could not be fitted in training: {reason}"))
+            }
+        }
     }
 
     pub fn load(path: &str) -> Result<Self, ModelError> {
@@ -450,7 +472,7 @@ impl TrainedModel {
             target.cumulative(&rows, age_entry)?,
             target.cumulative(&rows, age_exit)?,
         )?;
-        if let Some(saved) = &self.competing {
+        if let CompetingFit::Fitted(saved) = &self.competing {
             let competing = CauseHazard::new(saved, &table.data);
             let mut absolute = absolute_risks(age_entry, age_exit, |rows, ages| {
                 Ok([target.cumulative(rows, ages)?, competing.cumulative(rows, ages)?])
