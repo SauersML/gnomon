@@ -206,7 +206,8 @@ pub trait CallSource {
     /// another, positions ascending, and the rows of one position in the order of the files. The
     /// chromosomes of PLINK filesets come by number and then by name, whatever order they are kept
     /// in, and those of VCF and BCF files as the files keep them. A batch holds about `budget`
-    /// bytes of calls at most, and more only where one position's rows take more.
+    /// bytes at most, of calls and of the `.pgen` records they are read from, and more only where
+    /// one position's rows take more.
     fn for_each_batch(
         &mut self,
         wanted: Option<&Positions>,

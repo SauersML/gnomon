@@ -399,19 +399,19 @@ impl Rows {
 
 /// How many of `rows`, which are not empty, make the next batch, and whether its calls are
 /// dosages: as many whole positions of one chromosome as `budget` bytes hold, all with dosages or
-/// all without, or one position that takes more. A row takes `len(dosages)` bytes.
+/// all without, or one position that takes more. A row takes `len(row, dosages)` bytes.
 pub(super) fn next_batch(
     rows: &[Row],
     budget: usize,
     dosed: impl Fn(&Row) -> bool,
-    len: impl Fn(bool) -> usize,
+    len: impl Fn(&Row, bool) -> usize,
 ) -> (usize, bool) {
-    let mut taken = 0;
+    let (mut taken, mut held) = (0, 0usize);
     let mut dosages = false;
     for site in rows.chunk_by(|a, b| (a.chrom, a.pos) == (b.chrom, b.pos)) {
         let of_site = site.iter().any(&dosed);
-        let full = (taken + site.len()).saturating_mul(len(of_site)) > budget;
-        if taken > 0 && (full || of_site != dosages || site[0].chrom != rows[0].chrom) {
+        held = site.iter().fold(held, |held, row| held.saturating_add(len(row, of_site)));
+        if taken > 0 && (held > budget || of_site != dosages || site[0].chrom != rows[0].chrom) {
             break;
         }
         dosages = of_site;

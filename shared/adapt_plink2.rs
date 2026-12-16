@@ -2032,6 +2032,12 @@ impl PgenHeader {
             .is_some_and(|kind| kind & 0b0110_0000 != 0)
     }
 
+    /// How many bytes `record` takes, or `None` in a file whose records all take as many as their
+    /// hard calls.
+    pub(crate) fn record_len(&self, record: u32) -> Option<u32> {
+        self.rec_lens.get(record as usize).copied()
+    }
+
     /// Whether any record stores dosages.
     pub(crate) fn holds_any_dosages(&self) -> bool {
         self.rec_types.iter().any(|kind| kind & 0b0110_0000 != 0)

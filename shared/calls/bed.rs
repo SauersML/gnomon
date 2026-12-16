@@ -183,7 +183,7 @@ impl CallSource for BedCalls {
         let mut calls = Vec::new();
         let mut rest = &found.rows[..];
         while !rest.is_empty() {
-            let (len, _) = next_batch(rest, budget, |_| false, |_| self.stride);
+            let (len, _) = next_batch(rest, budget, |_| false, |_, _| self.stride);
             let (rows, tail) = rest.split_at(len);
             rest = tail;
             calls.resize(len * self.stride, 0);
