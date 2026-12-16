@@ -722,6 +722,43 @@ fn score_names_a_missing_genotype_path_as_missing() -> TestResult {
     Ok(())
 }
 
+/// A run says how many of the sites it scored failed a filter and which, and what it did with their
+/// calls. It says nothing where all passed.
+#[test]
+fn score_says_which_filters_its_sites_failed() -> TestResult {
+    let dir = tempdir()?;
+    let score = dir.path().join("S.tsv");
+    fs::write(&score, "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t1\n1:200\tG\tA\t10\n1:300\tG\tA\t100\n")?;
+    let option = "--set-failed-calls-missing";
+    let failed = "> 2 scored site(s) failed a filter (q10 2, s50 1).";
+    let used = format!("{failed} Their calls count all the same; to leave them missing, add {option}.");
+    let missing = format!("{failed} Their calls are missing.");
+    for (name, filters, set_missing, said, row) in [
+        ("passed", ["PASS", ".", "PASS"], true, None, "P1\t111\t0\n"),
+        ("used", ["PASS", "q10", "s50;q10"], false, Some(used.as_str()), "P1\t111\t0\n"),
+        ("missing", ["PASS", "q10", "s50;q10"], true, Some(missing.as_str()), "P1\t1\t2\n"),
+    ] {
+        let vcf = dir.path().join(format!("{name}.vcf"));
+        let mut text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n".to_string();
+        for (index, filter) in filters.iter().enumerate() {
+            text.push_str(&format!("1\t{}00\t.\tA\tG\t.\t{filter}\t.\tGT\t0/1\n", index + 1));
+        }
+        fs::write(&vcf, text)?;
+        let out = dir.path().join(name);
+        let mut arguments = vec![score.as_os_str(), vcf.as_os_str(), OsStr::new("--emit-components"), OsStr::new("--out"), out.as_os_str()];
+        if set_missing {
+            arguments.push(OsStr::new(option));
+        }
+        let output = run(SCORE_BIN, dir.path(), &arguments);
+        assert_success(&output);
+        let messages = String::from_utf8(output.stderr)?;
+        let line = messages.lines().find(|line| line.contains("failed a filter"));
+        assert_eq!(line, said, "{name}");
+        assert!(fs::read_to_string(with_suffix(&out, "sscore"))?.ends_with(row), "{name}");
+    }
+    Ok(())
+}
+
 /// Library warnings reach the user: the CLI installs a logger that writes records to
 /// stderr before it does anything else. An unrecognized GNOMON_LOG_LEVEL is itself
 /// reported as a warning through that logger, even for --help.

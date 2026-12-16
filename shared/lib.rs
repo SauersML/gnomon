@@ -23,6 +23,7 @@ pub mod logging;
 pub(crate) mod genotype_table;
 
 pub mod files;
+pub(crate) mod filters;
 pub mod bcf_genotypes;
 pub mod variant_header;
 

@@ -104,6 +104,15 @@ gives the others, and the score rows inside blocks are scored like the rest. Wit
 are not, since the file does not say which of their alleles the reference is: the run says
 how many there are, and `--unmatched-report` names them.
 
+#### Records that failed a filter
+
+The FILTER column of a VCF or BCF says `PASS`, or which of the caller's filters a record
+failed. Calls that failed one count like any others: reference panels and imputed cohorts
+often use the column for something else than wrong calls. The run says how many of the
+scored sites failed a filter, and which. `--set-failed-calls-missing` leaves their calls
+missing, dosages too. Use it for a single genome from a sequencing lab, where a failed
+record is a call the lab does not stand behind.
+
 #### Reference panels
 
 `--panel PANEL.vcf` places each SNV call of a DTC file or a single-sample VCF or BCF on

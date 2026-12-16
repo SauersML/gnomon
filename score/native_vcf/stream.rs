@@ -262,6 +262,7 @@ fn shortest_record(layout: Layout<'_>, samples: usize) -> usize {
 }
 
 /// Scores the records of `source` for the kept samples of its header.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn score_source(
     source: VariantSource,
     input_path: &Path,
@@ -269,6 +270,7 @@ pub(super) fn score_source(
     score_names: Vec<String>,
     rules_by_key: &ScoreRules,
     reference: Option<&Reference>,
+    set_failed_calls_missing: bool,
     budget: impl FnOnce() -> MemoryBudget,
 ) -> Result<NativeVcfScoreResult, BoxError> {
     let format = source.format();
@@ -325,6 +327,7 @@ pub(super) fn score_source(
         kept_indices: &kept_indices,
         score_names: &score_names,
         reference,
+        set_failed_calls_missing,
         in_block: &in_block,
     };
     // What is held so far (rules, header, people) is read with the budget, before the sums and
@@ -411,7 +414,7 @@ pub(super) fn score_source(
                 BcfReader::from(&filled[complete..])
                     .read_record(&mut noodles_bcf::Record::default())?;
             }
-            let (totals, report) = accumulator.finish(&in_block)?;
+            let (totals, report) = accumulator.finish(&context)?;
             return Ok(native_result(totals, report, person_iids, score_names));
         };
         batch = match next {
@@ -1341,6 +1344,7 @@ mod tests {
             kept_indices: &kept,
             score_names: &score_names,
             reference: None,
+            set_failed_calls_missing: false,
             in_block: &[],
         };
         let plan = super::BatchPlan {
@@ -1477,7 +1481,7 @@ mod tests {
             Err(err) => return (Err(err.into()), 0),
         };
         let base = std::sync::atomic::AtomicIsize::new(0);
-        let result = score_source(source, path, None, names.to_vec(), rules, None, || {
+        let result = score_source(source, path, None, names.to_vec(), rules, None, false, || {
             let live = LIVE.load(Relaxed);
             base.store(live, Relaxed);
             PEAK.store(live, Relaxed);
@@ -2199,6 +2203,7 @@ mod tests {
             kept_indices: &kept_indices,
             score_names: &score_names,
             reference: None,
+            set_failed_calls_missing: false,
             in_block: &[],
         };
         let mut accumulator =
@@ -2213,7 +2218,7 @@ mod tests {
             accumulator.take(&mut decoded)?;
             accumulator.apply();
         }
-        let (totals, report) = accumulator.finish(&[])?;
+        let (totals, report) = accumulator.finish(&context)?;
         require_overlap(native_result(totals, report, person_iids, score_names), vcf_path)
     }
 

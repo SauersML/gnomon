@@ -18,7 +18,7 @@ use gnomon::score::download;
 use gnomon::score::genotype_convert;
 use gnomon::score::genotype_convert::{EnsurePlinkOptions, InputFormat, detect_input_format};
 use gnomon::score::io::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
-use gnomon::score::native_vcf::{self, NativeVcfScoreResult};
+use gnomon::score::native_vcf::{self, NativeOptions, NativeVcfScoreResult};
 use gnomon::score::pipeline::{self, MemoryBudget, PipelineContext};
 use gnomon::score::prepare;
 use gnomon::score::prepare::blocks::BlockPartition;
@@ -96,6 +96,11 @@ pub struct ScoreArgs {
     /// been inferred upstream (e.g. on a smaller pre-imputed VCF).
     #[arg(long, value_enum, value_name = "SEX")]
     pub inferred_sex: Option<InferredSexArg>,
+
+    /// Leave the calls of VCF and BCF records missing whose FILTER is neither PASS nor missing.
+    /// Without this they count, and the run says how many there were
+    #[arg(long)]
+    pub set_failed_calls_missing: bool,
 
     /// Emit raw sums and exact counts for aggregation across scored regions.
     #[arg(long)]
@@ -251,7 +256,7 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         );
         let prep_start = Instant::now();
         let native_score_files = normalize_score_files(&resolved_score_files, cache_dir.as_deref())?;
-        let native_result = native_vcf::score_vcf_streaming_reporting(
+        let native_result = native_vcf::score_vcf_streaming_with(
             &args.input_path,
             &native_score_files,
             args.keep.as_deref(),
@@ -260,8 +265,11 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
             } else {
                 Some(&score_regions_map)
             },
-            args.reference.as_deref(),
-            args.unmatched_report.as_deref(),
+            NativeOptions {
+                reference: args.reference.as_deref(),
+                unmatched_report: args.unmatched_report.as_deref(),
+                set_failed_calls_missing: args.set_failed_calls_missing,
+            },
         )?;
         eprintln!(
             "> Native VCF scoring complete in {:.2?}. Found {} individuals to score and {} overlapping score variants across {} score(s).",
