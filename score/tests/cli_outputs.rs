@@ -423,6 +423,38 @@ fn catalog_text(native: &str) -> String {
     text
 }
 
+/// Rows that are not additive weights of one variant stop a run before it scores, with every
+/// file that has some in one message.
+#[test]
+fn all_score_files_that_are_not_additive_are_named_at_once() -> TestResult {
+    let dir = tempdir()?;
+    let (genotypes, native) = stage_inputs(dir.path())?;
+    let additive = catalog_text(&fs::read_to_string(native)?);
+    let scores = dir.path().join("scores");
+    fs::create_dir(&scores)?;
+    fs::write(scores.join("additive.txt"), &additive)?;
+    for (name, column) in [("one.txt", "is_dominant"), ("two.txt", "is_interaction")] {
+        let marked: String = additive
+            .lines()
+            .enumerate()
+            .map(|(row, line)| match row {
+                0 => format!("{line}\t{column}\n"),
+                _ => format!("{line}\t{}\n", if row <= 2 { "True" } else { "False" }),
+            })
+            .collect();
+        fs::write(scores.join(name), marked)?;
+    }
+    let output = run(SCORE_BIN, dir.path(), &[scores.as_os_str(), genotypes.as_os_str()]);
+    let messages = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success(), "{messages}");
+    for said in ["one.txt (2 is_dominant)", "two.txt (2 is_interaction)", "2 score file(s)"] {
+        assert!(messages.contains(said), "{said}: {messages}");
+    }
+    assert!(!messages.contains("additive.txt ("), "{messages}");
+    assert!(!dir.path().join("cohort_scores.sscore").exists(), "nothing is scored");
+    Ok(())
+}
+
 /// Swaps each row's effect and other allele: the same size, other scores.
 fn swap_alleles(text: &str, first_allele_column: usize) -> String {
     let mut swapped = String::with_capacity(text.len());

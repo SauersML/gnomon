@@ -281,8 +281,9 @@ pub enum ReformatError {
         line_content: String,
         details: String,
     },
-    /// Rows are not additive weights of one variant: how many are marked in each column.
-    NotAdditive { path: PathBuf, marked: String },
+    /// Files with rows that are not additive weights of one variant, and how many of these
+    /// each column marks.
+    NotAdditive(Vec<(PathBuf, String)>),
     /// The provided PLINK fileset could not be re-ordered safely.
     InvalidPlinkFileset { path: PathBuf, details: String },
 }
@@ -346,15 +347,18 @@ impl Display for ReformatError {
                 )?;
                 writeln!(f, "Details:      {details}")?;
             }
-            ReformatError::NotAdditive { path, marked } => {
-                writeln!(f, "File:         {}", path.display())?;
+            ReformatError::NotAdditive(files) => {
+                for (path, marked) in files {
+                    writeln!(f, "File:         {} ({marked})", path.display())?;
+                }
                 writeln!(
                     f,
-                    "Reason:       It has rows that are not additive weights of one variant."
+                    "Reason:       {} score file(s) have rows that are not additive weights of one variant. Scored like the others, these would give a wrong score.",
+                    files.len()
                 )?;
                 writeln!(
                     f,
-                    "Details:      Rows by the column that marks them: {marked}. Scored like the others, they would give a wrong score."
+                    "Details:      In brackets is how many rows each column marks. To go on, leave these files out, or score copies of them without the marked rows, which give only a part of the score."
                 )?;
             }
             ReformatError::InvalidPlinkFileset { path, details } => {
@@ -377,9 +381,23 @@ impl Error for ReformatError {
             ReformatError::NotPgsFormat { .. } => None,
             ReformatError::MissingColumns { .. } => None,
             ReformatError::Parse { .. } => None,
-            ReformatError::NotAdditive { .. } => None,
+            ReformatError::NotAdditive(_) => None,
             ReformatError::InvalidPlinkFileset { .. } => None,
         }
+    }
+}
+
+impl ReformatError {
+    /// One error for all the files that `errors` refuse for rows that are not additive, if any.
+    pub fn not_additive<'a>(errors: impl Iterator<Item = &'a Self>) -> Option<Self> {
+        let files: Vec<_> = errors
+            .filter_map(|error| match error {
+                ReformatError::NotAdditive(files) => Some(files.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        (!files.is_empty()).then_some(ReformatError::NotAdditive(files))
     }
 }
 
@@ -939,10 +957,10 @@ pub fn reformat_pgs_file(
         })
         .collect();
     if !marked.is_empty() {
-        return Err(ReformatError::NotAdditive {
-            path: input_path.to_path_buf(),
-            marked: marked.join(", "),
-        });
+        return Err(ReformatError::NotAdditive(vec![(
+            input_path.to_path_buf(),
+            marked.join(", "),
+        )]));
     }
 
     let mut total_variant_lines = 0usize;
@@ -1629,7 +1647,7 @@ chr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\n\
             let outcome = reformat_pgs_file(&input, &output);
             match (outcome, marked) {
                 (Err(error), Some(marked)) => {
-                    assert!(error.to_string().contains(&format!("marks them: {marked}.")), "{column}: {error}");
+                    assert!(error.to_string().contains(&format!("PGS.txt ({marked})")), "{column}: {error}");
                     assert!(!output.exists(), "{column}: a refused file has no conversion");
                 }
                 (Ok(_), None) => fs::remove_file(&output).expect("remove the conversion"),

@@ -54,7 +54,8 @@ person on GRCh37 is moved to GRCh38 first.
 
 gnomon scores each row of a score file as an additive weight of one variant. A PGS Catalog
 file that marks a row as something else (`is_dominant`, `is_recessive`, `is_interaction`,
-`is_haplotype`, `is_diplotype`, or a text under `inclusion_criteria`) stops the run.
+`is_haplotype`, `is_diplotype`, or a text under `inclusion_criteria`) stops the run before
+anything is scored, and the message names every such file.
 
 #### Choosing where outputs go
 
