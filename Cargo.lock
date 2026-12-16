@@ -4649,8 +4649,6 @@ version = "0.2.0"
 dependencies = [
  "ahash",
  "approx",
- "blake3",
- "bumpalo",
  "clap",
  "convert_genome",
  "criterion",
@@ -4660,7 +4658,6 @@ dependencies = [
  "dyn-stack",
  "faer 0.23.2",
  "flate2",
- "fs4",
  "gam",
  "gam-problem",
  "google-cloud-auth",
