@@ -195,6 +195,10 @@ fn content_key_from(
     for digest in &digests {
         hash.update(digest);
     }
+    // A `.pvar` says which allele is the REF, and a `.bim` of the same bytes does not.
+    for fileset in filesets {
+        hash.update(&[u8::from(crate::files::is_pgen_path(&fileset.bed))]);
+    }
     let mut filters: Vec<_> = regions.into_iter().flat_map(|r| r.iter()).collect();
     filters.sort_unstable_by(|a, b| a.0.cmp(b.0));
     hash.update(&(filters.len() as u64).to_le_bytes());
@@ -1131,6 +1135,25 @@ mod tests {
             std::fs::write(&score, &resized).unwrap();
             assert_ne!(key_with(3), expected, "length {len}");
         }
+    }
+
+    #[test]
+    fn a_pvar_with_the_bytes_of_a_bim_has_its_own_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let (files, scores) = fixture(dir.path());
+        let of_plink2: Vec<FilesetPaths> = files
+            .iter()
+            .map(|FilesetPaths { bed, bim, fam }| FilesetPaths {
+                bed: bed.with_extension("pgen"),
+                bim: bim.with_extension("pvar"),
+                fam: fam.with_extension("psam"),
+            })
+            .collect();
+        for (fileset, other) in files.iter().zip(&of_plink2) {
+            std::fs::copy(&fileset.bim, &other.bim).unwrap();
+        }
+        let key = |files: &[FilesetPaths]| content_key(files, &scores, None, None).unwrap();
+        assert_ne!(key(&of_plink2), key(&files));
     }
 
     #[test]
