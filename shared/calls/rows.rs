@@ -2,6 +2,7 @@
 
 use super::{Alleles, Calls, Chrom, Locus, Positions, Sample, SiteBatch};
 use crate::adapt_plink2::{PvarFields, PvarLayout, PvarLine, alt_alleles, row_alleles};
+use crate::filters::{self, FailedFilters};
 use crate::pipeline_error::PipelineError;
 use crate::reader::BLOCKS_PER_WORKER;
 use crate::reader::object::Object;
@@ -65,6 +66,8 @@ pub(super) struct Row {
     /// Its record in the fileset, from 0, and which of the record's ALTs it is, from 1.
     pub(super) record: u32,
     pub(super) alt: u16,
+    /// Whether its record failed a filter.
+    pub(super) failed: bool,
     /// Where its alleles start in the text that holds all rows', and the length of each.
     alleles: usize,
     lengths: (u32, u32),
@@ -78,6 +81,8 @@ pub(super) struct Rows {
     pub(super) chroms: Vec<(Chrom, u32)>,
     pub(super) rows: Vec<Row>,
     alleles: String,
+    /// The filters that their records failed.
+    pub(super) failed_filters: FailedFilters,
     /// The loci of a pass that keeps [`Keep::Loci`].
     pub(super) loci: Vec<Locus>,
 }
@@ -122,6 +127,8 @@ struct Listed<'l> {
     first: &'l str,
     /// The second allele, or every ALT of a `.pvar` record, separated by commas.
     second: &'l str,
+    /// The filters that the record failed.
+    failed: &'l str,
 }
 
 impl Table {
@@ -146,7 +153,7 @@ impl Table {
         if line.trim_ascii().is_empty() {
             return Ok(None);
         }
-        let (chrom, pos, first, second) = match self {
+        let (chrom, pos, first, second, failed) = match self {
             Self::Bim => {
                 let text = std::str::from_utf8(line).map_err(|err| err.to_string())?;
                 let mut fields = text.split_ascii_whitespace();
@@ -160,7 +167,7 @@ impl Table {
                 next()?;
                 let pos = next()?;
                 let mut allele = || next().map(|allele| if allele == "0" { "." } else { allele });
-                (chrom, pos, allele()?, allele()?)
+                (chrom, pos, allele()?, allele()?, "")
             }
             Self::Pvar(layout, _) => {
                 let mut layout = *layout;
@@ -173,7 +180,7 @@ impl Table {
                 else {
                     return Err("it lacks a column that the .pvar header names".to_string());
                 };
-                (chrom, pos, first, second)
+                (chrom, pos, first, second, fields.filter.map_or("", filters::failed))
             }
         };
         let ignored = matches!(self, Self::Bim) && pos.parse::<i64>().is_ok_and(|pos| pos < 0);
@@ -187,6 +194,7 @@ impl Table {
             pos,
             first,
             second,
+            failed,
         }))
     }
 }
@@ -199,6 +207,7 @@ struct Part {
     /// Its wanted rows, numbered from its first record, with their alleles in `alleles`.
     rows: Vec<Row>,
     alleles: String,
+    failed_filters: FailedFilters,
     loci: Vec<Locus>,
     lines: usize,
     records: u32,
@@ -268,12 +277,17 @@ impl Part {
                 }
                 Keep::All | Keep::At(_) => {}
             }
+            part.failed_filters.add(listed.failed);
+            let start = part.rows.len();
             if of_pvar {
                 for (index, alt) in row_alleles(listed.second).enumerate() {
                     part.push(number, pos, record, index as u16 + 1, listed.first, alt);
                 }
             } else {
                 part.push(number, pos, record, 1, listed.first, listed.second);
+            }
+            if !listed.failed.is_empty() {
+                part.rows[start..].iter_mut().for_each(|row| row.failed = true);
             }
         }
         part
@@ -286,6 +300,7 @@ impl Part {
             fileset: 0,
             record,
             alt,
+            failed: false,
             alleles: self.alleles.len(),
             lengths: (first.len() as u32, second.len() as u32),
         });
@@ -324,6 +339,7 @@ impl Rows {
                 let numbers: Vec<u32> = part.chroms.into_iter().map(|(chrom, highest)| self.number(chrom, highest)).collect();
                 let start = self.alleles.len();
                 self.alleles.push_str(&part.alleles);
+                self.failed_filters.merge(&part.failed_filters);
                 self.rows.extend(part.rows.into_iter().map(|row| Row {
                     chrom: numbers[row.chrom as usize],
                     fileset,

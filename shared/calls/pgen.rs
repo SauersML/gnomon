@@ -10,6 +10,7 @@ use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch, of_file};
 use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::adapt_plink2::{Decoding, DecoderPool, PgenDecoder, PgenHeader, PsamInfo, count_other_allele};
 use crate::files::{ByteRangeSource, open_text_source};
+use crate::filters::FailedFilters;
 use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -25,8 +26,11 @@ pub struct PgenCalls {
     stride: usize,
     /// Whether the hard calls are read where a record stores dosages beside them.
     hard: bool,
-    /// As in [`CallSource::highest`].
+    /// Whether the calls of records that failed a filter are missing.
+    failed_missing: bool,
+    /// As in [`CallSource::highest`] and [`CallSource::failed_filters`].
     highest: Vec<(Chrom, u32)>,
+    failed_filters: FailedFilters,
 }
 
 struct Fileset {
@@ -103,13 +107,21 @@ impl PgenCalls {
             samples,
             filesets,
             hard: false,
+            failed_missing: false,
             highest: Vec::new(),
+            failed_filters: FailedFilters::default(),
         })
     }
 
     /// The same filesets by their hard calls alone.
     pub fn hard_calls(self) -> Self {
         Self { hard: true, ..self }
+    }
+
+    /// The same filesets with the calls of every record missing whose FILTER in the `.pvar` is neither
+    /// PASS nor `.`.
+    pub fn failed_calls_missing(self) -> Self {
+        Self { failed_missing: true, ..self }
     }
 
     /// The rows to `keep` of every fileset, in genome order, and what decodes each
@@ -211,6 +223,7 @@ impl PgenCalls {
     /// Writes `row`'s calls as codes that count its ALT.
     fn codes(&self, decoding: Option<&mut Decoding>, row: &Row, codes: &mut [u8]) -> Result<(), PipelineError> {
         match decoding {
+            _ if row.failed && self.failed_missing => codes.fill(0b01_01_01_01),
             Some(decoding) => decoding.hard_calls(row.record, row.alt, codes)?,
             None => {
                 let pgen = &self.filesets[row.fileset as usize].pgen;
@@ -224,6 +237,10 @@ impl PgenCalls {
 
     /// Writes `row`'s copies of its ALT, in 16,384ths.
     fn dosages(&self, decoding: Option<&mut Decoding>, row: &Row, digits: &mut [i32]) -> Result<(), PipelineError> {
+        if row.failed && self.failed_missing {
+            digits.fill(i32::MIN);
+            return Ok(());
+        }
         if let Some(decoding) = decoding {
             return decoding.dosages(row.record, row.alt, digits);
         }
@@ -265,8 +282,9 @@ impl CallSource for PgenCalls {
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let people = self.samples.len();
-        let (found, records) = self.rows(wanted.into())?;
+        let (mut found, records) = self.rows(wanted.into())?;
         self.highest.clone_from(&found.chroms);
+        self.failed_filters = std::mem::take(&mut found.failed_filters);
         let dosed = |row: &Row| !self.hard && self.filesets[row.fileset as usize].header.holds_dosages(row.record);
         // The records of a batch are in memory with its calls, and one with dosages may be far longer
         // than the hard calls read from it.
@@ -305,6 +323,10 @@ impl CallSource for PgenCalls {
 
     fn highest(&self) -> &[(Chrom, u32)] {
         &self.highest
+    }
+
+    fn failed_filters(&self) -> Option<&FailedFilters> {
+        Some(&self.failed_filters)
     }
 }
 
@@ -429,6 +451,32 @@ mod tests {
             };
             source.for_each_batch(None, budget, &mut note).expect("read");
             assert_eq!(lens, expected, "{budget}");
+        }
+    }
+
+    /// A `.pvar` may say which of its records failed a filter. Their calls are given, or are missing.
+    #[test]
+    fn records_that_failed_a_filter_are_counted_and_can_be_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("cohort");
+        write_fileset(&prefix);
+        let (unfiltered, _) = read_rows(&mut PgenCalls::open(std::slice::from_ref(&prefix)).expect("open"), None, 1 << 20);
+        let pvar = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n\
+                    chr2\t100\ta\tA\tG\t.\tPASS\t.\nchr2\t200\tb\tC\tT\t.\tq10\t.\nchr2\t300\tc\tG\tGA\t.\t.\t.\n\
+                    chr2\t300\td\tG\tC,T\t.\ts50;q10\t.\n1\t50\te\tT\tA\t.\tq10\t.\n";
+        std::fs::write(prefix.with_extension("pvar"), pvar).expect("write pvar");
+        let wanted: Positions = [100, 200, 300].map(|position| (Chrom::parse("2"), position)).into_iter().collect();
+        let failed: FailedFilters =
+            serde_json::from_str(r#"{"failed_filter_records": 2, "failed_filters": {"q10": 2, "s50": 1}}"#).expect("filters");
+        for missing in [false, true] {
+            let mut source = PgenCalls::open(std::slice::from_ref(&prefix)).expect("open");
+            let mut expected = unfiltered[1..].to_vec();
+            if missing {
+                source = source.failed_calls_missing();
+                [1, 3, 4].into_iter().for_each(|row| expected[row].5.fill(None));
+            }
+            assert_eq!(read_rows(&mut source, Some(&wanted), 1 << 20).0, expected, "{missing}");
+            assert_eq!(source.failed_filters(), Some(&failed));
         }
     }
 

@@ -1,4 +1,4 @@
-//! The FILTER of VCF and BCF records: whether a record failed one, and what a run says about those.
+//! The FILTER of VCF, BCF and `.pvar` records: whether a record failed one, and what a run says about those.
 
 use std::collections::BTreeMap;
 

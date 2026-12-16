@@ -244,7 +244,7 @@ pub trait CallSource {
     }
 
     /// The filters that records failed whose calls the last [`for_each_batch`](Self::for_each_batch)
-    /// gave, or gave as missing. `None` for a source of files without a FILTER that it reads.
+    /// gave, or gave as missing. `None` for a source of files without a FILTER.
     fn failed_filters(&self) -> Option<&FailedFilters> {
         None
     }

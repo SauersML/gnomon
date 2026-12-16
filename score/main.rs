@@ -83,7 +83,7 @@ pub struct ScoreArgs {
     #[arg(long, value_enum, value_name = "SEX")]
     pub inferred_sex: Option<InferredSexArg>,
 
-    /// Leave the calls of VCF and BCF records missing whose FILTER is neither PASS nor missing.
+    /// Leave the calls of VCF, BCF and .pvar records missing whose FILTER is neither PASS nor missing.
     /// Without this they count, and the run says how many there were
     #[arg(long)]
     pub set_failed_calls_missing: bool,
@@ -202,12 +202,9 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
     })?;
 
     let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
-    if args.set_failed_calls_missing && !variant_file {
-        return Err(format!(
-            "--set-failed-calls-missing needs a VCF or BCF: gnomon reads no FILTER from '{}'. For a .pgen, leave out the variants that failed first, with plink2 --var-filter.",
-            args.input_path.display()
-        )
-        .into());
+    let no_filter = || format!("--set-failed-calls-missing needs a VCF, BCF or .pgen: '{}' has no FILTER.", args.input_path.display());
+    if args.set_failed_calls_missing && input_format == InputFormat::Dtc {
+        return Err(no_filter().into());
     }
     if variant_file && args.panel.is_some() {
         eprintln!(
@@ -225,8 +222,12 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
             genome_build = genome_build.or(Some((GenomeBuild::Grch38, source)));
         }
         // Said before a score is downloaded.
-        if genome_build.is_none() && filesets.iter().any(|table| gnomon::files::is_pgen_path(table)) {
+        let pgen = gnomon::files::is_pgen_path(&filesets[0]);
+        if genome_build.is_none() && pgen {
             return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
+        }
+        if args.set_failed_calls_missing && !variant_file && !pgen {
+            return Err(no_filter().into());
         }
         Some(filesets)
     };
@@ -251,7 +252,7 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let mut source = match &filesets {
         None => open_variants(&args)?,
-        Some(filesets) => open_filesets(filesets)?,
+        Some(filesets) => open_filesets(filesets, args.set_failed_calls_missing)?,
     };
     let (resolved_score_files, score_regions_map) = resolve_score_files(
         &args.score,
@@ -440,13 +441,14 @@ fn score_files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// Opens the genotype tables of one cohort, all `.bed` or all `.pgen`.
-fn open_filesets(tables: &[PathBuf]) -> Result<Box<dyn CallSource>, PipelineError> {
-    Ok(if gnomon::files::is_pgen_path(&tables[0]) {
-        Box::new(PgenCalls::open(tables)?)
-    } else {
-        Box::new(BedCalls::open(tables)?)
-    })
+/// Opens the genotype tables of one cohort, all `.bed` or all `.pgen`, these with the calls of records
+/// that failed a filter `failed_missing`.
+fn open_filesets(tables: &[PathBuf], failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
+    if !gnomon::files::is_pgen_path(&tables[0]) {
+        return Ok(Box::new(BedCalls::open(tables)?));
+    }
+    let source = PgenCalls::open(tables)?;
+    Ok(Box::new(if failed_missing { source.failed_calls_missing() } else { source }))
 }
 
 /// The genotype tables, `.bed` or `.pgen`, of the PLINK filesets that `path` means, each checked
