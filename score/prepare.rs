@@ -1102,7 +1102,6 @@ pub enum PrepError {
     Invariant(String),
 }
 
-
 pub fn prepare_for_computation(
     fileset_prefixes: &[PathBuf],
     score_files: &[PathBuf],
@@ -1801,6 +1800,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             [-0.0f64, 3.0, 2.0].map(f64::to_bits),
         );
+    }
+
+    #[test]
+    fn a_bim_that_cannot_be_opened_ends_the_rows_with_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefixes = ["a", "b", "c"].map(|name| dir.path().join(name));
+        for prefix in &prefixes {
+            write_bim_fileset(prefix, &["1 a 0 100 A G\n"], 1);
+        }
+        let filesets = build_fileset_paths(&prefixes).unwrap();
+        std::fs::remove_file(prefixes[1].with_extension("bim")).unwrap();
+        let mut rows = BimIterator::new(&filesets).unwrap();
+        assert!(rows.next().unwrap().is_ok());
+        // Passing it over would number the rows of the files after it wrongly.
+        let error = rows.next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("b.bim"), "{error}");
     }
 
     fn write_bim_fileset(prefix: &Path, rows: &[&str], people: usize) {
@@ -2854,11 +2869,11 @@ impl<'a> Iterator for BimIterator<'a> {
                         return Some(item);
                     }
                 }
-                Ok(None) => {
-                    if let Ok(false) = self.next_file() {
-                        return None;
-                    }
-                }
+                Ok(None) => match self.next_file() {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(error) => return Some(Err(error)),
+                },
                 Err(err) => {
                     return Some(Err(map_pipeline_error(err, self.current_path.clone())));
                 }
@@ -2917,16 +2932,7 @@ impl<'i, 'a> BimRows<'i, 'a> {
         for result in rows {
             match result {
                 Ok(record) => records.push(record),
-                Err(PrepError::Parse(msg)) => {
-                    if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                        && seen_invalid_bim_chrs.insert(chr_name.to_string())
-                    {
-                        eprintln!(
-                            "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                        );
-                    }
-                }
-                Err(e) => return Err(e),
+                Err(error) => skip_bim_row(error, seen_invalid_bim_chrs)?,
             }
         }
         records.par_sort_unstable_by_key(|record| (record.key, record.bim_row_index));
@@ -2964,16 +2970,7 @@ impl<'i, 'a> BimRows<'i, 'a> {
             boundaries[fileset].bim_path.display()
         );
         for (_, error) in errors {
-            let PrepError::Parse(msg) = error else {
-                return Err(error);
-            };
-            if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                && seen_invalid_bim_chrs.insert(chr_name.to_string())
-            {
-                eprintln!(
-                    "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                );
-            }
+            skip_bim_row(error, seen_invalid_bim_chrs)?;
         }
         let mut records = Vec::with_capacity(blocks.iter().map(Vec::len).sum());
         for block in blocks {
