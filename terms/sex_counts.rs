@@ -4,8 +4,7 @@
 //! the autosomes, the X PAR and the X non-PAR, and valid calls on the Y PAR and
 //! non-PAR. A `.bed` row stores a missing call as code `0b01` and a heterozygous
 //! call as `0b10`, so both counts can be read off the packed bytes, without
-//! decoding genotypes to dosages or feeding loci to `SexInferenceAccumulator`
-//! one sample at a time.
+//! decoding genotypes to dosages.
 //!
 //! Only the selected rows are read: from the memory map for a local file while
 //! they fit in the memory available to the process, otherwise in batches of
@@ -18,16 +17,13 @@
 
 use std::ops::Range;
 
-use infer_sex::{
-    AlgorithmConstants, Chromosome, DecisionThresholds, EvidenceReport, InferenceConfig,
-    InferenceError, InferenceResult, InferredSex,
-};
 #[cfg(unix)]
 use memmap2::{Advice, UncheckedAdvice};
 use rayon::prelude::*;
 
 use crate::pipeline_error::PipelineError;
 use crate::shared::files::{BedSource, positional_reads_fit_better};
+use crate::terms::sex_call::{EvidenceCounts, LocusClass};
 
 /// Bytes before the first variant row of a `.bed` file (magic number and mode).
 const BED_HEADER_LEN: usize = 3;
@@ -46,157 +42,6 @@ const ROWS_PER_FOLD: u32 = u8::MAX as u32;
 /// Packed bytes per parallel sample range, before rounding. Small enough that a
 /// range's accumulators stay in a core's cache.
 const TARGET_RANGE_BYTES: usize = 16 << 10;
-
-/// The counter a locus feeds in `SexInferenceAccumulator::process_variant`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LocusClass {
-    Autosome,
-    XPar,
-    XNonPar,
-    YPar,
-    YNonPar,
-}
-
-impl LocusClass {
-    pub(super) const ALL: [LocusClass; 5] = [
-        LocusClass::Autosome,
-        LocusClass::XPar,
-        LocusClass::XNonPar,
-        LocusClass::YPar,
-        LocusClass::YNonPar,
-    ];
-
-    /// The class `process_variant` files this locus under, or `None` for an X or
-    /// Y locus outside both the PAR and non-PAR intervals, which it ignores.
-    pub(super) fn of(
-        constants: &AlgorithmConstants,
-        chrom: Chromosome,
-        position: u64,
-    ) -> Option<Self> {
-        match chrom {
-            Chromosome::Autosome => Some(Self::Autosome),
-            Chromosome::X if constants.is_in_x_par(position) => Some(Self::XPar),
-            Chromosome::X if constants.is_in_x_non_par(position) => Some(Self::XNonPar),
-            Chromosome::Y if constants.is_in_y_par(position) => Some(Self::YPar),
-            Chromosome::Y if constants.is_in_y_non_par(position) => Some(Self::YNonPar),
-            Chromosome::X | Chromosome::Y => None,
-        }
-    }
-}
-
-/// The counters `SexInferenceAccumulator` keeps for one sample.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct EvidenceCounts {
-    pub(super) auto_valid: u64,
-    pub(super) auto_het: u64,
-    pub(super) x_par_valid: u64,
-    pub(super) x_par_het: u64,
-    pub(super) x_non_par_valid: u64,
-    pub(super) x_non_par_het: u64,
-    pub(super) y_par_valid: u64,
-    pub(super) y_non_par_valid: u64,
-}
-
-/// `SexInferenceAccumulator::finish` from infer_sex 0.1.2, applied to counts
-/// gathered in bulk.
-///
-/// The accumulator can only be fed one locus at a time, which costs one call per
-/// sample per locus. This mirrors `finish` operation for operation, so every
-/// metric is bit-identical to the crate's;
-/// `finish_counts_matches_the_infer_sex_accumulator` checks that against the
-/// crate itself.
-pub(super) fn finish_counts(
-    config: &InferenceConfig,
-    counts: &EvidenceCounts,
-) -> Result<InferenceResult, InferenceError> {
-    let constants = AlgorithmConstants::from_build(config.build);
-    let platform = config.platform;
-    if platform.n_attempted_autosomes == 0 {
-        return Err(InferenceError::InvalidPlatformCounts(
-            "n_attempted_autosomes must be > 0",
-        ));
-    }
-    if counts.auto_valid > platform.n_attempted_autosomes {
-        return Err(InferenceError::ObservedExceedsAttempted(
-            "observed autosomal variants exceed platform definition",
-        ));
-    }
-    if counts.y_non_par_valid > platform.n_attempted_y_nonpar {
-        return Err(InferenceError::ObservedExceedsAttempted(
-            "observed Y non-PAR variants exceed platform definition",
-        ));
-    }
-
-    let mut report = EvidenceReport {
-        auto_valid_count: counts.auto_valid,
-        auto_het_count: counts.auto_het,
-        x_non_par_valid_count: counts.x_non_par_valid,
-        x_non_par_het_count: counts.x_non_par_het,
-        x_par_valid_count: counts.x_par_valid,
-        x_par_het_count: counts.x_par_het,
-        y_non_par_valid_count: counts.y_non_par_valid,
-        y_par_valid_count: counts.y_par_valid,
-        ..EvidenceReport::default()
-    };
-
-    let total_sex_observed =
-        counts.x_non_par_valid + counts.x_par_valid + counts.y_non_par_valid + counts.y_par_valid;
-    if total_sex_observed == 0 {
-        return Ok(InferenceResult {
-            final_call: InferredSex::Indeterminate,
-            report,
-        });
-    }
-
-    let y_density = if counts.auto_valid == 0 || platform.n_attempted_y_nonpar == 0 {
-        None
-    } else {
-        let auto_rate =
-            (counts.auto_valid as f64 + constants.epsilon) / platform.n_attempted_autosomes as f64;
-        let y_rate = counts.y_non_par_valid as f64 / platform.n_attempted_y_nonpar as f64;
-        Some(y_rate / auto_rate)
-    };
-
-    let x_auto_ratio = if counts.auto_valid == 0 || counts.x_non_par_valid == 0 {
-        None
-    } else {
-        let auto_het_rate = counts.auto_het as f64 / (counts.auto_valid as f64 + constants.epsilon);
-        let x_het_rate =
-            counts.x_non_par_het as f64 / (counts.x_non_par_valid as f64 + constants.epsilon);
-        Some(x_het_rate / (auto_het_rate + constants.epsilon))
-    };
-
-    let composite = match (y_density, x_auto_ratio) {
-        (Some(y), Some(x)) => Some(y / (x + constants.epsilon)),
-        _ => None,
-    };
-
-    report.y_genome_density = y_density;
-    report.x_autosome_het_ratio = x_auto_ratio;
-    report.composite_sex_index = composite;
-
-    let thresholds = config.thresholds.unwrap_or_default();
-    let final_call = classify_sex(y_density, x_auto_ratio, thresholds);
-
-    Ok(InferenceResult { final_call, report })
-}
-
-/// infer_sex 0.1.2's private `classify_sex`.
-fn classify_sex(
-    y_density: Option<f64>,
-    x_auto_ratio: Option<f64>,
-    thresholds: DecisionThresholds,
-) -> InferredSex {
-    let y = y_density.unwrap_or(0.0);
-    let x = x_auto_ratio.unwrap_or(0.0);
-    let calculated_threshold = (thresholds.slope * x) + thresholds.intercept;
-
-    if y > calculated_threshold {
-        InferredSex::Male
-    } else {
-        InferredSex::Female
-    }
-}
 
 /// The variant rows of a `.bed` payload.
 pub(super) struct BedRows<'a> {
@@ -379,8 +224,7 @@ fn count_evidence_batched(
     Ok(evidence)
 }
 
-/// Files each sample's call counts over `n_rows` rows of `class` under the
-/// counters the accumulator keeps for that class.
+/// Files each sample's call counts over `n_rows` rows of `class`.
 fn record_calls(
     evidence: &mut [EvidenceCounts],
     class: LocusClass,
@@ -388,24 +232,7 @@ fn record_calls(
     calls: &CallCounts,
 ) {
     for ((sample, &missing), &het) in evidence.iter_mut().zip(&calls.missing).zip(&calls.het) {
-        let valid = n_rows - missing;
-        match class {
-            LocusClass::Autosome => {
-                sample.auto_valid = valid;
-                sample.auto_het = het;
-            }
-            LocusClass::XPar => {
-                sample.x_par_valid = valid;
-                sample.x_par_het = het;
-            }
-            LocusClass::XNonPar => {
-                sample.x_non_par_valid = valid;
-                sample.x_non_par_het = het;
-            }
-            // The accumulator keeps no heterozygous count on Y.
-            LocusClass::YPar => sample.y_par_valid = valid,
-            LocusClass::YNonPar => sample.y_non_par_valid = valid,
-        }
+        sample.add(class, n_rows - missing, het);
     }
 }
 
@@ -743,7 +570,6 @@ unsafe fn add_row_avx2(packed: &[u8], missing: &mut [u8], het: &mut [u8]) {
 mod tests {
     use super::*;
     use crate::shared::files::ByteRangeSource;
-    use infer_sex::{GenomeBuild, PlatformDefinition, SexInferenceAccumulator, VariantInfo};
     use std::sync::Arc;
 
     /// xorshift64, deterministic across platforms.
@@ -1140,175 +966,6 @@ mod tests {
                         evidence, expected,
                         "{n_samples} samples, {available_bytes} bytes available, batch {batch_bytes}"
                     );
-                }
-            }
-        }
-    }
-
-    fn feed(
-        accumulator: &mut SexInferenceAccumulator,
-        chrom: Chromosome,
-        first_position: u64,
-        valid: u64,
-        het: u64,
-    ) {
-        for offset in 0..valid {
-            accumulator.process_variant(&VariantInfo {
-                chrom,
-                pos: first_position + offset,
-                is_heterozygous: offset < het,
-            });
-        }
-    }
-
-    fn metric_bits(result: &InferenceResult) -> [Option<u64>; 3] {
-        [
-            result.report.y_genome_density.map(f64::to_bits),
-            result.report.x_autosome_het_ratio.map(f64::to_bits),
-            result.report.composite_sex_index.map(f64::to_bits),
-        ]
-    }
-
-    #[test]
-    fn finish_counts_matches_the_infer_sex_accumulator() {
-        let mut rng = TestRng(0xd1b5_4a32_d192_ed03);
-        for case in 0..3000u64 {
-            let build = if case % 2 == 0 {
-                GenomeBuild::Build37
-            } else {
-                GenomeBuild::Build38
-            };
-            let scale = if case % 10 == 0 { 20_000 } else { 60 };
-            let mut counts = EvidenceCounts {
-                auto_valid: rng.below(scale + 1),
-                x_par_valid: rng.below(scale + 1),
-                x_non_par_valid: rng.below(scale + 1),
-                y_par_valid: rng.below(scale / 4 + 1),
-                y_non_par_valid: rng.below(scale / 2 + 1),
-                ..EvidenceCounts::default()
-            };
-            // Zero whole regions so every early return and `None` branch is reached.
-            match case % 6 {
-                0 => counts.auto_valid = 0,
-                1 => counts.x_non_par_valid = 0,
-                2 => counts.y_non_par_valid = 0,
-                3 => {
-                    counts.x_par_valid = 0;
-                    counts.x_non_par_valid = 0;
-                    counts.y_par_valid = 0;
-                    counts.y_non_par_valid = 0;
-                }
-                _ => {}
-            }
-            counts.auto_het = rng.below(counts.auto_valid + 1);
-            counts.x_par_het = rng.below(counts.x_par_valid + 1);
-            counts.x_non_par_het = rng.below(counts.x_non_par_valid + 1);
-            // Mostly consistent platforms, with some too small for the observations.
-            let platform = PlatformDefinition {
-                n_attempted_autosomes: counts.auto_valid + rng.below(scale + 1)
-                    - rng.below(3).min(counts.auto_valid),
-                n_attempted_y_nonpar: (counts.y_non_par_valid + rng.below(scale / 2 + 1))
-                    .saturating_sub(rng.below(3) * (case % 5)),
-            };
-            let thresholds = (case % 3 == 0).then(|| DecisionThresholds {
-                slope: rng.below(1000) as f64 / 250.0,
-                intercept: rng.below(1000) as f64 / 500.0,
-            });
-            let config = InferenceConfig {
-                build,
-                platform,
-                thresholds,
-            };
-
-            let constants = build.algorithm_constants();
-            let mut accumulator = SexInferenceAccumulator::new(config);
-            feed(
-                &mut accumulator,
-                Chromosome::Autosome,
-                1_000_000,
-                counts.auto_valid,
-                counts.auto_het,
-            );
-            feed(
-                &mut accumulator,
-                Chromosome::X,
-                constants.par1_x.0,
-                counts.x_par_valid,
-                counts.x_par_het,
-            );
-            feed(
-                &mut accumulator,
-                Chromosome::X,
-                constants.non_par_x.0,
-                counts.x_non_par_valid,
-                counts.x_non_par_het,
-            );
-            feed(
-                &mut accumulator,
-                Chromosome::Y,
-                constants.par1_y.0,
-                counts.y_par_valid,
-                0,
-            );
-            feed(
-                &mut accumulator,
-                Chromosome::Y,
-                constants.non_par_y.0,
-                counts.y_non_par_valid,
-                0,
-            );
-            let expected = accumulator.finish();
-
-            let actual = finish_counts(&config, &counts);
-            assert_eq!(actual, expected, "case {case}: {counts:?} {platform:?}");
-            if let (Ok(actual), Ok(expected)) = (&actual, &expected) {
-                assert_eq!(metric_bits(actual), metric_bits(expected), "case {case}");
-            }
-        }
-    }
-
-    #[test]
-    fn locus_classes_follow_the_accumulator_intervals() {
-        for build in [GenomeBuild::Build37, GenomeBuild::Build38] {
-            let constants = build.algorithm_constants();
-            let boundaries = [
-                constants.par1_x,
-                constants.non_par_x,
-                constants.par2_x,
-                constants.par1_y,
-                constants.non_par_y,
-                constants.par2_y,
-            ];
-            for (start, end) in boundaries {
-                for position in [start - 1, start, start + 1, end - 1, end, end + 1] {
-                    for chrom in [Chromosome::Autosome, Chromosome::X, Chromosome::Y] {
-                        let class = LocusClass::of(&constants, chrom, position);
-                        let config = InferenceConfig {
-                            build,
-                            platform: PlatformDefinition {
-                                n_attempted_autosomes: 1,
-                                n_attempted_y_nonpar: 1,
-                            },
-                            thresholds: None,
-                        };
-                        let mut accumulator = SexInferenceAccumulator::new(config);
-                        feed(&mut accumulator, chrom, position, 1, 1);
-                        let report = accumulator.finish().unwrap().report;
-                        let expected = if report.auto_valid_count == 1 {
-                            Some(LocusClass::Autosome)
-                        } else if report.x_par_valid_count == 1 {
-                            Some(LocusClass::XPar)
-                        } else if report.x_non_par_valid_count == 1 {
-                            Some(LocusClass::XNonPar)
-                        } else if report.y_par_valid_count == 1 {
-                            Some(LocusClass::YPar)
-                        } else if report.y_non_par_valid_count == 1 {
-                            Some(LocusClass::YNonPar)
-                        } else {
-                            None
-                        };
-                        assert_eq!(class, expected, "{build:?} {chrom:?} {position}");
-                    }
                 }
             }
         }

@@ -5,7 +5,7 @@
 //! also held to their recorded sex.
 
 use super::sex::infer_sex_to_tsv_at;
-use infer_sex::GenomeBuild;
+use crate::adapt_plink2::GenomeBuild;
 use noodles_vcf::variant::RecordBuf;
 use noodles_vcf::variant::io::Write as _;
 use noodles_vcf::variant::record_buf::samples::{Keys, Samples, sample::Value};
@@ -69,7 +69,7 @@ fn relabel_male(extension: &str, text: &str, iid: &str) -> String {
 /// Infers the sex table of the input at `stage/in.<extension>` as GRCh38, the
 /// fixture's build.
 fn infer(stage: &Path, extension: &str) -> String {
-    infer_as(stage, extension, Some(GenomeBuild::Build38))
+    infer_as(stage, extension, Some(GenomeBuild::Grch38))
 }
 
 /// [`infer`] with `build` forced, or inferred when `None`.
@@ -330,8 +330,7 @@ fn a_haploid_alt_call_is_never_heterozygous() {
     assert!(het[4..].iter().all(|count| count != "0"), "{het:?}");
 }
 
-/// Without a Y non-PAR locus the Y density is missing, which infer_sex reads as
-/// zero, calling every sample female. The calls must come from X instead.
+/// Without a Y non-PAR locus nothing is known about the Y, and the calls come from X.
 #[test]
 fn a_panel_without_y_is_called_on_x_in_every_format() {
     let dir = tempfile::tempdir().unwrap();
@@ -464,14 +463,14 @@ fn a_grch38_panel_whose_last_x_probe_is_under_155_7_mb_is_read_as_grch38() {
     assert!(
         column(&table, "Build")
             .iter()
-            .all(|build| build == "Build38"),
+            .all(|build| build == "GRCh38"),
         "{table}"
     );
     assert_recorded_sex(&table, "inferred build");
     let het = column(&table, "X_NonPAR_Het");
     assert!(het[..4].iter().all(|count| count == "0"), "{het:?}");
 
-    let as_grch37 = infer_as(&stage, "bed", Some(GenomeBuild::Build37));
+    let as_grch37 = infer_as(&stage, "bed", Some(GenomeBuild::Grch37));
     let het = column(&as_grch37, "X_NonPAR_Het");
     assert!(
         het[..4]
@@ -626,7 +625,7 @@ fn a_dosage_without_a_call_imports_as_the_nearest_call() {
     for extension in ["vcf", "bcf"] {
         let err = infer_sex_to_tsv_at(
             &stage.join(format!("in.{extension}")),
-            Some(GenomeBuild::Build38),
+            Some(GenomeBuild::Grch38),
             &stage.join(format!("sex.{extension}.tsv")),
         )
         .expect_err("X dosages without GT");

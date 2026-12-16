@@ -1,7 +1,7 @@
 //! In-process Python bindings for the gnomon core.
 //!
 //! This module exposes the same entry points the `gnomon` CLI dispatches to
-//! (`score`, `project`, `terms`, `model`) as a native `#[pymodule]`, plus one
+//! (`score`, `project`, `sex`, `model`) as a native `#[pymodule]`, plus one
 //! standalone helper (`infer_sex`) that returns a call without writing and
 //! re-parsing a TSV. PyO3
 //! loads the compiled `cdylib` directly into the host Python process, so
@@ -24,7 +24,15 @@ use pyo3::prelude::*;
 use gnomon::adapt_plink2::GenomeBuild;
 use gnomon::map::main as map_cli;
 use gnomon::score_main;
-use gnomon::terms::{infer_first_sample_sex, infer_sex_to_tsv};
+use gnomon::terms::{Sex, infer_first_sample_sex, infer_sex_to_tsv, infer_sex_to_tsv_at};
+
+/// The genome build a caller names, as the CLI's `--build` reads it.
+fn parse_build(value: Option<&str>) -> PyResult<Option<GenomeBuild>> {
+    value
+        .map(GenomeBuild::parse)
+        .transpose()
+        .map_err(|err| PyValueError::new_err(err.to_string()))
+}
 
 /// Translate a caller-supplied sex string into the same `InferredSexArg` the
 /// CLI's `--inferred-sex` flag accepts. `None` preserves the full-VCF scan.
@@ -113,11 +121,7 @@ fn project(
     output_manifest: Option<String>,
 ) -> PyResult<String> {
     let genotype_buf = PathBuf::from(&genotype_path);
-    let genome_build = build
-        .as_deref()
-        .map(GenomeBuild::parse)
-        .transpose()
-        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    let genome_build = parse_build(build.as_deref())?;
     let manifest_buf = output_manifest.clone().map(PathBuf::from);
 
     py.detach(|| {
@@ -133,51 +137,53 @@ fn project(
     Ok(output_manifest.unwrap_or(genotype_path))
 }
 
-/// Infer sample metadata terms (currently sex) in-process, writing the sex TSV.
+/// Infer every sample's sex in-process, writing the sex table.
 ///
-/// Mirrors `gnomon terms <GENOTYPE_PATH> --sex`. Returns the path of the
-/// written sex TSV. `sex` must be `True` (the only term inference available),
-/// matching the CLI's requirement that `--sex` be passed.
+/// Mirrors `gnomon sex <GENOTYPE_PATH> [--build 37|38] [--out PREFIX]`. Returns
+/// the path of the table: `<out>.sex.tsv`, or a file beside the genotypes when
+/// `out` is not given.
 #[pyfunction]
-#[pyo3(signature = (genotype_path, sex = true))]
-fn terms(py: Python<'_>, genotype_path: String, sex: bool) -> PyResult<String> {
-    if !sex {
-        return Err(PyValueError::new_err(
-            "No term inference selected. Pass sex=True to run sex inference.",
-        ));
-    }
-
+#[pyo3(signature = (genotype_path, build = None, out = None))]
+fn sex(
+    py: Python<'_>,
+    genotype_path: String,
+    build: Option<String>,
+    out: Option<String>,
+) -> PyResult<String> {
+    let genome_build = parse_build(build.as_deref())?;
     let genotype_buf = PathBuf::from(genotype_path);
-    let output_path = py
-        .detach(|| infer_sex_to_tsv(&genotype_buf, None))
-        .map_err(|err| PyRuntimeError::new_err(format!("gnomon terms failed: {err}")))?;
+    let table = py
+        .detach(|| match out {
+            Some(prefix) => infer_sex_to_tsv_at(
+                &genotype_buf,
+                genome_build,
+                &PathBuf::from(format!("{prefix}.sex.tsv")),
+            ),
+            None => infer_sex_to_tsv(&genotype_buf, genome_build),
+        })
+        .map_err(|err| PyRuntimeError::new_err(format!("gnomon sex failed: {err}")))?;
 
-    Ok(output_path.display().to_string())
+    Ok(table.display().to_string())
 }
 
-/// Infer the first sample's biological sex in-process, returning the call
-/// directly (no TSV written).
+/// Infer the first sample's sex in-process, writing nothing.
 ///
-/// This is the standalone analog of the `infer_sex`/`detect_build` helpers in
-/// the convert_genome spike. Returns `"male"`, `"female"`, `"indeterminate"`,
-/// or `None` when the dataset has no samples.
+/// Returns `"male"`, `"female"`, `"unknown"` when the genotypes cannot tell, or
+/// `None` when the dataset has no samples.
 #[pyfunction]
-#[pyo3(name = "infer_sex", signature = (genotype_path))]
-fn infer_sex_first(py: Python<'_>, genotype_path: String) -> PyResult<Option<&'static str>> {
-    // Leading `::` disambiguates the `infer_sex` crate from this module's
-    // `infer_sex`-named pyfunction wrapper.
-    use ::infer_sex::InferredSex;
-
+#[pyo3(signature = (genotype_path, build = None))]
+fn infer_sex(
+    py: Python<'_>,
+    genotype_path: String,
+    build: Option<String>,
+) -> PyResult<Option<&'static str>> {
+    let genome_build = parse_build(build.as_deref())?;
     let genotype_buf = PathBuf::from(genotype_path);
     let call = py
-        .detach(|| infer_first_sample_sex(&genotype_buf, None))
+        .detach(|| infer_first_sample_sex(&genotype_buf, genome_build))
         .map_err(|err| PyRuntimeError::new_err(format!("gnomon infer_sex failed: {err}")))?;
 
-    Ok(call.map(|sex| match sex {
-        InferredSex::Male => "male",
-        InferredSex::Female => "female",
-        InferredSex::Indeterminate => "indeterminate",
-    }))
+    Ok(call.map(Sex::label))
 }
 
 /// Return a built-in projection model's variant keys as a JSON string.
@@ -201,8 +207,8 @@ fn gnomon_native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("__doc__", "Native in-process gnomon core (PyO3).")?;
     module.add_function(wrap_pyfunction!(score, module)?)?;
     module.add_function(wrap_pyfunction!(project, module)?)?;
-    module.add_function(wrap_pyfunction!(terms, module)?)?;
-    module.add_function(wrap_pyfunction!(infer_sex_first, module)?)?;
+    module.add_function(wrap_pyfunction!(sex, module)?)?;
+    module.add_function(wrap_pyfunction!(infer_sex, module)?)?;
     module.add_function(wrap_pyfunction!(model, module)?)?;
     Ok(())
 }

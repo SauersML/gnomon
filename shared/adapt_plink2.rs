@@ -783,6 +783,19 @@ impl GenomeBuild {
             ))),
         }
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grch37 => "GRCh37",
+            Self::Grch38 => "GRCh38",
+        }
+    }
+}
+
+impl std::fmt::Display for GenomeBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 #[cfg(test)]
