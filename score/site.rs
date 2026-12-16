@@ -95,7 +95,7 @@ pub(crate) fn unseen_alleles<'r>(
 /// it names no single other allele, a candidate beside its effect allele. `None` when neither is
 /// `known`, and when the other goes on from it: two copies of C at a position say nothing about an
 /// insertion C>CA there.
-fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allele: &'r str) -> Option<&'r str> {
+pub(crate) fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allele: &'r str) -> Option<&'r str> {
     let differs = |allele: &&str| !allele.starts_with(known);
     if names_no_single_other_allele(other_allele) {
         let mut candidates = other_allele.split('/').filter(|&allele| allele != UNSEEN);

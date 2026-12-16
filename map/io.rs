@@ -21,6 +21,7 @@ use crate::map::fit::{HwePcaModel, LdWeights, VariantBlockSource, for_each_packe
 use crate::map::project::ProjectionResult;
 use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::pipeline_error::PipelineError;
+use crate::score::site::{UNSEEN, trimmed, unseen_allele};
 use crate::shared::files::{
     BedSource, ReadMetrics, TextSource, VariantCompression, VariantFormat, VariantSource,
     list_variant_paths, open_bed_source, open_text_source, open_variant_source,
@@ -153,6 +154,8 @@ pub enum GenotypeDataset {
 pub struct OrderedSelectionPlan {
     pub indices: Vec<usize>,
     pub match_kinds: Vec<MatchKind>,
+    /// Whether `indices` count the VCF and BCF records without an ALT, one each.
+    counts_reference_records: bool,
 }
 
 impl OrderedSelectionPlan {
@@ -160,6 +163,17 @@ impl OrderedSelectionPlan {
         Self {
             indices,
             match_kinds,
+            counts_reference_records: false,
+        }
+    }
+
+    /// The plan of what [`GenotypeDataset::select_variants_by_keys`] selected, whose
+    /// indices count records without an ALT.
+    pub fn of_model_variants(selection: VariantSelection) -> Self {
+        Self {
+            indices: selection.indices,
+            match_kinds: selection.match_kinds,
+            counts_reference_records: true,
         }
     }
 }
@@ -2463,6 +2477,8 @@ struct ModelKeySelector<'a> {
     /// orientation already holds: two dataset rows at one locus with the same
     /// allele pair reversed. The convention settles which row is the variant.
     contested: Vec<ContestedRecord>,
+    /// Records at a requested position that name one allele, with their indices.
+    one_allele: Vec<(usize, VariantKey)>,
 }
 
 /// True when the two alleles are one insertion or deletion: different lengths,
@@ -2472,6 +2488,18 @@ struct ModelKeySelector<'a> {
 fn is_indel_pair(alleles: &(String, String)) -> bool {
     let (a, b) = alleles;
     a.len() != b.len() && (a.starts_with(b.as_str()) || b.starts_with(a.as_str()))
+}
+
+/// The allele a record names alone, and whether it stands first. `0` in a `.bim` and
+/// [`UNSEEN`] elsewhere are written for an allele that nobody in the dataset carries.
+fn lone_allele(key: &VariantKey) -> Option<(&str, bool)> {
+    let (first, second) = key.alleles.as_ref()?;
+    let unseen = |allele: &str| matches!(allele, "0" | UNSEEN);
+    match (unseen(first), unseen(second)) {
+        (false, true) => Some((first.as_str(), true)),
+        (true, false) => Some((second.as_str(), false)),
+        _ => None,
+    }
 }
 
 /// A dataset record matching a model variant that an earlier record of the
@@ -2533,6 +2561,7 @@ impl<'a> ModelKeySelector<'a> {
             swap_matches: 0,
             ambiguous: Vec::new(),
             contested: Vec::new(),
+            one_allele: Vec::new(),
         }
     }
 
@@ -2543,6 +2572,7 @@ impl<'a> ModelKeySelector<'a> {
             .get(&(key.chromosome.as_str(), key.position))
             .copied()
             .unwrap_or(usize::MAX);
+        let at_model_position = slot != usize::MAX;
         let (mut exact, mut wildcard, mut swap) = (None, None, None);
         while slot != usize::MAX {
             let requested = self.unique_keys[slot];
@@ -2559,6 +2589,16 @@ impl<'a> ModelKeySelector<'a> {
                 swap = Some(slot);
             }
             slot = self.next_at_position[slot];
+        }
+
+        if at_model_position
+            && exact.is_none()
+            && swap.is_none()
+            && lone_allele(&key).is_some()
+        {
+            self.one_allele.push((self.dataset_index, key));
+            self.dataset_index += 1;
+            return;
         }
 
         if let (Some(exact_slot), Some(swap_slot), None) = (exact, swap, wildcard) {
@@ -2759,9 +2799,55 @@ impl<'a> ModelKeySelector<'a> {
         );
     }
 
+    /// Gives each record that names one allele to every model variant at its position
+    /// with that allele, by the rule that scores such a record ([`unseen_allele`]),
+    /// where no record that names both alleles holds the variant. Everyone called there
+    /// has two copies of the allele. An insertion or a deletion stays absent: one of its
+    /// alleles alone does not tell it from its reverse.
+    fn place_one_allele_records(&mut self) {
+        let records = std::mem::take(&mut self.one_allele);
+        if records.is_empty() {
+            return;
+        }
+        let count = records.len();
+        let (mut placed, mut unused) = (0usize, 0usize);
+        for (dataset_index, key) in records {
+            let Some((known, known_is_first)) = lone_allele(&key) else {
+                continue;
+            };
+            let placed_before = placed;
+            let mut slot = self.positions[&(key.chromosome.as_str(), key.position)];
+            while slot != usize::MAX {
+                let kind = match &self.unique_keys[slot].alleles {
+                    None => Some(MatchKind::Wildcard),
+                    Some(pair) if is_indel_pair(pair) => None,
+                    Some((a, b)) => unseen_allele(known, a, b).map(|_| {
+                        if (trimmed(a, b).0 == known) == known_is_first {
+                            MatchKind::Exact
+                        } else {
+                            MatchKind::Swap
+                        }
+                    }),
+                };
+                if let Some(kind) = kind
+                    && self.matched_indices[slot].is_none()
+                {
+                    self.assign(slot, kind, key.clone(), dataset_index);
+                    placed += 1;
+                }
+                slot = self.next_at_position[slot];
+            }
+            unused += usize::from(placed == placed_before);
+        }
+        eprintln!(
+            "> Model-key selection: {count} dataset variant(s) at model positions name one allele; {placed} model variant(s) take their calls from them, and {unused} of them match none."
+        );
+    }
+
     fn finish(mut self) -> VariantSelection {
         self.resolve_contested();
         self.resolve_ambiguous();
+        self.place_one_allele_records();
         let Self {
             unique_keys,
             matched_indices,
@@ -3717,75 +3803,7 @@ impl VcfLikeDataset {
 
     pub fn variant_keys_all(&self) -> Result<Vec<VariantKey>, VariantIoError> {
         let mut keys = Vec::new();
-        let mut sorted_positions = ChromPositionSortState::default();
-        let mut record_number = 0usize;
-
-        for part in &self.parts {
-            let (mut reader, compression, format, _) = create_variant_reader_for_file(part)
-                .inspect_err(|err| {
-                    print_variant_diagnostics(
-                        part,
-                        None,
-                        None,
-                        "initializing variant reader for LD window",
-                        err,
-                    );
-                })?;
-            let header = reader.read_header(part).map_err(|err| {
-                print_variant_diagnostics(
-                    part,
-                    Some(compression),
-                    Some(format),
-                    "reading variant header",
-                    &err,
-                );
-                VariantIoError::Io(err)
-            })?;
-
-            scan_record_keys(
-                &mut reader,
-                &header,
-                |err| {
-                    print_variant_diagnostics(
-                        part,
-                        Some(compression),
-                        Some(format),
-                        "scanning variant records",
-                        err,
-                    );
-                },
-                |record| {
-                    record_number += 1;
-
-                    let Some(position) = record.position else {
-                        return Err(VariantIoError::Decode(
-                            "variant position missing from record".to_string(),
-                        ));
-                    };
-                    let pos = position as u64;
-                    validate_chrom_position_sorted(
-                        &mut sorted_positions,
-                        &record.chromosome,
-                        pos,
-                        record_number,
-                    )
-                    .map_err(VariantIoError::from)?;
-                    let alternate_bases = record.alternate_bases.map_err(|err| {
-                        VariantIoError::Decode(format!("failed to read alternate allele: {err}"))
-                    })?;
-                    for alt_allele in &alternate_bases {
-                        keys.push(VariantKey::new_with_alleles(
-                            &record.chromosome,
-                            pos,
-                            &record.reference_bases,
-                            alt_allele,
-                        ));
-                    }
-                    Ok(())
-                },
-            )?;
-        }
-
+        self.scan_variant_list_keys(false, |key| keys.push(key))?;
         Ok(keys)
     }
 
@@ -3804,14 +3822,16 @@ impl VcfLikeDataset {
         keys: &[VariantKey],
     ) -> Result<VariantSelection, VariantIoError> {
         let mut selector = ModelKeySelector::new(keys);
-        self.scan_variant_list_keys(|key| selector.observe(key))?;
+        self.scan_variant_list_keys(true, |key| selector.observe(key))?;
         Ok(selector.finish())
     }
 
     /// Offers the key of every ALT of every record to `visit`, in file order,
-    /// checking position order along the way.
+    /// checking position order along the way. With `reference_records`, a record
+    /// without an ALT is offered too, with [`UNSEEN`] in its place.
     fn scan_variant_list_keys(
         &self,
+        reference_records: bool,
         mut visit: impl FnMut(VariantKey),
     ) -> Result<(), VariantIoError> {
         let mut record_number = 0usize;
@@ -3870,7 +3890,9 @@ impl VcfLikeDataset {
                     let alternate_bases = record.alternate_bases.map_err(|err| {
                         VariantIoError::Decode(format!("failed to read alternate allele: {err}"))
                     })?;
-                    for alt_allele in &alternate_bases {
+                    let unseen = (reference_records && alternate_bases.is_empty())
+                        .then(|| UNSEEN.to_string());
+                    for alt_allele in alternate_bases.iter().chain(&unseen) {
                         visit(VariantKey::new_with_alleles(
                             &record.chromosome,
                             pos,
@@ -3896,7 +3918,7 @@ impl VcfLikeDataset {
         let mut match_kinds = Vec::new();
         let mut matched = HashSet::new();
         let mut record_idx = 0usize;
-        self.scan_variant_list_keys(|key| {
+        self.scan_variant_list_keys(false, |key| {
             if let Some((status, requested_key)) = filter.match_key(&key)
                 && matched.insert(requested_key.clone())
             {
@@ -4121,6 +4143,8 @@ pub struct VcfLikeVariantBlockSource {
     /// Whether a record carrying GT decodes its calls, leaving DS and GP to the
     /// records without GT. Off by default, so a dosage wins wherever it exists.
     calls_over_dosages: bool,
+    /// Whether a record without an ALT is a variant, with [`UNSEEN`] as its ALT.
+    reference_records: bool,
     sample_names: Arc<Vec<String>>,
     n_samples: usize,
     variant_count: Arc<VariantCountTracker>,
@@ -4146,10 +4170,11 @@ pub struct VcfLikeVariantBlockSource {
     spool_root: Option<PathBuf>,
     block_keys: Vec<VariantKey>,
     collected_keys: Vec<VariantKey>,
-    /// For a selection not in file order: the selection position of each
-    /// selected variant index. `None` when the selection ascends.
-    selected_positions: Option<HashMap<usize, usize>>,
-    /// Variants such a selection has read ahead of their turn, by variant index.
+    /// The selection's positions in the order the file holds their variants.
+    reading_order: Vec<usize>,
+    /// How many positions of `reading_order` the stream has read.
+    positions_read: usize,
+    /// Variants read ahead of their turn, by selection position.
     read_ahead: HashMap<usize, ReadAheadVariant>,
 }
 
@@ -4750,20 +4775,15 @@ impl VcfLikeVariantBlockSource {
             SelectionPlan::Ordered(selection) => Some(selection.indices.as_slice()),
             SelectionPlan::All | SelectionPlan::ByKeys(_) => None,
         };
-        let selected_positions = match selected_indices {
-            Some(indices) if indices.windows(2).any(|pair| pair[0] >= pair[1]) => {
-                let mut positions = HashMap::with_capacity(indices.len());
-                for (position, &index) in indices.iter().enumerate() {
-                    if positions.insert(index, position).is_some() {
-                        return Err(VariantIoError::Decode(format!(
-                            "variant index {index} is selected more than once"
-                        )));
-                    }
-                }
-                Some(positions)
-            }
-            _ => None,
-        };
+        let mut reading_order: Vec<usize> =
+            (0..selected_indices.map_or(0, <[usize]>::len)).collect();
+        if let Some(indices) = selected_indices {
+            reading_order.sort_by_key(|&position| indices[position]);
+        }
+        let reference_records = matches!(
+            &selection_plan,
+            SelectionPlan::Ordered(selection) if selection.counts_reference_records
+        );
         let n_samples = sample_names.len();
         let n_variants_hint = variant_count.get();
         let filtered_variants_hint = match &selection_plan {
@@ -4793,6 +4813,7 @@ impl VcfLikeVariantBlockSource {
             prefer_ds: false,
             haploid_calls_as_homozygous: false,
             calls_over_dosages: false,
+            reference_records,
             sample_names,
             n_samples,
             variant_count,
@@ -4816,7 +4837,8 @@ impl VcfLikeVariantBlockSource {
             spool_root: None,
             block_keys: Vec::new(),
             collected_keys: Vec::new(),
-            selected_positions,
+            reading_order,
+            positions_read: 0,
             read_ahead: HashMap::new(),
         };
         if !source.parts.is_empty() {
@@ -5042,6 +5064,7 @@ impl VariantBlockSource for VcfLikeVariantBlockSource {
         self.sorted_positions.clear();
         self.block_keys.clear();
         self.collected_keys.clear();
+        self.positions_read = 0;
         self.read_ahead.clear();
         if matches!(self.selection_plan, SelectionPlan::ByKeys(_)) {
             if !self.selection_finalized {
@@ -5191,6 +5214,10 @@ impl VcfLikeVariantBlockSource {
             ));
         }
 
+        // GP has a value for each genotype of the alleles named, so without an ALT it
+        // has one, and the calls say as much.
+        let calls_over_dosages = self.calls_over_dosages
+            || self.current_alt_alleles.first().is_some_and(|alt| alt == UNSEEN);
         let decoded_calls = match self.format {
             Some(VariantFormat::Vcf) => decode_vcf_record(
                 &self.vcf_record,
@@ -5199,7 +5226,7 @@ impl VcfLikeVariantBlockSource {
                 self.n_samples,
                 self.prefer_ds,
                 self.haploid_calls_as_homozygous,
-                self.calls_over_dosages,
+                calls_over_dosages,
                 dest,
             )?,
             Some(VariantFormat::Bcf) => {
@@ -5215,7 +5242,7 @@ impl VcfLikeVariantBlockSource {
                     self.n_samples,
                     self.prefer_ds,
                     self.haploid_calls_as_homozygous,
-                    self.calls_over_dosages,
+                    calls_over_dosages,
                     dest,
                 )?
             }
@@ -5279,7 +5306,6 @@ impl VcfLikeVariantBlockSource {
                     })?;
                     self.current_alt_alleles.push(allele.to_string());
                 }
-                Ok(())
             }
             Some(VariantFormat::Bcf) => {
                 for alt in self.bcf_record.alternate_bases().iter() {
@@ -5290,10 +5316,13 @@ impl VcfLikeVariantBlockSource {
                     })?;
                     self.current_alt_alleles.push(allele.to_string());
                 }
-                Ok(())
             }
-            None => Ok(()),
+            None => return Ok(()),
         }
+        if self.reference_records && self.current_alt_alleles.is_empty() {
+            self.current_alt_alleles.push(UNSEEN.to_string());
+        }
+        Ok(())
     }
 
     fn count_current_alt_alleles(&self) -> Result<usize, VariantIoError> {
@@ -5498,13 +5527,10 @@ impl VcfLikeVariantBlockSource {
 
         while filled < max_variants && self.emitted + filled < target_total {
             let position = self.emitted + filled;
-            let target_index = indices[position];
             let offset = filled * self.n_samples;
             let dest = &mut storage[offset..offset + self.n_samples];
 
-            if !self.read_ahead.is_empty()
-                && let Some(variant) = self.read_ahead.remove(&target_index)
-            {
+            if let Some(variant) = self.read_ahead.remove(&position) {
                 dest.copy_from_slice(&variant.dosages);
                 self.push_selected_variant(variant.key);
                 filled += 1;
@@ -5515,32 +5541,24 @@ impl VcfLikeVariantBlockSource {
                 break;
             };
 
-            if current_index == target_index {
-                let key = self.decode_selected_variant(alt_index, swap_at(position), dest)?;
-                self.push_selected_variant(key);
-                filled += 1;
-                continue;
-            }
-
-            // A selection that lists one locus's variants in another order than
-            // the file, such as a model holding a site's ALTs in another order,
-            // reads the variants it needs later ahead of their turn.
-            if let Some(&later) = self
-                .selected_positions
-                .as_ref()
-                .and_then(|positions| positions.get(&current_index))
+            // A model may list one locus's variants in another order than the file, and
+            // takes a record without an ALT for every variant at its site: what is
+            // needed later is decoded now, ahead of its turn.
+            while let Some(&wanted) = self.reading_order.get(self.positions_read)
+                && indices[wanted] == current_index
             {
-                let mut dosages = vec![0.0; self.n_samples];
-                let key = self.decode_selected_variant(alt_index, swap_at(later), &mut dosages)?;
-                self.read_ahead
-                    .insert(current_index, ReadAheadVariant { dosages, key });
-                continue;
-            }
-
-            if current_index > target_index {
-                return Err(VariantIoError::Decode(format!(
-                    "variant index {target_index} requested by PCA list not found in dataset",
-                )));
+                self.positions_read += 1;
+                if wanted == position {
+                    let key = self.decode_selected_variant(alt_index, swap_at(wanted), dest)?;
+                    self.push_selected_variant(key);
+                    filled += 1;
+                } else {
+                    let mut dosages = vec![0.0; self.n_samples];
+                    let key =
+                        self.decode_selected_variant(alt_index, swap_at(wanted), &mut dosages)?;
+                    self.read_ahead
+                        .insert(wanted, ReadAheadVariant { dosages, key });
+                }
             }
         }
 
@@ -9116,14 +9134,140 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
             assert_eq!(keys, model_keys, "block width {width}");
         }
 
+        // One variant may stand at several places of a selection.
         let repeated = SelectionPlan::Ordered(OrderedSelectionPlan::new(
             vec![2, 0, 2],
             vec![MatchKind::Exact; 3],
         ));
-        assert!(matches!(
-            dataset.block_source_with_plan(repeated),
-            Err(GenotypeIoError::Variant(VariantIoError::Decode(_)))
-        ));
+        let mut source = dataset.block_source_with_plan(repeated).unwrap();
+        let mut storage = vec![f64::NAN; 6];
+        assert_eq!(source.next_block_into(3, &mut storage).unwrap(), 3);
+        assert_eq!(storage, [1.0, 2.0, 0.0, 1.0, 1.0, 2.0]);
+    }
+
+    /// A row that names one allele stands for every SNP of the model at its position
+    /// with that allele, whichever place either has it in. A row that names both goes
+    /// first, wherever it stands in the file, an indel stays absent, and the rows of one
+    /// allele say nothing about the dataset's allele order.
+    #[test]
+    fn a_row_that_names_one_allele_is_each_snp_that_has_it() {
+        use super::ModelKeySelector;
+
+        let key = |position, a, b| VariantKey::new_with_alleles("1", position, a, b);
+        let requested = [
+            key(100, "A", "G"),
+            key(200, "A", "G"),
+            key(300, "A", "G"),
+            key(400, "A", "G"),
+            key(500, "A", "G"),
+            key(600, "T", "TA"),
+            key(700, "A", "C"),
+            key(700, "A", "G"),
+            VariantKey::new("1", 900),
+        ];
+        let mut selector = ModelKeySelector::new(&requested);
+        for row in [
+            key(100, "A", "0"),
+            key(200, "G", "0"),
+            key(300, ".", "G"),
+            key(400, "C", "0"),
+            key(500, "A", "0"),
+            key(500, "G", "A"),
+            key(600, "T", "0"),
+            key(700, "0", "A"),
+            key(900, "C", "0"),
+            key(900, "C", "T"),
+        ] {
+            selector.observe(row);
+        }
+        assert_eq!((selector.exact_matches, selector.swap_matches), (0, 1));
+        let found = selector.finish();
+        assert_eq!(found.indices, [0, 1, 2, 5, 7, 7, 9]);
+        assert_eq!(
+            found.match_kinds,
+            [
+                MatchKind::Exact,
+                MatchKind::Swap,
+                MatchKind::Exact,
+                MatchKind::Swap,
+                MatchKind::Swap,
+                MatchKind::Swap,
+                MatchKind::Wildcard,
+            ]
+        );
+        assert_eq!(found.missing, [requested[3].clone(), requested[5].clone()]);
+    }
+
+    /// A model's variants are found in records without an ALT too, and decoded from
+    /// their calls, whatever else the records hold. A fit reads the ALTs alone.
+    #[test]
+    fn records_without_an_alt_are_calls_of_a_models_variants() {
+        use noodles_vcf::variant::io::Write as _;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("reference.vcf");
+        fs::write(
+            &path,
+            "\
+##fileformat=VCFv4.2
+##contig=<ID=1>
+##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
+##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype probabilities\">
+#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2
+1\t100\t.\tA\t.\t.\tPASS\t.\tGT\t0/0\t./.
+1\t200\t.\tC\t.\t.\tPASS\t.\tGT:GP\t0/0:1\t0/0:1
+1\t300\t.\tG\tA\t.\tPASS\t.\tGT\t0/1\t1/1
+",
+        )
+        .unwrap();
+        let bcf_path = dir.path().join("reference.bcf");
+        let mut reader = VcfReader::new(BufReader::new(File::open(&path).unwrap()));
+        let header = reader.read_header().unwrap();
+        let mut writer = noodles_bcf::io::Writer::new(File::create(&bcf_path).unwrap());
+        writer.write_header(&header).unwrap();
+        let mut record = RecordBuf::default();
+        while reader.read_record_buf(&header, &mut record).unwrap() != 0 {
+            writer.write_variant_record(&header, &record).unwrap();
+        }
+        writer.try_finish().unwrap();
+
+        let key = |position, a, b| VariantKey::new_with_alleles("1", position, a, b);
+        let model_keys = [
+            key(100, "A", "G"),
+            key(200, "T", "C"),
+            key(200, "C", "A"),
+            key(300, "G", "A"),
+        ];
+        for path in [&path, &bcf_path] {
+            let dataset = GenotypeDataset::open(path, None).unwrap();
+            assert_eq!(
+                dataset.variant_keys_for_plan(&SelectionPlan::All).unwrap(),
+                [key(300, "G", "A")]
+            );
+            let selection = dataset.select_variants_by_keys(&model_keys).unwrap();
+            assert_eq!(selection.indices, [0, 1, 1, 2]);
+            assert!(selection.missing.is_empty());
+            let plan = SelectionPlan::Ordered(OrderedSelectionPlan::of_model_variants(selection));
+            let mut source = dataset.block_source_with_plan(plan).unwrap();
+            for width in [1, 4] {
+                source.reset().unwrap();
+                let mut storage = vec![f64::NAN; 2 * width];
+                let mut observed = Vec::new();
+                loop {
+                    let filled = source.next_block_into(width, &mut storage).unwrap();
+                    if filled == 0 {
+                        break;
+                    }
+                    observed.extend(storage[..2 * filled].iter().map(|dosage| {
+                        (!dosage.is_nan()).then_some(*dosage)
+                    }));
+                }
+                let copies = [0.0, 2.0, 2.0, 0.0, 0.0, 1.0, 2.0].map(Some);
+                assert_eq!(observed[0], copies[0], "{}", path.display());
+                assert_eq!(observed[1], None, "{}", path.display());
+                assert_eq!(observed[2..], copies[1..], "{}", path.display());
+            }
+        }
     }
 
     /// The PLINK readers key A1/A2, so a model fit on a VCF (REF/ALT) meets the
