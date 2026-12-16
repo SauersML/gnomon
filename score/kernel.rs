@@ -155,7 +155,7 @@ fn look_up<const W: usize, const G: usize>(tables: &[[i64; W]], keys: &[u8], sum
 /// `a + b` lane by lane: whole vectors at the widths blocks take, so that a sum stays in one
 /// register whatever the optimizer makes of the loop around it.
 #[inline(always)]
-fn plus<const W: usize>(mut a: [i64; W], b: &[i64; W]) -> [i64; W] {
+pub(crate) fn plus<const W: usize>(mut a: [i64; W], b: &[i64; W]) -> [i64; W] {
     if W % 8 == 0 {
         for (a, b) in a.as_chunks_mut::<8>().0.iter_mut().zip(b.as_chunks::<8>().0) {
             *a = (Simd::from_array(*a) + Simd::from_array(*b)).to_array();
