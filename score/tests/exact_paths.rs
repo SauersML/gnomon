@@ -441,8 +441,8 @@ impl NativePanel {
                         Field::Gt => (gt.to_string(), call),
                         Field::GtDs => match rng.below(16) {
                             0..=3 => (format!("{gt}:."), call),
-                            // 2 - 2.000001 = -1e-6 is inside the DS tolerance, so REF clamps to zero.
-                            4 => (format!("{gt}:2.000001"), Some((2_000_001, 0))),
+                            // Past two copies by its rounding, so it is two.
+                            4 => (format!("{gt}:2.000001"), Some((2_000_000, 0))),
                             _ => {
                                 let (ds, alt) = random_decimal(rng, 2);
                                 (format!("{gt}:{ds}"), Some((alt, 2_000_000 - alt)))
@@ -451,8 +451,17 @@ impl NativePanel {
                         Field::Gp => match rng.below(6) {
                             0 => (".".to_string(), None),
                             _ => {
-                                let [(p0, q0), (p1, q1), (p2, q2)] = std::array::from_fn(|_| random_decimal(rng, 1));
-                                (format!("{p0},{p1},{p2}"), Some((q1 + 2 * q2, 2 * q0 + q1)))
+                                // Two cuts of one into three probabilities, some without their trailing zeros.
+                                let [(_, a), (_, b)] = std::array::from_fn(|_| random_decimal(rng, 1));
+                                let parts = [a.min(b), (a - b).abs(), 1_000_000 - a.max(b)];
+                                let texts = parts.map(|part| {
+                                    let (mut digits, mut places) = (part as i64, 6);
+                                    while places > 0 && digits % 10 == 0 && rng.below(4) != 0 {
+                                        (digits, places) = (digits / 10, places - 1);
+                                    }
+                                    decimal_text(digits, places)
+                                });
+                                (texts.join(","), Some((parts[1] + 2 * parts[2], 2 * parts[0] + parts[1])))
                             }
                         },
                     };
@@ -998,6 +1007,26 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
             let reported = lines.lines().filter(|line| line.starts_with(&format!("{name}\t"))).count();
             assert_eq!(rows, counted + reported, "{input} {name}: {rows} rows, {counted} variants, {reported} lines");
         }
+        // Rows naming one variant all match it. S1's six rows weigh 8.5, and G/A and A/. match with
+        // 2.5; S2's five weigh 9, and three match with 6. A run without the report counts alike.
+        let output = Command::new(SCORE_BIN)
+            .current_dir(dir.path())
+            .env("GNOMON_CACHE_DIR", dir.path().join("cache"))
+            .arg("--out")
+            .arg(dir.path().join("plain").join(input.replace('.', "_")))
+            .arg(&score)
+            .arg(dir.path().join(input))
+            .output()?;
+        assert_success(&output);
+        for out in [dir.path().to_path_buf(), dir.path().join("plain")] {
+            assert_eq!(
+                fs::read_to_string(out.join(format!("{}.matched.tsv", input.replace('.', "_"))))?,
+                "#score\trows_matched\trows_unmatched\tunmatched_weight_share\n\
+                 S1\t2\t4\t0.705882\nS2\t3\t2\t0.333333\n",
+                "{input}, {}",
+                out.display()
+            );
+        }
     }
 
     // With S2 restricted to 1:100-250, its 1:300 row is outside the region instead.
@@ -1027,6 +1056,7 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         std::slice::from_ref(&score),
         None,
         Some(&regions),
+        None,
         Some(&vcf_report),
     )
     .map_err(|error| error as Box<dyn Error>)?;

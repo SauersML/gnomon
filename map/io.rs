@@ -22,6 +22,7 @@ use crate::map::matching::build_of_contigs;
 use crate::map::projection_model::{ProjectionModel, SourceIdentity, projection_file_path};
 use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::pipeline_error::PipelineError;
+use crate::score::native_vcf::names_no_alternate;
 use crate::score::site::DATA_FIELDS;
 use crate::shared::files::{
     BedSource, ReadMetrics, TextSource, VariantCompression, VariantFormat, VariantSource,
@@ -4170,15 +4171,13 @@ impl VcfLikeVariantBlockSource {
     pub(crate) fn block_end(&self) -> Result<Option<u64>, VariantIoError> {
         if let (Some(VariantFormat::Bcf), Some(header)) = (self.format, &self.header) {
             for allele in self.bcf_record.alternate_bases().iter() {
-                if !is_unspecified(allele?) {
+                if !names_no_alternate(allele?) {
                     return Ok(None);
                 }
             }
             return Ok(info_end(&self.bcf_record.info(), header)?);
         }
-        let alternates = self.vcf_record.alternate_bases();
-        let alternates = alternates.as_ref();
-        if !alternates.is_empty() && !alternates.split(',').all(is_unspecified) {
+        if !names_no_alternate(self.vcf_record.alternate_bases().as_ref()) {
             return Ok(None);
         }
         let info = self.vcf_record.info();
@@ -4241,11 +4240,6 @@ impl VcfLikeVariantBlockSource {
         self.tail_order_verified = true;
         Ok(())
     }
-}
-
-/// Whether an ALT stands for any allele that is not the reference.
-pub(crate) fn is_unspecified(allele: &str) -> bool {
-    matches!(allele, "." | "<NON_REF>" | "<*>")
 }
 
 /// INFO's END.

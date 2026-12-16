@@ -3,8 +3,7 @@
 
 use super::io::{
     GenotypeDataset, GenotypeIoError, PlinkIoError, ProjectionOutputPaths, VariantLines,
-    VcfLikeDataset, create_projection_matrix_sink_at, is_unspecified,
-    save_projection_output_manifest,
+    VcfLikeDataset, create_projection_matrix_sink_at, save_projection_output_manifest,
 };
 use super::main::MapDriverError;
 use super::matching::{
@@ -17,6 +16,7 @@ use super::projection_model::{ProjectionModel, triangle};
 use crate::adapt_plink2::GenomeBuild;
 use crate::memory::memory_bytes;
 use crate::output::{ensure_output_writable, write_atomically};
+use crate::score::native_vcf::names_no_alternate;
 use crate::shared::files::BedSource;
 use rayon::prelude::*;
 use std::io::Write;
@@ -76,6 +76,7 @@ fn load_model(
 
 /// Projects everyone in a dataset, and returns the files written.
 pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, MapDriverError> {
+    crate::files::forget_remote_text();
     println!("=== Sample projection into PCA space ===");
     crate::parallel::init_global_thread_pool();
     let dataset = GenotypeDataset::open_to_project(&request.genotype_path, request.genome_build)?;
@@ -596,7 +597,7 @@ impl<'a> RecordRounds<'a> {
                 continue;
             }
             let named: Vec<Option<&[u8]>> =
-                if alternates.iter().all(|allele| is_unspecified(allele)) {
+                if alternates.iter().all(|allele| names_no_alternate(allele)) {
                     vec![None]
                 } else {
                     alternates
@@ -1211,7 +1212,10 @@ mod tests {
     #[test]
     fn a_file_with_every_variant_leaves_none_out() {
         let fixture = Fixture::new(snps(VARIANTS));
-        let calls: Vec<f64> = cohort(1, VARIANTS, 2).iter().map(|call| call.min(1.0)).collect();
+        let calls: Vec<f64> = cohort(1, VARIANTS, 2)
+            .iter()
+            .map(|call| call.min(1.0))
+            .collect();
         let others: Vec<f64> = calls.iter().map(|call| 2.0 - call).collect();
         for (name, calls) in [("no_second", &calls), ("no_first", &others)] {
             let bed = fixture.bed(&format!("{name}.bed"), calls, &fixture.keys);
