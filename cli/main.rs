@@ -488,16 +488,12 @@ fn run(command: Command) -> CliResult {
 }
 
 fn run_score(args: ScoreArgs) -> CliResult {
-    let build = args.build.map(|build| match build {
-        GenomeBuild::Grch37 => "GRCh37".to_string(),
-        GenomeBuild::Grch38 => "GRCh38".to_string(),
-    });
     score_main::run_gnomon_with_args(
         args.genotypes,
         args.score,
         args.inputs.keep,
         args.inputs.reference,
-        build,
+        args.build.map(|build| build.to_string()),
         args.inputs.panel,
         args.inputs.inferred_sex,
         args.emit_components,

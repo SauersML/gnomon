@@ -11,8 +11,8 @@ no second execution path.
 '/data/arrays'
 """
 
-from ._gnomon import infer_sex, model, project, score, terms
+from ._gnomon import infer_sex, model, project, score, sex
 
-__all__ = ["score", "project", "terms", "infer_sex", "model"]
+__all__ = ["score", "project", "sex", "infer_sex", "model"]
 
 __version__ = "0.2.0"

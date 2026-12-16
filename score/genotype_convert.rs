@@ -20,7 +20,6 @@ use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 // direct dependency on `convert_genome`.
 pub use convert_genome::cli::Sex as ConvertSex;
 use flate2::read::MultiGzDecoder;
-use infer_sex::{GenomeBuild, InferredSex};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
@@ -28,7 +27,8 @@ use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::terms::infer_first_sample_sex;
+use crate::adapt_plink2::GenomeBuild;
+use crate::terms::{Sex as InferredSex, infer_first_sample_sex};
 
 /// Reference genome sources: (FASTA URL, optional FAI URL)
 /// Sources with pre-built .fai indexes are preferred as they're more reliable
@@ -88,9 +88,9 @@ pub enum InputFormat {
 fn parse_genome_build_hint(build: &str) -> Option<GenomeBuild> {
     let lower = build.to_ascii_lowercase();
     if lower.contains("37") || lower.contains("hg19") || lower.contains("grch37") {
-        Some(GenomeBuild::Build37)
+        Some(GenomeBuild::Grch37)
     } else if lower.contains("38") || lower.contains("hg38") || lower.contains("grch38") {
-        Some(GenomeBuild::Build38)
+        Some(GenomeBuild::Grch38)
     } else {
         None
     }
@@ -100,7 +100,7 @@ fn to_convert_sex(inferred: InferredSex) -> Sex {
     match inferred {
         InferredSex::Male => Sex::Male,
         InferredSex::Female => Sex::Female,
-        InferredSex::Indeterminate => Sex::Unknown,
+        InferredSex::Unknown => Sex::Unknown,
     }
 }
 
