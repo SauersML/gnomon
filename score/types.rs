@@ -36,7 +36,7 @@ pub fn parse_chromosome_label(label: &str) -> Result<u8, String> {
         Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &label[3..],
         _ => label,
     };
-    if let Ok(number) = name.parse() {
+    if let Ok(number) = name.parse::<u8>() {
         return Ok(if number == 25 { 23 } else { number });
     }
     [("X", 23), ("Y", 24), ("MT", 26), ("M", 26), ("XY", 23), ("PAR1", 23), ("PAR2", 23)]
