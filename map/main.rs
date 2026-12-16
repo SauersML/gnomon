@@ -830,11 +830,9 @@ fn fit_scan_block_capacity(n_samples: usize, n_variants_hint: usize) -> usize {
 
 /// Wraps a dataset block source so the fit sees only the retained sample rows.
 ///
-/// With no `--keep` the wrapper is the identity: it forwards every call,
-/// including the packed hard-call fast path, so the unsubset fit reads exactly
-/// as it did before. PLINK/PGEN receives the physical row selection directly,
-/// preserving packed statistics, packed covariance and fused selected-row
-/// decoding; streamed variant sources keep the generic gather wrapper.
+/// With no `--keep` the wrapper is the identity: it forwards every call. PLINK and
+/// PGEN take the physical row selection themselves and still hand out their rows
+/// at 2 bits a call; a streamed VCF is decoded whole and the rows are picked out.
 fn subset_samples(
     source: DatasetBlockSource,
     keep_indices: Option<&[usize]>,

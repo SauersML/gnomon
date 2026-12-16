@@ -1868,28 +1868,6 @@ impl VariantBlockSource for DatasetBlockSource {
         }
     }
 
-    fn next_standardized_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-        allele_frequencies: &[f64],
-        variant_scales: &[f64],
-        ld_weights: Option<&[f64]>,
-    ) -> Result<Option<usize>, Self::Error> {
-        match self {
-            Self::Plink(source) => source
-                .next_standardized_block_into(
-                    max_variants,
-                    storage,
-                    allele_frequencies,
-                    variant_scales,
-                    ld_weights,
-                )
-                .map_err(GenotypeIoError::from),
-            Self::Variants(_) => Ok(None),
-        }
-    }
-
     fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
         match self {
             Self::Plink(_) => None,
@@ -2999,7 +2977,7 @@ pub struct PlinkVariantBlockSource {
     /// read and dropped when the cursor rewinds.
     planned: Option<BedSource>,
     /// A remote BED's selected rows, downloaded, or a PGEN's, decoded, for the
-    /// packed and fused decoders when memory allows, and kept for every pass:
+    /// packed kernels when memory allows, and kept for every pass:
     /// `None` until tried, and `Some(None)` once declined or failed, which is
     /// not retried.
     compact: Option<Option<CompactRows>>,
@@ -3074,7 +3052,7 @@ impl PlinkVariantBlockSource {
 
     /// Downloads a remote BED's selected rows, or decodes a PGEN's, into
     /// [`CompactRows`] when they fit in a quarter of available memory, so that
-    /// the packed and fused decoders run on them exactly as on a mapping. A
+    /// the packed kernels run on them exactly as on a mapping. A
     /// mapped or whole BED needs no copy, and a selection with an out-of-range
     /// row keeps streaming, so the decoder that reaches the row reports it as it
     /// would locally.
@@ -3468,116 +3446,6 @@ impl VariantBlockSource for PlinkVariantBlockSource {
             self.cursor += ncols;
             Ok(ncols)
         }
-    }
-
-    fn next_standardized_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-        allele_frequencies: &[f64],
-        variant_scales: &[f64],
-        ld_weights: Option<&[f64]>,
-    ) -> Result<Option<usize>, Self::Error> {
-        if max_variants == 0 {
-            return Ok(Some(0));
-        }
-
-        let logical_variants = self.n_variants();
-        let remaining = logical_variants.saturating_sub(self.cursor);
-        if remaining == 0 {
-            return Ok(Some(0));
-        }
-        let ncols = remaining.min(max_variants);
-        if allele_frequencies.len() < ncols || variant_scales.len() < ncols {
-            return Err(PlinkIoError::InvalidHeader(format!(
-                "PLINK fused decode needs {ncols} variant statistics, found {} frequencies and {} scales",
-                allele_frequencies.len(),
-                variant_scales.len()
-            )));
-        }
-        if ld_weights.is_some_and(|weights| weights.len() < ncols) {
-            return Err(PlinkIoError::InvalidHeader(format!(
-                "PLINK fused decode needs {ncols} LD weights"
-            )));
-        }
-
-        let nrows = self.n_samples();
-        let output_len = nrows.checked_mul(ncols).ok_or_else(|| {
-            PlinkIoError::InvalidHeader("PLINK fused decode output length overflow".into())
-        })?;
-        if storage.len() < output_len {
-            return Err(PlinkIoError::InvalidHeader(format!(
-                "PLINK fused decode storage is too small: need {output_len} values, found {}",
-                storage.len()
-            )));
-        }
-
-        self.bytes_per_variant
-            .checked_mul(self.total_variants)
-            .ok_or_else(|| {
-                PlinkIoError::InvalidHeader("PLINK BED payload length overflow".into())
-            })?;
-        self.ensure_compact_rows()?;
-        let Some((data, _, rows)) = self.packed_rows() else {
-            return Ok(None);
-        };
-
-        let cursor = self.cursor;
-        let selection = self.selection.as_deref();
-        let kinds = match self.match_kinds.as_deref() {
-            Some(values) => Some(values.get(cursor..cursor + ncols).ok_or_else(|| {
-                PlinkIoError::InvalidHeader(
-                    "PLINK allele-match list is shorter than selection".into(),
-                )
-            })?),
-            None => None,
-        };
-        if let Some(indices) = selection
-            && let Some(&invalid) = indices[cursor..cursor + ncols]
-                .iter()
-                .find(|&&index| index >= self.total_variants)
-        {
-            return Err(PlinkIoError::InvalidHeader(format!(
-                "variant index {invalid} exceeds dataset bounds ({})",
-                self.total_variants
-            )));
-        }
-
-        let bytes_per_variant = self.bytes_per_variant;
-        let physical_n_samples = self.physical_n_samples;
-        let sample_byte_masks = self.sample_byte_masks.as_deref();
-        if nrows > 0 {
-            storage[..output_len]
-                .par_chunks_mut(nrows)
-                .enumerate()
-                .for_each(|(logical, dest)| {
-                    let physical = rows
-                        .map(|rows| rows[cursor + logical])
-                        .unwrap_or(cursor + logical);
-                    let start = physical * bytes_per_variant;
-                    let bytes = &data[start..start + bytes_per_variant];
-                    let frequency = allele_frequencies[logical];
-                    let scale = variant_scales[logical].max(crate::map::fit::HWE_SCALE_FLOOR);
-                    let inv = if scale > 0.0 { scale.recip() } else { 0.0 };
-                    let weight = ld_weights
-                        .and_then(|weights| weights.get(logical))
-                        .copied()
-                        .unwrap_or(1.0);
-                    let swap = kinds.is_some_and(|values| values[logical] == MatchKind::Swap);
-                    let code_values =
-                        plink_standardized_code_values(2.0 * frequency, inv, weight, swap);
-                    decode_plink_variant_standardized_rows(
-                        bytes,
-                        dest,
-                        physical_n_samples,
-                        sample_byte_masks,
-                        &code_values,
-                    );
-                });
-        }
-
-        self.cursor += ncols;
-        Ok(Some(ncols))
     }
 
     fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
@@ -6631,101 +6499,6 @@ fn decode_plink_variant_rows(
     debug_assert!(valid.is_some());
 }
 
-#[inline(always)]
-pub(crate) fn plink_standardized_code_values(mean: f64, inv: f64, weight: f64, swap: bool) -> [f64; 4] {
-    let transform = |raw: f64| {
-        let value = (raw - mean) * inv;
-        if (weight - 1.0).abs() < f64::EPSILON {
-            value
-        } else {
-            value * weight
-        }
-    };
-    let mut zero = transform(0.0);
-    let one = transform(1.0);
-    let mut two = transform(2.0);
-    if swap {
-        std::mem::swap(&mut zero, &mut two);
-    }
-    [zero, 0.0, one, two]
-}
-
-#[inline(always)]
-fn plink_standardized_byte_table(code_values: &[f64; 4]) -> [[f64; 4]; 256] {
-    std::array::from_fn(|byte| {
-        let byte = byte as u8;
-        [
-            code_values[(byte & 0b11) as usize],
-            code_values[((byte >> 2) & 0b11) as usize],
-            code_values[((byte >> 4) & 0b11) as usize],
-            code_values[((byte >> 6) & 0b11) as usize],
-        ]
-    })
-}
-
-#[inline(always)]
-fn decode_plink_variant_standardized_bytes(
-    bytes: &[u8],
-    dest: &mut [f64],
-    n_samples: usize,
-    byte_table: &[[f64; 4]; 256],
-) {
-    debug_assert!(dest.len() >= n_samples);
-    debug_assert!(bytes.len() >= n_samples.div_ceil(4));
-
-    // Whole-array stores, not `copy_from_slice`: the slice copy is an out-of-line
-    // call per byte whenever it lands in another codegen unit.
-    let (full_dest, tail_dest) = dest[..n_samples].as_chunks_mut::<4>();
-    let full_bytes = full_dest.len();
-    for (&byte, chunk) in bytes[..full_bytes].iter().zip(full_dest) {
-        *chunk = byte_table[byte as usize];
-    }
-
-    if !tail_dest.is_empty() {
-        let decoded = &byte_table[bytes[full_bytes] as usize];
-        for (slot, &value) in tail_dest.iter_mut().zip(decoded) {
-            *slot = value;
-        }
-    }
-}
-
-#[inline(always)]
-fn decode_plink_variant_standardized_rows(
-    bytes: &[u8],
-    dest: &mut [f64],
-    physical_n_samples: usize,
-    sample_byte_masks: Option<&[u8]>,
-    code_values: &[f64; 4],
-) {
-    let byte_table = plink_standardized_byte_table(code_values);
-    let Some(masks) = sample_byte_masks else {
-        decode_plink_variant_standardized_bytes(bytes, dest, physical_n_samples, &byte_table);
-        return;
-    };
-
-    debug_assert!(dest.len() <= physical_n_samples);
-    debug_assert!(bytes.len() >= physical_n_samples.div_ceil(4));
-    let mut logical = 0usize;
-    for (&byte, &mask) in bytes.iter().zip(masks) {
-        if mask == 0b1111 {
-            let lanes: &mut [f64; 4] = (&mut dest[logical..logical + 4])
-                .try_into()
-                .expect("a retained byte fills four lanes");
-            *lanes = byte_table[byte as usize];
-            logical += 4;
-        } else {
-            let mut retained = mask;
-            while retained != 0 {
-                let lane = retained.trailing_zeros() as usize;
-                retained &= retained - 1;
-                dest[logical] = byte_table[byte as usize][lane];
-                logical += 1;
-            }
-        }
-    }
-    debug_assert_eq!(logical, dest.len());
-}
-
 #[inline]
 fn swap_plink_dosages(dest: &mut [f64]) {
     for value in dest {
@@ -7360,79 +7133,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fused_plink_decode_matches_decode_then_standardize() {
-        let codes = [0u8, 2, 3, 1, 2, 0, 1, 3, 3];
-        let bytes = pack_plink_codes(&codes);
-        let mean = 0.75;
-        let inv = 1.25;
-
-        for (weight, swap) in [(1.0, false), (0.625, false), (0.625, true)] {
-            let mut expected = vec![0.0; codes.len()];
-            decode_plink_variant(&bytes, &mut expected, codes.len(), decode_table());
-            for value in &mut expected {
-                if value.is_nan() {
-                    *value = 0.0;
-                } else {
-                    if swap {
-                        *value = 2.0 - *value;
-                    }
-                    *value = (*value - mean) * inv;
-                    if (weight - 1.0_f64).abs() >= f64::EPSILON {
-                        *value *= weight;
-                    }
-                }
-            }
-
-            let mut actual = vec![99.0; codes.len()];
-            let code_values = plink_standardized_code_values(mean, inv, weight, swap);
-            let byte_table = plink_standardized_byte_table(&code_values);
-            decode_plink_variant_standardized_bytes(&bytes, &mut actual, codes.len(), &byte_table);
-            assert_eq!(actual, expected, "weight={weight}, swap={swap}");
-        }
-    }
-
-    #[test]
-    fn standardized_plink_byte_table_covers_every_code_mask_and_tail() {
-        let code_values = [-3.5, 0.0, 1.25, 7.75];
-        let byte_table = plink_standardized_byte_table(&code_values);
-
-        for raw_byte in 0u16..=u8::MAX as u16 {
-            let byte = raw_byte as u8;
-            for n_samples in 0..=4 {
-                let mut decoded = vec![99.0; n_samples + 1];
-                decode_plink_variant_standardized_bytes(
-                    &[byte],
-                    &mut decoded,
-                    n_samples,
-                    &byte_table,
-                );
-                for (sample, &actual) in decoded.iter().take(n_samples).enumerate() {
-                    let code = ((byte >> (sample * 2)) & 0b11) as usize;
-                    assert_eq!(actual, code_values[code]);
-                }
-                assert_eq!(decoded[n_samples], 99.0);
-            }
-
-            for mask in 0u8..=0b1111 {
-                let retained = mask.count_ones() as usize;
-                let mut decoded = vec![99.0; retained];
-                decode_plink_variant_standardized_rows(
-                    &[byte],
-                    &mut decoded,
-                    4,
-                    Some(&[mask]),
-                    &code_values,
-                );
-                let expected: Vec<f64> = (0..4)
-                    .filter(|lane| mask & (1 << lane) != 0)
-                    .map(|lane| code_values[((byte >> (lane * 2)) & 0b11) as usize])
-                    .collect();
-                assert_eq!(decoded, expected, "byte={byte:#04x}, mask={mask:#06b}");
-            }
-        }
-    }
-
     /// Serves `object` to HTTP range requests, one thread per connection, and
     /// records every requested inclusive byte range.
     fn serve_object_ranges(object: Vec<u8>) -> (String, Arc<std::sync::Mutex<Vec<(u64, u64)>>>) {
@@ -7640,19 +7340,6 @@ mod tests {
         }
 
         let n = selection.len();
-        let frequencies: Vec<f64> = (0..n).map(|variant| 0.1 + variant as f64 * 0.07).collect();
-        let scales: Vec<f64> = (0..n).map(|variant| 0.5 + variant as f64 * 0.11).collect();
-        let weights: Vec<f64> = (0..n).map(|variant| 1.0 + variant as f64 * 0.03).collect();
-        let fused = |source: &mut PlinkVariantBlockSource| {
-            source.reset().unwrap();
-            let mut storage = vec![0.0; n * n_samples];
-            let filled = source
-                .next_standardized_block_into(n, &mut storage, &frequencies, &scales, Some(&weights))
-                .unwrap();
-            assert_eq!(filled, Some(n));
-            storage.iter().map(|value| value.to_bits()).collect::<Vec<_>>()
-        };
-        assert_eq!(fused(&mut remote), fused(&mut local));
         let decode = |source: &mut PlinkVariantBlockSource| {
             source.reset().unwrap();
             let mut storage = vec![0.0; n * n_samples];
@@ -7662,9 +7349,8 @@ mod tests {
         assert_eq!(decode(&mut remote), decode(&mut local));
     }
 
-    /// A PGEN's rows reach the packed and fused decoders by being decoded once
-    /// into compact rows, and give the mapping's slices, standardized blocks and
-    /// decoded blocks. A source that cannot read a row declines them, and the
+    /// A PGEN's rows reach the packed kernels by being decoded once into compact
+    /// rows, and give the mapping's slices and decoded blocks. A source that cannot read a row declines them, and the
     /// streaming decoder reports the failure at the block that reaches the row.
     #[test]
     fn decoded_plink_rows_compacted_for_packed_decoders_match_the_mapping() {
@@ -7756,28 +7442,6 @@ mod tests {
             }
             assert!(matches!(pgen.compact, Some(Some(_))));
 
-            let frequencies: Vec<f64> = (0..n).map(|variant| 0.1 + variant as f64 * 0.01).collect();
-            let scales: Vec<f64> = (0..n).map(|variant| 0.5 + variant as f64 * 0.11).collect();
-            let weights: Vec<f64> = (0..n).map(|variant| 1.0 + variant as f64 * 0.03).collect();
-            let fused = |source: &mut PlinkVariantBlockSource| {
-                source.reset().unwrap();
-                let mut storage = vec![0.0; n * n_samples];
-                let filled = source
-                    .next_standardized_block_into(
-                        n,
-                        &mut storage,
-                        &frequencies,
-                        &scales,
-                        Some(&weights),
-                    )
-                    .unwrap();
-                assert_eq!(filled, Some(n));
-                storage
-                    .iter()
-                    .map(|value| value.to_bits())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(fused(&mut pgen), fused(&mut local));
             let decode = |source: &mut PlinkVariantBlockSource| {
                 source.reset().unwrap();
                 let mut storage = vec![0.0; n * n_samples];
@@ -7841,41 +7505,6 @@ mod tests {
         assert!(decoded[20].is_nan());
         assert_eq!(&decoded[21..24], &[0.0, 1.0, 2.0]);
 
-        let frequencies: [f64; 3] = [0.375, 0.5, 0.625];
-        let scales: [f64; 3] = [0.75, 1.25, 0.5];
-        let weights: [f64; 3] = [1.0, 0.625, 1.5];
-        let raw_decoded = decoded;
-        let mut expected = raw_decoded.clone();
-        for variant in 0..3 {
-            for value in &mut expected[variant * 8..(variant + 1) * 8] {
-                if value.is_nan() {
-                    *value = 0.0;
-                } else {
-                    *value = (*value - 2.0 * frequencies[variant]) * scales[variant].recip();
-                    if (weights[variant] - 1.0_f64).abs() >= f64::EPSILON {
-                        *value *= weights[variant];
-                    }
-                }
-            }
-        }
-
-        let mut fused_source = PlinkVariantBlockSource::new(
-            open_bed_source(&bed_path, None).unwrap(),
-            2,
-            8,
-            5,
-            Some(vec![0, 2, 4]),
-            Some(vec![MatchKind::Exact, MatchKind::Exact, MatchKind::Swap]),
-        );
-        let mut fused = vec![99.0; 24];
-        assert_eq!(
-            fused_source
-                .next_standardized_block_into(3, &mut fused, &frequencies, &scales, Some(&weights),)
-                .unwrap(),
-            Some(3)
-        );
-        assert_eq!(fused, expected);
-
         let sample_selection = vec![1, 3, 4, 7];
         let gather = |values: &[f64]| {
             let mut selected = Vec::with_capacity(3 * sample_selection.len());
@@ -7908,36 +7537,10 @@ mod tests {
         );
         let mut subset = vec![99.0; 3 * sample_selection.len()];
         assert_eq!(subset_source.next_block_into(3, &mut subset).unwrap(), 3);
-        let expected_subset = gather(&raw_decoded);
+        let expected_subset = gather(&decoded);
         assert!(subset.iter().zip(&expected_subset).all(
             |(&actual, &expected)| actual == expected || (actual.is_nan() && expected.is_nan())
         ));
-
-        let mut fused_subset_source = PlinkVariantBlockSource::new(
-            open_bed_source(&bed_path, None).unwrap(),
-            2,
-            8,
-            5,
-            Some(vec![0, 2, 4]),
-            Some(vec![MatchKind::Exact, MatchKind::Exact, MatchKind::Swap]),
-        );
-        fused_subset_source
-            .select_samples(sample_selection.clone())
-            .unwrap();
-        let mut fused_subset = vec![99.0; 3 * sample_selection.len()];
-        assert_eq!(
-            fused_subset_source
-                .next_standardized_block_into(
-                    3,
-                    &mut fused_subset,
-                    &frequencies,
-                    &scales,
-                    Some(&weights),
-                )
-                .unwrap(),
-            Some(3)
-        );
-        assert_eq!(fused_subset, gather(&expected));
     }
 
     #[test]

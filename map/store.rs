@@ -282,26 +282,6 @@ impl<S: VariantBlockSource> VariantBlockSource for CachedVariantBlockSource<'_, 
         Ok(filled)
     }
 
-    fn next_standardized_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-        allele_frequencies: &[f64],
-        variant_scales: &[f64],
-        ld_weights: Option<&[f64]>,
-    ) -> Result<Option<usize>, Self::Error> {
-        if !matches!(self.cache, Cache::Off) {
-            return Ok(None);
-        }
-        self.source.next_standardized_block_into(
-            max_variants,
-            storage,
-            allele_frequencies,
-            variant_scales,
-            ld_weights,
-        )
-    }
-
     fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
         match self.cache {
             Cache::Ready(_) => None,

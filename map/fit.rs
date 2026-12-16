@@ -2,7 +2,6 @@ use super::blocklanczos::{
     BlockKrylovError, BlockKrylovOutcome, BlockKrylovParams, BlockOperator, block_krylov_eigen,
     orthonormalize,
 };
-use super::io::plink_standardized_code_values;
 use super::packed::{covariance_product, gram_product, serves as packed_serves};
 use super::partitioned::{
     add_gram_lower, add_mul_rows_in_chunks, gram_rows, gram_rows_in_chunks, mul_rows,
@@ -825,26 +824,6 @@ where
         self.inner.take_variant_keys()
     }
 
-    fn next_standardized_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-        allele_frequencies: &[f64],
-        variant_scales: &[f64],
-        ld_weights: Option<&[f64]>,
-    ) -> Result<Option<usize>, Self::Error> {
-        if self.indices.is_some() {
-            return Ok(None);
-        }
-        self.inner.next_standardized_block_into(
-            max_variants,
-            storage,
-            allele_frequencies,
-            variant_scales,
-            ld_weights,
-        )
-    }
-
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
         match self.indices.as_deref() {
             Some(indices) => self
@@ -876,30 +855,6 @@ pub trait VariantBlockSource {
         max_variants: usize,
         storage: &mut [f64],
     ) -> Result<usize, Self::Error>;
-
-    /// Decode and standardize a block in one pass when the source has a native
-    /// representation that can apply the transform during decode.
-    ///
-    /// The statistic and optional weight slices begin at the source's current
-    /// logical cursor. `None` means the source cannot fuse this operation and
-    /// has not advanced; callers then use [`Self::next_block_into`].
-    fn next_standardized_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-        allele_frequencies: &[f64],
-        variant_scales: &[f64],
-        ld_weights: Option<&[f64]>,
-    ) -> Result<Option<usize>, Self::Error> {
-        let _ = (
-            max_variants,
-            storage,
-            allele_frequencies,
-            variant_scales,
-            ld_weights,
-        );
-        Ok(None)
-    }
 
     fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
         None
@@ -2423,14 +2378,6 @@ where
     }
 }
 
-/// One decoded tile on its way from the reading thread to the multiplying one.
-struct Tile {
-    storage: Vec<f64>,
-    start: usize,
-    filled: usize,
-    standardized: bool,
-}
-
 /// Runs `consume(first_variant, tile)` over every standardized, LD-weighted
 /// tile of `source`, from its first variant on.
 ///
@@ -2452,9 +2399,8 @@ where
 {
     const BUFFERS: usize = 2;
     let n_samples = source.n_samples();
-    let frequencies = scaler.allele_frequencies();
-    let scales = scaler.variant_scales();
-    let (tile_sender, tiles) = sync_channel::<Result<Tile, HwePcaError>>(BUFFERS);
+    // A buffer, and how many variants of it are filled.
+    let (tile_sender, tiles) = sync_channel::<Result<(Vec<f64>, usize), HwePcaError>>(BUFFERS);
     let (free_sender, free) = sync_channel::<Vec<f64>>(BUFFERS);
     for _ in 0..BUFFERS {
         free_sender
@@ -2462,46 +2408,20 @@ where
             .expect("the receiver is alive");
     }
 
+    source
+        .reset()
+        .map_err(|err| HwePcaError::Source(Box::new(err)))?;
     thread::scope(|scope| {
         scope.spawn(move || {
-            let mut start = 0usize;
-            let mut decode = |storage: &mut [f64]| -> Result<(usize, bool), S::Error> {
-                if start == 0 {
-                    source.reset()?;
-                }
-                let fused = source.next_standardized_block_into(
-                    block_capacity,
-                    storage,
-                    &frequencies[start..],
-                    &scales[start..],
-                    ld_weights.map(|weights| &weights[start..]),
-                )?;
-                let (filled, standardized) = match fused {
-                    Some(filled) => (filled, true),
-                    None => (source.next_block_into(block_capacity, storage)?, false),
-                };
-                start = (start + filled).min(expected_variants);
-                Ok((filled, standardized))
-            };
-            let mut sent = 0usize;
             while let Ok(mut storage) = free.recv() {
-                let message = match decode(&mut storage) {
+                let tile = match source.next_block_into(block_capacity, &mut storage) {
                     // Dropping the sender is what ends the consumer's loop.
-                    Ok((0, _)) => return,
-                    Ok((filled, standardized)) => {
-                        let start = sent;
-                        sent += filled;
-                        Ok(Tile {
-                            storage,
-                            start,
-                            filled,
-                            standardized,
-                        })
-                    }
+                    Ok(0) => return,
+                    Ok(filled) => Ok((storage, filled)),
                     Err(error) => Err(HwePcaError::Source(Box::new(error))),
                 };
-                let failed = message.is_err();
-                if tile_sender.send(message).is_err() || failed {
+                let failed = tile.is_err();
+                if tile_sender.send(tile).is_err() || failed {
                     return;
                 }
             }
@@ -2511,31 +2431,20 @@ where
         let (tiles, free_sender) = (tiles, free_sender);
         let mut processed = 0usize;
         for tile in tiles.iter() {
-            let Tile {
-                mut storage,
-                start,
-                filled,
-                standardized,
-            } = tile?;
-            let end = start + filled;
-            if end > expected_variants {
+            let (mut storage, filled) = tile?;
+            let variants = processed..processed + filled;
+            if variants.end > expected_variants {
                 return Err(HwePcaError::InvalidInput(
                     "VariantBlockSource returned more variants than observed",
                 ));
             }
-            let mut block = MatMut::from_column_major_slice_mut(
-                &mut storage[..n_samples * filled],
-                n_samples,
-                filled,
-            );
-            if !standardized {
-                scaler.standardize_block(block.rb_mut(), start..end, par);
-                if let Some(weights) = ld_weights {
-                    apply_ld_weights(block.rb_mut(), start..end, weights);
-                }
+            let mut block = as_columns(&mut storage[..n_samples * filled], n_samples);
+            scaler.standardize_block(block.rb_mut(), variants.clone(), par);
+            if let Some(weights) = ld_weights {
+                apply_ld_weights(block.rb_mut(), variants.clone(), weights);
             }
-            consume(start, block.as_ref());
-            processed = end;
+            consume(processed, block.as_ref());
+            processed = variants.end;
             // The reading thread is gone once the stream has ended.
             let _ = free_sender.send(storage);
         }
@@ -3100,20 +3009,19 @@ where
         Some(
             (0..variants)
                 .map(|variant| {
-                    let denom = scales[variant].max(HWE_SCALE_FLOOR);
-                    let inv = if denom > 0.0 { denom.recip() } else { 0.0 };
+                    let mean = 2.0 * freqs[variant];
+                    let inv = scales[variant].max(HWE_SCALE_FLOOR).recip();
                     let weight = self
                         .ld_weights
                         .as_deref()
-                        .and_then(|weights| weights.get(variant))
-                        .copied()
-                        .unwrap_or(1.0);
-                    plink_standardized_code_values(
-                        2.0 * freqs[variant],
-                        inv,
-                        weight,
-                        packed.match_kind(variant) == MatchKind::Swap,
-                    )
+                        .map_or(1.0, |weights| weights[variant]);
+                    let value = |dosage: f64| (dosage - mean) * inv * weight;
+                    let (zero, one, two) = (value(0.0), value(1.0), value(2.0));
+                    // Codes 0 to 3: no copy, missing, one copy, two copies.
+                    match packed.match_kind(variant) {
+                        MatchKind::Swap => [two, 0.0, one, zero],
+                        _ => [zero, 0.0, one, two],
+                    }
                 })
                 .collect(),
         )
