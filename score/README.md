@@ -162,10 +162,12 @@ unsupported contig, a malformed line) are named with their lines in its warning 
 that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by rounding
 alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong, and the
 person counts as missing there, as with `GP` values that add up to more than 1. Without a
-`GT`, or with a `GT` of `.`, the limit is two copies. A person whose `GT` has more than two
-alleles counts as missing: a score is defined for one or two copies. A warning gives the
-number of such doses. When each ALT has a record of its own, a weight on an ALT reads that
-record alone.
+`GT` the limit is two copies. A `GT` of `.` beside a `DS` stands for two copies on
+chromosomes 1 to 22 and for one on X, Y and MT, where plink2 writes men's missing calls
+like that; write a woman's there as `./.`. A person whose `GT` has more than two alleles
+counts as missing: a score is defined for one or two copies. A warning gives the number of
+such doses. When each ALT has a record of its own, a weight on an ALT reads that record
+alone.
 
 Two values stop the run, because they say that the whole file counts in another way: a
 `DS` above 1 beside a `GT` of one allele (men's dosages on X written from 0 to 2), and a
