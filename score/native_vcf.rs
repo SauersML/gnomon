@@ -11,12 +11,14 @@ use crate::score::site::{
 };
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, chromosome_label, parse_chromosome_label, weight_per_copy};
 use crate::score::unmatched::{Coverage, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
+use crate::filters::{self, FailedFilters};
 use crate::score::weights::{StatedBuilds, Weights};
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use memchr::memchr;
 use noodles_vcf::header::record::value::map::format::{Number as FormatNumber, Type as FormatType};
 use noodles_vcf::io::Reader as VcfReader;
 use noodles_vcf::variant::record::AlternateBases as _;
+use noodles_vcf::variant::record::Filters as _;
 use noodles_vcf::variant::record::Samples as _;
 use noodles_vcf::variant::record::samples::keys::key;
 use noodles_vcf::variant::record::samples::series::{
@@ -26,8 +28,7 @@ use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader};
+use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -390,21 +391,30 @@ pub fn score_vcf_streaming(
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
     let score_files = ScoreFiles { regions: score_regions, ..ScoreFiles::new(score_files) };
-    score_vcf_streaming_reporting(input_path, &score_files, keep, None, None)
+    score_vcf_streaming_with(input_path, &score_files, keep, NativeOptions::default())
 }
 
-/// [`score_vcf_streaming`], reading the bases inside a gVCF's blocks from the genome at `reference`
-/// when one is given (`--reference`), and writing the report of the score rows' weights it does not
-/// score to `unmatched_report` when one is given (`--unmatched-report`), before a run that matched
-/// no variant refuses. When `score_files` does not give the genotypes' build, the header's contig
-/// lengths tell it.
-pub fn score_vcf_streaming_reporting(
+/// The options of `gnomon score` for a VCF or BCF.
+#[derive(Clone, Copy, Default)]
+pub struct NativeOptions<'a> {
+    /// `--reference`: the genome that gives the bases inside a gVCF's blocks.
+    pub reference: Option<&'a Path>,
+    /// `--unmatched-report`: where the weights that are not scored are listed, also by a run that
+    /// refuses because it matched no variant.
+    pub unmatched_report: Option<&'a Path>,
+    /// `--set-failed-calls-missing`.
+    pub set_failed_calls_missing: bool,
+}
+
+/// [`score_vcf_streaming`] with `options`. When `score_files` does not give the genotypes' build, the
+/// header's contig lengths tell it.
+pub fn score_vcf_streaming_with(
     input_path: &Path,
     score_files: &ScoreFiles,
     keep: Option<&Path>,
-    reference: Option<&Path>,
-    unmatched_report: Option<&Path>,
+    options: NativeOptions<'_>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
+    let NativeOptions { reference, unmatched_report, set_failed_calls_missing } = options;
     let reference = reference.map(Reference::open).transpose()?;
     let (score_names, mut rules_by_key) =
         load_score_rules(score_files, unmatched_report.is_some())?;
@@ -417,6 +427,7 @@ pub fn score_vcf_streaming_reporting(
         score_names,
         &rules_by_key,
         reference.as_ref(),
+        set_failed_calls_missing,
         MemoryBudget::default,
     )?;
     if let (Some(path), Some(report)) = (unmatched_report, result.report.take()) {
@@ -436,6 +447,8 @@ struct DecodeContext<'a> {
     score_names: &'a [String],
     /// The genome the input was called on, when it is given.
     reference: Option<&'a Reference>,
+    /// Whether the calls of a record that failed a filter are missing.
+    set_failed_calls_missing: bool,
     /// Whether a block read so far covers each of the rules' positions, where no reference gives
     /// the base.
     in_block: &'a [AtomicBool],
@@ -485,6 +498,7 @@ struct RecordAccumulator<'a> {
     effect_only_matches: EffectOnlyMatches,
     conflicts: MeasurementConflicts,
     without_data: CallsWithoutData,
+    failed_filters: FailedFilters,
     /// With `--unmatched-report`, the weights not scored so far.
     report: Option<NativeReport>,
 }
@@ -501,6 +515,7 @@ impl<'a> RecordAccumulator<'a> {
             effect_only_matches: EffectOnlyMatches::default(),
             conflicts: MeasurementConflicts::default(),
             without_data: CallsWithoutData::default(),
+            failed_filters: FailedFilters::default(),
             report: rules_by_key.unmatched.as_ref().map(|_| NativeReport::new()),
         }
     }
@@ -548,6 +563,7 @@ impl<'a> RecordAccumulator<'a> {
                 .open(key, std::mem::take(&mut decoded.chromosome), self.rules_by_key)?;
         }
         self.without_data.record(key, decoded.without_data);
+        self.failed_filters.add(&decoded.failed_filters);
         self.pending.push(decoded);
         Ok(())
     }
@@ -655,11 +671,10 @@ impl<'a> RecordAccumulator<'a> {
     }
 
     /// Accumulates the records at the last open position and returns the totals, with the report
-    /// of the weights not scored when it was asked for. `in_block` holds whether a block of the
-    /// input covers each of the rules' positions.
+    /// of the weights not scored when it was asked for.
     fn finish(
         mut self,
-        in_block: &[AtomicBool],
+        context: &DecodeContext<'_>,
     ) -> Result<(ScoreTotals, Option<NativeReport>), Box<dyn Error + Send + Sync>> {
         self.take_inside(None)?;
         self.resolve_pending()?;
@@ -667,9 +682,10 @@ impl<'a> RecordAccumulator<'a> {
         self.effect_only_matches.report();
         self.conflicts.report();
         self.without_data.report();
+        self.failed_filters.report("scored", context.set_failed_calls_missing);
         let rules_by_key = self.rules_by_key;
         let mut rows_in_blocks = 0usize;
-        for (&key, in_block) in rules_by_key.positions.iter().zip(in_block) {
+        for (&key, in_block) in rules_by_key.positions.iter().zip(context.in_block) {
             let in_block = in_block.load(Relaxed);
             if !in_block && self.report.is_none() {
                 continue;
@@ -783,6 +799,8 @@ struct DecodedRecord {
     allele_count: usize,
     /// How many people's calls were left missing because the record has no data for them.
     without_data: usize,
+    /// The filters the record failed, as a VCF writes them.
+    failed_filters: String,
     /// The first error scoring this record raises.
     error: Option<Box<dyn Error + Send + Sync>>,
     /// The bytes counted for decoding and adding this record, before any of it was allocated.
@@ -3014,6 +3032,7 @@ struct VcfFields<'r> {
     reference_bases: &'r str,
     /// The ALT alleles, empty for a missing ALT.
     alternate_bases: &'r str,
+    filter: &'r str,
     /// FORMAT and the sample columns, empty when FORMAT is missing.
     samples: &'r str,
 }
@@ -3079,6 +3098,7 @@ fn split_vcf_line(line: &[u8]) -> Option<VcfFields<'_>> {
         variant_start,
         reference_bases: fields[3],
         alternate_bases: if fields[4] == "." { "" } else { fields[4] },
+        filter: fields[6],
         samples: if samples.split('\t').next() == Some(".") {
             ""
         } else {
@@ -3097,6 +3117,7 @@ fn decode_scored_record(
     share: &mut Share,
 ) -> Result<Fit, Box<dyn Error + Send + Sync>> {
     let alternate_bases = record.alternate_bases();
+    let filters = record.filters();
     let samples = record.samples();
     let fields = VcfFields {
         chromosome: record.reference_sequence_name(),
@@ -3105,6 +3126,7 @@ fn decode_scored_record(
             .map(|start| start.map(|position| position.get())),
         reference_bases: record.reference_bases(),
         alternate_bases: alternate_bases.as_ref(),
+        filter: filters.as_ref(),
         samples: samples.as_ref(),
     };
     decode_scored_fields(fields, inside, context, decoded, share)
@@ -3142,6 +3164,7 @@ fn decode_scored_fields(
     let score_rules = &rules_by_key.rules[rules_start..rules_end];
     let listed = || alt_alleles_of(fields.alternate_bases);
     let one_allele = names_no_alternate(fields.alternate_bases);
+    let failed_filters = filters::failed(fields.filter);
     let scored =
         || scored_alternates(rules_by_key, (rules_start, rules_end), fields.reference_bases, listed(), one_allele);
     let need = scored_record_need(
@@ -3152,7 +3175,8 @@ fn decode_scored_fields(
         fields.chromosome,
         fields.reference_bases,
         scored,
-    );
+    )
+    .saturating_add(allocation_bytes(failed_filters.len()));
     if !share.take(need) {
         return Ok(Fit::Beyond {
             need,
@@ -3164,6 +3188,10 @@ fn decode_scored_fields(
     decoded.key = Some((chr, pos));
     decoded.chromosome.clear();
     decoded.chromosome.push_str(fields.chromosome);
+    decoded.failed_filters.push_str(failed_filters);
+    if context.set_failed_calls_missing && !failed_filters.is_empty() {
+        fields.samples = "";
+    }
 
     let alt_alleles: Vec<&str> = scored().collect();
     let alt_count = listed().count();
@@ -3399,6 +3427,10 @@ fn decode_scored_bcf_record(
         (first, None) => names_no_alternate(first.unwrap_or_default()),
         _ => false,
     };
+    let filters = record.filters();
+    let failed_filters: Vec<&str> =
+        filters.iter(header).filter_map(Result::ok).filter(|name| !filters::failed(name).is_empty()).collect();
+    let failed_filters = failed_filters.join(";");
     let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), ref_allele, listed(), one_allele);
     let need = scored_record_need(
         rules_by_key,
@@ -3408,7 +3440,8 @@ fn decode_scored_bcf_record(
         chromosome,
         ref_allele,
         scored,
-    );
+    )
+    .saturating_add(allocation_bytes(failed_filters.len()));
     if !share.take(need) {
         return Ok(Fit::Beyond {
             need,
@@ -3420,6 +3453,8 @@ fn decode_scored_bcf_record(
     decoded.key = Some((chr, pos));
     decoded.chromosome.clear();
     decoded.chromosome.push_str(chromosome);
+    let set_missing = context.set_failed_calls_missing && !failed_filters.is_empty();
+    decoded.failed_filters = failed_filters;
 
     let alt_alleles: Vec<&str> = scored().collect();
     let alt_count = listed().count();
@@ -3433,19 +3468,23 @@ fn decode_scored_bcf_record(
             continue;
         };
         let allele = decoded.next_allele(alt_offset);
-        decode_bcf_column(
-            record,
-            header,
-            ScoredAlt::new(alt_offset, alt_count, one_allele, (chr, pos)),
-            context.kept_indices,
-            &mut allele.column,
-            || {
-                reading.ref_effect.map(|score_index| {
-                    ref_effect_error(&context.score_names[score_index])
-                })
-            },
-        )
-        .map_err(|err| at_site(chromosome, pos, err))?;
+        if set_missing {
+            allele.column.calls().resize(context.kept_indices.len(), MISSING_CALL);
+        } else {
+            decode_bcf_column(
+                record,
+                header,
+                ScoredAlt::new(alt_offset, alt_count, one_allele, (chr, pos)),
+                context.kept_indices,
+                &mut allele.column,
+                || {
+                    reading.ref_effect.map(|score_index| {
+                        ref_effect_error(&context.score_names[score_index])
+                    })
+                },
+            )
+            .map_err(|err| at_site(chromosome, pos, err))?;
+        }
         if one_allele {
             allele.column.drop_unnamed_copies();
             let samples = record.samples()?;
@@ -4732,57 +4771,6 @@ fn stated_ploidy(alleles: usize, missing: bool, alt: ScoredAlt) -> [Option<u8>; 
     }
 }
 
-fn resolve_keep_indices(
-    keep: Option<&Path>,
-    sample_names: &[String],
-) -> Result<Vec<usize>, Box<dyn Error + Send + Sync>> {
-    let Some(path) = keep else {
-        return Ok((0..sample_names.len()).collect());
-    };
-
-    // The PLINK path's keep layouts: one IID per line, or plink2's `FID IID`
-    // columns, under an optional `#FID IID` / `#IID` header.
-    let by_name: AHashMap<&str, usize> = sample_names
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| (name.as_str(), idx))
-        .collect();
-    let mut requested = AHashSet::new();
-    let mut missing = Vec::new();
-    for line in BufReader::new(File::open(path)?).lines() {
-        let line = line?;
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("#FID") || line.starts_with("#IID") {
-            continue;
-        }
-        let resolved = by_name.get(line).copied().or_else(|| {
-            let mut fields = line.split_whitespace();
-            fields.next()?;
-            by_name.get(fields.next()?).copied()
-        });
-        match resolved {
-            Some(idx) => {
-                requested.insert(idx);
-            }
-            None => missing.push(line.to_string()),
-        }
-    }
-
-    if !missing.is_empty() {
-        missing.sort();
-        missing.dedup();
-        return Err(format!(
-            "Keep file contains sample IDs not present in VCF: {}",
-            missing.join(", ")
-        )
-        .into());
-    }
-
-    let mut indices: Vec<usize> = requested.into_iter().collect();
-    indices.sort_unstable();
-    Ok(indices)
-}
-
 /// Whether `score_vcf_streaming` would read this record line without error and
 /// then skip it, so dropping it unread cannot change a score or an error; and
 /// the positions after its own it gives its calls for, when it is a gVCF's block.
@@ -4853,7 +4841,8 @@ pub(crate) mod tests {
     use noodles_bcf::io::Reader as BcfReader;
     use std::collections::HashMap;
     use flate2::read::MultiGzDecoder;
-    use std::io::{Cursor, Read, Write};
+    use std::fs::File;
+    use std::io::{BufReader, Cursor, Read, Write};
 
     #[test]
     fn column_extremes_match_one_dose_at_a_time() {
@@ -5061,7 +5050,8 @@ pub(crate) mod tests {
                 let context = format!("{format}, genome {}", reference.is_some());
                 let report = dir.path().join(format!("{context}.tsv"));
                 let files = ScoreFiles::new(std::slice::from_ref(&score));
-                let result = score_vcf_streaming_reporting(path, &files, None, reference, Some(&report)).expect("score");
+                let options = NativeOptions { reference, unmatched_report: Some(&report), ..Default::default() };
+                let result = score_vcf_streaming_with(path, &files, None, options).expect("score");
                 assert_eq!(result.sums(), [sum], "{context}");
                 assert_eq!(result.score_variant_counts, [count], "{context}");
                 assert_eq!(result.missing_counts, [missing], "{context}");
@@ -5126,8 +5116,13 @@ pub(crate) mod tests {
                 let score_of = |keep: Option<&Path>| {
                     let report = dir.path().join("unmatched.tsv");
                     let files = ScoreFiles::new(std::slice::from_ref(&score));
+                    let options = NativeOptions {
+                        reference: Some(&genome),
+                        unmatched_report: Some(&report),
+                        ..Default::default()
+                    };
                     let result = pool
-                        .install(|| score_vcf_streaming_reporting(path, &files, keep, Some(&genome), Some(&report)))
+                        .install(|| score_vcf_streaming_with(path, &files, keep, options))
                         .expect("score");
                     assert_eq!(result.score_variant_counts, [6]);
                     assert_eq!(
@@ -5196,6 +5191,52 @@ pub(crate) mod tests {
             assert_eq!(everyone.missing_counts, [5, 0, 3], "{}", path.display());
             let one = score_of(Some(keep.as_path()));
             assert_eq!((one.sums(), one.missing_counts), (vec![20_222_200.0], vec![3]), "{}", path.display());
+        }
+    }
+
+    /// The calls of a record that failed a filter count like any others, or with
+    /// `set_failed_calls_missing` are missing: its GT, its DS and its GP, and in all of a block.
+    #[test]
+    fn calls_that_failed_a_filter_count_or_are_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (vcf, bcf) = write_vcf_and_bcf(
+            dir.path(),
+            "people",
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1>\n\
+             ##FILTER=<ID=q10,Description=\"Quality below 10\">\n\
+             ##FILTER=<ID=s50,Description=\"Less than half of the samples have data\">\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"Dosage\">\n\
+             ##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype probabilities\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\n\
+             1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\t1/1\n\
+             1\t200\t.\tA\tG\t.\t.\t.\tGT\t0/1\t1/1\n\
+             1\t300\t.\tA\tG\t.\tq10\t.\tGT:DS:GP\t0/1:0.5:0.5,0.5,0\t1/1:2:0,0,1\n\
+             1\t400\t.\tA\tG\t.\tq10;s50\t.\tGT\t0/1\t1/1\n\
+             1\t500\t.\tA\t<NON_REF>\t.\ts50\tEND=520\tGT\t0/0\t0/0\n",
+        );
+        let score = dir.path().join("score.gnomon.tsv");
+        std::fs::write(
+            &score,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t1\n1:200\tG\tA\t10\n1:300\tG\tA\t100\n\
+             1:400\tG\tA\t1000\n1:500\tA\tG\t10000\n1:510\tC\tG\t100000\n",
+        )
+        .expect("write score");
+        let genome = dir.path().join("genome.fa");
+        std::fs::write(&genome, format!(">1\n{}A{}\n", "C".repeat(499), "C".repeat(100))).expect("write genome");
+        for path in [vcf, bcf] {
+            let score_of = |set_failed_calls_missing| {
+                let options = NativeOptions { reference: Some(&genome), set_failed_calls_missing, ..Default::default() };
+                let files = ScoreFiles::new(std::slice::from_ref(&score));
+                let result = score_vcf_streaming_with(&path, &files, None, options);
+                let result = result.expect("score");
+                assert_eq!(result.score_variant_counts, [6], "{}", path.display());
+                (result.sums(), result.missing_counts)
+            };
+            assert_eq!(score_of(false), (vec![221_061.0, 222_222.0], vec![0, 0]), "{}", path.display());
+            assert_eq!(score_of(true), (vec![11.0, 22.0], vec![4, 4]), "{}", path.display());
         }
     }
 
@@ -5468,7 +5509,8 @@ pub(crate) mod tests {
             let report = format!("{columns}S\t1:100\tG\tA\tseveral_alleles\t{seen}\n{absent}");
             for path in cohort_files(dir.path(), &format!("{header}{records}")) {
                 let files = ScoreFiles::new(std::slice::from_ref(&score_path));
-                let result = score_vcf_streaming_reporting(&path, &files, None, None, Some(&report_path)).expect("score");
+                let options = NativeOptions { unmatched_report: Some(&report_path), ..Default::default() };
+                let result = score_vcf_streaming_with(&path, &files, None, options).expect("score");
                 assert_eq!(result.sums(), [1.0, 2.0], "{records}, {path:?}");
                 assert_eq!(result.score_variant_counts, [1], "{records}, {path:?}");
                 assert_eq!(std::fs::read_to_string(&report_path).expect("report"), report, "{path:?}");
@@ -6529,7 +6571,11 @@ pub(crate) mod tests {
             }
             match *filter {
                 "." => site.push(0x00),
-                filter => site.extend_from_slice(&[0x11, index(&strings, filter)]),
+                filters => {
+                    let filters: Vec<u8> = filters.split(';').map(|filter| index(&strings, filter)).collect();
+                    site.push((filters.len() as u8) << 4 | 1);
+                    site.extend_from_slice(&filters);
+                }
             }
             if let Some(end) = end {
                 site.extend_from_slice(&[0x11, index(&strings, "END"), 0x13]);
@@ -7220,7 +7266,8 @@ pub(crate) mod tests {
             std::fs::write(dir.path().join(format!("{name}.{extension}")), index).expect("write index");
             let report = dir.path().join(format!("{name}.tsv"));
             let files = ScoreFiles::new(std::slice::from_ref(&score_path));
-            let result = score_vcf_streaming_reporting(&path, &files, None, None, Some(&report)).expect("score");
+            let options = NativeOptions { unmatched_report: Some(&report), ..Default::default() };
+            let result = score_vcf_streaming_with(&path, &files, None, options).expect("score");
             assert_eq!(result.sums(), [2.0], "{name}");
             assert_eq!(std::fs::read_to_string(&report).expect("report"), hidden, "{name}");
         }

@@ -649,6 +649,101 @@ fn score_names_a_missing_genotype_path_as_missing() -> TestResult {
     Ok(())
 }
 
+/// A run says how many of the sites it scored failed a filter and which, and what it did with their
+/// calls. It says nothing where all passed.
+#[test]
+fn score_says_which_filters_its_sites_failed() -> TestResult {
+    let dir = tempdir()?;
+    let score = dir.path().join("S.tsv");
+    fs::write(&score, "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t1\n1:200\tG\tA\t10\n1:300\tG\tA\t100\n")?;
+    let option = "--set-failed-calls-missing";
+    let failed = "> 2 scored site(s) failed a filter (q10 2, s50 1).";
+    let used = format!("{failed} Their calls count all the same; to leave them missing, add {option}.");
+    let missing = format!("{failed} Their calls are missing.");
+    for (name, filters, set_missing, said, row) in [
+        ("passed", ["PASS", ".", "PASS"], true, None, "P1\t111\t0\n"),
+        ("used", ["PASS", "q10", "s50;q10"], false, Some(used.as_str()), "P1\t111\t0\n"),
+        ("missing", ["PASS", "q10", "s50;q10"], true, Some(missing.as_str()), "P1\t1\t2\n"),
+    ] {
+        let vcf = dir.path().join(format!("{name}.vcf"));
+        let mut text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n".to_string();
+        for (index, filter) in filters.iter().enumerate() {
+            text.push_str(&format!("1\t{}00\t.\tA\tG\t.\t{filter}\t.\tGT\t0/1\n", index + 1));
+        }
+        fs::write(&vcf, text)?;
+        let out = dir.path().join(name);
+        let mut arguments = vec![score.as_os_str(), vcf.as_os_str(), OsStr::new("--emit-components"), OsStr::new("--out"), out.as_os_str()];
+        if set_missing {
+            arguments.push(OsStr::new(option));
+        }
+        let output = run(SCORE_BIN, dir.path(), &arguments);
+        assert_success(&output);
+        let messages = String::from_utf8(output.stderr)?;
+        let line = messages.lines().find(|line| line.contains("failed a filter"));
+        assert_eq!(line, said, "{name}");
+        assert!(fs::read_to_string(with_suffix(&out, "sscore"))?.ends_with(row), "{name}");
+    }
+    Ok(())
+}
+
+/// A genome scores alike read directly, converted for a panel, and from the stored conversion, with
+/// the calls of its failed records and without, and each run says how many those are.
+#[test]
+fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
+    let dir = tempdir()?;
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=1,length=248956422>\n\
+        ##INFO=<ID=AC,Number=A,Type=Integer,Description=\"ALT count\">\n\
+        ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Allele number\">\n\
+        ##FILTER=<ID=q10,Description=\"Quality below 10\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n";
+    let (mut sample, mut panel) = (header.to_string(), header.to_string());
+    let mut score = "variant_id\teffect_allele\tother_allele\tS\n".to_string();
+    // A conversion of fewer than a thousand variants is refused.
+    for index in 0..1500 {
+        let position = 100 + 10 * index;
+        let (filter, genotype) = (["PASS", "q10", "."][index % 3], ["0/1", "1/1"][index % 2]);
+        sample.push_str(&format!("1\t{position}\t.\tA\tG\t50\t{filter}\t.\tGT\t{genotype}\n"));
+        panel.push_str(&format!("1\t{position}\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n"));
+        score.push_str(&format!("1:{position}\tG\tA\t1\n"));
+    }
+    let reference = format!(">1\n{}\n", "A".repeat(20_000));
+    for (name, text) in [("sample.vcf", sample), ("panel.vcf", panel), ("S.tsv", score), ("genome.fa", reference)] {
+        fs::write(dir.path().join(name), text)?;
+    }
+    let option = "--set-failed-calls-missing";
+    for (missing, said, row) in [
+        (false, "Their calls count all the same", "sample\t2250\t0\n"),
+        (true, "Their calls are missing", "sample\t1500\t500\n"),
+    ] {
+        for (name, panel) in [("direct", false), ("converted", true), ("stored", true)] {
+            let out = format!("{name}_{missing}");
+            let mut arguments = vec!["S.tsv", "sample.vcf", "--build", "GRCh38", "--emit-components", "--out", &out];
+            if panel {
+                arguments.extend(["--panel", "panel.vcf", "--reference", "genome.fa", "--inferred-sex", "female"]);
+            }
+            if missing {
+                arguments.push(option);
+            }
+            let output = run(SCORE_BIN, dir.path(), &arguments.iter().map(OsStr::new).collect::<Vec<_>>());
+            assert_success(&output);
+            let messages = String::from_utf8(output.stderr)?;
+            assert_eq!(messages.contains("Using cached PLINK conversion"), name == "stored", "{messages}");
+            let line = messages.lines().find(|line| line.contains("failed a filter")).ok_or(messages.clone())?;
+            assert!(line.contains("> 500 ") && line.contains("(q10 500)") && line.contains(said), "{out}: {line}");
+            let scores = fs::read_to_string(dir.path().join(format!("{out}.sscore")))?;
+            assert!(scores.ends_with(row), "{out}: {scores}");
+        }
+    }
+
+    // A file without a FILTER cannot say which of its calls failed one.
+    let (cohort, weights) = stage_inputs(&dir.path().join("plink"))?;
+    let output = run(SCORE_BIN, dir.path(), &[weights.as_os_str(), cohort.as_os_str(), OsStr::new(option)]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && error.contains("needs a VCF or BCF"), "{error}");
+    Ok(())
+}
+
 /// Before it looks for, or downloads, any score.
 #[test]
 fn a_pgen_without_a_build_is_refused_before_the_scores_are_read() -> TestResult {
