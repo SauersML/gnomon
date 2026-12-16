@@ -116,7 +116,7 @@ impl PgenCalls {
                     let message = format!("it holds {} bytes, not the {expected} its .pvar and .psam ask for", fileset.pgen.len);
                     return Err(failed(path, message));
                 }
-                if alts.iter().any(|&alts| alts != 1) {
+                if alts.iter().any(|&alts| alts > 1) {
                     return Err(failed(path, "it is a .bed, which holds one ALT a variant, but its .pvar lists others"));
                 }
                 records.push(Records::Bed);
@@ -383,6 +383,23 @@ mod tests {
         }
         let wanted: Positions = [(Chrom::parse("chr2"), 300), (Chrom::parse("3"), 50)].into_iter().collect();
         assert_eq!(read_rows(&mut source, Some(&wanted), 1 << 20).0.len(), 3);
+    }
+
+    /// Nobody carries the ALT that a record does not have, and a score of its REF needs the site.
+    #[test]
+    fn a_record_without_an_alt_is_a_row() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("cohort");
+        std::fs::write(prefix.with_extension("psam"), "#IID\tSEX\np0\t1\np1\t1\np2\t2\np3\t2\n").expect("write psam");
+        std::fs::write(prefix.with_extension("pvar"), "#CHROM\tPOS\tID\tREF\tALT\n1\t50\ta\tA\t.\n").expect("write pvar");
+        let bed = vec![0x6c, 0x1b, 0x01, 0b01_11_11_11];
+        let fixed = vec![0x6c, 0x1b, 0x02, 1, 0, 0, 0, 4, 0, 0, 0, 0x40, 0b11_00_00_00];
+        for pgen in [bed, fixed] {
+            std::fs::write(prefix.with_extension("pgen"), &pgen).expect("write pgen");
+            let mut source = PgenCalls::open(std::slice::from_ref(&prefix)).expect("open");
+            let expected = ("1".to_string(), 50, 0, "A".to_string(), ".".to_string(), vec![Some(0), Some(0), Some(0), None]);
+            assert_eq!(read_rows(&mut source, None, 1 << 20).0, [expected], "mode {}", pgen[2]);
+        }
     }
 
     /// The header may say how many alleles each record has, in up to three bytes, before the

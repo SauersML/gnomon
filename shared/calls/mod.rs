@@ -2,8 +2,9 @@
 //!
 //! A [`CallSource`] gives the rows at the positions a caller wants, in genome order, whatever
 //! order its files keep them in. A row is one ALT allele of a VCF, BCF or `.pvar` record, or one
-//! `.bim` row, with every person's call of it as PLINK 2-bit codes, or as exact dosages. All rows
-//! at a position come in one batch, so a caller can settle a site from its batch alone.
+//! `.bim` row, with every person's call of it as PLINK 2-bit codes, or as exact dosages. A record
+//! without an ALT is a row whose second allele is `.`. All rows at a position come in one batch, so
+//! a caller can settle a site from its batch alone.
 
 mod bed;
 mod fetched;

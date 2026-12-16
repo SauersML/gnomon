@@ -225,7 +225,8 @@ impl Part {
                 continue;
             }
             if of_pvar {
-                for (index, alt) in alt_alleles(listed.second).enumerate() {
+                let none = (part.alts.last() == Some(&0)).then_some(".");
+                for (index, alt) in alt_alleles(listed.second).chain(none).enumerate() {
                     part.push(number, pos, record, index as u16 + 1, listed.first, alt);
                 }
             } else {
