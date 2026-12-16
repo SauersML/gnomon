@@ -494,8 +494,10 @@ strand. Some records need the rest of the file to be read correctly:
   that everyone called there has two copies of the allele it names. A gVCF's block
   says the same of every SNP up to its END. Which allele the reference is there, the
   other records show, and only if the model lists it on the same side at every one of
-  them. Otherwise the file is refused.
-  A call there with a depth or genotype quality of 0 (DP, MIN_DP, GQ or RGQ) is missing.
+  them. Otherwise the file is refused. A variant that the model lists the other way
+  round and that lies in a block does not show, so if all of those do, the file is
+  accepted and they are read backwards. A call in a block with a depth or genotype
+  quality of 0 (DP, MIN_DP, GQ or RGQ) is missing.
 * A haploid call, as of a man's X in a VCF, counts as the homozygous call a `.bed` has
   for it, in a fit too.
 * Someone with a third allele counts as having it in place of the reference, whether
@@ -509,8 +511,9 @@ that list only variant sites: they leave out exactly the variants at which every
 in them has the reference allele, so the rest would misplace everyone, by an amount
 that depends on who is in the file. If every other model variant was genotyped and
 found to be reference, `--absent-is-reference` says so, for a model that lists the
-reference on the same side at every variant. Otherwise call genotypes at the model's
-positions, which `gnomon model-keys` lists.
+reference on the same side at every variant. The variants in the file have to agree
+on that, but nothing shows it for the absent ones. Otherwise call genotypes at the
+model's positions, which `gnomon model-keys` lists.
 
 **The model file.** The first use of a model writes `<model>.projection-model`
 beside it, with the variants sorted by position and everything projection needs in
