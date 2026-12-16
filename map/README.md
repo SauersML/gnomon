@@ -256,9 +256,8 @@ axes apart. That is a property of the question. The fit is refused unless
 `converged=false`, the residual, the subspace change and the boundary gap. The
 four axes above the bulk are exact to roundoff either way.
 
-`scripts/bench_fit_solver.py` generates such cohorts, times a fit, checks that
-the between-population variance sits on the axes it should (`verify`), and
-compares scores with PLINK2's (`compare-plink`).
+`benches/parity.py` fits made-up cohorts and holds their axes to PLINK2's, and those of
+small ones, with `--ld` and `--markers` too, to exact ones worked out from the definition.
 
 ### The starting vector is not the all-ones vector
 

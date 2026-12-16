@@ -15,6 +15,7 @@ import struct
 import sys
 import zlib
 from fractions import Fraction
+from operator import mul
 
 BASES = "ACGT"
 PAR1_END = 2781479  # GRCh38
@@ -118,6 +119,108 @@ def write_bed(prefix, rows, people, sexes):
             bed.write(bytes(packed))
             bim.write("%s\t%s\t0\t%d\t%s\t%s\n" % (s.chrom, s.id, s.pos, s.alleles[1], s.alleles[0]))
     write(prefix + ".fam", "".join("0 %s 0 0 %d -9\n" % (p, x) for p, x in zip(people, sexes)))
+
+
+# ---------------------------------------------------------------- the exact PCs of a fit
+
+def solve(matrix, right):
+    """x with matrix·x = right for a symmetric matrix, or None where that is not positive definite."""
+    lower, half, x = [], [], [0.0] * len(right)
+    for i, line in enumerate(matrix):
+        row = []
+        for j in range(i):
+            row.append((line[j] - sum(map(mul, row, lower[j]))) / lower[j][j])
+        rest = line[i] - sum(map(mul, row, row))
+        if rest <= 0:
+            return None
+        half.append((right[i] - sum(map(mul, row, half))) / math.sqrt(rest))
+        lower.append(row + [math.sqrt(rest)])
+    for i in reversed(range(len(x))):
+        x[i] = (half[i] - sum(lower[j][i] * x[j] for j in range(i + 1, len(x)))) / lower[i][i]
+    return x
+
+
+def ld_weights(sites, counts, near):
+    """What a fit with --ld multiplies each site by. near(i, j) says whether j is in the window of i.
+
+    R holds the r^2 of each pair among the people called at both, freed of its bias, and 1.001 on its
+    diagonal. The solution of R x = 1 is a site's share of the independent signal around it, and the
+    multiplier the root of that, 1e-6 at least. A ridge ten times as large, as often as needed, makes R
+    positive definite; the right side then grows as the diagonal does."""
+    ones = lambda bits: bin(bits).count("1")
+    masks = [[sum(1 << i for i, c in enumerate(row) if c is not None and c in wanted) for wanted in ((0, 1, 2), (1,), (2,))]
+             for row in counts]
+    known = {}
+
+    def r2(a, b):
+        if (a, b) not in known:
+            (called_a, one_a, two_a), (called_b, one_b, two_b) = masks[a], masks[b]
+            n = ones(called_a & called_b)
+            a1, a2, b1, b2 = (ones(x) for x in (one_a & called_b, two_a & called_b, one_b & called_a, two_b & called_a))
+            both = ones(one_a & one_b) + 2 * (ones(one_a & two_b) + ones(two_a & one_b)) + 4 * ones(two_a & two_b)
+            spread = (n * (a1 + 4 * a2) - (a1 + 2 * a2) ** 2) * (n * (b1 + 4 * b2) - (b1 + 2 * b2) ** 2)
+            shared = (n * both - (a1 + 2 * a2) * (b1 + 2 * b2)) ** 2 / spread if spread else 0.0
+            known[a, b] = min(1.0, max(0.0, ((n - 1) * shared - 1) / (n - 2))) if n > 2 and spread else 0.0
+        return known[a, b]
+
+    weights = []
+    for i, site in enumerate(sites):
+        inside = lambda j: 0 <= j < len(sites) and sites[j].chrom == site.chrom and near(i, j)
+        start, end = i, i + 1
+        while inside(start - 1):
+            start -= 1
+        while inside(end):
+            end += 1
+        ridge, x = 1e-3, None
+        while x is None:
+            x = solve([[1 + ridge if a == b else r2(min(a, b), max(a, b)) for b in range(start, end)] for a in range(start, end)],
+                      [(1 + ridge) / 1.001] * (end - start))
+            ridge *= 10
+        weights.append(max(1e-6, math.sqrt(max(0.0, x[i - start]))))
+    return weights
+
+
+def fit_exactly(path, sites, kept, people, near=None):
+    """Writes the first four PCs of a fit on these sites and people, and what its summary says of the variance."""
+    counts = [[None if s.calls[i] is None else sum(s.calls[i]) * (2 // len(s.calls[i])) for i in kept] for s in sites]
+    columns = []
+    for row, weight in zip(counts, ld_weights(sites, counts, near) if near else [1.0] * len(sites)):
+        called = [c for c in row if c is not None]
+        frequency = sum(called) / (2.0 * len(called)) if called else 0.0
+        spread = math.sqrt(2 * frequency * (1 - frequency))
+        columns.append([weight * (c - 2 * frequency) / spread if spread and c is not None else 0.0 for c in row])
+    rows, n = list(zip(*columns)), len(kept)
+    covariance = [[0.0] * n for _ in rows]
+    for i in range(n):
+        for j in range(i + 1):
+            covariance[i][j] = covariance[j][i] = sum(map(mul, rows[i], rows[j])) / (n - 1)
+
+    # Powers of the covariance on eight vectors. Jacobi's rotations keep those apart, longest first.
+    axes, moved = [[float(i == k) for i in range(n)] for k in range(8)], 1.0
+    for _ in range(2000):
+        before, axes = axes, [[sum(map(mul, line, axis)) for line in covariance] for axis in axes]
+        for _ in range(12):
+            for p in range(8):
+                for q in range(p + 1, 8):
+                    a, b, dot = (sum(map(mul, axes[x], axes[y])) for x, y in ((p, p), (q, q), (p, q)))
+                    if abs(dot) > 1e-16 * math.sqrt(a * b):
+                        half = (b - a) / (2 * dot)
+                        tangent = (1 if half >= 0 else -1) / (abs(half) + math.sqrt(1 + half * half))
+                        cosine = 1 / math.sqrt(1 + tangent * tangent)
+                        axes[p], axes[q] = ([cosine * (u - tangent * v) for u, v in zip(axes[p], axes[q])],
+                                            [cosine * (v + tangent * u) for u, v in zip(axes[p], axes[q])])
+        axes.sort(key=lambda axis: -sum(map(mul, axis, axis)))
+        lengths = [math.sqrt(sum(map(mul, axis, axis))) for axis in axes]
+        axes = [[v / length for v in axis] for axis, length in zip(axes, lengths)]
+        moved = max(1 - abs(sum(map(mul, old, new))) for old, new in zip(before[:4], axes[:4]))
+        if moved < 1e-14:
+            break
+    assert moved < 1e-14, "the PCs of %s have not settled" % path
+    write(path + ".axes", "#IID\tPC1\tPC2\tPC3\tPC4\n" + "".join(
+        "\t".join([people[person]] + [repr(axis[i]) for axis in axes[:4]]) + "\n" for i, person in enumerate(kept)))
+    total = sum(covariance[i][i] for i in range(n))
+    write(path + ".variance", "n_samples\t%d\nn_variants\t%d\ntotal_variance\t%r\n" % (n, len(sites), total) + "".join(
+        "explained_variance%s_PC%d\t%r\n" % (kind, k + 1, lengths[k] / by) for kind, by in (("", 1.0), ("_ratio", total)) for k in range(4)))
 
 
 # ---------------------------------------------------------------- small
@@ -615,18 +718,27 @@ def small(root):
 
     def screen(name, kept, common, called):
         """The sites of sites.txt with an allele frequency from 1/common up and 1/called missing at most, among these people."""
-        with open(root + "/" + name, "w") as out:
-            for s in listed:
-                calls = [s.calls[i] for i in kept if s.calls[i] is not None]
-                copies, alleles = sum(map(sum, calls)), 2 * len(calls)
-                if calls and common * min(copies, alleles - copies) >= alleles and called * (len(kept) - len(calls)) <= len(kept):
-                    out.write("%s\t%d\n" % (s.chrom, s.pos))
+        passed = []
+        for s in listed:
+            calls = [s.calls[i] for i in kept if s.calls[i] is not None]
+            copies, alleles = sum(map(sum, calls)), 2 * len(calls)
+            if calls and common * min(copies, alleles - copies) >= alleles and called * (len(kept) - len(calls)) <= len(kept):
+                passed.append(s)
+        write(root + "/" + name, "".join("%s\t%d\n" % (s.chrom, s.pos) for s in passed))
+        return passed
 
     present = [i for i in range(n) if 5 * sum(s.calls[i] is None for s in listed) <= len(listed)]
     assert 0 < len(present) < n
     write(root + "/present.txt", "".join(people[i] + "\n" for i in present))
     screen("screened.txt", present, 20, 20)
-    screen("half_screened.txt", half, 50, 0)
+    common = screen("half_screened.txt", half, 50, 0)
+
+    # A fit takes chromosomes 1 to 22 of a file unless it is told otherwise.
+    autosomal, everyone = [s for s in rows if s.chrom not in "XY"], range(n)
+    fit_exactly(root + "/all-sites", autosomal, everyone, people)
+    fit_exactly(root + "/markers", [autosomal[i * len(autosomal) // 2000] for i in range(2000)], everyone, people)
+    fit_exactly(root + "/ld-sites", autosomal, everyone, people, lambda i, j: abs(i - j) <= 10)
+    fit_exactly(root + "/everything", common, half, people, lambda i, j: abs(common[i].pos - common[j].pos) <= 50000)
     calibration(root, rng, 1200, 2)
 
 
