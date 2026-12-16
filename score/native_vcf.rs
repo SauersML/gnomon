@@ -7465,7 +7465,8 @@ mod tests {
     }
 
     /// A gVCF's block that starts index windows ahead of a scored position inside it is found
-    /// through the index, in a file whose last block, damaged here, is then not read.
+    /// through the index, also when a shorter one starts and ends inside it, in a file whose last
+    /// block, damaged here, is then not read.
     #[test]
     fn an_index_leads_to_the_blocks_around_scored_positions() {
         use crate::reader::index::tests::{index_bcf, index_vcf};
@@ -7483,6 +7484,10 @@ mod tests {
         for block in 0..3_000 {
             let end = start + [20, 900, 40_000, 3, 200_000][block % 5];
             text.push_str(&format!("chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0\n"));
+            if end - start >= 40_000 {
+                let (start, end) = (start + 100, start + 200);
+                text.push_str(&format!("chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0\n"));
+            }
             if matches!(block % 700, 2 | 304) {
                 score.push_str(&format!("1:{end}\tG\tA\t1\n"));
                 hidden.push_str(&format!("S\t1:{end}\tG\tA\tin_reference_block\t.\n"));

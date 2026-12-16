@@ -830,6 +830,7 @@ mod tests {
     use super::super::*;
     use super::{BoxError, Bytes, InflatedStream, Layout, MAX_DATA_LEN, Refusal, VariantFile, for_each_line, score_files};
     use crate::reader::bgzf;
+    use crate::reader::index::tests::index_vcf;
     use crate::reader::object::Object;
     use std::sync::Arc;
     use std::io::Write as _;
@@ -1125,21 +1126,22 @@ mod tests {
         err.downcast_ref::<Refusal>().unwrap_or_else(|| panic!("not a refusal: {err}")).least
     }
 
-    /// Scores `path` with the rules of the scores `names` within a budget of `budget` bytes, read
-    /// while this process holds nothing it counts, and gives what the run added to the heap at most.
+    /// Scores the files at `paths` with the rules of the scores `names` within a budget of `budget`
+    /// bytes, read while this process holds nothing it counts, and gives what the run added to the
+    /// heap at most.
     fn counted_run(
-        path: &Path,
+        paths: &[PathBuf],
         names: &[String],
         rules: &ScoreRules,
         budget: usize,
     ) -> (Result<NativeVcfScoreResult, BoxError>, usize) {
         use std::sync::atomic::Ordering::Relaxed;
-        let file = match VariantFile::open(path) {
+        let file = match VariantFile::open(&paths[0]) {
             Ok(file) => file,
             Err(err) => return (Err(err), 0),
         };
         let base = std::sync::atomic::AtomicIsize::new(0);
-        let result = score_files(file, &[], None, names.to_vec(), rules, None, || {
+        let result = score_files(file, &paths[1..], None, names.to_vec(), rules, None, || {
             let live = LIVE.load(Relaxed);
             base.store(live, Relaxed);
             PEAK.store(live, Relaxed);
@@ -1157,7 +1159,8 @@ mod tests {
     /// that need more than the batches of several blocks before them, split multiallelic records,
     /// some repeated, whose sites build columns for a REF-effect row and a repeated ALT, the same
     /// reporting the rows it does not score (--unmatched-report), and 500 scores at every
-    /// position; each as plain VCF, BGZF VCF and BCF. A budget too small for the sums refuses before
+    /// position; each as plain VCF, BGZF VCF and BCF; and the thousand ALTs again in three files
+    /// read by their indexes. A budget too small for the sums refuses before
     /// allocating anything. Every refusal names a larger budget, up to the least one that runs: one
     /// byte below it, the refusal names it (#2409), and at it and above it the run scores what an
     /// unbounded run scores, adding no more to the heap than its budget.
@@ -1281,7 +1284,47 @@ mod tests {
                 .map(|position| format!("1:{position}\tC\tA\t1\t2\n1:{}\tA\tG\t\t1\n", position + 1000))
                 .collect::<String>()
         );
+        // Records with a thousand ALTs in every other stretch of 100 kb, and rows for those only.
+        let spread: String = (1..=1_200)
+            .map(|position| {
+                let alt = if position % 200 == 0 { thousand.join(",") } else { "G".to_string() };
+                let values = calls(200, position, ["0|0", "0|1", "1|1"]);
+                format!("1\t{}\t.\tA\t{alt}\t.\t.\t.\tGT\t{values}\n", position * 1_000)
+            })
+            .collect();
+        let spread_rows: String = (1..=1_200)
+            .filter(|position| position / 100 % 2 == 0)
+            .map(|position| {
+                let pair = if position % 200 == 0 { "A\t." } else { "G\tA" };
+                format!("1:{}\t{pair}\t1\n", position * 1_000)
+            })
+            .collect();
+        // Each of three files with its index, and with a block damaged that no row needs, so that a
+        // run which reads all of a file fails.
+        let indexed_parts = |case: &Path, header: &str, body: &str| -> Vec<PathBuf> {
+            let (block_len, lines) = (4_000, body.split_inclusive('\n').collect::<Vec<_>>());
+            lines
+                .chunks(400)
+                .enumerate()
+                .map(|(part, lines)| {
+                    let text = format!("{header}{}", lines.concat());
+                    let mut file = bgzf::compress(text.as_bytes(), block_len);
+                    let path = case.join(format!("part{part}.vcf.gz"));
+                    std::fs::write(case.join(format!("part{part}.vcf.gz.tbi")), index_vcf(&text, &file, block_len, None))
+                        .expect("write index");
+                    let unneeded = (header.len() + lines[..150].concat().len()) / block_len;
+                    let mut end = 0;
+                    for _ in 0..=unneeded {
+                        end += bgzf::block_len(&file[end..]).expect("a block");
+                    }
+                    file[end - bgzf::TRAILER_LEN] ^= 1;
+                    std::fs::write(&path, file).expect("write part");
+                    path
+                })
+                .collect()
+        };
         for (name, samples, body, names, rows, reported) in [
+            ("indexed parts", 200, spread, "\tS".to_string(), spread_rows, false),
             ("one sample", 1, one_sample, "\tS".to_string(), one_sample_rows, false),
             ("dosages", 40, dosages, "\tS".to_string(), dosage_rows, false),
             ("multiallelic", 20, multiallelic, "\tS".to_string(), multiallelic_rows, false),
@@ -1297,7 +1340,12 @@ mod tests {
                 .expect("write score");
             let (names, rules) =
                 load_score_rules(std::slice::from_ref(&score_path), None, reported).expect("rules");
-            for path in cohort_files(&case, &format!("{}{body}", header(samples))) {
+            let inputs = if name == "indexed parts" {
+                vec![indexed_parts(&case, &header(samples), &body)]
+            } else {
+                Vec::from(cohort_files(&case, &format!("{}{body}", header(samples))).map(|path| vec![path]))
+            };
+            for path in inputs {
                 let run = |budget: usize| counted_run(&path, &names, &rules, budget);
                 let (unbounded, unbounded_added) = run(usize::MAX / 2);
                 let unbounded = unbounded.unwrap_or_else(|err| panic!("{name} {path:?}: {err}"));
