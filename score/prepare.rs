@@ -758,6 +758,19 @@ impl JoinOutputs {
     }
 }
 
+/// Reports a `.bim` row on a contig gnomon cannot key, once a contig, or fails with any other error.
+fn skip_bim_row(error: PrepError, seen_invalid_chrs: &mut AHashSet<String>) -> Result<(), PrepError> {
+    let PrepError::Parse(msg) = error else {
+        return Err(error);
+    };
+    if let Some(chr_name) = extract_chr_from_parse_error(&msg)
+        && seen_invalid_chrs.insert(chr_name.to_string())
+    {
+        eprintln!("Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'.");
+    }
+    Ok(())
+}
+
 /// The merge-join over rows streamed in key order. Unparsable rows are reported as
 /// the join meets them, and what it walks past is kept for the diagnostics of a
 /// join that matches nothing.
@@ -779,19 +792,10 @@ where
     while bim_iter.peek().is_some() && score_iter.peek().is_some() {
         let bim_key = match bim_iter.peek().unwrap() {
             Ok(rec) => rec.key,
-            Err(_) => match bim_iter.next().unwrap().unwrap_err() {
-                PrepError::Parse(msg) => {
-                    if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                        && seen_invalid_bim_chrs.insert(chr_name.to_string())
-                    {
-                        eprintln!(
-                            "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                        );
-                    }
-                    continue;
-                }
-                e => return Err(e),
-            },
+            Err(_) => {
+                skip_bim_row(bim_iter.next().unwrap().unwrap_err(), seen_invalid_bim_chrs)?;
+                continue;
+            }
         };
 
         let score_key = match score_iter.peek().unwrap() {
@@ -832,46 +836,10 @@ where
                 diagnostics.add_bim_key(key);
                 diagnostics.add_score_key(key);
 
-                bim_group.clear();
-                while let Some(Ok(peek_item)) = bim_iter.peek() {
-                    if peek_item.key != key {
-                        break;
-                    }
-                    match bim_iter.next().unwrap() {
-                        Ok(item) => bim_group.push(item),
-                        Err(PrepError::Parse(msg)) => {
-                            if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                                && seen_invalid_bim_chrs.insert(chr_name.to_string())
-                            {
-                                eprintln!(
-                                    "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                                );
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
+                next_group(bim_iter, |row| row.key, key, &mut bim_group);
                 diagnostics.total_bim_variants_processed += bim_group.len() as u64;
 
-                score_group.clear();
-                while let Some(Ok(peek_item)) = score_iter.peek() {
-                    if peek_item.key != key {
-                        break;
-                    }
-                    match score_iter.next().unwrap() {
-                        Ok(item) => score_group.push(item),
-                        Err(PrepError::Parse(msg)) => {
-                            if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                                && seen_invalid_score_chrs.insert(chr_name.to_string())
-                            {
-                                eprintln!(
-                                    "Warning: Skipping variant(s) in score file due to unparsable chromosome name: '{chr_name}'."
-                                );
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
+                next_group(score_iter, |row| row.key, key, &mut score_group);
                 diagnostics.total_score_records_processed += score_group.len() as u64;
 
                 outputs.join_locus(key, &bim_group, &score_group, effect_only_matches)?;
@@ -906,19 +874,23 @@ where
                 diagnostics.add_bim_key(record.key);
                 diagnostics.total_bim_variants_processed += 1;
             }
-            Err(PrepError::Parse(msg)) => {
-                if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                    && seen_invalid_bim_chrs.insert(chr_name.to_string())
-                {
-                    eprintln!(
-                        "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                    );
-                }
-            }
-            Err(e) => return Err(e),
+            Err(error) => skip_bim_row(error, seen_invalid_bim_chrs)?,
         }
     }
     Ok(())
+}
+
+/// Moves the rows at `key` that come next in `rows` to `group`, in place of what it held.
+fn next_group<T>(
+    rows: &mut std::iter::Peekable<impl Iterator<Item = Result<T, PrepError>>>,
+    key_of: impl Fn(&T) -> VariantKey,
+    key: VariantKey,
+    group: &mut Vec<T>,
+) {
+    group.clear();
+    while let Some(Ok(row)) = rows.next_if(|row| row.as_ref().is_ok_and(|row| key_of(row) == key)) {
+        group.push(row);
+    }
 }
 
 /// The merge-join over rows already in memory, each side sorted by key with no row
@@ -2132,6 +2104,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             [-0.0f64, 3.0, 2.0].map(f64::to_bits),
         );
+    }
+
+    #[test]
+    fn a_bim_that_cannot_be_opened_ends_the_rows_with_its_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefixes = ["a", "b", "c"].map(|name| dir.path().join(name));
+        for prefix in &prefixes {
+            write_bim_fileset(prefix, &["1 a 0 100 A G\n"], 1);
+        }
+        let filesets = build_fileset_paths(&prefixes).unwrap();
+        std::fs::remove_file(prefixes[1].with_extension("bim")).unwrap();
+        let mut rows = BimIterator::new(&filesets).unwrap();
+        assert!(rows.next().unwrap().is_ok());
+        let error = rows.next().unwrap().unwrap_err();
+        assert!(error.to_string().contains("b.bim"), "{error}");
     }
 
     fn write_bim_fileset(prefix: &Path, rows: &[&str], people: usize) {
@@ -3486,11 +3473,11 @@ impl<'a> Iterator for BimIterator<'a> {
                         return Some(item);
                     }
                 }
-                Ok(None) => {
-                    if let Ok(false) = self.next_file() {
-                        return None;
-                    }
-                }
+                Ok(None) => match self.next_file() {
+                    Ok(true) => {}
+                    Ok(false) => return None,
+                    Err(error) => return Some(Err(error)),
+                },
                 Err(err) => {
                     return Some(Err(map_pipeline_error(err, self.current_path.clone())));
                 }
@@ -3549,16 +3536,7 @@ impl<'i, 'a> BimRows<'i, 'a> {
         for result in rows {
             match result {
                 Ok(record) => records.push(record),
-                Err(PrepError::Parse(msg)) => {
-                    if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                        && seen_invalid_bim_chrs.insert(chr_name.to_string())
-                    {
-                        eprintln!(
-                            "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                        );
-                    }
-                }
-                Err(e) => return Err(e),
+                Err(error) => skip_bim_row(error, seen_invalid_bim_chrs)?,
             }
         }
         records.par_sort_unstable_by_key(|record| (record.key, record.bim_row_index));
@@ -3596,16 +3574,7 @@ impl<'i, 'a> BimRows<'i, 'a> {
             boundaries[fileset].bim_path.display()
         );
         for (_, error) in errors {
-            let PrepError::Parse(msg) = error else {
-                return Err(error);
-            };
-            if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                && seen_invalid_bim_chrs.insert(chr_name.to_string())
-            {
-                eprintln!(
-                    "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                );
-            }
+            skip_bim_row(error, seen_invalid_bim_chrs)?;
         }
         let mut records = Vec::with_capacity(blocks.iter().map(Vec::len).sum());
         for block in blocks {
