@@ -295,6 +295,11 @@ struct AllArgs {
     /// Defaults to each subcommand's own names beside the genotype data.
     #[arg(long, value_name = "PREFIX")]
     out: Option<PathBuf>,
+
+    /// Score a PGS Catalog file without its rows for an interaction, a haplotype or a diplotype
+    /// instead of refusing it, as in gnomon score.
+    #[arg(long)]
+    leave_out_joint_rows: bool,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -858,6 +863,7 @@ fn run_all(args: AllArgs) -> Result<(), Box<dyn std::error::Error>> {
         panel: args.panel,
         output_manifest: args.output_manifest,
         out: args.out,
+        leave_out_joint_rows: args.leave_out_joint_rows,
     })
 }
 

@@ -310,6 +310,38 @@ fn all_writes_what_the_three_subcommands_write_on_a_multi_sample_vcf() -> TestRe
 }
 
 #[test]
+fn joint_rows_are_refused_or_left_out_and_named_in_the_scores() -> TestResult {
+    let tmp = tempdir()?;
+    stage_plink(tmp.path())?;
+    let bim = fs::read_to_string(tmp.path().join("cohort.bim"))?;
+    let [chromosome, _, _, position, effect, other] =
+        bim.split_whitespace().take(6).collect::<Vec<_>>()[..]
+    else {
+        panic!("cohort.bim has no first row");
+    };
+    let row = format!("{chromosome}\t{position}\t{effect}\t{other}");
+    fs::write(
+        tmp.path().join("joint.txt"),
+        format!(
+            "#pgs_id=PGS_T\nchr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\tis_interaction\n\
+             {row}\t0.75\tFalse\n{row}\t-0.25\tTrue\n"
+        ),
+    )?;
+
+    let refused = gnomon(tmp.path(), &["all", "joint.txt", "cohort", "--out", "refused"], None);
+    assert!(!refused.status.success());
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(said.contains("1 for an interaction (is_interaction)") && said.contains("--leave-out-joint-rows"), "{said}");
+    assert!(!tmp.path().join("refused.sscore").exists());
+
+    let scored = ["all", "joint.txt", "cohort", "--leave-out-joint-rows", "--out", "scored"];
+    assert_success(&gnomon(tmp.path(), &scored, None));
+    let scores = fs::read_to_string(tmp.path().join("scored.sscore"))?;
+    assert!(scores.contains("#LEFT_OUT\tPGS_T\t1\t0.250000\n"), "{scores}");
+    Ok(())
+}
+
+#[test]
 fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
     let tmp = tempdir()?;
     let inputs = tmp.path().join("inputs");

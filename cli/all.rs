@@ -50,6 +50,8 @@ pub struct AllOptions {
     /// Optional output prefix shared by every phase: `<PREFIX>.sscore`,
     /// `<PREFIX>.projection_scores.bin` and `<PREFIX>.sex.tsv`.
     pub out: Option<PathBuf>,
+    /// `gnomon score --leave-out-joint-rows`.
+    pub leave_out_joint_rows: bool,
 }
 
 /// How one phase ended, and how long it ran.
@@ -122,7 +124,7 @@ pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
                 blocks: None,
                 blocks_max: None,
                 unmatched_report: None,
-                leave_out_joint_rows: false,
+                leave_out_joint_rows: opts.leave_out_joint_rows,
             })
         })
     };
