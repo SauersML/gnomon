@@ -82,8 +82,8 @@ def install(bash, api, data, *args, script=SCRIPT, installed=None, indent=2, **e
         if installed:
             target.parent.mkdir(parents=True)
             target.write_bytes(installed)
-        env |= {"PATH": f"{path}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(home)}
-        env |= {"FIX": str(fix), "SHELL": "/bin/zsh", "TMPDIR": root}
+        env["PATH"] = f"{path}:/usr/bin:/bin:/usr/sbin:/sbin"
+        env.update(HOME=str(home), FIX=str(fix), SHELL="/bin/zsh", TMPDIR=root)
         run = subprocess.run(
             [bash, "-s", "--", *args], input=script, capture_output=True, text=True, env=env
         )
