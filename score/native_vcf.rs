@@ -1067,7 +1067,7 @@ fn alt_alleles_of(bases: &str) -> impl Iterator<Item = &str> {
 
 /// Whether an ALT field names no allele: it is missing, or holds alone what a gVCF writes for
 /// whatever other allele there may be.
-fn names_no_alternate(alternate_bases: &str) -> bool {
+pub(crate) fn names_no_alternate(alternate_bases: &str) -> bool {
     matches!(alternate_bases, "" | "." | "<NON_REF>" | "<*>")
 }
 
@@ -3218,7 +3218,7 @@ fn decode_scored_fields(
 /// The FORMAT fields of which a 0 says that there was no data for a person's call. GATK writes a
 /// stretch without reads as 0/0 with 0 in all of them, and gives RGQ in place of GQ where nobody has
 /// a variant.
-const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
+pub(crate) const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
 
 /// Leaves missing everyone whose call in a record that names no ALT has no data, returning how many
 /// had a call.
@@ -3519,15 +3519,15 @@ fn load_score_rules(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DecodedAltDosage {
-    alt_dosage: Dose,
-    ref_dosage: Option<Dose>,
+pub(crate) struct DecodedAltDosage {
+    pub(crate) alt_dosage: Dose,
+    pub(crate) ref_dosage: Option<Dose>,
 }
 
 impl DecodedAltDosage {
     /// Dosages that pass the ploidy by more than rounding or have an unknown scale, or a ploidy of
     /// more than two. No GP or GT stands in for them.
-    const BEYOND_PLOIDY: Self = Self {
+    pub(crate) const BEYOND_PLOIDY: Self = Self {
         alt_dosage: Dose::MISSING,
         ref_dosage: None,
     };
