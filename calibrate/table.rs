@@ -139,12 +139,8 @@ pub fn load_training_table(
         )));
     }
     check_sex(&data)?;
-    let numbers = covariates.iter().filter(|name| {
-        let index = data.headers.iter().position(|header| header == *name);
-        index.is_some_and(|index| data.column_kinds[index] == ColumnKindTag::Continuous)
-    });
-    for name in numbers {
-        check_plink_missing(name, column(&data, name))?;
+    for (name, values) in measurements(&data, covariates) {
+        check_plink_missing(name, values)?;
     }
     let weights = column(&data, WEIGHT_COLUMN);
     refuse_row(rows, |row| weights[row] < 0.0, "'weights' is negative")?;
@@ -199,6 +195,10 @@ pub fn load_prediction_table(path: &str, model: &TrainedModel) -> Result<Predict
     check_sex(&data)?;
     if survival {
         check_ages(&data)?;
+    }
+    // One row cannot tell a missing value from a real -9, so here it only gets the warning.
+    for (name, values) in measurements(&data, &model.config.covariates) {
+        warn_of_plink_missing(name, values);
     }
     // Predictions are joined back to people by identifier, and a row number is none.
     let sample_ids = load_column_text(path, SAMPLE_ID_COLUMN)?;
@@ -297,19 +297,37 @@ fn check_ages(data: &EncodedDataset) -> Result<(), TableError> {
     refuse_row(entry.len(), |row| entry[row] >= exit[row], "'age_exit' must be above 'age_entry'")
 }
 
+/// The covariates that enter as numbers, not as labels or as 0/1.
+fn measurements<'a>(
+    data: &'a EncodedDataset,
+    covariates: &'a [String],
+) -> impl Iterator<Item = (&'a str, ArrayView1<'a, f64>)> {
+    data.schema
+        .columns
+        .iter()
+        .filter(|column| {
+            column.kind == ColumnKindTag::Continuous && covariates.contains(&column.name)
+        })
+        .map(|found| (found.name.as_str(), column(data, &found.name)))
+}
+
+fn warn_of_plink_missing(name: &str, values: ArrayView1<f64>) {
+    let coded = values.iter().filter(|&&value| value == -9.0).count();
+    if coded > 0 {
+        log::warn!("'{name}' is exactly -9 in {coded} rows, PLINK's code for missing");
+    }
+}
+
 /// PLINK writes a missing value as -9. Among 0, 1 and 2 it can mean nothing else, and it would make
 /// a 0/1 column continuous. Among measurements it may be one, so there it only gets a warning.
 fn check_plink_missing(name: &str, values: ArrayView1<f64>) -> Result<(), TableError> {
-    let is_missing = |value: f64| value == -9.0;
-    let coded = values.iter().filter(|&&value| is_missing(value)).count();
-    if values.iter().all(|&value| is_missing(value) || [0.0, 1.0, 2.0].contains(&value)) {
+    if values.iter().all(|value| [-9.0, 0.0, 1.0, 2.0].contains(value)) {
         let reason = format!(
             "'{name}' is -9, PLINK's code for missing. Drop these rows and code the rest 0/1"
         );
-        refuse_row(values.len(), |row| is_missing(values[row]), &reason)?;
-    } else if coded > 0 {
-        log::warn!("'{name}' is exactly -9 in {coded} rows, PLINK's code for missing");
+        return refuse_row(values.len(), |row| values[row] == -9.0, &reason);
     }
+    warn_of_plink_missing(name, values);
     Ok(())
 }
 
