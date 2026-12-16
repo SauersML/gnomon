@@ -84,8 +84,9 @@ or N. A weight that is not a finite number stops the run.
 
 So does a PGS Catalog file with rows that are not additive weights of one variant, since a
 score without them is another score. For rows that weigh several variants together
-(`is_interaction`, `is_haplotype`, `is_diplotype`), `--leave-out-joint-rows` scores the
-others, and the `.sscore` header then has a line for each such score,
+(`is_interaction`, `is_haplotype`, `is_diplotype`) or count only under a condition (a text in
+`inclusion_criteria`), `--leave-out-joint-rows` scores the others, and the `.sscore` header
+then has a line for each such score,
 `#LEFT_OUT SCORE ROWS SHARE_OF_ABSOLUTE_WEIGHT`. Dominant and recessive rows
 (`is_dominant`, `is_recessive`) are always refused.
 

@@ -32,13 +32,17 @@ const BLOCK_BYTES: usize = 1 << 20;
 
 /// The columns of a PGS Catalog file that mark a row as something else than an additive weight of one
 /// variant, what they say of it, and whether it weighs several variants together.
-const NOT_ADDITIVE: [(&str, &str, bool); 5] = [
+const NOT_ADDITIVE: [(&str, &str, bool); 6] = [
     ("is_dominant", "dominant", false),
     ("is_recessive", "recessive", false),
     ("is_interaction", "for an interaction", true),
     ("is_haplotype", "for a haplotype", true),
     ("is_diplotype", "for a diplotype", true),
+    (INCLUSION, "that count only under a condition", true),
 ];
+
+/// The column that says in words when a row counts, mostly by the genotype at another variant.
+const INCLUSION: &str = "inclusion_criteria";
 
 /// The share of the available memory the weights may take: the allele pairs and the plan made from
 /// them come on top.
@@ -768,10 +772,11 @@ impl Reader<'_> {
 impl Catalog {
     /// Which of [`NOT_ADDITIVE`] a row is marked as, if any.
     fn not_additive(&self, fields: &[&str]) -> Option<usize> {
-        self.not_additive.iter().position(|&column| {
-            column
-                .and_then(|column| fields.get(column))
-                .is_some_and(|text| text.eq_ignore_ascii_case("true") || *text == "1")
+        NOT_ADDITIVE.iter().zip(self.not_additive).position(|(&(name, ..), column)| {
+            column.and_then(|column| fields.get(column)).is_some_and(|text| match name {
+                INCLUSION => !text.is_empty(),
+                _ => text.eq_ignore_ascii_case("true") || *text == "1",
+            })
         })
     }
 
@@ -1054,6 +1059,23 @@ mod tests {
         let error = read(format!("{additive}{one_locus}{joint}"), true).unwrap_err();
         assert!(error.contains("one variant: 1 dominant (is_dominant), 2 recessive (is_recessive)."), "{error}");
         assert!(!error.contains("--leave-out-joint-rows"), "{error}");
+    }
+
+    #[test]
+    fn a_row_with_a_condition_refuses_its_file() {
+        let columns = "effect_allele\tother_allele\teffect_weight\thm_chr\thm_pos\tinclusion_criteria";
+        let read = |criterion: &str, leave_out_joint_rows| {
+            let rows = format!("A\tG\t1\t1\t1\t\nA\tG\t3\t1\t2\t{criterion}\n");
+            let options = ScoreFiles { leave_out_joint_rows, ..ScoreFiles::new(&[]) };
+            read_with(&[("s.txt", catalog(columns, &rows).as_bytes())], options)
+        };
+        assert_eq!(rows(&read("", false).unwrap()), ["1:1 A G PGS_T 1", "1:2 A G PGS_T 3"]);
+        let criterion = "Included if the person has no copy of A at 1:1";
+        let error = read(criterion, false).unwrap_err();
+        assert!(error.contains("one variant: 1 that count only under a condition (inclusion_criteria)."), "{error}");
+        let left_out = read(criterion, true).unwrap();
+        assert_eq!(rows(&left_out), ["1:1 A G PGS_T 1"]);
+        assert_eq!(left_out.joint_rows, [JointRows { score: "PGS_T".to_string(), rows: 1, share: 0.75 }]);
     }
 
     #[test]
