@@ -473,7 +473,7 @@ def run_impossible_diploid_test(workdir: Path, gnomon_path: Path, run_cmd_func):
         print("   > Expected exit code 0.")
         print("\n❌ Impossible Diploid Test FAILED.")
         return False
-    if "missing because the calls they need disagree" not in stderr:
+    if "missing because the rows measuring them disagree" not in stderr:
         print("   > Expected the dose the conflicting calls leave unknown to be reported.")
         print("\n❌ Impossible Diploid Test FAILED.")
         return False
