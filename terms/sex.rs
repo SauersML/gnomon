@@ -422,7 +422,7 @@ mod tests {
 
     /// A run for each row, on the chromosome of that label.
     fn loci(rows: &[(&str, u32)]) -> Vec<Locus> {
-        rows.iter().map(|&(label, position)| (Chrom::parse(label), vec![position])).collect()
+        rows.iter().map(|&(label, position)| (Chrom::of_locus(label), vec![position])).collect()
     }
 
     #[test]
@@ -435,7 +435,7 @@ mod tests {
             (None, &["MT", "26", "PAR3", "0", "chrUn_gl000220"]),
         ] {
             for label in labels {
-                assert_eq!(Region::of(&Chrom::parse(label)), region, "{label}");
+                assert_eq!(Region::of(&Chrom::of_locus(label)), region, "{label}");
             }
         }
     }
@@ -587,20 +587,21 @@ mod tests {
 
     /// hg38 non-PAR X ends below the Build38 threshold, so with PAR2 coded apart
     /// from X the build is only visible in the PAR-coded rows. Those rows count as
-    /// X PAR inside the PAR intervals and nowhere else.
+    /// X PAR inside the PAR intervals and nowhere else, and neither does an X row beside one.
     #[test]
     fn par_coded_rows_set_the_build_and_count_only_inside_the_par() {
         let keys = [
             ("1", 1_000),
             ("X", 3_000_000),
+            ("X", 88_500_000),
             ("X", 155_000_000),
             ("XY", 1_000_000),
-            ("25", 3_000_000),
+            ("25", 88_500_000),
             ("PAR2", 155_800_000),
         ];
         let runs = loci(&keys);
         assert_eq!(infer_build(&runs).chosen(), Some(GenomeBuild::Grch38));
-        // All but the `25` row, which lies outside the PAR.
+        // All but the two rows at the position of the `25` outside the PAR.
         assert_eq!(Selection::from_loci(&runs, GenomeBuild::Grch38).expect("rows").rows(), 5);
     }
 
@@ -618,8 +619,8 @@ mod tests {
         for (autosomal, x, autosomes, x_windows) in [
             (3_000, 1, 2_000, 1),
             (1_500, 1, 1_500, 1),
-            (9_000, 4_000, 4_000, 17),
-            (30_000, 25_000, 20_000, 101),
+            (9_000, 4_000, 4_000, 16),
+            (30_000, 25_000, 20_000, 100),
         ] {
             let runs = vec![
                 (Chrom::parse("1"), (10_000..10_000 + autosomal).collect()),
@@ -978,6 +979,17 @@ mod tests {
             std::fs::write(&bim_path, relabelled)?;
 
             assert_eq!(infer_path(&bed)?, expected, "{par_label}");
+        }
+
+        // Outside the PAR the code and the position disagree, and such a row counts nowhere.
+        let dir = tempdir()?;
+        let bed = write_sex_fixture(dir.path(), 64, 3)?;
+        let bim_path = bed.with_extension("bim");
+        std::fs::write(&bim_path, std::fs::read_to_string(&bim_path)?.replace("\nX\t", "\n25\t"))?;
+        let (_, records) = infer_path(&bed)?;
+        for (record, before) in records.iter().zip(&expected.1) {
+            assert_eq!((record.counts.x_par_valid, record.counts.x_non_par_valid), (before.counts.x_par_valid, 0));
+            assert!(before.counts.x_non_par_valid > 0);
         }
         Ok(())
     }

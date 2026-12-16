@@ -239,8 +239,10 @@ impl Part {
             };
             if part.chroms.is_empty() || listed.chrom != label {
                 let named = Chrom::parse(listed.chrom);
-                if let Keep::At(wanted) = keep {
-                    positions = wanted.on(&named);
+                match keep {
+                    Keep::At(wanted) => positions = wanted.on(&named),
+                    Keep::Loci => extend(&mut part.loci, &Chrom::of_locus(listed.chrom), &[]),
+                    Keep::All => {}
                 }
                 let held = part.chroms.iter().position(|held| *held == named);
                 number = held.unwrap_or_else(|| {
@@ -254,11 +256,8 @@ impl Part {
                 Keep::At(_) if positions.binary_search(&pos).is_err() => continue,
                 Keep::Loci => {
                     let rows = part.alts.last().map_or(1, |&alts| usize::from(alts));
-                    let chrom = &part.chroms[number as usize];
-                    match part.loci.last_mut() {
-                        Some((last, held)) if last == chrom => held.extend(std::iter::repeat_n(pos, rows)),
-                        _ => part.loci.push((chrom.clone(), vec![pos; rows])),
-                    }
+                    let (_, held) = part.loci.last_mut().expect("the row's chromosome has a run");
+                    held.extend(std::iter::repeat_n(pos, rows));
                     continue;
                 }
                 Keep::All | Keep::At(_) => {}
