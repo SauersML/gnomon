@@ -30,8 +30,8 @@ pub struct ScoreFiles<'a> {
     pub paths: &'a [PathBuf],
     /// The scores restricted to a region, by name.
     pub regions: Option<&'a HashMap<String, GenomicRegion>>,
-    /// What the user states for the genotypes (`--build`).
-    pub genome_build: Option<GenomeBuild>,
+    /// The genotypes' build, when it is known without looking at them, and what says so.
+    pub genome_build: Option<(GenomeBuild, &'a str)>,
     /// Leave out rows that weigh several variants together instead of refusing their file
     /// (`--leave-out-joint-rows`).
     pub leave_out_joint_rows: bool,

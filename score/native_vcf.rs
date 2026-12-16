@@ -360,7 +360,7 @@ pub fn score_vcf_streaming(
 
 /// [`score_vcf_streaming`], writing the report of the score rows' weights it does not score to
 /// `unmatched_report` when one is given (`--unmatched-report`), before a run that matched no
-/// variant refuses. When the user does not state the genotypes' build, the header's contig lengths
+/// variant refuses. When `score_files` does not give the genotypes' build, the header's contig lengths
 /// tell it.
 pub fn score_vcf_streaming_reporting(
     input_path: &Path,

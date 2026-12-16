@@ -308,17 +308,17 @@ pub(crate) fn report_matched<'a>(names: &[String], totals: &[u64], counts: impl 
 pub(crate) struct StatedBuilds(BTreeMap<u8, PathBuf>);
 
 impl StatedBuilds {
-    /// Refuses a file on another build than the user states for the genotypes. The statement
+    /// Refuses a file on another build than the genotypes are known to be on, and by what. This
     /// stands: what the genotypes themselves show is not held against the files after it.
-    pub(crate) fn settle(&mut self, stated: Option<GenomeBuild>) -> Result<(), String> {
-        let Some(stated) = stated else {
+    pub(crate) fn settle(&mut self, known: Option<(GenomeBuild, &str)>) -> Result<(), String> {
+        let Some((known, source)) = known else {
             return Ok(());
         };
-        let build = match stated {
+        let build = match known {
             GenomeBuild::Grch37 => 37,
             GenomeBuild::Grch38 => 38,
         };
-        self.check(build, "--build")?;
+        self.check(build, source)?;
         self.0.clear();
         Ok(())
     }
@@ -1014,8 +1014,8 @@ mod tests {
         assert_eq!(original.check_position((1, 248_956_423)), Ok(()));
         assert!(original.check_position((17, 83_257_441)).unwrap_err().contains("is on GRCh37"));
 
-        assert!(original.settle(Some(GenomeBuild::Grch38)).is_err());
-        assert_eq!(lifted.settle(Some(GenomeBuild::Grch38)), Ok(()));
+        assert!(original.settle(Some((GenomeBuild::Grch38, "--build"))).unwrap_err().contains("are on GRCh38 (--build)"));
+        assert_eq!(lifted.settle(Some((GenomeBuild::Grch38, "--build"))), Ok(()));
         assert_eq!(lifted.check_position((1, 248_956_423)), Ok(()));
         let unstated = read("s.tsv", "variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n").unwrap();
         assert_eq!(unstated.builds.check(37, "header"), Ok(()));

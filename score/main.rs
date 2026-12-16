@@ -224,7 +224,8 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Some(report) = args.unmatched_report.as_deref() {
         ensure_output_absent(report)?;
     }
-    let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
+    let stated_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
+    let mut genome_build = stated_build.map(|build| (build, "--build"));
     let blocks = match args.blocks.as_deref() {
         Some(arg) => Some(BlockPartition::parse_arg(arg).map_err(|e| format!("--blocks: {e}"))?),
         None => None,
@@ -361,6 +362,12 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         conversion_dir.as_deref(),
     )?;
 
+    if genotype_convert::default_output_prefix(&args.input_path).is_some() {
+        // The input was converted, to GRCh38 where the user names no build.
+        let source = "the input was converted to it; --build GRCh37 keeps the positions of a GRCh37 input";
+        genome_build = genome_build.or(Some((GenomeBuild::Grch38, source)));
+    }
+
     let fileset_prefixes = resolve_filesets(&effective_input_path)?;
     // A converted input's default results and downloads keep their place in its cache
     // directory, outside the generation directories that later conversions replace.
@@ -414,7 +421,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     // A read-only context is created, which allocates all necessary memory pools
     // for the pipeline to use.
     let context =
-        PipelineContext::with_budget(Arc::clone(&prep_result), memory_budget, genome_build);
+        PipelineContext::with_budget(Arc::clone(&prep_result), memory_budget, stated_build);
     eprintln!("> Resource allocation complete.");
 
     // --- Phase 3: Pipeline Execution ---

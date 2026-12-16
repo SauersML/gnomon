@@ -1055,7 +1055,10 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP\n\
          chr1\t100\ta\tA\tG\t.\t.\t.\tGT\t0/1\n",
     )?;
-    let scores = |genome_build| ScoreFiles { genome_build, ..ScoreFiles::new(std::slice::from_ref(&score)) };
+    let scores = |build: Option<_>| ScoreFiles {
+        genome_build: build.map(|build| (build, "--build")),
+        ..ScoreFiles::new(std::slice::from_ref(&score))
+    };
     let plink = |build| -> Result<Vec<u32>, String> {
         let cohort = std::slice::from_ref(&cohort);
         gnomon::prepare::prepare_for_computation_with_blocks(cohort, &scores(build), None, None, None, None)
