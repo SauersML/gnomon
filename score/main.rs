@@ -18,7 +18,7 @@ use gnomon::calls::{BedCalls, CallSource, PgenCalls, VariantCalls};
 use gnomon::pipeline_error::PipelineError;
 use gnomon::score::download;
 use gnomon::score::genotype_convert;
-use gnomon::score::genotype_convert::{EnsurePlinkOptions, InputFormat, detect_input_format};
+use gnomon::score::genotype_convert::{ConvertOptions, InputFormat, detect_input_format};
 use gnomon::files::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
 use gnomon::score::blocks::BlockPartition;
 use gnomon::score::filesets::{genotype_table, named_table, strip_fileset_extension};
@@ -336,7 +336,7 @@ fn open_variants(args: &ScoreArgs) -> Result<Box<dyn CallSource>, PipelineError>
 /// The PLINK filesets that `args` name, or those that their DTC file, or their VCF or BCF for
 /// `--panel`, is converted to.
 fn convert_if_needed(args: &ScoreArgs, out_suffix: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
-    let inferred_sex_override = args.inferred_sex.map(|s| match s {
+    let sex = args.inferred_sex.map(|sex| match sex {
         InferredSexArg::Male => genotype_convert::ConvertSex::Male,
         InferredSexArg::Female => genotype_convert::ConvertSex::Female,
         InferredSexArg::Unknown => genotype_convert::ConvertSex::Unknown,
@@ -356,18 +356,17 @@ fn convert_if_needed(args: &ScoreArgs, out_suffix: &str) -> Result<PathBuf, Box<
     // nothing is written beside the genotypes.
     let conversion_dir =
         args.out.as_deref().map(|prefix| prefix.with_file_name("gnomon_score_cache"));
-    Ok(genotype_convert::ensure_plink_format_in(
+    genotype_convert::ensure_plink_format(
         &args.input_path,
-        args.reference.as_deref(),
-        args.build.as_deref(),
-        args.panel.as_deref(),
-        EnsurePlinkOptions {
-            skip_sex_inference: false,
-            inferred_sex: inferred_sex_override,
+        &ConvertOptions {
+            reference: args.reference.as_deref(),
+            build: args.build.as_deref(),
+            panel: args.panel.as_deref(),
+            sex,
             set_failed_calls_missing: args.set_failed_calls_missing,
+            cache_root: conversion_dir.as_deref(),
         },
-        conversion_dir.as_deref(),
-    )?)
+    )
 }
 
 /// The `--blocks` sidecar beside an `.sscore`: `<stem>.blocks.tsv`.
