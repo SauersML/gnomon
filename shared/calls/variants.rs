@@ -661,7 +661,9 @@ fn text(field: &[u8]) -> Result<&str, String> {
 }
 
 fn out_of_order(chrom: &Chrom, last: u32, pos: u32) -> String {
-    format!("{chrom}:{pos} comes after {chrom}:{last}; sort the file by position first, as bcftools sort does")
+    // Sorting alone leaves the contigs 23 and 25 of a VCF from PLINK apart.
+    let par = if *chrom == Chrom::parse("X") { ", with a PAR on a contig of its own renamed to X" } else { "" };
+    format!("{chrom}:{pos} comes after {chrom}:{last}; sort the file by position first, as bcftools sort does{par}")
 }
 
 /// Checks that the records of each chromosome ascend from part to part and from file to file.
@@ -758,7 +760,7 @@ impl Columns for VcfColumns<'_> {
         let mut found = Vec::new();
         for_each_column(self.columns, people, |person, column| {
             let value = |field: usize| column.split(|&byte| byte == b':').nth(field).unwrap_or(b".");
-            let reference = value(gt).split(|byte| matches!(byte, b'/' | b'|')).all(|allele| allele == b"0");
+            let reference = alleles(value(gt)).split(|byte| matches!(byte, b'/' | b'|')).all(|allele| allele == b"0");
             let zero = |&field: &usize| {
                 let value = value(field);
                 value.starts_with(b"0") && text(value).is_ok_and(|value| value.parse::<f64>() == Ok(0.0))
@@ -1130,12 +1132,16 @@ impl Genotype {
 /// Why a GT that names an allele past the record's last is refused, as PLINK 2 refuses it.
 const UNLISTED: &str = "names an allele that the record does not list";
 
+/// The alleles of the GT `field`: a phase may stand ahead of the first as well.
+fn alleles(field: &[u8]) -> &[u8] {
+    field.strip_prefix(b"/").or(field.strip_prefix(b"|")).unwrap_or(field)
+}
+
 /// The GT `field` as far as ALT number `alt` goes, in a record whose last allele is number `most`, or
 /// what is wrong with it.
 fn call(field: &[u8], alt: usize, most: usize) -> Result<Genotype, &'static str> {
     let mut call = Genotype::default();
-    // A phase may stand ahead of the first allele as well.
-    let alleles = field.strip_prefix(b"/").or(field.strip_prefix(b"|")).unwrap_or(field);
+    let alleles = alleles(field);
     if alleles.is_empty() {
         return Ok(call);
     }
@@ -2053,6 +2059,7 @@ mod tests {
                 vec![[Some(500_000_000), Some(500_000_000), none, zero, two]],
                 Some(vec![[zero, zero, none, zero, two]]),
             ),
+            ("1\t400\t.\tA\tG\t.\t.\t.\tGT:DP\t/0/0:0\t|0|0:0\t/0/0:4\t|0|1:0\t|1|1:0", vec![[none, none, zero, one, two]], None),
             ("X\t3000000\t.\tA\tG\t.\t.\t.\tDP:GT\t0:0\t4:0\t0:1\t0:0/0\t3:0/1", vec![[none, zero, two, none, one]], None),
         ];
         let text: String = records.iter().map(|(line, ..)| format!("{line}\n")).collect();
@@ -2441,13 +2448,14 @@ mod tests {
             (line("1", "5", "0/1\t0/0\t0/0"), "1:5: it has the calls of 3 people, not of 2"),
             (line("1", "9", "0/1\t0/0") + &good, "1:5 comes after 1:9"),
             (good.clone() + &line("2", "5", "0/1\t0/0") + &good, "1:5 comes after 1:5"),
+            (line("23", "9", "0/1\t0/0") + &line("25", "5", "0/1\t0/0"), "bcftools sort does, with a PAR on a contig of its own"),
             (line("1", "5", "0/x\t0/0"), "1:5: '0/x' is not a genotype"),
             (line("1", "5", "0/1\t2/2"), "1:5: '2/2' names an allele that the record does not list"),
             (line("1", "five", "0/1\t0/0"), "'five' on 1 is not a position"),
             (good.clone() + "1\t6\n" + &good, "a line is not a record"),
             (good.clone() + "1\t6\t.\tA\tG\t.\t.\t.\tGT\t0/1", "it stops after 10 of 11 columns"),
         ] {
-            std::fs::write(&path, header(&["1", "2"], 2) + &records).expect("write");
+            std::fs::write(&path, header(&["1", "2", "23", "25"], 2) + &records).expect("write");
             let err = told(&mut VariantCalls::open(&path).expect("open").hard_calls(), None, 1 << 20).expect_err(problem);
             let err = err.to_string();
             let expected = problem.trim_start_matches("it ");
