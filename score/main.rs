@@ -373,11 +373,11 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         genome_build = genome_build.or(Some((GenomeBuild::Grch38, source)));
     }
 
-    let fileset_prefixes = resolve_filesets(&effective_input_path)?;
+    let filesets = resolve_filesets(&effective_input_path)?;
     // A converted input's default results and downloads keep their place in its cache
     // directory, outside the generation directories that later conversions replace.
     let naming_prefix = genotype_convert::default_output_prefix(&args.input_path)
-        .unwrap_or_else(|| fileset_prefixes[0].clone());
+        .unwrap_or_else(|| fileset_prefix(&filesets[0]));
     let output_path = match args.out.as_deref() {
         Some(prefix) => gnomon::output::prefixed_path(prefix, "sscore"),
         None => fileset_output_path(&naming_prefix, Some(&out_suffix)),
@@ -407,7 +407,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     };
 
     let prep_result = run_preparation_phase(
-        &fileset_prefixes,
+        &filesets,
         &ScoreFiles {
             paths: &resolved_score_files,
             regions: score_regions_ref,
@@ -602,27 +602,27 @@ fn score_files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// Compiles the score files and the filesets' variants into a plan, and says what it found.
 fn run_preparation_phase(
-    fileset_prefixes: &[PathBuf],
+    filesets: &[PathBuf],
     score_files: &ScoreFiles,
     keep: Option<&Path>,
     blocks: Option<&BlockPartition>,
     blocks_max: Option<usize>,
     unmatched_report: Option<&Path>,
 ) -> Result<Arc<PreparationResult>, Box<dyn Error + Send + Sync>> {
-    if fileset_prefixes.len() > 1 {
+    if filesets.len() > 1 {
         eprintln!(
             "> Found {} PLINK filesets, starting with: {}",
-            fileset_prefixes.len(),
-            fileset_prefixes[0].display()
+            filesets.len(),
+            filesets[0].display()
         );
     } else {
-        eprintln!("> Using PLINK prefix: {}", fileset_prefixes[0].display());
+        eprintln!("> Using PLINK fileset: {}", filesets[0].display());
     }
 
     eprintln!("> Preparing {} score file(s)...", score_files.paths.len());
     let prep_phase_start = Instant::now();
     let prep = prepare::prepare_for_computation_with_blocks(
-        fileset_prefixes,
+        filesets,
         score_files,
         keep,
         blocks,
@@ -745,60 +745,38 @@ fn finalize_and_write_output(
 //                                  Helper functions
 // ========================================================================================
 
-/// Discovers and validates all PLINK filesets from a given path.
+/// The genotype tables, `.bed` or `.pgen`, of the PLINK filesets that `path` means, each checked
+/// to have its other two files.
 ///
-/// Local (unchanged):
-///   1) /path/to/prefix        -> prefix.{bed,bim,fam}
-///   2) /path/to/prefix.bed    -> prefix.{bed,bim,fam}
-///   3) /path/to/dir/          -> scan for *.bed in that dir, validate triads
-///
-/// Remote (new):
-///   A) gs://bucket/prefix           -> prefix.{bed,bim,fam}
-///   B) gs://bucket/prefix.bed       -> prefix.{bed,bim,fam}
-///   C) gs://bucket/dir/             -> list all *.bed under that prefix
-///   D) gs://bucket/dir/*            -> same as (C) (star is treated as “all under dir/”)
+///   1) a member of a fileset      -> that fileset
+///   2) a prefix                   -> its .bed fileset, or its .pgen one when it has no .bed
+///   3) a directory                -> every .bed in it, or every .pgen when it has no .bed
+///   4) gs://bucket/dir/ or .../*  -> every fileset under it
 fn resolve_filesets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
     // --- GCS handling first ---
     if let Some(s) = path.to_str() {
         if is_gcs_uri_str(s) {
             return resolve_gcs_filesets(s);
         }
-        // An HTTP fileset is named by one of its members; each member is
-        // validated when it is opened, with the server's own error.
-        if s.starts_with("http://") || s.starts_with("https://") {
-            return Ok(vec![fileset_prefix(path)]);
-        }
     }
 
-    // --- ORIGINAL LOCAL LOGIC (unchanged) ---
     if !path.is_dir() {
-        // Strip only a genuine fileset extension: prefixes such as
-        // `acaf_threshold.chr22` carry dots of their own, and lopping off the
-        // last dot segment would look for `acaf_threshold.bed`.
-        let prefix = fileset_prefix(path);
-
-        // APPEND the member extension; never `with_extension`, which REPLACES the
-        // last dot segment. The comment above is right that `acaf_threshold.chr22`
-        // carries a dot of its own -- and `with_extension("pgen")` on it yields
-        // `acaf_threshold.pgen`, precisely the file the comment warns against
-        // looking for. Every All of Us per-chromosome fileset has this shape, so
-        // scoring one exits in under a second with "does not correspond to a
-        // complete PLINK fileset" while all three members are sitting right there.
-        let has_bed = ["bed", "bim", "fam"]
-            .iter()
-            .all(|ext| fileset_member(&prefix, ext).is_file());
-        let has_pgen = ["pgen", "pvar", "psam"]
-            .iter()
-            .all(|ext| fileset_member(&prefix, ext).is_file());
-        if !has_bed && !has_pgen {
-            return Err(format!(
-                "Input prefix '{}' does not correspond to a complete PLINK fileset \
-                 (.bed/.bim/.fam or .pgen/.pvar/.psam).",
-                prefix.display()
-            )
-            .into());
+        let table = prepare::genotype_table(path)?;
+        // The members of a remote fileset are checked when they are opened, with the server's
+        // own error.
+        if !is_remote_prefix(path) {
+            let prefix = fileset_prefix(&table);
+            let members = if gnomon::files::is_pgen_path(&table) { ["pgen", "pvar", "psam"] } else { ["bed", "bim", "fam"] };
+            if let Some(missing) = members.iter().map(|ext| fileset_member(&prefix, ext)).find(|member| !member.is_file()) {
+                return Err(format!(
+                    "'{}' does not name a complete PLINK fileset (.bed/.bim/.fam or .pgen/.pvar/.psam): there is no '{}'.",
+                    path.display(),
+                    missing.display()
+                )
+                .into());
+            }
         }
-        return Ok(vec![prefix]);
+        return Ok(vec![table]);
     }
 
     // A directory may hold either flavour of fileset (e.g. one .pgen per
@@ -822,14 +800,13 @@ fn resolve_filesets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error + Send + 
 
     bed_files.sort_by(|a, b| compare(&a.to_string_lossy(), &b.to_string_lossy()));
 
-    let mut prefixes = Vec::with_capacity(bed_files.len());
     let (meta_a, meta_b) = if genotype_ext == "pgen" {
         ("pvar", "psam")
     } else {
         ("bim", "fam")
     };
-    for bed_path in bed_files {
-        let prefix = fileset_prefix(&bed_path);
+    for bed_path in &bed_files {
+        let prefix = fileset_prefix(bed_path);
         if !fileset_member(&prefix, meta_a).is_file() || !fileset_member(&prefix, meta_b).is_file()
         {
             return Err(format!(
@@ -838,9 +815,8 @@ fn resolve_filesets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error + Send + 
             )
             .into());
         }
-        prefixes.push(prefix);
     }
-    Ok(prefixes)
+    Ok(bed_files)
 }
 
 /// Drops a trailing fileset extension, leaving the prefix its members share.
@@ -1016,15 +992,16 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
     };
 
     if !wants_dir_scan && !object.ends_with('/') {
-        let triad_prefix = match object.rsplit_once('.') {
-            Some((base, "bed" | "pgen")) => base.to_string(),
-            _ => object.clone(),
-        };
+        let triad_prefix = gnomon::score::prepare::strip_fileset_extension(&object);
+        let named = object[triad_prefix.len()..].trim_start_matches('.');
 
-        // Probe PLINK 1.9 first, then PLINK 2. A HEAD per member is cheap and
-        // avoids a bucket listing, which requester-pays buckets charge for.
+        // Probe PLINK 1.9 first, then PLINK 2, or only the one a member names. A HEAD per
+        // member is cheap and avoids a bucket listing, which requester-pays buckets charge for.
         let mut last_err = None;
         for triple in [["bed", "bim", "fam"], ["pgen", "pvar", "psam"]] {
+            if !named.is_empty() && !triple.contains(&named) {
+                continue;
+            }
             let mut ok = true;
             for ext in triple {
                 let name = format!("{triad_prefix}.{ext}");
@@ -1035,7 +1012,7 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
                 }
             }
             if ok {
-                return Ok(vec![PathBuf::from(format!("gs://{bucket}/{triad_prefix}"))]);
+                return Ok(vec![PathBuf::from(format!("gs://{bucket}/{triad_prefix}.{}", triple[0]))]);
             }
         }
         return Err(last_err.unwrap_or_else(|| {
@@ -1085,11 +1062,12 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
         }
     }
 
-    let mut complete: Vec<String> = by_prefix
+    let mut complete: Vec<(String, &str)> = by_prefix
         .into_iter()
         .filter_map(|(base, exts)| {
             let has = |t: [&str; 3]| t.iter().all(|e| exts.contains(*e));
-            (has(["bed", "bim", "fam"]) || has(["pgen", "pvar", "psam"])).then_some(base)
+            let table = if has(["bed", "bim", "fam"]) { "bed" } else { "pgen" };
+            (table == "bed" || has(["pgen", "pvar", "psam"])).then_some((base, table))
         })
         .collect();
 
@@ -1100,11 +1078,11 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
         .into());
     }
 
-    complete.sort_by(|a, b| compare(a, b));
+    complete.sort_by(|(a, _), (b, _)| compare(a, b));
 
     Ok(complete
         .into_iter()
-        .map(|base| PathBuf::from(format!("gs://{bucket}/{base}")))
+        .map(|(base, table)| PathBuf::from(format!("gs://{bucket}/{base}.{table}")))
         .collect())
 }
 
