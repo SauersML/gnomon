@@ -12,7 +12,7 @@
 
 use crate::assembly::chromosome_length;
 use crate::adapt_plink2::GenomeBuild;
-use crate::score::exact::{WeightSpan, nearest_f64, read_decimal};
+use crate::score::exact::{WeightSpan, read_decimal};
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
 use crate::score::unmatched::{Rows, Unmatched};
 use ahash::AHashMap;
@@ -266,8 +266,9 @@ impl Weight {
         (self.chromosome, self.position)
     }
 
+    /// The weight, up to a few roundings: enough for its share of a score.
     pub(crate) fn value(&self) -> f64 {
-        nearest_f64(self.digits, self.exponent)
+        self.digits as f64 * 10f64.powi(self.exponent.into())
     }
 
     /// The digits and the exponent of what one copy of the effect allele adds. Everybody is written
@@ -853,6 +854,7 @@ fn other_allele_in_description<'a>(description: &'a str, effect: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::score::exact::nearest_f64;
     use std::collections::HashMap;
     use std::io::Write;
 
@@ -880,7 +882,7 @@ mod tests {
         let (effect, other) = &weights.pairs()[weight.pair as usize];
         let (chromosome, position) = weight.key();
         let name = &weights.names[weight.column as usize];
-        format!("{chromosome}:{position} {effect} {other} {name} {}", weight.value())
+        format!("{chromosome}:{position} {effect} {other} {name} {}", nearest_f64(weight.digits, weight.exponent))
     }
 
     fn rows(weights: &Weights) -> Vec<String> {

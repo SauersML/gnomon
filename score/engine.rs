@@ -17,11 +17,12 @@ use crate::calls::{Alleles, CallSource, Calls, Chrom, SiteBatch, Unit};
 use crate::pipeline_error::PipelineError;
 use crate::score::columns::{Columns, LaneTerm};
 use crate::score::doses::{DoseTerm, Limbs, MISSING, add_doses};
-use crate::score::join::{Found, Join, Term};
+use crate::score::join::{Counts, Found, Join, Joined, Term};
 use crate::score::kernel::{
     GROUP_ROWS, RowTerms, Scratch, WORD_CALLS, add_rows, for_each_other, sample_codes, unpack,
 };
 use crate::score::budget::{MemoryBudget, format_bytes, thread_stack_bytes};
+use crate::score::unmatched::Rows;
 use crate::score::weights::Weight;
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
@@ -29,7 +30,7 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError};
 
 /// People one table job scores: enough that building the tables is a small part of it.
 const JOB_PEOPLE: usize = 8192;
@@ -420,13 +421,13 @@ impl<const W: usize> Piece<W> {
     }
 
     /// Matches the piece's rows to their weights and plans each: the rows the join makes, too.
-    fn plan(&mut self, matches: &Matches<'_, '_>, scorer: &Scorer<'_, W>) {
+    fn plan(&mut self, matches: &Matches<'_>, counts: &mut Counts, scorer: &Scorer<'_, W>) {
         self.sites.calls = if self.digits.is_empty() {
             Calls::Hard { bytes: std::mem::take(&mut self.calls).into(), stride: scorer.row_bytes }
         } else {
             Calls::Dosed { digits: std::mem::take(&mut self.digits) }
         };
-        let joined = matches.rows(self.index, &self.sites);
+        let joined = matches.rows(self.index, &self.sites, counts);
         let nothing = Calls::Hard { bytes: Default::default(), stride: 0 };
         match std::mem::replace(&mut self.sites.calls, nothing) {
             Calls::Hard { bytes, .. } => self.calls = bytes.into_owned(),
@@ -541,25 +542,33 @@ impl<const W: usize> Piece<W> {
 }
 
 /// The join, for threads that match pieces at once and finish them in any order.
-struct Matches<'j, 'w> {
-    join: RwLock<&'j mut Join<'w>>,
+struct Matches<'j> {
+    join: &'j Join<'j>,
     unit: Unit,
-    /// The piece whose finds come next, and those of the pieces after it: taken in order, they give
-    /// every run the same examples in its warnings.
-    waiting: Mutex<(usize, BTreeMap<usize, Found>)>,
+    finds: Mutex<Finds>,
 }
 
-impl Matches<'_, '_> {
+/// What the pieces before `next` found, and some after it: put together in order, they give every run
+/// the same examples in its warnings.
+struct Finds {
+    found: Found,
+    next: usize,
+    later: BTreeMap<usize, Found>,
+}
+
+impl<'j> Matches<'j> {
+    fn new(join: &'j Join<'j>, unit: Unit) -> Self {
+        Self { join, unit, finds: Mutex::new(Finds { found: join.found(), next: 0, later: BTreeMap::new() }) }
+    }
+
     /// The terms and the made rows of the piece at `index`.
-    fn rows(&self, index: usize, sites: &SiteBatch<'_>) -> crate::score::join::Joined {
-        let read = self.join.read().unwrap_or_else(PoisonError::into_inner);
-        let (joined, found) = read.rows(sites, 0..sites.len(), self.unit);
-        drop(read);
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
-        let (next, finds) = &mut *waiting;
-        finds.insert(index, found);
-        while let Some(found) = finds.remove(next) {
-            self.join.write().unwrap_or_else(PoisonError::into_inner).take(found);
+    fn rows(&self, index: usize, sites: &SiteBatch<'_>, counts: &mut Counts) -> Joined {
+        let (joined, found) = self.join.rows(sites, 0..sites.len(), self.unit, counts);
+        let mut finds = self.finds.lock().unwrap_or_else(PoisonError::into_inner);
+        let Finds { found: all, next, later } = &mut *finds;
+        later.insert(index, found);
+        while let Some(found) = later.remove(next) {
+            all.merge(found);
             *next += 1;
         }
         joined
@@ -980,7 +989,7 @@ struct Sizes {
     rows: usize,
     /// What a piece holds beside those: the tally, and each block's place in the tables.
     beside: usize,
-    /// A worker's table buffers.
+    /// A thread's table buffers, and its counts of what the weights match.
     scratch: usize,
     /// The stack of a thread the run starts. The pool's are there already.
     stack: usize,
@@ -1099,32 +1108,31 @@ impl<'c> Sums<'c> {
         Self { columns, cohort, cells, missing }
     }
 
-    /// Adds what `weights`, those of `join`, count of the calls of `source`.
+    /// Adds what the weights of `join` count of the calls of `source`, and gives what these say of the
+    /// weights.
     pub(crate) fn add(
         &mut self,
         source: &mut dyn CallSource,
-        weights: &[Weight],
-        join: &mut Join<'_>,
+        join: &Join<'_>,
         settings: &Settings<'_>,
-    ) -> Result<(), PipelineError> {
-        if self.cohort.count == 0 {
-            return Ok(());
-        }
-        match block_width(self.columns.lanes()) {
-            1 => self.add_blocks::<1>(source, weights, join, settings),
-            4 => self.add_blocks::<4>(source, weights, join, settings),
-            _ => self.add_blocks::<8>(source, weights, join, settings),
-        }
+    ) -> Result<(Counts, Found), PipelineError> {
+        let (counts, mut found) = match block_width(self.columns.lanes()) {
+            _ if self.cohort.count == 0 => (join.counts(), join.found()),
+            1 => self.add_blocks::<1>(source, join, settings)?,
+            4 => self.add_blocks::<4>(source, join, settings)?,
+            _ => self.add_blocks::<8>(source, join, settings)?,
+        };
+        join.finish(&mut found);
+        Ok((counts, found))
     }
 
     fn add_blocks<const W: usize>(
         &mut self,
         source: &mut dyn CallSource,
-        weights: &[Weight],
-        join: &mut Join<'_>,
+        join: &Join<'_>,
         settings: &Settings<'_>,
-    ) -> Result<(), PipelineError> {
-        let (columns, cohort) = (self.columns, &self.cohort);
+    ) -> Result<(Counts, Found), PipelineError> {
+        let (columns, cohort, weights) = (self.columns, &self.cohort, join.weights());
         let (people, row_bytes) = (cohort.count, cohort.row_bytes());
         let (everyone, unit) = (source.samples().len(), source.unit());
         // What a row takes in a piece: a source with a unit may give dosages.
@@ -1140,7 +1148,8 @@ impl<'c> Sums<'c> {
             beside: columns.lanes() * (size_of::<i64>() + 12) + columns.scores() * size_of::<u32>(),
             scratch: Scratch::<W>::BYTES
                 + Limbs::BYTES
-                + JOB_PEOPLE.min(people) * (W * size_of::<i64>() + size_of::<i128>()),
+                + JOB_PEOPLE.min(people) * (W * size_of::<i64>() + size_of::<i128>())
+                + columns.scores() * (size_of::<u32>() + size_of::<Rows>()),
             stack: thread_stack_bytes(),
             // The budget was read before the first sums were made, and with the weights in memory.
             fixed: settings.budget.resident_bytes().saturating_add(SOURCE_BYTES),
@@ -1158,7 +1167,8 @@ impl<'c> Sums<'c> {
             ))
         })?;
         let scorer = Scorer::<W> { columns, people, row_bytes, dispatch: settings.dispatch };
-        let matches = Matches { join: RwLock::new(join), unit, waiting: Mutex::new((0, BTreeMap::new())) };
+        let matches = Matches::new(join, unit);
+        let mut counts = join.counts();
         let mut tally = Tally::new(columns);
         let shared = Cells::new(columns, people, &mut self.cells, &mut self.missing);
         let parts = std::thread::scope(|scope| -> Result<Vec<Part>, PipelineError> {
@@ -1172,15 +1182,19 @@ impl<'c> Sums<'c> {
             let (matches, scorer, tally, shared) = (&matches, &scorer, &mut tally, &shared);
             // A channel holds every piece there is, so no send below waits. One fails once nobody is
             // left to take the piece, and then the piece is done with.
-            for _ in 0..shape.planners {
-                let (packed, planned) = (packed_rx.clone(), planned_tx.clone());
-                scope.spawn(move || {
-                    for mut piece in packed {
-                        piece.plan(matches, scorer);
-                        let _ = planned.send(piece);
-                    }
-                });
-            }
+            let planners: Vec<_> = (0..shape.planners)
+                .map(|_| {
+                    let (packed, planned) = (packed_rx.clone(), planned_tx.clone());
+                    scope.spawn(move || {
+                        let mut counts = matches.join.counts();
+                        for mut piece in packed {
+                            piece.plan(matches, &mut counts, scorer);
+                            let _ = planned.send(piece);
+                        }
+                        (None, counts)
+                    })
+                })
+                .collect();
             drop(planned_tx);
             let workers: Vec<_> = (0..shape.own)
                 .map(|_| {
@@ -1188,14 +1202,14 @@ impl<'c> Sums<'c> {
                     scope.spawn(move || {
                         let mut part = Part::new(columns, people);
                         let cells = Cells::new(columns, people, &mut part.cells, &mut part.missing);
-                        let mut scratch = JobScratch::new();
+                        let (mut scratch, mut counts) = (JobScratch::new(), matches.join.counts());
                         for mut piece in packed {
-                            piece.plan(matches, scorer);
+                            piece.plan(matches, &mut counts, scorer);
                             scorer.score_alone(&piece, &cells, &mut scratch);
                             settings.passed.fetch_add(piece.weights, Ordering::Relaxed);
                             let _ = free.send(piece);
                         }
-                        part
+                        (Some(part), counts)
                     })
                 })
                 .collect();
@@ -1243,15 +1257,17 @@ impl<'c> Sums<'c> {
             for mut piece in free_rx {
                 tally.absorb(&mut piece.tally);
             }
-            workers
-                .into_iter()
-                .map(|worker| {
-                    worker.join().map_err(|_| PipelineError::Compute("A scoring thread panicked.".to_string()))
-                })
-                .collect()
+            let mut parts = Vec::new();
+            for thread in planners.into_iter().chain(workers) {
+                let (part, matched) =
+                    thread.join().map_err(|_| PipelineError::Compute("A scoring thread panicked.".to_string()))?;
+                counts.merge(&matched);
+                parts.extend(part);
+            }
+            Ok(parts)
         })?;
         self.gather(&parts, &tally);
-        Ok(())
+        Ok((counts, matches.finds.into_inner().unwrap_or_else(PoisonError::into_inner).found))
     }
 
     /// Adds the workers' own cells, and the tally to every person.
@@ -1522,8 +1538,9 @@ mod tests {
             let (weights, pairs) = random_weights(&mut rng, &given, scores);
             let all: Vec<_> = given.rows.iter().collect();
             let whole = given.batch(&all);
-            let (joined, _) =
-                Join::new(&weights, &pairs, scores as usize, people, None, false).rows(&whole, 0..whole.len(), Unit::Decimal(0));
+            let join = Join::new(&weights, &pairs, scores as usize, people, None, false);
+            let mut matched = join.counts();
+            let (joined, _) = join.rows(&whole, 0..whole.len(), Unit::Decimal(0), &mut matched);
             let (Calls::Hard { bytes, stride }, Calls::Hard { bytes: made, .. }) = (&whole.calls, &joined.made) else {
                 panic!("hard calls stay hard");
             };
@@ -1556,10 +1573,11 @@ mod tests {
                     given.unit = unit;
                     let columns = columns_of(&weights, scores, unit);
                     let mut sums = Sums::new(&columns, people, kept);
-                    let mut join = Join::new(&weights, &pairs, scores as usize, of.len(), None, false);
+                    let join = Join::new(&weights, &pairs, scores as usize, of.len(), None, false);
                     let passed = AtomicU64::new(0);
                     let settings = Settings { budget: MemoryBudget::of(usize::MAX, 0), dispatch, split, passed: &passed };
-                    sums.add(&mut given, &weights, &mut join, &settings).expect("scored");
+                    let (counts, _) = sums.add(&mut given, &join, &settings).expect("scored");
+                    assert_eq!(counts.variants, matched.variants, "{split:?}");
                     for (cell, &(hundredths, missing)) in want.iter().enumerate() {
                         let (person, score) = (cell / scores as usize, cell % scores as usize);
                         let lanes = &sums.cells[person * columns.lanes()..][..columns.lanes()];
@@ -1592,8 +1610,8 @@ mod tests {
         let cohort = Cohort::everyone(people);
         let most = 256 << 10;
         for dispatch in [Dispatch::Decide, Dispatch::Dense, Dispatch::Sparse] {
-            let mut join = Join::new(&weights, &pairs, scores as usize, people, None, false);
-            let matches = Matches { join: RwLock::new(&mut join), unit: given.unit, waiting: Mutex::new((0, BTreeMap::new())) };
+            let join = Join::new(&weights, &pairs, scores as usize, people, None, false);
+            let (matches, mut counts) = (Matches::new(&join, given.unit), join.counts());
             let scorer = Scorer::<8> { columns: &columns, people, row_bytes: cohort.row_bytes(), dispatch };
             let mut piece = Piece::<8>::new(&columns);
             let (mut rows, mut passed) = (0, 0);
@@ -1601,7 +1619,7 @@ mod tests {
                 assert_eq!(range.start, rows);
                 (rows, passed) = (range.end, passed + held);
                 piece.take(&whole, range, &cohort, people);
-                piece.plan(&matches, &scorer);
+                piece.plan(&matches, &mut counts, &scorer);
                 piece.index += 1;
                 assert!(piece.room() <= 2 * most, "{} bytes at row {rows}, {dispatch:?}", piece.room());
             }

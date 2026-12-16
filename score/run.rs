@@ -10,7 +10,7 @@ use crate::score::budget::MemoryBudget;
 use crate::score::columns::Columns;
 use crate::score::engine::{Settings, Sums};
 use crate::score::exact::WeightSpan;
-use crate::score::join::{Found, Join};
+use crate::score::join::{Counts, Found, Join};
 use crate::score::types::{JointRows, ScoreFiles};
 use crate::score::unmatched::Coverage;
 use crate::score::weights::Weights;
@@ -107,7 +107,7 @@ pub fn score(
     drop(spans);
 
     let places: Option<Vec<u32>> = keep.map(|_| kept.iter().map(|&place| place as u32).collect());
-    let mut found = Found::new(scores, columns.len(), unmatched_report.is_some());
+    let (mut counts, mut found) = (Counts::new(scores, columns.len()), Found::new(unmatched_report.is_some()));
     let passed = AtomicU64::new(0);
     let (mut failed_filters, mut in_blocks) = (FailedFilters::default(), 0);
     let sums = with_progress(&passed, weights.count(), || {
@@ -118,9 +118,9 @@ pub fn score(
             let (budget, sums) = started
                 .get_or_insert_with(|| (MemoryBudget::default(), Sums::new(&arithmetic, everyone, places.as_deref())));
             let settings = Settings { budget: *budget, dispatch, split, passed: &passed };
-            let mut join =
+            let join =
                 Join::new(&held, weights.pairs(), scores, people.len(), blocks, unmatched_report.is_some());
-            sums.add(source, &held, &mut join, &settings)?;
+            let (matched, mut here) = sums.add(source, &join, &settings)?;
             for (chrom, highest) in source.highest() {
                 if let Some(chromosome) = chrom.number() {
                     weights.builds.check_position((chromosome, *highest))?;
@@ -129,10 +129,10 @@ pub fn score(
             if let Some(filters) = source.failed_filters() {
                 failed_filters.merge(filters);
             }
-            let mut here = join.finish();
             if let Some(covered) = source.in_blocks().filter(|covered| !covered.is_empty()) {
                 in_blocks += here.lie_in_blocks(&held, covered);
             }
+            counts.merge(&matched);
             found.merge(here);
         }
         Ok::<_, Box<dyn Error + Send + Sync>>(started.expect("the chromosomes are in one group at least").1)
@@ -155,15 +155,15 @@ pub fn score(
         report.write(path, &weights.names).map_err(|error| format!("Could not write '{}': {error}", path.display()))?;
         eprintln!("> Unmatched score rows written to {}", path.display());
     }
-    if found.matched.iter().all(|&variants| variants == 0) {
+    if counts.variants.iter().all(|&variants| variants == 0) {
         return Err(why_nothing_matched(source, &weights)?.into());
     }
     Ok(Scored {
         people,
         columns,
-        variants: found.matched,
+        variants: counts.variants,
         missing,
-        coverage: Coverage { all: weights.rows, matched: found.rows },
+        coverage: Coverage { all: weights.rows, matched: counts.rows },
         scores: weights.names,
         joint_rows: weights.joint_rows,
         failed_filters,

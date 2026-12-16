@@ -98,13 +98,8 @@ fn short_decimal(text: &str) -> Option<(i64, i16)> {
 }
 
 /// The f64 nearest to `digits * 10^exponent`.
+#[cfg(test)]
 pub(crate) fn nearest_f64(digits: i64, exponent: i16) -> f64 {
-    let places = exponent.unsigned_abs();
-    if places <= 22 && digits.unsigned_abs() < 1 << 53 {
-        // Both are exact, so the one operation rounds correctly.
-        let (digits, power) = (digits as f64, 10u128.pow(places.into()) as f64);
-        return if exponent < 0 { digits / power } else { digits * power };
-    }
     format!("{digits}e{exponent}").parse().expect("a decimal")
 }
 
