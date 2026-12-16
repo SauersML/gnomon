@@ -659,14 +659,14 @@ mod tests {
     #[test]
     fn binary_train_anchors_on_the_training_score_law_and_replays_single_rows() {
         init_engine_test_logging();
-        let n = 64;
+        let n = 24;
         // A right-skewed score, on which the standard-normal closed form is biased.
         let p = Array1::from_iter(
             (0..n).map(|index| ((index as f64 + 0.5) / n as f64 * 2.5).exp() - 4.0),
         );
         let sex = Array1::from_iter((0..n).map(|index| (index % 2) as f64));
         let signal = Array1::from_iter(
-            (0..n).map(|index| 0.6 * p[index] + 1.3 * (index as f64 * 2.3).sin()),
+            (0..n).map(|index| 0.6 * p[index] + 4.5 * (index as f64 * 2.3).sin()),
         );
         let mut sorted = signal.to_vec();
         sorted.sort_by(f64::total_cmp);
@@ -714,12 +714,12 @@ mod tests {
         }
         let one = loaded
             .predict(
-                data.p.slice(s![41..42]),
-                data.sex.slice(s![41..42]),
-                data.pcs.slice(s![41..42, ..]),
+                data.p.slice(s![17..18]),
+                data.sex.slice(s![17..18]),
+                data.pcs.slice(s![17..18, ..]),
             )
             .expect("predict one row");
-        assert!((one[0] - restored[41]).abs() < 1e-10);
+        assert!((one[0] - restored[17]).abs() < 1e-10);
     }
 
     /// 48 rows with two PCs, so the joint PC smooth is fitted, saved and replayed.
