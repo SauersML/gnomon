@@ -3,7 +3,7 @@
 use super::rows::failed;
 use crate::files::ByteRangeSource;
 use crate::pipeline_error::PipelineError;
-use crate::reader::object::{Object, RangeReader, join_near};
+use crate::reader::object::{Object, RangeReader, join_within};
 use std::io::Read;
 use std::ops::Range;
 use std::path::Path;
@@ -36,11 +36,11 @@ impl Fetched {
         })
     }
 
-    /// Reads `ranges`, in any order, and lets go of those it held.
+    /// Reads `ranges`, in any order, and lets go of those it held. What lies between them is not kept.
     pub(super) fn hold(&self, mut ranges: Vec<Range<u64>>) -> Result<(), PipelineError> {
         ranges.retain(|range| !range.is_empty());
         ranges.sort_unstable_by_key(|range| range.start);
-        let ranges = join_near(ranges);
+        let ranges = join_within(0, ranges);
         if let Some(last) = ranges.last().filter(|last| last.end > self.len) {
             let message = format!("it is truncated: a variant ends at byte {} of {}", last.end, self.len);
             return Err(failed(self.object.path(), message));
@@ -80,5 +80,37 @@ impl ByteRangeSource for Fetched {
         self.object
             .read_at(offset, dst)
             .map_err(|err| PipelineError::Io(err.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reader::tests::serve;
+
+    /// Records near one another are read together, and no more than the records is held.
+    #[test]
+    fn what_lies_between_records_is_not_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local = dir.path().join("records");
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&local, &bytes).expect("write");
+        let (address, requests) = serve(vec![("/records", bytes.clone())], true);
+        // Past the 256 KiB that the opening request gives.
+        let records: Vec<Range<u64>> = (15..149).map(|place| place * 20_000..place * 20_000 + 10).collect();
+        for path in [local.as_path(), Path::new(&format!("{address}/records"))] {
+            let file = Fetched::open(path).expect("open");
+            requests.lock().expect("log").clear();
+            file.hold(records.iter().rev().cloned().collect()).expect("hold");
+            assert_eq!(file.held.read().expect("held").bytes.len(), 1_340);
+            let asked = requests.lock().expect("log").len();
+            assert!(asked <= 3, "{asked} requests");
+            for record in &records {
+                let mut read = [0u8; 10];
+                file.read_at(record.start, &mut read).expect("read");
+                assert_eq!(read, bytes[record.start as usize..record.end as usize]);
+            }
+            assert_eq!(requests.lock().expect("log").len(), asked, "{}", path.display());
+        }
     }
 }

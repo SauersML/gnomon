@@ -290,6 +290,17 @@ impl<'a> Cursor<'a> {
                 "typed integer has count {count}"
             )));
         }
+        self.int(ty)
+    }
+
+    /// Any number of typed integers, such as the filters of a record.
+    pub(crate) fn ints(&mut self) -> Result<Vec<usize>, MalformedSamples> {
+        let (ty, count) = self.descriptor()?;
+        (0..count).map(|_| self.int(ty)).collect()
+    }
+
+    /// An integer of value type `ty`.
+    fn int(&mut self, ty: u8) -> Result<usize, MalformedSamples> {
         let value = match ty {
             1 => i64::from(self.take(1)?[0] as i8),
             2 => {

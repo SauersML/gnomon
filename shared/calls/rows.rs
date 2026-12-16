@@ -74,7 +74,8 @@ pub(super) struct Row {
 /// 100 million rows is over 4 GB.
 #[derive(Default)]
 pub(super) struct Rows {
-    chroms: Vec<Chrom>,
+    /// Each chromosome the files name, with the highest position there.
+    pub(super) chroms: Vec<(Chrom, u32)>,
     pub(super) rows: Vec<Row>,
     alleles: String,
     /// The loci of a pass that keeps [`Keep::Loci`].
@@ -193,8 +194,8 @@ impl Table {
 /// What one part of a table holds.
 #[derive(Default)]
 struct Part {
-    /// The chromosomes of its rows, by the number its rows give.
-    chroms: Vec<Chrom>,
+    /// The chromosomes of its rows, by the number its rows give, with the highest position on each.
+    chroms: Vec<(Chrom, u32)>,
     /// Its wanted rows, numbered from its first record, with their alleles in `alleles`.
     rows: Vec<Row>,
     alleles: String,
@@ -244,19 +245,21 @@ impl Part {
                 if let Keep::At(wanted) = keep {
                     positions = wanted.on(&named);
                 }
-                let held = part.chroms.iter().position(|held| *held == named);
+                let held = part.chroms.iter().position(|(held, _)| *held == named);
                 number = held.unwrap_or_else(|| {
-                    part.chroms.push(named);
+                    part.chroms.push((named, pos));
                     part.chroms.len() - 1
                 }) as u32;
                 label.clear();
                 label.push_str(listed.chrom);
             }
+            let highest = &mut part.chroms[number as usize].1;
+            *highest = pos.max(*highest);
             match keep {
                 Keep::At(_) if positions.binary_search(&pos).is_err() => continue,
                 Keep::Loci => {
                     let rows = part.alts.last().map_or(1, |&alts| usize::from(alts));
-                    let chrom = &part.chroms[number as usize];
+                    let chrom = &part.chroms[number as usize].0;
                     match part.loci.last_mut() {
                         Some((last, held)) if last == chrom => held.extend(std::iter::repeat_n(pos, rows)),
                         _ => part.loci.push((chrom.clone(), vec![pos; rows])),
@@ -318,7 +321,7 @@ impl Rows {
                 for (chrom, positions) in &part.loci {
                     extend(&mut self.loci, chrom, positions);
                 }
-                let numbers: Vec<u32> = part.chroms.into_iter().map(|chrom| self.number(chrom)).collect();
+                let numbers: Vec<u32> = part.chroms.into_iter().map(|(chrom, highest)| self.number(chrom, highest)).collect();
                 let start = self.alleles.len();
                 self.alleles.push_str(&part.alleles);
                 self.rows.extend(part.rows.into_iter().map(|row| Row {
@@ -339,12 +342,16 @@ impl Rows {
         Ok((records, alts))
     }
 
-    fn number(&mut self, chrom: Chrom) -> u32 {
-        let held = self.chroms.iter().position(|held| *held == chrom);
-        held.unwrap_or_else(|| {
-            self.chroms.push(chrom);
+    /// The number of `chrom`, which has a row at `highest` and none past it in what is added now.
+    fn number(&mut self, chrom: Chrom, highest: u32) -> u32 {
+        let held = self.chroms.iter().position(|(held, _)| *held == chrom);
+        let number = held.unwrap_or_else(|| {
+            self.chroms.push((chrom, highest));
             self.chroms.len() - 1
-        }) as u32
+        });
+        let held = &mut self.chroms[number].1;
+        *held = highest.max(*held);
+        number as u32
     }
 
     /// Puts the chromosomes and the rows in genome order.
@@ -380,7 +387,7 @@ impl Rows {
             record.push(number);
         }
         SiteBatch {
-            chrom: self.chroms[rows[0].chrom as usize].clone(),
+            chrom: self.chroms[rows[0].chrom as usize].0.clone(),
             pos: rows.iter().map(|row| row.pos).collect(),
             alleles,
             record,

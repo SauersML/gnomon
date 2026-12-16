@@ -11,7 +11,6 @@ use super::{
     ScoreRules, Share, decode_scored_bcf_record, decode_vcf_line, grown_bytes, names_no_alternate,
     native_result, scan_record,
 };
-use crate::assembly::build_with_lengths;
 use crate::files::VariantFormat;
 use crate::keep::kept_people;
 use crate::reader::bgzf::MAX_DATA_LEN;
@@ -384,10 +383,7 @@ pub(super) fn score_files(
 /// Fails when the contig lengths in the header of `file` tell another genome build than the score
 /// files'.
 fn check_build(rules_by_key: &ScoreRules, file: &VariantFile) -> Result<(), String> {
-    let lengths = file.contigs().filter_map(|(name, length)| {
-        Some((parse_chromosome_label(name).ok()?, u32::try_from(length?).ok()?))
-    });
-    match build_with_lengths(lengths) {
+    match file.build() {
         Some(build) => rules_by_key.builds.check(build, "by the contig lengths of the header"),
         None => Ok(()),
     }
