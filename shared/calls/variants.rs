@@ -755,7 +755,7 @@ impl VariantCalls {
     /// Opens the VCF or BCF file at `path`, local or remote, or those that the directory or the
     /// prefix `path` holds, which must list the same people in the same order.
     pub fn open(path: &Path) -> Result<Self, PipelineError> {
-        let (first, others) = VariantFile::open_parts(path).map_err(|err| failed(path, err))?;
+        let (first, others) = VariantFile::open_parts(path).map_err(|err| PipelineError::Io(err.to_string()))?;
         let samples: Vec<Sample> = first
             .sample_names()
             .map(|name| Sample {
@@ -784,7 +784,7 @@ impl VariantCalls {
         let tasks = rayon::current_num_threads().max(1) * 4;
         let mut order = Order::default();
         for (path, kept) in &mut self.files {
-            let mut file = VariantFile::open(path).map_err(|err| failed(path, err))?;
+            let mut file = VariantFile::open(path).map_err(|err| PipelineError::Io(err.to_string()))?;
             check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
             match (pass.wanted, &*kept) {
                 (Some(wanted), Some(marks)) => file.read_only(marks.stretches(wanted, file.end())),

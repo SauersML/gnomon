@@ -58,7 +58,7 @@ pub(crate) struct VariantFile {
 
 impl VariantFile {
     /// Opens the file or remote object at `path` and reads its header, whatever its name says of
-    /// its format and compression.
+    /// its format and compression. An error names the file.
     pub(crate) fn open(path: &Path) -> Result<Self, BoxError> {
         Self::read(Object::open(path)?)
     }
@@ -83,7 +83,8 @@ impl VariantFile {
 
     fn read(object: Object) -> Result<Self, BoxError> {
         let object = Arc::new(object);
-        let mut stream = InflatedStream::whole(Arc::clone(&object))?;
+        let unread = |err: io::Error| format!("Reading '{}': {err}", object.path().display());
+        let mut stream = InflatedStream::whole(Arc::clone(&object)).map_err(unread)?;
         let compressed = stream.is_bgzf();
         // Known at once here, and for a remote file once all of it is read.
         if compressed && object.is_local() {
@@ -100,15 +101,15 @@ impl VariantFile {
             if let Some(found) = header_len(text.filled(), at_end) {
                 break found;
             }
-            at_end = !stream.fill(&mut text, blocks)?;
+            at_end = !stream.fill(&mut text, blocks).map_err(unread)?;
             blocks = (2 * blocks).min(most);
         };
         let bytes = &text.filled()[..len];
-        let header: HeaderRead = match format {
-            VariantFormat::Vcf => read_vcf_header(&mut noodles_vcf::io::Reader::new(bytes))?,
-            VariantFormat::Bcf => read_bcf_header(&mut noodles_bcf::io::Reader::from(bytes))?,
+        let header: io::Result<HeaderRead> = match format {
+            VariantFormat::Vcf => read_vcf_header(&mut noodles_vcf::io::Reader::new(bytes)),
+            VariantFormat::Bcf => read_bcf_header(&mut noodles_bcf::io::Reader::from(bytes)),
         };
-        let header = header.warned(object.path());
+        let header = header.map_err(unread)?.warned(object.path());
         text.consume(len);
         stream.release(&mut text, bgzf::MAX_DATA_LEN);
         Ok(Self {
@@ -477,8 +478,28 @@ pub(crate) mod tests {
             file.scan();
             assert_eq!(rest(&mut file), records(&text), "{name}");
         }
-        let empty = dir.path().join("empty.vcf");
-        std::fs::write(&empty, b"").expect("write");
-        assert!(VariantFile::open(&empty).is_err());
+    }
+
+    /// A file whose header cannot be read is refused by its name, which matters among the parts of
+    /// a directory. Of a local one it is known at once that its end is missing, of a remote one
+    /// here because the header is all it holds.
+    #[test]
+    fn a_file_without_a_whole_header_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut damaged = bgzf::compress(vcf(50).as_bytes(), 60_000);
+        damaged[40] ^= 1;
+        let mut cut = bgzf::compress(vcf(0).as_bytes(), 60_000);
+        cut.truncate(cut.len() - bgzf::EOF_BLOCK.len());
+        let (address, _) = serve(vec![("/cut.vcf.gz", cut.clone())], true);
+        let mut paths = vec![PathBuf::from(format!("{address}/cut.vcf.gz"))];
+        for (name, bytes) in [("empty.vcf", Vec::new()), ("damaged.vcf.gz", damaged), ("cut.vcf.gz", cut)] {
+            paths.push(dir.path().join(name));
+            std::fs::write(paths.last().expect("a path"), bytes).expect("write");
+        }
+        for path in paths {
+            let refused = VariantFile::open(&path).err().expect("no header").to_string();
+            assert_eq!(refused.matches(&path.display().to_string()).count(), 1, "{refused}");
+            assert!(!path.ends_with("cut.vcf.gz") || refused.contains("truncated"), "{refused}");
+        }
     }
 }
