@@ -909,9 +909,13 @@ pub fn ensure_plink_format(
                 Some(sex) => sex,
                 // Without --build the positions say which build the input is in.
                 None => match infer_first_sample_sex(input_path, build) {
-                    Ok(sex) => {
+                    Ok(Some(sex)) if sex != Sex::Unknown => {
                         eprintln!("> Inferred the sample's sex from the input; the converted .fam has it.");
-                        sex.unwrap_or(Sex::Unknown)
+                        sex
+                    }
+                    Ok(_) => {
+                        eprintln!("> The input does not tell the sample's sex, and the converted .fam says unknown. --inferred-sex states it.");
+                        Sex::Unknown
                     }
                     Err(err) => {
                         eprintln!("> Sex could not be read from the input, continuing with unknown: {err}");

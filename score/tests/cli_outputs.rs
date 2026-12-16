@@ -843,6 +843,16 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             assert!(scores.ends_with(row), "{out}: {scores}");
         }
     }
+
+    // One call on X tells nothing, and the run says so.
+    let sample = fs::read_to_string(dir.path().join("sample.vcf"))?;
+    let kept = |line: &&str| !line.starts_with("X\t") || line.starts_with("X\t3000000\t");
+    fs::write(dir.path().join("few.vcf"), sample.split_inclusive('\n').filter(kept).collect::<String>())?;
+    let arguments = ["S.tsv", "few.vcf", "--build", "GRCh38", "--panel", "panel.vcf", "--reference", "genome.fa"];
+    let output = run("score", dir.path(), &arguments.map(OsStr::new));
+    assert_success(&output);
+    let messages = String::from_utf8(output.stderr)?;
+    assert!(messages.contains("does not tell the sample's sex") && !messages.contains("Inferred"), "{messages}");
     Ok(())
 }
 
