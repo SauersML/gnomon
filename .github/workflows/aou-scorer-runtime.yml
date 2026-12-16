@@ -48,7 +48,7 @@ jobs:
           set -euo pipefail
           # Do not compile mapping or model fitting into a binary that only
           # performs genotype scoring.
-          # Source regressions run on MSI; changing the CPU target additionally
+          # Source regressions run on the cluster; changing the CPU target additionally
           # requires public-fixture parity before staging this artifact in AoU.
           cat > rustc-iteration.sh <<'SH'
           #!/bin/sh

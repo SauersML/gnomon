@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use gnomon::pipeline::{Dispatch, PipelineContext, run};
 use gnomon::prepare::prepare_for_computation;
-use gnomon::score::native_vcf::{NativeVcfScoreResult, score_vcf_streaming};
+use gnomon::score::native_vcf::{NativeOptions, NativeVcfScoreResult, score_vcf_streaming};
 
 use super::cli_outputs::{SCORE_BIN, assert_success};
 
@@ -1051,14 +1051,12 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
     )?;
     assert_eq!(fs::read_to_string(&plink_report)?, expected, "PLINK");
     let vcf_report = dir.path().join("vcf_region.tsv");
-    gnomon::score::native_vcf::score_vcf_streaming_reporting(
+    gnomon::score::native_vcf::score_vcf_streaming_with(
         &dir.path().join("cohort.vcf"),
         std::slice::from_ref(&score),
         None,
         Some(&regions),
-        None,
-        Some(&vcf_report),
-        &Default::default(),
+        NativeOptions { unmatched_report: Some(&vcf_report), ..Default::default() },
     )
     .map_err(|error| error as Box<dyn Error>)?;
     assert_eq!(fs::read_to_string(&vcf_report)?, expected, "VCF");

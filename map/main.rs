@@ -19,11 +19,10 @@ use super::progress::{
 use super::project::{GappedProjectionSource, ProjectionOptions};
 use super::variant_filter::{VariantFilter, VariantKey, VariantListError};
 use crate::adapt_plink2::GenomeBuild;
+use crate::keep::kept_people;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -314,7 +313,8 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
     // the subset rather than a whole-cohort fit that is later filtered.
     let mut keep_indices = match keep {
         Some(keep_path) => {
-            let indices = resolve_keep_indices(keep_path, dataset.samples())?;
+            let iids = dataset.samples().iter().map(|sample| sample.individual_id.as_str());
+            let indices = kept_people(Some(keep_path), iids).map_err(MapDriverError::InvalidState)?;
             println!(
                 "Sample keep list {}: retaining {} of {} samples for the fit.",
                 keep_path.display(),
@@ -1258,107 +1258,6 @@ fn subset_samples(
     }
 }
 
-/// Resolves a `--keep` file of individual IDs into dataset row positions.
-///
-/// The file format matches `gnomon score --keep`: one IID per line, blank lines
-/// ignored. Unknown IIDs are an error rather than a silent drop — a keep list
-/// that half-matches almost always means the wrong list, and a PCA fit on a
-/// silently truncated cohort looks perfectly healthy in every output. The
-/// returned positions are sorted, so the retained samples stay in dataset order.
-fn resolve_keep_indices(
-    keep_path: &Path,
-    samples: &[SampleRecord],
-) -> Result<Vec<usize>, MapDriverError> {
-    let file = File::open(keep_path)?;
-    let mut requested: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for line in BufReader::new(file).lines() {
-        let line = line?;
-        let iid = line.trim();
-        // plink2 writes a `#FID IID` or `#IID` header above sample lists.
-        if iid.is_empty() || iid.starts_with("#FID") || iid.starts_with("#IID") {
-            continue;
-        }
-        if seen.insert(iid.to_string()) {
-            requested.push(iid.to_string());
-        }
-    }
-
-    if requested.is_empty() {
-        return Err(MapDriverError::InvalidState(format!(
-            "Keep file {} lists no individual IDs",
-            keep_path.display()
-        )));
-    }
-
-    // Duplicated IIDs are tracked rather than overwritten: resolving one to
-    // whichever row happened to land last would quietly fit on the wrong rows.
-    let mut position: HashMap<&str, usize> = HashMap::with_capacity(samples.len());
-    let mut ambiguous: HashSet<&str> = HashSet::new();
-    for (idx, record) in samples.iter().enumerate() {
-        if position
-            .insert(record.individual_id.as_str(), idx)
-            .is_some()
-        {
-            ambiguous.insert(record.individual_id.as_str());
-        }
-    }
-
-    let mut indices = Vec::with_capacity(requested.len());
-    let mut missing: Vec<&str> = Vec::new();
-    let mut duplicated: Vec<&str> = Vec::new();
-    for line in &requested {
-        // A line that is itself an IID is taken as always. Any other line of two or
-        // more fields is plink2's `FID IID ...` and is matched by its IID.
-        let iid = if position.contains_key(line.as_str()) {
-            line.as_str()
-        } else {
-            line.split_whitespace().nth(1).unwrap_or(line.as_str())
-        };
-        if ambiguous.contains(iid) {
-            duplicated.push(iid);
-            continue;
-        }
-        match position.get(iid) {
-            Some(&idx) => indices.push(idx),
-            None => missing.push(line.as_str()),
-        }
-    }
-
-    if !duplicated.is_empty() {
-        return Err(MapDriverError::InvalidState(format!(
-            "Keep file {} requests {} individual ID(s) that appear more than once in the dataset: {}",
-            keep_path.display(),
-            duplicated.len(),
-            format_id_sample(&duplicated)
-        )));
-    }
-
-    if !missing.is_empty() {
-        return Err(MapDriverError::InvalidState(format!(
-            "{} individual(s) from keep file {} were not found in the dataset: {}",
-            missing.len(),
-            keep_path.display(),
-            format_id_sample(&missing)
-        )));
-    }
-
-    indices.sort_unstable();
-    // Someone listed both by IID and as `FID IID` is still one row.
-    indices.dedup();
-    Ok(indices)
-}
-
-fn format_id_sample(ids: &[&str]) -> String {
-    const SAMPLE_SIZE: usize = 5;
-    let shown = ids.iter().take(SAMPLE_SIZE).copied().collect::<Vec<_>>();
-    if ids.len() > SAMPLE_SIZE {
-        format!("[{}, ...]", shown.join(", "))
-    } else {
-        format!("[{}]", shown.join(", "))
-    }
-}
-
 /// Share of *available* memory a dense in-RAM copy of the retained genotypes
 /// may occupy.
 ///
@@ -2194,13 +2093,13 @@ fn map_variant_list_error(path: &Path, err: VariantListError) -> MapDriverError 
 mod tests {
     use super::{
         MapCommand, MapDriverError, compose_sample_selection,
-        packed_variant_filter_retained_indices, projection_present_mask, resolve_keep_indices,
+        packed_variant_filter_retained_indices, projection_present_mask,
         retain_selection_plan_by_logical_indices, run, run_project, samples_passing_missingness,
         scan_sample_missing_filter,
     };
     use crate::map::fit::{DenseBlockSource, HardCallPacked, HwePcaModel};
     use crate::map::io::{
-        GenotypeDataset, OrderedSelectionPlan, ProjectionOutputPaths, SampleRecord, SelectionPlan,
+        GenotypeDataset, OrderedSelectionPlan, ProjectionOutputPaths, SelectionPlan,
         load_hwe_model, save_hwe_model, save_projection_results,
     };
     use crate::map::progress::{
@@ -2239,19 +2138,6 @@ mod tests {
 
     const TEST_COMPONENTS: usize = 8;
     const TEST_PROJECTION_MATRIX_HEADER_LEN: usize = 32;
-
-    fn sample_records(iids: &[&str]) -> Vec<SampleRecord> {
-        iids.iter()
-            .map(|iid| SampleRecord {
-                family_id: (*iid).to_string(),
-                individual_id: (*iid).to_string(),
-                paternal_id: "0".to_string(),
-                maternal_id: "0".to_string(),
-                sex: "0".to_string(),
-                phenotype: "-9".to_string(),
-            })
-            .collect()
-    }
 
     #[test]
     fn fit_rejects_zero_worker_threads_before_opening_input() {
@@ -2432,24 +2318,6 @@ mod tests {
     }
 
     #[test]
-    fn keep_file_resolves_to_sorted_dataset_positions() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        let keep_path = dir.path().join("keep.txt");
-        // Out of dataset order, with a blank line, padding, and a repeat.
-        fs::write(&keep_path, "s3\n\n  s1  \ns3\n")?;
-
-        let samples = sample_records(&["s0", "s1", "s2", "s3", "s4"]);
-        let indices = resolve_keep_indices(&keep_path, &samples)?;
-
-        assert_eq!(
-            indices,
-            vec![1, 3],
-            "retained rows must be de-duplicated and left in dataset order"
-        );
-        Ok(())
-    }
-
-    #[test]
     fn maf_positions_rewrite_ordered_selection_without_losing_allele_swaps() {
         let plan = SelectionPlan::Ordered(OrderedSelectionPlan::new(
             vec![10, 20, 30, 40],
@@ -2470,57 +2338,6 @@ mod tests {
         assert_eq!(retained.match_kinds, vec![MatchKind::Swap, MatchKind::Swap]);
     }
 
-    #[test]
-    fn keep_file_rejects_unknown_empty_and_ambiguous_requests() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        let samples = sample_records(&["s0", "s1"]);
-
-        let missing_path = dir.path().join("missing.txt");
-        fs::write(&missing_path, "s1\ns7\n")?;
-        let err = resolve_keep_indices(&missing_path, &samples)
-            .expect_err("an ID absent from the dataset must not be silently dropped");
-        assert!(
-            err.to_string().contains("s7"),
-            "error should name the missing ID: {err}"
-        );
-
-        let empty_path = dir.path().join("empty.txt");
-        fs::write(&empty_path, "\n   \n")?;
-        assert!(
-            resolve_keep_indices(&empty_path, &samples).is_err(),
-            "a keep file with no IDs leaves nothing to fit"
-        );
-
-        let duplicated = sample_records(&["s0", "s1", "s1"]);
-        let dup_path = dir.path().join("dup.txt");
-        fs::write(&dup_path, "s1\n")?;
-        assert!(
-            resolve_keep_indices(&dup_path, &duplicated).is_err(),
-            "an IID that names two dataset rows is ambiguous, not a coin flip"
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn keep_file_accepts_plink_fid_iid_rows() -> Result<(), Box<dyn Error>> {
-        let dir = tempdir()?;
-        let samples = sample_records(&["s0", "s1", "s2", "s3"]);
-        let keep_path = dir.path().join("keep.txt");
-        // plink2's header, tab- and space-separated FID IID rows, and one person twice.
-        fs::write(&keep_path, "#FID\tIID\nf3\ts3\nf1 s1\ns3\n")?;
-        assert_eq!(resolve_keep_indices(&keep_path, &samples)?, vec![1, 3]);
-
-        let unknown_path = dir.path().join("unknown.txt");
-        fs::write(&unknown_path, "f9\ts9\n")?;
-        let err = resolve_keep_indices(&unknown_path, &samples)
-            .expect_err("a row naming no sample by either field must fail");
-        assert!(
-            err.to_string().contains("s9"),
-            "error should name the row: {err}"
-        );
-        Ok(())
-    }
     const HGDP_REMOTE_VARIANT_LIST: &str =
         "https://github.com/SauersML/genomic_pca/raw/refs/heads/main/data/GSAv2_hg38.tsv";
     const MANUAL_VARIANT_TARGET: usize = 128;
