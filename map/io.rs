@@ -666,7 +666,7 @@ pub fn save_hwe_model_at(
 
     let file = File::create(model_path)?;
     let mut writer = BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut writer, model)?;
+    serde_json::to_writer(&mut writer, model)?;
     writer.flush()?;
     write_projection_cache(model_path, model)?;
 
