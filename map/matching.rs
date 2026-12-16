@@ -161,9 +161,9 @@ impl Evidence {
             } else {
                 None
             },
-            always_swapped: match self.orders {
-                [1.., 0] => Some(false),
-                [0, 1..] => Some(true),
+            always_swapped: match (self.orders[0], self.orders[1]) {
+                (1.., 0) => Some(false),
+                (0, 1..) => Some(true),
                 _ => None,
             },
         }
