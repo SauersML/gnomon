@@ -8037,13 +8037,16 @@ mod tests {
         open_variant_source(dir.path()).unwrap();
         VcfLikeDataset::open(dir.path()).unwrap();
         for ((path, whole), name) in parts.iter().zip(names) {
-            let cut = &whole[..whole.len() - crate::files::BGZF_EOF_BLOCK.len()];
-            std::fs::write(path, cut).unwrap();
-            let expected = format!("{name}' is truncated");
-            let source = open_variant_source(dir.path()).err().unwrap().to_string();
-            assert!(source.contains(&expected), "{source}");
-            let dataset = VcfLikeDataset::open(dir.path()).err().unwrap().to_string();
-            assert!(dataset.contains(&expected), "{dataset}");
+            let last = whole.len() - crate::files::BGZF_EOF_BLOCK.len();
+            // Between two blocks, and where the header of the next one is not whole.
+            for cut in [last, last + 1, last + 17] {
+                std::fs::write(path, &whole[..cut]).unwrap();
+                let expected = format!("{name}' is truncated");
+                let source = open_variant_source(dir.path()).err().unwrap().to_string();
+                assert!(source.contains(&expected), "{cut}: {source}");
+                let dataset = VcfLikeDataset::open(dir.path()).err().unwrap().to_string();
+                assert!(dataset.contains(&expected), "{cut}: {dataset}");
+            }
             std::fs::write(path, whole).unwrap();
         }
     }

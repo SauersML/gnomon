@@ -1491,9 +1491,10 @@ pub(crate) const BGZF_EOF_BLOCK: [u8; 28] = [
     0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// Refuses a BGZF file that was cut off between two blocks. What is left of it inflates without
-/// an error, so the records past the cut would only seem absent. A cut inside a block, and a file
-/// that goes on as plain gzip, are left to the decoder. Leaves `file` at no particular place.
+/// Refuses a BGZF file that was cut off between two blocks, or inside the header of one, which a
+/// decoder may take for the end. What is left of it inflates without an error, so the records past
+/// the cut would only seem absent. A cut further inside a block, and a file that goes on as plain
+/// gzip, are left to the decoder. Leaves `file` at no particular place.
 pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
     let len = file.metadata()?.len();
     let mut tail = [0u8; BGZF_EOF_BLOCK.len()];
@@ -1501,23 +1502,23 @@ pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
         file.seek(SeekFrom::Start(len - tail.len() as u64))?;
         file.read_exact(&mut tail)?;
     }
-    if len == 0 || tail == BGZF_EOF_BLOCK {
+    if tail == BGZF_EOF_BLOCK {
         return Ok(());
     }
     let mut header = [0u8; 18];
     let mut offset = 0;
-    while offset < len {
-        if len - offset < header.len() as u64 {
-            return Ok(());
-        }
+    while len - offset >= header.len() as u64 {
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut header)?;
         if header[..4] != BGZF_EOF_BLOCK[..4] || header[10..16] != BGZF_EOF_BLOCK[10..16] {
             return Ok(());
         }
         offset += u64::from(u16::from_le_bytes([header[16], header[17]])) + 1;
+        if offset > len {
+            return Ok(());
+        }
     }
-    if offset > len {
+    if offset == 0 {
         return Ok(());
     }
     Err(io::Error::new(
