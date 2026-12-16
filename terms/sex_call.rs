@@ -9,10 +9,11 @@
 //!   sample's own autosomes. Without a Y those probes have nothing to read.
 //!
 //! One X with a Y is male, and two X without a Y is female. When only one question
-//! has an answer, that answer decides. When the two contradict each other (one X
-//! and no Y, or two X and a Y) the sample is not called: it may have an unusual
-//! karyotype such as X0 or XXY, have lost its Y in the sampled tissue, be a mixture
-//! of two people, or have one long homozygous X.
+//! has an answer, that answer decides, except that a missing Y alone is no call: some
+//! men have lost it in the sampled tissue. When the two contradict each other (one X
+//! and no Y, or two X and a Y) the sample is not called either: it may have an unusual
+//! karyotype such as X0 or XXY, have lost its Y, be a mixture of two people, or have
+//! one long homozygous X.
 
 use clap::ValueEnum;
 
@@ -150,8 +151,9 @@ pub(super) const X_WINDOW: u64 = 250_000;
 const X_HET_RATIO_GAP: (f64, f64) = (0.2, 0.35);
 
 /// Y call rate relative to the autosomes: below the first without a Y, above the
-/// second with one. On the same arrays all women are below 0.28 and 99% of men above
-/// 0.67.
+/// second with one. Women reach 0.28 on the Omni array and 0.01 on the Affymetrix one,
+/// and 99% of men are above 0.68 on both. A gap set on the second array alone can end
+/// below the first one's women.
 const Y_DENSITY_GAP: (f64, f64) = (0.3, 0.6);
 
 /// How unlikely, as a natural log, the other answer has to make an observed rate:
@@ -215,7 +217,7 @@ fn side_of_gap(
 fn combine(x_copies: Option<u8>, has_y: Option<bool>) -> Sex {
     match (x_copies, has_y) {
         (Some(1) | None, Some(true)) | (Some(1), None) => Sex::Male,
-        (Some(2) | None, Some(false)) | (Some(2), None) => Sex::Female,
+        (Some(2), Some(false) | None) => Sex::Female,
         _ => Sex::Unknown,
     }
 }
@@ -380,14 +382,32 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_without_x_is_called_on_y() {
+    fn a_panel_without_x_shows_only_men() {
         let no_x = Panel {
             x_windows: 0,
             ..ARRAY
         };
         assert_eq!(
             sexes(&no_x, &[sample(0, 0, 98), sample(0, 0, 4)]),
-            [Sex::Male, Sex::Female]
+            [Sex::Male, Sex::Unknown]
+        );
+    }
+
+    /// Five of 1,715 men on the Affymetrix array have no Y. With too few X loci to tell,
+    /// they were called female.
+    #[test]
+    fn a_missing_y_alone_is_not_a_woman() {
+        let few_x = Panel {
+            x_windows: 5,
+            ..ARRAY
+        };
+        let evidence = [sample(5, 0, 4), sample(5, 2, 4), sample(5, 0, 98)];
+        let calls = call_panel(&few_x, &evidence);
+        assert!(calls.iter().all(|call| call.x_copies.is_none()));
+        assert_eq!((calls[0].has_y, calls[2].has_y), (Some(false), Some(true)));
+        assert_eq!(
+            sexes(&few_x, &evidence),
+            [Sex::Unknown, Sex::Unknown, Sex::Male]
         );
     }
 

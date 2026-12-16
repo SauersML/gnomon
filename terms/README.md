@@ -26,17 +26,25 @@ heterozygous call at most, because they are inherited together. The constants ar
 | --- | --- | --- | --- |
 | **One X** | male | unknown | male |
 | **Two X** | unknown | female | female |
-| **X does not tell** | male | female | unknown |
+| **X does not tell** | male | unknown | unknown |
+
+A missing Y alone is no call, because some men have lost it in the sampled tissue: 5 of 1,715 on
+one array.
 
 `unknown` therefore means one of two things, and `X_Copies` and `Y_Chromosome` say which. Either
 there was too little to read, or the two contradict each other: an unusual karyotype such as X0 or
-XXY, a Y lost in the sampled tissue, two mixed samples, or a long homozygous X.
+XXY, a lost Y, two mixed samples, or a long homozygous X.
 
 ## Cases to know
 
-- **No Y on the array, or no X.** The other chromosome decides alone. A woman who has lost an X, as
-  some cell lines have, is then called male: 6 of 1,735 and 9 of 1,160 women on two 1000 Genomes
-  arrays read without their Y.
+- **No Y on the array.** The X decides alone. A woman who has lost an X, as some cell lines have, is
+  then called male: 6 of 1,735 and 9 of 1,160 women on two 1000 Genomes arrays read without their Y.
+- **No X on the array.** Men are called and women are `unknown`.
+- **Another array.** The constants were chosen with both of those arrays in view, Affymetrix 6.0 and
+  Omni 2.5. When a search over gaps and windows sees only one array, and its best setting is used on
+  the other, Omni's setting makes 25 wrong calls on Affymetrix instead of 22, and Affymetrix's makes
+  73 on Omni instead of 39. That is of 110,400 and 72,800 calls: each array whole and thinned, with
+  and without its Y.
 - **Y calls that do not follow the Y.** Some files have the Y blanked or its missing calls filled in
   for everybody. When no sample misses a Y call, or at least ten samples and most of their kind
   contradict their X, the Y is ignored for the whole file.
