@@ -631,7 +631,8 @@ mod tests {
     }
 
     /// #2394: a covariate enters by the kind it had in training, prediction asks for it by name in
-    /// any column order, and a label training never saw is refused.
+    /// any column order, and a label training never saw is refused. The names are ones a formula could
+    /// misread: a dot, and `te`, which is also a kind of smooth.
     #[test]
     fn covariates_are_fitted_saved_and_required_at_prediction() {
         init_engine_test_logging();
@@ -647,14 +648,14 @@ mod tests {
             ("phenotype", cells(n, phenotype)),
             ("score", cells(n, score)),
             ("sex", cells(n, |row| row % 2)),
-            ("site", cells(n, site)),
-            ("age", cells(n, age)),
+            ("te", cells(n, site)),
+            ("age.start", cells(n, age)),
         ];
-        let table = train_on(&columns, false, 0, &["age", "site"]).expect("a training table");
+        let table = train_on(&columns, false, 0, &["age.start", "te"]).expect("a training table");
         let model = train_model(&table, &config_for(&table)).expect("train with covariates");
         assert_eq!(
             model.saved.training_headers.as_ref().expect("headers"),
-            &["score", "sex", "age", "site"]
+            &["score", "sex", "age.start", "te"]
         );
         let directory = tempfile::tempdir().expect("model directory");
         let model = saved_and_loaded(&model, &directory.path().join("model.json"));
@@ -671,18 +672,18 @@ mod tests {
         let unexplained = squares(&|row| predicted[row]) / squares(&|_| mean);
         assert!(unexplained < 0.1, "the covariates leave {unexplained} of the variance");
 
-        let without: Columns = columns.iter().filter(|column| column.0 != "age").cloned().collect();
+        let without: Columns = columns.iter().filter(|column| column.0 != "age.start").cloned().collect();
         let error = to_predict(&model, &without).expect_err("no age").to_string();
-        assert!(error.contains("age"), "{error}");
+        assert!(error.contains("age.start"), "{error}");
         let mut twice = columns.clone();
         twice.push(("sample_id", cells(n, |row| n - row)));
         let error = to_predict(&model, &twice).expect_err("two identifiers").to_string();
         assert!(error.contains("one column 'sample_id'"), "{error}");
         let mut moved = columns;
         moved[1].1[5] = "west".to_string();
-        assert_eq!(moved[1].0, "site");
+        assert_eq!(moved[1].0, "te");
         let error = to_predict(&model, &moved).expect_err("a new site").to_string();
-        assert!(error.contains("west") && error.contains("site"), "{error}");
+        assert!(error.contains("west") && error.contains("'te'"), "{error}");
     }
 
     fn survival_columns(n: usize) -> Columns {
