@@ -309,6 +309,167 @@ fn all_writes_what_the_three_subcommands_write_on_a_multi_sample_vcf() -> TestRe
     Ok(())
 }
 
+/// Stages the calls of one man as a consumer DNA file, `genome.txt`, and as
+/// `person.vcf`, on a made-up `reference.fa` that holds the first 3,000,000 bases of
+/// chromosomes 1, X and Y. Also stages a score file `w.tsv` over every seventh
+/// autosomal site and `cohort.hwe.json`, a model fitted on 40 people with the same
+/// sites. A third of his autosomal calls are homozygous for the reference base.
+fn stage_consumer(dir: &Path) -> TestResult {
+    const PEOPLE: usize = 40;
+    fs::create_dir_all(dir)?;
+    let bases = "ACGT".repeat(750_000);
+    fs::write(
+        dir.join("reference.fa"),
+        format!(">chr1\n{bases}\n>chrX\n{bases}\n>chrY\n{bases}\n"),
+    )?;
+
+    let header = "##fileformat=VCFv4.2\n\
+                  ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
+    let mut cohort = header.to_string();
+    for person in 0..PEOPLE {
+        cohort.push_str(&format!("\tS{person}"));
+    }
+    cohort.push('\n');
+    let mut person = format!("{header}\tgenome\n");
+    let mut consumer = String::from("rsid\tchromosome\tposition\tallele1\tallele2\n");
+    let mut score = String::from("variant_id\teffect_allele\tother_allele\tw\n");
+
+    let mut state = 0x853c_49e6_748f_ea9b_u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    // Both sex chromosomes are past their pseudoautosomal region from 2,781,480 on.
+    let sites = (0..2_400).map(|i| ("1", 1_001 + i * 1_001));
+    let sites = sites.chain((0..300).map(|i| ("X", 2_800_001 + i * 501)));
+    let sites = sites.chain((0..100).map(|i| ("Y", 2_800_001 + i * 501)));
+    for (index, (chrom, position)) in sites.enumerate() {
+        let (base, other) = [("A", "G"), ("C", "T"), ("G", "A"), ("T", "C")][(position - 1) % 4];
+        let site = format!("{chrom}\t{position}\trs{index}\t{base}\t{other}\t.\tPASS\t.\tGT");
+        let mut call = |male: bool| match chrom {
+            "X" if male => [0, 2][(next() >> 20) as usize % 2],
+            "Y" => [0, 2][(next() >> 20) as usize % 2],
+            _ => (next() >> 20) as usize % 3,
+        };
+        cohort.push_str(&site);
+        for _ in 0..PEOPLE {
+            cohort.push_str(["\t0/0", "\t0/1", "\t1/1"][call(false)]);
+        }
+        cohort.push('\n');
+        // Every hundredth call is missing.
+        let (gt, first, second) = match call(true) {
+            _ if index % 100 == 99 => ("./.", "0", "0"),
+            0 => ("0/0", base, base),
+            1 => ("0/1", base, other),
+            _ => ("1/1", other, other),
+        };
+        person.push_str(&format!("{site}\t{gt}\n"));
+        consumer.push_str(&format!("rs{index}\t{chrom}\t{position}\t{first}\t{second}\n"));
+        if chrom == "1" && index % 7 == 0 {
+            let weight = (index % 13) as f64 * 0.25 - 1.5;
+            score.push_str(&format!("1:{position}\t{other}\t{base}\t{weight}\n"));
+        }
+    }
+    fs::write(dir.join("cohort.vcf"), cohort)?;
+    fs::write(dir.join("person.vcf"), person)?;
+    fs::write(dir.join("genome.txt"), consumer)?;
+    fs::write(dir.join("w.tsv"), score)?;
+    fit(dir, "cohort.vcf");
+    Ok(())
+}
+
+/// The two coordinates of the only person in a projection matrix.
+fn coordinates(scores: &Path) -> Result<[f64; 2], Box<dyn Error>> {
+    const HEADER: usize = 32;
+    let bytes = fs::read(scores)?;
+    let number = |at: usize| -> Result<u64, Box<dyn Error>> {
+        Ok(u64::from_le_bytes(bytes[at..at + 8].try_into()?))
+    };
+    assert_eq!((number(12)?, number(20)?), (1, 2), "rows and columns");
+    Ok([f64::from_bits(number(HEADER)?), f64::from_bits(number(HEADER + 8)?)])
+}
+
+/// `gnomon all` converts a consumer DNA file once and gives all three phases the
+/// result, so it writes what the subcommands write on the converted fileset. The
+/// person's VCF, which names both alleles everywhere, gives the same place on the
+/// model's axes and the same counts of calls.
+#[test]
+fn all_reads_a_consumer_file_as_the_three_subcommands_read_its_conversion() -> TestResult {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("inputs");
+    stage_consumer(&dir)?;
+    let convert = ["--reference", "reference.fa", "--build", "38"];
+    let mut args = vec!["all", "w.tsv", "genome.txt", "--out", "out/all"];
+    args.extend(["--model", "cohort.hwe.json"]);
+    args.extend(convert);
+    let output = gnomon(&dir, &args, None);
+    assert_success(&output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("> Converting ").count(), 1, "{stderr}");
+
+    let mut args = vec!["score", "w.tsv", "genome.txt", "--out", "out/one"];
+    args.extend(convert);
+    assert_success(&gnomon(&dir, &args, None));
+    let bed = only_file_ending_with(&dir.join("out"), "genotypes.bed");
+    let converted = bed.with_extension("").to_string_lossy().into_owned();
+    for (genotypes, out) in [(converted.as_str(), "out/one"), ("person.vcf", "out/vcf")] {
+        assert_success(&gnomon(
+            &dir,
+            &["terms", genotypes, "--sex", "--build", "38", "--out", out],
+            None,
+        ));
+        assert_success(&gnomon(
+            &dir,
+            &["project", genotypes, "--build", "38", "--model", "cohort.hwe.json"],
+            None,
+        ));
+    }
+
+    let out = dir.join("out");
+    let scores = bed.with_extension("projection_scores.bin");
+    for (ours, theirs) in [
+        ("all.sscore", out.join("one.sscore")),
+        ("all.sex.tsv", out.join("one.sex.tsv")),
+        ("all.sex.tsv", out.join("vcf.sex.tsv")),
+        ("all.projection_scores.bin", scores),
+    ] {
+        let ours = out.join(ours);
+        assert_eq!(
+            fs::read(&ours)?,
+            fs::read(&theirs)?,
+            "{} and {} differ",
+            ours.display(),
+            theirs.display()
+        );
+    }
+    let ours = coordinates(&out.join("all.projection_scores.bin"))?;
+    let theirs = coordinates(&dir.join("person.projection_scores.bin"))?;
+    for (ours, theirs) in ours.iter().zip(theirs) {
+        assert!((ours - theirs).abs() < 1e-9, "{ours} against {theirs}");
+    }
+
+    // Without --out and --model, the names follow the consumer file's.
+    fs::copy(dir.join("cohort.hwe.json"), dir.join("genome.hwe.json"))?;
+    let mut args = vec!["all", "w.tsv", "genome.txt"];
+    args.extend(convert);
+    assert_success(&gnomon(&dir, &args, None));
+    for (named, under_prefix) in [
+        ("genome.gnomon_cache/genotypes_w.sscore", "all.sscore"),
+        ("genome.sex.tsv", "all.sex.tsv"),
+        ("genome.projection_scores.bin", "all.projection_scores.bin"),
+    ] {
+        assert_eq!(
+            fs::read(dir.join(named))?,
+            fs::read(out.join(under_prefix))?,
+            "{named}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
     let tmp = tempdir()?;

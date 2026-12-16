@@ -737,9 +737,17 @@ pub fn load_projection_model_from_path(
     Ok(model)
 }
 
+/// The model beside `dataset`.
 pub fn load_hwe_model(dataset: &GenotypeDataset) -> Result<HwePcaModel, DatasetOutputError> {
-    let model_path = dataset.output_path("hwe.json");
-    let model = load_projection_model_from_path(&model_path)?;
+    load_hwe_model_at(&dataset.output_path("hwe.json"), dataset)
+}
+
+/// The model at `model_path`, to project `dataset` with.
+pub fn load_hwe_model_at(
+    model_path: &Path,
+    dataset: &GenotypeDataset,
+) -> Result<HwePcaModel, DatasetOutputError> {
+    let model = load_projection_model_from_path(model_path)?;
 
     if let Some(keys) = model.variant_keys() {
         if keys.len() != model.n_variants() {
