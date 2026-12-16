@@ -72,8 +72,8 @@ prefixes differ. DTC and `--panel` inputs are converted to PLINK into a
 intermediate still goes beside the genotypes: the re-sorted fileset written when a
 `.bim` is out of order (`<prefix>.sorted.{bed,bim,fam}`).
 
-Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input,
-and so do the results. Each conversion is written to a private temporary directory and
+Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input.
+Each conversion is written to a private temporary directory and
 renamed into place as `g-<key>/` once complete. The key covers the source file's size
 and modification time and the `--build`, `--inferred-sex`, `--set-failed-calls-missing`,
 `--panel` and `--reference` in use, so a run never reads a partial conversion or one made

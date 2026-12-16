@@ -30,28 +30,10 @@ pub fn write_atomically<F>(dest: &Path, write: F) -> io::Result<()>
 where
     F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
 {
-    publish(dest, write, true)
-}
-
-/// Like [`write_atomically`], but without the fsync. The rename still shows readers
-/// only complete files, but after a crash the published file may hold torn content.
-/// Use it only for a cache that verifies its own content when read and rebuilds on a
-/// mismatch; never for results.
-pub fn write_atomically_unsynced<F>(dest: &Path, write: F) -> io::Result<()>
-where
-    F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
-{
-    publish(dest, write, false)
-}
-
-fn publish<F>(dest: &Path, write: F, synced: bool) -> io::Result<()>
-where
-    F: FnOnce(&mut BufWriter<File>) -> io::Result<()>,
-{
     let mut file = AtomicFile::create(dest)?;
     // On an error the file is dropped uncommitted, which removes the temporary file.
     write(file.writer())?;
-    file.finish(synced)
+    file.commit()
 }
 
 /// A file being published, for writers that do not fit in one closure, such as a
@@ -104,10 +86,6 @@ impl AtomicFile {
 
     /// Publishes the file: flushes and fsyncs it, then renames it over the destination.
     pub fn commit(mut self) -> io::Result<()> {
-        self.finish(true)
-    }
-
-    fn finish(&mut self, synced: bool) -> io::Result<()> {
         let writer = self
             .writer
             .take()
@@ -116,9 +94,7 @@ impl AtomicFile {
             let file = writer
                 .into_inner()
                 .map_err(io::IntoInnerError::into_error)?;
-            if synced {
-                file.sync_all()?;
-            }
+            file.sync_all()?;
             drop(file);
             rename_replacing(&self.temp_path, &self.dest)
         })();
@@ -188,27 +164,20 @@ pub fn prefixed_path(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Rejects an `--out PREFIX` that cannot name local files: a remote URI, which
-/// std file I/O cannot write, or a directory such as `results/`, whose
+/// Reads an `--out PREFIX`. Refuses one that cannot name local files: a remote URI,
+/// which std file I/O cannot write, or a directory such as `results/`, whose
 /// artifacts would be hidden files like `results/.sscore`.
-pub fn validate_out_prefix(prefix: &Path) -> io::Result<()> {
-    let raw = prefix.as_os_str().to_string_lossy();
-    let reject = |reason: &str| -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "--out '{}' {reason}; pass a local file prefix such as results/cohort.",
-                prefix.display()
-            ),
-        ))
+pub fn parse_out_prefix(text: &str) -> Result<PathBuf, String> {
+    let prefix = PathBuf::from(text);
+    let remote = ["gs://", "http://", "https://"].iter().any(|scheme| text.starts_with(scheme));
+    let reason = if remote {
+        "is a remote location, but outputs are written locally"
+    } else if text.ends_with(std::path::is_separator) || prefix.file_name().is_none() {
+        "names a directory, not a file prefix"
+    } else {
+        return Ok(prefix);
     };
-    if raw.starts_with("gs://") || raw.starts_with("http://") || raw.starts_with("https://") {
-        return reject("is a remote location, but outputs are written locally");
-    }
-    if raw.is_empty() || raw.ends_with(std::path::is_separator) || prefix.file_name().is_none() {
-        return reject("names a directory, not a file prefix");
-    }
-    Ok(())
+    Err(format!("'{text}' {reason}; pass a local file prefix such as results/cohort"))
 }
 
 /// Fails fast, before any heavy work, when `path` could not be published: its
@@ -316,7 +285,7 @@ fn is_sharing_violation(_err: &io::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{prefixed_path, validate_out_prefix, write_atomically};
+    use super::{parse_out_prefix, prefixed_path, write_atomically};
     use std::fs;
     use std::io::{self, Write};
     use std::path::Path;
@@ -336,11 +305,10 @@ mod tests {
     #[test]
     fn out_prefixes_must_name_local_files() {
         for accepted in ["results/eur", "eur", "../eur.chr22", "/abs/dir/eur"] {
-            validate_out_prefix(Path::new(accepted)).expect(accepted);
+            assert_eq!(parse_out_prefix(accepted).as_deref(), Ok(Path::new(accepted)));
         }
         for rejected in ["", "results/", ".", "..", "/", "gs://bucket/eur", "https://host/eur"] {
-            let err = validate_out_prefix(Path::new(rejected)).expect_err(rejected);
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{rejected}");
+            parse_out_prefix(rejected).expect_err(rejected);
         }
     }
 
@@ -456,7 +424,7 @@ mod tests {
 
 #[cfg(test)]
 mod destination_tests {
-    use super::{AtomicFile, ensure_output_writable, rename_retrying, write_atomically_unsynced};
+    use super::{AtomicFile, ensure_output_writable, rename_retrying};
 
     #[test]
     fn a_publication_dropped_before_commit_leaves_the_destination_as_it_was() {
@@ -492,21 +460,6 @@ mod destination_tests {
         assert_eq!(entries, 1, "a temporary file stayed");
     }
 
-    #[test]
-    fn an_unsynced_publication_replaces_the_destination_whole() {
-        use std::io::Write;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("plans").join("plan.bin");
-        write_atomically_unsynced(&dest, |writer| writer.write_all(b"first")).expect("publish");
-        write_atomically_unsynced(&dest, |writer| writer.write_all(b"second, longer"))
-            .expect("republish");
-        assert_eq!(fs::read(&dest).expect("read"), b"second, longer");
-        let names: Vec<_> = fs::read_dir(dest.parent().expect("parent"))
-            .expect("read_dir")
-            .map(|entry| entry.expect("directory entry").file_name())
-            .collect();
-        assert_eq!(names, [std::ffi::OsString::from("plan.bin")]);
-    }
     use std::fs;
     use std::io;
     use std::path::Path;

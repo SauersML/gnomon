@@ -313,7 +313,7 @@ def score_vcf(gnomon_bin: Path, score_file: Path, vcf_path: Path, assembly: str)
         [str(gnomon_bin), "score", str(score_file), str(vcf_path), "--build", build],
         live=True,
         heartbeat_seconds=30,
-        heartbeat_label=f"gnomon-score:{score_name}",
+        heartbeat_label=f"gnomon score:{score_name}",
     )
 
     sscore = vcf_path.parent / f"{vcf_path.stem}_{score_file.stem}.sscore"

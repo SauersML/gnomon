@@ -13,7 +13,7 @@ Gnomon is a Rust engine for computing and calibrating polygenic scores at bioban
 - **[`score/`](score/)** – Calculate raw polygenic scores for individuals from genotype data and published score files. See [`score/README.md`](score/README.md) for examples.
 - **[`map/`](map/)** – Infer genetic ancestry by fitting and projecting samples onto principal components that capture population structure. See [`map/README.md`](map/README.md) for details.
 - **[`calibrate/`](calibrate/)** – Calibration and survival workflows.
-- **[`terms/`](terms/)** – Infer sample-level metadata terms, starting with sex inference. See [`terms/README.md`](terms/README.md) for CLI usage and integration tips.
+- **[`terms/`](terms/)** – Infer each sample's sex from its X and Y genotypes. See [`terms/README.md`](terms/README.md) for how it decides.
 - **[`examples/`](examples/)** – Reproduce published polygenic score analyses and validate calibration performance.
 
 ## Installation
@@ -24,7 +24,9 @@ Installs the latest binary for your platform (macOS/Linux/Windows):
 # macOS / Linux / Windows (Git Bash)
 curl -fsSL https://raw.githubusercontent.com/SauersML/gnomon/main/install.sh | bash
 ```
-The installer bootstraps itself from the latest `main` commit SHA to avoid stale cached script bodies.
+It installs the newest release into `~/.local/bin` after checking its SHA-256, and changes
+nothing if that check fails. Add `-s -- --release TAG` to pin a release, or `-s -- --help` to see
+the other options.
 
 ### Build from Source
 To build the latest development version:
@@ -39,7 +41,7 @@ Run some commands:
 git clone https://github.com/SauersML/gnomon.git
 cd gnomon
 rustup override set nightly
-cargo build --release
+cargo build --release --bin gnomon
 ```
 
 Or to update an existing gnomon repo:
@@ -50,86 +52,20 @@ A fast-forward pull refuses rather than discards when you have local commits or
 uncommitted edits. Resolve those yourself, so that no update throws away work
 you have not pushed.
 
-```
-# Compute a polygenic score
-./target/release/gnomon score PGS003725 path/to/genotypes
-```
+## Commands
 
 ```
-# Fit a PCA model
-./target/release/gnomon fit path/to/genotypes --components 10
+gnomon score PGS003725 path/to/genotypes              # polygenic scores
+gnomon fit path/to/genotypes --components 10          # a PCA model
+gnomon project path/to/genotypes                      # samples on that model
+gnomon sex path/to/genotypes                          # each sample's sex
+gnomon train training_data.tsv --num-pcs 6            # a calibration model
+gnomon infer test_data.tsv --model model.json         # calibrated predictions
 ```
 
-```
-# Fit a PCA model using common variants only
-./target/release/gnomon fit path/to/genotypes --components 10 --maf 0.01
-```
-
-For array-scale biobank data, sample and marker missingness can be screened in
-the fit itself without writing an intermediate PLINK fileset:
-
-```
-./target/release/gnomon fit path/to/aou-array.bed --components 20 \
-  --mind 0.05 --geno 0.05 --maf 0.01 --threads 4 --out results/aou
-```
-
-The QC order matches PLINK: `--list`/`--markers`, then `--keep`, `--mind`,
-`--geno`, and `--maf`. Thresholds are inclusive, so a sample or variant exactly
-at its requested maximum missingness is retained. PCA frequencies, LD weights,
-loadings, scores, and sample manifests are all computed from the final retained
-sample set.
-
-`--out PREFIX` writes the complete artifact set under that prefix (for example,
-`results/aou.hwe.json` and `results/aou.hwe_scores.bin`) without touching the
-genotype directory. This makes simultaneous ancestry-specific fits safe and
-removes the need to stage or symlink PLINK files. Without `--out`, artifacts
-remain beside the input for quick interactive runs.
-
-`--ld` is safe by default on biobank arrays: when no expert overrides are
-provided it uses a 500 kbp physical window and, on a PLINK or PGEN source, an
-evenly spaced 100,000-marker budget. A streamed VCF or BCF cannot be
-thinned before it is read, so there the fit keeps every variant it streams, or
-every `--list` variant it matches; pass a shorter `--list` to fit on fewer.
-Pass `--markers`, `--bp_window`, or `--sites_window` explicitly to override the
-production defaults.
-
-`--threads N` configures both the fit-local and process-wide Rayon pools before
-any fit work starts, so library kernels cannot silently escape the requested
-worker ceiling. Scheduler CPU affinity remains an additional deployment guard,
-not a requirement for correct CLI behavior.
-
-```
-# Infer sample sex
-./target/release/gnomon terms --sex path/to/genotypes
-```
-
-```
-# Train a calibration model
-./target/release/gnomon train training_data.tsv --num-pcs 6
-```
-
-```
-# Apply calibration to new samples
-./target/release/gnomon infer test_data.tsv --model model.json
-```
-
-Each subcommand writes outputs to the current directory or alongside the input data. `gnomon score`, `gnomon terms` and `gnomon fit` take `--out PREFIX` to write under a prefix instead, which leaves the input directory untouched and lets concurrent runs share inputs. Run `gnomon --help` or `gnomon <subcommand> --help` for detailed options.
-
-## Inferring sample metadata
-
-Use `gnomon terms --sex` to derive per-sample sex labels directly from genotype
-data. The command accepts any input supported by the PCA and scoring pipelines
-(PLINK trios, per-chromosome directories, or VCF/BCF files, including remote
-URIs) and streams variants in blocks.
-
-`sex.tsv` is written next to the genotype source (or to `PREFIX.sex.tsv` with
-`--out PREFIX`) with one row per individual and
-two columns: `IID` (copied from the `.fam` record or VCF header) and the final
-`Sex` call (`male`/`female`). The inference engine automatically selects the
-appropriate genome build by inspecting the maximum X-chromosome position and
-ignores any loci outside chromosomes X and Y. See [`terms/README.md`](terms/README.md)
-for deeper implementation details and library integration examples.
-
+Every command that writes files takes `--out PREFIX`, which leaves the input directory
+untouched and lets concurrent runs share inputs. [`cli/README.md`](cli/README.md) lists the
+commands, and [`cli/OUTPUTS.md`](cli/OUTPUTS.md) describes every file and column.
 
 ## Why gnomon?
 
