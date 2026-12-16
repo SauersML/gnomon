@@ -401,6 +401,18 @@ def insertions(root):
     write(root + "/insertions.expected", "#IID\tINS_AVG\tINS_MISSING_PCT\n" + "".join(
         "S%03d\t%r\t0\n" % (i, (3 * (i == 1) + 7 * (i % 2 + (i % 3 == 0))) / 20.0) for i in range(50)))
 
+    # An insertion and a deletion of the same base at one position: a score row for CA and C may mean either.
+    people, copies = ["S%02d" % i for i in range(12)], [(i % 2, int(i % 4 == 1)) for i in range(12)]
+    sites = [Site("1", 5000, ["C", "CA"], [(0, int(i % 3 == 0)) for i in range(12)]),
+             Site("1", 5000, ["CA", "C"], [(0, int(i % 3 == 1)) for i in range(12)]), Site("1", 9000, ["A", "G"], copies)]
+    write_bed(root + "/either", sites, people, [1] * 12)
+    write(root + "/either.vcf", vcf_text(sites, ["1"], people))
+    native_scores(root + "/either.tsv", [("1:5000", "CA", "C"), ("1:9000", "G", "A")], ["EITHER"], [["0.3"], ["0.7"]])
+    write(root + "/either.expected", "#IID\tEITHER_AVG\tEITHER_MISSING_PCT\n" + "".join(
+        "%s\t%r\t0\n" % (p, 7 * sum(c) / 10.0) for p, c in zip(people, copies)))
+    write(root + "/either.unmatched", "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n"
+          "EITHER\t1:5000\tCA\tC\tseveral_alleles\tC/CA,C/CA\n")
+
 
 def carriers(root, n, count):
     """Sites with few carriers, which a PGEN stores as lists of sample numbers. plink2 writes a number in one byte

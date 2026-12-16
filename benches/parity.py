@@ -164,6 +164,9 @@ def cases():
     for table in ["few", "clean"]:  # beside a .tbi, so only some of the file need be read
         add("score/indexed.vcf.gz/" + table, "small", score("indexed.vcf.gz", table + ".tsv"), truth=table + ".expected")
     add("score/insertions.bed", "small", score("insertions.bed", "insertions.tsv"), truth="insertions.expected", limits=(30, 8))
+    for geno in ["either.bed", "either.vcf"]:  # a row that could mean two variants is left out, and reported
+        add("score/" + geno, "small", score(geno, "either.tsv", "--unmatched-report unmatched.tsv"),
+            extra={"unmatched": "unmatched.tsv"}, truth={"scores": "either.expected", "unmatched": "either.unmatched"})
     add("score/split.bed/unmatched", "small", score("split.bed", "catalog", "--unmatched-report unmatched.tsv"),
         extra={"unmatched": "unmatched.tsv"}, like=score("split.bed", "catalog"))
     for blocks in ["chrom", "blocks.bed"]:
@@ -603,7 +606,11 @@ def compare_model(table, expected):
     return error, None if error <= MODEL_TOLERANCE else "the typical error is %.2f of how much the true risks vary" % error
 
 
-TRUTH = {"scores": compare_truth, "sex": compare_sex, "predictions": compare_model}
+def compare_lines(table, expected):
+    return compare("unmatched", as_text(expected), as_text(table), 0.0)
+
+
+TRUTH = {"scores": compare_truth, "sex": compare_sex, "predictions": compare_model, "unmatched": compare_lines}
 
 
 def compare_plink2(sscore, plink, tolerance):
