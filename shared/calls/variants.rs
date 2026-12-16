@@ -469,10 +469,9 @@ impl<'p> PartReader<'p> {
         }
         let calls = &mut self.part.calls;
         let mut missing = Missing { filters: filters.to_string(), ..Missing::default() };
-        if !dropped {
-            missing.without_data = columns.without_data(people, if names_none { DATA_FIELDS.len() } else { 1 })?;
-        }
-        let without_data = missing.without_data.iter().map(|&person| person as usize);
+        let asked = if names_none { DATA_FIELDS.len() } else { 1 };
+        // Without an ALT the one value of a GP is 0 for certain where a file writes phred scores.
+        let several = shape.alts > 0;
         if dosed {
             if !calls.dosed {
                 calls.dose(people);
@@ -480,11 +479,15 @@ impl<'p> PartReader<'p> {
             let start = calls.digits.len();
             calls.digits.resize(start + rows * people, 0);
             let row = &mut calls.digits[start..];
-            missing.beyond = columns.doses(Rule::new(shape.alts, self.number, pos), people, row)?;
+            let (beyond, zeros) = columns.doses(Rule::new(shape.alts, self.number, pos), people, row)?;
+            missing.beyond = beyond;
+            missing.without_data = columns.without_data(people, asked, zeros && several)?;
             if one_allele {
                 row.iter_mut().filter(|digits| **digits > 0).for_each(|digits| *digits = i32::MIN);
             }
-            without_data.for_each(|person| row.iter_mut().skip(person).step_by(people).for_each(|digits| *digits = i32::MIN));
+            for &person in &missing.without_data {
+                row.iter_mut().skip(person as usize).step_by(people).for_each(|digits| *digits = i32::MIN);
+            }
         } else {
             let start = calls.codes.len();
             calls.codes.resize(start + rows * shape.stride(), 0);
@@ -493,6 +496,7 @@ impl<'p> PartReader<'p> {
                 no_calls(shape, row);
             } else {
                 missing.beyond = columns.codes(shape, row)?;
+                missing.without_data = columns.without_data(people, asked, several)?;
             }
             if one_allele && !dropped {
                 for codes in row.iter_mut() {
@@ -500,8 +504,8 @@ impl<'p> PartReader<'p> {
                     *codes = *codes & !(copies | copies >> 1) | copies >> 1;
                 }
             }
-            for person in without_data {
-                row.chunks_exact_mut(shape.stride()).for_each(|row| lose_call(row, person));
+            for &person in &missing.without_data {
+                row.chunks_exact_mut(shape.stride()).for_each(|row| lose_call(row, person as usize));
             }
             if calls.dosed {
                 calls.dose(people);
@@ -699,13 +703,14 @@ trait Columns {
     fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String>;
 
     /// Fills in the dosages of its rows, of `people` each, by `rule`. Gives how many of them have more
-    /// copies than their person.
-    fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<u64, String>;
+    /// copies than their person, and whether someone without a DS has a GP of zeros alone.
+    fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<(u64, bool), String>;
 
     /// Finds everyone whose GT names the REF alone though the record has no data for them, as a 0 in one
-    /// of the first `asked` of the [`DATA_FIELDS`] says. Someone with a DS or a GP is none of them: their
-    /// call comes from more than their own reads.
-    fn without_data(&self, people: usize, asked: usize) -> Result<Vec<u32>, String>;
+    /// of the first `asked` of the [`DATA_FIELDS`] says, or a GP of zeros alone, which is looked for if there
+    /// may be `zeros`. Someone with a DS or another GP is none of them: their call comes from more than
+    /// their own reads.
+    fn without_data(&self, people: usize, asked: usize, zeros: bool) -> Result<Vec<u32>, String>;
 }
 
 struct VcfColumns<'r> {
@@ -730,7 +735,7 @@ impl Columns for VcfColumns<'_> {
         vcf_calls(self.format, self.columns, shape, codes)
     }
 
-    fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<u64, String> {
+    fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<(u64, bool), String> {
         let listed = memchr_iter(b'\t', self.columns).count() + usize::from(!self.columns.is_empty());
         if listed != people {
             return Err(format!("it has the calls of {listed} people, not of {people}"));
@@ -750,27 +755,27 @@ impl Columns for VcfColumns<'_> {
             }
             rest = rest.get(end + 1..).unwrap_or_default();
         }
-        Ok(doses.beyond)
+        Ok((doses.beyond, doses.zeros))
     }
 
-    fn without_data(&self, people: usize, asked: usize) -> Result<Vec<u32>, String> {
+    fn without_data(&self, people: usize, asked: usize, zeros: bool) -> Result<Vec<u32>, String> {
         let fields: Vec<usize> = DATA_FIELDS[..asked].iter().filter_map(|key| self.field(key)).collect();
-        let (Some(gt), [_, ..]) = (self.field("GT"), &fields[..]) else {
+        let [ds, gp] = ["DS", "GP"].map(|key| self.field(key));
+        let zeros = gp.filter(|_| zeros);
+        let Some(gt) = self.field("GT").filter(|_| zeros.is_some() || !fields.is_empty()) else {
             return Ok(Vec::new());
         };
-        let doses = ["DS", "GP"].map(|key| self.field(key));
+        let zero = |value: &[u8]| value.starts_with(b"0") && text(value).is_ok_and(|value| value.parse::<f64>() == Ok(0.0));
         let lacks = |column: &[u8]| {
             let value = |field: usize| column.split(|&byte| byte == b':').nth(field).unwrap_or(b".");
+            let given = |field: usize| value(field).iter().any(|byte| !matches!(byte, b'.' | b','));
             let reference = alleles(value(gt)).split(|byte| matches!(byte, b'/' | b'|')).all(|allele| allele == b"0");
-            let zero = |&field: &usize| {
-                let value = value(field);
-                value.starts_with(b"0") && text(value).is_ok_and(|value| value.parse::<f64>() == Ok(0.0))
-            };
-            let dose = |field: usize| value(field).iter().any(|byte| !matches!(byte, b'.' | b','));
-            reference && fields.iter().any(zero) && !doses.into_iter().flatten().any(dose)
+            let no_genotype = || zeros.is_some_and(|gp| value(gp).split(|&byte| byte == b',').all(zero));
+            let no_reads = || fields.iter().any(|&field| zero(value(field))) && !gp.is_some_and(given);
+            reference && !ds.is_some_and(given) && (no_genotype() || no_reads())
         };
         let mut found = Vec::new();
-        if fields.contains(&0) {
+        if zeros == Some(0) || fields.contains(&0) {
             for_each_column(self.columns, people, |person, column| {
                 found.extend(lacks(column).then_some(person as u32));
                 Ok(())
@@ -780,8 +785,8 @@ impl Columns for VcfColumns<'_> {
         // Few people have a 0 in such a field, so a search for one passes over the columns of the others.
         let (mut person, mut end) = (0, 0);
         for zero in memmem::find_iter(self.columns, b":0") {
-            // The PL of a reference call starts with a 0 as well, but holds several numbers.
-            if zero < end || self.columns.get(zero + 2) == Some(&b',') {
+            // The PL of a reference call starts with a 0 as well, but holds several numbers, as a GP does.
+            if zero < end || (zeros.is_none() && self.columns.get(zero + 2) == Some(&b',')) {
                 continue;
             }
             person += memchr_iter(b'\t', &self.columns[end..zero]).count();
@@ -812,7 +817,7 @@ impl Columns for BcfColumns<'_> {
         bcf_calls(&self.found, shape, codes)
     }
 
-    fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<u64, String> {
+    fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<(u64, bool), String> {
         let [gt, ds, gp, ..] = self.found;
         // Nearly every record has 8-bit alleles, two a person, and one dosage.
         let usual = match (gt, ds) {
@@ -847,21 +852,25 @@ impl Columns for BcfColumns<'_> {
                 },
             )?;
         }
-        Ok(doses.beyond)
+        Ok((doses.beyond, doses.zeros))
     }
 
-    fn without_data(&self, people: usize, asked: usize) -> Result<Vec<u32>, String> {
-        let [gt, doses @ .., _, _, _, _] = &self.found;
+    fn without_data(&self, people: usize, asked: usize, zeros: bool) -> Result<Vec<u32>, String> {
+        let [gt, ds, gp, ..] = &self.found;
         let fields = &self.found[KEYS.len() - DATA_FIELDS.len()..][..asked];
-        let (Some(gt), true) = (*gt, fields.iter().any(Option::is_some)) else {
+        let (Some(gt), true) = (*gt, (zeros && gp.is_some()) || fields.iter().any(Option::is_some)) else {
             return Ok(Vec::new());
         };
         let gt = GenotypeSeries::of(gt, people).map_err(|err| err.to_string())?;
         let mut found = Vec::new();
         for person in 0..people {
-            let is = |series: &Series<'_>, told: fn(Option<f64>) -> bool| series.numbers(person).is_ok_and(|mut numbers| numbers.any(told));
-            let zero = fields.iter().flatten().any(|series| is(series, |number| number == Some(0.0)));
-            if !zero || doses.iter().flatten().any(|series| is(series, |number| number.is_some())) {
+            let any = |series: &Option<Series<'_>>, is: fn(Option<f64>) -> bool| {
+                series.as_ref().is_some_and(|series| series.numbers(person).is_ok_and(|mut numbers| numbers.any(is)))
+            };
+            let zero = |number: Option<f64>| number == Some(0.0);
+            let no_genotype = zeros && any(gp, zero) && !any(gp, |number| number != Some(0.0));
+            let no_reads = || fields.iter().any(|field| any(field, zero)) && !any(gp, |number| number.is_some());
+            if !(no_genotype || no_reads()) || any(ds, |number| number.is_some()) {
                 continue;
             }
             let mut alleles = gt.alleles(person).into_iter().flatten().peekable();
@@ -881,6 +890,8 @@ struct Doses<'d> {
     digits: &'d mut [i32],
     /// How many are missing for having more copies than their person.
     beyond: u64,
+    /// Whether a GP that was looked at holds zeros alone.
+    zeros: bool,
     /// The values of one person's DS and GP.
     ds: Vec<Option<Dose>>,
     gp: Vec<Option<Dose>>,
@@ -888,7 +899,7 @@ struct Doses<'d> {
 
 impl<'d> Doses<'d> {
     fn new(rule: Rule, people: usize, digits: &'d mut [i32]) -> Self {
-        Self { rule, people, digits, beyond: 0, ds: Vec::new(), gp: Vec::new() }
+        Self { rule, people, digits, beyond: 0, zeros: false, ds: Vec::new(), gp: Vec::new() }
     }
 
     /// Reads the VCF `column` of `person`, whose GT, DS and GP are its fields of these numbers.
@@ -919,7 +930,7 @@ impl<'d> Doses<'d> {
         genotype: impl Fn(usize, usize) -> Result<Option<Genotype>, String>,
         read: impl Fn(usize, &mut Vec<Option<Dose>>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let Self { rule, people, digits, beyond, ds, gp } = self;
+        let Self { rule, people, digits, beyond, zeros, ds, gp } = self;
         ds.clear();
         read(0, ds)?;
         let mut gp_is_read = false;
@@ -932,6 +943,7 @@ impl<'d> Doses<'d> {
                         gp.clear();
                         read(1, gp)?;
                         gp_is_read = true;
+                        *zeros |= !gp.is_empty() && gp.iter().all(|value| value.is_some_and(|value| value.digits == 0));
                     }
                     rule.by_gp(alt, gp, of_gp)?
                 }
@@ -1318,7 +1330,8 @@ impl Dosage {
         Ok(())
     }
 
-    /// The copies of ALT number `alt`, or `None` when the field is missing.
+    /// The copies of ALT number `alt`, or `None` when the field is missing or a GP of zeros alone, which
+    /// files made from Oxford's have for a person without data.
     fn copies(self, values: &[Option<f64>], alts: usize, alt: usize) -> Result<Option<f64>, String> {
         if matches!(values, [] | [None]) {
             return Ok(None);
@@ -1342,7 +1355,9 @@ impl Dosage {
                 }
                 let genotypes = (0..=alts).flat_map(|b| (if haploid { b } else { 0 }..=b).map(move |a| (a, b)));
                 let copies = |(a, b)| f64::from(u8::from(a == alt) + u8::from(b == alt));
-                Ok(genotypes.zip(values).map(|(genotype, value)| value.map(|value| value * copies(genotype))).sum())
+                let total: Option<f64> = values.iter().copied().sum();
+                let counted: Option<f64> = genotypes.zip(values).map(|(genotype, value)| value.map(|value| value * copies(genotype))).sum();
+                Ok(counted.zip(total).filter(|(_, total)| *total > 0.0).map(|(counted, total)| counted / total))
             }
         }
     }
@@ -1942,6 +1957,10 @@ mod tests {
         assert_eq!(read("1", "GP", "G", &["0,1,0", "0.5,0.5,0", "0,0.04,0.96", "0,1", "1,0"]), Ok(vec![
             vec![Some(1), None, Some(2), Some(2), Some(0)],
         ]));
+        // Zeros alone are no genotype, and what is missing from a sum of one is not the REF's.
+        assert_eq!(read("1", "GP", "G", &["0,0,0", "0,0", "0,0.5,0", "0,0.02,0.2", "0.5,0,0"]), Ok(vec![
+            vec![None, None, Some(1), Some(2), Some(0)],
+        ]));
         assert_eq!(read("1", "GP", "G,T", &["0,0,0,0,1,0", "0,0,0,0,0,1"]), Ok(vec![
             vec![Some(1), Some(0)],
             vec![Some(1), Some(2)],
@@ -2108,6 +2127,16 @@ mod tests {
                 vec![[none, zero, none, none, none]],
                 Some(vec![[none, zero, none, none, one]]),
             ),
+            // Zeros alone are the GP of someone without data, in files made from Oxford's.
+            ("1\t700\t.\tA\tG\t.\t.\t.\tGT:GP\t0/0:0,0,0\t./.:0,0,0\t0/1:0,0,0\t0/0:0.5,0,0\t0/0:.", vec![[none, none, one, zero, zero]], None),
+            (
+                "1\t710\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/0:.:0,0,0\t0/0:0:0,0,0\t0/0:.:1,0,0\t0/0:.:0.000,0.000,0.000\t1/1:.:0,0,0",
+                vec![[none, zero, zero, none, two]],
+                None,
+            ),
+            ("1\t715\t.\tA\t.\t.\t.\t.\tGT:GP\t0/0:0\t0/0:1\t./.:0\t0/0:.\t0|0:0", vec![[zero, zero, none, zero, zero]], None),
+            ("1\t716\t.\tA\t.\t.\t.\t.\tGT:GP:DP\t0/0:0:7\t0/0:.:0\t0/0:.:7\t./.:0:7\t0/0:1:7", vec![[zero, none, zero, none, zero]], None),
+            ("1\t720\t.\tA\tG\t.\t.\t.\tGP:GT:DP\t0,0,0:0/0:7\t1,0,0:0/0:0\t.:0/0:0\t.:0/0:3\t0,1,0:0/1:0", vec![[none, zero, none, zero, one]], None),
             ("X\t3000000\t.\tA\tG\t.\t.\t.\tDP:GT\t0:0\t4:0\t0:1\t0:0/0\t3:0/1", vec![[none, zero, two, none, one]], None),
         ];
         let text: String = records.iter().map(|(line, ..)| format!("{line}\n")).collect();
