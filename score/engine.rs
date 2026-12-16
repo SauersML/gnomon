@@ -205,7 +205,9 @@ struct Genotypes<'a> {
     ahead: Option<Mutex<Ahead>>,
 }
 
-/// Rows of sites that later batches complete.
+/// Rows of sites that later batches complete. Holds only while batches are read strictly in order, by
+/// one reader, and while the sites come in the order of their last rows, so that `until` keeps the
+/// last site that reads a row.
 struct Ahead {
     /// The last row of the last site that reads each row which is not its site's last.
     until: AHashMap<u32, u32>,
