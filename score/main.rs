@@ -433,9 +433,6 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     // --- Phase 4: Finalization & Output ---
     // After all computation is complete, this synchronous phase writes the
     // final scores to the output path chosen before preparation.
-    let block_columns = blocks
-        .as_ref()
-        .map(|partition| partition.block_column_flags(prep_result.score_names.len()));
     finalize_and_write_output(
         &output_path,
         &prep_result,
@@ -443,7 +440,6 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         &final_counts,
         score_regions_ref,
         args.emit_components,
-        block_columns.as_deref(),
     )?;
     // With --blocks, a score's blocks follow it.
     let names = prep_result
@@ -1144,7 +1140,6 @@ fn finalize_and_write_native_output(
         &result.missing_counts,
         score_regions,
         emit_components,
-        None,
     )?;
 
     eprintln!("> Final output written in {:.2?}", output_start.elapsed());
@@ -1186,7 +1181,6 @@ fn fileset_output_path(fileset_prefix: &Path, name_suffix: Option<&str>) -> Path
 /// **Helper:** Handles the final file writing.
 ///
 /// This function is synchronous and takes the final results directly.
-#[allow(clippy::too_many_arguments)]
 fn finalize_and_write_output(
     out_path: &Path,
     prep_result: &Arc<PreparationResult>,
@@ -1194,7 +1188,6 @@ fn finalize_and_write_output(
     final_counts: &[u32],
     score_regions: Option<&HashMap<String, GenomicRegion>>,
     emit_components: bool,
-    block_columns: Option<&[bool]>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     eprintln!(
         "> Writing {} scores per person to {}",
@@ -1216,7 +1209,6 @@ fn finalize_and_write_output(
         final_counts,
         score_regions,
         emit_components,
-        block_columns,
     )?;
 
     eprintln!("> Final output written in {:.2?}", output_start.elapsed());
@@ -1592,9 +1584,7 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
 
 /// Writes the final calculated scores to a self-describing, tab-separated file.
 /// This function now calculates the final per-variant average and missing percentage.
-/// `block_columns[i]` marks a `--blocks` partial column, whose `_MISSING_PCT`
-/// is 100 when its block holds no variant of the score; an unsplit column
-/// without variants reports 0.
+/// Where the genotypes hold no variant of a score, or of its block, its `_MISSING_PCT` is 100.
 #[allow(clippy::too_many_arguments)]
 fn write_scores_to_file<V: ScoreValues>(
     path: &Path,
@@ -1605,7 +1595,6 @@ fn write_scores_to_file<V: ScoreValues>(
     missing_counts: &[u32],
     score_regions: Option<&HashMap<String, GenomicRegion>>,
     emit_components: bool,
-    block_columns: Option<&[bool]>,
 ) -> io::Result<()> {
     let num_scores = score_names.len();
 
@@ -1626,7 +1615,6 @@ fn write_scores_to_file<V: ScoreValues>(
             num_scores,
             emit_components,
             score_rows_per_block(person_iids, num_scores),
-            block_columns,
         )
     })
 }
@@ -1789,7 +1777,6 @@ fn write_score_rows<W: Write, V: ScoreValues>(
     num_scores: usize,
     emit_components: bool,
     rows_per_block: usize,
-    block_columns: Option<&[bool]>,
 ) -> io::Result<()> {
     let n_persons = person_iids.len();
     let needed = n_persons.saturating_mul(num_scores);
@@ -1803,12 +1790,6 @@ fn write_score_rows<W: Write, V: ScoreValues>(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Mismatched number of persons and missing count rows during final write.",
-        ));
-    }
-    if block_columns.is_some_and(|flags| flags.len() != num_scores) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Block column flags do not cover every score column during final write.",
         ));
     }
 
@@ -1833,7 +1814,6 @@ fn write_score_rows<W: Write, V: ScoreValues>(
                     missing_counts,
                     num_scores,
                     emit_components,
-                    block_columns,
                 );
             }
         });
@@ -1856,7 +1836,6 @@ fn format_score_rows<V: ScoreValues>(
     missing_counts: &[u32],
     num_scores: usize,
     emit_components: bool,
-    block_columns: Option<&[bool]>,
 ) {
     let mut ryu_buffer_score = ryu::Buffer::new();
     let mut ryu_buffer_missing = ryu::Buffer::new();
@@ -1877,11 +1856,8 @@ fn format_score_rows<V: ScoreValues>(
                 let avg_score = values.average(row + i, variants_used);
                 let missing_pct = if total_variants_for_score > 0 {
                     (missing_count as f32 / total_variants_for_score as f32) * 100.0
-                } else if block_columns.is_some_and(|flags| flags[i]) {
-                    // A block without any variant of the score: nothing is known.
-                    100.0
                 } else {
-                    0.0
+                    100.0
                 };
                 text.extend_from_slice(ryu_buffer_score.format(avg_score).as_bytes());
                 text.push(b'\t');
@@ -1999,7 +1975,7 @@ mod output_tests {
                 let missing_pct = if total_variants_for_score > 0 {
                     (missing_count as f32 / total_variants_for_score as f32) * 100.0
                 } else {
-                    0.0
+                    100.0
                 };
                 if emit_components {
                     write!(
@@ -2075,7 +2051,6 @@ mod output_tests {
                     3,
                     emit_components,
                     rows_per_block,
-                    None,
                 )
                 .expect("rows should be written");
                 assert!(
@@ -2099,7 +2074,6 @@ mod output_tests {
                 2,
                 false,
                 4,
-                None,
             )
             .expect_err("too few values must be refused");
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
@@ -2129,7 +2103,6 @@ mod output_tests {
                         3,
                         emit_components,
                         5,
-                        None,
                     )
                     .expect("block rows should be written");
                     first += n;
@@ -2159,7 +2132,6 @@ mod output_tests {
             &[1],
             None,
             true,
-            None,
         )
         .expect("component output should be written");
 
@@ -2174,14 +2146,12 @@ person-1\t6.0\t1\n"
         );
     }
 
-    /// An unsplit score without variants reports 0% missing as before; a block
-    /// column without variants reports 100%, and `_SUM`/`_MISSING_CT` are unchanged.
+    /// Nothing is known of a score, or of its block, without a variant in the genotypes.
     #[test]
-    fn an_empty_block_column_is_fully_missing() {
+    fn a_column_without_variants_is_fully_missing() {
         let dir = tempfile::tempdir().expect("temporary directory");
         let iids = ["p1".to_string()];
         let names = ["S".to_string(), "S_b0000".to_string(), "S_b0001".to_string()];
-        let flags = [false, true, true];
         let averaged = dir.path().join("averaged.sscore");
         write_scores_to_file(
             &averaged,
@@ -2194,13 +2164,12 @@ person-1\t6.0\t1\n"
             &[0, 0, 1],
             None,
             false,
-            Some(&flags),
         )
         .expect("averaged output should be written");
         assert_eq!(
             fs::read_to_string(&averaged).unwrap(),
             "#IID\tS_AVG\tS_MISSING_PCT\tS_b0000_AVG\tS_b0000_MISSING_PCT\tS_b0001_AVG\tS_b0001_MISSING_PCT\n\
-p1\t0.0\t0.0\t0.0\t100.0\t3.0\t50.0\n"
+p1\t0.0\t100.0\t0.0\t100.0\t3.0\t50.0\n"
         );
         let components = dir.path().join("components.sscore");
         write_scores_to_file(
@@ -2214,7 +2183,6 @@ p1\t0.0\t0.0\t0.0\t100.0\t3.0\t50.0\n"
             &[0, 0, 1],
             None,
             true,
-            Some(&flags),
         )
         .expect("component output should be written");
         assert!(

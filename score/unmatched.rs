@@ -104,6 +104,12 @@ impl Coverage {
                 share * 100.0
             );
         }
+        let low = scores.iter().filter(|(_, matched, unmatched, _)| matched < unmatched).count();
+        if low > 0 {
+            eprintln!(
+                "> Warning: the genotypes hold less than half of the rows of {low} score(s). Do not compare these with the same scores of other genotypes."
+            );
+        }
         eprintln!("> Matched and unmatched rows of {} score(s) written to {}", scores.len(), path.display());
         Ok(())
     }
