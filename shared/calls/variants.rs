@@ -38,6 +38,8 @@ use std::sync::Arc;
 const MARK_GAP: usize = 1 << 16;
 /// The code of a missing call.
 const MISSING: u8 = 1;
+/// What a call of more than two alleles is read as. A row holds it as a missing one, by the low bits.
+const BEYOND: u8 = 4 | MISSING;
 /// The code of a call by how many copies it counts.
 const COPIES: [u8; 3] = [0, 2, 3];
 /// The dosage of a call by its code, in billionths of a copy.
@@ -436,7 +438,7 @@ impl<'p> PartReader<'p> {
             let start = calls.codes.len();
             calls.codes.resize(start + rows * shape.stride(), 0);
             let row = &mut calls.codes[start..];
-            columns.codes(shape, row)?;
+            missing.beyond = columns.codes(shape, row)?;
             if one_allele {
                 for codes in row.iter_mut() {
                     let copies = *codes & 0b1010_1010;
@@ -626,8 +628,8 @@ trait Columns {
     /// Whether the record has dosages.
     fn dosed(&self) -> bool;
 
-    /// Fills in the codes of its rows.
-    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<(), String>;
+    /// Fills in the codes of its rows. Gives how many calls have more alleles than a row can hold.
+    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String>;
 
     /// Fills in the dosages of its rows, one for each of `alts`. Gives how many of them have more
     /// copies than their person.
@@ -650,7 +652,7 @@ impl Columns for VcfColumns<'_> {
         self.format.split(|&byte| byte == b':').any(|key| matches!(key, b"DS" | b"GP"))
     }
 
-    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<(), String> {
+    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
         vcf_calls(self.format, self.columns, shape, codes)
     }
 
@@ -701,10 +703,10 @@ impl Columns for BcfColumns<'_> {
         self.found[1].is_some() || self.found[2].is_some()
     }
 
-    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<(), String> {
+    fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
         if self.series == 0 {
             no_calls(shape, codes);
-            return Ok(());
+            return Ok(0);
         }
         bcf_calls(&self.found, shape, codes)
     }
@@ -810,18 +812,19 @@ fn lose_call(row: &mut [u8], person: usize) -> bool {
 
 /// Fills in the codes of a VCF record's rows from its FORMAT and the `columns` of its samples. A
 /// call is read from the GT where the record has one. Elsewhere it is the one that PLINK 2 makes
-/// of the DS or, without that, of the GP.
-fn vcf_calls(format: &[u8], columns: &[u8], shape: Shape, codes: &mut [u8]) -> Result<(), String> {
+/// of the DS or, without that, of the GP. Gives what [`Columns::codes`] does.
+fn vcf_calls(format: &[u8], columns: &[u8], shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
     let (people, stride) = (shape.people, shape.stride());
     let key = |name: &[u8]| format.split(|&byte| byte == b':').position(|key| key == name);
     let mut values = Vec::new();
+    let mut beyond = 0;
     let read = if format == b"." {
         no_calls(shape, codes);
-        return Ok(());
+        return Ok(0);
     } else if let Some(gt) = key(b"GT") {
         let mut read = 0;
         for (row, alt) in codes.chunks_exact_mut(stride).zip(1..) {
-            read = gt_calls(columns, gt, alt, shape, row)?;
+            read = gt_calls(columns, gt, alt, shape, row, &mut beyond)?;
         }
         read
     } else if let Some((place, dosage)) = key(b"DS")
@@ -846,7 +849,7 @@ fn vcf_calls(format: &[u8], columns: &[u8], shape: Shape, codes: &mut [u8]) -> R
     if read != people {
         return Err(format!("it has the calls of {read} people, not of {people}"));
     }
-    Ok(())
+    Ok(beyond)
 }
 
 /// Gives `visit` the column of each person. Gives how many there are, or one more than `people`
@@ -869,12 +872,13 @@ fn for_each_column(
 }
 
 /// Writes each person's call of ALT number `alt`, from the GT that is field number `gt` of their
-/// column. Gives how many columns there are, as [`for_each_column`] does.
-fn gt_calls(columns: &[u8], gt: usize, alt: usize, shape: Shape, row: &mut [u8]) -> Result<usize, String> {
+/// column, adding to `beyond` those of too many alleles. Gives how many columns there are, as
+/// [`for_each_column`] does.
+fn gt_calls(columns: &[u8], gt: usize, alt: usize, shape: Shape, row: &mut [u8], beyond: &mut u64) -> Result<usize, String> {
     let (people, most) = (shape.people, shape.most());
     if gt > 0 {
         return for_each_column(columns, people, |person, column| {
-            set_code(row, person, column_call(column, gt, alt, most)?);
+            set_call(row, person, column_call(column, gt, alt, most)?, beyond);
             Ok(())
         });
     }
@@ -902,7 +906,7 @@ fn gt_calls(columns: &[u8], gt: usize, alt: usize, shape: Shape, row: &mut [u8])
             if rest.get(3) == Some(&b':') { memchr(b'\t', rest) } else { Some(3) }
         } else {
             let end = memchr(b'\t', rest);
-            set_code(row, person, column_call(&rest[..end.unwrap_or(rest.len())], 0, alt, most)?);
+            set_call(row, person, column_call(&rest[..end.unwrap_or(rest.len())], 0, alt, most)?, beyond);
             end
         };
         rest = end.and_then(|end| rest.get(end + 1..)).unwrap_or_default();
@@ -964,6 +968,12 @@ fn set_code(row: &mut [u8], person: usize, code: u8) {
     row[person / 4] |= code << (2 * (person % 4));
 }
 
+/// [`set_code`] for a call as [`code_of`] gives it, counting those of too many alleles.
+fn set_call(row: &mut [u8], person: usize, call: u8, beyond: &mut u64) {
+    *beyond += u64::from(call == BEYOND);
+    set_code(row, person, call & 3);
+}
+
 /// The code for ALT number `alt` of the person whose `column` has their GT as field number `gt`.
 fn column_call(column: &[u8], gt: usize, alt: usize, most: usize) -> Result<u8, String> {
     let field = column.split(|&byte| byte == b':').nth(gt).unwrap_or(b".");
@@ -999,13 +1009,13 @@ fn call(field: &[u8], alt: usize, most: usize) -> Result<u8, &'static str> {
 }
 
 /// The code of a call of `count` alleles, `copies` of which are the row's ALT. A haploid call
-/// counts two copies. One of more than two alleles is missing: a row cannot hold it.
+/// counts two copies, and one of more than two alleles is [`BEYOND`] a row.
 fn code_of(count: usize, copies: usize, missing: bool) -> u8 {
     match count {
         _ if missing => MISSING,
         1 => COPIES[2 * copies],
         2 => COPIES[copies],
-        _ => MISSING,
+        _ => BEYOND,
     }
 }
 
@@ -1018,15 +1028,16 @@ fn no_calls(shape: Shape, codes: &mut [u8]) {
 
 /// Fills in the codes of a BCF record's rows from its GT, DS and GP series, as [`vcf_calls`] fills
 /// in those of a VCF record.
-fn bcf_calls(found: &[Option<Series<'_>>; 3], shape: Shape, codes: &mut [u8]) -> Result<(), String> {
+fn bcf_calls(found: &[Option<Series<'_>>; 3], shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
     let people = shape.people;
     let &[gt, ds, gp] = found;
     if let Some(gt) = gt {
         let calls = GenotypeSeries::of(gt, people).map_err(|err| err.to_string())?;
+        let mut beyond = 0;
         for (row, alt) in codes.chunks_exact_mut(shape.stride()).zip(1..) {
-            series_calls(&calls, alt, shape, row)?;
+            series_calls(&calls, alt, shape, row, &mut beyond)?;
         }
-        return Ok(());
+        return Ok(beyond);
     }
     for (series, dosage) in [(ds, Dosage::Copies), (gp, Dosage::Probabilities)] {
         let Some(Series { kind, len, values }) = series else {
@@ -1049,13 +1060,13 @@ fn bcf_calls(found: &[Option<Series<'_>>; 3], shape: Shape, codes: &mut [u8]) ->
             }
             dosage.write(&read, shape, person, codes)?;
         }
-        return Ok(());
+        return Ok(0);
     }
     Err("it has none of the FORMAT fields GT, DS and GP".to_string())
 }
 
-/// Writes each person's call of ALT number `alt` from a GT series.
-fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut [u8]) -> Result<(), String> {
+/// Writes each person's call of ALT number `alt` from a GT series, as [`gt_calls`] does from columns.
+fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut [u8], beyond: &mut u64) -> Result<(), String> {
     let most = shape.most();
     let mut next = 0;
     if let Some(codes) = series.diploid_int8_codes() {
@@ -1064,7 +1075,7 @@ fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut
                 Some(byte) => row[group] = byte,
                 None => {
                     for person in 4 * group..4 * group + 4 {
-                        set_code(row, person, series_call(series, person, alt, most)?);
+                        set_call(row, person, series_call(series, person, alt, most)?, beyond);
                     }
                 }
             }
@@ -1072,7 +1083,7 @@ fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut
         }
     }
     for person in next..shape.people {
-        set_code(row, person, series_call(series, person, alt, most)?);
+        set_call(row, person, series_call(series, person, alt, most)?, beyond);
     }
     Ok(())
 }
@@ -2062,18 +2073,36 @@ mod tests {
             let series = Series { kind: 1, len: 2, values: &values };
             let series = GenotypeSeries::of(series, PEOPLE).expect("a GT series");
             for alts in [0, 1] {
-                let err = gt_calls(text.as_bytes(), 0, 1, shape(alts), &mut row).expect_err("VCF");
+                let err = gt_calls(text.as_bytes(), 0, 1, shape(alts), &mut row, &mut 0).expect_err("VCF");
                 assert_eq!(err, format!("'0/2' {UNLISTED}"));
-                let err = series_calls(&series, 1, shape(alts), &mut row).expect_err("BCF");
+                let err = series_calls(&series, 1, shape(alts), &mut row, &mut 0).expect_err("BCF");
                 assert_eq!(err, format!("the GT of person {} {UNLISTED}", person + 1));
             }
             let mut rows = [[0; PEOPLE.div_ceil(4)]; 2];
-            assert_eq!(gt_calls(text.as_bytes(), 0, 2, shape(2), &mut rows[0]), Ok(PEOPLE));
-            series_calls(&series, 2, shape(2), &mut rows[1]).expect("BCF");
+            assert_eq!(gt_calls(text.as_bytes(), 0, 2, shape(2), &mut rows[0], &mut 0), Ok(PEOPLE));
+            series_calls(&series, 2, shape(2), &mut rows[1], &mut 0).expect("BCF");
             let mut expected = [0; PEOPLE.div_ceil(4)];
             set_code(&mut expected, person, COPIES[1]);
             assert_eq!(rows, [expected; 2], "{person}");
         }
+    }
+
+    /// A call of three alleles is left missing and counted, unless one of them is missing anyway.
+    #[test]
+    fn a_call_of_too_many_alleles_is_counted() {
+        let shape = Shape { alts: 1, people: 5, haploid: false };
+        let expected = [BEYOND & 3 | COPIES[1] << 2 | MISSING << 4 | COPIES[2] << 6, MISSING];
+        for (gt, columns) in [(0, "0/1/1\t0/1\t./1/1\t1\t0|0|0"), (1, "7:0/1/1\t7:0/1\t7:./1/1\t7:1\t7:0|0|0")] {
+            let (mut row, mut beyond) = ([0; 2], 0);
+            assert_eq!(gt_calls(columns.as_bytes(), gt, 1, shape, &mut row, &mut beyond), Ok(5));
+            assert_eq!((row, beyond), (expected, 2), "{columns}");
+        }
+        // Twice the allele's number and two, and 0x81 where the person has no more alleles.
+        let values = [2, 4, 4, 2, 4, 0x81, 0, 4, 4, 4, 0x81, 0x81, 2, 3, 3];
+        let series = GenotypeSeries::of(Series { kind: 1, len: 3, values: &values }, 5).expect("a GT series");
+        let (mut row, mut beyond) = ([0; 2], 0);
+        series_calls(&series, 1, shape, &mut row, &mut beyond).expect("BCF");
+        assert_eq!((row, beyond), (expected, 2));
     }
 
     /// A damaged or disordered file is refused, with the site where it is.
