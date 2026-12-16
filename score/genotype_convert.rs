@@ -405,7 +405,7 @@ fn cache_params_fingerprint(
         None => String::new(),
     };
     format!(
-        "v7\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
+        "v8\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
         named(panel),
         named(reference)
     )
@@ -418,12 +418,17 @@ fn file_identity(path: &Path) -> Option<(u64, u128)> {
     Some((metadata.len(), modified.as_nanos()))
 }
 
-/// Runs the converter. An input whose build it cannot tell stops, naming the option that states it.
+/// Runs the converter. An input whose build it cannot tell, or that cannot be lifted with a panel, stops,
+/// naming the options that help.
 fn run_converter(config: ConversionConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
     match convert_dtc_file(config) {
         Ok(_) => Ok(()),
         Err(error) if error.is::<UnclearBuild>() => Err(format!(
             "{error} Use --build GRCh37 or --build GRCh38. The positions then stay as they are, so score files and models have to be on that build too."
+        )
+        .into()),
+        Err(error) if error.to_string().contains("does not name its homozygous reference sites") => Err(format!(
+            "{error} For a file on GRCh37, add --build GRCh37, with a --panel and score files on GRCh37 too."
         )
         .into()),
         Err(error) => Err(error.into()),
