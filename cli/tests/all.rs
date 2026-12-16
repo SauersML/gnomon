@@ -312,6 +312,48 @@ fn all_writes_what_the_three_subcommands_write_on_a_multi_sample_vcf() -> TestRe
     Ok(())
 }
 
+/// Each phase says how many of its sites failed a filter. On request it leaves their calls missing, and
+/// writes what it writes for a file without those calls.
+#[test]
+fn all_leaves_failed_calls_missing_in_every_phase() -> TestResult {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("inputs");
+    stage_vcf(&dir, 12)?;
+    let (mut failed, mut gaps) = (String::new(), String::new());
+    for (index, line) in fs::read_to_string(dir.join("cohort.vcf"))?.lines().enumerate() {
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        let fails = !line.starts_with('#') && index % 5 == 0;
+        if fails {
+            fields[6] = "q10";
+        }
+        failed.push_str(&(fields.join("\t") + "\n"));
+        if fails {
+            fields[6] = "PASS";
+            fields[9..].fill("./.");
+        }
+        gaps.push_str(&(fields.join("\t") + "\n"));
+    }
+    fs::write(dir.join("failed.vcf"), failed)?;
+    fs::write(dir.join("gaps.vcf"), gaps)?;
+    for (genotypes, out, options, told) in [
+        ("failed.vcf", "missing", &["--set-failed-calls-missing"][..], 3),
+        ("failed.vcf", "used", &[], 3),
+        ("gaps.vcf", "gaps", &[], 0),
+    ] {
+        let arguments = ["all", "w.tsv", genotypes, "--model", "cohort.hwe.json", "--out", out];
+        let output = gnomon(&dir, &[&arguments[..], options].concat(), None);
+        assert_success(&output);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(said.matches(" failed a filter (q10 ").count(), told, "{out}: {said}");
+    }
+    for suffix in ["sscore", "projection_scores.bin", "projection_scores.quality.tsv", "sex.tsv"] {
+        let [missing, used, gaps] = ["missing", "used", "gaps"].map(|out| fs::read(dir.join(format!("{out}.{suffix}"))).expect(out));
+        assert!(missing == gaps, "{suffix} differs from that of a file without the failed calls");
+        assert!(missing != used, "{suffix} is the same with the failed calls and without");
+    }
+    Ok(())
+}
+
 /// A VCF of the sites where a person differs from the reference is refused by the
 /// projection phase, until `--absent-is-reference` says what the rest are.
 #[test]
@@ -566,6 +608,8 @@ fn an_option_that_does_nothing_for_the_input_stops_the_run() -> TestResult {
         (&["all", "w.tsv", "cohort"][..], &["--panel", "panel.vcf"][..]),
         (&["all", "w.tsv", "cohort"], &["--reference", "genome.fa"]),
         (&["all", "w.tsv", "cohort"], &["--set-failed-calls-missing"]),
+        (&["project", "cohort"], &["--set-failed-calls-missing"]),
+        (&["sex", "cohort"], &["--set-failed-calls-missing"]),
         (&["all", "w.tsv", "person.vcf"], &["--inferred-sex", "male"]),
         (&["project", "cohort"], &["--reference", "genome.fa"]),
         (&["sex", "person.vcf"], &["--reference", "genome.fa"]),

@@ -39,7 +39,7 @@ gnomon.score(
 )
 
 # A genome from a sequencing laboratory: leave the calls missing whose FILTER is
-# neither PASS nor missing. Without this they count.
+# neither PASS nor missing. Without this they count. project and sex take it too.
 gnomon.score("PGS004536", "/data/genome.vcf.gz", set_failed_calls_missing=True)
 
 # Project genotypes onto a built-in HWE-PCA model.

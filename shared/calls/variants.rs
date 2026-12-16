@@ -1518,8 +1518,8 @@ impl VariantCalls {
     }
 
     /// The same rows, with every call missing in those of records that failed a filter.
-    pub fn failed_calls_missing(self) -> Self {
-        Self { failed_missing: true, ..self }
+    pub fn failed_calls_missing(self, missing: bool) -> Self {
+        Self { failed_missing: missing, ..self }
     }
 
     /// The same rows, and those inside a gVCF's blocks with the bases of the genome in the FASTA file
@@ -2575,7 +2575,7 @@ mod tests {
                 assert_eq!(calls(&mut source), [&passed[..], &others].concat(), "{}", path.display());
                 assert_eq!(source.failed_filters(), Some(&failed));
                 let missing = others.map(|(position, _)| (position, none.to_vec()));
-                let mut source = open().failed_calls_missing();
+                let mut source = open().failed_calls_missing(true);
                 assert_eq!(calls(&mut source), [&passed[..], &missing].concat(), "{}", path.display());
                 assert_eq!(source.failed_filters(), Some(&failed));
             }
