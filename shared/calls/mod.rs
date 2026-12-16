@@ -155,15 +155,15 @@ pub enum Calls<'a> {
     /// 0 for none, 2 for one, 3 for two and 1 for a missing call. A row takes `stride` bytes, and
     /// the codes past its last person are 0.
     Hard { bytes: Cow<'a, [u8]>, stride: usize },
-    /// Copies of the second allele, exactly: each person's count of the row's unit, from 0 up, or
-    /// `i32::MIN` for a missing dosage. `largest` is the most that anyone in each row has.
-    Dosed { digits: Vec<i32>, units: Vec<Unit>, largest: Vec<i32> },
+    /// Copies of the second allele: each person's count of the row's unit, from 0 to two copies, or
+    /// `i32::MIN` for a missing dosage. Every source keeps to that bound.
+    Dosed { digits: Vec<i32>, units: Vec<Unit> },
 }
 
 /// The part of a copy that a row of dosages counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {
-    /// 10 to the power of minus this, as a VCF writes a dosage.
+    /// 10 to the power of minus this, as a VCF writes a dosage: at most 9, so that two copies fit.
     Decimal(u8),
     /// 2 to the power of minus this: a `.pgen` stores 16,384ths, `Binary(14)`.
     Binary(u8),
