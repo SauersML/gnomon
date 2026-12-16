@@ -923,7 +923,7 @@ struct ColumnScale {
 }
 
 /// The code of a person without a hard call in `DosageColumn::Calls`. No real
-/// code reaches it: a code holds at most fourteen copies of each allele.
+/// code reaches it: a code holds at most two copies of each allele.
 const MISSING_CALL: u8 = 0xff;
 
 /// Every kept person's dosage of one ALT allele, in output order.
@@ -948,8 +948,8 @@ struct Doses {
     digits: Vec<[i64; 2]>,
     /// Each dose's decimal places; u8::MAX, with zero digits, for a missing dose.
     places: Vec<[u8; 2]>,
-    /// The people without a dose because their record's ALT dosages pass the ploidy by more than
-    /// rounding, in order.
+    /// The people without a dose because their record's dosages pass their ploidy by more than
+    /// rounding, or their ploidy is more than two, in order.
     beyond_ploidy: Vec<usize>,
 }
 
@@ -1082,7 +1082,7 @@ impl DosageColumn {
         }
     }
 
-    /// The people without a dose because their record's ALT dosages pass the ploidy.
+    /// The people without a dose because they have too many copies, as [`Doses`] holds them.
     fn beyond_ploidy(&self) -> &[usize] {
         match self {
             Self::Calls(_) => &[],
@@ -2359,10 +2359,10 @@ fn site_column(
         .collect();
     let one = at_places(1, 0, places).ok_or_else(inexact)?;
     // Whether ALT `copies` leave a REF dose of `ploidy`, zero when they pass it by their rounding.
-    let leaves_reference = |copies: Vec<i64>, ploidy: i64| -> Result<bool, String> {
+    let leaves_reference = |copies: Vec<i64>, ploidy: i64| {
         let exact = |digits: i64| Dose { digits, places };
         let copies: Vec<Dose> = copies.into_iter().map(exact).collect();
-        Ok(reference_dosage(&copies, exact(ploidy)).map_err(|_| inexact())?.is_some())
+        reference_dosage(&copies, exact(ploidy)).is_some()
     };
     let dose = |person: usize| -> Result<Measure<(i64, Option<i64>)>, String> {
         if columns.iter().any(|column| column.beyond_ploidy().binary_search(&person).is_ok()) {
@@ -2426,7 +2426,7 @@ fn site_column(
             {
                 let whole = copies - copies % one;
                 let alternates = (first..end).map(|row| Ok(at(row)?[0].unwrap_or(0))).collect::<Result<Vec<i64>, String>>()?;
-                if leaves_reference(alternates, whole)? {
+                if leaves_reference(alternates, whole) {
                     sum = Some(whole);
                 }
             }
@@ -2442,7 +2442,7 @@ fn site_column(
         if reference < 0 {
             let rows_of_variants = by_variant.chunk_by(|a, b| a.0 == b.0);
             let alternates = rows_of_variants.map(copies_of).collect::<Result<Vec<i64>, String>>()?;
-            if !leaves_reference(alternates, ploidy)? {
+            if !leaves_reference(alternates, ploidy) {
                 return Ok(Measure::Disagreeing);
             }
         }
@@ -2635,7 +2635,7 @@ impl MeasurementConflicts {
             return;
         }
         eprintln!(
-            "> Warning: {} dose(s) at {} variant(s) are missing because the records measuring them disagree, or the ALTs' copies at their position pass the ploidy. Examples: {}",
+            "> Warning: {} dose(s) at {} variant(s) are missing because the records measuring them disagree, the dosages add up to more copies than the person has, or the call has more than two alleles: scores are defined for people with at most two copies. Examples: {}",
             self.doses,
             self.variants,
             self.examples.join(", ")
@@ -3406,11 +3406,24 @@ struct DecodedAltDosage {
 }
 
 impl DecodedAltDosage {
-    /// ALT dosages that pass the ploidy by more than rounding. No GP or GT stands in for them.
+    /// Dosages that pass the ploidy by more than rounding, or a ploidy of more than two. No GP or GT
+    /// stands in for them.
     const BEYOND_PLOIDY: Self = Self {
         alt_dosage: Dose::MISSING,
         ref_dosage: None,
     };
+
+    /// The dosage of a call with `ploidy` alleles: its `[alt, ref]` copies.
+    fn of_call([alt, reference]: [usize; 2], ploidy: usize) -> Option<Self> {
+        match ploidy {
+            0 => None,
+            1 | 2 => Some(Self {
+                alt_dosage: Dose::copies(alt as u8),
+                ref_dosage: Some(Dose::copies(reference as u8)),
+            }),
+            _ => Some(Self::BEYOND_PLOIDY),
+        }
+    }
 }
 
 /// Visits each kept person's dosage for ALT `alt_index` in a record's samples
@@ -3611,7 +3624,7 @@ fn vcf_gt_ds_dosages(
 /// Decodes the hard calls of a record whose only dosage FORMAT field is a
 /// leading GT into `codes`, one per kept person, as
 /// [`for_each_vcf_dosage_best`] decodes them. Gives `Ok(false)` for any other
-/// layout, or for a call holding more copies of an allele than a code holds.
+/// layout, or for a call of more than two alleles.
 fn vcf_gt_calls(
     samples: &str,
     alt_index: usize,
@@ -3671,13 +3684,7 @@ fn vcf_gt_calls(
                 Some(DecodedAltDosage {
                     alt_dosage,
                     ref_dosage: Some(ref_dosage),
-                }) if alt_dosage.places == 0
-                    && ref_dosage.places == 0
-                    && alt_dosage.digits <= 14
-                    && ref_dosage.digits <= 14 =>
-                {
-                    alt_dosage.digits as u8 | (ref_dosage.digits as u8) << 4
-                }
+                }) => alt_dosage.digits as u8 | (ref_dosage.digits as u8) << 4,
                 Some(_) => return Ok(false),
             }
         };
@@ -3750,7 +3757,7 @@ fn decode_bcf_column(
 }
 
 /// Decodes the hard calls of a BCF record whose only dosage FORMAT field is an
-/// Int8 GT of at most fourteen values into `codes`, one per kept person, as
+/// Int8 GT of at most two alleles a person into `codes`, one per kept person, as
 /// [`for_each_bcf_dosage_best`] decodes them. Gives `Ok(false)` for any other record.
 fn bcf_gt_calls(
     record: &noodles_bcf::Record,
@@ -3774,7 +3781,7 @@ fn bcf_gt_calls(
     let (Some(gt), None, None) = (fields.gt, fields.ds, fields.gp) else {
         return Ok(false);
     };
-    if gt.ty != BcfType::Int8 || gt.width > 14 {
+    if gt.ty != BcfType::Int8 {
         return Ok(false);
     }
     codes.reserve(kept_indices.len());
@@ -3811,6 +3818,9 @@ fn bcf_gt_calls(
             alt += u8::from(allele == alt_index);
             reference += u8::from(allele == 0);
             ploidy += 1;
+            if ploidy > 2 {
+                return Ok(false);
+            }
         }
         codes.push(if missing || ploidy == 0 {
             MISSING_CALL
@@ -4261,9 +4271,6 @@ impl<'r> BcfDosageFields<'r> {
             };
             if let Some(actual_len) = actual_len {
                 let parts = gp.sample_values(sample).map(|value| match value {
-                    BcfValue::Value(probability) if !probability.is_finite() => {
-                        Err("GP probabilities must be finite and between zero and one".into())
-                    }
                     BcfValue::Value(probability) => Dose::from_f32(probability).map(Some),
                     _ => Ok(None),
                 });
@@ -4276,25 +4283,16 @@ impl<'r> BcfDosageFields<'r> {
         let Some(gt) = self.gt else {
             return Ok(None);
         };
-        let mut dosage = 0u8;
-        let mut ref_dosage = 0u8;
-        let mut ploidy = 0u8;
+        let (mut copies, mut ploidy) = ([0; 2], 0);
         for allele in gt.genotype_alleles(sample) {
             let Some(allele) = allele else {
                 return Ok(None);
             };
-            if allele == alt_index {
-                dosage += 1;
-            }
-            if allele == 0 {
-                ref_dosage += 1;
-            }
-            ploidy = ploidy.checked_add(1).ok_or("genotype ploidy overflow")?;
+            copies[0] += usize::from(allele == alt_index);
+            copies[1] += usize::from(allele == 0);
+            ploidy += 1;
         }
-        Ok((ploidy > 0).then_some(DecodedAltDosage {
-            alt_dosage: Dose::copies(dosage),
-            ref_dosage: Some(Dose::copies(ref_dosage)),
-        }))
+        Ok(DecodedAltDosage::of_call(copies, ploidy))
     }
 }
 
@@ -4567,23 +4565,9 @@ fn parse_vcf_gp(
     if field.is_empty() || field == "." {
         return Ok(None);
     }
-    let parts = field
-        .split(',')
-        .map(|part| -> Result<Option<Dose>, Box<dyn Error + Send + Sync>> {
-            if part == "." {
-                return Ok(None);
-            }
-            let probability = part.parse::<f64>()?;
-            if !probability.is_finite() {
-                return Err("GP probabilities must be finite and between zero and one".into());
-            }
-            plain_decimal(part.as_bytes())
-                .map_or_else(|| Dose::from_f64(probability), Ok)
-                .map(Some)
-        });
     gp_from_values(
         field.split(',').count(),
-        parts,
+        field.split(',').map(parse_dose),
         alt_index,
         alt_count,
         ploidy,
@@ -4598,9 +4582,7 @@ fn parse_vcf_genotype(
         return Ok(None);
     }
 
-    let mut dosage = 0u8;
-    let mut ref_dosage = 0u8;
-    let mut ploidy = 0u8;
+    let (mut copies, mut ploidy) = ([0; 2], 0);
     let bytes = field.as_bytes();
     let mut idx = 0;
     while idx < bytes.len() {
@@ -4614,26 +4596,15 @@ fn parse_vcf_genotype(
                     idx += 1;
                 }
                 let allele = field[start..idx].parse::<usize>()?;
-                if allele == alt_index {
-                    dosage += 1;
-                }
-                if allele == 0 {
-                    ref_dosage += 1;
-                }
-                ploidy = ploidy.checked_add(1).ok_or("genotype ploidy overflow")?;
+                copies[0] += usize::from(allele == alt_index);
+                copies[1] += usize::from(allele == 0);
+                ploidy += 1;
             }
             other => return Err(format!("unexpected byte {other} in genotype field").into()),
         }
     }
 
-    if ploidy == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(DecodedAltDosage {
-            alt_dosage: Dose::copies(dosage),
-            ref_dosage: Some(Dose::copies(ref_dosage)),
-        }))
-    }
+    Ok(DecodedAltDosage::of_call(copies, ploidy))
 }
 
 /// Counts the allele slots in a `GT` field, including missing (`.`) slots.
@@ -5327,6 +5298,36 @@ mod tests {
                     assert!((sum - expected).abs() < 1e-12, "{records:?}, {path:?}: {:?}", result.sums());
                 }
                 assert_eq!(result.missing_counts, [0, 1, 0, 1, 1], "{records:?}, {path:?}");
+            }
+        }
+    }
+
+    /// A person whose dosage is more than two copies, or whose call has three alleles, is missing
+    /// for both alleles of the site; one past two copies by rounding has two.
+    #[test]
+    fn people_of_more_than_two_copies_are_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let header = "##fileformat=VCFv4.2\n##contig=<ID=1>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"ALT dosage\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\ts4\n";
+        let score_path = dir.path().join("score.gnomon.tsv");
+        for (alleles, samples, sums, missing) in [
+            ("G\tA", "GT\t0/1\t0/1/1\t1\t0/0/.", [1.0, 0.0, 1.0, 0.0], [0, 1, 0, 1]),
+            ("A\tG", "GT\t0/1\t0/1/1\t1\t0/0/.", [1.0, 0.0, 0.0, 0.0], [0, 1, 0, 1]),
+            ("G\tA", "GT:DS\t0/1:0.9\t0/1/1:0.9\t0/1:2.5\t0/1:2.000001", [0.9, 0.0, 0.0, 2.0], [0, 1, 1, 0]),
+            ("A\tG", "GT:DS\t0/1:0.9\t0/1/1:0.9\t0/1:2.5\t0/1:2.000001", [1.1, 0.0, 0.0, 0.0], [0, 1, 1, 0]),
+            ("G\tA", "DS\t1\t2.01\t50\t2.000001", [1.0, 0.0, 0.0, 2.0], [0, 1, 1, 0]),
+        ] {
+            std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\n1:100\t{alleles}\t1\n"))
+                .expect("write score");
+            for path in cohort_files(dir.path(), &format!("{header}1\t100\t.\tA\tG\t.\tPASS\t.\t{samples}\n")) {
+                let result = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
+                    .unwrap_or_else(|err| panic!("{samples:?}, {path:?}: {err}"));
+                for (sum, expected) in result.sums().iter().zip(sums) {
+                    assert!((sum - expected).abs() < 1e-12, "{samples:?}, {path:?}: {:?}", result.sums());
+                }
+                assert_eq!(result.missing_counts, missing, "{samples:?}, {path:?}");
             }
         }
     }

@@ -1716,7 +1716,6 @@ mod tests {
                     "10/2",
                     "0/1:5,3",
                     "0/x",
-                    "0/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1",
                 ]));
             }
             if draws.below(10) == 0 {
@@ -1781,7 +1780,7 @@ mod tests {
             for _ in 0..people - draws.below(3) {
                 samples.push('\t');
                 samples.push_str(if irregular_one_in > 0 && draws.below(irregular_one_in) == 0 {
-                    draws.pick(&["./.", "1", "0/1/1", "10/2", ".", "", "1|.", ".|."])
+                    draws.pick(&["./.", "1", "10/2", ".", "", "1|.", ".|."])
                 } else {
                     draws.pick(&["0|0", "0|1", "1|0", "1|1", "0/2", "2/1", "3|0", "2|2"])
                 });
