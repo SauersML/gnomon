@@ -19,7 +19,7 @@ use gnomon::score::download;
 use gnomon::score::genotype_convert;
 use gnomon::score::genotype_convert::{InputFormat, detect_input_format};
 use gnomon::score::io::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
-use gnomon::score::native_vcf::{self, NativeVcfScoreResult};
+use gnomon::score::native_vcf::{self, NativeOptions, NativeVcfScoreResult};
 use gnomon::score::pipeline::{self, MemoryBudget, PipelineContext};
 use gnomon::score::prepare;
 use gnomon::score::prepare::blocks::BlockPartition;
@@ -62,6 +62,11 @@ pub struct ScoreInputs {
     /// The sample's sex, when it is known; --panel otherwise infers it from the whole VCF
     #[arg(long, value_enum, value_name = "SEX")]
     pub inferred_sex: Option<Sex>,
+
+    /// Leave the calls of VCF and BCF records missing whose FILTER is neither PASS nor missing.
+    /// Without this they count, and the run says how many there were
+    #[arg(long)]
+    pub set_failed_calls_missing: bool,
 }
 
 #[derive(Args, Debug)]
@@ -188,6 +193,13 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     })?;
 
     let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
+    if args.inputs.set_failed_calls_missing && !variant_file {
+        return Err(format!(
+            "--set-failed-calls-missing needs a VCF or BCF: gnomon reads no FILTER from '{}'. For a .pgen, leave out the variants that failed first, with plink2 --var-filter.",
+            args.genotypes.display()
+        )
+        .into());
+    }
     let use_native_vcf = variant_file && args.inputs.panel.is_none();
     if variant_file && args.inputs.panel.is_some() {
         eprintln!(
@@ -249,14 +261,17 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         let prep_start = Instant::now();
         let native_score_files = normalize_score_files(&resolved_score_files, cache_dir.as_deref())?;
         let builds = native_vcf::Builds::read(args.build, &resolved_score_files)?;
-        let native_result = native_vcf::score_vcf_streaming_reporting(
+        let native_result = native_vcf::score_vcf_streaming_with(
             &args.genotypes,
             &native_score_files,
             args.inputs.keep.as_deref(),
             score_regions_ref,
-            args.inputs.reference.as_deref(),
-            args.unmatched_report.as_deref(),
-            &builds,
+            NativeOptions {
+                reference: args.inputs.reference.as_deref(),
+                unmatched_report: args.unmatched_report.as_deref(),
+                set_failed_calls_missing: args.inputs.set_failed_calls_missing,
+                builds: Some(&builds),
+            },
         )?;
         eprintln!(
             "> Native VCF scoring complete in {:.2?}. Found {} individuals to score and {} overlapping score variants across {} score(s).",
@@ -293,6 +308,7 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
             args.build,
             args.inputs.panel.as_deref(),
             args.inputs.inferred_sex,
+            args.inputs.set_failed_calls_missing,
             args.out.as_deref().and(cache_dir.as_deref()),
         )?)?,
     };

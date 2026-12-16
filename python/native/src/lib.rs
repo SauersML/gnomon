@@ -94,6 +94,7 @@ fn score(
             reference: reference.map(PathBuf::from),
             panel: panel.map(PathBuf::from),
             inferred_sex: inferred_sex.as_deref().map(parse_sex).transpose()?,
+            set_failed_calls_missing: false,
         },
         emit_components,
         blocks: None,
