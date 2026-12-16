@@ -672,6 +672,18 @@ mod tests {
         }
     }
 
+    /// Where the header calls GP phred-scaled, a person counts by their DS or GT, as if there were no GP.
+    #[test]
+    fn a_gp_that_the_header_calls_phred_scaled_is_not_counted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let records = "1\t100\t.\tA\tG\t.\t.\t.\tGT:GP\t0/1:35,0.0014,40\t0/0:0,30,60\t1/1:60,3,0\n\
+                       1\t200\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/1:0.75:35,0,40\t0/1:.:35,0,40\t./.:.:0,3,30\n";
+        let text = vcf(3, records).replace("Genotype probabilities", "Phred-scaled posterior probabilities for genotypes");
+        for path in both(dir.path(), "phred", &text) {
+            assert_copies(&read(&path, SelectionPlan::All), &[&[1.0, 0.0, 2.0], &[0.75, 1.0, f64::NAN]]);
+        }
+    }
+
     /// Imputation INFO (DR2, R2, INFO, the IMP flag) is a statistic of the batch a record was
     /// imputed in, so it must not change what a source gives for any plan, width or pass.
     #[test]

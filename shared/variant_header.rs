@@ -42,6 +42,11 @@ impl HeaderRead {
     }
 }
 
+/// Whether `header` calls the FORMAT field GP phred-scaled, as VCF 4.2 and older define it.
+pub fn has_phred_gp(header: &vcf::Header) -> bool {
+    header.formats().get("GP").is_some_and(|gp| gp.description().to_ascii_lowercase().contains("phred"))
+}
+
 /// Reads a VCF header from the start of `reader`'s stream.
 pub fn read_vcf_header<R: BufRead>(reader: &mut vcf::io::Reader<R>) -> io::Result<HeaderRead> {
     let mut text = String::new();

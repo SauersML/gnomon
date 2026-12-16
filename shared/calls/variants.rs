@@ -22,6 +22,7 @@ use crate::reader::records::{Layout, bcf_record_len, line_ends, parts, read_u32}
 use crate::reader::{VariantFile, check_same_samples};
 use crate::score::reference::Reference;
 use crate::score::site::{DATA_FIELDS, names_no_alternate};
+use crate::variant_header::has_phred_gp;
 use memchr::{memchr, memchr_iter, memmem, memrchr};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -74,7 +75,7 @@ pub struct VariantCalls {
     files: Vec<(PathBuf, Option<Marks>)>,
     /// Whether every row is hard calls, by the GT where a record has one.
     hard: bool,
-    /// Whether a file's header lists DS or GP.
+    /// Whether a file's header lists DS, or a GP that is not phred-scaled.
     dosages: bool,
     /// The build that the headers tell.
     build: Option<Build>,
@@ -278,12 +279,16 @@ impl LeftOut {
             0 => String::new(),
             people => format!(" of {people} person(s)"),
         };
-        let warning = format!("{} call(s){people} at {} site(s) {what}. Examples: {examples}", self.calls, self.sites);
-        let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
-        if !said.contains(&warning) {
-            eprintln!("> Warning: {warning}");
-            said.push(warning);
-        }
+        say_once(format!("{} call(s){people} at {} site(s) {what}. Examples: {examples}", self.calls, self.sites), said);
+    }
+}
+
+/// Prints `warning`, unless `said` tells that a pass has.
+fn say_once(warning: String, said: &Mutex<Vec<String>>) {
+    let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+    if !said.contains(&warning) {
+        eprintln!("> Warning: {warning}");
+        said.push(warning);
     }
 }
 
@@ -344,6 +349,8 @@ struct Run {
 /// What reads the records of one part, one after the other.
 struct PartReader<'p> {
     pass: &'p Pass<'p>,
+    /// Whether GP is not read, since the header calls it phred-scaled.
+    without_gp: bool,
     part: Part,
     /// The chromosome of the last record as the file spells it, and the positions wanted on it.
     label: String,
@@ -385,9 +392,10 @@ impl Shape {
 }
 
 impl<'p> PartReader<'p> {
-    fn read(layout: Layout<'_>, text: &[u8], pass: &'p Pass<'p>) -> Result<Part, String> {
+    fn read(layout: Layout<'_>, text: &[u8], pass: &'p Pass<'p>, without_gp: bool) -> Result<Part, String> {
         let mut reader = Self {
             pass,
+            without_gp,
             part: Part::default(),
             label: String::new(),
             positions: &[],
@@ -403,7 +411,8 @@ impl<'p> PartReader<'p> {
                 }
             }
             Layout::Bcf(header) => {
-                let keys = KEYS.map(|name| header.string_maps().strings().get_index_of(name));
+                let number = |name: &str| header.string_maps().strings().get_index_of(name);
+                let keys = KEYS.map(|name| number(name).filter(|_| !(without_gp && name == "GP")));
                 while start < text.len() {
                     let end = start + bcf_record_len(text, start);
                     reader.record(&text[start..end], start, header, keys)?;
@@ -621,7 +630,7 @@ impl<'p> PartReader<'p> {
         let (Some(_), Some(format)) = (info, field()) else {
             return Err(format!("{chrom}:{pos} has no FORMAT column"));
         };
-        let columns = VcfColumns { format, columns: rest.unwrap_or_default() };
+        let columns = VcfColumns { format, columns: rest.unwrap_or_default(), without_gp: self.without_gp };
         let failed_filters = filters::failed(text(filter.unwrap_or(b"."))?);
         let rows = self.add(position, first, alts.filter(|_| !one_allele));
         let missing = self
@@ -785,12 +794,15 @@ struct VcfColumns<'r> {
     format: &'r [u8],
     /// The column of each person.
     columns: &'r [u8],
+    /// As in [`PartReader`].
+    without_gp: bool,
 }
 
 impl VcfColumns<'_> {
-    /// The number of the field that `key` names.
+    /// The number of the field that `key` names, if that is read.
     fn field(&self, key: &str) -> Option<usize> {
-        self.format.split(|&byte| byte == b':').position(|name| name == key.as_bytes())
+        let place = self.format.split(|&byte| byte == b':').position(|name| name == key.as_bytes());
+        place.filter(|_| !(self.without_gp && key == "GP"))
     }
 }
 
@@ -800,7 +812,7 @@ impl Columns for VcfColumns<'_> {
     }
 
     fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
-        vcf_calls(self.format, self.columns, shape, codes)
+        vcf_calls(self, shape, codes)
     }
 
     fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<Odd, String> {
@@ -1054,26 +1066,30 @@ fn lose_call(row: &mut [u8], person: usize) {
     *codes = *codes & !(3 << place) | MISSING << place;
 }
 
-/// Fills in the codes of a VCF record's rows from its FORMAT and the `columns` of its samples. A
-/// call is read from the GT where the record has one. Elsewhere it is the one that PLINK 2 makes
-/// of the DS or, without that, of the GP. Gives what [`Columns::codes`] does.
-fn vcf_calls(format: &[u8], columns: &[u8], shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
-    let (people, stride) = (shape.people, shape.stride());
-    let key = |name: &[u8]| format.split(|&byte| byte == b':').position(|key| key == name);
+/// Why a record without a call is refused.
+const NO_FIELDS: &str =
+    "it has none of the FORMAT fields GT, DS and GP, or a GP alone that the header calls phred-scaled; add GT to the file";
+
+/// Fills in the codes of a VCF record's rows from the `record`'s columns. A call is read from the GT
+/// where the record has one. Elsewhere it is the one that PLINK 2 makes of the DS or, without that,
+/// of the GP. Gives what [`Columns::codes`] does.
+fn vcf_calls(record: &VcfColumns<'_>, shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
+    let (people, stride, columns) = (shape.people, shape.stride(), record.columns);
     let mut values = Vec::new();
     let mut beyond = 0;
-    let read = if format == b"." {
+    let read = if record.format == b"." {
         no_calls(shape, codes);
         return Ok(0);
-    } else if let Some(gt) = key(b"GT") {
+    } else if let Some(gt) = record.field("GT") {
         let mut read = 0;
         for (row, alt) in codes.chunks_exact_mut(stride).zip(1..) {
             read = gt_calls(columns, gt, alt, shape, row, &mut beyond)?;
         }
         read
-    } else if let Some((place, dosage)) = key(b"DS")
+    } else if let Some((place, dosage)) = record
+        .field("DS")
         .map(|place| (place, Dosage::Copies))
-        .or_else(|| key(b"GP").map(|place| (place, Dosage::Probabilities)))
+        .or_else(|| record.field("GP").map(|place| (place, Dosage::Probabilities)))
     {
         shape.check_dosages()?;
         for_each_column(columns, people, |person, column| {
@@ -1088,7 +1104,7 @@ fn vcf_calls(format: &[u8], columns: &[u8], shape: Shape, codes: &mut [u8]) -> R
             dosage.write(&values, shape, person, codes)
         })?
     } else {
-        return Err("it has none of the FORMAT fields GT, DS and GP".to_string());
+        return Err(NO_FIELDS.to_string());
     };
     if read != people {
         return Err(format!("it has the calls of {read} people, not of {people}"));
@@ -1309,7 +1325,7 @@ fn bcf_calls(found: &[Option<Series<'_>>; KEYS.len()], shape: Shape, codes: &mut
         }
         return Ok(0);
     }
-    Err("it has none of the FORMAT fields GT, DS and GP".to_string())
+    Err(NO_FIELDS.to_string())
 }
 
 /// Writes each person's call of ALT number `alt` from a GT series, as [`gt_calls`] does from columns.
@@ -1462,7 +1478,7 @@ impl VariantCalls {
             return Err(failed(first.path(), "it lists no people"));
         }
         let names: Vec<String> = samples.iter().map(|sample| sample.iid.clone()).collect();
-        let dosed = |file: &VariantFile| file.lists_format("DS") || file.lists_format("GP");
+        let dosed = |file: &VariantFile| file.lists_format("DS") || (file.lists_format("GP") && !has_phred_gp(file.header()));
         let build = |file: &VariantFile| file.build().map(|build| if build == 37 { Build::Grch37 } else { Build::Grch38 });
         let len = |file: &VariantFile| Some(file.end().block).filter(|len| *len < u64::MAX);
         let (mut dosages, mut told, mut total) = (dosed(&first), build(&first), len(&first));
@@ -1550,6 +1566,7 @@ impl VariantCalls {
         let tasks = rayon::current_num_threads().max(1) * 4;
         let mut order = Order::default();
         let mut before = 0u64;
+        let mut phred: Vec<String> = Vec::new();
         for (path, kept) in &mut self.files {
             let mut file = VariantFile::open(path).map_err(|err| PipelineError::Io(err.to_string()))?;
             check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
@@ -1559,13 +1576,15 @@ impl VariantCalls {
                 (None, _) => file.scan(),
             }
             let mut marks = pass.wanted.is_none().then(Marks::default);
+            let without_gp = has_phred_gp(file.header());
+            phred.extend(without_gp.then(|| path.display().to_string()));
             file.for_each_batch(|layout, text, place| {
                 let read = place(0).map_or(0, |place| place.block);
                 self.progress.read.store(before.saturating_add(read), Ordering::Relaxed);
                 let ranges = parts(layout, text, tasks);
                 let read: Vec<Result<Part, String>> = ranges
                     .par_iter()
-                    .map(|range| PartReader::read(layout, &text[range.clone()], pass))
+                    .map(|range| PartReader::read(layout, &text[range.clone()], pass, without_gp))
                     .collect();
                 for (range, part) in ranges.iter().zip(read) {
                     let part = part.map_err(|problem| failed(path, problem))?;
@@ -1585,6 +1604,11 @@ impl VariantCalls {
         self.progress.read.store(self.progress.total.unwrap_or(0), Ordering::Relaxed);
         self.highest = order.last.into_iter().collect();
         self.highest.sort_unstable();
+        // Calls alone come from the GT in any case.
+        if let ([first, others @ ..], Reads::Calls, false) = (&phred[..], pass.reads, pass.hard) {
+            let others = if others.is_empty() { String::new() } else { format!(", as do those of {} more file(s)", others.len()) };
+            say_once(format!("the header of '{first}' calls GP phred-scaled{others}: GP is not read there, and a person without a DS counts by their GT, or as missing where that is ./."), &self.said);
+        }
         Ok(())
     }
 
@@ -2312,6 +2336,45 @@ mod tests {
         later.add_of(&[], || unreachable!("a site where nobody is left out"));
         left_out.merge(later);
         assert_eq!((left_out.calls, left_out.sites, left_out.of_people()), (4, 2, 3));
+    }
+
+    /// Where the header calls GP phred-scaled, as callers of single genomes write it, a person counts by
+    /// their DS or GT as if there were no GP, which leaves a 0/0 without reads missing.
+    #[test]
+    fn a_gp_that_the_header_calls_phred_scaled_is_not_read() {
+        let fields = "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n#CHROM";
+        let header = header(&["1"], 4)
+            .replace("#CHROM", fields)
+            .replace("Description=\"GP\"", "Description=\"Phred-scaled posterior probabilities for genotypes\"");
+        let (none, one, two) = (None, Some(1_000_000_000), Some(2_000_000_000));
+        let records = "1\t100\t.\tA\tG\t.\t.\t.\tGT:GP:DP\t0/1:35,0.0014,40:9\t0/0:0,0,0:9\t0/0:0,3,30:0\t1/1:60,3,0:2\n\
+                       1\t200\t.\tA\tG\t.\t.\t.\tGT:GP\t0/1:0.5,0.9,1\t0/0:0,0,0\t./.:0,3,30\t1/1:.\n";
+        let with_ds = "1\t300\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/1:0.5:35,0,40\t0/1:.:35,0,40\t./.:.:0,3,30\t0/0:0:0,30,40\n";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let without_ds: String = header.lines().filter(|line| !line.contains("ID=DS")).map(|line| format!("{line}\n")).collect();
+        for (header, text, unit, expected) in [
+            (&without_ds, records, 0, vec![vec![one, Some(0), none, two], vec![one, Some(0), none, two]]),
+            (&header, with_ds, 9, vec![vec![Some(500_000_000), one, none, Some(0)]]),
+        ] {
+            let (vcf, bcf) = write_vcf_and_bcf(dir.path(), "phred", &(header.clone() + text));
+            for path in [vcf, bcf] {
+                let mut source = VariantCalls::open(&path).expect("open");
+                assert_eq!(source.unit(), Unit::Decimal(unit), "{}", path.display());
+                let given: Vec<_> = counted(&mut source, None, 1 << 20).expect("read").into_iter().map(|row| row.3).collect();
+                assert_eq!(given, expected, "{}", path.display());
+            }
+        }
+        // Without a GT nothing tells the calls.
+        let alone = "1\t400\t.\tA\tG\t.\t.\t.\tGP\t0,1,1\t1,0,1\t0,1,1\t1,1,0\n";
+        let (vcf, bcf) = write_vcf_and_bcf(dir.path(), "alone", &(header + alone));
+        for path in [vcf, bcf] {
+            for hard in [false, true] {
+                let source = VariantCalls::open(&path).expect("open");
+                let mut source = if hard { source.hard_calls() } else { source };
+                let err = counted(&mut source, None, 100).expect_err("a GP alone").to_string();
+                assert!(err.contains("1:400") && err.contains(NO_FIELDS), "{err}");
+            }
+        }
     }
 
     /// A VCF and a BCF of the same records give the same dosages, or both refuse them, whatever GT, DS
