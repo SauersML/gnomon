@@ -705,12 +705,10 @@ fn collect_inference(
 
     let mut block_source =
         dataset.block_source_with_plan(SelectionPlan::ByIndices(selection.indices.clone()))?;
-    // A haploid call is hemizygous, never heterozygous. Read it as the homozygous
-    // call a PLINK import makes of it, so a call of 1 below means two alleles.
-    // Where a record has calls, read them, not the dosage beside them, as
-    // plink2's VCF import does.
+    // A haploid call is hemizygous, never heterozygous, and reads as homozygous, so a
+    // call of 1 below means two alleles. Where a record has calls, read them, not the
+    // dosage beside them, as plink2's VCF import does.
     if let DatasetBlockSource::Variants(source) = &mut block_source {
-        source.count_haploid_calls_as_homozygous();
         source.read_calls_over_dosages();
     }
     let total_variants = selection.keys.len();

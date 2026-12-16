@@ -4137,9 +4137,6 @@ pub struct VcfLikeVariantBlockSource {
     current_alt_count: usize,
     current_alt_alleles: Vec<String>,
     prefer_ds: bool,
-    /// Whether a one-allele call decodes on the diploid scale, as the homozygous
-    /// call PLINK imports it as. Off by default, so dosages stay allele counts.
-    haploid_calls_as_homozygous: bool,
     /// Whether a record carrying GT decodes its calls, leaving DS and GP to the
     /// records without GT. Off by default, so a dosage wins wherever it exists.
     calls_over_dosages: bool,
@@ -4811,7 +4808,6 @@ impl VcfLikeVariantBlockSource {
             current_alt_count: 0,
             current_alt_alleles: Vec::new(),
             prefer_ds: false,
-            haploid_calls_as_homozygous: false,
             calls_over_dosages: false,
             reference_records,
             sample_names,
@@ -5163,14 +5159,6 @@ impl VariantBlockSource for VcfLikeVariantBlockSource {
 }
 
 impl VcfLikeVariantBlockSource {
-    /// Decodes a one-allele call on the diploid scale: a haploid ALT call is 2.0,
-    /// a haploid REF call 0.0, and a haploid DS or GP dosage is doubled. This is
-    /// how plink2 imports haploid calls, as homozygous ones, so a heterozygous
-    /// dosage of exactly 1.0 can only come from a call with two alleles.
-    pub fn count_haploid_calls_as_homozygous(&mut self) {
-        self.haploid_calls_as_homozygous = true;
-    }
-
     /// Decodes GT wherever a record carries it, and DS or GP only in records
     /// without GT, refusing those on X, Y and MT. A sex check counts
     /// heterozygous calls, and an imputed heterozygote's dosage is rarely exactly
@@ -5225,7 +5213,6 @@ impl VcfLikeVariantBlockSource {
                 self.current_alt_count,
                 self.n_samples,
                 self.prefer_ds,
-                self.haploid_calls_as_homozygous,
                 calls_over_dosages,
                 dest,
             )?,
@@ -5241,7 +5228,6 @@ impl VcfLikeVariantBlockSource {
                     self.current_alt_count,
                     self.n_samples,
                     self.prefer_ds,
-                    self.haploid_calls_as_homozygous,
                     calls_over_dosages,
                     dest,
                 )?
@@ -6133,14 +6119,15 @@ fn expected_dosage_from_gp_values(
 }
 
 /// Decodes one ALT's dosages into `dest`, returning false when the record has
-/// dosages but no GT.
+/// dosages but no GT. They are on the diploid scale: a call of one allele, and the
+/// dosage beside it, count twice, as the homozygous call that a `.bed` holds and
+/// plink2 imports. So a heterozygous 1.0 can only come from a call of two alleles.
 fn decode_vcf_record(
     record: &VcfRecord,
     alt_index: usize,
     alt_count: usize,
     n_samples: usize,
     prefer_ds: bool,
-    haploid_calls_as_homozygous: bool,
     calls_over_dosages: bool,
     dest: &mut [f64],
 ) -> Result<bool, VariantIoError> {
@@ -6203,7 +6190,7 @@ fn decode_vcf_record(
         }
 
         let ploidy = vcf_genotype_ploidy(gt_field);
-        let scale = if haploid_calls_as_homozygous && ploidy == 1 {
+        let scale = if ploidy == 1 {
             2.0
         } else {
             1.0
@@ -6242,7 +6229,6 @@ fn decode_bcf_record(
     alt_count: usize,
     n_samples: usize,
     prefer_ds: bool,
-    haploid_calls_as_homozygous: bool,
     calls_over_dosages: bool,
     dest: &mut [f64],
 ) -> Result<bool, VariantIoError> {
@@ -6308,7 +6294,7 @@ fn decode_bcf_record(
             dest,
         )?;
     }
-    if haploid_calls_as_homozygous && let Some(series) = &gt_series {
+    if let Some(series) = &gt_series {
         for (sample_idx, value) in dest[..n_samples].iter_mut().enumerate() {
             if !value.is_nan() && bcf_genotype_ploidy(Some(series), sample_idx)? == 1 {
                 *value *= 2.0;
@@ -8263,7 +8249,7 @@ mod tests {
                 let mut source = dataset.block_source_with_plan(plan).unwrap();
                 let mut storage = vec![0.0; 6];
                 assert_eq!(source.next_block_into(3, &mut storage).unwrap(), 3);
-                for (observed, expected) in storage.into_iter().zip([0.0, 0.0, 0.1, 0.2, 0.0, 0.25])
+                for (observed, expected) in storage.into_iter().zip([0.0, 0.0, 0.1, 0.4, 0.0, 0.25])
                 {
                     assert!(
                         (observed - expected).abs() < 1e-6,
@@ -8401,11 +8387,10 @@ mod tests {
         assert_eq!(&storage[2..4], &[0.25, 1.75]);
     }
 
-    /// Haploid calls are allele counts by default. Counted as homozygous, a
-    /// haploid ALT call or dosage lands on the diploid scale, where a
-    /// heterozygous 1.0 can only come from two alleles.
+    /// A haploid call or dosage counts twice, as in a `.bed`, so that a man's X reads
+    /// alike in both and a heterozygous 1.0 can only come from two alleles.
     #[test]
-    fn haploid_calls_decode_as_homozygous_only_when_asked() {
+    fn haploid_calls_decode_as_homozygous() {
         use crate::map::fit::VariantBlockSource;
 
         let dir = tempdir().unwrap();
@@ -8424,28 +8409,19 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
         }
 
         let dataset = VcfLikeDataset::open(&vcf_path).unwrap();
-        for (homozygous, expected) in [
-            (
-                false,
-                [1.0, 0.0, 1.0, 2.0, f64::NAN, 1.0, 0.25, 1.0, 2.0, f64::NAN],
-            ),
-            (
-                true,
-                [2.0, 0.0, 1.0, 2.0, f64::NAN, 2.0, 0.5, 1.0, 2.0, f64::NAN],
-            ),
-        ] {
-            let mut source = dataset.block_source().unwrap();
-            if homozygous {
-                source.count_haploid_calls_as_homozygous();
-            }
-            let mut storage = vec![0.0; 10];
-            assert_eq!(source.next_block_into(2, &mut storage).unwrap(), 2);
-            for (index, (&actual, &expected)) in storage.iter().zip(&expected).enumerate() {
-                assert!(
-                    actual == expected || (actual.is_nan() && expected.is_nan()),
-                    "homozygous={homozygous} value {index}: {actual} != {expected}"
-                );
-            }
+        let mut source = dataset.block_source().unwrap();
+        let mut storage = vec![0.0; 10];
+        assert_eq!(source.next_block_into(2, &mut storage).unwrap(), 2);
+        let expected = [
+            [2.0, 0.0, 1.0, 2.0, f64::NAN],
+            [2.0, 0.5, 1.0, 2.0, f64::NAN],
+        ];
+        for (index, (&actual, &expected)) in storage.iter().zip(expected.as_flattened()).enumerate()
+        {
+            assert!(
+                actual == expected || (actual.is_nan() && expected.is_nan()),
+                "value {index}: {actual} != {expected}"
+            );
         }
     }
 
