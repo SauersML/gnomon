@@ -437,8 +437,8 @@ fn file_identity(path: &Path) -> Option<(u64, u128)> {
     Some((metadata.len(), modified.as_nanos()))
 }
 
-/// Runs the converter. An input whose build it cannot tell, or that cannot be lifted with a panel, stops,
-/// naming the options that help.
+/// Runs the converter. An input whose build it cannot tell, or that it cannot lift, stops, naming the
+/// options that help.
 fn run_converter(config: ConversionConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
     match convert_dtc_file(config) {
         Ok(_) => Ok(()),
@@ -446,6 +446,16 @@ fn run_converter(config: ConversionConfig) -> Result<(), Box<dyn Error + Send + 
             "{error} Use --build GRCh37 or --build GRCh38. The positions then stay as they are, so score files and models have to be on that build too."
         )
         .into()),
+        Err(error) if error.to_string().starts_with("cannot lift the input from") => {
+            // Past the semicolon it names an option of its own.
+            let message = error.to_string();
+            let problem = message.split(';').next().unwrap_or_default();
+            Err(format!(
+                "The converter {problem}: {}. Run again with a network connection, or add --build with the build that the file is on. The positions then stay as they are, so score files and models have to be on that build too.",
+                error.root_cause()
+            )
+            .into())
+        }
         Err(error) if error.to_string().contains("does not name its homozygous reference sites") => Err(format!(
             "{error} For a file on GRCh37, add --build GRCh37, with a --panel and score files on GRCh37 too."
         )
@@ -500,16 +510,13 @@ fn is_generation_valid(generation: &Path, fingerprint: &str) -> bool {
             .is_ok_and(|found| found == fingerprint)
 }
 
-/// The report the converter wrote beside its files.
-fn conversion_report(conversion: &Path) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
-    let path = conversion.join("genotypes_report.json");
-    fs::read(&path)
-        .map_err(|err| err.to_string())
-        .and_then(|report| serde_json::from_slice(&report).map_err(|err| err.to_string()))
-        .map_err(|reason| format!("The conversion report '{}' cannot be read: {reason}", path.display()).into())
+/// The report the converter writes beside its files.
+#[derive(serde::Deserialize)]
+struct ConversionReport {
+    statistics: ConvertedRecords,
 }
 
-/// What the converter's report counts of a file's records.
+/// What it counts of a file's records.
 #[derive(serde::Deserialize)]
 struct ConvertedRecords {
     /// Those that could be read.
@@ -523,8 +530,11 @@ struct ConvertedRecords {
 /// Says what a conversion left out, from its report: the records that it could not read, the calls
 /// that the file has no data for and, of a VCF or BCF, how many records failed a filter.
 fn report_losses(conversion: &Path, missing: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut report = conversion_report(conversion)?;
-    let records: ConvertedRecords = serde_json::from_value(report["statistics"].take())?;
+    let path = conversion.join("genotypes_report.json");
+    let ConversionReport { statistics: records } = fs::read(&path)
+        .map_err(|err| err.to_string())
+        .and_then(|report| serde_json::from_slice(&report).map_err(|err| err.to_string()))
+        .map_err(|reason| format!("The conversion report '{}' cannot be read: {reason}", path.display()))?;
     if records.parse_errors > 0 {
         let all = records.total_records + records.parse_errors;
         eprintln!("> Warning: {} of {all} record(s) of the input could not be read and are left out.", records.parse_errors);
@@ -537,23 +547,6 @@ fn report_losses(conversion: &Path, missing: bool) -> Result<(), Box<dyn Error +
     }
     records.failed.report("converted", missing);
     Ok(())
-}
-
-/// Refuses a conversion to another genome build than its input's that moved no position. The
-/// converter only logs that it could not load the chain file that maps one build to the other, and
-/// writes the input's own positions. Its report names the build it found, and `standardize` is true
-/// there exactly when it had the chain file, because no caller here asks for it.
-fn require_lifted(conversion: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let report = conversion_report(conversion)?;
-    let text = |field: &str| report.pointer(field).and_then(serde_json::Value::as_str);
-    let target = text("/reference/assembly").ok_or("The conversion report names no assembly.")?;
-    match text("/build_detection/detected_build") {
-        Some(found) if found != target && report["standardize"] != true => Err(format!(
-            "The input is on {found}, and its positions could not be moved to {target}, because the UCSC chain file that maps one to the other could not be loaded. Its scores would be read at the wrong positions. Run again with a network connection, or keep the input's positions with --build {found} and use score files on that build."
-        )
-        .into()),
-        _ => Ok(()),
-    }
 }
 
 /// Converts into a private staging directory inside the cache directory, fsyncs every
@@ -585,7 +578,6 @@ where
     let staging = create_staging_dir(cache_dir, generation)?;
     let staged = (|| -> Result<(), Box<dyn Error + Send + Sync>> {
         convert(&staging)?;
-        require_lifted(&staging)?;
         fs::write(staging.join(CACHE_PARAMS_FILE), fingerprint)?;
         // The converter does not fsync. Make every file durable before the rename can
         // publish it, so a crash cannot leave a generation of truncated files.
@@ -1280,37 +1272,11 @@ mod tests {
         assert_eq!(cache, Path::new("/data/23andme_raw.gnomon_cache"));
     }
 
-    /// A conversion to GRCh38 of an input on build `found`, with the report the converter writes.
-    fn fake_conversion_of(found: &str, lifted: bool, staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
+    fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
         for name in ["genotypes.bed", "genotypes.bim", "genotypes.fam"] {
             fs::write(staging.join(name), name)?;
         }
-        let report = serde_json::json!({
-            "reference": {"assembly": "GRCh38"},
-            "standardize": lifted,
-            "build_detection": {"detected_build": found, "hg19_match_rate": null},
-        });
-        Ok(fs::write(staging.join("genotypes_report.json"), report.to_string())?)
-    }
-
-    fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-        fake_conversion_of("GRCh38", false, staging)
-    }
-
-    #[test]
-    fn a_conversion_that_should_have_lifted_and_did_not_is_not_published() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let cache_dir = dir.path().join("sample.gnomon_cache");
-        let generation = cache_dir.join("g-0");
-        let error = publish_generation(&generation, "v1\n", |staging| fake_conversion_of("GRCh37", false, staging))
-            .expect_err("GRCh37 positions are not GRCh38 ones")
-            .to_string();
-        assert!(error.contains("is on GRCh37") && error.contains("--build GRCh37"), "{error}");
-        assert!(entry_names(&cache_dir).is_empty());
-
-        publish_generation(&generation, "v1\n", |staging| fake_conversion_of("GRCh37", true, staging)).expect("publish");
-        assert!(is_generation_valid(&generation, "v1\n"));
-        assert_eq!(entry_names(&cache_dir), ["g-0"]);
+        Ok(())
     }
 
     fn entry_names(dir: &Path) -> Vec<String> {

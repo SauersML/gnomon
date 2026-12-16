@@ -589,7 +589,8 @@ fn bases(mut state: u64, len: usize) -> String {
 /// A man's consumer file, which writes what he carries and never an allele he lacks, scores and
 /// stands on a model's components as his PLINK and VCF files do: on the score's build, lifted to it,
 /// with calls placed on a panel, and written on the opposite strand. Each run says how many of its
-/// lines cannot be read. A file too short to show its build is refused.
+/// lines cannot be read. A file too short to show its build is refused, and so is one on another
+/// build than the score when the chain file that leads there cannot be read.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
@@ -666,7 +667,8 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             format!("chain 1000 chr{name} {from} + 0 {from} chr{name} {to} + {SHIFT} {to} {id}\n{from}\n\n")
         })
         .collect();
-    fs::write(chains.join("hg19ToHg38.over.chain"), chain).unwrap();
+    let chain_file = chains.join("hg19ToHg38.over.chain");
+    fs::write(&chain_file, chain).unwrap();
     let panel = dir.path().join("sites.vcf");
     let sites: String = rows[..2]
         .iter()
@@ -686,7 +688,12 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
         ("opposite", &filler[..], 0, true, None),
         ("opposite_lifted", &filler[..], SHIFT, true, None),
         ("too_short", &filler[..0], 0, false, None),
+        ("without_a_chain", &filler[..], SHIFT, false, None),
     ] {
+        if name == "without_a_chain" {
+            fs::remove_file(&chain_file).unwrap();
+            fs::create_dir(&chain_file).unwrap();
+        }
         let mut calls = String::from("# rsid\tchromosome\tposition\tgenotype\n");
         for (index, row) in filler.iter().chain(&rows).enumerate() {
             let (reference, alternate) = (row.reference, row.alternates[0]);
@@ -730,9 +737,15 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             command.arg("--panel").arg(panel);
         }
         let output = command.output().unwrap();
-        if filler.is_empty() {
+        let advice = match name {
+            "too_short" => Some("--build GRCh37 or --build GRCh38"),
+            "without_a_chain" => Some("or add --build with the build that the file is on"),
+            _ => None,
+        };
+        if let Some(advice) = advice {
             let error = String::from_utf8_lossy(&output.stderr);
-            assert!(!output.status.success() && error.contains("--build GRCh37 or --build GRCh38"), "{error}");
+            assert!(!output.status.success() && error.contains(advice), "{error}");
+            assert!(!error.contains("--input-build"), "{error}");
             assert!(!with_suffix(&out, "sscore").exists());
             continue;
         }
