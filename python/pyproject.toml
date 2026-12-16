@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "gnomon-pgs"
 version = "0.2.0"
-description = "Python bindings for SauersML/gnomon (high-performance polygenic score engine)."
+description = "Python bindings for SauersML/gnomon, an engine for polygenic scores."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
 # The license file is the repo-root LICENSE, which maturin already includes via
