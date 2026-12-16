@@ -2209,6 +2209,11 @@ impl PgenHeader {
             src.read_at(11, &mut b)?;
             b[0]
         };
+        if fmt & 0x08 != 0 {
+            return Err(ioerr(
+                "It joins record types and lengths in one field, which gnomon does not read; re-encode it with `plink2 --pgen ... --make-pgen`",
+            ));
+        }
         let type_bits = if (fmt & 0x0f) <= 3 { 4 } else { 8 };
         let len_bytes = match fmt & 0x07 {
             0 | 4 => 1,
@@ -2461,6 +2466,9 @@ fn difflist_ids(
     if l == 0 {
         return Ok(vec![]);
     }
+    if l > n_samples {
+        return Err(ioerr("Difflist names more people than the file holds"));
+    }
     let g = l.div_ceil(64);
     let sid_bytes = sample_id_bytes(n_samples);
 
@@ -2545,6 +2553,9 @@ fn difflist_ids(
     if ids.len() != l {
         return Err(ioerr("Difflist decode count mismatch"));
     }
+    if ids.iter().any(|&id| id as usize >= n_samples) {
+        return Err(ioerr("Difflist names a person past the last"));
+    }
     Ok(ids)
 }
 
@@ -2556,6 +2567,9 @@ fn difflist_pairs(
     let l = read_base128_varint(buf, cursor)? as usize;
     if l == 0 {
         return Ok(vec![]);
+    }
+    if l > n_samples {
+        return Err(ioerr("Difflist names more people than the file holds"));
     }
     let g = l.div_ceil(64);
     let sid_bytes = sample_id_bytes(n_samples);
@@ -2663,6 +2677,9 @@ fn difflist_pairs(
     *cursor = delta_cur;
     if ids.len() != l || vals.len() != l {
         return Err(ioerr("Difflist decode count mismatch"));
+    }
+    if ids.iter().any(|&id| id as usize >= n_samples) {
+        return Err(ioerr("Difflist names a person past the last"));
     }
     Ok(ids.into_iter().zip(vals.into_iter()).collect())
 }
@@ -3486,6 +3503,8 @@ fn decode_main_track_packed(
             cats.fill(repeated_category(category));
             patch_packed_categories(buf, cursor, n, cats)?;
         }
+        // Everyone is called and carries the REF twice: the track is empty.
+        5 => cats.fill(repeated_category(0)),
         _ => {
             return Err(PipelineError::Io(format!(
                 "Unsupported main-track type {main_kind}"
@@ -3713,6 +3732,7 @@ fn decode_main_track_into(
                 }
             }
         }
+        5 => cats.fill(0),
         _ => {
             return Err(PipelineError::Io(format!(
                 "Unsupported main-track type {main_kind}"
@@ -5215,6 +5235,59 @@ mod tests {
                 .unwrap();
             assert_eq!(calls, expected, "ALT{alt}");
         }
+    }
+
+    /// Records of nine people: all REF without a byte of track, one written against it in which
+    /// person 4 carries a copy, and lists that name a person or a number of people past the last.
+    #[test]
+    fn an_empty_track_is_all_reference_and_lists_stay_within_the_people() {
+        let n = 9usize;
+        let records = [
+            (5u8, vec![]),
+            (2, vec![1u8, 4, 1]),
+            (4, vec![1, 9, 1]),
+            (4, vec![10, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        ];
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: records.len() as u32,
+            n_samples: n as u32,
+            fmt_byte: 4,
+            block_offsets: vec![0],
+            rec_types: records.iter().map(|(kind, _)| *kind).collect(),
+            rec_lens: records.iter().map(|(_, record)| record.len() as u32).collect(),
+        };
+        let bytes: Vec<u8> = records.iter().flat_map(|(_, record)| record.clone()).collect();
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(bytes));
+        let mut decoder = PgenDecoder::new(src, hdr, n, records.len(), vec![1; records.len()]).unwrap();
+        let mut calls = vec![0u8; n];
+        let mut block = vec![0u8; n.div_ceil(4)];
+        for (record, expected) in [(0, [0; 9]), (1, [0, 0, 0, 0, 1, 0, 0, 0, 0])] {
+            decoder
+                .decode_variant_hardcalls(record, 1, &mut calls, None)
+                .unwrap();
+            assert_eq!(calls, expected, "record {record}");
+            assert!(decoder.try_decode_packed_block(record, &mut block));
+            let mut unpacked = vec![0u8; n];
+            unpack_plink1_block(&block, &mut unpacked, n);
+            assert_eq!(unpacked, expected, "packed record {record}");
+        }
+        for record in [2, 3] {
+            let error = decoder
+                .decode_variant_hardcalls(record, 1, &mut calls, None)
+                .expect_err("a list past the last person");
+            assert!(error.to_string().contains("Difflist names"), "{error}");
+        }
+    }
+
+    /// Control bytes 8 and above join a record's type and length in one field.
+    #[test]
+    fn a_header_of_joined_types_and_lengths_is_refused() {
+        let mut file = vec![0x6c, 0x1b, 0x10, 1, 0, 0, 0, 1, 0, 0, 0, 8];
+        file.extend(21u64.to_le_bytes());
+        file.extend([1, 0]);
+        let error = PgenHeader::parse(&VecSource::new(file)).expect_err("a joined field");
+        assert!(error.to_string().contains("re-encode it"), "{error}");
     }
 
     #[test]
