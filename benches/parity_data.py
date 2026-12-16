@@ -353,6 +353,14 @@ def known(root):
           "ref\t0\t0\t-1.75\t0\nhet\t3.25\t0\t-2.125\t0\nalt\t-1\t0\t-2\t0\n"
           "none\t0\t100\t0\t100\nhalf\t5.5\t50\t0\t75\nbad\t3.75\t0\t-2\t25\n")
 
+    # One site on two lines, the first without its second allele. 0/0 there and 0/1 here contradict each other.
+    twice = [Site("1", 1000, ["A"], [(0, 0), (0, 0), None, None]), Site("1", 1000, ["A", "G"], [(0, 0), (0, 1), (0, 1), None]),
+             Site("1", 2000, ["A", "G"], [(0, 1)] * 4)]
+    write(root + "/listed_twice.vcf", vcf_text(twice, ["1"], ["ref", "both", "het", "none"]))
+    native_scores(root + "/listed_twice.tsv", [("1:1000", "G", "A"), ("1:2000", "G", "A")], ["TWICE"], [["1"], ["2"]])
+    write(root + "/listed_twice.expected", "#IID\tTWICE_AVG\tTWICE_MISSING_PCT\n"
+          "ref\t1\t0\nboth\t2\t50\nhet\t1.5\t0\nnone\t2\t50\n")
+
 
 def insertions(root):
     """One position with 40 insertions into the same repeat, in a .bim, which does not say which allele is REF."""

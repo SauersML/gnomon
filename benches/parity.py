@@ -148,6 +148,7 @@ def cases():
     # gives the same sums, but leaves weights of the unnamed allele out of its count.
     for geno in ["named.bed", "zero.bed", "dot.vcf"]:
         add("score/" + geno, "small", score(geno, "carried.tsv"), truth="carried.expected")
+    add("score/listed_twice.vcf", "small", score("listed_twice.vcf", "listed_twice.tsv"), truth="listed_twice.expected")
     add("score/split.bed/keep", "small", score("split.bed", "clean.tsv", "--keep half.txt"),
         plink2=(joined, "clean.tsv", "--keep half.txt", PLINK2_TOLERANCE), like=score("split.bed", "clean.tsv"))
     add("score/alone.bed", "small", score("alone.bed", "catalog"), like=score("split.bed", "catalog"))
@@ -179,6 +180,7 @@ def cases():
         add("project/%s" % geno, "small", [fit(geno, "--keep half.txt"), ("project", {"geno": geno}, "")])
         add("all/%s" % geno, "small",
             [fit(geno, "--keep half.txt"), ("all", {"geno": geno, "score": "clean.tsv"}, "")])
+    add("fit/split.bed/one-thread", "small", [fit("split.bed")], like=[fit("split.bed")], threads=1)
     for name, flags in [("screens", "--maf 0.05 --geno 0.05 --mind 0.2"), ("list", "--list sites.txt"),
                         ("ld", "--ld"), ("ld-sites", "--ld --sites_window 21"), ("markers", "--markers 2000"),
                         ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp_window 100000")]:
