@@ -71,6 +71,7 @@ fn parse_sex(value: &str) -> PyResult<Sex> {
     inferred_sex = None,
     emit_components = false,
     out = None,
+    set_failed_calls_missing = false,
 ))]
 fn score(
     py: Python<'_>,
@@ -83,6 +84,7 @@ fn score(
     inferred_sex: Option<String>,
     emit_components: bool,
     out: Option<String>,
+    set_failed_calls_missing: bool,
 ) -> PyResult<String> {
     let args = ScoreArgs {
         score: PathBuf::from(score),
@@ -94,7 +96,7 @@ fn score(
             reference: reference.map(PathBuf::from),
             panel: panel.map(PathBuf::from),
             inferred_sex: inferred_sex.as_deref().map(parse_sex).transpose()?,
-            set_failed_calls_missing: false,
+            set_failed_calls_missing,
         },
         emit_components,
         blocks: None,
