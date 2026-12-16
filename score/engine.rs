@@ -405,7 +405,7 @@ impl<const W: usize> Piece<W> {
                 self.calls
                     .par_chunks_exact_mut(row_bytes)
                     .zip(bytes[rows.start * stride..rows.end * stride].par_chunks_exact(*stride))
-                    .with_min_len((1 << 18) / stride + 1)
+                    .with_min_len((1 << 18) / *stride + 1)
                     .for_each(|(packed, stored)| cohort.pack(&stored[cohort.start..], packed));
             }
             Calls::Dosed { digits } => {
