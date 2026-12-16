@@ -65,7 +65,7 @@ def vcf_text(sites, chroms, people, dosage=None):
     fields = ["GT"] if dosage is None else ["GT", "DS"]
     out = [vcf_header(chroms, people, fields)]
     for s in sites:
-        columns = [s.chrom, str(s.pos), s.id, s.alleles[0], ",".join(s.alleles[1:]), ".", "PASS", ".", ":".join(fields)]
+        columns = [s.chrom, str(s.pos), s.id, s.alleles[0], ",".join(s.alleles[1:]) or ".", ".", "PASS", ".", ":".join(fields)]
         if dosage is None:
             columns += [gt(c) for c in s.calls]
         else:
@@ -117,7 +117,7 @@ def write_bed(prefix, rows, people, sexes):
                 packed[i >> 2] |= code[count] << 2 * (i & 3)
             bed.write(bytes(packed))
             bim.write("%s\t%s\t0\t%d\t%s\t%s\n" % (s.chrom, s.id, s.pos, s.alleles[1], s.alleles[0]))
-    write(prefix + ".fam", "".join("%s %s 0 0 %d -9\n" % (p, p, x) for p, x in zip(people, sexes)))
+    write(prefix + ".fam", "".join("0 %s 0 0 %d -9\n" % (p, x) for p, x in zip(people, sexes)))
 
 
 # ---------------------------------------------------------------- small
@@ -221,7 +221,8 @@ def small_scores(root, rng, sites, people, dosages):
 
     def copies(site, allele, i):
         call = by_id[site].calls[i]
-        return None if call is None else 1000 * call.count(by_id[site].alleles.index(allele))
+        # A man's one call on X counts as two copies, as in plink2.
+        return None if call is None else 1000 * call.count(by_id[site].alleles.index(allele)) * (2 // len(call))
 
     def imputed(site, allele, i):
         dosage = dosages[site, i]
@@ -256,7 +257,29 @@ def small_scores(root, rng, sites, people, dosages):
     write(root + "/other_build.txt", "#pgs_id=OTHER\n#genome_build=GRCh37\nchr_name\tchr_position\teffect_allele\tother_allele\t"
           "effect_weight\n" + "".join("%s\t%d\t%s\t%s\t0.1\n" % (s.chrom, s.pos, s.alleles[1], s.alleles[0]) for s in plain[::9]))
     haploid = [(s.id, s.alleles[1], s.alleles[0]) for s in sites if s.chrom == "X" and s.pos > PAR1_END]
-    native_scores(root + "/x.tsv", haploid, ["X"], [["%.6g" % rng.gauss(0, 0.1)] for _ in haploid])
+    weights = [["%.6g" % rng.gauss(0, 0.1)] for _ in haploid]
+    native_scores(root + "/x.tsv", haploid, ["X"], weights)
+    exact_scores(root + "/x.expected", haploid, ["X"], weights, people, copies)
+
+    # One consumer genotype file, with the reference it needs. Only sites it names count.
+    snps = [s for s in plain if len(s.alleles[0]) == len(s.alleles[1]) == 1]
+    write(root + "/consumer.txt", "# rsid\tchromosome\tposition\tgenotype\n" + "".join(
+        "rs%d\t%s\t%d\t%s\n" % (i, s.chrom, s.pos,
+                                "--" if s.calls[2] is None else "".join(s.alleles[a] for a in s.calls[2]))
+        for i, s in enumerate(snps)))
+    told = {s.id for s in snps}
+    exact_scores(root + "/consumer.expected", [r for r in rows if r[0] in told], ["CLEAN"], [w for r, w in zip(rows, one) if r[0] in told],
+                 [people[2]], lambda site, allele, _: copies(site, allele, 2))
+    with open(root + "/reference.fa", "wb") as out:
+        for c in ["1", "2", "22", "X", "Y"]:
+            contig = bytearray(b"ACGT" * (6100000 // 4))
+            for s in sites:
+                if s.chrom == c:
+                    contig[s.pos - 1:s.pos - 1 + len(s.alleles[0])] = s.alleles[0].encode()
+            out.write(b">" + c.encode() + b"\n")
+            out.write(b"".join(contig[i:i + 60] + b"\n" for i in range(0, len(contig), 60)))
+    with open(root + "/reference.fa", "rb") as text, gzip.GzipFile(root + "/reference.fa.gz", "wb", 1, mtime=0) as out:
+        out.write(text.read())
 
     # catalog: PGS Catalog files, with the faults real ones have.
     os.mkdir(root + "/catalog")
@@ -351,6 +374,25 @@ def carriers(root, n, count):
         sites.append(Site("1", 1000 + 10 * k, ["A", "G"], calls))
     write_bed("%s/%s" % (root, name), sites, people, [1 + i % 2 for i in range(n)])
     alt_scores("%s/%s" % (root, name), rng, sites, people)
+
+
+def uncarried(root):
+    """30 people at 120 sites, half of which have no carrier of the second allele. A file may then not name it:
+    a .bim gives 0 and a VCF a dot. A score that counts the first allele still counts two copies."""
+    rng, people = random.Random(30), ["S%02d" % i for i in range(30)]
+    draw = lambda k: 0 if k % 2 else int(rng.random() < 0.3)
+    sites = [Site("1", 1000 + 10 * k, ["A", "G"], [None if rng.random() < 0.05 else (draw(k), draw(k)) for _ in people])
+             for k in range(120)]
+    unnamed = lambda second: [s if any(c and sum(c) for c in s.calls) else Site(s.chrom, s.pos, ["A"] + second, s.calls) for s in sites]
+    write_bed(root + "/named", sites, people, [1 + i % 2 for i in range(30)])
+    write_bed(root + "/zero", unnamed(["0"]), people, [1 + i % 2 for i in range(30)])
+    write(root + "/dot.vcf", vcf_text(unnamed([]), ["1"], people))
+    calls_of = {s.id: s.calls for s in sites}
+    rows = [(s.id, "A", "G") if k % 4 < 2 else (s.id, "G", "A") for k, s in enumerate(sites)]
+    weights = [["%.6g" % rng.gauss(0, 0.1)] for _ in sites]
+    native_scores(root + "/carried.tsv", rows, ["CARRIED"], weights)
+    exact_scores(root + "/carried.expected", rows, ["CARRIED"], weights, people,
+                 lambda site, allele, i: None if calls_of[site][i] is None else 1000 * calls_of[site][i].count("AG".index(allele)))
 
 
 def phased(root):
@@ -465,21 +507,7 @@ def small(root):
     insertions(root)
     carriers(root, 256, 400)
     phased(root)
-
-    # One consumer genotype file, with the reference it needs.
-    snps = [s for s in biallelic if len(s.alleles[0]) == len(s.alleles[1]) == 1]
-    write(root + "/consumer.txt", "# rsid\tchromosome\tposition\tgenotype\n" + "".join(
-        "rs%d\t%s\t%d\t%s\n" % (i, s.chrom, s.pos,
-                                "--" if s.calls[2] is None else "".join(s.alleles[a] for a in s.calls[2]))
-        for i, s in enumerate(snps)))
-    with open(root + "/reference.fa", "wb") as out:
-        for c in chroms:
-            contig = bytearray(b"ACGT" * (6100000 // 4))
-            for s in sites:
-                if s.chrom == c:
-                    contig[s.pos - 1:s.pos - 1 + len(s.alleles[0])] = s.alleles[0].encode()
-            out.write(b">" + c.encode() + b"\n")
-            out.write(b"".join(contig[i:i + 60] + b"\n" for i in range(0, len(contig), 60)))
+    uncarried(root)
 
     write(root + "/half.txt", "".join(p + "\n" for i, p in enumerate(people) if i // POPULATIONS % 2))
     write(root + "/sites.txt", "".join("%s\t%d\n" % (s.chrom, s.pos) for s in biallelic[::2]))
@@ -588,7 +616,7 @@ def cohort(prefix, rng, n, autosomal, sex_chromosomes=False, rare=lambda pos: Fa
                 bim.write("%s\t%s:%d\t0\t%d\t%s\t%s\n" % (chrom, chrom, pos, pos, alt, ref))
                 if chrom not in "XY":
                     sites.append((chrom, pos, ref, alt))
-    write(prefix + ".fam", "".join("P%06d P%06d 0 0 %d -9\n" % (i, i, 1 if male >> i & 1 else 2) for i in range(n)))
+    write(prefix + ".fam", "".join("0 P%06d 0 0 %d -9\n" % (i, 1 if male >> i & 1 else 2) for i in range(n)))
     return sites
 
 
@@ -602,6 +630,8 @@ def cohort_with_scores(root, rng, n, *shape, **options):
     sites = cohort(root + "/cohort", rng, n, *shape, **options)
     write(root + "/tenth.txt", "".join("P%06d\n" % i for i in range(0, n, 10)))
     write(root + "/single.txt", "P%06d\n" % (n // 2 + 1))
+    with open(root + "/cohort.fam") as fam:
+        write(root + "/sex.txt", "#IID\tSEX\n" + "".join("%s\t%s\n" % (l.split()[1], l.split()[4]) for l in fam))
     write(root + "/autosomes.txt", "".join("%s\t%d\n" % s[:2] for s in sites))
     random_score(root + "/one.tsv", rng, sites, ["ONE"])
     random_score(root + "/sparse.tsv", rng, sites[::80], ["SPARSE"])

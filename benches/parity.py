@@ -85,6 +85,7 @@ KNOWN = [
     ("score/joined.vcf/x", "a haploid call counts one copy in a VCF and two in a .bed"),
     ("score/insertions.bed", "it lists 2^40 readings of the site"),
     ("score/people(256|65536).pgen", "sample numbers are read in one byte less than plink2 writes"),
+    ("score/(zero.bed|dot.vcf|consumer.txt)", "a site where nobody carries the second allele is not matched"),
     ("score/fixed.pgen", "every record is read one byte late, so people get each other's calls"),
 ]
 
@@ -101,11 +102,12 @@ PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's P
 
 class Case(object):
     def __init__(self, name, size, steps, then=(), extra=None, plink2=None, refuses=False, like=None, threads=None,
-                 truth=None, says=(), limits=(None, 0)):
+                 truth=None, says=(), limits=(None, 0), files=()):
         self.name, self.size, self.steps = name, size, steps  # steps: (command, values, flags); the last is timed
         self.then = list(then)        # steps after the timed one, to turn what it wrote into something to compare
         self.like = like              # steps that must give the same people the same result
         self.threads = threads        # for the timed step, when not the usual number
+        self.files = files            # (file of the data, where it must be in the empty home)
         self.extra = extra or {}      # further outputs: kind -> path
         self.plink2 = plink2          # (genotype flags, score file or None for a PCA, further flags, tolerance)
         self.truth = truth            # file with the exact scores
@@ -138,7 +140,14 @@ def cases():
     add("score/dosage.vcf/clean", "small", score("dosage.vcf", "clean.tsv"),
         plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
     add("score/known.bed", "small", score("known.bed", "known"), truth="known.expected", says=["calls they need disagree"])
-    add("score/consumer.txt/clean", "small", score("consumer.txt", "clean.tsv", "--reference reference.fa"))
+    # The converter looks for GRCh38 in its caches, to tell the build.
+    add("score/consumer.txt", "small", score("consumer.txt", "clean.tsv", "--reference reference.fa"), truth="consumer.expected",
+        files=[("reference.fa", ".cache/convert_genome/refs/hg38.fa"), ("reference.fa.gz", ".cache/check_build/hg38.fa.gz"),
+               ("reference.fa", "Library/Caches/com.convert_genome.convert_genome/refs/hg38.fa")])
+    # Sites where nobody carries the second allele: named all the same, or as 0 or a dot. For the latter plink2
+    # gives the same sums, but leaves weights of the unnamed allele out of its count.
+    for geno in ["named.bed", "zero.bed", "dot.vcf"]:
+        add("score/" + geno, "small", score(geno, "carried.tsv"), truth="carried.expected")
     add("score/split.bed/keep", "small", score("split.bed", "clean.tsv", "--keep half.txt"),
         plink2=(joined, "clean.tsv", "--keep half.txt", PLINK2_TOLERANCE), like=score("split.bed", "clean.tsv"))
     add("score/alone.bed", "small", score("alone.bed", "catalog"), like=score("split.bed", "catalog"))
@@ -151,7 +160,8 @@ def cases():
         for table in ["dominance", "compound"]:
             add("score/%s/%s" % (geno, table), "small", score(geno, table + ".txt"), truth=table + ".expected")
         add("score/%s/other-build" % geno, "small", score(geno, "other_build.txt"), refuses=True)
-        add("score/%s/x" % geno, "small", score(geno, "x.tsv"), plink2=(joined, "x.tsv", "", PLINK2_TOLERANCE))
+        add("score/%s/x" % geno, "small", score(geno, "x.tsv"), plink2=(joined, "x.tsv", "", PLINK2_TOLERANCE),
+            truth="x.expected")
     for geno, size in [("people256.bed", "small"), ("people256.pgen", "small"), ("phased.vcf", "small"), ("phased.pgen", "small"),
                        ("people65536.bed", "large"), ("people65536.pgen", "large")]:
         add("score/" + geno, size, score(geno, stem(geno) + ".tsv"), truth=stem(geno) + ".expected")
@@ -201,7 +211,8 @@ def cases():
         add("project/%s" % geno, "large", [fit(geno, "--keep tenth.txt"), ("project", {"geno": geno}, "")])
         add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")])
     add("fit/cohort.bed/ld", "large", [fit("cohort.bed", "--ld")])
-    for geno, flag in [("tenth.vcf.gz", "--vcf tenth.vcf.gz"), ("tenth.bcf", "--bcf tenth.bcf")]:
+    for geno, flag in [("tenth.vcf.gz", "--vcf tenth.vcf.gz --update-sex sex.txt"),
+                       ("tenth.bcf", "--bcf tenth.bcf --update-sex sex.txt")]:
         for table in ["one", "hundred", "sparse"]:
             add("score/%s/%s" % (geno, table), "large", score(geno, table + ".tsv"),
                 plink2=(flag, table + ".tsv", "", PLINK2_TOLERANCE))
@@ -343,6 +354,8 @@ def run(command, cwd, threads, timeout, gigabytes=0):
     env = dict(os.environ, RAYON_NUM_THREADS=str(threads), OMP_NUM_THREADS=str(threads), NO_COLOR="1")
     # An empty home: no model or reference left by an earlier run can be found in it.
     env.update(HOME=cwd, XDG_CACHE_HOME=os.path.join(cwd, ".cache"))
+    # And no network: everything a case needs is in its data.
+    env.update({k: "http://127.0.0.1:9" for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")})
     note, log = os.path.join(cwd, ".measure.json"), os.path.join(cwd, ".log")
     with open(log, "wb") as out:
         process = subprocess.Popen([sys.executable, "-S", "-c", MEASURE, note, str(gigabytes)] + command, cwd=cwd, env=env,
@@ -554,6 +567,8 @@ def averages(sscore):
 def compare_truth(sscore, expected):
     """Every printed number must be the exact answer, correctly rounded."""
     ours, truth = averages(sscore), averages(expected)
+    if len(ours) == len(truth) == 1:  # one person, whom a consumer file does not name
+        ours = dict(zip(truth, ours.values()))
     if set(ours) != set(truth):
         return 1.0, "other people than expected: %d against %d" % (len(ours), len(truth))
     worst, wrong = 0.0, None
@@ -652,7 +667,7 @@ class Session(object):
         """Only plink2 can write a PGEN; without it those cases are reported as not run."""
         if self.plink2 is None:
             return
-        steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --make-pgen --out joined",
+        steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --split-par hg38 --make-pgen --out joined",
                            "--bfile people256 --make-pgen --out people256",
                            "--bfile people256 --make-pgen format=2 --out fixed", "--vcf phased.vcf --make-pgen --out phased"],
                  "large": ["--bfile cohort --make-pgen --out cohort",
@@ -685,6 +700,9 @@ class Session(object):
             return dict(setup, log="in the %s before it: %s" % (case.steps[0][0], setup["log"])), None
         cwd = os.path.join(self.work, "run-%s-%s-%d" % (which, re.sub(r"\W+", "_", case.name), repeat))
         link_tree(base, cwd, [w for step in case.steps + case.then for w in argv(which, step)] if base == data else None)
+        for name, place in case.files:
+            os.makedirs(os.path.dirname(os.path.join(cwd, place)), exist_ok=True)
+            os.link(os.path.join(data, name), os.path.join(cwd, place))
         for name in (".log", ".measure.json"):
             if os.path.exists(os.path.join(cwd, name)):
                 os.unlink(os.path.join(cwd, name))
@@ -732,7 +750,8 @@ class Session(object):
             else:
                 with open(os.path.join(cwd, table)) as lines:
                     columns = len(next(lines).split("\t"))
-                task = "--score %s 1 2 header-read no-mean-imputation cols=+scoresums --score-col-nums 4-%d" % (table, columns)
+                task = "--score %s 1 2 header-read no-mean-imputation cols=+scoresums --score-col-nums 4%s" % (
+                    table, "-%d" % columns if columns > 4 else "")
                 output = "plink.sscore"
             command = "%s %s %s --threads %d --out plink" % (genotypes, task, flags, self.options.threads)
             result = run([self.plink2] + command.split(), cwd, self.options.threads, self.options.timeout)

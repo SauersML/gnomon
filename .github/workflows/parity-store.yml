@@ -31,8 +31,8 @@ jobs:
         run: |
           mkdir data && python3 benches/parity_data.py small data && cd data
           P=$(ls ~/.cache/gnomon-parity/plink2-*[0-9a-f])
-          $P --bcf joined.bcf --update-sex sex.txt --make-pgen --out a > a.txt || tail a.txt
-          $P --vcf joined.vcf --update-sex sex.txt --make-pgen --out b > b.txt || tail b.txt
+          $P --bcf joined.bcf --update-sex sex.txt --split-par hg38 --make-pgen --out a > a.txt || tail a.txt
+          $P --vcf joined.vcf --update-sex sex.txt --split-par hg38 --make-pgen --out b > b.txt || tail b.txt
           cmp a.pgen b.pgen
           cmp <(grep -v '^##' a.pvar) <(grep -v '^##' b.pvar)
       - name: A build for this machine's own CPU
