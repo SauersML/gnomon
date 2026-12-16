@@ -872,6 +872,30 @@ mod tests {
         }
     }
 
+    /// A row whose alleles may be several there is left out alone: one of an insertion whose REF a
+    /// `.bim` leaves open, and one that needs an ALT which its record lists twice.
+    #[test]
+    fn a_row_that_may_mean_several_alleles_is_left_out_alone() {
+        let (weights, pairs) = weights_of(&[(7, "CA", "C", 0, 1.0), (7, "G", "C", 0, 1.0), (7, "T", "C", 0, 1.0), (7, "C", "G", 1, 1.0)]);
+        let row = |record, alt, copies| (record, "C", alt, vec![Some(copies)]);
+        let insertions = (vec![row(0, "CA", 0), row(1, "CAA", 1), row(2, "G", 1)], false);
+        let twice = (vec![row(0, "T", 0), row(0, "T", 1), row(0, "G", 1)], true);
+        for ((layout, declared), left_out) in [(insertions, ["CA\tC", "C\tG"]), (twice, ["T\tC", "C\tG"])] {
+            let batch = batch_of(&[(7, layout)], declared, None);
+            let mut join = Join::new(&weights, &pairs, 2, 1, true);
+            let joined = whole(&mut join, &batch, Unit::Decimal(0));
+            assert_eq!(scored(&batch, &joined, Unit::Decimal(0), 1, 2), [[(1.0, 0), (0.0, 0)]], "{left_out:?}");
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("unmatched.tsv");
+            let names = ["R".to_string(), "S".to_string()];
+            join.finish().unmatched.expect("the report").write(&path, &names).expect("write");
+            let text = std::fs::read_to_string(&path).expect("read");
+            let several: Vec<&str> = text.lines().filter(|line| line.contains("\tseveral_alleles\t")).collect();
+            assert_eq!(several.len(), 2, "{text}");
+            assert!(several.iter().zip(left_out).all(|(line, alleles)| line.contains(alleles)), "{text}");
+        }
+    }
+
     #[test]
     fn a_stored_16384th_reads_as_the_decimal_it_came_from() {
         for (digits, dose) in [(24_740, (151, 2)), (8_192, (5, 1)), (24_904, (152, 2)), (32_768, (2, 0)), (0, (0, 0))] {
