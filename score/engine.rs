@@ -956,7 +956,8 @@ impl<const W: usize> Scorer<'_, W> {
                     for ((cell, count), &sum) in cell.iter_mut().zip(counts).zip(sum) {
                         let (sum, missing) = unpack(sum, pass.count_bits);
                         *cell = cell.wrapping_add(sum);
-                        *count += missing;
+                        // A walk leaves a count below zero until everyone gains the usual call's.
+                        *count = count.wrapping_add(missing);
                     }
                 } else {
                     for ((lane, cell), &sum) in lanes.clone().zip(cell).zip(sum) {
@@ -1534,6 +1535,54 @@ mod tests {
         assert_eq!((one_reader.own, one_reader.readers), (16, 1));
     }
 
+    /// A plan in which every entry weighs 0.5.
+    fn plan_of(people: usize, scores: u32, columns: Vec<u32>, offsets: Vec<u64>) -> PreparationResult {
+        let names: Vec<String> = (0..scores).map(|score| format!("S{score}")).collect();
+        let (zeros, rows) = (vec![0.0; columns.len()], offsets.len() as u64 - 1);
+        PreparationResult {
+            exact: ExactPlan::new(vec![0.5; columns.len()], &zeros, &columns, &offsets, &[], &names).unwrap(),
+            sparse_score_columns: columns,
+            sparse_row_offsets: offsets,
+            required_bim_indices: (0..rows).map(crate::score::types::BimRowIndex).collect(),
+            complex_rules: Vec::new(),
+            score_variant_counts: vec![0; names.len()],
+            score_names: names,
+            person_subset: PersonSubset::All,
+            final_person_iids: Vec::new(),
+            num_people_to_score: people,
+            total_variants_in_bim: rows,
+            bytes_per_variant: people.div_ceil(4) as u64,
+            pipeline_kind: PipelineKind::SingleFile("test".into()),
+        }
+    }
+
+    /// The walk of a row most people miss takes one off the count of those it has a call for, until
+    /// everyone gains the row's miss. A table row they miss comes in between.
+    #[test]
+    fn someone_called_where_most_are_missing_still_counts_a_miss_elsewhere() {
+        let people = 1000usize;
+        let calls = [
+            (0..people).map(|person| if person % 50 == 0 { 3 } else { 1 }).collect::<Vec<u8>>(),
+            (0..people).map(|person| [1, 0, 2, 3][person % 4]).collect(),
+        ];
+        let mut bed = vec![0x6c, 0x1b, 0x01];
+        for row in &calls {
+            bed.extend(row.chunks(4).map(|four| four.iter().rev().fold(0, |byte, call| byte << 2 | call)));
+        }
+        let want: Vec<u32> = (0..people).map(|person| calls.iter().map(|row| u32::from(row[person] == 1)).sum()).collect();
+        let prep = plan_of(people, 1, vec![0, 0], vec![0, 1, 2]);
+        for split in [Split::Rows, Split::People] {
+            let settings = Settings {
+                budget: MemoryBudget::of(usize::MAX, 0),
+                dispatch: Dispatch::Decide,
+                split,
+                scored: &AtomicU64::new(0),
+            };
+            let got = run(&prep, &crate::score::io::once(bed.clone()), &settings).unwrap_or_default();
+            assert_eq!(got.counts, want, "{split:?}");
+        }
+    }
+
     /// Where every score has a weight in every row, a batch must end long before it does where few
     /// have: its buffers hold no more than the plan charges, whatever came before.
     #[test]
@@ -1542,27 +1591,11 @@ mod tests {
         let columns: Vec<u32> = (0..sparse).map(|row| row % scores).chain((0..dense).flat_map(|_| 0..scores)).collect();
         let ends = (0..=sparse).chain((1..=dense).map(|row| sparse + row * scores));
         let offsets: Vec<u64> = ends.map(u64::from).collect();
-        let names: Vec<String> = (0..scores).map(|score| format!("S{score}")).collect();
         let rows = (sparse + dense) as usize;
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         let mut bed = vec![0x6c, 0x1b, 0x01];
         bed.extend((0..rows * people.div_ceil(4)).map(|_| rng.next() as u8));
-        let zeros = vec![0.0; columns.len()];
-        let prep = PreparationResult {
-            exact: ExactPlan::new(vec![0.5; columns.len()], &zeros, &columns, &offsets, &[], &names).unwrap(),
-            sparse_score_columns: columns,
-            sparse_row_offsets: offsets,
-            required_bim_indices: (0..rows as u64).map(crate::score::types::BimRowIndex).collect(),
-            complex_rules: Vec::new(),
-            score_variant_counts: vec![0; names.len()],
-            score_names: names,
-            person_subset: PersonSubset::All,
-            final_person_iids: Vec::new(),
-            num_people_to_score: people,
-            total_variants_in_bim: rows as u64,
-            bytes_per_variant: people.div_ceil(4) as u64,
-            pipeline_kind: PipelineKind::SingleFile("test".into()),
-        };
+        let prep = plan_of(people, scores, columns, offsets);
         let bytes = 256 << 10;
         for dispatch in [Dispatch::Decide, Dispatch::Dense, Dispatch::Sparse] {
             let sources = crate::score::io::once(bed.clone());
