@@ -7423,12 +7423,14 @@ mod tests {
             assert_eq!(model.fit_diagnostics().expect("diagnostics").solver, solver);
             let rescale = model.n_variants() as f64 / (model.n_samples() - 1) as f64;
             for axis in 0..3 {
-                let (mut product, mut length) = (0.0, 0.0);
+                let (mut product, mut plinks, mut ours) = (0.0, 0.0, 0.0);
                 for (person, plink) in vectors.iter().enumerate() {
-                    product += plink[axis] * model.sample_basis()[(person, axis)];
-                    length += plink[axis] * plink[axis];
+                    let score = model.sample_basis()[(person, axis)];
+                    product += plink[axis] * score;
+                    plinks += plink[axis] * plink[axis];
+                    ours += score * score;
                 }
-                let cosine = product.abs() / length.sqrt();
+                let cosine = product.abs() / (plinks * ours).sqrt();
                 assert!(
                     cosine > 1.0 - 1.0e-9,
                     "{solver:?}, axis {axis}: cosine {cosine} with PLINK's"
