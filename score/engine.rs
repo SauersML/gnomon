@@ -1567,7 +1567,7 @@ mod tests {
         ];
         let mut bed = vec![0x6c, 0x1b, 0x01];
         for row in &calls {
-            bed.extend(row.chunks(4).map(|four| four.iter().rev().fold(0, |byte, call| byte << 2 | call)));
+            bed.extend(row.chunks(4).map(|four| four.iter().rev().fold(0u8, |byte, call| (byte << 2) | call)));
         }
         let want: Vec<u32> = (0..people).map(|person| calls.iter().map(|row| u32::from(row[person] == 1)).sum()).collect();
         let prep = plan_of(people, 1, vec![0, 0], vec![0, 1, 2]);
@@ -1578,7 +1578,7 @@ mod tests {
                 split,
                 scored: &AtomicU64::new(0),
             };
-            let got = run(&prep, &crate::score::io::once(bed.clone()), &settings).unwrap_or_default();
+            let got = run(&prep, &crate::score::io::once(bed.clone()), &settings).unwrap();
             assert_eq!(got.counts, want, "{split:?}");
         }
     }
