@@ -6981,7 +6981,8 @@ mod tests {
 
         fn reset(&mut self) -> Result<(), Self::Error> {
             self.traversals += 1;
-            self.inner.reset().map_err(|error| match error {})
+            let Ok(()) = self.inner.reset();
+            Ok(())
         }
 
         fn next_block_into(
@@ -6989,10 +6990,7 @@ mod tests {
             max_variants: usize,
             storage: &mut [f64],
         ) -> Result<usize, Self::Error> {
-            let filled = self
-                .inner
-                .next_block_into(max_variants.min(3), storage)
-                .map_err(|error| match error {})?;
+            let Ok(filled) = self.inner.next_block_into(max_variants.min(3), storage);
             if self.traversals > 1 && filled == 0 {
                 return Err(std::io::Error::other("the disk went away"));
             }

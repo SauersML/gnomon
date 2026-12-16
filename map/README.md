@@ -111,9 +111,10 @@ Optional arguments:
   every variant it streams, or every `--list` variant it matches. Every window
   is clipped to its chromosome; site-count windows
   never borrow markers from the next chromosome. Base-pair windows additionally
-  require nondecreasing positions within each chromosome run. The resulting
-  weights are stored inside `hwe.json` so projections can apply the same
-  normalization.
+  require nondecreasing positions within each chromosome run. A marker that its
+  neighbours already cover more than once takes the smallest weight, 1e-6. The
+  resulting weights are stored inside `hwe.json` so projections can apply the
+  same normalization.
 
 ### `gnomon project`
 `gnomon project` projects new samples into the PCA space defined by a previously
@@ -185,6 +186,14 @@ scores are negated with it. Models fitted before this convention may state some
 components in the opposite sign, so comparing PCs across versions can show
 one-time flips; `gnomon project` keeps whatever signs a stored model carries.
 
+## What stays in memory
+
+PLINK and PGEN hard calls are multiplied where they lie, at 2 bits a genotype. A
+VCF or BCF is read once, and its genotypes are kept the same way: 2 bits each
+while all of them are hard calls, 8 bytes from the first dosage on. If they do
+not fit in a third of the available memory, the fit says so and reads the file
+again for every solver pass.
+
 ## The eigensolver, and why it is block-structured
 
 The fit's expensive resource is **a traversal of the genotype data**, not
@@ -213,6 +222,13 @@ Lanczos: every pass advances every requested component at once.
   `‖Cu − θu‖ = ‖B_j·s_tail‖` from the trailing block, again with no extra pass.
   That is what makes an adaptive pass count possible instead of a fixed
   iteration count chosen for someone else's dataset.
+* **Late passes need not be exact.** A Ritz vector's weight in a late block is
+  about as small as its residual, and it multiplies whatever error that block's
+  pass made. Once the residual allows it, passes over 2-bit genotypes keep their
+  running sums in single precision. What that can cost is computed from the
+  weights and added to the residual that is tested and reported; if it alone
+  would keep a component above the tolerance, the solve restarts in double
+  precision.
 * **The loadings cost no pass either.** Each pass computes `XᵀQ_j` on the way
   to `CQ_j`, and every Ritz vector is a combination of blocks already applied,
   so the variant cross-products `XᵀU = Σ_j (XᵀQ_j)·s_j` that the loadings,
