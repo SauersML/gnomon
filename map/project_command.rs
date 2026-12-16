@@ -300,7 +300,7 @@ impl<'a> Genotypes<'a> {
                 }),
             };
             let Listing {
-                candidates,
+                mut candidates,
                 evidence,
                 visited,
                 records,
@@ -320,15 +320,18 @@ impl<'a> Genotypes<'a> {
                 .check_build(model.genome_build(), stated_build)
                 .map_err(refused)?;
             let conventions = evidence.conventions();
-            *matches = resolve(candidates, conventions, model);
             if let GenotypeDataset::Pgen(fileset) = dataset {
                 let (rows, filters) = failed_rows(fileset.pvar_path(), &model.sites())
                     .map_err(|error| MapDriverError::Dataset(VariantIoError::from(error).into()))?;
                 genotypes.failed_filters = filters;
                 if failed_missing {
                     *failed = rows;
+                    for found in &mut candidates {
+                        found.uncalled = failed.binary_search(&found.source).is_ok();
+                    }
                 }
             }
+            *matches = resolve(candidates, conventions, model);
             genotypes.visited = visited;
             genotypes.evidence = evidence;
             genotypes.conventions = Some(conventions);
@@ -647,6 +650,7 @@ impl<'a> RecordRounds<'a> {
                         row: row as u32,
                         source,
                         fit,
+                        uncalled: false,
                     });
                 };
                 match batch.alleles.get(row) {
@@ -668,6 +672,10 @@ impl<'a> RecordRounds<'a> {
                     let start = self.held.len();
                     self.held.resize(start + self.people, f64::NAN);
                     write_copies(batch, row, false, digit, &mut self.held[start..]);
+                    let uncalled = self.held[start..].iter().all(|copies| copies.is_nan());
+                    for found in &mut self.candidates[before..] {
+                        found.uncalled = uncalled;
+                    }
                 }
             }
             start += at_position.len();
@@ -914,6 +922,25 @@ mod tests {
             let path = self.dir.path().join(name);
             fs::write(&path, vcf).unwrap();
             path
+        }
+
+        /// `NAME.pgen` beside the `NAME.bed` that it is a copy of, with a FILTER for each row.
+        fn pgen(&self, name: &str, calls: &[f64], rows: &[VariantKey], filter: impl Fn(usize) -> &'static str) -> PathBuf {
+            // The first allele of a .bed that is read as a .pgen is the ALT.
+            let turned: Vec<f64> = calls.iter().map(|call| 2.0 - call).collect();
+            let bed = self.bed(&format!("{name}.bed"), &turned, rows);
+            let pgen = bed.with_extension("pgen");
+            fs::copy(&bed, &pgen).unwrap();
+            let mut pvar = String::from("#CHROM\tPOS\tID\tREF\tALT\tFILTER\n");
+            for (at, key) in rows.iter().enumerate() {
+                let (reference, alternate) = key.alleles.as_ref().unwrap();
+                pvar.push_str(&format!("{}\t{}\t.\t{reference}\t{alternate}\t{}\n", key.chromosome, key.position, filter(at)));
+            }
+            fs::write(pgen.with_extension("pvar"), pvar).unwrap();
+            let people = calls.len() / rows.len();
+            let psam: String = (0..people).map(|person| format!("P{person}\t0\n")).collect();
+            fs::write(pgen.with_extension("psam"), format!("#IID\tSEX\n{psam}")).unwrap();
+            pgen
         }
 
         fn bed(&self, name: &str, calls: &[f64], rows: &[VariantKey]) -> PathBuf {
@@ -1321,19 +1348,7 @@ mod tests {
             let fields = diploid(at, reference, alternate, own)?;
             Some(fields.replacen("\t.\t.\t.\t", &format!("\t.\t{}\t.\t", filter(at)), 1))
         });
-        // A .pgen may be a .bed, whose first allele is then the ALT.
-        let turned: Vec<f64> = calls.iter().map(|call| 2.0 - call).collect();
-        let pgen = fixture.dir.path().join("failed.pgen");
-        let bed = fixture.bed("turned.bed", &turned, &fixture.keys);
-        fs::copy(&bed, &pgen).unwrap();
-        let mut pvar = String::from("#CHROM\tPOS\tID\tREF\tALT\tFILTER\n");
-        for (at, key) in fixture.keys.iter().enumerate() {
-            let (reference, alternate) = key.alleles.as_ref().unwrap();
-            pvar.push_str(&format!("{}\t{}\t.\t{reference}\t{alternate}\t{}\n", key.chromosome, key.position, filter(at)));
-        }
-        fs::write(pgen.with_extension("pvar"), pvar).unwrap();
-        let psam: String = (0..PEOPLE).map(|person| format!("P{person}\t0\n")).collect();
-        fs::write(pgen.with_extension("psam"), format!("#IID\tSEX\n{psam}")).unwrap();
+        let pgen = fixture.pgen("failed", &calls, &fixture.keys, filter);
 
         let expected = [&calls, &gaps].map(|calls| fixture.project(&fixture.vcf("plain.vcf", calls, diploid)).unwrap());
         assert_ne!(expected[0].quality, expected[1].quality);
@@ -1351,10 +1366,45 @@ mod tests {
         }
         let request = ProjectRequest {
             set_failed_calls_missing: true,
-            ..fixture.request(&bed)
+            ..fixture.request(&pgen.with_extension("bed"))
         };
         let refusal = run_project(&request).err().expect("a refusal").to_string();
         assert!(refusal.contains("has no FILTER"), "{refusal}");
+    }
+
+    /// Of two records of one variant, the one in which nobody has a call, or whose calls a filter leaves
+    /// out, gives way to the other.
+    #[test]
+    fn a_record_without_calls_gives_way_to_another_of_its_variant() {
+        const PEOPLE: usize = 6;
+        let fixture = Fixture::new(snps(VARIANTS));
+        let calls = cohort(PEOPLE, VARIANTS, 2);
+        let expected = fixture.project(&fixture.vcf("once.vcf", &calls, diploid)).unwrap();
+        let twice = |name: &str, filter: &str, first: [f64; PEOPLE]| {
+            fixture.vcf(name, &calls, |at, reference, alternate, own| {
+                let key = &fixture.keys[at];
+                let before = diploid(at, reference, alternate, &first)?;
+                let before = before.replacen("\t.\t.\t.\t", &format!("\t.\t{filter}\t.\t"), 1);
+                let after = diploid(at, reference, alternate, own)?;
+                Some(format!("{before}\n{}\t{}\t.\t{after}", key.chromosome, key.position))
+            })
+        };
+        let keys: Vec<VariantKey> = fixture.keys.iter().flat_map(|key| [key.clone(), key.clone()]).collect();
+        let doubled: Vec<f64> = calls.chunks_exact(PEOPLE).flat_map(|own| [&[0.0; PEOPLE][..], own].concat()).collect();
+        for genotypes in [
+            twice("gaps.vcf", "PASS", [f64::NAN; PEOPLE]),
+            twice("failed.vcf", "q10", [0.0; PEOPLE]),
+            fixture.pgen("twice", &doubled, &keys, |row| if row % 2 == 0 { "q10" } else { "PASS" }),
+        ] {
+            let request = ProjectRequest {
+                set_failed_calls_missing: true,
+                genome_build: Some(GenomeBuild::Grch38),
+                ..fixture.request(&genotypes)
+            };
+            let projected = read(run_project(&request).unwrap()).unwrap();
+            assert_close(&projected.scores, &expected.scores);
+            assert_eq!(projected.quality, expected.quality, "{}", genotypes.display());
+        }
     }
 
     /// Someone may have no variant with two copies of one of its alleles. A file that has

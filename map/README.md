@@ -307,8 +307,10 @@ strand. Some records need the rest of the file to be read correctly:
   for it, in a fit too.
 * Someone with a third allele counts as having it in place of the reference, whether
   the file gives the site's alleles in one record or in one each, in a fit too.
-* A model fitted on a file that lists a variant twice holds it twice, and its rows
-  take the records of that variant in turn.
+* Of two records of one variant the first counts, for everyone. In a VCF or BCF, one in
+  which nobody has a call gives way to the other, and so does one, in a `.pgen` too, whose
+  calls `--set-failed-calls-missing` leaves out. A model fitted on a file that lists a
+  variant twice holds it twice, and its rows take the records of that variant in turn.
 
 **What is refused.** Genotypes on another genome build than the model, by the
 contig lengths, the positions, `--build`, or alleles that do not fit. And files
