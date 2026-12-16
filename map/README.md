@@ -183,8 +183,8 @@ one-time flips; `gnomon project` keeps whatever signs a stored model carries.
 PLINK and PGEN hard calls are multiplied where they lie, at 2 bits a genotype. A
 VCF or BCF is read once, and its genotypes are kept the same way: 2 bits each
 while all of them are hard calls, 8 bytes from the first dosage on. If they do
-not fit in a third of the available memory, the fit says so and reads the file
-again for every solver pass.
+not fit in 31% of the available memory, the fit says so and reads the file again
+for every solver pass.
 
 ## The eigensolver, and why it is block-structured
 

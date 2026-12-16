@@ -10,7 +10,6 @@ use super::partitioned::{
 use super::progress::{
     FitProgressObserver, FitProgressStage, NoopFitProgress, StageProgressHandle,
 };
-use super::store::CachedVariantBlockSource;
 use super::variant_filter::{MatchKind, VariantKey};
 use core::cmp::min;
 use core::fmt;
@@ -78,7 +77,7 @@ enum CovarianceComputationMode {
 /// One memory pool for the whole fit, cut into named shares.
 ///
 /// Every consumer used to size itself against its own fraction of *total* RAM:
-/// the Gram matrix took 75%, the source cache another 75%, the Krylov basis an
+/// the Gram matrix took 75%, stored genotypes another 75%, the Krylov basis an
 /// eighth, the streaming tiles another eighth. Each obeyed its own budget and
 /// all four together could still exceed the machine — and none of them knew
 /// that the sample basis, the scores, the loadings, the LD ring buffer, the
@@ -88,7 +87,7 @@ enum CovarianceComputationMode {
 /// So: one pool, apportioned once, with a deliberate slice left unapportioned
 /// for everything this plan does not name.
 ///
-/// The shares differ in what they can change. The source cache and the
+/// The shares differ in what they can change. The stored genotypes and the
 /// streaming tiles buy speed and nothing else (products run over fixed chunks
 /// however many a tile holds; see [`product_chunk_width`]), so they are cut
 /// from *available* memory: what is free now is what a fit can actually spend.
@@ -107,9 +106,9 @@ enum CovarianceComputationMode {
 struct FitMemoryPlan {
     /// Dense n×n covariance. Only the small-problem reference path spends it.
     gram_bytes: usize,
-    /// Opportunistic 2-bit or dense source cache. It buys speed and nothing
-    /// else, so it takes the largest share and is the first to be denied.
-    source_cache_bytes: usize,
+    /// The genotypes of a VCF or BCF, which is read again on every pass where
+    /// they do not fit. They buy speed and nothing else.
+    genotype_store_bytes: usize,
     /// Retained block-Krylov basis before a restart is forced.
     krylov_basis_bytes: usize,
     /// The streaming operator's two decode tiles plus its projection temp.
@@ -121,7 +120,7 @@ struct FitMemoryPlan {
 const FIT_POOL_PERCENT: u64 = 70;
 // Shares of that pool, in percent, summing to 100.
 const GRAM_SHARE_PERCENT: u64 = 15;
-const SOURCE_CACHE_SHARE_PERCENT: u64 = 45;
+const GENOTYPE_STORE_SHARE_PERCENT: u64 = 45;
 const KRYLOV_BASIS_SHARE_PERCENT: u64 = 25;
 const STREAMING_TILE_SHARE_PERCENT: u64 = 15;
 
@@ -166,7 +165,7 @@ fn plan_fit_memory(total: u64, available: u64) -> (FitMemoryPlan, u32) {
 
     let plan = FitMemoryPlan {
         gram_bytes: share(steering, GRAM_SHARE_PERCENT),
-        source_cache_bytes: share(spendable, SOURCE_CACHE_SHARE_PERCENT),
+        genotype_store_bytes: share(spendable, GENOTYPE_STORE_SHARE_PERCENT),
         krylov_basis_bytes: share(steering, KRYLOV_BASIS_SHARE_PERCENT),
         streaming_tile_bytes: share(spendable, STREAMING_TILE_SHARE_PERCENT),
     };
@@ -177,8 +176,8 @@ fn gram_matrix_budget_bytes() -> usize {
     fit_memory_plan().gram_bytes
 }
 
-fn cache_budget_bytes() -> usize {
-    fit_memory_plan().source_cache_bytes
+pub(crate) fn genotype_store_budget_bytes() -> usize {
+    fit_memory_plan().genotype_store_bytes
 }
 
 /// Byte budget for the retained block-Krylov basis.
@@ -1749,16 +1748,6 @@ impl HwePcaModel {
         let gram_bytes = gram_matrix_size_bytes(n_samples);
         let gram_mode =
             covariance_computation_mode(n_samples, n_variants_hint, target_components, gram_budget);
-
-        let mut cached_source = CachedVariantBlockSource::new(
-            source,
-            if matches!(gram_mode, CovarianceComputationMode::Partial) {
-                cache_budget_bytes()
-            } else {
-                0
-            },
-        );
-        let source = &mut cached_source;
 
         // The LD pass comes first and takes every variant's statistics on the
         // way: the scaler and the variant count the fit needs next, which would
@@ -4457,6 +4446,7 @@ mod tests {
     use super::super::store::pack_calls;
     use super::*;
     use crate::map::io::GenotypeDataset;
+    use crate::map::store::GenotypeStore;
     use std::path::Path;
     use std::sync::Arc;
 
@@ -6145,23 +6135,6 @@ mod tests {
     }
 
     #[test]
-    fn packed_sources_are_not_decoded_and_repacked_into_a_second_cache() {
-        const N_SAMPLES: usize = 17;
-        const N_VARIANTS: usize = 11;
-        let data = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
-        let mut source = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
-        let mut cached = CachedVariantBlockSource::new(&mut source, 1 << 30);
-
-        // A cache still being filled would have no view to offer.
-        assert!(cached.hard_call_packed().is_some());
-        let mut block = vec![0.0; N_SAMPLES * 4];
-        assert_eq!(cached.next_block_into(4, &mut block).expect("block"), 4);
-        assert!(cached.hard_call_packed().is_some());
-        cached.reset().expect("reset");
-        assert_eq!(drain_source(&mut cached, 4), data);
-    }
-
-    #[test]
     fn direct_packed_operator_applies_selected_allele_swaps() {
         const N_SAMPLES: usize = 17;
         const N_VARIANTS: usize = 5;
@@ -6182,8 +6155,7 @@ mod tests {
         kinds[SWAPPED] = MatchKind::Swap;
         let mut direct =
             DirectPackedSource::new(&physical, N_SAMPLES, N_VARIANTS).with_match_kinds(kinds);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
+        let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
 
         let rhs = Mat::<f64>::from_fn(N_SAMPLES, 5, |row, col| {
             ((row * 11 + col * 7) % 13) as f64 - 6.0
@@ -6233,8 +6205,7 @@ mod tests {
 
         let mut direct = DirectPackedSource::new(&physical, PHYSICAL_SAMPLES, N_VARIANTS)
             .with_sample_selection(sample_selection);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
+        let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
 
         let rhs = Mat::<f64>::from_fn(n_samples, 5, |row, col| {
             ((row * 11 + col * 7) % 13) as f64 - 6.0
@@ -6320,17 +6291,10 @@ mod tests {
             DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
         let general = covariance_operator(&mut general_source, BLOCK_CAPACITY, scaler.clone());
 
-        // Packed path: the same genotypes behind the 2-bit cache, warmed by one
-        // full traversal so `hard_call_packed` has something to hand out.
-        let mut packed_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
-        let mut packed_cache = CachedVariantBlockSource::new(&mut packed_source, 1 << 30);
-        let _ = drain_source(&mut packed_cache, BLOCK_CAPACITY);
-        assert!(
-            packed_cache.hard_call_packed().is_some(),
-            "the 2-bit cache must be warm, or this test compares the general path with itself"
-        );
-        let packed = covariance_operator(&mut packed_cache, BLOCK_CAPACITY, scaler);
+        // Packed path: the same genotypes at 2 bits a call.
+        let mut store = GenotypeStore::new(N_SAMPLES, N_VARIANTS, usize::MAX).expect("no limit");
+        assert!(store.push(&data) && store.hard_call_packed().is_some());
+        let packed = covariance_operator(&mut store, BLOCK_CAPACITY, scaler);
 
         for &ncols in &[1usize, 3, 4, 5, 8, 31, 32, 33, 40, 48, 49, 53] {
             let rhs = Mat::<f64>::from_fn(N_SAMPLES, ncols, |row, col| {
@@ -6426,8 +6390,7 @@ mod tests {
             if let Some(rows) = &selection {
                 direct = direct.with_sample_selection(rows.clone());
             }
-            let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-            let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
+            let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
             let packed_products = |threads: usize| {
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
@@ -6506,8 +6469,7 @@ mod tests {
             DenseBlockSource::new(&genotypes, N_SAMPLES, N_VARIANTS).expect("general source");
         let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
         let mut direct = DirectPackedSource::new(&genotypes, N_SAMPLES, N_VARIANTS);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
+        let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
 
         let column_norm = |matrix: &Mat<f64>, col: usize| {
             (0..matrix.nrows())
@@ -6644,8 +6606,7 @@ mod tests {
                 if let Some(rows) = &selection {
                     direct = direct.with_sample_selection(rows.clone());
                 }
-                let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-                let packed = covariance_operator(&mut cached, N_VARIANTS, scaler.clone());
+                let packed = covariance_operator(&mut direct, N_VARIANTS, scaler.clone());
                 assert!(
                     packed.packed_gram_available(),
                     "the packed view must serve the variant side"
@@ -6733,8 +6694,7 @@ mod tests {
             DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("general source");
         let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
         let mut direct = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
+        let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
         assert!(!general.packed_gram_available());
         assert!(packed.packed_gram_available());
 
@@ -6864,7 +6824,7 @@ mod tests {
         assert_eq!(roomy.krylov_basis_bytes, busier.krylov_basis_bytes);
         assert_eq!(roomy.gram_bytes, busier.gram_bytes);
         assert!(busier.streaming_tile_bytes < roomy.streaming_tile_bytes);
-        assert!(busier.source_cache_bytes < roomy.source_cache_bytes);
+        assert!(busier.genotype_store_bytes < roomy.genotype_store_bytes);
 
         // Under real pressure the steering shares halve in whole steps until
         // they fit: 11.2 GiB, then 5.6, then 2.8, which fits in 5 GiB free, and
@@ -6887,7 +6847,7 @@ mod tests {
         // Nothing free means no budget, not an overflow or an endless loop.
         let (starved, _) = plan_fit_memory(16 * GIB, 0);
         assert_eq!(
-            (starved.krylov_basis_bytes, starved.source_cache_bytes),
+            (starved.krylov_basis_bytes, starved.genotype_store_bytes),
             (0, 0)
         );
     }

@@ -1,7 +1,7 @@
 use super::fit::{
     DEFAULT_BLOCK_WIDTH, FitOptions, HardCallPacked, HwePcaError, HwePcaModel, LdConfig, LdWindow,
     SampleSubsetSource, StreamingVariantFilterSource, VariantBlockSource, VariantStatistics,
-    for_each_block, variant_moments_pass_qc,
+    for_each_block, genotype_store_budget_bytes, variant_moments_pass_qc,
 };
 use super::io::{
     DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
@@ -952,15 +952,6 @@ fn format_id_sample(ids: &[&str]) -> String {
     }
 }
 
-/// Bytes the genotypes a VCF fit keeps in memory may take: a third of what the
-/// host and the cgroup have available. The Krylov basis and every pass's buffers
-/// live beside them, and a store that does not know its final size holds two
-/// buffers while it grows.
-fn vcf_store_budget_bytes() -> usize {
-    let (_, available) = crate::memory::memory_bytes();
-    usize::try_from(available / 3).unwrap_or(usize::MAX)
-}
-
 /// Reads the retained genotypes of a VCF to the end of the stream, keeping them
 /// for as long as they fit `budget_bytes`, and returns them and the variants'
 /// keys. The keys are complete either way.
@@ -1021,13 +1012,13 @@ where
     S: VariantBlockSource + Send,
     S::Error: std::error::Error + Send + Sync + 'static,
 {
-    let budget_bytes = vcf_store_budget_bytes();
+    let budget_bytes = genotype_store_budget_bytes();
     let (store, keys) = scan_vcf(source, budget_bytes, progress)?;
     if let Some(mut store) = store {
         return fit_with_keys(&mut store, components, options, keys, progress);
     }
     println!(
-        "The genotypes of {} samples at {} variants do not fit in {:.1} GiB, a third of the available memory. The fit reads the VCF again for every solver pass, which is slower.",
+        "The genotypes of {} samples at {} variants do not fit in the {:.1} GiB of memory a fit gives them. It reads the VCF again for every solver pass, which is slower.",
         source.n_samples(),
         keys.len(),
         budget_bytes as f64 / (1u64 << 30) as f64

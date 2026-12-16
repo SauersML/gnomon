@@ -1,8 +1,7 @@
-//! Genotypes a fit keeps in memory, so that its later passes do not read the
-//! input again.
+//! The genotypes of a VCF or BCF that a fit keeps in memory, so that its passes do
+//! not read the file again.
 
 use super::fit::{HardCallPacked, VariantBlockSource};
-use super::variant_filter::VariantKey;
 use rayon::prelude::*;
 use std::convert::Infallible;
 
@@ -129,18 +128,6 @@ impl GenotypeStore {
         self.n_variants = n_variants;
         true
     }
-
-    fn clear(&mut self) {
-        self.values = match std::mem::replace(&mut self.values, Values::Calls(Vec::new())) {
-            Values::Calls(mut bytes) => {
-                bytes.clear();
-                Values::Calls(bytes)
-            }
-            Values::Dosages(_) => Values::Calls(Vec::new()),
-        };
-        self.n_variants = 0;
-        self.cursor = 0;
-    }
 }
 
 impl VariantBlockSource for GenotypeStore {
@@ -198,125 +185,9 @@ impl VariantBlockSource for GenotypeStore {
     }
 }
 
-enum Cache {
-    Off,
-    /// Collects the first pass that reads the source to its end.
-    Filling(GenotypeStore),
-    Ready(GenotypeStore),
-}
-
-/// A source that is read once, if its genotypes fit the budget, and served from
-/// memory after that.
-pub(crate) struct CachedVariantBlockSource<'a, S> {
-    source: &'a mut S,
-    cache: Cache,
-}
-
-impl<'a, S: VariantBlockSource> CachedVariantBlockSource<'a, S> {
-    /// `budget_bytes` of 0 caches nothing, and neither does a source with a
-    /// packed view: that view already is what this would build.
-    pub(crate) fn new(source: &'a mut S, budget_bytes: usize) -> Self {
-        let cache = if budget_bytes == 0 || source.hard_call_packed().is_some() {
-            Cache::Off
-        } else {
-            GenotypeStore::new(source.n_samples(), source.n_variants(), budget_bytes)
-                .map_or(Cache::Off, Cache::Filling)
-        };
-        Self { source, cache }
-    }
-}
-
-impl<S: VariantBlockSource> VariantBlockSource for CachedVariantBlockSource<'_, S> {
-    type Error = S::Error;
-
-    fn n_samples(&self) -> usize {
-        self.source.n_samples()
-    }
-
-    fn n_variants(&self) -> usize {
-        match &self.cache {
-            Cache::Ready(store) => store.n_variants(),
-            Cache::Off | Cache::Filling(_) => self.source.n_variants(),
-        }
-    }
-
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        match &mut self.cache {
-            Cache::Ready(store) => {
-                let Ok(()) = store.reset();
-                return Ok(());
-            }
-            Cache::Filling(store) => store.clear(),
-            Cache::Off => {}
-        }
-        self.source.reset()
-    }
-
-    fn next_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Self::Error> {
-        if max_variants == 0 {
-            return Ok(0);
-        }
-        if let Cache::Ready(store) = &mut self.cache {
-            let Ok(filled) = store.next_block_into(max_variants, storage);
-            return Ok(filled);
-        }
-        let filled = self.source.next_block_into(max_variants, storage)?;
-        self.cache = match std::mem::replace(&mut self.cache, Cache::Off) {
-            Cache::Filling(mut store) if filled > 0 => {
-                if store.push(&storage[..filled * store.n_samples]) {
-                    Cache::Filling(store)
-                } else {
-                    Cache::Off
-                }
-            }
-            Cache::Filling(mut store) if store.n_variants > 0 => {
-                store.cursor = store.n_variants;
-                Cache::Ready(store)
-            }
-            _ => Cache::Off,
-        };
-        Ok(filled)
-    }
-
-    fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
-        match self.cache {
-            Cache::Ready(_) => None,
-            Cache::Off | Cache::Filling(_) => self.source.progress_bytes(),
-        }
-    }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        match &self.cache {
-            Cache::Ready(store) => store.progress_variants(),
-            Cache::Off | Cache::Filling(_) => self.source.progress_variants(),
-        }
-    }
-
-    fn block_variant_keys(&self) -> Option<&[VariantKey]> {
-        self.source.block_variant_keys()
-    }
-
-    fn take_variant_keys(&mut self) -> Option<Vec<VariantKey>> {
-        self.source.take_variant_keys()
-    }
-
-    fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
-        match &mut self.cache {
-            Cache::Ready(store) => store.hard_call_packed(),
-            Cache::Filling(_) => None,
-            Cache::Off => self.source.hard_call_packed(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::fit::DenseBlockSource;
 
     const SAMPLES: usize = 7;
     const VARIANTS: usize = 9;
@@ -331,15 +202,12 @@ mod tests {
             .collect()
     }
 
-    fn drain<S: VariantBlockSource>(source: &mut S, block: usize) -> Vec<f64>
-    where
-        S::Error: std::fmt::Debug,
-    {
-        source.reset().expect("reset");
+    fn drain(store: &mut GenotypeStore, block: usize) -> Vec<f64> {
+        let Ok(()) = store.reset();
         let mut storage = vec![-1.0; SAMPLES * block];
         let mut all = Vec::new();
         loop {
-            let filled = source.next_block_into(block, &mut storage).expect("block");
+            let Ok(filled) = store.next_block_into(block, &mut storage);
             if filled == 0 {
                 return all;
             }
@@ -360,19 +228,18 @@ mod tests {
     fn a_store_returns_what_was_pushed() {
         for dosage_at in [None, Some(3), Some(4 * SAMPLES), Some(9 * SAMPLES - 1)] {
             let data = genotypes(dosage_at);
-            let mut source = DenseBlockSource::new(&data, SAMPLES, VARIANTS).expect("source");
-            let mut cached = CachedVariantBlockSource::new(&mut source, 1 << 20);
-            assert_same(&drain(&mut cached, 4), &data);
-            assert!(matches!(cached.cache, Cache::Ready(_)));
-            assert_eq!(cached.hard_call_packed().is_some(), dosage_at.is_none());
+            let mut store = GenotypeStore::new(SAMPLES, 0, 1 << 20).expect("store");
+            assert!(data.chunks(4 * SAMPLES).all(|block| store.push(block)));
+            assert_eq!(store.n_variants(), VARIANTS);
+            assert_eq!(store.hard_call_packed().is_some(), dosage_at.is_none());
             for block in [1, 4, 20] {
-                assert_same(&drain(&mut cached, block), &data);
+                assert_same(&drain(&mut store, block), &data);
             }
         }
     }
 
-    /// The budget holds whether or not the source knows its length, at both
-    /// widths, and a source that does not fit is still served whole.
+    /// The budget holds whether or not the number of variants is known, at both
+    /// widths.
     #[test]
     fn a_store_never_outgrows_its_budget() {
         let packed_bytes = VARIANTS * SAMPLES.div_ceil(4);
@@ -388,12 +255,5 @@ mod tests {
                 }
             }
         }
-        let data = genotypes(None);
-        let mut source = DenseBlockSource::new(&data, SAMPLES, VARIANTS).expect("source");
-        let mut cached = CachedVariantBlockSource::new(&mut source, packed_bytes - 1);
-        for _ in 0..2 {
-            assert_same(&drain(&mut cached, 4), &data);
-        }
-        assert!(matches!(cached.cache, Cache::Off));
     }
 }
