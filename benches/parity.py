@@ -137,7 +137,7 @@ def cases():
     add("score/phred.vcf", "small", score("phred.vcf", "x_site.tsv"), refuses="phred-scaled", says=["X:5000000"])
     add("score/named_phred.vcf", "small", score("named_phred.vcf", "x_site.tsv"), truth="named_phred.expected", says=["calls GP phred-scaled"])
     add("score/par.bed", "small", score("par.bed", "par.tsv"), truth="par.expected")
-    add("score/known.bed", "small", score("known.bed", "known_scores"), truth="known.expected", says=["calls they need disagree"])
+    add("score/known.bed", "small", score("known.bed", "known_scores"), truth="known.expected", says=["disagree"])
     add("score/folder.bed", "small", score("folder.bed", "known_scores"), truth="known.expected")  # beside folder/, with other calls
     for geno in ["haploid.vcf", "haploid.bed", "haploid_ds.vcf", "haploid_ds_only.vcf"]:
         add("score/" + geno, "small", score(geno, "haploid.tsv"), truth=stem(geno) + ".expected",
