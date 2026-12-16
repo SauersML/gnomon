@@ -734,9 +734,9 @@ fn score_says_which_filters_its_sites_failed() -> TestResult {
     let used = format!("{failed} Their calls count all the same; to leave them missing, add {option}.");
     let missing = format!("{failed} Their calls are missing.");
     for (name, filters, set_missing, said, row) in [
-        ("passed", ["PASS", ".", "PASS"], true, None, "P1\t111\t0\n"),
-        ("used", ["PASS", "q10", "s50;q10"], false, Some(used.as_str()), "P1\t111\t0\n"),
-        ("missing", ["PASS", "q10", "s50;q10"], true, Some(missing.as_str()), "P1\t1\t2\n"),
+        ("passed", ["PASS", ".", "PASS"], true, None, "P1\t111.0\t0\n"),
+        ("used", ["PASS", "q10", "s50;q10"], false, Some(used.as_str()), "P1\t111.0\t0\n"),
+        ("missing", ["PASS", "q10", "s50;q10"], true, Some(missing.as_str()), "P1\t1.0\t2\n"),
     ] {
         let vcf = dir.path().join(format!("{name}.vcf"));
         let mut text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n".to_string();
@@ -786,8 +786,8 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     }
     let option = "--set-failed-calls-missing";
     for (missing, said, row) in [
-        (false, "Their calls count all the same", "sample\t2250\t0\n"),
-        (true, "Their calls are missing", "sample\t1500\t500\n"),
+        (false, "Their calls count all the same", "sample\t2250.0\t0\n"),
+        (true, "Their calls are missing", "sample\t1500.0\t500\n"),
     ] {
         for (name, panel) in [("direct", false), ("converted", true), ("stored", true)] {
             let out = format!("{name}_{missing}");
