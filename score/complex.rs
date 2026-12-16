@@ -239,7 +239,7 @@ mod tests {
     use crate::score::io::{BedSource, once, open_bed_source};
     use crate::score::pipeline::MemoryBudget;
     use crate::score::types::{
-        BimRowIndex, FilesetBoundary, OriginalPersonIndex, PersonSubset, PipelineKind, ScoreColumnIndex, ScoreInfo,
+        BimRowIndex, FilesetBoundary, PersonSubset, PipelineKind, ScoreColumnIndex, ScoreInfo,
     };
     use ahash::AHashMap;
     use std::path::{Path, PathBuf};
@@ -268,7 +268,6 @@ mod tests {
             num_people_to_score: kept.len(),
             total_variants_in_bim: total_variants as u64,
             bytes_per_variant: total_people.div_ceil(4) as u64,
-            output_idx_to_fam_idx: kept.iter().copied().map(OriginalPersonIndex).collect(),
             pipeline_kind: PipelineKind::SingleFile(PathBuf::from("test")),
         }
     }
@@ -472,8 +471,8 @@ mod tests {
         let mut scores = vec![0i64; prep_result.num_people_to_score * stride];
         let mut counts = vec![0u32; prep_result.num_people_to_score * num_scores];
         let mut conflicts: AHashMap<(usize, usize), u64> = AHashMap::new();
-        for (person, fam_idx) in prep_result.output_idx_to_fam_idx.iter().enumerate() {
-            let fam_idx = fam_idx.0 as usize;
+        for (person, &fam_idx) in scenario.kept.iter().enumerate() {
+            let fam_idx = fam_idx as usize;
             for (rule_idx, rule) in prep_result.complex_rules.iter().enumerate() {
                 let rows: Vec<(usize, &str, &str)> = rule
                     .possible_contexts

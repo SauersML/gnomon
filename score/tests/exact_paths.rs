@@ -340,7 +340,8 @@ fn every_dispatch_path_gives_the_correctly_rounded_exact_scores() -> TestResult 
                         continue;
                     }
                     // The oracle, once per keep: people in output order, scores by name.
-                    let kept: Vec<usize> = prep.output_idx_to_fam_idx.iter().map(|f| f.0 as usize).collect();
+                    let kept: Vec<usize> =
+                        prep.final_person_iids.iter().map(|iid| iid[1..].parse()).collect::<Result<_, _>>()?;
                     let (sums, variant_counts, missing) = panel.oracle(&kept);
                     let exact = prep.exact();
                     let stride = exact.stride();

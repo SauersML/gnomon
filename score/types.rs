@@ -183,8 +183,6 @@ pub struct PreparationResult {
     pub required_bim_indices: Vec<BimRowIndex>,
     /// The sites whose doses read several rows, each with every score row that names an allele there.
     pub complex_rules: Vec<GroupedComplexRule>,
-    /// A map from the final, compact output index back to the original .fam file index.
-    pub output_idx_to_fam_idx: Vec<OriginalPersonIndex>,
     /// The names of the scores being calculated, corresponding to matrix columns.
     pub score_names: Vec<String>,
     /// A vector containing the total number of variants that contribute to each score.
@@ -258,14 +256,6 @@ impl PreparationResult {
 // ========================================================================================
 //                            Primitive Type Definitions
 // ========================================================================================
-
-/// An index into the original, full .fam file (e.g., one of 150,000).
-///
-/// This newtype prevents confusion between different index spaces at compile time.
-/// The `#[repr(transparent)]` attribute guarantees this is a zero-cost abstraction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct OriginalPersonIndex(pub u32);
 
 /// An index into the original, full .bim file.
 /// This wraps a u64, which is sufficient for a virtually unlimited number of

@@ -323,7 +323,6 @@ mod tests {
             sparse_row_offsets: vec![0],
             required_bim_indices: vec![],
             complex_rules: vec![],
-            output_idx_to_fam_idx: vec![],
             score_names: names,
             score_variant_counts: vec![0; scores],
             person_subset: PersonSubset::All,
@@ -410,11 +409,12 @@ mod tests {
                 assert_eq!(prep.complex_rules.len(), 1);
                 let context = PipelineContext::new(Arc::clone(&prep));
                 let (scores, missing) = run(&context).unwrap();
-                for (out, fam) in prep.output_idx_to_fam_idx.iter().enumerate() {
+                for (out, iid) in prep.final_person_iids.iter().enumerate() {
+                    let fam: usize = iid[1..].parse().unwrap();
                     let mut expected = 0.0;
                     let mut expected_missing = 0;
                     for (row, weight) in [0.25, 0.5].into_iter().enumerate() {
-                        let packed = calls[row][fam.0 as usize];
+                        let packed = calls[row][fam];
                         if packed == 1 {
                             expected_missing += 1;
                         } else {
@@ -435,7 +435,7 @@ mod tests {
                         3 => 0.0,
                         _ => unreachable!(),
                     };
-                    match (calls[2][fam.0 as usize], calls[3][fam.0 as usize]) {
+                    match (calls[2][fam], calls[3][fam]) {
                         (1, _) | (_, 1) => expected_missing += 1,
                         (a, g) => expected += 0.125 * (2.0 - alternate(a) - alternate(g)),
                     }

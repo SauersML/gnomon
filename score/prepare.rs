@@ -13,8 +13,8 @@ use crate::score::cells::{ExactPlan, PlanError};
 use crate::score::io::{TextSource, is_remote, open_plink_text_source, open_text_source};
 use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side};
 use crate::score::types::{
-    BimRowIndex, FilesetBoundary, GenomicRegion, GroupedComplexRule, OriginalPersonIndex, PersonSubset,
-    PipelineKind, PreparationResult, ScoreColumnIndex, ScoreInfo, parse_chromosome_label,
+    BimRowIndex, FilesetBoundary, GenomicRegion, GroupedComplexRule, PersonSubset, PipelineKind,
+    PreparationResult, ScoreColumnIndex, ScoreInfo, parse_chromosome_label,
 };
 use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
 use ahash::{AHashMap, AHashSet};
@@ -1333,7 +1333,7 @@ pub fn prepare_for_computation_with_blocks(
                 );
                 let all_iids = index_people(&filesets)?;
                 let total_people = all_iids.len();
-                let (subset, iids, output_to_fam) = resolve_person_subset(keep_file, all_iids)?;
+                let (subset, iids) = resolve_person_subset(keep_file, all_iids)?;
                 if let Some(partition) = blocks {
                     // A cached plan under this partition's key is already expanded.
                     let base_scores = plan.names.len() / partition.columns_per_score();
@@ -1344,7 +1344,6 @@ pub fn prepare_for_computation_with_blocks(
                     &filesets,
                     subset,
                     iids,
-                    output_to_fam,
                     total_people,
                 );
             }
@@ -1406,8 +1405,7 @@ fn prepare_for_computation_with_retry(
     let all_person_iids = index_people(&fileset_paths)?;
     let total_people_in_fam = all_person_iids.len();
 
-    let (person_subset, final_person_iids, output_idx_to_fam_idx) =
-        resolve_person_subset(keep_file, all_person_iids)?;
+    let (person_subset, final_person_iids) = resolve_person_subset(keep_file, all_person_iids)?;
 
     // --- Stage 2: Global metadata discovery ---
     eprintln!("> Stage 2: Discovering all score columns...");
@@ -1775,7 +1773,6 @@ fn prepare_for_computation_with_retry(
             &fileset_paths,
             person_subset,
             final_person_iids,
-            output_idx_to_fam_idx,
             total_people_in_fam,
         )?,
         clean,
@@ -1787,7 +1784,6 @@ fn assemble_preparation(
     fileset_paths: &[FilesetPaths],
     person_subset: PersonSubset,
     final_person_iids: Vec<String>,
-    output_idx_to_fam_idx: Vec<OriginalPersonIndex>,
     total_people_in_fam: usize,
 ) -> Result<PreparationResult, PrepError> {
     if plan.starts.len() != fileset_paths.len() {
@@ -1848,7 +1844,6 @@ fn assemble_preparation(
         sparse_row_offsets: plan.offsets,
         required_bim_indices: plan.required,
         complex_rules: plan.complex,
-        output_idx_to_fam_idx,
         score_names: plan.names,
         score_variant_counts: plan.counts,
         person_subset,
@@ -2605,6 +2600,16 @@ mod tests {
     }
 
     #[test]
+    fn a_keep_file_line_that_is_not_utf8_is_an_error_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep.txt");
+        std::fs::write(&keep, b"I0\nJos\xe9\nI1\n").unwrap();
+        let people = vec!["I0".to_string(), "I1".to_string()];
+        let error = resolve_person_subset(Some(&keep), people).unwrap_err().to_string();
+        assert!(error.contains("Line 2 of the keep file"), "{error}");
+    }
+
+    #[test]
     fn keep_files_name_people_by_iid_or_by_plink_fid_iid_rows() {
         let dir = tempfile::tempdir().unwrap();
         let iids: Vec<String> = ["I0", "I1", "I2", "I3"].map(String::from).to_vec();
@@ -2618,16 +2623,12 @@ mod tests {
             PersonSubset::All => panic!("a keep file selects a subset"),
         };
 
-        let (by_iid, by_iid_names, by_iid_rows) = keep("I2\nI0\n").unwrap();
+        let (by_iid, by_iid_names) = keep("I2\nI0\n").unwrap();
         assert_eq!(indices(by_iid), vec![0, 2]);
         assert_eq!(by_iid_names, vec!["I0", "I2"]);
-        assert_eq!(
-            by_iid_rows,
-            vec![OriginalPersonIndex(0), OriginalPersonIndex(2)]
-        );
 
         // plink2's header, tab- and space-separated FID IID rows, and one person twice.
-        let (plink, plink_names, _) = keep("#FID\tIID\nF2\tI2\nF0 I0\nI2\n").unwrap();
+        let (plink, plink_names) = keep("#FID\tIID\nF2\tI2\nF0 I0\nI2\n").unwrap();
         assert_eq!(indices(plink), vec![0, 2]);
         assert_eq!(plink_names, vec!["I0", "I2"]);
 
@@ -2635,10 +2636,9 @@ mod tests {
         assert!(error.contains("I9"), "the unmatched row is named: {error}");
 
         // Without a keep file everyone is scored in .fam order.
-        let (everyone, names, rows) = resolve_person_subset(None, iids.clone()).unwrap();
+        let (everyone, names) = resolve_person_subset(None, iids.clone()).unwrap();
         assert!(matches!(everyone, PersonSubset::All));
         assert_eq!(names, iids);
-        assert_eq!(rows, (0..4).map(OriginalPersonIndex).collect::<Vec<_>>());
     }
 
     #[test]
@@ -2722,10 +2722,7 @@ mod tests {
             .unwrap();
             assert_eq!(prep.num_people_to_score, people);
             assert_eq!(prep.bytes_per_variant, people.div_ceil(4) as u64);
-            assert_eq!(
-                prep.output_idx_to_fam_idx.last().unwrap().0,
-                (people - 1) as u32
-            );
+            assert_eq!(prep.final_person_iids.last().unwrap(), &format!("I{}", people - 1));
             assert!(
                 matches!(prep.pipeline_kind, PipelineKind::SingleFile(ref p) if *p == prefix.with_extension("bed"))
             );
@@ -2741,10 +2738,7 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(prep.num_people_to_score, 2);
-                assert_eq!(
-                    prep.output_idx_to_fam_idx,
-                    vec![OriginalPersonIndex(3), OriginalPersonIndex(16)]
-                );
+                assert!(matches!(&prep.person_subset, PersonSubset::Indices(rows) if rows == &[3, 16]));
             }
             original_key = Some(key);
         }
@@ -3934,26 +3928,25 @@ impl Iterator for ScoreRows {
     }
 }
 
-/// The people to score, their IIDs, and the `.fam` row of each, all in output order.
+/// The people to score and their IIDs, in output order.
 /// Without a keep file everyone is scored in `.fam` order: the IIDs are moved rather
 /// than copied, and no IID is hashed.
 fn resolve_person_subset(
     keep_file: Option<&Path>,
     all_person_iids: Vec<String>,
-) -> Result<(PersonSubset, Vec<String>, Vec<OriginalPersonIndex>), PrepError> {
+) -> Result<(PersonSubset, Vec<String>), PrepError> {
     if let Some(path) = keep_file {
         eprintln!(
             "> Subsetting individuals based on keep file: {}",
             path.display()
         );
-        let file = File::open(path).map_err(|e| PrepError::Io(e, path.to_path_buf()))?;
-        let reader = BufReader::new(file);
-        let lines_to_keep: AHashSet<String> = reader
-            .lines()
-            .filter_map(Result::ok)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !is_keep_header(s))
-            .collect();
+        let bytes = std::fs::read(path).map_err(|e| PrepError::Io(e, path.to_path_buf()))?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| {
+            let line = 1 + bytes[..e.valid_up_to()].iter().filter(|&&byte| byte == b'\n').count();
+            PrepError::Parse(format!("Line {line} of the keep file {} is not UTF-8.", path.display()))
+        })?;
+        let lines_to_keep: AHashSet<&str> =
+            text.lines().map(str::trim).filter(|line| !line.is_empty() && !is_keep_header(line)).collect();
         // index_people has checked that every row index fits u32.
         let iid_to_original_idx: AHashMap<&str, u32> = all_person_iids
             .iter()
@@ -3965,9 +3958,9 @@ fn resolve_person_subset(
         let mut missing_ids = Vec::new();
 
         for line in lines_to_keep {
-            match resolve_keep_line(&line, &iid_to_original_idx) {
+            match resolve_keep_line(line, &iid_to_original_idx) {
                 Some((original_idx, iid)) => found_people.push((original_idx, iid.to_string())),
-                None => missing_ids.push(line),
+                None => missing_ids.push(line.to_string()),
             }
         }
 
@@ -3980,23 +3973,10 @@ fn resolve_person_subset(
         found_people.sort_unstable_by_key(|(idx, _)| *idx);
         // Someone listed both by IID and as `FID IID` is still one person.
         found_people.dedup_by_key(|(idx, _)| *idx);
-        let final_person_iids = found_people.iter().map(|(_, iid)| iid.clone()).collect();
-        let output_to_fam = found_people
-            .iter()
-            .map(|&(idx, _)| OriginalPersonIndex(idx))
-            .collect();
-        let subset_indices = found_people.into_iter().map(|(idx, _)| idx).collect();
-        Ok((
-            PersonSubset::Indices(subset_indices),
-            final_person_iids,
-            output_to_fam,
-        ))
+        let (rows, iids) = found_people.into_iter().unzip();
+        Ok((PersonSubset::Indices(rows), iids))
     } else {
-        // index_people has checked that every row index fits u32.
-        let output_to_fam = (0..all_person_iids.len())
-            .map(|idx| OriginalPersonIndex(idx as u32))
-            .collect();
-        Ok((PersonSubset::All, all_person_iids, output_to_fam))
+        Ok((PersonSubset::All, all_person_iids))
     }
 }
 
