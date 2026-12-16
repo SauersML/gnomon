@@ -43,23 +43,23 @@ good_body = b"#!/bin/sh\n[ \"$1\" = --help ]\n"; bad_body = b"#!/bin/sh\necho 'i
 name = f"gnomon-{suffix}"; good = archive(name, good_body); dig = "sha256:" + hashlib.sha256(good).hexdigest()
 bad = archive(name, bad_body); bdig = "sha256:" + hashlib.sha256(bad).hexdigest()
 ok = [(f"gnomon-score-{suffix}.tar.gz", "sha256:" + "0" * 64), (name + ".tar.gz", dig)]
-models = release("models-v3", [("model.json.zst", dig)], True); main1 = release("main-abc", ok, True); main0 = release("main-old", [(name + ".tar.gz", "sha256:" + "1" * 64)], True)
+models = release("models-v3", [("model.json.zst", dig)], True); main1 = release("main-abc", ok, True)
 old = b"previous install\n"; n = 0
 def check(label, cond, p):
     global n; n += 1
     if not cond: print("FAIL", label, p.returncode, p.stdout, p.stderr); sys.exit(1)
 for bash in bashes:
     for pretty in (True, False):
-        p, f, b, u, left = run(bash, [models, main1, main0], good, pretty=pretty)
-        check("newest release with a binary", p.returncode == 0 and b == good_body and u[1].endswith(f"main-abc/{name}.tar.gz") and ".zshrc" in f and not left, p)
-    p, f, b, u, left = run(bash, [main1], good, ["--no-modify-path"], seed=old); check("replaces", p.returncode == 0 and b == good_body and f == [".local/bin/gnomon"], p)
+        p, f, b, u, left = run(bash, main1, good, pretty=pretty)
+        check("latest release", p.returncode == 0 and b == good_body and u[0].endswith("/releases/latest") and u[1].endswith(f"main-abc/{name}.tar.gz") and ".zshrc" in f and not left, p)
+    p, f, b, u, left = run(bash, main1, good, ["--no-modify-path"], seed=old); check("replaces", p.returncode == 0 and b == good_body and f == [".local/bin/gnomon"], p)
     p, f, b, u, left = run(bash, main1, good, env=[("GNOMON_INSTALL_MAIN_SHA", "abc")]); check("pin", p.returncode == 0 and u[0].endswith("/tags/main-abc"), p)
-    for label, api, arc, args in [("tampered archive", [main1], good + b"x", []), ("truncated archive", [main1], good[:-9], []), ("binary does not run", [release("main-abc", [(name + ".tar.gz", bdig)], True)], bad, []),
-            ("no digest", [release("main-abc", [(name + ".tar.gz", None)], True)], good, []), ("no asset", [models], good, []), ("api down", None, good, []), ("download down", [main1], None, []), ("pin missing asset", models, good, ["--release", "models-v3"])]:
+    for label, api, arc, args in [("tampered archive", main1, good + b"x", []), ("truncated archive", main1, good[:-9], []), ("binary does not run", release("main-abc", [(name + ".tar.gz", bdig)], True), bad, []),
+            ("no digest", release("main-abc", [(name + ".tar.gz", None)], True), good, []), ("no asset", models, good, []), ("api down", None, good, []), ("download down", main1, None, []), ("pin missing asset", models, good, ["--release", "models-v3"])]:
         p, f, b, u, left = run(bash, api, arc, args, seed=old); check(label, p.returncode == 1 and b == old and f == [".local/bin/gnomon"] and not left and p.stderr.startswith(("install.sh:", "Downloading", "curl")), p)
         if bash == bashes[0]: print(f"{label}: {p.stderr.strip().splitlines()[-1][:170]}")
     for args in (["--bogus"], ["--release"], ["--binary", "nope"], ["--release", "a/../b"]):
-        p, f, b, u, left = run(bash, [main1], good, args, seed=old); check(str(args), p.returncode == 2 and b == old and not u, p)
+        p, f, b, u, left = run(bash, main1, good, args, seed=old); check(str(args), p.returncode == 2 and b == old and not u, p)
     text = open(script).read(); cut = text[: text.rindex('main "$@"')]
     p = subprocess.run([bash, "-s"], input=cut, capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": "/nonexistent"}); check("truncated script", p.returncode == 0 and not p.stderr, p)
 print("ok", n, "checks in", bashes)

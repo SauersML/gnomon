@@ -19,7 +19,7 @@ usage() {
 Usage: install.sh [--release TAG] [--dir DIR] [--binary NAME] [--no-modify-path]
 
   --release TAG       Install exactly this release, for example main-<40-digit commit>.
-                      Default: the newest release that has a binary for this machine.
+                      Default: the latest release that passed the full checks.
   --dir DIR           Install into DIR. Default: ~/.local/bin (~/bin on Windows).
   --binary NAME       Install under another published name: gnomon (default), gnomon-score,
                       gnomon-map, gnomon-terms or gnomon-calibrate.
@@ -60,12 +60,12 @@ api_get() {
             --connect-timeout 10 --max-time 60 -H 'Accept: application/vnd.github+json' "$1"
 }
 
-# Reads release JSON and prints "tag asset sha256 url" for the first release that
-# has one of the wanted assets, preferring the assets in the order given.
+# Reads a release's JSON and prints "tag asset sha256 url" for the first of the
+# wanted assets, in the order given, that it has.
 select_asset() {
     tr -d '\r' | tr ',' '\n' | awk -F '"' -v wanted="$*" '
         BEGIN { count = split(wanted, names, " "); best = count + 1 }
-        $2 == "tag_name" { if (best <= count) exit; tag = $4 }
+        $2 == "tag_name" { tag = $4 }
         $2 == "name" { name = $4 }
         $2 == "digest" { digest = $4 }
         $2 == "browser_download_url" {
@@ -153,13 +153,15 @@ main() {
     while IFS= read -r asset; do wanted+=("$asset"); done <<< "$assets"
     case "$assets" in *.zip) need unzip ;; *) need tar ;; esac
 
-    local url="${API}?per_page=20" json picked
+    # The list of releases, and the tag of main's newest commit, also give prereleases:
+    # builds that have not passed the full checks. "latest" never does.
+    local url="${API}/latest" json picked
     [ -z "$release" ] || url="${API}/tags/${release}"
     json="$(api_get "$url")" ||
         die "could not read ${url}. ${release:+Check that the release exists. }If this is GitHub's rate limit, set GITHUB_TOKEN and retry."
     picked="$(select_asset "${wanted[@]}" <<< "$json")"
     [ -n "$picked" ] ||
-        die "found no ${wanted[*]} in ${release:-the 20 newest releases}. See https://github.com/${REPO}/releases"
+        die "found no ${wanted[*]} in ${release:-the latest release}. See https://github.com/${REPO}/releases"
     local tag asset digest download
     read -r tag asset digest download <<< "$picked"
     case "$digest" in
