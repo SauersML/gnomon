@@ -10,10 +10,13 @@
 //! into cells of its own, and the copies are added at the end. With many, there is one set of cells,
 //! and the workers share each piece by people and by block. Cells are integers that add with wrapping
 //! arithmetic, so every way gives the same bits.
+//!
+//! Dosages take the same way, but for the kernel: a score's rows are multiplied by their weights.
 
 use crate::calls::{Alleles, CallSource, Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::pipeline_error::PipelineError;
 use crate::score::columns::{Columns, LaneTerm};
+use crate::score::doses::{DoseTerm, Limbs, MISSING, add_doses};
 use crate::score::join::{Found, Join, Term};
 use crate::score::kernel::{
     GROUP_ROWS, RowTerms, Scratch, WORD_CALLS, add_rows, for_each_other, sample_codes, unpack,
@@ -114,6 +117,22 @@ const fn compress_table() -> [[u8; 256]; 16] {
 }
 
 impl Cohort {
+    /// Copies the dosages of the scored people from `all` to `kept`.
+    fn gather(&self, all: &[i32], kept: &mut [i32]) {
+        match &self.pick {
+            Pick::Everyone => kept.copy_from_slice(all),
+            Pick::Kept(bytes) => {
+                let people = bytes.iter().flat_map(|byte| {
+                    let first = 4 * (self.start + byte.at as usize);
+                    (0..4).filter(move |person| byte.keep >> person & 1 == 1).map(move |person| first + person)
+                });
+                for (kept, person) in kept.iter_mut().zip(people) {
+                    *kept = all[person];
+                }
+            }
+        }
+    }
+
     fn everyone(people: usize) -> Self {
         Self { count: people, start: 0, pick: Pick::Everyone }
     }
@@ -189,8 +208,22 @@ struct Piece<const W: usize> {
     tables: Tables<W>,
     walks: Vec<Walk>,
     walk_terms: Vec<WalkTerm>,
+    /// Instead of all those, the dosages of the piece's rows and of those made of them, and what
+    /// they add.
+    digits: Vec<i32>,
+    dose_terms: Vec<DoseTerm>,
+    dosed: Vec<Dosed>,
     /// Over every piece since it was taken.
     tally: Tally,
+}
+
+/// The rows of dosages that add to one band of a score.
+struct Dosed {
+    score: usize,
+    band: usize,
+    terms: Range<usize>,
+    /// The rows whose missing dosages count for the score and that have some.
+    lacking: Vec<u32>,
 }
 
 /// The rows of a piece that tables score. A block is `W` neighboring lanes; each row takes a place
@@ -331,6 +364,9 @@ impl<const W: usize> Piece<W> {
             tables: Tables::new(columns.lanes()),
             walks: Vec::new(),
             walk_terms: Vec::new(),
+            digits: Vec::new(),
+            dose_terms: Vec::new(),
+            dosed: Vec::new(),
             tally: Tally::new(columns),
         }
     }
@@ -341,10 +377,12 @@ impl<const W: usize> Piece<W> {
             + self.tables.room()
             + self.walks.capacity() * size_of::<Walk>()
             + self.walk_terms.capacity() * size_of::<WalkTerm>()
+            + self.digits.capacity() * size_of::<i32>()
+            + self.dose_terms.capacity() * size_of::<DoseTerm>()
     }
 
-    /// Takes the `rows` of `batch`, whose hard calls are `bytes`, with the calls of `cohort` alone.
-    fn take(&mut self, batch: &SiteBatch<'_>, rows: Range<usize>, (bytes, stride): (&[u8], usize), cohort: &Cohort) {
+    /// Takes the `rows` of `batch`, with the calls of `cohort` alone, out of `people`.
+    fn take(&mut self, batch: &SiteBatch<'_>, rows: Range<usize>, cohort: &Cohort, people: usize) {
         let sites = &mut self.sites;
         sites.chrom.clone_from(&batch.chrom);
         sites.pos.clear();
@@ -358,30 +396,60 @@ impl<const W: usize> Piece<W> {
             let (first, second) = batch.alleles.get(row);
             sites.alleles.push(first, second);
         }
-        let row_bytes = cohort.row_bytes();
-        renew(&mut self.calls, rows.len() * row_bytes, 0);
-        self.calls
-            .par_chunks_exact_mut(row_bytes)
-            .zip(bytes[rows.start * stride..rows.end * stride].par_chunks_exact(stride))
-            .with_min_len((1 << 18) / stride + 1)
-            .for_each(|(packed, stored)| cohort.pack(&stored[cohort.start..], packed));
+        self.calls.clear();
+        self.digits.clear();
+        match &batch.calls {
+            Calls::Hard { bytes, stride } => {
+                let row_bytes = cohort.row_bytes();
+                renew(&mut self.calls, rows.len() * row_bytes, 0);
+                self.calls
+                    .par_chunks_exact_mut(row_bytes)
+                    .zip(bytes[rows.start * stride..rows.end * stride].par_chunks_exact(*stride))
+                    .with_min_len((1 << 18) / stride + 1)
+                    .for_each(|(packed, stored)| cohort.pack(&stored[cohort.start..], packed));
+            }
+            Calls::Dosed { digits } => {
+                renew(&mut self.digits, rows.len() * cohort.count, 0);
+                self.digits
+                    .par_chunks_exact_mut(cohort.count)
+                    .zip(digits[rows.start * people..rows.end * people].par_chunks_exact(people))
+                    .with_min_len((1 << 16) / people + 1)
+                    .for_each(|(kept, all)| cohort.gather(all, kept));
+            }
+        }
     }
 
     /// Matches the piece's rows to their weights and plans each: the rows the join makes, too.
     fn plan(&mut self, matches: &Matches<'_, '_>, scorer: &Scorer<'_, W>) {
-        self.sites.calls = Calls::Hard { bytes: std::mem::take(&mut self.calls).into(), stride: scorer.row_bytes };
+        self.sites.calls = if self.digits.is_empty() {
+            Calls::Hard { bytes: std::mem::take(&mut self.calls).into(), stride: scorer.row_bytes }
+        } else {
+            Calls::Dosed { digits: std::mem::take(&mut self.digits) }
+        };
         let joined = matches.rows(self.index, &self.sites);
         let nothing = Calls::Hard { bytes: Default::default(), stride: 0 };
-        if let Calls::Hard { bytes, .. } = std::mem::replace(&mut self.sites.calls, nothing) {
-            self.calls = bytes.into_owned();
+        match std::mem::replace(&mut self.sites.calls, nothing) {
+            Calls::Hard { bytes, .. } => self.calls = bytes.into_owned(),
+            Calls::Dosed { digits } => self.digits = digits,
         }
-        if let Calls::Hard { bytes, .. } = &joined.made {
-            self.calls.reserve_exact(bytes.len());
-            self.calls.extend_from_slice(bytes);
+        match &joined.made {
+            Calls::Hard { bytes, .. } => {
+                self.calls.reserve_exact(bytes.len());
+                self.calls.extend_from_slice(bytes);
+            }
+            Calls::Dosed { digits } => {
+                self.digits.reserve_exact(digits.len());
+                self.digits.extend_from_slice(digits);
+            }
         }
         self.walks.clear();
         self.walk_terms.clear();
         self.tables.clear();
+        self.dose_terms.clear();
+        self.dosed.clear();
+        if !self.digits.is_empty() {
+            return self.plan_doses(&joined.terms, scorer);
+        }
         let mut terms = Vec::new();
         let mut tabled: Vec<&[Term]> = Vec::new();
         for row in joined.terms.chunk_by(|a, b| a.row == b.row) {
@@ -415,6 +483,41 @@ impl<const W: usize> Piece<W> {
         });
     }
 
+    /// Puts together the rows of dosages that add to each band of a score.
+    fn plan_doses(&mut self, terms: &[Term], scorer: &Scorer<'_, W>) {
+        let lacks: Vec<bool> = self.digits.par_chunks_exact(scorer.people).map(|row| row.contains(&MISSING)).collect();
+        let columns = scorer.columns;
+        let mut placed: Vec<(usize, usize, &Term, i128)> = terms
+            .iter()
+            .map(|term| {
+                let (band, weight) = columns.scaled(term);
+                (term.column as usize, band, term, weight)
+            })
+            .collect();
+        placed.sort_by_key(|&(score, band, ..)| (score, band));
+        self.dose_terms.reserve_exact(placed.len());
+        for of_band in placed.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+            let (score, band, ..) = of_band[0];
+            let start = self.dose_terms.len();
+            self.dose_terms.extend(of_band.iter().map(|&(_, _, term, weight)| DoseTerm {
+                row: term.row,
+                first: term.first,
+                weight,
+            }));
+            let twice: i128 = of_band.iter().filter(|(_, _, term, _)| term.first).map(|&(.., weight)| weight).sum();
+            let lanes = &mut self.tally.lanes[columns.band_lanes(score, band)];
+            columns.add(score, band, twice * i128::from(columns.two()), lanes);
+            let lacking =
+                of_band.iter().map(|(_, _, term, _)| term).filter(|term| term.counts && lacks[term.row as usize]);
+            self.dosed.push(Dosed {
+                score,
+                band,
+                terms: start..self.dose_terms.len(),
+                lacking: lacking.map(|term| term.row).collect(),
+            });
+        }
+    }
+
     /// Plans a walk of the row at `slot` and returns true, unless tables score it faster.
     fn walk(&mut self, slot: u32, terms: &[LaneTerm], scorer: &Scorer<'_, W>) -> bool {
         let codes = sample_codes(&self.calls[slot as usize * scorer.row_bytes..][..scorer.row_bytes], scorer.people);
@@ -440,6 +543,7 @@ impl<const W: usize> Piece<W> {
 /// The join, for threads that match pieces at once and finish them in any order.
 struct Matches<'j, 'w> {
     join: RwLock<&'j mut Join<'w>>,
+    unit: Unit,
     /// The piece whose finds come next, and those of the pieces after it.
     waiting: Mutex<(usize, BTreeMap<usize, Found>)>,
 }
@@ -448,7 +552,7 @@ impl Matches<'_, '_> {
     /// The terms and the made rows of the piece at `index`.
     fn rows(&self, index: usize, sites: &SiteBatch<'_>) -> crate::score::join::Joined {
         let read = self.join.read().unwrap_or_else(PoisonError::into_inner);
-        let (joined, found) = read.rows(sites, 0..sites.len(), Unit::Decimal(0));
+        let (joined, found) = read.rows(sites, 0..sites.len(), self.unit);
         drop(read);
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         let (next, finds) = &mut *waiting;
@@ -663,11 +767,13 @@ impl<'a> Cells<'a> {
 struct JobScratch<const W: usize> {
     kernel: Scratch<W>,
     sums: Vec<[i64; W]>,
+    limbs: Limbs,
+    dose_sums: Vec<i128>,
 }
 
 impl<const W: usize> JobScratch<W> {
     fn new() -> Self {
-        Self { kernel: Scratch::default(), sums: Vec::new() }
+        Self { kernel: Scratch::default(), sums: Vec::new(), limbs: Limbs::new(), dose_sums: Vec::new() }
     }
 }
 
@@ -717,16 +823,54 @@ impl<const W: usize> Scorer<'_, W> {
         for job in 0..self.table_jobs(piece) {
             self.table_job(piece, job, cells, scratch);
         }
+        for job in 0..self.dose_jobs(piece) {
+            self.dose_job(piece, job, cells, scratch);
+        }
     }
 
     /// Adds a planned piece to everyone, its jobs spread over the rayon pool.
     fn score_together(&self, piece: &Piece<W>, cells: &Cells<'_>, scratch: &[Mutex<JobScratch<W>>]) {
         (0..self.walk_jobs(piece)).into_par_iter().with_max_len(1).for_each(|job| self.walk_job(piece, job, cells));
-        (0..self.table_jobs(piece)).into_par_iter().with_max_len(1).for_each(|job| {
+        // A piece has the one kind of jobs or the other.
+        let tables = self.table_jobs(piece);
+        (0..tables + self.dose_jobs(piece)).into_par_iter().with_max_len(1).for_each(|job| {
             let worker = rayon::current_thread_index().unwrap_or(0) % scratch.len();
             let mut scratch = scratch[worker].lock().unwrap_or_else(PoisonError::into_inner);
-            self.table_job(piece, job, cells, &mut scratch);
+            if job < tables {
+                self.table_job(piece, job, cells, &mut scratch);
+            } else {
+                self.dose_job(piece, job - tables, cells, &mut scratch);
+            }
         });
+    }
+
+    fn dose_jobs(&self, piece: &Piece<W>) -> usize {
+        piece.dosed.len() * self.people.div_ceil(JOB_PEOPLE)
+    }
+
+    /// One band's dosages for one range of people, a pair no other dose job has.
+    fn dose_job(&self, piece: &Piece<W>, job: usize, cells: &Cells<'_>, scratch: &mut JobScratch<W>) {
+        let ranges = self.people.div_ceil(JOB_PEOPLE);
+        let Dosed { score, band, terms, lacking } = &piece.dosed[job / ranges];
+        let first = job % ranges * JOB_PEOPLE;
+        let people = JOB_PEOPLE.min(self.people - first);
+        renew(&mut scratch.dose_sums, people, 0);
+        let terms = &piece.dose_terms[terms.clone()];
+        add_doses(&piece.digits, self.people, terms, self.columns.two(), first, &mut scratch.dose_sums, &mut scratch.limbs);
+        let lanes = self.columns.band_lanes(*score, *band);
+        for (at, &sum) in scratch.dose_sums.iter().enumerate() {
+            // SAFETY: this job alone has these lanes of these people while the dose jobs run.
+            let lanes = unsafe { cells.person_lanes(first + at, lanes.clone()) };
+            self.columns.add(*score, *band, sum, lanes);
+        }
+        for &row in lacking {
+            let row = &piece.digits[row as usize * self.people + first..][..people];
+            for (at, _) in row.iter().enumerate().filter(|&(_, &dosage)| dosage == MISSING) {
+                // SAFETY: the bands of a score share its count, which is only added to atomically
+                // while the dose jobs run.
+                unsafe { cells.count_together(first + at, *score, 1) };
+            }
+        }
     }
 
     fn walk_jobs(&self, piece: &Piece<W>) -> usize {
@@ -981,6 +1125,10 @@ impl<'c> Sums<'c> {
     ) -> Result<(), PipelineError> {
         let (columns, cohort) = (self.columns, &self.cohort);
         let (people, row_bytes) = (cohort.count, cohort.row_bytes());
+        let (everyone, unit) = (source.samples().len(), source.unit());
+        // What a row takes in a piece: a source with a unit may give dosages.
+        let dosage_bytes = people * size_of::<i32>();
+        let most_bytes = if unit == Unit::Decimal(0) { row_bytes } else { dosage_bytes };
         let sites = weights.chunk_by(|a, b| a.key() == b.key());
         let wanted: Positions =
             sites.map(|site| (Chrom::Number(site[0].chromosome), site[0].position)).collect();
@@ -989,9 +1137,11 @@ impl<'c> Sums<'c> {
         let positions = weights.chunk_by(|a, b| a.key() == b.key()).count();
         let sizes = Sizes {
             cells: size_of_val(&self.cells[..]) + size_of_val(&self.missing[..]),
-            rows: positions.saturating_mul(row_bytes).saturating_add(weights.len().saturating_mul(cost)),
+            rows: positions.saturating_mul(most_bytes).saturating_add(weights.len().saturating_mul(cost)),
             beside: columns.lanes() * (size_of::<i64>() + 12) + columns.scores() * size_of::<u32>(),
-            scratch: Scratch::<W>::BYTES + JOB_PEOPLE.min(people) * W * size_of::<i64>(),
+            scratch: Scratch::<W>::BYTES
+                + Limbs::BYTES
+                + JOB_PEOPLE.min(people) * (W * size_of::<i64>() + size_of::<i128>()),
             stack: thread_stack_bytes(),
             // The budget was read before the first sums were made, and with the weights in memory.
             fixed: settings.budget.resident_bytes().saturating_add(SOURCE_BYTES),
@@ -1009,7 +1159,7 @@ impl<'c> Sums<'c> {
             ))
         })?;
         let scorer = Scorer::<W> { columns, people, row_bytes, dispatch: settings.dispatch };
-        let matches = Matches { join: RwLock::new(join), waiting: Mutex::new((0, BTreeMap::new())) };
+        let matches = Matches { join: RwLock::new(join), unit, waiting: Mutex::new((0, BTreeMap::new())) };
         let mut tally = Tally::new(columns);
         let shared = Cells::new(columns, people, &mut self.cells, &mut self.missing);
         let parts = std::thread::scope(|scope| -> Result<Vec<Part>, PipelineError> {
@@ -1065,8 +1215,9 @@ impl<'c> Sums<'c> {
             drop(free_tx);
             let mut index = 0;
             source.for_each_batch(Some(&wanted), SOURCE_BYTES, &mut |batch| {
-                let Calls::Hard { bytes, stride } = &batch.calls else {
-                    return Err(PipelineError::Compute("These genotypes hold dosages, which are scored elsewhere.".to_string()));
+                let row_bytes = match &batch.calls {
+                    Calls::Hard { .. } => row_bytes,
+                    Calls::Dosed { .. } => dosage_bytes,
                 };
                 let Some(first) = batch.pos.first() else {
                     return Ok(());
@@ -1084,7 +1235,7 @@ impl<'c> Sums<'c> {
                     }
                     (piece.index, piece.weights) = (index, held);
                     index += 1;
-                    piece.take(&batch, rows, (&bytes[..], *stride), cohort);
+                    piece.take(&batch, rows, cohort, everyone);
                     let _ = packed_tx.send(piece);
                 }
                 Ok(())
@@ -1240,6 +1391,8 @@ mod tests {
         /// Position on chromosome 1, the second allele beside an A, and everyone's codes.
         rows: Vec<(u32, &'static str, Vec<u8>)>,
         batch: usize,
+        /// The unit of the dosages the codes are given as; hard calls count whole copies.
+        unit: Unit,
     }
 
     impl Given {
@@ -1255,16 +1408,20 @@ mod tests {
                     (position, ["C", "G", "T"][rng.next() as usize % 3], (0..people).map(|_| code(rng)).collect())
                 })
                 .collect();
-            Self { samples: (0..people).map(sample).collect(), rows, batch: 50 }
+            Self { samples: (0..people).map(sample).collect(), rows, batch: 50, unit: Unit::Decimal(0) }
         }
 
         fn batch(&self, rows: &[&(u32, &'static str, Vec<u8>)]) -> SiteBatch<'static> {
             let stride = self.samples.len().div_ceil(4);
             let mut alleles = Alleles::default();
-            let mut bytes = Vec::new();
+            let (mut bytes, mut digits) = (Vec::new(), Vec::new());
             for (_, second, codes) in rows {
                 alleles.push("A", second);
                 bytes.extend(codes.chunks(4).map(|four| four.iter().rev().fold(0u8, |byte, code| byte << 2 | code)));
+                digits.extend(codes.iter().map(|&code| match code {
+                    1 => MISSING,
+                    code => i32::from(code).saturating_sub(1).max(0) * one(self.unit),
+                }));
             }
             SiteBatch {
                 chrom: Chrom::Number(1),
@@ -1272,7 +1429,10 @@ mod tests {
                 alleles,
                 record: (0..rows.len() as u32).collect(),
                 declared: vec![true; rows.len()],
-                calls: Calls::Hard { bytes: bytes.into(), stride },
+                calls: match self.unit {
+                    Unit::Decimal(0) => Calls::Hard { bytes: bytes.into(), stride },
+                    _ => Calls::Dosed { digits },
+                },
             }
         }
     }
@@ -1287,7 +1447,7 @@ mod tests {
         }
 
         fn unit(&self) -> Unit {
-            Unit::Decimal(0)
+            self.unit
         }
 
         fn loci(&mut self) -> Result<Vec<Locus>, PipelineError> {
@@ -1315,7 +1475,14 @@ mod tests {
         }
     }
 
-    /// Hundredths of a unit for alleles at some of the positions of `given`, in up to `scores` scores.
+    fn one(unit: Unit) -> i32 {
+        match unit {
+            Unit::Decimal(places) => 10i32.pow(places.into()),
+            Unit::Binary(places) => 1 << places,
+        }
+    }
+
+    /// Hundredths for alleles at some of the positions of `given`, in up to `scores` scores.
     fn random_weights(rng: &mut Rng, given: &Given, scores: u32) -> (Vec<Weight>, Vec<(Box<str>, Box<str>)>) {
         let pairs: Vec<(Box<str>, Box<str>)> = ["C", "G", "T"]
             .iter()
@@ -1338,12 +1505,12 @@ mod tests {
         (weights, pairs)
     }
 
-    fn columns_of(weights: &[Weight], scores: u32) -> Columns {
+    fn columns_of(weights: &[Weight], scores: u32, unit: Unit) -> Columns {
         let mut spans = vec![WeightSpan::default(); scores as usize];
         for weight in weights {
             spans[weight.column as usize].add(weight.digits, weight.exponent);
         }
-        Columns::new(&spans, &vec![String::new(); scores as usize]).expect("columns")
+        Columns::new(&spans, &vec![String::new(); scores as usize], unit).expect("columns")
     }
 
     /// Every division of the work, every kernel and every kept subset give each person what the
@@ -1354,7 +1521,6 @@ mod tests {
         for (people, rows, scores) in [(1, 200, 1), (70, 300, 3), (131, 400, 21), (9000, 120, 2)] {
             let mut given = Given::random(&mut rng, people, rows);
             let (weights, pairs) = random_weights(&mut rng, &given, scores);
-            let columns = columns_of(&weights, scores);
             let all: Vec<_> = given.rows.iter().collect();
             let whole = given.batch(&all);
             let (joined, _) =
@@ -1383,22 +1549,26 @@ mod tests {
                             term.digits * if term.first { 2 - copies } else { copies };
                     }
                 }
-                for split in [Split::Rows, Split::People, Split::Decide] {
-                    for dispatch in [Dispatch::Decide, Dispatch::Dense, Dispatch::Sparse] {
-                        let mut sums = Sums::new(&columns, people, kept);
-                        let mut join = Join::new(&weights, &pairs, scores as usize, of.len(), false);
-                        let passed = AtomicU64::new(0);
-                        let settings = Settings { budget: MemoryBudget::of(usize::MAX, 0), dispatch, split, passed: &passed };
-                        sums.add(&mut given, &weights, &mut join, &settings).expect("scored");
-                        for (cell, &(hundredths, missing)) in want.iter().enumerate() {
-                            let (person, score) = (cell / scores as usize, cell % scores as usize);
-                            let lanes = &sums.cells[person * columns.lanes()..][..columns.lanes()];
-                            assert_eq!(
-                                (columns.quotient(score, lanes, 1), sums.missing[cell]),
-                                (hundredths as f64 / 100.0, missing),
-                                "{people} people, {scores} scores, person {person}, {split:?}, {dispatch:?}"
-                            );
-                        }
+                let dosed = [Unit::Decimal(9), Unit::Binary(14)].map(|unit| (unit, Split::Decide, Dispatch::Decide));
+                let ways = [Split::Rows, Split::People, Split::Decide].into_iter().flat_map(|split| {
+                    [Dispatch::Decide, Dispatch::Dense, Dispatch::Sparse].map(|dispatch| (Unit::Decimal(0), split, dispatch))
+                });
+                for (unit, split, dispatch) in ways.chain(dosed).chain([(Unit::Decimal(9), Split::People, Dispatch::Decide)]) {
+                    given.unit = unit;
+                    let columns = columns_of(&weights, scores, unit);
+                    let mut sums = Sums::new(&columns, people, kept);
+                    let mut join = Join::new(&weights, &pairs, scores as usize, of.len(), false);
+                    let passed = AtomicU64::new(0);
+                    let settings = Settings { budget: MemoryBudget::of(usize::MAX, 0), dispatch, split, passed: &passed };
+                    sums.add(&mut given, &weights, &mut join, &settings).expect("scored");
+                    for (cell, &(hundredths, missing)) in want.iter().enumerate() {
+                        let (person, score) = (cell / scores as usize, cell % scores as usize);
+                        let lanes = &sums.cells[person * columns.lanes()..][..columns.lanes()];
+                        assert_eq!(
+                            (columns.quotient(score, lanes, 1), sums.missing[cell]),
+                            (hundredths as f64 / 100.0, missing),
+                            "{people} people, {scores} scores, person {person}, {unit:?}, {split:?}, {dispatch:?}"
+                        );
                     }
                 }
             }
@@ -1417,24 +1587,21 @@ mod tests {
         let last: Vec<Weight> = weights[weights.len() - 40..].to_vec();
         weights.extend(last.iter().flat_map(|weight| (0..scores).map(|column| Weight { column, ..*weight })));
         weights.sort_by_key(Weight::key);
-        let columns = columns_of(&weights, scores);
+        let columns = columns_of(&weights, scores, given.unit);
         let all: Vec<_> = given.rows.iter().collect();
         let whole = given.batch(&all);
-        let Calls::Hard { bytes, stride } = &whole.calls else {
-            panic!("hard calls");
-        };
         let cohort = Cohort::everyone(people);
         let most = 256 << 10;
         for dispatch in [Dispatch::Decide, Dispatch::Dense, Dispatch::Sparse] {
             let mut join = Join::new(&weights, &pairs, scores as usize, people, false);
-            let matches = Matches { join: RwLock::new(&mut join), waiting: Mutex::new((0, BTreeMap::new())) };
+            let matches = Matches { join: RwLock::new(&mut join), unit: given.unit, waiting: Mutex::new((0, BTreeMap::new())) };
             let scorer = Scorer::<8> { columns: &columns, people, row_bytes: cohort.row_bytes(), dispatch };
             let mut piece = Piece::<8>::new(&columns);
             let (mut rows, mut passed) = (0, 0);
             for (range, held) in cut(&whole, &weights, cohort.row_bytes(), weight_cost(&columns, 8), most) {
                 assert_eq!(range.start, rows);
                 (rows, passed) = (range.end, passed + held);
-                piece.take(&whole, range, (&bytes[..], *stride), &cohort);
+                piece.take(&whole, range, &cohort, people);
                 piece.plan(&matches, &scorer);
                 piece.index += 1;
                 assert!(piece.room() <= 2 * most, "{} bytes at row {rows}, {dispatch:?}", piece.room());

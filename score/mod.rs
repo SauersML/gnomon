@@ -8,6 +8,8 @@ pub mod io;
 #[cfg(test)]
 mod columns;
 #[cfg(test)]
+mod doses;
+#[cfg(test)]
 mod engine;
 #[cfg(test)]
 mod join;

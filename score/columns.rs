@@ -1,21 +1,20 @@
 //! Each score's sums as exact integers, and the one rounding of a finished sum.
 //!
-//! A weight is `digits × 10^exponent` and a call a whole number of copies, so at the scale of a
-//! score's finest weight every term is an integer. Most scores take one i64 lane: their finished sum
+//! A weight is `digits × 10^exponent` and a dose a whole number of its source's unit, so at the scale
+//! of a score's finest weight every term is an integer. Most scores take one i64 lane: their finished sum
 //! is known to stay below 2^63 in magnitude, so it is exact although lanes add with wrapping
 //! arithmetic. Larger sums take two carry-free limbs. A score whose weights span more decimal orders
 //! than two limbs hold at one scale is split into bands of decimal places, each with its own scale
 //! and lanes, which are put together exactly when the sum is rounded.
 
+use crate::calls::Unit;
 use crate::score::cells::round_long;
 use crate::score::exact::{ExponentGroup, FixedPoint, Split, WeightSpan};
 use crate::score::join::Term;
 use std::cmp::Reverse;
+use std::ops::Range;
 
-/// The most copies of an allele a person has.
-const MOST_COPIES: u128 = 2;
-
-/// One scale of a score: its terms count `10^-places`, in one lane or in two limbs.
+/// One scale of a score: its terms count `10^-places` of a unit, in one lane or in two limbs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Band {
     places: i32,
@@ -37,6 +36,8 @@ pub(crate) struct Columns {
     columns: Vec<Column>,
     /// The score each lane belongs to.
     lane_scores: Vec<u32>,
+    /// One copy in the unit of the doses.
+    one: i32,
 }
 
 /// What a row adds to one lane.
@@ -61,14 +62,14 @@ const TENS: [i128; 39] = {
     tens
 };
 
-/// The places and the limbs of a band for the weights of `groups`, whose exponents descend; `None`
-/// where two limbs cannot hold their sum.
-fn band_for(groups: &[ExponentGroup]) -> Option<(i32, Option<Split>)> {
+/// The places and the limbs of a band for the weights of `groups`, whose exponents descend, times
+/// doses of at most `two`; `None` where two limbs cannot hold their sum.
+fn band_for(groups: &[ExponentGroup], two: u128) -> Option<(i32, Option<Split>)> {
     let places = groups.last().map_or(0, |finest| -i32::from(finest.exponent)).max(0);
     let (mut bound, mut largest, mut weights) = (0u128, 0u128, 0u64);
     for group in groups {
         let power = usize::try_from(places + i32::from(group.exponent)).ok()?;
-        let scale = MOST_COPIES.checked_mul(TENS.get(power)?.unsigned_abs())?;
+        let scale = two.checked_mul(TENS.get(power)?.unsigned_abs())?;
         bound = bound.checked_add(group.sum.checked_mul(scale)?)?;
         largest = largest.max(u128::from(group.largest).checked_mul(scale)?);
         weights = weights.checked_add(group.weights)?;
@@ -83,8 +84,14 @@ fn band_for(groups: &[ExponentGroup]) -> Option<(i32, Option<Split>)> {
 }
 
 impl Columns {
-    /// The arithmetic of the scores called `names`, whose weights `spans` count.
-    pub(crate) fn new(spans: &[WeightSpan], names: &[String]) -> Result<Self, String> {
+    /// The arithmetic of the scores called `names`, whose weights `spans` count, for doses that count
+    /// `unit`.
+    pub(crate) fn new(spans: &[WeightSpan], names: &[String], unit: Unit) -> Result<Self, String> {
+        let (one, decimals, halvings) = match unit {
+            Unit::Decimal(places) => (10i32.pow(places.into()), i32::from(places), 0),
+            Unit::Binary(places) => (1 << places, 0, i32::from(places)),
+        };
+        let two = 2 * u128::from(one.unsigned_abs());
         let mut lane_scores = Vec::with_capacity(spans.len());
         let mut columns = Vec::with_capacity(spans.len());
         for ((score, span), name) in (0u32..).zip(spans).zip(names) {
@@ -95,7 +102,7 @@ impl Columns {
             loop {
                 // The most of the weights left, coarsest first, that one band holds.
                 let (held, (places, split)) = (rest.len().min(1)..=rest.len())
-                    .map_while(|held| Some((held, band_for(&rest[..held])?)))
+                    .map_while(|held| Some((held, band_for(&rest[..held], two)?)))
                     .last()
                     .ok_or_else(|| {
                         format!("Score '{name}': its weights span more decimal orders than exact integer arithmetic holds.")
@@ -109,14 +116,14 @@ impl Columns {
             }
             let fixed = match bands[..] {
                 [Band { places, .. }] => 5u128
-                    .checked_pow(places as u32)
+                    .checked_pow((places + decimals) as u32)
                     .filter(|scale| scale.checked_mul(u128::from(u32::MAX)).is_some())
-                    .map(|scale| FixedPoint { exp: -places, scale }),
+                    .map(|scale| FixedPoint { exp: -(places + decimals + halvings), scale }),
                 _ => None,
             };
             columns.push(Column { bands, fixed });
         }
-        Ok(Self { columns, lane_scores })
+        Ok(Self { columns, lane_scores, one })
     }
 
     /// The lanes one person's sums take.
@@ -138,14 +145,48 @@ impl Columns {
         self.lanes() == self.scores()
     }
 
-    /// Appends what the calls of `term`'s row add to the lanes of its score. Of two lanes, the first
-    /// counts the missing calls.
+    /// Two copies in the unit of the doses: the largest dose.
+    pub(crate) fn two(&self) -> i32 {
+        2 * self.one
+    }
+
+    /// The band of its score that `term` belongs to, and its weight there.
+    #[inline]
+    pub(crate) fn scaled(&self, term: &Term) -> (usize, i128) {
+        let exponent = i32::from(term.exponent);
+        let bands = &self.columns[term.column as usize].bands;
+        let band = bands.iter().position(|band| band.places >= -exponent).expect("the bands hold every weight");
+        (band, i128::from(term.digits) * TENS[(bands[band].places + exponent) as usize])
+    }
+
+    /// The lanes of a band of `score`.
+    pub(crate) fn band_lanes(&self, score: usize, band: usize) -> Range<usize> {
+        let Band { lane, split, .. } = self.columns[score].bands[band];
+        let lane = lane as usize;
+        lane..lane + if split.is_some() { 2 } else { 1 }
+    }
+
+    /// Adds `sum` to a person's `lanes`, those of a band of `score`.
+    #[inline]
+    pub(crate) fn add(&self, score: usize, band: usize, sum: i128, lanes: &mut [i64]) {
+        match (self.columns[score].bands[band].split, lanes) {
+            (Some(split), [low, high]) => {
+                let (low_part, high_part) = split.parts(sum);
+                *low = low.wrapping_add(low_part);
+                *high = high.wrapping_add(high_part);
+            }
+            (_, lanes) => lanes[0] = lanes[0].wrapping_add(sum as i64),
+        }
+    }
+
+    /// Appends what the hard calls of `term`'s row add to the lanes of its score. Of two lanes, the
+    /// first counts the missing calls.
     #[inline]
     pub(crate) fn push(&self, term: &Term, terms: &mut Vec<LaneTerm>) {
-        let (score, exponent) = (term.column, i32::from(term.exponent));
-        let bands = &self.columns[score as usize].bands;
-        let band = bands.iter().find(|band| band.places >= -exponent).expect("the bands hold every weight");
-        let weight = i128::from(term.digits) * TENS[(band.places + exponent) as usize];
+        let score = term.column;
+        let (band, weight) = self.scaled(term);
+        let band = &self.columns[score as usize].bands[band];
+        let weight = weight * i128::from(self.one);
         let copies = if term.first { [2, 0, 1, 0] } else { [0, 0, 1, 2] };
         let adds = copies.map(|copies| copies * weight);
         match band.split {
@@ -174,8 +215,9 @@ impl Columns {
             (Some(fixed), [band]) => fixed.quotient(sum(band), divisor),
             _ if divisor == 0 => 0.0,
             (_, bands) => {
+                // The sums count units, of which `one` make a copy.
                 let sums: Vec<(i128, i32)> = bands.iter().map(|band| (sum(band), band.places)).collect();
-                round_long(&sums, u128::from(divisor))
+                round_long(&sums, u128::from(divisor) * u128::from(self.one.unsigned_abs()))
             }
         }
     }
@@ -201,7 +243,7 @@ mod tests {
                 Term { row, column: 0, digits, exponent: exponent as i16, first, counts: true }
             })
             .collect();
-        Ok((Columns::new(&[span], &["S".to_string()])?, terms))
+        Ok((Columns::new(&[span], &["S".to_string()], Unit::Decimal(0))?, terms))
     }
 
     /// The person's sum as `divisor` parts of it, and the lanes it took.
