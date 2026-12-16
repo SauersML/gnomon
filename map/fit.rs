@@ -15,7 +15,7 @@ use super::progress::{
 };
 use super::store::CachedVariantBlockSource;
 use super::variant_filter::{MatchKind, VariantKey};
-use core::cmp::{Ordering, min};
+use core::cmp::min;
 use core::fmt;
 use dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
@@ -76,19 +76,6 @@ const MIN_LD_WEIGHT: f64 = 1.0e-6;
 /// are and how a filter between them pulls them apart.
 const LD_RANGE_LIST_MISMATCH: &str = "LD windows were computed from a different variant list than the fit streamed: the window \
      ranges must be built from the retained, post-filter variants, in stream order";
-
-#[inline]
-fn select_top_k_desc(ordering: &mut [(usize, f64)], k: usize) -> usize {
-    let mid = k.min(ordering.len());
-    if mid == 0 {
-        return 0;
-    }
-    let desc =
-        |a: &(usize, f64), b: &(usize, f64)| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal);
-    ordering.select_nth_unstable_by(mid - 1, desc);
-    ordering[..mid].sort_by(desc);
-    mid
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CovarianceComputationMode {
@@ -2197,13 +2184,6 @@ impl HwePcaModel {
             (None, None, None)
         };
 
-        // Reset source after LD computation
-        if ld_weights_arc.is_some() {
-            source
-                .reset()
-                .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-        }
-
         // Choose between dense and matrix-free paths
         let (mut decomposition, scaler, standardized_sums_sq, observed_variants) = match gram_mode {
             CovarianceComputationMode::Dense => {
@@ -2224,53 +2204,13 @@ impl HwePcaModel {
                         ld_weights_arc.clone(),
                     )?;
 
-                // Decompose the dense covariance matrix
-                let eig_result = self_adjoint_eigen_seq(covariance.as_ref(), Side::Lower);
-                let decomposition = match eig_result {
-                    Ok((eigenvalues, eigenvectors)) => {
-                        let eigenvalues_diag = eigenvalues.as_ref();
-                        let eigenvectors_mat = eigenvectors.as_ref();
-                        let n_eig = eigenvalues_diag.dim();
-
-                        // Only retain genuinely positive eigenvalues. Rank-deficient
-                        // data yields zero or tiny-negative numerical artifacts that
-                        // are not real principal components; the matrix-free and
-                        // dense-operator paths apply the same `EIGENVALUE_EPSILON`
-                        // filter, so the normal dense path must agree.
-                        let positive = (0..n_eig)
-                            .filter(|&i| eigenvalues_diag[i] > EIGENVALUE_EPSILON)
-                            .count();
-                        let keep = positive.min(target_components);
-
-                        // Create index-value pairs for sorting (descending by eigenvalue)
-                        let mut indexed_values: Vec<(usize, f64)> =
-                            (0..n_eig).map(|i| (i, eigenvalues_diag[i])).collect();
-
-                        // Select top `keep` positive components by eigenvalue magnitude
-                        let kept = select_top_k_desc(&mut indexed_values, keep);
-
-                        // Extract selected values and vectors
-                        let selected_values: Vec<f64> =
-                            indexed_values[..kept].iter().map(|(_, val)| *val).collect();
-                        let selected_vectors =
-                            Mat::from_fn(eigenvectors_mat.nrows(), kept, |row, col| {
-                                let original_col = indexed_values[col].0;
-                                eigenvectors_mat[(row, original_col)]
-                            });
-
-                        Eigenpairs {
-                            values: selected_values,
-                            vectors: selected_vectors,
-                            diagnostics: Some(FitDiagnostics::exact_dense()),
-                            factor_products: None,
-                        }
-                    }
-                    Err(e) => {
-                        return Err(HwePcaError::Eigen(format!(
-                            "Eigendecomposition failed: {:?}",
-                            e
-                        )));
-                    }
+                let (values, vectors) =
+                    leading_eigenpairs(covariance.as_ref(), 1.0, target_components)?;
+                let decomposition = Eigenpairs {
+                    values,
+                    vectors,
+                    diagnostics: Some(FitDiagnostics::exact_dense()),
+                    factor_products: None,
                 };
 
                 (
@@ -2397,24 +2337,15 @@ impl HwePcaModel {
         // standardized matrix to recompute it to roundoff. Only the dense route,
         // or a basis whose images did not fit the Krylov budget, still costs a
         // traversal, which forms `B` and — out of the same blocks — `BᵀB`.
-        let (mut loadings, restricted_gram) = match decomposition.factor_products.take() {
+        progress.on_stage_start(FitProgressStage::Loadings, variant_count);
+        let mut loadings = match decomposition.factor_products.take() {
             Some(cross_products) => {
                 debug_assert_eq!(cross_products.nrows(), variant_count);
-                progress.on_stage_start(FitProgressStage::Loadings, variant_count);
-                let width = cross_products.ncols();
-                let mut restricted_gram = Mat::zeros(width, width);
-                gram_rows(
-                    restricted_gram.as_mut(),
-                    cross_products.as_ref(),
-                    cross_products.as_ref(),
-                );
                 progress.on_stage_advance(FitProgressStage::Loadings, variant_count);
-                progress.on_stage_finish(FitProgressStage::Loadings);
-                (cross_products, restricted_gram)
+                cross_products
             }
             None => {
                 let width = decomposition.vectors.ncols();
-                progress.on_stage_start(FitProgressStage::Loadings, variant_count);
                 let operator = StandardizedCovarianceOp::new(
                     source,
                     block_capacity,
@@ -2435,16 +2366,16 @@ impl HwePcaModel {
                     decomposition.vectors.as_ref(),
                     par,
                 )?;
-                progress.on_stage_finish(FitProgressStage::Loadings);
-                let mut restricted_gram = Mat::zeros(width, width);
-                gram_rows(
-                    restricted_gram.as_mut(),
-                    cross_products.as_ref(),
-                    cross_products.as_ref(),
-                );
-                (cross_products, restricted_gram)
+                cross_products
             }
         };
+        progress.on_stage_finish(FitProgressStage::Loadings);
+        let mut restricted_gram = Mat::zeros(loadings.ncols(), loadings.ncols());
+        gram_rows(
+            restricted_gram.as_mut(),
+            loadings.as_ref(),
+            loadings.as_ref(),
+        );
 
         // Total variance = trace(covariance) = ‖X‖²_F / (n−1), where X is the
         // standardized (optionally LD-weighted) genotype matrix. Its per-variant
@@ -2466,7 +2397,11 @@ impl HwePcaModel {
         // annihilates that mass against the genotypes `B` was formed from, so the
         // eigenvalues, singular values, scores and loadings assembled below all
         // describe one and the same matrix instead of three nearby ones.
-        let (eigenvalues, rotation) = rayleigh_ritz_rotation(restricted_gram.as_ref(), n_samples)?;
+        let (eigenvalues, rotation) = leading_eigenpairs(
+            restricted_gram.as_ref(),
+            ((n_samples - 1) as f64).recip(),
+            restricted_gram.ncols(),
+        )?;
         if eigenvalues.is_empty() {
             return Err(HwePcaError::Eigen(
                 "No component survived the final refinement against the streamed genotypes; \
@@ -3009,6 +2944,17 @@ struct Eigenpairs {
     factor_products: Option<Mat<f64>>,
 }
 
+impl Eigenpairs {
+    fn none(n_samples: usize, diagnostics: Option<FitDiagnostics>) -> Self {
+        Self {
+            values: Vec::new(),
+            vectors: Mat::zeros(n_samples, 0),
+            diagnostics,
+            factor_products: None,
+        }
+    }
+}
+
 /// Bytes one chunk of variants may occupy across the streaming operator's two
 /// decode buffers and its projection temp: the floor of every tile.
 const PRODUCT_CHUNK_BYTES: usize = 64 << 20;
@@ -3153,33 +3099,9 @@ where
     P: FitProgressObserver + Send + Sync + 'static,
 {
     let n = operator.n_samples();
-    if n == 0 || top_k == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(0, 0),
-            diagnostics: None,
-            factor_products: None,
-        });
-    }
-
-    let max_rank = n.saturating_sub(1);
-    if max_rank == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics: None,
-            factor_products: None,
-        });
-    }
-
-    let desired = top_k.min(max_rank);
-    if desired == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics: None,
-            factor_products: None,
-        });
+    let requested = top_k.min(n.saturating_sub(1));
+    if requested == 0 {
+        return Ok(Eigenpairs::none(n, None));
     }
 
     // Block Krylov: one genome pass advances every requested component at once.
@@ -3189,7 +3111,6 @@ where
     // Krylov space by one column per pass — which is what a vector-at-a-time
     // Arnoldi does — spends the expensive resource (a genome traversal) to buy
     // the cheap one (a matrix-vector product). See `super::blocklanczos`.
-    let requested = desired;
 
     // More samples than variants: solve on the variant side, whose Krylov basis
     // is `p × b` a pass where the sample side's is `n × b`. At 500,000 samples
@@ -3197,12 +3118,7 @@ where
     let variants = operator.observed_variants;
     let packed = operator.packed_gram_available();
     if variants < n && packed {
-        return compute_variant_side_eigenpairs(
-            operator,
-            requested.min(variants),
-            desired,
-            max_passes,
-        );
+        return compute_variant_side_eigenpairs(operator, requested.min(variants), max_passes);
     }
 
     let mut params = BlockKrylovParams::auto(requested, n, krylov_basis_budget_bytes());
@@ -3231,14 +3147,9 @@ where
         .iter()
         .take_while(|value| **value > EIGENVALUE_EPSILON)
         .count();
-    let keep = positive.min(desired);
+    let keep = positive.min(requested);
     if keep == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics,
-            factor_products: None,
-        });
+        return Ok(Eigenpairs::none(n, diagnostics));
     }
 
     let values = outcome.values[..keep].to_vec();
@@ -3411,7 +3322,6 @@ fn packed_view_lost() -> HwePcaError {
 fn compute_variant_side_eigenpairs<S, P>(
     operator: &StandardizedCovarianceOp<'_, S, P>,
     requested: usize,
-    desired: usize,
     max_passes: Option<usize>,
 ) -> Result<Eigenpairs, HwePcaError>
 where
@@ -3445,14 +3355,9 @@ where
         .iter()
         .take_while(|value| **value > EIGENVALUE_EPSILON)
         .count();
-    let keep = positive.min(desired);
+    let keep = positive.min(requested);
     if keep == 0 {
-        return Ok(Eigenpairs {
-            values: Vec::new(),
-            vectors: Mat::zeros(n, 0),
-            diagnostics,
-            factor_products: None,
-        });
+        return Ok(Eigenpairs::none(n, diagnostics));
     }
 
     let values = outcome.values[..keep].to_vec();
@@ -4939,92 +4844,6 @@ impl LdWeightStream {
     }
 }
 
-#[cfg(test)]
-fn compute_ld_weights<S, P>(
-    source: &mut S,
-    scaler: &HweScaler,
-    observed_variants: usize,
-    block_capacity: usize,
-    config: LdResolvedConfig,
-    n_variants_hint: usize,
-    progress: &Arc<P>,
-    par: Par,
-) -> Result<LdWeights, HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    progress.on_stage_start(FitProgressStage::LdWeights, observed_variants);
-    let stage_progress =
-        StageProgressHandle::new(Arc::clone(progress), FitProgressStage::LdWeights);
-
-    if observed_variants == 0 {
-        stage_progress.finish();
-        return Ok(LdWeights {
-            weights: Vec::new(),
-            window: config.window_capacity().max(1),
-            bp_window: config.bp_window(),
-            ridge: config.ridge,
-        });
-    }
-
-    let n_samples = source.n_samples();
-    let mut block_storage = vec![0.0f64; n_samples * block_capacity];
-    let mut stream = LdWeightStream::new(n_samples, &config)?;
-
-    source
-        .reset()
-        .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-    let mut processed = 0usize;
-    loop {
-        let filled = source
-            .next_block_into(block_capacity, &mut block_storage[..])
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
-        if filled == 0 {
-            break;
-        }
-
-        if n_variants_hint > 0 && processed + filled > n_variants_hint {
-            return Err(HwePcaError::InvalidInput(
-                "VariantBlockSource returned more variants than reported hint",
-            ));
-        }
-        if processed + filled > config.range_count() {
-            return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-        }
-
-        let block = MatRef::from_column_major_slice(
-            &block_storage[..n_samples * filled],
-            n_samples,
-            filled,
-        );
-        let variant_range = processed..processed + filled;
-        let freqs = &scaler.allele_frequencies()[variant_range];
-        stream.push_block(block, freqs, &stage_progress, par)?;
-
-        processed += filled;
-    }
-
-    if processed != config.range_count() {
-        return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-    }
-
-    let weights = stream.finish()?;
-
-    stage_progress.set_total(observed_variants);
-    stage_progress.finish();
-
-    Ok(LdWeights {
-        weights,
-        window: config.window_capacity().max(1),
-        bp_window: config.bp_window(),
-        ridge: config.ridge,
-    })
-}
-
 /// Negates every component whose largest-magnitude loading is negative (the
 /// first such entry on a tie), in the loadings, the sample basis and the scores
 /// together, so each model states its components in one sign.
@@ -5079,58 +4898,30 @@ fn compute_component_norms_sq(loadings: MatRef<'_, f64>) -> Vec<f64> {
     norms_sq
 }
 
-/// Diagonalizes the covariance restricted to the fitted subspace, returning its
-/// eigenvalues and the rotation that carries the solver's basis onto them.
+/// The eigenpairs of `matrix`, given by its lower triangle, whose eigenvalues
+/// times `scale` are largest: at most `limit` of them, in descending order.
 ///
-/// `restricted_gram` is `BᵀB` for `B = Xᵀ·U`, which is `(n−1)·Uᵀ·C·U`. Its
-/// eigenvectors are the Ritz vectors of `C` within the subspace `U` spans, and
-/// its eigenvalues are `(n−1)·λ`. Scaling a matrix by a positive constant moves
-/// no eigenvector, so the Gram is decomposed exactly as accumulated and only the
-/// *reported* eigenvalues are divided down: one multiply per component instead
-/// of a `k×k` rescale, and no rounding inserted ahead of the decomposition.
-///
-/// Ordering and filtering follow the eigensolvers upstream exactly — descending,
-/// keeping only components whose covariance eigenvalue clears
-/// `EIGENVALUE_EPSILON`. A returned subspace really can be rank-deficient: more
-/// components can be requested than the data has, and a Ritz value that was
-/// positive against one pass's covariance can fail against this one. Such a
-/// component has no variance behind it and therefore no singular value to divide
-/// its loadings by, so it is dropped here rather than carried as a column of
-/// noise scaled up by an arbitrarily small σ.
-fn rayleigh_ritz_rotation(
-    restricted_gram: MatRef<'_, f64>,
-    n_samples: usize,
+/// Only values above `EIGENVALUE_EPSILON` count. A cohort can have fewer
+/// components than were asked for, and what rounding leaves in place of the rest
+/// has no variance behind it and no singular value to divide loadings by.
+fn leading_eigenpairs(
+    matrix: MatRef<'_, f64>,
+    scale: f64,
+    limit: usize,
 ) -> Result<(Vec<f64>, Mat<f64>), HwePcaError> {
-    let width = restricted_gram.ncols();
-    let (values, vectors) =
-        self_adjoint_eigen_seq(restricted_gram, Side::Lower).map_err(|err| {
-            HwePcaError::Eigen(format!("Rayleigh-Ritz eigendecomposition failed: {err:?}"))
-        })?;
-    let diag = values.as_ref();
-    let basis = vectors.as_ref();
-
-    // The fit rejects cohorts smaller than two samples long before this runs;
-    // the floor is here only so the reciprocal is always defined.
-    let inverse_scale = (n_samples.saturating_sub(1).max(1) as f64).recip();
-    let mut ordering: Vec<(usize, f64)> = (0..width)
-        .map(|idx| (idx, diag[idx] * inverse_scale))
+    let (values, vectors) = self_adjoint_eigen_seq(matrix, Side::Lower)
+        .map_err(|err| HwePcaError::Eigen(format!("eigendecomposition failed: {err:?}")))?;
+    let values = values.as_ref();
+    let mut leading: Vec<(usize, f64)> = (0..matrix.ncols())
+        .map(|column| (column, values[column] * scale))
+        .filter(|&(_, value)| value > EIGENVALUE_EPSILON)
         .collect();
-    let keep = ordering
-        .iter()
-        .filter(|entry| entry.1 > EIGENVALUE_EPSILON)
-        .count();
-    let mid = select_top_k_desc(&mut ordering, keep);
-
-    let mut values = Vec::with_capacity(mid);
-    let mut rotation = Mat::zeros(width, mid);
-    for (out_idx, (src_idx, value)) in ordering[..mid].iter().copied().enumerate() {
-        values.push(value);
-        for row in 0..width {
-            rotation[(row, out_idx)] = basis[(row, src_idx)];
-        }
-    }
-
-    Ok((values, rotation))
+    leading.sort_by(|a, b| b.1.total_cmp(&a.1));
+    leading.truncate(limit);
+    let vectors = Mat::from_fn(matrix.nrows(), leading.len(), |row, rank| {
+        vectors[(row, leading[rank].0)]
+    });
+    Ok((leading.iter().map(|&(_, value)| value).collect(), vectors))
 }
 
 /// Applies `matrix ← matrix·rotation` in place, one row block at a time.
@@ -5459,23 +5250,45 @@ mod tests {
         Ok(weights)
     }
 
-    fn make_simple_scaler(data: &[f64], n_samples: usize) -> HweScaler {
-        let observed_variants = data.len() / n_samples;
-        let mut freqs = Vec::with_capacity(observed_variants);
-        let mut scales = Vec::with_capacity(observed_variants);
-        for variant in 0..observed_variants {
-            let mut sum = 0.0;
-            for sample in 0..n_samples {
-                sum += data[variant * n_samples + sample];
-            }
-            let mean = sum / (n_samples as f64);
-            let freq = (mean / 2.0).clamp(0.0, 1.0);
-            let variance = (2.0 * freq * (1.0 - freq)).max(HWE_VARIANCE_EPSILON);
-            let scale = variance.sqrt().max(HWE_SCALE_FLOOR);
-            freqs.push(freq);
-            scales.push(scale);
-        }
-        HweScaler::new(freqs, scales)
+    /// What the fit's own LD pass computes from `data`.
+    fn ld_weights(
+        data: &[f64],
+        n_samples: usize,
+        config: &LdResolvedConfig,
+        block_capacity: usize,
+        par: Par,
+    ) -> (HweScaler, Vec<f64>) {
+        let n_variants = data.len() / n_samples;
+        let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("dense source");
+        let (scaler, _, observed, weights) = compute_stats_and_ld_weights(
+            &mut source,
+            block_capacity,
+            config.clone(),
+            n_variants,
+            &Arc::new(NoopFitProgress),
+            par,
+        )
+        .expect("ld weights");
+        assert_eq!(observed, n_variants);
+        (scaler, weights.weights)
+    }
+
+    fn assert_ld_weights_match_reference(
+        data: &[f64],
+        n_samples: usize,
+        config: &LdResolvedConfig,
+    ) {
+        let (scaler, weights) =
+            ld_weights(data, n_samples, config, data.len() / n_samples, Par::Seq);
+        let reference = compute_reference_ld_weights(data, n_samples, &scaler, config)
+            .expect("reference weights");
+        assert_eq!(weights.len(), reference.len());
+        let max_diff = weights
+            .iter()
+            .zip(&reference)
+            .map(|(lhs, rhs)| (lhs - rhs).abs())
+            .fold(0.0, f64::max);
+        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
     }
 
     fn single_chromosome_keys(n_variants: usize) -> Vec<VariantKey> {
@@ -5498,10 +5311,6 @@ mod tests {
         ];
         assert_eq!(data.len(), n_samples * observed_variants);
 
-        let scaler = make_simple_scaler(&data, n_samples);
-        let mut source =
-            DenseBlockSource::new(&data, n_samples, observed_variants).expect("dense source");
-        let progress = Arc::new(NoopFitProgress);
         let config = LdResolvedConfig {
             window: LdResolvedWindow::Sites {
                 size: 3,
@@ -5510,29 +5319,7 @@ mod tests {
             ridge: DEFAULT_LD_RIDGE,
         };
 
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            observed_variants,
-            observed_variants,
-            config.clone(),
-            observed_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
-
-        let reference = compute_reference_ld_weights(&data, n_samples, &scaler, &config)
-            .expect("reference weights");
-
-        assert_eq!(weights.len(), reference.len());
-        let max_diff = weights
-            .iter()
-            .zip(reference.iter())
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .fold(0.0, f64::max);
-        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+        assert_ld_weights_match_reference(&data, n_samples, &config);
     }
 
     #[test]
@@ -5583,34 +5370,7 @@ mod tests {
             ridge: DEFAULT_LD_RIDGE,
         };
 
-        let scaler = make_simple_scaler(&data, n_samples);
-        let mut source =
-            DenseBlockSource::new(&data, n_samples, observed_variants).expect("dense source");
-        let progress = Arc::new(NoopFitProgress);
-
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            observed_variants,
-            observed_variants,
-            config.clone(),
-            observed_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
-
-        let reference = compute_reference_ld_weights(&data, n_samples, &scaler, &config)
-            .expect("reference weights");
-
-        assert_eq!(weights.len(), reference.len());
-        let max_diff = weights
-            .iter()
-            .zip(reference.iter())
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .fold(0.0, f64::max);
-        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+        assert_ld_weights_match_reference(&data, n_samples, &config);
     }
 
     #[test]
@@ -5625,10 +5385,6 @@ mod tests {
             }
         }
 
-        let scaler = make_simple_scaler(&data, n_samples);
-        let mut source =
-            DenseBlockSource::new(&data, n_samples, observed_variants).expect("dense source");
-        let progress = Arc::new(NoopFitProgress);
         let config = LdResolvedConfig {
             window: LdResolvedWindow::Sites {
                 size: 17,
@@ -5637,29 +5393,7 @@ mod tests {
             ridge: DEFAULT_LD_RIDGE,
         };
 
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            observed_variants,
-            observed_variants,
-            config.clone(),
-            observed_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
-
-        let reference = compute_reference_ld_weights(&data, n_samples, &scaler, &config)
-            .expect("reference weights");
-
-        assert_eq!(weights.len(), reference.len());
-        let max_diff = weights
-            .iter()
-            .zip(reference.iter())
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .fold(0.0, f64::max);
-        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+        assert_ld_weights_match_reference(&data, n_samples, &config);
     }
 
     #[test]
@@ -5689,34 +5423,7 @@ mod tests {
             ridge: DEFAULT_LD_RIDGE,
         };
 
-        let scaler = make_simple_scaler(&data, n_samples);
-        let mut source =
-            DenseBlockSource::new(&data, n_samples, observed_variants).expect("dense source");
-        let progress = Arc::new(NoopFitProgress);
-
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            observed_variants,
-            observed_variants,
-            config.clone(),
-            observed_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
-
-        let reference = compute_reference_ld_weights(&data, n_samples, &scaler, &config)
-            .expect("reference weights");
-
-        assert_eq!(weights.len(), reference.len());
-        let max_diff = weights
-            .iter()
-            .zip(reference.iter())
-            .map(|(lhs, rhs)| (lhs - rhs).abs())
-            .fold(0.0, f64::max);
-        assert!(max_diff < 1.0e-9, "max difference was {max_diff}");
+        assert_ld_weights_match_reference(&data, n_samples, &config);
     }
 
     #[test]
@@ -5745,7 +5452,6 @@ mod tests {
             }
         }
 
-        let scaler = make_simple_scaler(&data, n_samples);
         let config = LdResolvedConfig {
             window: LdResolvedWindow::Sites {
                 size: window,
@@ -5758,23 +5464,7 @@ mod tests {
                 .num_threads(threads)
                 .build()
                 .expect("thread pool")
-                .install(|| {
-                    let mut source = DenseBlockSource::new(&data, n_samples, observed_variants)
-                        .expect("dense source");
-                    let progress = Arc::new(NoopFitProgress);
-                    compute_ld_weights(
-                        &mut source,
-                        &scaler,
-                        observed_variants,
-                        64,
-                        config.clone(),
-                        observed_variants,
-                        &progress,
-                        Par::rayon(threads),
-                    )
-                    .expect("ld weights")
-                    .weights
-                })
+                .install(|| ld_weights(&data, n_samples, &config, 64, Par::rayon(threads)).1)
         };
 
         let serial = weights_with(1);
@@ -6083,7 +5773,7 @@ mod tests {
         solution[(center, 0)].max(0.0).sqrt().max(MIN_LD_WEIGHT)
     }
 
-    /// Runs `compute_ld_weights` over `data` and checks every weight against the
+    /// Runs the LD pass over `data` and checks every weight against the
     /// complete-pairs reference, given the windows the streaming schedule
     /// produces.
     ///
@@ -6103,16 +5793,6 @@ mod tests {
         let n_variants = data.len() / n_samples;
         assert_eq!(windows.len(), n_variants);
 
-        let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("dense source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed_variants) =
-            compute_variant_statistics(&mut source, n_variants, Par::Seq, stats_progress)
-                .expect("variant statistics");
-        assert_eq!(observed_variants, n_variants);
-
         let config = LdResolvedConfig {
             window: LdResolvedWindow::Sites {
                 size: window_size,
@@ -6120,19 +5800,7 @@ mod tests {
             },
             ridge: DEFAULT_LD_RIDGE,
         };
-        let progress = Arc::new(NoopFitProgress);
-        let weights = compute_ld_weights(
-            &mut source,
-            &scaler,
-            n_variants,
-            n_variants,
-            config,
-            n_variants,
-            &progress,
-            Par::Seq,
-        )
-        .expect("ld weights")
-        .weights;
+        let (scaler, weights) = ld_weights(data, n_samples, &config, n_variants, Par::Seq);
 
         let (standardized, observed) = standardize_with_mask(data, n_samples, &scaler);
 
