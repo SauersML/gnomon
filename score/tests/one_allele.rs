@@ -147,14 +147,18 @@ fn score_with(dir: &Path, genotypes: &str, weights: &str, options: &[&OsStr]) ->
     fs::write(dir.join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
     let out = dir.join("out").join(genotypes);
     let (weights, genotypes) = (dir.join("w.tsv"), dir.join(genotypes));
-    let arguments = [
+    let mut arguments = vec![
         weights.as_os_str(),
         genotypes.as_os_str(),
         OsStr::new("--emit-components"),
         OsStr::new("--out"),
         out.as_os_str(),
     ];
-    (run(SCORE_BIN, dir, &[&arguments[..], options].concat()), with_suffix(&out, "sscore"))
+    if genotypes.extension() == Some(OsStr::new("pgen")) {
+        arguments.extend(["--build", "38"].map(OsStr::new));
+    }
+    arguments.extend(options);
+    (run(SCORE_BIN, dir, &arguments), with_suffix(&out, "sscore"))
 }
 
 /// The output for a score with `count` variants and each person's sum and missing count.
