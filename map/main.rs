@@ -6,7 +6,7 @@ use super::fit::{
 use super::io::{
     DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
     ProjectionOutputPaths, SampleRecord, SelectionPlan, create_projection_matrix_sink,
-    create_projection_matrix_sink_at, fit_artifact_path, load_hwe_model,
+    create_projection_matrix_sink_at, fit_artifact_path, load_hwe_model, load_hwe_model_at,
     load_projection_model_from_path, save_fit_scores, save_fit_scores_at, save_fit_summary,
     save_fit_summary_at, save_hwe_model, save_hwe_model_at, save_projection_output_manifest,
     save_sample_manifest, save_sample_manifest_at,
@@ -1822,11 +1822,10 @@ fn run_project_inner(
     );
 
     let model_start = Instant::now();
-    // Load model: either from --model flag (built-in) or from adjacent hwe.json
-    let model = if let Some(name) = model_name {
-        load_builtin_model(name)?
-    } else {
-        load_hwe_model(&dataset)?
+    let model = match model_name {
+        Some(path) if path.ends_with(".json") => load_hwe_model_at(Path::new(path), &dataset)?,
+        Some(name) => load_builtin_model(name)?,
+        None => load_hwe_model(&dataset)?,
     };
     println!(
         "Model load time: {:.3}s",
