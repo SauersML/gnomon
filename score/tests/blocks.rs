@@ -10,7 +10,7 @@ use std::path::Path;
 
 use tempfile::tempdir;
 
-use super::cli_outputs::{assert_success, command, run, stage_inputs};
+use super::cli_outputs::{assert_success, run, stage_inputs};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -237,33 +237,6 @@ fn bed_block_partials_sum_to_the_total_exactly() -> TestResult {
     assert!(sidecar.ends_with(
         "b0000\t.\t.\t.\toutside_every_block\nb0001\t1\t0\t5000\thead\nb0002\t1\t5000\t20000\tmiddle\nb0003\t1\t30000\t30050\tempty\n"
     ), "{sidecar}");
-    Ok(())
-}
-
-#[test]
-fn a_cached_block_plan_reproduces_the_run() -> TestResult {
-    let tmp = tempdir()?;
-    let cache = tmp.path().join("cache");
-    let mut outputs = Vec::new();
-    for round in ["first", "second"] {
-        let dir = tmp.path().join(round);
-        let (genotypes, weights) = stage_inputs(&dir)?;
-        let output = command("score")
-            .current_dir(&dir)
-            .env("GNOMON_CACHE_DIR", &cache)
-            .args([weights.as_os_str(), genotypes.as_os_str()])
-            .args(["--blocks", "chrom"])
-            .output()?;
-        assert_success(&output);
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        assert_eq!(
-            stderr.contains("Reusing content-verified compiled variant plan"),
-            round == "second",
-            "{stderr}"
-        );
-        outputs.push(fs::read(dir.join("cohort_w.sscore"))?);
-    }
-    assert_eq!(outputs[0], outputs[1]);
     Ok(())
 }
 

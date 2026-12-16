@@ -23,12 +23,19 @@ import gnomon
 gnomon.score(
     "PGS004536,PGS001320",
     "/data/cohort/arrays",
-    reference="/cache/hg38.fa",
     build="38",
-    panel="/cache/1kg_panel.vcf",
-    inferred_sex="male",
     emit_components=False,
     out="/data/cohort/results",
+    leave_out_joint_rows=False,
+)
+
+# Place one person's calls on the alleles of a reference panel before scoring.
+gnomon.score(
+    "PGS004536",
+    "/data/genome.vcf.gz",
+    reference="/cache/hg38.fa",
+    panel="/cache/1kg_panel.vcf",
+    inferred_sex="male",
 )
 
 # A genome from a sequencing laboratory: leave the calls missing whose FILTER is

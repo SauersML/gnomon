@@ -45,10 +45,11 @@ class RangeHandler(BaseHTTPRequestHandler):
                 self.wfile.write(handle.read())
             return
         match = re.fullmatch(r"bytes=(\d+)-(\d+)", header)
-        if match is None or int(match[1]) > int(match[2]) or int(match[2]) >= size:
+        if match is None or int(match[1]) > int(match[2]) or int(match[1]) >= size:
             self.send_error(416)
             return
-        start, end = int(match[1]), int(match[2])
+        # A range that runs past the end is served up to it.
+        start, end = int(match[1]), min(int(match[2]), size - 1)
         self.send_response(206)
         self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.send_header("Content-Length", str(end - start + 1))

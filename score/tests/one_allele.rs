@@ -550,8 +550,8 @@ fn a_gvcf_scores_as_the_same_persons_vcf() {
     assert_success(&output);
     assert_eq!(fs::read_to_string(scores).unwrap(), expected(7, &[("20001002.0", 3)]));
     let said = messages(&output);
-    assert!(said.contains("7 of 14 score rows are not scored: they lie inside reference blocks"), "{said}");
-    let without_data = "2 reference call(s) at 2 scored site(s) are missing because the file has no data for them";
+    assert!(said.contains("7 of 14 weights are not scored: they lie inside reference blocks"), "{said}");
+    let without_data = "2 call(s) of 1 person(s) at 2 site(s) are missing because the file has no data for them";
     assert!(said.contains(without_data) && said.contains("Examples: 1:1071, 1:1081"), "{said}");
 
     let genome = dir.path().join("genome.fa");
@@ -588,8 +588,9 @@ fn bases(mut state: u64, len: usize) -> String {
 
 /// A man's consumer file, which writes what he carries and never an allele he lacks, scores and
 /// stands on a model's components as his PLINK and VCF files do: on the score's build, lifted to it,
-/// with calls placed on a panel, and written on the opposite strand. A file too short to show its
-/// build is refused.
+/// with calls placed on a panel, and written on the opposite strand. Each run says how many of its
+/// lines cannot be read. A file too short to show its build is refused, and so is one on another
+/// build than the score when the chain file that leads there cannot be read.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
@@ -666,7 +667,8 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             format!("chain 1000 chr{name} {from} + 0 {from} chr{name} {to} + {SHIFT} {to} {id}\n{from}\n\n")
         })
         .collect();
-    fs::write(chains.join("hg19ToHg38.over.chain"), chain).unwrap();
+    let chain_file = chains.join("hg19ToHg38.over.chain");
+    fs::write(&chain_file, chain).unwrap();
     let panel = dir.path().join("sites.vcf");
     let sites: String = rows[..2]
         .iter()
@@ -686,7 +688,12 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
         ("opposite", &filler[..], 0, true, None),
         ("opposite_lifted", &filler[..], SHIFT, true, None),
         ("too_short", &filler[..0], 0, false, None),
+        ("without_a_chain", &filler[..], SHIFT, false, None),
     ] {
+        if name == "without_a_chain" {
+            fs::remove_file(&chain_file).unwrap();
+            fs::create_dir(&chain_file).unwrap();
+        }
         let mut calls = String::from("# rsid\tchromosome\tposition\tgenotype\n");
         for (index, row) in filler.iter().chain(&rows).enumerate() {
             let (reference, alternate) = (row.reference, row.alternates[0]);
@@ -711,6 +718,8 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             let position = row.position as usize - shift;
             calls.push_str(&format!("rs{index}\t{}\t{position}\t{genotype}\n", row.chromosome));
         }
+        let broken = if name == "same_build" { 300 } else { 0 };
+        (0..broken).for_each(|index| calls.push_str(&format!("broken{index}\t1\t{}\n", 1001 + index)));
         let file = dir.path().join(format!("{name}.txt"));
         fs::write(&file, calls).unwrap();
         let out = dir.path().join("out").join(name);
@@ -728,13 +737,25 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             command.arg("--panel").arg(panel);
         }
         let output = command.output().unwrap();
-        if filler.is_empty() {
+        let advice = match name {
+            "too_short" => Some("--build GRCh37 or --build GRCh38"),
+            "without_a_chain" => Some("or add --build with the build that the file is on"),
+            _ => None,
+        };
+        if let Some(advice) = advice {
             let error = String::from_utf8_lossy(&output.stderr);
-            assert!(!output.status.success() && error.contains("--build GRCh37 or --build GRCh38"), "{error}");
+            assert!(!output.status.success() && error.contains(advice), "{error}");
+            assert!(!error.contains("--input-build"), "{error}");
             assert!(!with_suffix(&out, "sscore").exists());
             continue;
         }
         assert_success(&output);
+        // The second run takes the stored conversion.
+        for output in [&output, &command.output().unwrap()] {
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(said.contains("> Warning: 300 of 2707 record(s) of the input could not be read"), broken > 0, "{name}: {said}");
+            assert_eq!(said.contains("could not be read"), broken > 0, "{name}: {said}");
+        }
         // The converter names the person after the file.
         let want = want.replace("P1\t", &format!("{name}\t"));
         assert_eq!(fs::read_to_string(with_suffix(&out, "sscore")).unwrap(), want);

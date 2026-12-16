@@ -1,42 +1,25 @@
-// ========================================================================================
-//
-//                               The strategic orchestrator: Gnomon
-//
-// ========================================================================================
-//
-// This module is the central nervous system and active conductor of the application.
-// Its sole responsibility is to orchestrate the high-performance pipeline defined in
-// the other modules. It owns all major resources and manages the application lifecycle
-// from argument parsing to final output.
-
-#![deny(dead_code)]
-#![deny(unused_imports)]
+//! `gnomon score`: from its arguments to its files.
 
 use clap::Args;
 use gnomon::adapt_plink2::GenomeBuild;
-use gnomon::output::parse_out_prefix;
-use gnomon::score::download;
-use gnomon::score::genotype_convert;
-use gnomon::score::genotype_convert::{InputFormat, detect_input_format};
-use gnomon::score::io::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
-use gnomon::score::native_vcf::{self, NativeOptions, NativeVcfScoreResult};
-use gnomon::score::pipeline::{self, MemoryBudget, PipelineContext};
-use gnomon::score::prepare;
-use gnomon::score::prepare::blocks::BlockPartition;
-use gnomon::score::reformat;
-use gnomon::score::types::{GenomicRegion, PreparationResult};
+use gnomon::calls::{BedCalls, CallSource, PgenCalls, VariantCalls};
+use gnomon::files::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
+use gnomon::output::{parse_out_prefix, prefixed_path};
+use gnomon::pipeline_error::PipelineError;
+use gnomon::score::blocks::BlockPartition;
+use gnomon::score::filesets::{genotype_table, named_table, strip_fileset_extension};
+use gnomon::score::genotype_convert::{ConvertOptions, InputFormat, detect_input_format, ensure_plink_format};
+use gnomon::score::run::{Options, score};
+use gnomon::score::types::{GenomicRegion, ScoreFiles};
 use gnomon::terms::Sex;
 use natord::compare;
-use rayon::prelude::*;
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 // ========================================================================================
 //                              Command-line interface definition
@@ -59,14 +42,58 @@ pub struct ScoreInputs {
     #[arg(long, value_name = "VCF")]
     pub panel: Option<PathBuf>,
 
-    /// The sample's sex, when it is known; --panel otherwise infers it from the whole VCF
+    /// The sample's sex, when it is known, for consumer (DTC) text and --panel inputs. Without this
+    /// it is inferred from the whole file
     #[arg(long, value_enum, value_name = "SEX")]
     pub inferred_sex: Option<Sex>,
 
-    /// Leave the calls of VCF and BCF records missing whose FILTER is neither PASS nor missing.
-    /// Without this they count, and the run says how many there were
+    /// Leave the calls of VCF, BCF and .pvar records missing whose FILTER is neither PASS nor
+    /// missing. Without this they count, and the run says how many there were. For the scores
+    /// only: `gnomon all` projects the samples and calls their sex from these calls all the same
     #[arg(long)]
     pub set_failed_calls_missing: bool,
+
+    /// Score a PGS Catalog file without its rows for an interaction, a haplotype or a diplotype
+    /// instead of refusing it. The output then says how many rows and how much weight are missing
+    #[arg(long)]
+    pub leave_out_joint_rows: bool,
+}
+
+impl ScoreInputs {
+    /// Refuses an option that does nothing for these genotypes. The scores would be the same
+    /// without it, and the user would believe otherwise.
+    pub fn refuse_unused(&self, genotypes: &Path, format: InputFormat) -> Result<(), String> {
+        let variant_file = matches!(format, InputFormat::Vcf | InputFormat::Bcf);
+        let plink = format == InputFormat::Plink;
+        let (path, genotypes) = (genotypes, genotypes.display());
+        if self.panel.is_some() && plink {
+            return Err(format!(
+                "--panel places the calls of a consumer (DTC) text file, or of a VCF or BCF of one person, on the panel's alleles. '{genotypes}' is a PLINK fileset, which is scored with the alleles it has: leave --panel out."
+            ));
+        }
+        if self.reference.is_some() && plink {
+            return Err(format!(
+                "--reference is for a consumer (DTC) text file, a VCF or a BCF. No reference genome is read for the PLINK fileset '{genotypes}': leave --reference out."
+            ));
+        }
+        if self.inferred_sex.is_some() && (plink || variant_file && self.panel.is_none()) {
+            return Err(format!(
+                "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel. It is not used for '{genotypes}': leave --inferred-sex out."
+            ));
+        }
+        // A fileset that cannot be found gets its own error later.
+        let has_filter = || match format {
+            InputFormat::Vcf | InputFormat::Bcf => true,
+            InputFormat::Plink => resolve_filesets(path).map_or(true, |tables| gnomon::files::is_pgen_path(&tables[0])),
+            InputFormat::Dtc => false,
+        };
+        if self.set_failed_calls_missing && !has_filter() {
+            return Err(format!(
+                "--set-failed-calls-missing needs a VCF, BCF or .pgen: '{genotypes}' has no FILTER."
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Args, Debug)]
@@ -175,16 +202,6 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         )
         .into());
     }
-    let cache_dir = score_cache_dir(args.out.as_deref(), &args.score);
-    if let Some(dir) = cache_dir.as_deref() {
-        fs::create_dir_all(dir).map_err(|e| {
-            format!(
-                "Could not create the score-file cache directory '{}': {e}",
-                dir.display()
-            )
-        })?;
-    }
-
     let input_format = detect_input_format(&args.genotypes).ok_or_else(|| {
         format!(
             "Could not determine input format for '{}'. Expected PLINK (.bed/.bim/.fam), VCF (.vcf, .vcf.gz), BCF (.bcf), or DTC text (.txt).",
@@ -192,27 +209,12 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         )
     })?;
 
+    args.inputs.refuse_unused(&args.genotypes, input_format)?;
     let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
-    if args.inputs.set_failed_calls_missing && !variant_file {
-        return Err(format!(
-            "--set-failed-calls-missing needs a VCF or BCF: gnomon reads no FILTER from '{}'. For a .pgen, leave out the variants that failed first, with plink2 --var-filter.",
-            args.genotypes.display()
-        )
-        .into());
-    }
-    let use_native_vcf = variant_file && args.inputs.panel.is_none();
     if variant_file && args.inputs.panel.is_some() {
         eprintln!(
             "> --panel supplied; using PLINK conversion path so panel harmonization is applied."
         );
-    }
-
-    if use_native_vcf && blocks.is_some() {
-        return Err(format!(
-            "--blocks scores PLINK and PGEN filesets, and VCF/BCF through --panel; convert '{}' to PLINK first (plink2 --vcf ... --make-bed).",
-            args.genotypes.display()
-        )
-        .into());
     }
 
     // A PLINK input names the results after its first fileset, and any other after its file.
@@ -221,17 +223,17 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         InputFormat::Vcf | InputFormat::Bcf | InputFormat::Dtc => None,
     };
     // Said before a score is downloaded.
-    if args.build.is_none()
-        && filesets.iter().flatten().any(|table| gnomon::files::is_pgen_path(table))
-    {
+    let pgen = filesets.as_ref().is_some_and(|tables| gnomon::files::is_pgen_path(&tables[0]));
+    if args.build.is_none() && pgen {
         return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
     }
+    let failed_missing = args.inputs.set_failed_calls_missing;
     let named_after = match &filesets {
         Some(filesets) => fileset_prefix(&filesets[0]),
         None => without_format_extension(&args.genotypes),
     };
     let output_path = match args.out.as_deref() {
-        Some(prefix) => gnomon::output::prefixed_path(prefix, "sscore"),
+        Some(prefix) => prefixed_path(prefix, "sscore"),
         None => default_output_path(&named_after, &out_suffix),
     };
     ensure_output_absent(&output_path)?;
@@ -242,124 +244,52 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         ensure_output_absent(sidecar)?;
     }
 
+    let mut genome_build = args.build.map(|build| (build, "--build"));
+    let mut source = match &filesets {
+        Some(filesets) => open_filesets(filesets, failed_missing)?,
+        None if variant_file && args.inputs.panel.is_none() => open_variants(&args)?,
+        None => {
+            // To GRCh38 where the user names no build.
+            let source = "the input was converted to it; --build GRCh37 keeps the positions of a GRCh37 input";
+            genome_build = genome_build.or(Some((GenomeBuild::Grch38, source)));
+            open_filesets(&resolve_filesets(&convert(&args)?)?, false)?
+        }
+    };
     let (resolved_score_files, score_regions_map) = resolve_score_files(
         &args.score,
         &score_arg_str,
         args.out.as_deref().unwrap_or(&named_after),
     )?;
+
     if resolved_score_files.is_empty() {
         return Err("No score files were found or resolved.".into());
     }
+
     let score_regions_ref = (!score_regions_map.is_empty()).then_some(&score_regions_map);
 
-    if use_native_vcf {
-        eprintln!("> Using native noodles streaming scorer for VCF/BCF input.");
-        eprintln!(
-            "> Normalizing and preparing {} score file(s)...",
-            resolved_score_files.len()
-        );
-        let prep_start = Instant::now();
-        let native_score_files = normalize_score_files(&resolved_score_files, cache_dir.as_deref())?;
-        let builds = native_vcf::Builds::read(args.build, &resolved_score_files)?;
-        let native_result = native_vcf::score_vcf_streaming_with(
-            &args.genotypes,
-            &native_score_files,
-            args.inputs.keep.as_deref(),
-            score_regions_ref,
-            NativeOptions {
-                reference: args.inputs.reference.as_deref(),
-                unmatched_report: args.unmatched_report.as_deref(),
-                set_failed_calls_missing: args.inputs.set_failed_calls_missing,
-                builds: Some(&builds),
-            },
-        )?;
-        eprintln!(
-            "> Native VCF scoring complete in {:.2?}. Found {} individuals to score and {} overlapping score variants across {} score(s).",
-            prep_start.elapsed(),
-            native_result.person_iids.len(),
-            native_result.matched_variants,
-            native_result.score_names.len()
-        );
-
-        finalize_and_write_native_output(
-            &output_path,
-            &native_result,
-            score_regions_ref,
-            args.emit_components,
-        )?;
-        let matched_path = output_path.with_extension("matched.tsv");
-        native_result.coverage.report(&matched_path, native_result.score_names.iter())?;
-
-        eprintln!(
-            "\nSuccess! Total execution time: {:.2?}",
-            overall_start_time.elapsed()
-        );
-        return Ok(output_path);
-    }
-
-    // DTC inputs, and VCF/BCF inputs with --panel, are converted to PLINK. Under --out the
-    // conversion cache joins the score-file caches under PREFIX's directory, so nothing is
-    // written beside the genotypes.
-    let filesets = match filesets {
-        Some(filesets) => filesets,
-        None => resolve_filesets(&genotype_convert::ensure_plink_format(
-            &args.genotypes,
-            args.inputs.reference.as_deref(),
-            args.build,
-            args.inputs.panel.as_deref(),
-            args.inputs.inferred_sex,
-            args.inputs.set_failed_calls_missing,
-            args.out.as_deref().and(cache_dir.as_deref()),
-        )?)?,
-    };
-
-    let prep_result = run_preparation_phase(
-        &filesets,
-        &resolved_score_files,
-        args.inputs.keep.as_deref(),
-        score_regions_ref,
-        cache_dir.as_deref(),
-        blocks.as_ref(),
-        args.blocks_max,
-        args.unmatched_report.as_deref(),
+    eprintln!("> Scoring {} with {} score file(s)...", args.genotypes.display(), resolved_score_files.len());
+    let started = Instant::now();
+    let scored = score(
+        &mut *source,
+        &ScoreFiles {
+            paths: &resolved_score_files,
+            regions: score_regions_ref,
+            genome_build,
+            leave_out_joint_rows: args.inputs.leave_out_joint_rows,
+        },
+        &Options {
+            keep: args.inputs.keep.as_deref(),
+            blocks: blocks.as_ref(),
+            blocks_max: args.blocks_max,
+            unmatched_report: args.unmatched_report.as_deref(),
+            ..Options::default()
+        },
     )?;
-    let memory_budget = MemoryBudget::default();
-    pipeline::preflight_memory(&prep_result, memory_budget)?;
-
-    // --- Phase 2: Resource Allocation ---
-    // A read-only context is created, which allocates all necessary memory pools
-    // for the pipeline to use.
-    let context =
-        PipelineContext::with_budget(Arc::clone(&prep_result), memory_budget, args.build);
-    eprintln!("> Resource allocation complete.");
-
-    // --- Phase 3: Pipeline Execution ---
-    // This is the primary compute phase. It is a synchronous, blocking call that
-    // returns the final, aggregated results upon completion.
-    let computation_start = Instant::now();
-    let (final_scores, final_counts) = pipeline::run(&context)?;
-    eprintln!(
-        "> Computation finished. Total pipeline time: {:.2?}",
-        computation_start.elapsed()
-    );
-
-    // --- Phase 4: Finalization & Output ---
-    // After all computation is complete, this synchronous phase writes the
-    // final scores to the output path chosen before preparation.
-    finalize_and_write_output(
-        &output_path,
-        &prep_result,
-        &final_scores,
-        &final_counts,
-        score_regions_ref,
-        args.emit_components,
-    )?;
-    // With --blocks, a score's blocks follow it.
-    let names = prep_result
-        .score_names
-        .iter()
-        .step_by(blocks.as_ref().map_or(1, BlockPartition::columns_per_score));
-    prep_result.coverage.report(&output_path.with_extension("matched.tsv"), names)?;
+    eprintln!("> Scored {} people in {:.2?}.", scored.people.len(), started.elapsed());
+    scored.failed_filters.report("scored", failed_missing);
+    scored.write(&output_path, score_regions_ref, args.emit_components)?;
+    eprintln!("> {} columns written to {}", scored.columns.len(), output_path.display());
+    scored.coverage.report(&output_path.with_extension("matched.tsv"), scored.scores.iter())?;
     if let (Some(partition), Some(sidecar)) = (&blocks, sidecar_path.as_deref()) {
         gnomon::output::write_atomically(sidecar, |writer| partition.write_sidecar(writer))?;
         eprintln!("> Block intervals written to {}", sidecar.display());
@@ -370,6 +300,31 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         overall_start_time.elapsed()
     );
     Ok(output_path)
+}
+
+/// Opens the VCF or BCF, or the directory of them, that `args` name.
+fn open_variants(args: &ScoreArgs) -> Result<Box<dyn CallSource>, PipelineError> {
+    let mut source = VariantCalls::open(&args.genotypes)?;
+    if let Some(genome) = args.inputs.reference.as_deref() {
+        source = source.with_reference(genome)?;
+    }
+    Ok(Box::new(if args.inputs.set_failed_calls_missing { source.failed_calls_missing() } else { source }))
+}
+
+/// The prefix of the PLINK fileset that the consumer file, or for --panel the VCF or BCF, of `args` is
+/// converted to. Under --out that goes under PREFIX's directory, beside downloaded score files, so
+/// nothing is written beside the genotypes.
+fn convert(args: &ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let cache_root = args.out.as_deref().map(cache_dir_beside);
+    let options = ConvertOptions {
+        reference: args.inputs.reference.as_deref(),
+        build: args.build,
+        panel: args.inputs.panel.as_deref(),
+        sex: args.inputs.inferred_sex,
+        set_failed_calls_missing: args.inputs.set_failed_calls_missing,
+        cache_root: cache_root.as_deref(),
+    };
+    ensure_plink_format(&args.genotypes, &options)
 }
 
 /// The `--blocks` sidecar beside an `.sscore`: `<stem>.blocks.tsv`.
@@ -398,12 +353,7 @@ fn genotype_input_exists(path: &Path) -> bool {
     if is_remote_prefix(path) || path.exists() {
         return true;
     }
-    ["bed", "pgen"].iter().any(|extension| {
-        let mut candidate = path.as_os_str().to_os_string();
-        candidate.push(".");
-        candidate.push(extension);
-        Path::new(&candidate).exists()
-    })
+    ["bed", "pgen"].iter().any(|extension| prefixed_path(path, extension).exists())
 }
 
 fn is_remote_prefix(path: &Path) -> bool {
@@ -432,13 +382,18 @@ fn default_output_path(genotypes: &Path, scores: &str) -> PathBuf {
 fn without_format_extension(path: &Path) -> PathBuf {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let lower = name.to_ascii_lowercase();
-    [".vcf.gz", ".vcf", ".bcf", ".txt", ".csv"]
+    [".vcf.bgz", ".vcf.gz", ".bcf.bgz", ".bcf.gz", ".vcf", ".bcf", ".txt", ".csv"]
         .iter()
         .find(|extension| lower.ends_with(**extension) && lower.len() > extension.len())
         .map_or_else(
             || path.to_path_buf(),
             |extension| path.with_file_name(&name[..name.len() - extension.len()]),
         )
+}
+
+/// Where a run whose files are named after `prefix` keeps its caches.
+pub fn cache_dir_beside(prefix: &Path) -> PathBuf {
+    local_dir(prefix).join("gnomon_score_cache")
 }
 
 fn resolve_score_files(
@@ -448,637 +403,39 @@ fn resolve_score_files(
 ) -> Result<(Vec<PathBuf>, HashMap<String, GenomicRegion>), Box<dyn Error + Send + Sync>> {
     if !score_arg.exists() && score_arg_str.contains("PGS") {
         let scores_cache_dir = cache_dir_beside(cache_anchor);
-        let resolved = download::resolve_and_download_scores(score_arg_str, &scores_cache_dir)?;
+        let resolved = gnomon::score::download::resolve_and_download_scores(score_arg_str, &scores_cache_dir)?;
         return Ok((resolved.paths, resolved.regions));
     }
 
-    let files: Vec<PathBuf> = if score_arg.is_dir() {
-        let mut source_files: Vec<(PathBuf, String)> = Vec::new();
-        let mut cache_files: Vec<(PathBuf, String, fs::Metadata)> = Vec::new();
-        let mut source_metadata: std::collections::HashMap<String, fs::Metadata> =
-            std::collections::HashMap::new();
-
-        // Each entry costs a metadata round trip, so every entry is looked up at once.
-        let entries: Vec<PathBuf> = fs::read_dir(score_arg)?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .collect();
-        let described: Vec<(PathBuf, Option<fs::Metadata>)> = entries
-            .into_par_iter()
-            .map(|path| {
-                let metadata = fs::metadata(&path).ok();
-                (path, metadata)
-            })
-            .collect();
-
-        for (path, metadata) in described {
-            let Some(metadata) = metadata.filter(fs::Metadata::is_file) else {
-                continue;
-            };
-
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-
-            if name.ends_with(".gnomon.tsv") {
-                if let Some(stem) = name.strip_suffix(".gnomon.tsv") {
-                    cache_files.push((path, stem.to_string(), metadata));
-                }
-            } else if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) {
-                source_metadata.insert(stem.clone(), metadata);
-                source_files.push((path, stem));
-            }
-        }
-
-        let mut final_files = Vec::with_capacity(source_files.len() + cache_files.len());
-        let mut covered_stems = std::collections::HashSet::new();
-
-        // A previous run left each score file's sorted copy beside it as
-        // `<stem>.sorted.gnomon.tsv`, which also ends in `.gnomon.tsv`. Only
-        // `sorted_native_score_path` writes that name, so every such entry is
-        // gnomon's own derivative, of a native `<stem>.tsv` as much as of a
-        // `<stem>.gnomon.tsv` conversion, and the scorer derives it again from
-        // the source it belongs to. Counting it as a score file made every repeat
-        // run over a directory of native files fail with a duplicate score ID.
-        cache_files.retain(|(_, stem, _)| !stem.ends_with(".sorted"));
-
-        // A copy an older gnomon converted is converted again from its source. Each
-        // stamp costs a round trip, so every copy is checked at once.
-        let cache_files: Vec<(PathBuf, String, bool)> = cache_files
-            .into_par_iter()
-            .map(|(path, stem, cache_metadata)| {
-                let keep_cache = match source_metadata.get(&stem) {
-                    Some(source) => {
-                        derived_copy_is_fresh(source, &cache_metadata)
-                            && reformat::conversion_is_current(&path)
-                    }
-                    None => true,
-                };
-                (path, stem, keep_cache)
-            })
-            .collect();
-        for (path, stem, keep_cache) in cache_files {
-            if keep_cache {
-                final_files.push(path);
-                covered_stems.insert(stem);
-            }
-        }
-
-        for (path, stem) in source_files {
-            if !covered_stems.contains(&stem) {
-                final_files.push(path);
-            }
-        }
-
-        final_files
+    let files = if score_arg.is_dir() {
+        score_files_in(score_arg)?
     } else {
         vec![score_arg.to_path_buf()]
     };
-
     Ok((files, HashMap::new()))
 }
 
-fn read_label_from_cached_file(path: &Path) -> Result<String, Box<dyn Error + Send + Sync>> {
-    use std::fs::File;
-    use std::io::{BufRead, BufReader};
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let line = line?;
-        if line.starts_with('#') || line.trim().is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 4 {
-            return Ok(cols[3].to_string());
-        }
-        return Err(format!("Invalid header in cached file '{}'", path.display()).into());
-    }
-    Err(format!("Empty cached file '{}'", path.display()).into())
-}
-
-fn read_score_names_from_cached_file(
-    path: &Path,
-) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
-    use std::fs::File;
-    use std::io::{BufRead, BufReader};
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let line = line?;
-        if line.starts_with('#') || line.trim().is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 4
-            && cols[0] == "variant_id"
-            && cols[1] == "effect_allele"
-            && cols[2] == "other_allele"
-        {
-            return Ok(cols[3..].iter().map(|s| s.to_string()).collect());
-        }
-        return Err(format!("Invalid header in cached file '{}'", path.display()).into());
-    }
-    Err(format!("Empty cached file '{}'", path.display()).into())
-}
-
-/// Where a run whose files are named after `prefix` keeps its caches.
-pub fn cache_dir_beside(prefix: &Path) -> PathBuf {
-    local_dir(prefix).join("gnomon_score_cache")
-}
-
-/// Where normalized and sorted score-file caches go. `None` keeps each beside its
-/// score file, as always. `--out` moves them under the prefix's directory, and a
-/// score directory this process cannot write sends them to the user's cache
-/// directory, so neither case writes beside the score files.
-fn score_cache_dir(out: Option<&Path>, score_arg: &Path) -> Option<PathBuf> {
-    if let Some(prefix) = out {
-        return Some(cache_dir_beside(prefix));
-    }
-    // PGS Catalog IDs download into a cache directory gnomon creates itself.
-    if !score_arg.exists() {
-        return None;
-    }
-    let score_dir = if score_arg.is_dir() {
-        score_arg
-    } else {
-        score_arg
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-    };
-    if directory_is_writable(score_dir) {
-        return None;
-    }
-    let cache_dir = dirs::cache_dir()?.join("gnomon").join("score_cache");
-    eprintln!(
-        "> Score directory '{}' is not writable; caching converted score files under '{}'.",
-        score_dir.display(),
-        cache_dir.display()
-    );
-    Some(cache_dir)
-}
-
-/// Whether this process can create files in `dir`, found by creating one:
-/// permission bits alone miss read-only mounts and ACLs.
-fn directory_is_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".gnomon-write-probe.{}", std::process::id()));
-    match OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(file) => {
-            drop(file);
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(e) => e.kind() == io::ErrorKind::AlreadyExists,
-    }
-}
-
-/// Names a cache entry for `source` inside a dedicated cache directory. Runs on
-/// different score files share that directory, so the name carries a key over
-/// this build and the source's identity (canonical path, size, modification
-/// time): an edited, replaced or re-pointed source, or another gnomon build,
-/// misses instead of reading an entry made from something else.
-fn keyed_cache_path(cache_dir: &Path, source: &Path, suffix: &str) -> PathBuf {
-    fn update_field(hasher: &mut Sha256, bytes: &[u8]) {
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-    }
-
-    let mut hasher = Sha256::new();
-    update_field(&mut hasher, env!("CARGO_PKG_VERSION").as_bytes());
-    update_field(&mut hasher, env!("GNOMON_BUILD_TIMESTAMP").as_bytes());
-    let canonical = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    update_field(&mut hasher, canonical.as_os_str().as_encoded_bytes());
-    if let Ok(metadata) = fs::metadata(source) {
-        hasher.update(metadata.len().to_le_bytes());
-        let modified_nanos = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |since| since.as_nanos());
-        hasher.update(modified_nanos.to_le_bytes());
-    }
-    let key = hex::encode(&hasher.finalize()[..8]);
-    let stem = source
-        .file_stem()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|| "score".into());
-    cache_dir.join(format!("{stem}.{key}.{suffix}"))
-}
-
-fn sorted_native_score_path(path: &Path, cache_dir: Option<&Path>) -> PathBuf {
-    if let Some(dir) = cache_dir {
-        return keyed_cache_path(dir, path, "sorted.gnomon.tsv");
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|| "score".into());
-    parent.join(format!("{stem}.sorted.gnomon.tsv"))
-}
-
-/// Whether a copy gnomon derived from `source`, a converted or a sorted score file,
-/// was written after the source last changed.
-///
-/// On Unix that is the source's change time. The kernel sets it on every write and
-/// no copy tool can restore it, so a file replaced under an older modification time,
-/// as `cp -p` and `rsync -t` leave it, still reads as changed. Timestamps advance in
-/// coarse ticks, so a copy stamped in the same tick as a change is not trusted.
-fn derived_copy_is_fresh(source: &fs::Metadata, derived: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (derived.mtime(), derived.mtime_nsec()) > (source.ctime(), source.ctime_nsec())
-    }
-    #[cfg(not(unix))]
-    {
-        match (source.modified(), derived.modified()) {
-            (Ok(changed), Ok(written)) => written > changed,
-            _ => false,
+/// The files of a directory, apart from hidden ones.
+fn score_files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with('.') && entry.path().is_file() {
+            files.push(entry.path());
         }
     }
+    Ok(files)
 }
 
-/// Writes the sorted copy of each native score file that lacks a fresh one.
-///
-/// `freshly_converted` names the files this run just wrote with
-/// `reformat_pgs_file`. Those can neither warn nor fail to parse, so each
-/// maximal run of them is sorted in parallel; every other file is sorted on its
-/// own, in order, so warnings and the first error come out as they always did
-/// and no file after a failing one is touched.
-fn sort_native_score_files(
-    native_score_files: Vec<PathBuf>,
-    freshly_converted: &HashSet<PathBuf>,
-    cache_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
-    let needs_sort =
-        |path: &Path, sorted_path: &Path| match (fs::metadata(path), fs::metadata(sorted_path)) {
-            (Ok(source), Ok(sorted)) => !derived_copy_is_fresh(&source, &sorted),
-            _ => true,
-        };
-    let pairs: Vec<(PathBuf, PathBuf)> = native_score_files
-        .into_iter()
-        .map(|path| {
-            let sorted_path = sorted_native_score_path(&path, cache_dir);
-            (path, sorted_path)
-        })
-        .collect();
-
-    // Deciding every file up front is only the same as deciding each just before
-    // sorting it when no sort writes a path another file reads or writes.
-    let mut touched = HashSet::with_capacity(2 * pairs.len());
-    let independent = pairs.iter().all(|(_, sorted_path)| touched.insert(sorted_path))
-        && pairs.iter().all(|(path, _)| !touched.contains(path));
-    if !independent {
-        for (path, sorted_path) in &pairs {
-            if needs_sort(path, sorted_path) {
-                reformat::sort_native_file(path, sorted_path)?;
-            }
-        }
-        let mut sorted_files: Vec<PathBuf> =
-            pairs.into_iter().map(|(_, sorted_path)| sorted_path).collect();
-        sorted_files.sort();
-        sorted_files.dedup();
-        return Ok(sorted_files);
+/// Opens the genotype tables of one cohort, all `.bed` or all `.pgen`, these with the calls of records
+/// that failed a filter `failed_missing`.
+fn open_filesets(tables: &[PathBuf], failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
+    if !gnomon::files::is_pgen_path(&tables[0]) {
+        return Ok(Box::new(BedCalls::open(tables)?));
     }
-
-    // Each decision is a few metadata round trips, made for every file at once.
-    let plan: Vec<(PathBuf, PathBuf, bool)> = pairs
-        .into_par_iter()
-        .map(|(path, sorted_path)| {
-            let should_sort = needs_sort(&path, &sorted_path);
-            (path, sorted_path, should_sort)
-        })
-        .collect();
-    let is_parallel = |(path, _, should_sort): &(PathBuf, PathBuf, bool)| {
-        !should_sort || freshly_converted.contains(path)
-    };
-
-    let mut start = 0;
-    while start < plan.len() {
-        let run = plan[start..]
-            .iter()
-            .position(|item| !is_parallel(item))
-            .unwrap_or(plan.len() - start);
-        if run == 0 {
-            let (path, sorted_path, should_sort) = &plan[start];
-            if *should_sort {
-                reformat::sort_native_file(path, sorted_path)?;
-            }
-            start += 1;
-            continue;
-        }
-        let results: Vec<Result<(), reformat::ReformatError>> = plan[start..start + run]
-            .par_iter()
-            .map(|(path, sorted_path, should_sort)| {
-                if *should_sort {
-                    reformat::sort_native_file(path, sorted_path)
-                } else {
-                    Ok(())
-                }
-            })
-            .collect();
-        for result in results {
-            result?;
-        }
-        start += run;
-    }
-
-    let mut sorted_files: Vec<PathBuf> = plan
-        .into_iter()
-        .map(|(_, sorted_path, _)| sorted_path)
-        .collect();
-    sorted_files.sort();
-    sorted_files.dedup();
-    Ok(sorted_files)
+    let source = PgenCalls::open(tables)?;
+    Ok(Box::new(if failed_missing { source.failed_calls_missing() } else { source }))
 }
-
-fn normalize_score_files(
-    score_files: &[PathBuf],
-    cache_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
-    type BoxError = Box<dyn Error + Send + Sync>;
-    enum Prep {
-        Resolved(PathBuf),
-        Pending(PathBuf, PathBuf),
-    }
-    enum Class {
-        Native,
-        Cached(PathBuf),
-        Pending(PathBuf),
-    }
-
-    // Every file is classified at once: a header sniff and, for a file that needs
-    // converting, a look at its cache. Each is a round trip on a network filesystem,
-    // so a directory of many small score files waits on them in parallel. Messages
-    // and the first error still come out in file order.
-    let classified: Vec<Result<(Class, Result<(), BoxError>), String>> = score_files
-        .par_iter()
-        .map(
-            |score_file_path| match reformat::is_gnomon_native_format(score_file_path) {
-                Ok(true) => Ok((
-                    Class::Native,
-                    read_label_from_cached_file(score_file_path).map(drop),
-                )),
-                Ok(false) => {
-                    let new_path = match cache_dir {
-                        Some(dir) => keyed_cache_path(dir, score_file_path, "gnomon.tsv"),
-                        None => score_file_path.with_extension("gnomon.tsv"),
-                    };
-                    let fresh = match (fs::metadata(score_file_path), fs::metadata(&new_path)) {
-                        (Ok(source), Ok(cache)) => {
-                            derived_copy_is_fresh(&source, &cache)
-                                && reformat::conversion_is_current(&new_path)
-                        }
-                        _ => false,
-                    };
-                    if fresh {
-                        let header = read_label_from_cached_file(&new_path).map(drop);
-                        Ok((Class::Cached(new_path), header))
-                    } else {
-                        Ok((Class::Pending(new_path), Ok(())))
-                    }
-                }
-                Err(e) => Err(format!(
-                    "Error reading score file '{}': {}",
-                    score_file_path.display(),
-                    e
-                )),
-            },
-        )
-        .collect();
-
-    let mut prep_items: Vec<(PathBuf, Prep)> = Vec::with_capacity(score_files.len());
-    for (score_file_path, class) in score_files.iter().zip(classified) {
-        let (class, header) = class?;
-        let item = match class {
-            Class::Native => Prep::Resolved(score_file_path.clone()),
-            Class::Cached(new_path) => {
-                eprintln!(
-                    "> Info: Using cached converted file '{}'.",
-                    new_path.display()
-                );
-                Prep::Resolved(new_path)
-            }
-            Class::Pending(new_path) => Prep::Pending(score_file_path.clone(), new_path),
-        };
-        header?;
-        prep_items.push((score_file_path.clone(), item));
-    }
-
-    type ReformatRow = Option<(PathBuf, Option<reformat::SkipSummary>)>;
-    let reformat_results: Vec<Result<ReformatRow, reformat::ReformatError>> = prep_items
-        .par_iter()
-        .map(|(_, item)| match item {
-            Prep::Resolved(path) => Ok(Some((path.clone(), None))),
-            Prep::Pending(src, dst) => {
-                eprintln!(
-                    "> Info: Score file '{}' is not in native format. Attempting conversion...",
-                    src.display()
-                );
-                let outcome = reformat::reformat_pgs_file(src, dst)?;
-                if outcome.wrote_output {
-                    eprintln!("> Success: Converted to '{}'.", dst.display());
-                    if outcome.score_label.is_none() {
-                        return Err(reformat::ReformatError::Io(io::Error::other(
-                            "Internal error: missing score label after successful conversion.",
-                        )));
-                    }
-                    Ok(Some((dst.clone(), outcome.skip_summary)))
-                } else {
-                    if let Some(warning) = outcome.warning {
-                        eprintln!("> Warning: {warning}");
-                    } else {
-                        eprintln!(
-                            "> Warning: Unsupported score format for '{}'; skipping.",
-                            src.display()
-                        );
-                    }
-                    Ok(None)
-                }
-            }
-        })
-        .collect();
-
-    // The native headers are read in parallel as well; duplicates are then checked
-    // in file order.
-    let names: Vec<Option<Result<Vec<String>, BoxError>>> = reformat_results
-        .par_iter()
-        .map(|row| match row {
-            Ok(Some((out_path, _))) => Some(read_score_names_from_cached_file(out_path)),
-            _ => None,
-        })
-        .collect();
-
-    let mut native_score_files = Vec::with_capacity(prep_items.len());
-    let mut label_to_path: HashMap<String, PathBuf> = HashMap::new();
-    let mut skip_summaries = Vec::new();
-    let mut freshly_converted = HashSet::new();
-    for (((src_path, item), row), names) in prep_items.iter().zip(reformat_results).zip(names) {
-        let (Some((out_path, skip_summary)), Some(names)) = (row.map_err(Box::new)?, names) else {
-            continue;
-        };
-        for label in names? {
-            if let Some(existing_path) = label_to_path.get(&label) {
-                return Err(format!(
-                    "Duplicate Score ID '{}' detected!\n  File 1: '{}'\n  File 2: '{}'\nPlease ensure each score column has a unique identifier.",
-                    label,
-                    existing_path.display(),
-                    src_path.display()
-                )
-                .into());
-            }
-            label_to_path.insert(label, src_path.clone());
-        }
-        if let Some(summary) = skip_summary {
-            skip_summaries.push(summary);
-        }
-        if matches!(item, Prep::Pending(..)) {
-            freshly_converted.insert(out_path.clone());
-        }
-        native_score_files.push(out_path);
-    }
-
-    reformat::emit_overall_skip_summary(&skip_summaries);
-    native_score_files.sort();
-    native_score_files.dedup();
-    if native_score_files.is_empty() {
-        return Err("No compatible score files remained after normalization. Scores that only provide dosage-specific weights ('dosage_0_weight', 'dosage_1_weight', 'dosage_2_weight') are currently unsupported.".into());
-    }
-
-    sort_native_score_files(native_score_files, &freshly_converted, cache_dir)
-}
-
-/// **Helper 1:** Encapsulates the entire preparation and file normalization phase.
-///
-/// This function is synchronous and CPU-bound. It takes a definitive list of
-/// resolved score files, normalizes them into a consistent, sorted, gnomon-native
-/// format, and then calls the main preparation logic to produce a "computation
-// blueprint" (`PreparationResult`). All user-facing console output for this phase
-// is handled here.
-#[allow(clippy::too_many_arguments)]
-fn run_preparation_phase(
-    filesets: &[PathBuf],
-    score_files: &[PathBuf],
-    keep: Option<&Path>,
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
-    cache_dir: Option<&Path>,
-    blocks: Option<&BlockPartition>,
-    blocks_max: Option<usize>,
-    unmatched_report: Option<&Path>,
-) -> Result<Arc<PreparationResult>, Box<dyn Error + Send + Sync>> {
-    if filesets.len() > 1 {
-        eprintln!(
-            "> Found {} PLINK filesets, starting with: {}",
-            filesets.len(),
-            filesets[0].display()
-        );
-    } else {
-        eprintln!("> Using PLINK fileset: {}", filesets[0].display());
-    }
-
-    eprintln!(
-        "> Normalizing and preparing {} score file(s)...",
-        score_files.len()
-    );
-    let prep_phase_start = Instant::now();
-    let native_score_files = normalize_score_files(score_files, cache_dir)?;
-
-    // --- Run the main preparation logic with the fully normalized and sorted files ---
-    let prep = prepare::prepare_for_computation_with_blocks(
-        filesets,
-        &native_score_files,
-        keep,
-        score_regions,
-        blocks,
-        blocks_max,
-        unmatched_report,
-    )
-    .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
-
-    eprintln!(
-        "> Preparation complete in {:.2?}. Found {} individuals to score and {} overlapping variants across {} score(s).",
-        prep_phase_start.elapsed(),
-        prep.num_people_to_score,
-        prep.num_reconciled_variants,
-        prep.score_names.len()
-    );
-
-    Ok(Arc::new(prep))
-}
-
-fn finalize_and_write_native_output(
-    out_path: &Path,
-    result: &NativeVcfScoreResult,
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
-    emit_components: bool,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    eprintln!(
-        "> Writing {} scores per person to {}",
-        result.score_names.len(),
-        out_path.display()
-    );
-    let output_start = Instant::now();
-
-    write_scores_to_file(
-        out_path,
-        &result.person_iids,
-        &result.score_names,
-        &result.score_variant_counts,
-        &NativeCells { result },
-        &result.missing_counts,
-        score_regions,
-        emit_components,
-    )?;
-
-    eprintln!("> Final output written in {:.2?}", output_start.elapsed());
-    Ok(())
-}
-
-/// **Helper:** Handles the final file writing.
-///
-/// This function is synchronous and takes the final results directly.
-fn finalize_and_write_output(
-    out_path: &Path,
-    prep_result: &Arc<PreparationResult>,
-    final_scores: &[i64],
-    final_counts: &[u32],
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
-    emit_components: bool,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    eprintln!(
-        "> Writing {} scores per person to {}",
-        prep_result.score_names.len(),
-        out_path.display()
-    );
-    let output_start = Instant::now();
-
-    write_scores_to_file(
-        out_path,
-        &prep_result.final_person_iids,
-        &prep_result.score_names,
-        &prep_result.score_variant_counts,
-        &ExactCells {
-            exact: prep_result.exact(),
-            lanes: final_scores,
-            num_scores: prep_result.score_names.len(),
-        },
-        final_counts,
-        score_regions,
-        emit_components,
-    )?;
-
-    eprintln!("> Final output written in {:.2?}", output_start.elapsed());
-    Ok(())
-}
-
-// ========================================================================================
-//                                  Helper functions
-// ========================================================================================
 
 /// The genotype tables, `.bed` or `.pgen`, of the PLINK filesets that `path` means, each checked
 /// to have its other two files.
@@ -1096,13 +453,13 @@ fn resolve_filesets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error + Send + 
     }
 
     if !path.is_dir() {
-        let table = prepare::genotype_table(path)?;
+        let table = genotype_table(path)?;
         // The members of a remote fileset are checked when they are opened, with the server's
         // own error.
         if !is_remote_prefix(path) {
             let prefix = fileset_prefix(&table);
             let members = if gnomon::files::is_pgen_path(&table) { ["pgen", "pvar", "psam"] } else { ["bed", "bim", "fam"] };
-            if let Some(missing) = members.iter().map(|ext| fileset_member(&prefix, ext)).find(|member| !member.is_file()) {
+            if let Some(missing) = members.iter().map(|ext| prefixed_path(&prefix, ext)).find(|member| !member.is_file()) {
                 return Err(format!(
                     "'{}' does not name a complete PLINK fileset (.bed/.bim/.fam or .pgen/.pvar/.psam): there is no '{}'.",
                     path.display(),
@@ -1142,7 +499,7 @@ fn resolve_filesets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error + Send + 
     };
     for bed_path in &bed_files {
         let prefix = fileset_prefix(bed_path);
-        if !fileset_member(&prefix, meta_a).is_file() || !fileset_member(&prefix, meta_b).is_file()
+        if !prefixed_path(&prefix, meta_a).is_file() || !prefixed_path(&prefix, meta_b).is_file()
         {
             return Err(format!(
                 "Incomplete fileset for prefix '{}'. Every .{genotype_ext} file in a directory must have corresponding .{meta_a} and .{meta_b} files.",
@@ -1154,28 +511,15 @@ fn resolve_filesets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error + Send + 
     Ok(bed_files)
 }
 
-/// Drops a trailing fileset extension, leaving the prefix its members share.
-/// `prefix` + `.ext`, by APPENDING. Never `Path::with_extension`, which REPLACES
-/// the last dot segment: a per-chromosome fileset prefix such as
-/// `acaf_threshold.chr22` would become `acaf_threshold.pgen` and the fileset
-/// would be reported missing while all three members sit on disk. Every All of
-/// Us callset has that shape.
-fn fileset_member(prefix: &Path, ext: &str) -> PathBuf {
-    let mut s = prefix.to_path_buf().into_os_string();
-    s.push(".");
-    s.push(ext);
-    PathBuf::from(s)
-}
-
+/// The prefix that the members of a fileset share, from the path of one.
 fn fileset_prefix(path: &Path) -> PathBuf {
     match path.to_str() {
-        Some(s) => PathBuf::from(gnomon::score::prepare::strip_fileset_extension(s)),
+        Some(s) => PathBuf::from(strip_fileset_extension(s)),
         None => path.to_path_buf(),
     }
 }
 
-/// Lists the genotype-table files of one flavour in a directory, skipping the
-/// `.sorted` intermediates gnomon writes itself.
+/// Lists the genotype-table files of one flavour in a directory.
 fn collect_fileset_members(
     dir: &Path,
     extension: &str,
@@ -1183,14 +527,7 @@ fn collect_fileset_members(
     Ok(fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension().is_some_and(|ext| ext == extension)
-                && !p
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .is_some_and(|stem| stem.ends_with(".sorted"))
-        })
+        .filter(|path| path.is_file() && path.extension().is_some_and(|end| end == extension))
         .collect())
 }
 
@@ -1327,14 +664,14 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
     };
 
     if !wants_dir_scan && !object.ends_with('/') {
-        let triad_prefix = gnomon::score::prepare::strip_fileset_extension(&object);
-        let named = object[triad_prefix.len()..].trim_start_matches('.');
+        let triad_prefix = strip_fileset_extension(&object);
+        let named = named_table(&object);
 
         // Probe PLINK 1.9 first, then PLINK 2, or only the one a member names. A HEAD per
         // member is cheap and avoids a bucket listing, which requester-pays buckets charge for.
         let mut last_err = None;
         for triple in [["bed", "bim", "fam"], ["pgen", "pvar", "psam"]] {
-            if !named.is_empty() && !triple.contains(&named) {
+            if named.is_some_and(|table| table != triple[0]) {
                 continue;
             }
             let mut ok = true;
@@ -1421,296 +758,29 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
         .collect())
 }
 
-/// Writes the final calculated scores to a self-describing, tab-separated file.
-/// This function now calculates the final per-variant average and missing percentage.
-/// Where the genotypes hold no variant of a score, or of its block, its `_MISSING_PCT` is 100.
-#[allow(clippy::too_many_arguments)]
-fn write_scores_to_file<V: ScoreValues>(
-    path: &Path,
-    person_iids: &[String],
-    score_names: &[String],
-    score_variant_counts: &[u32],
-    values: &V,
-    missing_counts: &[u32],
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
-    emit_components: bool,
-) -> io::Result<()> {
-    let num_scores = score_names.len();
-
-    gnomon::output::write_atomically(path, |writer| {
-        write_sscore_header(
-            writer,
-            score_names,
-            score_variant_counts,
-            score_regions,
-            emit_components,
-        )?;
-        write_score_rows(
-            writer,
-            person_iids,
-            score_variant_counts,
-            values,
-            missing_counts,
-            num_scores,
-            emit_components,
-            score_rows_per_block(person_iids, num_scores),
-        )
-    })
-}
-
-/// The `#SCORE_VARIANT_COUNT` and `#REGION` metadata rows, then the `#IID` header.
-fn write_sscore_header<W: Write>(
-    writer: &mut W,
-    score_names: &[String],
-    score_variant_counts: &[u32],
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
-    emit_components: bool,
-) -> io::Result<()> {
-    if emit_components {
-        writeln!(writer, "#SCORE_VARIANT_COUNT\tSCORE\tCOUNT")?;
-        for (name, count) in score_names.iter().zip(score_variant_counts) {
-            writeln!(writer, "#SCORE_VARIANT_COUNT\t{name}\t{count}")?;
-        }
-    }
-
-    if let Some(regions) = score_regions {
-        let mut wrote_metadata_header = false;
-        for name in score_names {
-            if let Some(region) = regions.get(name) {
-                if !wrote_metadata_header {
-                    writeln!(writer, "#REGION\tSCORE\tINTERVAL")?;
-                    wrote_metadata_header = true;
-                }
-                writeln!(writer, "#REGION\t{name}\t{region}")?;
-            }
-        }
-    }
-
-    // Write the new, more descriptive, and correctly tab-separated header.
-    write!(writer, "#IID")?;
-    for name in score_names {
-        if emit_components {
-            write!(writer, "\t{name}_SUM\t{name}_MISSING_CT")?;
-        } else {
-            write!(writer, "\t{name}_AVG\t{name}_MISSING_PCT")?;
-        }
-    }
-    writeln!(writer)
-}
-
-/// The finished values of `.sscore` cells, laid out person × score.
-trait ScoreValues: Sync {
-    /// How many cells there are.
-    fn cells(&self) -> usize;
-    /// A cell's sum.
-    fn sum(&self, cell: usize) -> f64;
-    /// A cell's average over the variants it used; 0 when it used none.
-    fn average(&self, cell: usize, variants_used: u32) -> f64;
-}
-
-/// A compiled plan's exact integer cells: every value is the exact rational sum or average,
-/// rounded once.
-struct ExactCells<'a> {
-    exact: &'a gnomon::score::cells::ExactPlan,
-    lanes: &'a [i64],
-    num_scores: usize,
-}
-
-impl ExactCells<'_> {
-    #[inline]
-    fn score_and_lanes(&self, cell: usize) -> (usize, &[i64]) {
-        let stride = self.exact.stride();
-        let person = cell / self.num_scores;
-        (
-            cell % self.num_scores,
-            &self.lanes[person * stride..(person + 1) * stride],
-        )
-    }
-}
-
-impl ScoreValues for ExactCells<'_> {
-    fn cells(&self) -> usize {
-        self.lanes.len() / self.exact.stride() * self.num_scores
-    }
-
-    fn sum(&self, cell: usize) -> f64 {
-        let (score, lanes) = self.score_and_lanes(cell);
-        self.exact.sum(score, lanes)
-    }
-
-    fn average(&self, cell: usize, variants_used: u32) -> f64 {
-        let (score, lanes) = self.score_and_lanes(cell);
-        self.exact.average(score, lanes, variants_used)
-    }
-}
-
-/// The native VCF scorer's exact cells, each rounded once.
-struct NativeCells<'a> {
-    result: &'a NativeVcfScoreResult,
-}
-
-impl ScoreValues for NativeCells<'_> {
-    fn cells(&self) -> usize {
-        self.result.missing_counts.len()
-    }
-
-    fn sum(&self, cell: usize) -> f64 {
-        self.result.sum(cell)
-    }
-
-    fn average(&self, cell: usize, variants_used: u32) -> f64 {
-        self.result.average(cell, variants_used)
-    }
-}
-
-/// f64 sums averaged in f64: the finished values the output tests write.
 #[cfg(test)]
-struct F64Sums<'a> {
-    sums: &'a [f64],
-}
+mod tests {
+    use super::*;
 
-#[cfg(test)]
-impl ScoreValues for F64Sums<'_> {
-    fn cells(&self) -> usize {
-        self.sums.len()
-    }
-
-    fn sum(&self, cell: usize) -> f64 {
-        self.sums[cell]
-    }
-
-    fn average(&self, cell: usize, variants_used: u32) -> f64 {
-        // Based on the number of non-missing variants, as standard tools compute it when
-        // mean imputation is disabled.
-        if variants_used > 0 {
-            self.sums[cell] / (variants_used as f64)
-        } else {
-            0.0
+    #[test]
+    fn a_directory_names_its_files_that_are_not_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = "variant_id\teffect_allele\tother_allele\tSCORE\n";
+        for name in ["a.tsv", "b.txt", ".hidden"] {
+            fs::write(dir.path().join(name), header).unwrap();
         }
+        fs::create_dir(dir.path().join("inner")).unwrap();
+        let (files, regions) =
+            resolve_score_files(dir.path(), &dir.path().to_string_lossy(), dir.path())
+                .unwrap();
+        let mut names: Vec<String> = files
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.tsv", "b.txt"]);
+        assert!(regions.is_empty());
     }
-}
-
-/// Text formatted per block of `.sscore` rows. At most one block per worker
-/// thread is held at once, so the rows cost a few MiB beyond the scores
-/// themselves whatever the cohort size.
-const SCORE_ROW_BLOCK_BYTES: usize = 1 << 20;
-
-/// Rows per formatting block, from the width of a typical row: the first IID,
-/// then per score a tab, a shortest-round-trip f64 of at most 24 characters,
-/// a tab and a missing column.
-fn score_rows_per_block(person_iids: &[String], num_scores: usize) -> usize {
-    let row_bytes = person_iids.first().map_or(16, String::len) + 1 + num_scores * 36;
-    (SCORE_ROW_BLOCK_BYTES / row_bytes).max(1)
-}
-
-/// Writes one `.sscore` row per person from whole-cohort sums. Blocks of
-/// `rows_per_block` rows are formatted in parallel and written in order, so the
-/// bytes are exactly those of formatting the rows one at a time.
-#[allow(clippy::too_many_arguments)]
-fn write_score_rows<W: Write, V: ScoreValues>(
-    writer: &mut W,
-    person_iids: &[String],
-    score_variant_counts: &[u32],
-    values: &V,
-    missing_counts: &[u32],
-    num_scores: usize,
-    emit_components: bool,
-    rows_per_block: usize,
-) -> io::Result<()> {
-    let n_persons = person_iids.len();
-    let needed = n_persons.saturating_mul(num_scores);
-    if values.cells() < needed {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Mismatched number of persons and score rows during final write.",
-        ));
-    }
-    if missing_counts.len() < needed {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Mismatched number of persons and missing count rows during final write.",
-        ));
-    }
-
-    let rows_per_block = rows_per_block.max(1);
-    // The formatted text of one block per worker thread.
-    let mut blocks = vec![Vec::new(); rayon::current_num_threads().max(1)];
-    let batch_rows = rows_per_block.saturating_mul(blocks.len());
-    let mut batch_start = 0;
-    while batch_start < n_persons {
-        let batch_end = batch_start.saturating_add(batch_rows).min(n_persons);
-        blocks.par_iter_mut().enumerate().for_each(|(block, text)| {
-            text.clear();
-            let start = batch_start + block * rows_per_block;
-            let end = start.saturating_add(rows_per_block).min(batch_end);
-            if start < end {
-                format_score_rows(
-                    text,
-                    person_iids,
-                    start..end,
-                    score_variant_counts,
-                    values,
-                    missing_counts,
-                    num_scores,
-                    emit_components,
-                );
-            }
-        });
-        for text in blocks.iter() {
-            writer.write_all(text)?;
-        }
-        batch_start = batch_end;
-    }
-    Ok(())
-}
-
-/// Appends the `.sscore` rows of `persons` to `text`.
-#[allow(clippy::too_many_arguments)]
-fn format_score_rows<V: ScoreValues>(
-    text: &mut Vec<u8>,
-    person_iids: &[String],
-    persons: std::ops::Range<usize>,
-    score_variant_counts: &[u32],
-    values: &V,
-    missing_counts: &[u32],
-    num_scores: usize,
-    emit_components: bool,
-) {
-    let mut ryu_buffer_score = ryu::Buffer::new();
-    let mut ryu_buffer_missing = ryu::Buffer::new();
-    for person in persons {
-        text.extend_from_slice(person_iids[person].as_bytes());
-        let row = person * num_scores;
-        for i in 0..num_scores {
-            let missing_count = missing_counts[row + i];
-            let total_variants_for_score = score_variant_counts[i];
-
-            text.push(b'\t');
-            if emit_components {
-                text.extend_from_slice(ryu_buffer_score.format(values.sum(row + i)).as_bytes());
-                text.push(b'\t');
-                write!(text, "{missing_count}").unwrap();
-            } else {
-                let variants_used = total_variants_for_score.saturating_sub(missing_count);
-                let avg_score = values.average(row + i, variants_used);
-                let missing_pct = if total_variants_for_score > 0 {
-                    (missing_count as f32 / total_variants_for_score as f32) * 100.0
-                } else {
-                    100.0
-                };
-                text.extend_from_slice(ryu_buffer_score.format(avg_score).as_bytes());
-                text.push(b'\t');
-                text.extend_from_slice(ryu_buffer_missing.format(missing_pct).as_bytes());
-            }
-        }
-        text.push(b'\n');
-    }
-}
-
-#[cfg(test)]
-mod output_tests {
-    use super::{F64Sums, write_score_rows, write_scores_to_file};
-    use std::fs;
 
     #[test]
     fn default_results_are_named_after_the_input_beside_it() {
@@ -1718,7 +788,7 @@ mod output_tests {
             ("/data/person.vcf.gz", "/data/person_w.sscore"),
             ("/data/person.chr1.BCF", "/data/person.chr1_w.sscore"),
             ("genome.txt", "./genome_w.sscore"),
-            ("gs://bucket/person.vcf", "./person_w.sscore"),
+            ("gs://bucket/person.vcf.bgz", "./person_w.sscore"),
             ("/data/.vcf", "/data/.vcf_w.sscore"),
             ("/data/arrays.chr22", "/data/arrays.chr22_w.sscore"),
         ] {
@@ -1726,324 +796,5 @@ mod output_tests {
             let path = super::default_output_path(&named_after, "w");
             assert_eq!(path.to_str(), Some(expected));
         }
-    }
-
-    /// A directory scored once holds each file's `<stem>.sorted.gnomon.tsv`
-    /// beside it. Scoring it again must see the same score files as the first
-    /// run: the sorted copies are derivatives, whether their source is a native
-    /// `.tsv` or an earlier `.gnomon.tsv` conversion, and a fresh conversion
-    /// still stands in for its source.
-    #[test]
-    fn repeat_directory_discovery_skips_sorted_copies() {
-        let dir = tempfile::tempdir().unwrap();
-        let header = "variant_id\teffect_allele\tother_allele\tSCORE\n";
-        for name in [
-            "a.tsv",
-            "a.sorted.gnomon.tsv",
-            "b.gnomon.tsv",
-            "b.sorted.gnomon.tsv",
-            "c.txt",
-        ] {
-            fs::write(dir.path().join(name), header).unwrap();
-        }
-        let (files, regions) =
-            super::resolve_score_files(dir.path(), &dir.path().to_string_lossy(), dir.path())
-                .unwrap();
-        let mut names: Vec<String> = files
-            .iter()
-            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["a.tsv", "b.gnomon.tsv", "c.txt"]);
-        assert!(regions.is_empty());
-    }
-
-    #[test]
-    fn directory_discovery_converts_an_older_conversion_again() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("c.txt"), "#pgs_id=C\n").unwrap();
-        let cache = dir.path().join("c.gnomon.tsv");
-        let discover = || {
-            // Written well after its source, so only the stamp can make it stale.
-            fs::File::options()
-                .write(true)
-                .open(&cache)
-                .unwrap()
-                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
-                .unwrap();
-            let (files, _) =
-                super::resolve_score_files(dir.path(), &dir.path().to_string_lossy(), dir.path())
-                    .unwrap();
-            files
-                .iter()
-                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        };
-        let rows = "variant_id\teffect_allele\tother_allele\tC\n1:100\tA\tG\t0.5\n";
-        fs::write(&cache, rows).unwrap();
-        assert_eq!(discover(), ["c.txt"]);
-        fs::write(
-            &cache,
-            format!("{}\n{rows}", super::reformat::CONVERSION_STAMP),
-        )
-        .unwrap();
-        assert_eq!(discover(), ["c.gnomon.tsv"]);
-    }
-
-    /// The one-row-at-a-time writer that `write_score_rows` replaced, kept verbatim as
-    /// the byte-identity reference.
-    fn serial_rows(
-        person_iids: &[String],
-        score_variant_counts: &[u32],
-        sum_scores: &[f64],
-        missing_counts: &[u32],
-        num_scores: usize,
-        emit_components: bool,
-    ) -> Vec<u8> {
-        use std::fmt::Write as _;
-        use std::io::Write as _;
-
-        let mut writer = Vec::new();
-        let mut line_buffer = String::new();
-        let mut sum_score_chunks = sum_scores.chunks_exact(num_scores);
-        let mut missing_count_chunks = missing_counts.chunks_exact(num_scores);
-        let mut ryu_buffer_score = ryu::Buffer::new();
-        let mut ryu_buffer_missing = ryu::Buffer::new();
-
-        for iid in person_iids {
-            let person_sum_scores = sum_score_chunks.next().unwrap();
-            let person_missing_counts = missing_count_chunks.next().unwrap();
-
-            line_buffer.clear();
-            write!(&mut line_buffer, "{iid}").unwrap();
-
-            for i in 0..num_scores {
-                let final_sum_score = person_sum_scores[i];
-                let missing_count = person_missing_counts[i];
-                let total_variants_for_score = score_variant_counts[i];
-                let variants_used = total_variants_for_score.saturating_sub(missing_count);
-                let avg_score = if variants_used > 0 {
-                    final_sum_score / (variants_used as f64)
-                } else {
-                    0.0
-                };
-                let missing_pct = if total_variants_for_score > 0 {
-                    (missing_count as f32 / total_variants_for_score as f32) * 100.0
-                } else {
-                    100.0
-                };
-                if emit_components {
-                    write!(
-                        &mut line_buffer,
-                        "\t{}\t{missing_count}",
-                        ryu_buffer_score.format(final_sum_score)
-                    )
-                    .unwrap();
-                } else {
-                    write!(
-                        &mut line_buffer,
-                        "\t{}\t{}",
-                        ryu_buffer_score.format(avg_score),
-                        ryu_buffer_missing.format(missing_pct)
-                    )
-                    .unwrap();
-                }
-            }
-            writeln!(writer, "{line_buffer}").unwrap();
-        }
-        writer
-    }
-
-    /// Persons with short and long IIDs; scores with zero, few and many variants;
-    /// sums that include NaN, infinities, signed zeros, a subnormal and extremes.
-    fn cohort(persons: usize, num_scores: usize) -> (Vec<String>, Vec<u32>, Vec<f64>, Vec<u32>) {
-        let iids = (0..persons)
-            .map(|person| {
-                if person % 5 == 0 {
-                    format!("p{person}")
-                } else {
-                    format!("person-with-a-longer-identifier-{person}")
-                }
-            })
-            .collect();
-        let counts = (0..num_scores).map(|score| [0, 7, 1_000_003][score % 3]).collect();
-        let specials = [
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-            0.0,
-            -0.0,
-            5e-324,
-            1e300,
-            -2.5e-8,
-        ];
-        let sums = (0..persons * num_scores)
-            .map(|slot| {
-                if slot % 11 == 0 {
-                    specials[(slot / 11) % specials.len()]
-                } else {
-                    (slot as f64).sin() * 1e-3
-                }
-            })
-            .collect();
-        let missing = (0..persons * num_scores).map(|slot| (slot % 9) as u32).collect();
-        (iids, counts, sums, missing)
-    }
-
-    #[test]
-    fn score_rows_match_the_serial_writer_byte_for_byte() {
-        let (iids, counts, sums, missing) = cohort(1_001, 3);
-        for emit_components in [false, true] {
-            let expected = serial_rows(&iids, &counts, &sums, &missing, 3, emit_components);
-            for rows_per_block in [1, 2, 7, 1_000, 5_000] {
-                let mut written = Vec::new();
-                write_score_rows(
-                    &mut written,
-                    &iids,
-                    &counts,
-                    &F64Sums { sums: &sums },
-                    &missing,
-                    3,
-                    emit_components,
-                    rows_per_block,
-                )
-                .expect("rows should be written");
-                assert!(
-                    written == expected,
-                    "emit_components={emit_components} rows_per_block={rows_per_block}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn score_rows_refuse_fewer_values_than_persons() {
-        let (iids, counts, sums, missing) = cohort(10, 2);
-        for (sums, missing) in [(&sums[..19], &missing[..]), (&sums[..], &missing[..19])] {
-            let error = write_score_rows(
-                &mut Vec::new(),
-                &iids,
-                &counts,
-                &F64Sums { sums },
-                missing,
-                2,
-                false,
-                4,
-            )
-            .expect_err("too few values must be refused");
-            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        }
-    }
-
-    /// Scores that stream in person blocks are written by calling write_score_rows once
-    /// per block with that block's slices; the concatenation must be the serial bytes.
-    #[test]
-    fn rows_written_block_by_block_match_the_serial_writer() {
-        let (iids, counts, sums, missing) = cohort(1_001, 3);
-        for emit_components in [false, true] {
-            let expected = serial_rows(&iids, &counts, &sums, &missing, 3, emit_components);
-            for block in [1, 7, 333, 4_096] {
-                let mut written = Vec::new();
-                let mut first = 0;
-                while first < iids.len() {
-                    let n = block.min(iids.len() - first);
-                    write_score_rows(
-                        &mut written,
-                        &iids[first..first + n],
-                        &counts,
-                        &F64Sums {
-                            sums: &sums[first * 3..(first + n) * 3],
-                        },
-                        &missing[first * 3..(first + n) * 3],
-                        3,
-                        emit_components,
-                        5,
-                    )
-                    .expect("block rows should be written");
-                    first += n;
-                }
-                assert!(
-                    written == expected,
-                    "emit_components={emit_components} block={block}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn component_output_contains_raw_sum_and_exact_counts() {
-        let path = std::env::temp_dir().join(format!(
-            "gnomon-components-{}-{}.sscore",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("unnamed")
-        ));
-
-        write_scores_to_file(
-            &path,
-            &["person-1".to_string()],
-            &["PGS000001".to_string()],
-            &[4],
-            &F64Sums { sums: &[6.0] },
-            &[1],
-            None,
-            true,
-        )
-        .expect("component output should be written");
-
-        let output = fs::read_to_string(&path).expect("component output should be readable");
-        fs::remove_file(&path).expect("component output should be removable");
-        assert_eq!(
-            output,
-            "#SCORE_VARIANT_COUNT\tSCORE\tCOUNT\n\
-#SCORE_VARIANT_COUNT\tPGS000001\t4\n\
-#IID\tPGS000001_SUM\tPGS000001_MISSING_CT\n\
-person-1\t6.0\t1\n"
-        );
-    }
-
-    /// Nothing is known of a score, or of its block, without a variant in the genotypes.
-    #[test]
-    fn a_column_without_variants_is_fully_missing() {
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let iids = ["p1".to_string()];
-        let names = ["S".to_string(), "S_b0000".to_string(), "S_b0001".to_string()];
-        let averaged = dir.path().join("averaged.sscore");
-        write_scores_to_file(
-            &averaged,
-            &iids,
-            &names,
-            &[0, 0, 2],
-            &F64Sums {
-                sums: &[0.0, 0.0, 3.0],
-            },
-            &[0, 0, 1],
-            None,
-            false,
-        )
-        .expect("averaged output should be written");
-        assert_eq!(
-            fs::read_to_string(&averaged).unwrap(),
-            "#IID\tS_AVG\tS_MISSING_PCT\tS_b0000_AVG\tS_b0000_MISSING_PCT\tS_b0001_AVG\tS_b0001_MISSING_PCT\n\
-p1\t0.0\t100.0\t0.0\t100.0\t3.0\t50.0\n"
-        );
-        let components = dir.path().join("components.sscore");
-        write_scores_to_file(
-            &components,
-            &iids,
-            &names,
-            &[0, 0, 2],
-            &F64Sums {
-                sums: &[0.0, 0.0, 3.0],
-            },
-            &[0, 0, 1],
-            None,
-            true,
-        )
-        .expect("component output should be written");
-        assert!(
-            fs::read_to_string(&components)
-                .unwrap()
-                .ends_with("p1\t0.0\t0\t0.0\t0\t3.0\t1\n")
-        );
     }
 }
