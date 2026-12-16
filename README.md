@@ -141,6 +141,8 @@ your files, run them again with a newer build.
   second allele at a site, the file may leave that allele unnamed: `0` in a `.bim`, an ALT of `.`
   in a VCF, BCF or `.pvar`. Scores left such sites out. Consumer files (23andMe, AncestryDNA) lost
   every homozygous reference call this way, about 70% of the autosomal calls of a typical array.
+  Principal components from `gnomon project` and `gnomon all` leave out the same sites. **They are
+  not corrected yet.**
 - **Fixed-width `.pgen` files** (wrong from 11 October 2025, corrected in December 2026). Each
   person got the call of the person four places later in the file. Only storage mode `0x02` is
   concerned, which `plink2` writes for `--make-pgen format=2`. Files made with `--make-pgen` alone
