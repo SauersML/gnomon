@@ -10,6 +10,7 @@
 //!
 //! Why a row adds no variant:
 //! - `no_variant_at_position`: the genotypes hold no variant at its position.
+//! - `in_reference_block`: a gVCF's block covers its position, without the base the reference holds.
 //! - `no_allele_pair`: they hold variants there, but none carries the row's alleles.
 //! - `several_alleles`: the row names no single other allele, and its effect allele is more than
 //!   one allele of the site.
@@ -31,6 +32,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Unmatched {
     NoVariant,
+    InReferenceBlock,
     NoAllelePair,
     SeveralAlleles,
     OutsideRegion,
@@ -42,6 +44,7 @@ impl Unmatched {
     fn label(self) -> &'static str {
         match self {
             Self::NoVariant => "no_variant_at_position",
+            Self::InReferenceBlock => "in_reference_block",
             Self::NoAllelePair => "no_allele_pair",
             Self::SeveralAlleles => "several_alleles",
             Self::OutsideRegion => "outside_region",

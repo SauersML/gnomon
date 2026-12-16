@@ -92,6 +92,12 @@ of an array does, a person's call there goes first, and the row with one allele 
 where that call is missing. A call with a copy of an allele its record does not name is
 missing.
 
+A gVCF writes a stretch without variants as one record, a block, with the reference's base
+at the first position alone. The score rows further inside a block cannot be scored, since
+the file does not say which of their alleles the reference is: the run says how many there
+are, and `--unmatched-report` names them. Write every position out to score them:
+`bcftools convert --gvcf2vcf --fasta-ref REFERENCE.fa INPUT`.
+
 #### Reference panels
 
 `--panel PANEL.vcf` places each SNV call of a DTC file or a single-sample VCF or BCF on
@@ -148,7 +154,8 @@ S1	1:100	C	A	no_allele_pair	A/G,A/T
 S1	1:300	A	G	no_variant_at_position	.
 ```
 
-The reasons are `no_variant_at_position`, `no_allele_pair`, `several_alleles` (a row
+The reasons are `no_variant_at_position`, `in_reference_block` (a gVCF's block covers the
+position without giving its base), `no_allele_pair`, `several_alleles` (a row
 naming no single other allele whose effect allele is more than one allele there),
 `outside_region`, `no_other_allele` (an N other allele) and `same_variant`: a variant
 counts once in its score however many rows name it, every row's weight adding to its
