@@ -521,10 +521,9 @@ fn cache_params_fingerprint(
     let reference = reference
         .map(|p| p.display().to_string())
         .unwrap_or_default();
-    // convert_genome 0.3.5 replaced the panel's per-allele strand rescue with one
-    // decision per site, so a v1 panel conversion can hold calls on the wrong allele.
-    let version = if panel.is_empty() { "v1" } else { "v2" };
-    format!("{version}\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
+    // Conversions before v5 left out sites with two copies of the reference allele, and v1 ones
+    // made with a panel can hold calls on the wrong allele.
+    format!("v5\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
 }
 
 /// Staging directory names tried before giving up. A collision needs another
@@ -994,12 +993,12 @@ pub fn ensure_plink_format_in(
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: "sample".to_string(),
                     assembly,
                     input_build: build.map(|b| b.to_string()),
-                    include_reference_sites: false,
+                    include_reference_sites: true,
                     sex: Some(inferred_sex),
                     par_boundaries: None,
                     standardize: false,
@@ -1072,7 +1071,7 @@ pub fn ensure_plink_format_in(
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: input_path
                         .file_stem()
@@ -1080,7 +1079,7 @@ pub fn ensure_plink_format_in(
                         .unwrap_or_else(|| "sample".to_string()),
                     assembly,
                     input_build: build.map(|b| b.to_string()),
-                    include_reference_sites: false,
+                    include_reference_sites: true,
                     sex: None,
                     par_boundaries: None,
                     standardize: false,
@@ -1106,7 +1105,7 @@ pub fn ensure_plink_format_in(
                 generation.display()
             );
             eprintln!(
-                "> Note: Using raw genotyped data. Missing variants will be mean-imputed during scoring."
+                "> Note: Using raw genotyped data. Variants of a score that it lacks count as missing."
             );
 
             Ok(cache_prefix)
