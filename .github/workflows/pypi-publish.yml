@@ -114,7 +114,7 @@ jobs:
       matrix:
         platform:
           - { runner: macos-15-intel, target: x86_64,  rustflags: "-C strip=symbols -C target-cpu=x86-64-v3" }
-          - { runner: macos-14,       target: aarch64, rustflags: "-C strip=symbols" }
+          - { runner: macos-15,       target: aarch64, rustflags: "-C strip=symbols" }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
