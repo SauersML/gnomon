@@ -6,8 +6,9 @@ use std::io::{self, Write};
 use gam::probability::normal_cdf;
 use ndarray::Array1;
 
-use crate::calibrate::model::{LinkFunction, SurvivalPrediction};
-use crate::calibrate::survival_data::SurvivalPredictionData;
+use crate::calibrate::construction::{AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN};
+use crate::calibrate::model::{LinkFunction, Prediction, SurvivalPrediction};
+use crate::calibrate::table::{PredictionTable, column};
 
 /// Columns of the binary table. calibrate's binary model is gam's Bernoulli
 /// marginal-slope fit, whose mean is `Φ(η)` whichever binary link the
@@ -43,10 +44,7 @@ fn write_row(out: &mut impl Write, fields: &[&dyn Display]) -> io::Result<()> {
 pub fn write_predictions(
     out: &mut impl Write,
     sample_ids: &[String],
-    signed_distance: Option<&Array1<f64>>,
-    eta: &Array1<f64>,
-    mean: &Array1<f64>,
-    se_eta: Option<&Array1<f64>>,
+    Prediction { eta, mean, se_eta }: &Prediction,
     link: LinkFunction,
 ) -> io::Result<()> {
     let binary = !matches!(link, LinkFunction::Identity);
@@ -59,7 +57,7 @@ pub fn write_predictions(
     for index in 0..eta.len() {
         let na = || "NA".to_string();
         // calibrate computes no hull distance yet; the column says so rather than 0.
-        let distance = signed_distance.map_or_else(na, |distance| distance[index].to_string());
+        let distance = na();
         let (se, lower, upper) = match se_eta {
             None => (na(), na(), na()),
             Some(se_eta) => {
@@ -105,10 +103,12 @@ pub fn write_predictions(
 /// identifier, in input order.
 pub fn write_survival_predictions(
     out: &mut impl Write,
-    data: &SurvivalPredictionData,
+    table: &PredictionTable,
     prediction: &SurvivalPrediction,
 ) -> io::Result<()> {
     writeln!(out, "{SURVIVAL_PREDICTION_HEADER}")?;
+    let [age_entry, age_exit] =
+        [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN].map(|name| column(&table.data, name));
     for index in 0..prediction.conditional_risk.len() {
         let or_na = |values: &Option<Array1<f64>>| {
             let value = values.as_ref().map_or(f64::NAN, |values| values[index]);
@@ -119,9 +119,9 @@ pub fn write_survival_predictions(
         write_row(
             out,
             &[
-                &data.sample_ids[index] as &dyn Display,
-                &data.age_entry[index],
-                &data.age_exit[index],
+                &table.sample_ids[index] as &dyn Display,
+                &age_entry[index],
+                &age_exit[index],
                 &prediction.cumulative_hazard_entry[index],
                 &prediction.cumulative_hazard_exit[index],
                 &prediction.net_risk_entry[index],
@@ -150,10 +150,7 @@ mod tests {
         write_predictions(
             &mut table,
             &["a".to_string(), "b".to_string()],
-            None,
-            &eta,
-            &mean,
-            Some(&se),
+            &Prediction { eta: eta.clone(), mean: mean.clone(), se_eta: Some(se.clone()) },
             LinkFunction::Probit,
         )
         .expect("write the table");
@@ -171,5 +168,43 @@ mod tests {
             assert_eq!(field(5), normal_cdf(eta[index] - Z_975 * se[index]));
             assert_eq!(field(6), normal_cdf(eta[index] + Z_975 * se[index]));
         }
+    }
+
+    #[test]
+    fn a_survival_table_keeps_identifiers_and_says_na_where_a_risk_is_missing() {
+        use gam::data::{DataSchema, EncodedDataset};
+        let table = PredictionTable {
+            sample_ids: ["000123", "sample-A"].map(str::to_string).to_vec(),
+            data: EncodedDataset {
+                headers: [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN].map(str::to_string).to_vec(),
+                values: array![[50.0, 60.0], [51.0, 61.0]],
+                schema: DataSchema { columns: Vec::new() },
+                column_kinds: Vec::new(),
+            },
+        };
+        let risks = array![0.1, 0.2];
+        let mut prediction = SurvivalPrediction {
+            cumulative_hazard_entry: risks.clone(),
+            cumulative_hazard_exit: risks.clone(),
+            net_risk_entry: risks.clone(),
+            net_risk_exit: risks.clone(),
+            conditional_risk: risks.clone(),
+            logit_risk: risks,
+            logit_risk_se: None,
+            absolute_risk: Some(array![f64::NAN, 0.2]),
+        };
+        let rows = |prediction: &SurvivalPrediction| -> Vec<Vec<String>> {
+            let mut text = Vec::new();
+            write_survival_predictions(&mut text, &table, prediction).expect("write the table");
+            let text = String::from_utf8(text).expect("utf-8");
+            text.lines().map(|line| line.split('\t').map(str::to_string).collect()).collect()
+        };
+        let written = rows(&prediction);
+        assert_eq!(written[0].last().expect("a header"), "absolute_risk");
+        assert_eq!(written[1][..3], ["000123", "50", "60"]);
+        assert_eq!(written[2][0], "sample-A");
+        assert_eq!([1, 2].map(|row| written[row][10].as_str()), ["NA", "0.2"]);
+        prediction.absolute_risk = None;
+        assert!(rows(&prediction)[1..].iter().all(|row| row[10] == "NA"));
     }
 }

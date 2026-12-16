@@ -3,12 +3,15 @@ use gam::families::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_survival,
 };
-use gam::inference::model::{FittedModel, FittedModelPayload};
+use gam::inference::model::{FittedModel, FittedModelPayload, MODEL_PAYLOAD_VERSION};
 use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 use gam::predict::{FittedModelPredictExt, PosteriorMeanOptions};
 
 use crate::calibrate::runtime::on_gam_pool;
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
+use crate::calibrate::construction::{AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN};
+use crate::calibrate::table::{PredictionTable, column};
+use gam::data::EncodedDataset;
+use ndarray::{Array1, ArrayView1, Axis};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -122,7 +125,7 @@ pub struct SurvivalTimeWiggleConfig {
     pub double_penalty: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurvivalModelConfig {
     /// Internal knots and degree of the baseline's I-spline time basis; `None`
@@ -170,10 +173,11 @@ pub struct ModelConfig {
     pub model_family: ModelFamily,
     pub pgs_basis_config: SmoothConfig,
     pub pcs: PcSmoothConfig,
-    pub pgs_range: (f64, f64),
+    /// The training table's columns that enter the context and the slope beside
+    /// sex and the PCs, each by the kind it had there.
+    pub covariates: Vec<String>,
     pub latent_law: LatentLaw,
-    #[serde(default)]
-    pub survival: Option<SurvivalModelConfig>,
+    pub survival: SurvivalModelConfig,
 }
 
 impl Default for ModelConfig {
@@ -182,9 +186,9 @@ impl Default for ModelConfig {
             model_family: ModelFamily::Gam(LinkFunction::Probit),
             pgs_basis_config: SmoothConfig { num_centers: 8 },
             pcs: PcSmoothConfig::for_pcs(0),
-            pgs_range: (0.0, 0.0),
+            covariates: Vec::new(),
             latent_law: LatentLaw::default(),
-            survival: None,
+            survival: SurvivalModelConfig::default(),
         }
     }
 }
@@ -194,19 +198,18 @@ impl Default for ModelConfig {
 #[serde(deny_unknown_fields)]
 pub struct TrainedModel {
     pub(super) format_version: u32,
+    /// gam's schema version for `saved` and `competing`, which do not carry it themselves.
+    pub(super) gam_payload_version: u32,
     pub config: ModelConfig,
     pub saved: FittedModelPayload,
     /// The competing event's fit, which absolute risk needs beside `saved`, the target event's.
-    #[serde(default)]
     pub competing: CompetingFit,
 }
 
 /// What a survival model knows of the competing event.
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum CompetingFit {
-    /// Training had no such event to fit. So in every other model family, and in a bundle of
-    /// version 3, whose training did not look for one.
-    #[default]
+    /// Training had no such event to fit. So in every other model family.
     None,
     Fitted(FittedModelPayload),
     /// The fit failed, for this reason.
@@ -220,18 +223,18 @@ pub(super) fn check_fit(payload: &FittedModelPayload) -> Result<(), String> {
     model.validate_numeric_finiteness().map_err(|error| error.to_string())
 }
 
-/// Version 4 may carry the competing event's fit; version 3, the first with one joint smooth of the
-/// PCs, is read as a version 4 bundle without it. Version 2 fitted one smooth per PC; such a
-/// bundle is refused by name at load, never read.
-pub(super) const MODEL_BUNDLE_VERSION: u32 = 4;
-const JOINT_PC_BUNDLE_VERSION: u32 = 3;
-const PER_PC_BUNDLE_VERSION: u32 = 2;
+/// Version 5 names the user's covariates and records the schema version of the gam models it holds.
+/// A bundle of another version, or holding gam models of another schema version, is refused at load:
+/// gam's fields have defaults, so it could otherwise be read with some of them silently absent.
+pub(super) const MODEL_BUNDLE_VERSION: u32 = 5;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PredictDetailed {
+/// gam's point prediction: the linear predictor at the fitted coefficients, the
+/// response-scale point, and the linear predictor's posterior SD where the
+/// point integrates the coefficient posterior.
+#[derive(Debug, Clone)]
+pub struct Prediction {
     pub eta: Array1<f64>,
     pub mean: Array1<f64>,
-    pub signed_dist: Option<Array1<f64>>,
     pub se_eta: Option<Array1<f64>>,
 }
 
@@ -285,157 +288,10 @@ impl From<std::io::Error> for ModelError {
     }
 }
 
-// Default header names used when assembling a predict-time data matrix from
-// gnomon's (pgs, sex, pcs) inputs. These match the column names produced by
-// `calibrate::data::load_training_data`, which is what the trainer hands to
-// gam, so saved `training_headers` are normally a permutation of these.
-const PGS_HEADER: &str = "score";
-const SEX_HEADER: &str = "sex";
-pub(super) fn predictor_headers(num_pcs: usize) -> Vec<String> {
-    let mut headers = vec![PGS_HEADER.to_string(), SEX_HEADER.to_string()];
-    headers.extend((1..=num_pcs).map(|index| format!("PC{index}")));
-    headers
-}
-
-// Build a (data, col_map) pair matching the SavedModel's `training_headers`.
-//
-// The model was trained with a known feature ordering recorded in
-// `training_headers`. `build_predict_input_for_model` needs both a 2D
-// data matrix and a HashMap<header, col_idx> describing it. We assemble a
-// row-major matrix in the same order as `training_headers` (when present),
-// pulling from `p`, `sex`, and `pcs` based on header name. Columns the model
-// references but we do not own (none in v1) would error out.
-fn build_predict_data(
-    saved: &FittedModelPayload,
-    p: ArrayView1<f64>,
-    sex: ArrayView1<f64>,
-    pcs: ArrayView2<f64>,
-) -> Result<(Array2<f64>, HashMap<String, usize>), ModelError> {
-    let n = p.len();
-    if sex.len() != n || pcs.nrows() != n {
-        return Err(ModelError::Predict(format!(
-            "predict input length mismatch: p={}, sex={}, pcs_rows={}",
-            n,
-            sex.len(),
-            pcs.nrows()
-        )));
-    }
-
-    if p.iter()
-        .chain(sex.iter())
-        .chain(pcs.iter())
-        .any(|value| !value.is_finite())
-    {
-        return Err(ModelError::Predict(
-            "prediction covariates must be finite".into(),
-        ));
-    }
-    let headers = saved.training_headers.as_ref().ok_or_else(|| {
-        ModelError::Predict(
-            "saved model is missing training feature metadata; refit the model".into(),
-        )
-    })?;
-
-    let mut data = Array2::<f64>::zeros((n, headers.len()));
-    let mut col_map = HashMap::with_capacity(headers.len());
-    for (col_idx, name) in headers.iter().enumerate() {
-        if col_map.insert(name.clone(), col_idx).is_some() {
-            return Err(ModelError::Predict(format!(
-                "duplicate training header '{name}'"
-            )));
-        }
-        if name == PGS_HEADER {
-            data.column_mut(col_idx).assign(&p);
-        } else if name == SEX_HEADER {
-            data.column_mut(col_idx).assign(&sex);
-        } else if let Some(stripped) = name.strip_prefix("PC") {
-            let pc_idx: usize = stripped
-                .parse()
-                .map_err(|_| ModelError::Predict(format!("unrecognized PC header '{name}'")))?;
-            if pc_idx == 0 || pc_idx > pcs.ncols() {
-                return Err(ModelError::Predict(format!(
-                    "training header '{name}' references PC{pc_idx} but predict data has {} PCs",
-                    pcs.ncols()
-                )));
-            }
-            data.column_mut(col_idx).assign(&pcs.column(pc_idx - 1));
-        } else {
-            return Err(ModelError::Predict(format!(
-                "unrecognized training header '{name}'; expected 'score', 'sex', or 'PCk'"
-            )));
-        }
-    }
-    Ok((data, col_map))
-}
-
-fn predict_from_data(
-    payload: &FittedModelPayload,
-    data: &Array2<f64>,
-    col_map: &HashMap<String, usize>,
-) -> Result<PointPrediction, ModelError> {
-    on_gam_pool(|| predict_from_data_on_pool(payload, data, col_map)).map_err(ModelError::Predict)?
-}
-
-/// gam's point prediction: the linear predictor at the fitted coefficients, the
-/// response-scale point, and the linear predictor's posterior SD where the
-/// point integrates the coefficient posterior.
-struct PointPrediction {
-    eta: Array1<f64>,
-    mean: Array1<f64>,
-    se_eta: Option<Array1<f64>>,
-}
-
-fn predict_from_data_on_pool(
-    payload: &FittedModelPayload,
-    data: &Array2<f64>,
-    col_map: &HashMap<String, usize>,
-) -> Result<PointPrediction, ModelError> {
-    with_predictor(payload, data, col_map, |model, predictor, pred_input| {
-        // gam's own default point, as `gam predict` and gamfit report it: the
-        // posterior mean wherever the inverse link is curved, where it differs
-        // from the response at the fitted coefficients.
-        if !model.prediction_uses_posterior_mean() {
-            let plugin = predictor
-                .predict_plugin_response(pred_input)
-                .map_err(|e| ModelError::Predict(format!("predict_plugin_response failed: {e}")))?;
-            return Ok(PointPrediction {
-                eta: plugin.eta,
-                mean: plugin.mean,
-                se_eta: None,
-            });
-        }
-        let fit = fit_result_from_saved_model_for_prediction(model).map_err(ModelError::Predict)?;
-        let posterior = predictor
-            .predict_posterior_mean(pred_input, &fit, &PosteriorMeanOptions::point_only())
-            .map_err(|e| ModelError::Predict(format!("predict_posterior_mean failed: {e}")))?;
-        Ok(PointPrediction {
-            eta: posterior.eta,
-            mean: posterior.mean,
-            se_eta: Some(posterior.eta_standard_error),
-        })
-    })
-}
-
-fn noise_scale_from_data(
-    payload: &FittedModelPayload,
-    data: &Array2<f64>,
-    col_map: &HashMap<String, usize>,
-) -> Result<Option<Array1<f64>>, ModelError> {
-    on_gam_pool(|| {
-        with_predictor(payload, data, col_map, |_, predictor, pred_input| {
-            predictor
-                .predict_noise_scale(pred_input)
-                .map_err(|e| ModelError::Predict(format!("predict_noise_scale failed: {e}")))
-        })
-    })
-    .map_err(ModelError::Predict)?
-}
-
 /// Runs `work` on the saved model, its predictor and its prediction input for `data`.
 fn with_predictor<R>(
     payload: &FittedModelPayload,
-    data: &Array2<f64>,
-    col_map: &HashMap<String, usize>,
+    data: &EncodedDataset,
     work: impl FnOnce(
         &FittedModel,
         &dyn gam::predict::PredictableModel,
@@ -443,13 +299,13 @@ fn with_predictor<R>(
     ) -> Result<R, ModelError>,
 ) -> Result<R, ModelError> {
     let model = FittedModel::from_payload(payload.clone());
-    let n = data.nrows();
+    let n = data.values.nrows();
     let offset = Array1::<f64>::zeros(n);
     let offset_noise = Array1::<f64>::zeros(n);
     let pred_input = gam::families::inference::predict_input::build_predict_input_for_model(
         &model,
-        data.view(),
-        col_map,
+        data.values.view(),
+        &data.column_map(),
         model.payload().training_headers.as_ref(),
         &offset,
         &offset_noise,
@@ -464,7 +320,7 @@ fn with_predictor<R>(
 
 impl TrainedModel {
     fn validate(&self) -> Result<(), ModelError> {
-        if !(JOINT_PC_BUNDLE_VERSION..=MODEL_BUNDLE_VERSION).contains(&self.format_version) {
+        if self.format_version != MODEL_BUNDLE_VERSION {
             return Err(ModelError::Serde(format!(
                 "unsupported calibration model version {}; expected {MODEL_BUNDLE_VERSION}",
                 self.format_version
@@ -478,16 +334,6 @@ impl TrainedModel {
             check_fit(payload).map_err(ModelError::Serde)?;
         }
         Ok(())
-    }
-
-    fn predict_result(
-        &self,
-        p: ArrayView1<f64>,
-        sex: ArrayView1<f64>,
-        pcs: ArrayView2<f64>,
-    ) -> Result<PointPrediction, ModelError> {
-        let (data, col_map) = build_predict_data(&self.saved, p, sex, pcs)?;
-        predict_from_data(&self.saved, &data, &col_map)
     }
 
     /// Save the complete inference contract atomically in a single JSON bundle.
@@ -529,22 +375,25 @@ impl TrainedModel {
         let reader = std::io::BufReader::new(std::fs::File::open(path)?);
         let bundle: serde_json::Value = serde_json::from_reader(reader)
             .map_err(|error| ModelError::Serde(error.to_string()))?;
-        // The version is read before the rest, so a bundle of another version is
-        // refused by name rather than by whichever of its fields fails to parse.
+        // The two versions are checked first, so another gnomon's bundle is refused
+        // by name rather than by whichever of its fields fails to parse.
         let version = bundle.get("format_version").and_then(serde_json::Value::as_u64);
-        if version == Some(u64::from(PER_PC_BUNDLE_VERSION)) {
+        let named = |version: Option<u64>| {
+            version.map_or_else(|| "(none)".to_string(), |version| version.to_string())
+        };
+        if version != Some(u64::from(MODEL_BUNDLE_VERSION)) {
             return Err(ModelError::Serde(format!(
-                "{path} is a version {PER_PC_BUNDLE_VERSION} calibration bundle, which fits one smooth per \
-                 principal component; gnomon no longer fits or predicts that model. Retrain it: \
-                 this gnomon smooths the PCs jointly."
+                "{path} is calibration bundle version {}; this gnomon reads version \
+                 {MODEL_BUNDLE_VERSION}. Retrain it.",
+                named(version)
             )));
         }
-        let readable = u64::from(JOINT_PC_BUNDLE_VERSION)..=u64::from(MODEL_BUNDLE_VERSION);
-        if !version.is_some_and(|version| readable.contains(&version)) {
+        let gam_version = bundle.get("gam_payload_version").and_then(serde_json::Value::as_u64);
+        if gam_version != Some(u64::from(MODEL_PAYLOAD_VERSION)) {
             return Err(ModelError::Serde(format!(
-                "{path} is calibration bundle version {}; this gnomon reads versions \
-                 {JOINT_PC_BUNDLE_VERSION} to {MODEL_BUNDLE_VERSION}",
-                version.map_or_else(|| "(none)".to_string(), |version| version.to_string())
+                "{path} holds gam models of version {}; this gnomon reads version \
+                 {MODEL_PAYLOAD_VERSION}. Retrain it.",
+                named(gam_version)
             )));
         }
         let model: Self =
@@ -553,19 +402,48 @@ impl TrainedModel {
         Ok(model)
     }
 
-    pub fn predict_detailed(
-        &self,
-        p_new: ArrayView1<f64>,
-        sex_new: ArrayView1<f64>,
-        pcs_new: ArrayView2<f64>,
-    ) -> Result<PredictDetailed, ModelError> {
-        let res = self.predict_result(p_new, sex_new, pcs_new)?;
-        Ok(PredictDetailed {
-            eta: res.eta,
-            mean: res.mean,
-            signed_dist: None,
-            se_eta: res.se_eta,
+    /// Whether `table` was read for a model with these predictors and this kind of outcome.
+    fn check(&self, table: &PredictionTable, survival: bool) -> Result<(), ModelError> {
+        let columns = &table.data.headers;
+        let predictors = self.saved.training_headers.as_deref().unwrap_or_default();
+        let ages = columns.len().checked_sub(predictors.len());
+        if matches!(self.config.model_family, ModelFamily::Survival) != survival
+            || !columns.starts_with(predictors)
+            || ages != Some(if survival { 2 } else { 0 })
+        {
+            return Err(ModelError::Predict("the table was read for another model".into()));
+        }
+        Ok(())
+    }
+
+    /// gam's own default point, as `gam predict` and gamfit report it: the
+    /// posterior mean wherever the inverse link is curved, where it differs from
+    /// the response at the fitted coefficients.
+    pub fn predict(&self, table: &PredictionTable) -> Result<Prediction, ModelError> {
+        self.check(table, false)?;
+        on_gam_pool(|| {
+            with_predictor(&self.saved, &table.data, |model, predictor, input| {
+                if !model.prediction_uses_posterior_mean() {
+                    let plugin = predictor.predict_plugin_response(input).map_err(|e| {
+                        ModelError::Predict(format!("predict_plugin_response failed: {e}"))
+                    })?;
+                    return Ok(Prediction { eta: plugin.eta, mean: plugin.mean, se_eta: None });
+                }
+                let fit = fit_result_from_saved_model_for_prediction(model)
+                    .map_err(ModelError::Predict)?;
+                let posterior = predictor
+                    .predict_posterior_mean(input, &fit, &PosteriorMeanOptions::point_only())
+                    .map_err(|e| {
+                        ModelError::Predict(format!("predict_posterior_mean failed: {e}"))
+                    })?;
+                Ok(Prediction {
+                    eta: posterior.eta,
+                    mean: posterior.mean,
+                    se_eta: Some(posterior.eta_standard_error),
+                })
+            })
         })
+        .map_err(ModelError::Predict)?
     }
 
     /// The Gaussian location-scale model's predicted standard deviation σ(x) of
@@ -573,75 +451,32 @@ impl TrainedModel {
     /// distribution scale.
     pub fn predict_standard_deviation(
         &self,
-        p_new: ArrayView1<f64>,
-        sex_new: ArrayView1<f64>,
-        pcs_new: ArrayView2<f64>,
+        table: &PredictionTable,
     ) -> Result<Option<Array1<f64>>, ModelError> {
-        let (data, col_map) = build_predict_data(&self.saved, p_new, sex_new, pcs_new)?;
-        noise_scale_from_data(&self.saved, &data, &col_map)
-    }
-
-    pub fn predict_mean(
-        &self,
-        p_new: ArrayView1<f64>,
-        sex_new: ArrayView1<f64>,
-        pcs_new: ArrayView2<f64>,
-    ) -> Result<Array1<f64>, ModelError> {
-        Ok(self.predict_result(p_new, sex_new, pcs_new)?.mean)
-    }
-
-    pub fn predict_linear(
-        &self,
-        p_new: ArrayView1<f64>,
-        sex_new: ArrayView1<f64>,
-        pcs_new: ArrayView2<f64>,
-    ) -> Result<Array1<f64>, ModelError> {
-        Ok(self.predict_result(p_new, sex_new, pcs_new)?.eta)
-    }
-
-    pub fn predict(
-        &self,
-        p_new: ArrayView1<f64>,
-        sex_new: ArrayView1<f64>,
-        pcs_new: ArrayView2<f64>,
-    ) -> Result<Array1<f64>, ModelError> {
-        self.predict_mean(p_new, sex_new, pcs_new)
+        self.check(table, false)?;
+        on_gam_pool(|| {
+            with_predictor(&self.saved, &table.data, |_, predictor, input| {
+                predictor
+                    .predict_noise_scale(input)
+                    .map_err(|e| ModelError::Predict(format!("predict_noise_scale failed: {e}")))
+            })
+        })
+        .map_err(ModelError::Predict)?
     }
 
     /// Each row's risk of the target event over its own `(age_entry, age_exit]`.
-    pub fn predict_survival(
-        &self,
-        age_entry: ArrayView1<f64>,
-        age_exit: ArrayView1<f64>,
-        p_new: ArrayView1<f64>,
-        sex_new: ArrayView1<f64>,
-        pcs_new: ArrayView2<f64>,
-    ) -> Result<SurvivalPrediction, ModelError> {
-        let n = p_new.len();
-        if age_entry.len() != n || age_exit.len() != n || sex_new.len() != n || pcs_new.nrows() != n
-        {
-            return Err(ModelError::Predict(format!(
-                "predict_survival input length mismatch: n={n}",
-            )));
-        }
-        if age_entry
-            .iter()
-            .zip(age_exit.iter())
-            .any(|(&entry, &exit)| !entry.is_finite() || !exit.is_finite() || entry > exit)
-        {
-            return Err(ModelError::Predict(
-                "survival intervals require finite age_entry <= age_exit".into(),
-            ));
-        }
-
-        let target = CauseHazard::new(&self.saved, age_entry, p_new, sex_new, pcs_new)?;
-        let rows: Vec<usize> = (0..n).collect();
+    pub fn predict_survival(&self, table: &PredictionTable) -> Result<SurvivalPrediction, ModelError> {
+        self.check(table, true)?;
+        let [age_entry, age_exit] =
+            [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN].map(|name| column(&table.data, name));
+        let target = CauseHazard::new(&self.saved, &table.data);
+        let rows: Vec<usize> = (0..age_entry.len()).collect();
         let mut prediction = survival_risks_from_hazards(
             target.cumulative(&rows, age_entry)?,
             target.cumulative(&rows, age_exit)?,
         )?;
         if let CompetingFit::Fitted(saved) = &self.competing {
-            let competing = CauseHazard::new(saved, age_entry, p_new, sex_new, pcs_new)?;
+            let competing = CauseHazard::new(saved, &table.data);
             let mut absolute = absolute_risks(age_entry, age_exit, |rows, ages| {
                 Ok([target.cumulative(rows, ages)?, competing.cumulative(rows, ages)?])
             })?;
@@ -653,45 +488,23 @@ impl TrainedModel {
     }
 }
 
-/// One cause's saved hazard model beside its prediction table: the covariates in training order, then
-/// each row's entry and exit age.
-struct CauseHazard {
+/// One cause's saved hazard model beside the table it predicts.
+struct CauseHazard<'a> {
     model: FittedModel,
-    table: Array2<f64>,
+    table: &'a EncodedDataset,
     columns: HashMap<String, usize>,
 }
 
-impl CauseHazard {
-    fn new(
-        saved: &FittedModelPayload,
-        age_entry: ArrayView1<f64>,
-        p: ArrayView1<f64>,
-        sex: ArrayView1<f64>,
-        pcs: ArrayView2<f64>,
-    ) -> Result<Self, ModelError> {
-        let (covariates, mut columns) = build_predict_data(saved, p, sex, pcs)?;
-        let entry = covariates.ncols();
-        for (name, role, index) in [
-            (&saved.survival_entry, "entry", entry),
-            (&saved.survival_exit, "exit", entry + 1),
-        ] {
-            let name = name.clone().ok_or_else(|| {
-                ModelError::Predict(format!("survival model is missing {role} column metadata"))
-            })?;
-            columns.insert(name, index);
-        }
-        let mut table = Array2::<f64>::zeros((p.len(), entry + 2));
-        table.slice_mut(s![.., ..entry]).assign(&covariates);
-        table.column_mut(entry).assign(&age_entry);
-        Ok(Self { model: FittedModel::from_payload(saved.clone()), table, columns })
+impl<'a> CauseHazard<'a> {
+    fn new(saved: &FittedModelPayload, table: &'a EncodedDataset) -> Self {
+        Self { model: FittedModel::from_payload(saved.clone()), table, columns: table.column_map() }
     }
 
     /// gam's plug-in cumulative hazard of each listed row at its own age. The plug-in estimand reads
     /// every age off one coefficient vector, so hazards at two ages difference to a conditional risk.
     fn cumulative(&self, rows: &[usize], ages: ArrayView1<f64>) -> Result<Array1<f64>, ModelError> {
-        let mut table = self.table.select(Axis(0), rows);
-        let exit = table.ncols() - 1;
-        table.column_mut(exit).assign(&ages);
+        let mut table = self.table.values.select(Axis(0), rows);
+        table.column_mut(self.columns[AGE_EXIT_COLUMN]).assign(&ages);
         let offset = Array1::<f64>::zeros(rows.len());
         let request = SurvivalPredictRequest {
             model: &self.model,
@@ -1081,22 +894,5 @@ mod tests {
         let shared = -(-16.0f64).exp_m1() / 2.0;
         assert!((risks[0] - shared).abs() < 1e-12 && risks[2] == risks[0], "{risks}");
         assert!(risks[1].is_nan(), "{risks}");
-    }
-
-    #[test]
-    fn a_per_pc_bundle_is_refused_by_name() {
-        let directory = tempfile::tempdir().expect("model directory");
-        let path = directory.path().join("model.json");
-        std::fs::write(
-            &path,
-            r#"{"format_version": 2, "config": {"pc_configs": [{"name": "PC1"}], "reml_max_iterations": 10}, "saved": {}}"#,
-        )
-        .expect("write a version 2 bundle");
-        let error = match TrainedModel::load(path.to_str().expect("path")) {
-            Ok(_) => panic!("a version 2 bundle loaded"),
-            Err(error) => error.to_string(),
-        };
-        assert!(error.contains("version 2 calibration bundle"), "{error}");
-        assert!(error.contains("one smooth per principal component"), "{error}");
     }
 }

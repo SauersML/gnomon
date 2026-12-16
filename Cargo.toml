@@ -70,11 +70,12 @@ indicatif = "0.18"
 google-cloud-storage = "1.1.0"
 google-cloud-auth = "1.0.1"
 flate2 = "1.1.5"
+csv = "1.4.0"
+parquet = { version = "59.3.0", default-features = false }
 ndarray = { version = "0.17.1", features = ["serde", "rayon"] }
 serde = { version = "1.0.228", features = ["derive"] }
 thiserror = "2.0.17"
 toml = "0.9.7"
-polars = { version = "0.51.0", features = ["csv", "ndarray", "parquet"] }
 wolfe_bfgs = "0.2.2"
 log = "0.4.28"
 faer = "0.23.2"
@@ -107,8 +108,6 @@ fs4 = "0.13.1"
 infer_sex = "0.1.0"
 convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "aaba3b62d74595297382a2831807f555eec044bd" }
 
-planus = "=1.1.1" # cf. https://github.com/pola-rs/polars/issues/24208
-
 [profile.release]
 opt-level = 3
 lto = "fat"
@@ -140,7 +139,6 @@ criterion = { version = "0.5", features = ["html_reports"] }
 rand = "0.10.0"
 rand_distr = "0.6.0"
 tempfile = "3.21"
-approx = "0.5"
 reqwest = { version = "0.12.8", default-features = false, features = ["blocking", "rustls-tls"] }
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 logtest = "2"

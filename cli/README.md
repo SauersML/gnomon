@@ -46,11 +46,15 @@ Usage: `gnomon project <GENOTYPE_PATH> [--model <MODEL_NAME>]`
 Train a generalized additive model used for calibration and save its complete inference bundle to `model.json`.
 
 Required arguments:
-- `training_data`: path to a TSV file with phenotype, score, and PC columns.
+- `training_data`: path to a TSV, CSV or Parquet table; its columns are listed in
+  [calibrate/README.md](../calibrate/README.md#tables).
 - `--num-pcs <N>`: number of leading principal components to include (6 in the
   examples, which fit much faster than 16; any count works).
 
 Optional arguments:
+- `--covariates age,site`: further columns that the risk and the score's effect may
+  depend on. Numbers get a smooth, a 0/1 column a linear effect, text one effect per
+  label. `infer` needs the same columns.
 - `--pgs-centers`: centers of the Gaussian model's score smooth (at least 4).
 - The PCs enter as one joint Duchon smooth in the context and one in the slope,
   with center counts derived from `--num-pcs` (9 and 8 at 6 PCs, 24 and 20 at
@@ -82,6 +86,6 @@ first. `absolute_risk` is `NA` from a model without a fit of the competing event
 `infer` then says why.
 
 Required arguments:
-- `test_data`: path to a TSV file with `sample_id`, score and PC columns; a table
+- `test_data`: path to a table with `sample_id` and the model's predictors; a table
   without `sample_id` is refused, since predictions are joined back to samples by it.
 - `--model <path>`: path to the trained calibration model JSON bundle.

@@ -89,10 +89,10 @@ def case(binary, work, limit, n, effect, draw):
     leave = np.minimum(np.minimum(*ages), entry + rng.uniform(3, 20, n))
     events = [(age == leave).astype(int) for age in ages]
     write(f"{folder}/train.tsv", age_entry=entry, age_exit=leave, event_target=events[0], event_competing=events[1],
-          pgs=score, sex=sex, PC1=pcs[:, 0], PC2=pcs[:, 1])
+          score=score, sex=sex, PC1=pcs[:, 0], PC2=pcs[:, 1])
     pcs, sex, u, score = people(NEW_PEOPLE, rng)
     entry = rng.uniform(40, 65, NEW_PEOPLE)
-    write(f"{folder}/new.tsv", sample_id=range(NEW_PEOPLE), age_entry=entry, age_exit=entry + YEARS, pgs=score, sex=sex,
+    write(f"{folder}/new.tsv", sample_id=range(NEW_PEOPLE), age_entry=entry, age_exit=entry + YEARS, score=score, sex=sex,
           PC1=pcs[:, 0], PC2=pcs[:, 1])
 
     text, trained, seconds = run(binary, folder, limit, "train", "train.tsv", "--num-pcs", "2")

@@ -7,21 +7,17 @@ use clap::ValueEnum;
 use clap::{Args, Parser};
 use clap::{CommandFactory, Subcommand};
 use gnomon::adapt_plink2::GenomeBuild;
-use gnomon::calibrate::data::{detect_link_function, load_prediction_data, load_training_data};
-use gnomon::calibrate::estimate::{train_model, train_survival_model};
+use gnomon::calibrate::estimate::train_model;
 use gnomon::calibrate::model::{PcSmoothConfig, SmoothConfig};
 use gnomon::calibrate::model::SurvivalModelConfig;
 use gnomon::calibrate::model::SurvivalTimeWiggleConfig;
 use gnomon::calibrate::model::{LatentLaw, ModelConfig, ModelFamily, TrainedModel};
 use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
-use gnomon::calibrate::survival_data::{
-    has_survival_columns, load_survival_prediction_data, load_survival_training_data,
-};
+use gnomon::calibrate::table::{has_survival_columns, load_prediction_table, load_training_table};
 use gnomon::map::LdWindow;
 use gnomon::map::main as map_cli;
 use gnomon::terms::{infer_sex_to_tsv, infer_sex_to_tsv_at};
 use infer_sex::GenomeBuild as SexGenomeBuild;
-use ndarray::ArrayView1;
 use std::env;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -324,8 +320,16 @@ struct TrainArgs {
     #[arg(long, value_enum, default_value_t = ModelFamilyCli::Gam)]
     model_family: ModelFamilyCli,
 
-    /// Path to training TSV file with phenotype,score,PC1,PC2,... columns
+    /// Path to a TSV, CSV or Parquet table with phenotype, score, sex, PC1, PC2, ... columns, or
+    /// for a survival model age_entry, age_exit, event_target, event_competing in phenotype's place.
+    /// An optional weights column weights the rows
     training_data: String,
+
+    /// Further columns the risk and the score's effect depend on, such as age. A column of numbers
+    /// gets a smooth, a 0/1 column a linear effect and a text column an effect per label. `infer`
+    /// needs the same columns
+    #[arg(long, value_name = "COLUMN,...", value_delimiter = ',')]
+    covariates: Vec<String>,
 
     /// Number of principal components to use from the data
     #[arg(long, value_name = "N")]
@@ -388,9 +392,9 @@ struct TrainArgs {
 
 #[derive(Args)]
 struct InferArgs {
-    /// Path to test TSV file with sample_id,score,PC1,PC2,... columns (no phenotype needed). For a
-    /// survival model the columns are sample_id, age_entry, age_exit, pgs, sex, PC1, PC2, ..., and
-    /// absolute_risk is the risk over (age_entry, age_exit] when the competing event may come first;
+    /// Path to a table with sample_id, score, sex, PC1, PC2, ... and the model's covariates (no
+    /// phenotype needed). For a survival model it also has age_entry and age_exit, and absolute_risk
+    /// is the risk over (age_entry, age_exit] when the competing event may come first;
     /// conditional_risk, net_risk_entry and net_risk_exit are risks were it unable to occur
     test_data: String,
 
@@ -856,196 +860,75 @@ fn run_all(args: AllArgs) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn train(args: TrainArgs) -> Result<(), Box<dyn std::error::Error>> {
-    match args.model_family {
-        ModelFamilyCli::Gam => {
-            if has_survival_columns(&args.training_data)? {
-                println!(
-                    "[AUTO] Detected survival columns in {}; training survival model.",
-                    args.training_data
-                );
-                return train_survival_from_args(&args);
-            }
-
-            println!("Loading training data from: {}", args.training_data);
-            let data = load_training_data(&args.training_data, args.num_pcs)?;
-            println!(
-                "Loaded {} samples with {} PCs",
-                data.y.len(),
-                data.pcs.ncols()
-            );
-
-            let link_function = detect_link_function(data.y.view())?;
-            println!("Auto-detected link function: {link_function:?}");
-
-            let pgs_range = calculate_range(data.p.view());
-            let pc_ranges: Vec<(f64, f64)> = (0..data.pcs.ncols())
-                .map(|i| calculate_range(data.pcs.column(i)))
-                .collect();
-
-            println!("PGS range: ({:.3}, {:.3})", pgs_range.0, pgs_range.1);
-            println!(
-                "PC ranges: {}",
-                pc_ranges
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &(min, max))| format!("PC{}: ({:.3}, {:.3})", i + 1, min, max))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-
-            let pgs_basis_config = SmoothConfig { num_centers: args.pgs_centers };
-
-            println!("Training model with REML estimation of smoothing parameters");
-            let config = ModelConfig {
-                model_family: ModelFamily::Gam(link_function),
-                latent_law: args.latent_law.clone().into(),
-                pgs_basis_config,
-                pcs: PcSmoothConfig::for_pcs(args.num_pcs),
-                pgs_range,
-                ..Default::default()
-            };
-
-            println!("Training final model...");
-            let trained_model = train_model(&data, &config)?;
-            trained_model.save("model.json")?;
-            println!("Model saved to: model.json");
-        }
-        ModelFamilyCli::Survival => {
-            return train_survival_from_args(&args);
-        }
-    }
-
-    Ok(())
-}
-
-fn train_survival_from_args(args: &TrainArgs) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "Loading survival training data from: {}",
-        args.training_data
-    );
-    let bundle =
-        load_survival_training_data(&args.training_data, args.num_pcs)?;
-    println!(
-        "Loaded {} samples with {} PCs",
-        bundle.data.age_entry.len(),
-        bundle.data.pcs.ncols()
-    );
-
-    let time_wiggle = if args.survival_time_wiggle {
-        Some(SurvivalTimeWiggleConfig {
-            num_knots: args.survival_time_wiggle_knots,
-            degree: args.survival_time_wiggle_degree,
-            penalty_order: args.survival_time_wiggle_penalty_order,
-            double_penalty: args.survival_time_wiggle_double_penalty.then_some(true),
-        })
-    } else {
-        None
-    };
-
-    if let Some(settings) = &time_wiggle {
+    let survival = matches!(args.model_family, ModelFamilyCli::Survival)
+        || has_survival_columns(&args.training_data)?;
+    println!("Loading training data from: {}", args.training_data);
+    let table = load_training_table(&args.training_data, survival, args.num_pcs, &args.covariates)?;
+    if !table.ignored.is_empty() {
         println!(
-            "Enabling baseline time wiggle (knots={:?}, degree={:?}, penalty order={:?}; None is gam's default)",
-            settings.num_knots, settings.degree, settings.penalty_order
+            "Not used: {}. Name a column with --covariates to use it.",
+            table.ignored.join(", ")
         );
     }
-
-    let survival_config = SurvivalModelConfig {
-        baseline_knots: args.survival_baseline_knots,
-        baseline_degree: args.survival_baseline_degree,
-        time_wiggle,
-    };
-
+    for role in table.covariate_roles() {
+        println!("Covariate {role}");
+    }
+    let time_wiggle = args.survival_time_wiggle.then_some(SurvivalTimeWiggleConfig {
+        num_knots: args.survival_time_wiggle_knots,
+        degree: args.survival_time_wiggle_degree,
+        penalty_order: args.survival_time_wiggle_penalty_order,
+        double_penalty: args.survival_time_wiggle_double_penalty.then_some(true),
+    });
     let config = ModelConfig {
-        model_family: ModelFamily::Survival,
+        model_family: table.family.clone(),
         pgs_basis_config: SmoothConfig { num_centers: args.pgs_centers },
-        pgs_range: calculate_range(bundle.data.pgs.view()),
-        pcs: PcSmoothConfig::for_pcs(bundle.data.pcs.ncols()),
-        latent_law: args.latent_law.clone().into(),
-        survival: Some(survival_config),
+        pcs: PcSmoothConfig::for_pcs(table.num_pcs),
+        covariates: table.covariates.clone(),
+        latent_law: args.latent_law.into(),
+        survival: SurvivalModelConfig {
+            baseline_knots: args.survival_baseline_knots,
+            baseline_degree: args.survival_baseline_degree,
+            time_wiggle,
+        },
     };
-
-    println!("Training survival model...");
-    let trained_model = train_survival_model(&bundle, &config)?;
-    if let Some(obstacle) = trained_model.absolute_risk_obstacle() {
+    println!("Training on {} samples: {:?}", table.rows(), config.model_family);
+    let model = train_model(&table, &config)?;
+    if survival && let Some(obstacle) = model.absolute_risk_obstacle() {
         eprintln!("Warning: this model predicts net risk only, not absolute risk: {obstacle}");
     }
-    trained_model.save("model.json")?;
+    model.save("model.json")?;
     println!("Model saved to: model.json");
     Ok(())
 }
 
 fn infer(args: InferArgs) -> Result<(), Box<dyn std::error::Error>> {
     println!("Loading model from: {}", args.model);
-
     let model = TrainedModel::load(&args.model)?;
-    let num_pcs = model.config.pcs.num_pcs;
-    println!("Model expects {num_pcs} PCs");
+    println!("Loading test data from: {}", args.test_data);
+    let table = load_prediction_table(&args.test_data, &model)?;
+    println!("Predicting {} samples", table.sample_ids.len());
 
+    let output_path = "predictions.tsv";
     match &model.config.model_family {
         ModelFamily::Gam(link_function) => {
-            println!("Loading test data from: {}", args.test_data);
-            let data = load_prediction_data(&args.test_data, num_pcs)?;
-            println!("Loaded {} samples for prediction", data.p.len());
-
-            println!("Generating predictions with diagnostics...");
-            let p = model.predict_detailed(data.p.view(), data.sex.view(), data.pcs.view())?;
-
-            let output_path = "predictions.tsv";
-            write_predictions(
-                &mut std::fs::File::create(output_path)?,
-                &data.sample_ids,
-                p.signed_dist.as_ref(),
-                &p.eta,
-                &p.mean,
-                p.se_eta.as_ref(),
-                *link_function,
-            )?;
-            println!("Predictions saved to: {output_path}");
+            let prediction = model.predict(&table)?;
+            let mut out = std::fs::File::create(output_path)?;
+            write_predictions(&mut out, &table.sample_ids, &prediction, *link_function)?;
         }
         ModelFamily::Survival => {
-            println!("Loading survival prediction data from: {}", args.test_data);
-            let data = load_survival_prediction_data(&args.test_data, num_pcs)?;
-            println!(
-                "Loaded {} samples for survival prediction",
-                data.age_entry.len()
-            );
-
-            println!("Generating survival predictions with diagnostics...");
-            let prediction = model.predict_survival(
-                data.age_entry.view(),
-                data.age_exit.view(),
-                data.pgs.view(),
-                data.sex.view(),
-                data.pcs.view(),
-            )?;
+            let prediction = model.predict_survival(&table)?;
             if let Some(obstacle) = model.absolute_risk_obstacle() {
                 eprintln!(
                     "Warning: absolute_risk is NA, and the other risks are net of the competing event: \
                      {obstacle}"
                 );
             }
-
-            let output_path = "predictions.tsv";
-            write_survival_predictions(
-                &mut std::fs::File::create(output_path)?,
-                &data,
-                &prediction,
-            )?;
-            println!("Predictions saved to: {output_path}");
+            let mut out = std::fs::File::create(output_path)?;
+            write_survival_predictions(&mut out, &table, &prediction)?;
         }
     }
-
+    println!("Predictions saved to: {output_path}");
     Ok(())
-}
-
-fn calculate_range(data: ArrayView1<f64>) -> (f64, f64) {
-    let min_val = data
-        .iter()
-        .fold(f64::INFINITY, |acc, &value| acc.min(value));
-    let max_val = data
-        .iter()
-        .fold(f64::NEG_INFINITY, |acc, &value| acc.max(value));
-    (min_val, max_val)
 }
 
 fn format_duration_ago(seconds: u64) -> String {
