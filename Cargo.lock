@@ -1903,7 +1903,7 @@ dependencies = [
 [[package]]
 name = "convert_genome"
 version = "0.3.8"
-source = "git+https://github.com/SauersML/convert_genome?rev=aaba3b62d74595297382a2831807f555eec044bd#aaba3b62d74595297382a2831807f555eec044bd"
+source = "git+https://github.com/SauersML/convert_genome?rev=f7d0c0323e6e3ad71fe68523930b64a0d8329ae7#f7d0c0323e6e3ad71fe68523930b64a0d8329ae7"
 dependencies = [
  "anyhow",
  "check_build",
