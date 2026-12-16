@@ -2220,20 +2220,8 @@ impl PgenHeader {
             ));
         }
         let type_bits = if (fmt & 0x0f) <= 3 { 4 } else { 8 };
-        let len_bytes = match fmt & 0x07 {
-            0 | 4 => 1,
-            1 | 5 => 2,
-            2 | 6 => 3,
-            3 | 7 => 4,
-            _ => unreachable!(),
-        };
-        let ac_bytes = match (fmt >> 4) & 0x03 {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            3 => 4,
-            _ => unreachable!(),
-        };
+        let len_bytes = (fmt & 0x03) + 1;
+        let ac_bytes = (fmt >> 4) & 0x03;
         let ref_flag_mode = (fmt >> 6) & 0x03;
 
         let blocks = ((m_variants as u64) + ((1u64 << 16) - 1)) >> 16;

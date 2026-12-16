@@ -28,7 +28,7 @@ fn message(err: PipelineError) -> String {
 }
 
 /// Keeps the `people` the file at `path` lists, or checks that they are those `kept` from the
-/// filesets before it, in their order.
+/// filesets before it, in their order. A file may leave out a sex that another states.
 pub(super) fn agree(
     kept: &mut Option<(PathBuf, Vec<Sample>)>,
     path: PathBuf,
@@ -37,17 +37,23 @@ pub(super) fn agree(
     if people.is_empty() {
         return Err(failed(&path, "it lists no people"));
     }
-    match kept {
-        Some((first, listed)) if *listed != people => {
-            let message = format!("it does not list the people of '{}', in its order", first.display());
-            Err(failed(&path, message))
-        }
-        Some(_) => Ok(()),
-        None => {
-            *kept = Some((path, people));
-            Ok(())
+    let Some((first, listed)) = kept else {
+        *kept = Some((path, people));
+        return Ok(());
+    };
+    if !listed.iter().map(|person| (&person.fid, &person.iid)).eq(people.iter().map(|person| (&person.fid, &person.iid))) {
+        let message = format!("it does not list the people of '{}', in its order", first.display());
+        return Err(failed(&path, message));
+    }
+    for (listed, person) in listed.iter_mut().zip(people) {
+        if listed.sex == 0 {
+            listed.sex = person.sex;
+        } else if person.sex != 0 && person.sex != listed.sex {
+            let message = format!("it gives '{}' another sex than a fileset before it does", person.iid);
+            return Err(failed(&path, message));
         }
     }
+    Ok(())
 }
 
 /// A wanted row, by where it lies in the genome and in the files.
@@ -64,7 +70,8 @@ pub(super) struct Row {
     lengths: (u32, u32),
 }
 
-/// The wanted rows of a pass.
+/// The wanted rows of a pass, all held at once: some 40 bytes each and their alleles, which for
+/// 100 million rows is over 4 GB.
 #[derive(Default)]
 pub(super) struct Rows {
     chroms: Vec<Chrom>,
@@ -107,8 +114,11 @@ impl Table {
         Ok(())
     }
 
-    /// The record on `line`, or `None` for a header, comment or blank line of a `.pvar`.
+    /// The record on `line`, or `None` for a blank line or a header or comment of a `.pvar`.
     fn read<'l>(&self, line: &'l [u8]) -> Result<Option<Listed<'l>>, String> {
+        if line.trim_ascii().is_empty() {
+            return Ok(None);
+        }
         let (chrom, pos, first, second) = match self {
             Self::Bim => {
                 let text = std::str::from_utf8(line).map_err(|err| err.to_string())?;

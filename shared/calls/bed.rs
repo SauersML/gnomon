@@ -379,6 +379,33 @@ mod tests {
         assert!(read_rows(&mut source, None, 64) == rows);
     }
 
+    /// The filesets of one cohort may differ in whose sex they state, but not in the sex, and a
+    /// `.bim` may end with a blank line.
+    #[test]
+    fn filesets_fill_in_each_others_sexes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rows = cohort(3);
+        let prefixes = ["first", "second"].map(|name| dir.path().join(name));
+        write_fileset(&prefixes[0], 3, &rows[..600]);
+        write_fileset(&prefixes[1], 3, &rows[600..]);
+        let bim = prefixes[1].with_extension("bim");
+        let text = std::fs::read_to_string(&bim).expect("read bim");
+        std::fs::write(&bim, text + "\n").expect("write bim");
+        // The first .fam gives the sexes 0, 1 and 2.
+        for (sexes, expected) in [([2, 0, 0], Some([2, 1, 2])), ([0, 2, 2], None)] {
+            let fam: String = (0..3).map(|person| format!("f{person} p{person} 0 0 {} -9\n", sexes[person])).collect();
+            std::fs::write(prefixes[1].with_extension("fam"), fam).expect("write fam");
+            match (BedCalls::open(&prefixes), expected) {
+                (Ok(mut source), Some(expected)) => {
+                    assert!(source.samples().iter().map(|person| person.sex).eq(expected));
+                    assert!(read_rows(&mut source, None, 1 << 20) == rows);
+                }
+                (Err(refused), None) => assert!(refused.to_string().contains("another sex"), "{refused}"),
+                (read, _) => panic!("{sexes:?}: {:?}", read.map(|source| source.samples)),
+            }
+        }
+    }
+
     /// A remote fileset gives the rows a local one does, and is asked for its `.fam` and `.bim`,
     /// the start of its `.bed`, and one range for each stretch of wanted rows.
     #[test]

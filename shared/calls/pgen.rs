@@ -461,6 +461,27 @@ mod tests {
         assert_eq!(read_rows(&mut source, Some(&wanted), 1 << 20).0.len(), 3);
     }
 
+    /// The header may say how many alleles each record has, in up to three bytes, before the
+    /// first record.
+    #[test]
+    fn a_header_with_allele_counts_is_read_past_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefix = dir.path().join("cohort");
+        write_fileset(&prefix);
+        let expected = read_rows(&mut PgenCalls::open(std::slice::from_ref(&prefix)).expect("open"), None, 1 << 20);
+        let plain = std::fs::read(prefix.with_extension("pgen")).expect("read");
+        for bytes in 1..=3u8 {
+            let mut pgen = plain.clone();
+            pgen[11] |= bytes << 4;
+            pgen[12] += 5 * bytes;
+            let first_record = usize::from(plain[12]);
+            pgen.splice(first_record..first_record, vec![0; 5 * usize::from(bytes)]);
+            std::fs::write(prefix.with_extension("pgen"), pgen).expect("write");
+            let mut source = PgenCalls::open(std::slice::from_ref(&prefix)).expect("open");
+            assert_eq!(read_rows(&mut source, None, 1 << 20), expected, "{bytes} bytes");
+        }
+    }
+
     /// A remote fileset gives the rows a local one does. A pass asks for its `.pvar` again, and for
     /// nothing of a `.pgen` that the request which opened it gave whole.
     #[test]
