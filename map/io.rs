@@ -21,7 +21,7 @@ use crate::map::fit::{HwePcaModel, LdWeights, VariantBlockSource, for_each_packe
 use crate::map::project::ProjectionResult;
 use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::pipeline_error::PipelineError;
-use crate::score::site::{UNSEEN, trimmed, unseen_allele};
+use crate::score::site::{DATA_FIELDS, UNSEEN, trimmed, unseen_allele};
 use crate::shared::files::{
     BedSource, ReadMetrics, TextSource, VariantCompression, VariantFormat, VariantSource,
     list_variant_paths, open_bed_source, open_text_source, open_variant_source,
@@ -5216,8 +5216,8 @@ impl VcfLikeVariantBlockSource {
 
         // GP has a value for each genotype of the alleles named, so without an ALT it
         // has one, and the calls say as much.
-        let calls_over_dosages = self.calls_over_dosages
-            || self.current_alt_alleles.first().is_some_and(|alt| alt == UNSEEN);
+        let without_alt = self.current_alt_alleles.first().is_some_and(|alt| alt == UNSEEN);
+        let calls_over_dosages = self.calls_over_dosages || without_alt;
         let decoded_calls = match self.format {
             Some(VariantFormat::Vcf) => decode_vcf_record(
                 &self.vcf_record,
@@ -5254,6 +5254,45 @@ impl VcfLikeVariantBlockSource {
         };
         if self.calls_over_dosages && !decoded_calls {
             self.refuse_dosages_of_unknown_scale()?;
+        }
+        if without_alt {
+            self.drop_calls_without_data(&mut dest[..self.n_samples])?;
+        }
+        Ok(())
+    }
+
+    /// Leaves missing the calls of the current record that have a 0 in one of
+    /// [`DATA_FIELDS`].
+    fn drop_calls_without_data(&self, dest: &mut [f64]) -> Result<(), VariantIoError> {
+        if let (Some(VariantFormat::Bcf), Some(header)) = (self.format, &self.header) {
+            for series in self.bcf_record.samples()?.series() {
+                let series = series?;
+                if !DATA_FIELDS.contains(&series.name(header)?) {
+                    continue;
+                }
+                for (sample, dosage) in dest.iter_mut().enumerate() {
+                    if let Some(Some(value)) = series.get(header, sample)
+                        && matches!(value?, SeriesValue::Integer(0) | SeriesValue::Float(0.0))
+                    {
+                        *dosage = f64::NAN;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let samples = self.vcf_record.samples();
+        let fields: Vec<bool> = samples
+            .keys()
+            .iter()
+            .map(|name| DATA_FIELDS.contains(&name))
+            .collect();
+        if fields.contains(&true) {
+            for (sample, dosage) in samples.iter().zip(dest) {
+                let mut values = sample.as_ref().split(':').zip(&fields);
+                if values.any(|(value, &tells)| tells && value.parse::<f64>() == Ok(0.0)) {
+                    *dosage = f64::NAN;
+                }
+            }
         }
         Ok(())
     }
@@ -9199,7 +9238,8 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
     }
 
     /// A model's variants are found in records without an ALT too, and decoded from
-    /// their calls, whatever else the records hold. A fit reads the ALTs alone.
+    /// their calls, whatever else the records hold. A call that the file has no data for
+    /// is missing. A fit reads the ALTs alone.
     #[test]
     fn records_without_an_alt_are_calls_of_a_models_variants() {
         use noodles_vcf::variant::io::Write as _;
@@ -9213,9 +9253,13 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
 ##contig=<ID=1>
 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">
 ##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype probabilities\">
+##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">
+##FORMAT=<ID=RGQ,Number=1,Type=Integer,Description=\"Reference genotype quality\">
 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2
 1\t100\t.\tA\t.\t.\tPASS\t.\tGT\t0/0\t./.
 1\t200\t.\tC\t.\t.\tPASS\t.\tGT:GP\t0/0:1\t0/0:1
+1\t250\t.\tT\t.\t.\tPASS\t.\tGT:DP:RGQ\t0/0:9:0\t0/0:9:30
+1\t260\t.\tT\t.\t.\tPASS\t.\tGT:DP\t0/0:.\t0/0:0
 1\t300\t.\tG\tA\t.\tPASS\t.\tGT\t0/1\t1/1
 ",
         )
@@ -9236,6 +9280,8 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
             key(100, "A", "G"),
             key(200, "T", "C"),
             key(200, "C", "A"),
+            key(250, "T", "C"),
+            key(260, "C", "T"),
             key(300, "G", "A"),
         ];
         for path in [&path, &bcf_path] {
@@ -9245,11 +9291,11 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
                 [key(300, "G", "A")]
             );
             let selection = dataset.select_variants_by_keys(&model_keys).unwrap();
-            assert_eq!(selection.indices, [0, 1, 1, 2]);
+            assert_eq!(selection.indices, [0, 1, 1, 2, 3, 4]);
             assert!(selection.missing.is_empty());
             let plan = SelectionPlan::Ordered(OrderedSelectionPlan::of_model_variants(selection));
             let mut source = dataset.block_source_with_plan(plan).unwrap();
-            for width in [1, 4] {
+            for width in [1, 6] {
                 source.reset().unwrap();
                 let mut storage = vec![f64::NAN; 2 * width];
                 let mut observed = Vec::new();
@@ -9262,10 +9308,15 @@ X\t3000100\tds\tA\tG\t.\tPASS\t.\tGT:DS\t1:1\t0:0.25\t0/1:1\t1|1:2\t.:.
                         (!dosage.is_nan()).then_some(*dosage)
                     }));
                 }
-                let copies = [0.0, 2.0, 2.0, 0.0, 0.0, 1.0, 2.0].map(Some);
-                assert_eq!(observed[0], copies[0], "{}", path.display());
-                assert_eq!(observed[1], None, "{}", path.display());
-                assert_eq!(observed[2..], copies[1..], "{}", path.display());
+                let expected = [
+                    [Some(0.0), None],
+                    [Some(2.0), Some(2.0)],
+                    [Some(0.0), Some(0.0)],
+                    [None, Some(0.0)],
+                    [Some(2.0), None],
+                    [Some(1.0), Some(2.0)],
+                ];
+                assert_eq!(observed, expected.as_flattened(), "{}", path.display());
             }
         }
     }

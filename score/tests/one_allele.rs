@@ -386,7 +386,8 @@ fn bases(mut state: u64, len: usize) -> String {
 }
 
 /// A man's consumer file, which writes what he carries and never an allele he lacks, scores and
-/// stands on a model's components as his PLINK and VCF files do: on the score's build, lifted to it, and with calls placed on a panel.
+/// stands on a model's components as his PLINK and VCF files do: on the score's build, lifted to it,
+/// and with calls placed on a panel.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {

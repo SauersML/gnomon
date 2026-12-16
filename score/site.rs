@@ -73,6 +73,11 @@ pub(crate) fn trimmed<'a>(reference: &'a str, alternate: &'a str) -> (&'a str, &
 /// The text of an allele that nobody carries and a row leaves unnamed.
 pub(crate) const UNSEEN: &str = ".";
 
+/// The FORMAT fields of which a 0 says that the file has no data for a person's call. Where a record
+/// names no ALT, a stretch without reads can be written as 0/0 with 0 in these, and such a call is
+/// missing. RGQ stands in for GQ where nobody has a variant.
+pub(crate) const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
+
 /// The alleles a row holding `known` alone stands for beside it: each allele that `rows`, the
 /// (effect, other) alleles of the score rows at its position, put there, once, or [`UNSEEN`] when
 /// they put none.
