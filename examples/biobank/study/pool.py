@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
 import os
 from pathlib import Path
 import resource
@@ -358,6 +359,13 @@ def serve(run):
     driver's to see."""
     results = os.fdopen(int(os.environ["STUDY_RESULT_FD"]), "w")
     quiet = os.open(os.devnull, os.O_WRONLY)
+    # gamfit's engine reports to this logger, silent until a program handles it, and its solvers' progress
+    # is at DEBUG. A stderr handler writes to the log of the job then running.
+    to_log = logging.StreamHandler()
+    to_log.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+    engine = logging.getLogger("gamfit")
+    engine.addHandler(to_log)
+    engine.setLevel(logging.DEBUG)
     for line in sys.stdin:
         message = json.loads(line)
         before = resource.getrusage(resource.RUSAGE_SELF)

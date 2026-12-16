@@ -1452,9 +1452,15 @@ def check_declared_refusals(config):
                              f"for a configured kind and variant: {entry}")
 
 
+def raised(log):
+    """What a failed job's log says of the exception that ended it, from its traceback on. The engine's records
+    before that may name refusals the fit recovered from."""
+    return log.partition(b"Traceback (most recent call last)")[2][-65536:].decode("utf-8", errors="replace")
+
+
 def declared_refusal(config, spec, log):
-    """The gam issue of the declared refusal this failed job's log shows, else None."""
-    text = log[-65536:].decode("utf-8", errors="replace").lower()
+    """The gam issue of the declared refusal that ended this failed job, else None."""
+    text = raised(log).lower()
     for entry in config.get("declared_refusals", []):
         if entry["kind"] == spec.get("kind") and entry["variant"] == spec.get("variant") and entry["phrase"] in text:
             return entry["issue"]
@@ -1504,8 +1510,7 @@ def uncertified_primaries(certifications):
 def failure_category(log):
     """The exception class a failed job raised, with the fixed category of its
     message when one applies: a code name, never data."""
-    text = log[-65536:].decode("utf-8", errors="replace")
-    found = re.findall(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Interrupt))\b(.*)$", text, re.MULTILINE)
+    found = re.findall(r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Interrupt))\b(.*)$", raised(log), re.MULTILINE)
     if not found:
         return "unclassified"
     exception, message = found[-1]
