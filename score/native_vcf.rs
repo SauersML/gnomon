@@ -6,7 +6,7 @@ use crate::score::pipeline::MemoryBudget;
 use crate::score::prepare::EffectOnlyMatches;
 use crate::score::reference::Reference;
 use crate::score::site::{
-    RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
+    DATA_FIELDS, RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
 use crate::score::types::{GenomicRegion, chromosome_label, parse_chromosome_label, weight_per_copy};
 use crate::score::unmatched::{Coverage, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
@@ -3188,11 +3188,6 @@ fn decode_scored_fields(
     decoded.without_data = without_data;
     Ok(Fit::Decoded)
 }
-
-/// The FORMAT fields of which a 0 says that there was no data for a person's call. GATK writes a
-/// stretch without reads as 0/0 with 0 in all of them, and gives RGQ in place of GQ where nobody has
-/// a variant.
-pub(crate) const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
 
 /// Leaves missing everyone whose call in a record that names no ALT has no data, returning how many
 /// had a call.

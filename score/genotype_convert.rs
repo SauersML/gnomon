@@ -13,6 +13,7 @@ use convert_genome::conversion::{
     DEFAULT_MAX_PARSE_ERROR_RATIO, DEFAULT_MIN_BUILD_CONFIDENCE, DEFAULT_MIN_EMITTED_VARIANTS,
 };
 use convert_genome::input::InputFormat as ConvertInputFormat;
+use convert_genome::inference::UnclearBuild;
 use convert_genome::reference::ParBoundaries;
 use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 
@@ -524,8 +525,21 @@ fn cache_params_fingerprint(
         .unwrap_or_default();
     // The version is raised whenever the same input converts differently than before. A v1
     // conversion can hold a panel's calls on the wrong allele, v1 and v2 lack the
-    // homozygous reference calls, and v3 lacks the X, Y and mitochondrial calls of lifted files.
-    format!("v4\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
+    // homozygous reference calls, v3 lacks the X, Y and mitochondrial calls of lifted files, and
+    // v4 can take a file written on the opposite strand for one of the other build.
+    format!("v5\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
+}
+
+/// Runs the converter. An input whose build it cannot tell stops, naming the option that states it.
+fn run_converter(config: ConversionConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
+    match convert_dtc_file(config) {
+        Ok(_) => Ok(()),
+        Err(error) if error.is::<UnclearBuild>() => Err(format!(
+            "{error} Use --build GRCh37 or --build GRCh38. The positions then stay as they are, so score files and models have to be on that build too."
+        )
+        .into()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// Staging directory names tried before giving up. A collision needs another
@@ -1030,7 +1044,7 @@ pub fn ensure_plink_format_in(
                 };
 
                 // Run conversion
-                convert_dtc_file(config)?;
+                run_converter(config)?;
                 Ok(())
             })?;
             prune_superseded_generations(&cache_dir, &generation, &cache_fingerprint);
@@ -1113,7 +1127,7 @@ pub fn ensure_plink_format_in(
                 };
 
                 // Run conversion
-                convert_dtc_file(config)?;
+                run_converter(config)?;
                 Ok(())
             })?;
             prune_superseded_generations(&cache_dir, &generation, &cache_fingerprint);
