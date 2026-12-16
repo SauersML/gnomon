@@ -3024,15 +3024,9 @@ fn read_fam_records_from_source(
     Ok(records)
 }
 
-pub(crate) struct SortedPositionError {
-    chromosome: String,
-    previous_position: u64,
-    position: u64,
-    record: usize,
-}
-
+/// The position of the last row on each chromosome.
 #[derive(Default)]
-pub(crate) struct ChromPositionSortState {
+struct ChromPositionSortState {
     current_chromosome_raw: String,
     current_chromosome_key: String,
     current_position: Option<u64>,
@@ -3040,31 +3034,14 @@ pub(crate) struct ChromPositionSortState {
 }
 
 impl ChromPositionSortState {
+    /// Takes the next row. Gives its chromosome and the position before it there if that is higher.
     #[inline]
-    fn clear(&mut self) {
-        self.current_chromosome_raw.clear();
-        self.current_chromosome_key.clear();
-        self.current_position = None;
-        self.previous_positions_by_chrom.clear();
-    }
-
-    #[inline]
-    pub(crate) fn observe(
-        &mut self,
-        chromosome: &str,
-        position: u64,
-        record: usize,
-    ) -> Result<(), SortedPositionError> {
+    fn observe(&mut self, chromosome: &str, position: u64) -> Result<(), (String, u64)> {
         if let Some(previous) = self.current_position
             && self.current_chromosome_raw == chromosome
         {
             if position < previous {
-                return Err(SortedPositionError {
-                    chromosome: self.current_chromosome_key.clone(),
-                    previous_position: previous,
-                    position,
-                    record,
-                });
+                return Err((self.current_chromosome_key.clone(), previous));
             }
             self.current_position = Some(position);
             return Ok(());
@@ -3079,12 +3056,7 @@ impl ChromPositionSortState {
         if let Some(&previous) = self.previous_positions_by_chrom.get(&chromosome_key)
             && position < previous
         {
-            return Err(SortedPositionError {
-                chromosome: chromosome_key,
-                previous_position: previous,
-                position,
-                record,
-            });
+            return Err((chromosome_key, previous));
         }
 
         self.current_chromosome_raw.clear();
@@ -3106,15 +3078,6 @@ fn sort_chromosome_key(chromosome: &str) -> String {
         trimmed
     };
     without_prefix.to_ascii_uppercase()
-}
-
-fn validate_chrom_position_sorted(
-    sorted_positions: &mut ChromPositionSortState,
-    chromosome: &str,
-    position: u64,
-    record: usize,
-) -> Result<(), SortedPositionError> {
-    sorted_positions.observe(chromosome, position, record)
 }
 
 fn count_bim_records(path: &Path) -> Result<usize, PlinkIoError> {
@@ -3141,16 +3104,15 @@ fn count_bim_records(path: &Path) -> Result<usize, PlinkIoError> {
                 message: format!("position must be positive for variant {}", fields[1]),
             });
         }
-        validate_chrom_position_sorted(&mut sorted_positions, fields[0], position, line).map_err(
-            |err| PlinkIoError::MalformedRecord {
+        sorted_positions
+            .observe(fields[0], position)
+            .map_err(|(chromosome, previous)| PlinkIoError::MalformedRecord {
                 path: path.display().to_string(),
                 line,
                 message: format!(
-                    "variants are not position-sorted within chromosome {}: position {} appears after position {}",
-                    err.chromosome, err.position, err.previous_position
+                    "variants are not position-sorted within chromosome {chromosome}: position {position} appears after position {previous}"
                 ),
-            },
-        )
+            })
     }) {
         result?;
         count += 1;
