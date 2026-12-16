@@ -128,6 +128,10 @@ strip = false
 unused_variables = "deny"
 dead_code = "deny"
 unused_imports = "deny"
+unused_must_use = "deny"
+unused_mut = "deny"
+unused_assignments = "deny"
+unreachable_code = "deny"
 
 [dev-dependencies]
 # Only to build a dominated-plateau refusal in calibrate's error-mapping test; same rev as gam.
@@ -141,10 +145,6 @@ reqwest = { version = "0.12.8", default-features = false, features = ["blocking"
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 logtest = "2"
 serial_test = "3.2.0"
-
-[build-dependencies]
-walkdir = "2.5.0"
-grep = "0.3.2"
 
 [[bench]]
 name = "path_benchmark"
