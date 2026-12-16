@@ -13,6 +13,7 @@ use super::partitioned::{
 use super::progress::{
     FitProgressObserver, FitProgressStage, NoopFitProgress, StageProgressHandle,
 };
+use super::store::CachedVariantBlockSource;
 use super::variant_filter::{MatchKind, VariantKey};
 use core::cmp::{Ordering, min};
 use core::fmt;
@@ -1457,454 +1458,6 @@ impl<'a> HardCallPacked<'a> {
     }
 }
 
-#[derive(Debug)]
-enum CacheState {
-    Disabled,
-    BuildingHardCall {
-        packed: Vec<u8>,
-        bytes_per_variant: usize,
-        observed_variants: usize,
-    },
-    BuildingDense {
-        data: Vec<f64>,
-        observed_variants: usize,
-        max_bytes: usize,
-    },
-    ReadyHardCall {
-        packed: Vec<u8>,
-        bytes_per_variant: usize,
-        n_variants: usize,
-    },
-    ReadyDense {
-        data: Vec<f64>,
-        n_variants: usize,
-    },
-}
-
-/// A smart cache that opportunistically stores hard-call genotypes in 2-bit packed
-/// form. If any non-hard-call values are encountered, caching is disabled and the
-/// underlying source is used directly.
-struct CachedVariantBlockSource<'a, S>
-where
-    S: VariantBlockSource,
-{
-    source: &'a mut S,
-    n_samples: usize,
-    n_variants: usize,
-    cursor: usize,
-    state: CacheState,
-}
-
-impl<'a, S> CachedVariantBlockSource<'a, S>
-where
-    S: VariantBlockSource,
-{
-    fn new(source: &'a mut S, enable_cache: bool) -> Self {
-        let n_samples = source.n_samples();
-        let n_variants = source.n_variants();
-        let bytes_per_variant = bytes_per_variant(n_samples);
-        let packed_capacity = bytes_per_variant.saturating_mul(n_variants);
-        // PLINK/PGEN hard calls already live in a packed representation owned
-        // by the source. Decoding that data only to repack an identical second
-        // copy costs a complete cohort traversal and, in profiles of the
-        // 250k-sample fit, 15% of all cycles. Keep caching for streamed or dense
-        // sources that have no packed view; an existing view is the cache.
-        let source_is_packed = source.hard_call_packed().is_some();
-        let state = if !enable_cache
-            || source_is_packed
-            || n_samples == 0
-            || packed_capacity > cache_budget_bytes()
-        {
-            CacheState::Disabled
-        } else {
-            CacheState::BuildingHardCall {
-                packed: Vec::with_capacity(packed_capacity),
-                bytes_per_variant,
-                observed_variants: 0,
-            }
-        };
-        Self {
-            source,
-            n_samples,
-            n_variants,
-            cursor: 0,
-            state,
-        }
-    }
-
-    fn reset_cache_build(&mut self) {
-        if self.n_samples == 0 {
-            self.state = CacheState::Disabled;
-            return;
-        }
-        let bytes_per_variant = bytes_per_variant(self.n_samples);
-        let packed_capacity = bytes_per_variant.saturating_mul(self.n_variants);
-        // The dense fallback has always had a byte budget; the 2-bit path had
-        // none, so a biobank-scale fit would ask for the whole packed genotype
-        // matrix up front -- 200k samples x 1M variants is ~50 GiB -- and die
-        // in the allocator rather than degrade. Re-reading the source is slower
-        // than caching it, but it finishes.
-        if packed_capacity > cache_budget_bytes() {
-            self.state = CacheState::Disabled;
-            return;
-        }
-        self.state = CacheState::BuildingHardCall {
-            packed: Vec::with_capacity(packed_capacity),
-            bytes_per_variant,
-            observed_variants: 0,
-        };
-    }
-
-    fn decode_from_cache(&self, start_variant: usize, filled: usize, storage: &mut [f64]) {
-        match &self.state {
-            CacheState::ReadyHardCall {
-                packed,
-                bytes_per_variant,
-                n_variants,
-            } => {
-                let total_bytes = bytes_per_variant.checked_mul(*n_variants).unwrap_or(0);
-                if packed.len() < total_bytes {
-                    return;
-                }
-
-                let table = hard_call_decode_table();
-                for variant_idx in 0..filled {
-                    let global_idx = start_variant + variant_idx;
-                    let byte_start = global_idx * bytes_per_variant;
-                    let byte_end = byte_start + bytes_per_variant;
-                    if byte_end > packed.len() {
-                        break;
-                    }
-                    let dest_offset = variant_idx * self.n_samples;
-                    let dest = &mut storage[dest_offset..dest_offset + self.n_samples];
-                    decode_packed_hard_calls(
-                        &packed[byte_start..byte_end],
-                        dest,
-                        self.n_samples,
-                        table,
-                    );
-                }
-            }
-            CacheState::ReadyDense { data, n_variants } => {
-                let total = self.n_samples.saturating_mul(*n_variants);
-                if data.len() < total {
-                    return;
-                }
-                for variant_idx in 0..filled {
-                    let global_idx = start_variant + variant_idx;
-                    let src_offset = global_idx * self.n_samples;
-                    let dest_offset = variant_idx * self.n_samples;
-                    if src_offset + self.n_samples > data.len() {
-                        break;
-                    }
-                    storage[dest_offset..dest_offset + self.n_samples]
-                        .copy_from_slice(&data[src_offset..src_offset + self.n_samples]);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-impl<'a, S> VariantBlockSource for CachedVariantBlockSource<'a, S>
-where
-    S: VariantBlockSource,
-{
-    type Error = S::Error;
-
-    fn n_samples(&self) -> usize {
-        self.n_samples
-    }
-
-    fn n_variants(&self) -> usize {
-        self.n_variants
-    }
-
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        self.cursor = 0;
-        match self.state {
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. } => Ok(()),
-            CacheState::Disabled => self.source.reset(),
-            CacheState::BuildingHardCall { .. } | CacheState::BuildingDense { .. } => {
-                self.reset_cache_build();
-                self.source.reset()
-            }
-        }
-    }
-
-    fn next_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Self::Error> {
-        if max_variants == 0 {
-            return Ok(0);
-        }
-
-        if matches!(
-            self.state,
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. }
-        ) {
-            let remaining = self.n_variants.saturating_sub(self.cursor);
-            if remaining == 0 {
-                return Ok(0);
-            }
-            let filled = remaining.min(max_variants);
-            self.decode_from_cache(self.cursor, filled, storage);
-            self.cursor += filled;
-            return Ok(filled);
-        }
-
-        let filled = self.source.next_block_into(max_variants, storage)?;
-        if filled == 0 {
-            match &mut self.state {
-                CacheState::BuildingHardCall {
-                    packed,
-                    bytes_per_variant,
-                    observed_variants,
-                } => {
-                    if *observed_variants > 0 {
-                        let packed = std::mem::take(packed);
-                        let n_variants = *observed_variants;
-                        self.n_variants = n_variants;
-                        self.state = CacheState::ReadyHardCall {
-                            packed,
-                            bytes_per_variant: *bytes_per_variant,
-                            n_variants,
-                        };
-                    } else {
-                        self.state = CacheState::Disabled;
-                    }
-                }
-                CacheState::BuildingDense {
-                    data,
-                    observed_variants,
-                    ..
-                } => {
-                    if *observed_variants > 0 {
-                        let data = std::mem::take(data);
-                        let n_variants = *observed_variants;
-                        self.n_variants = n_variants;
-                        self.state = CacheState::ReadyDense { data, n_variants };
-                    } else {
-                        self.state = CacheState::Disabled;
-                    }
-                }
-                _ => {}
-            }
-            return Ok(0);
-        }
-
-        match &mut self.state {
-            CacheState::BuildingHardCall {
-                packed,
-                bytes_per_variant,
-                observed_variants,
-            } => {
-                let base_observed = *observed_variants;
-                let mut scratch = vec![0u8; *bytes_per_variant];
-                let mut packed_count = 0usize;
-                let mut hard_call_only = true;
-                for variant_idx in 0..filled {
-                    let src_offset = variant_idx * self.n_samples;
-                    let src = &storage[src_offset..src_offset + self.n_samples];
-                    if !pack_hard_calls_into(&mut scratch, src, self.n_samples) {
-                        hard_call_only = false;
-                        break;
-                    }
-                    packed.extend_from_slice(&scratch);
-                    packed_count += 1;
-                }
-                *observed_variants = base_observed.saturating_add(packed_count);
-                if !hard_call_only {
-                    let packed_snapshot = std::mem::take(packed);
-                    if let Some(mut dense) = DenseCacheBuilder::from_packed(
-                        packed_snapshot,
-                        *bytes_per_variant,
-                        self.n_samples,
-                        *observed_variants,
-                    ) {
-                        if packed_count < filled {
-                            dense.push_block_range(storage, packed_count, filled, self.n_samples);
-                            *observed_variants = base_observed.saturating_add(filled);
-                        }
-                        self.state = CacheState::BuildingDense {
-                            data: dense.data,
-                            observed_variants: *observed_variants,
-                            max_bytes: dense.max_bytes,
-                        };
-                    } else {
-                        self.state = CacheState::Disabled;
-                    }
-                } else {
-                    *observed_variants = base_observed.saturating_add(filled);
-                }
-            }
-            CacheState::BuildingDense {
-                data,
-                observed_variants,
-                max_bytes,
-            } => {
-                let start = data.len();
-                let needed = self.n_samples.saturating_mul(filled);
-                data.resize(start + needed, 0.0);
-                let src = &storage[..self.n_samples * filled];
-                data[start..start + needed].copy_from_slice(src);
-                *observed_variants = observed_variants.saturating_add(filled);
-                if data.len().saturating_mul(std::mem::size_of::<f64>()) > *max_bytes {
-                    self.state = CacheState::Disabled;
-                }
-            }
-            CacheState::Disabled => {}
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. } => {}
-        }
-
-        self.cursor += filled;
-        Ok(filled)
-    }
-
-    fn next_standardized_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-        allele_frequencies: &[f64],
-        variant_scales: &[f64],
-        ld_weights: Option<&[f64]>,
-    ) -> Result<Option<usize>, Self::Error> {
-        if !matches!(self.state, CacheState::Disabled) {
-            return Ok(None);
-        }
-        let filled = self.source.next_standardized_block_into(
-            max_variants,
-            storage,
-            allele_frequencies,
-            variant_scales,
-            ld_weights,
-        )?;
-        if let Some(filled) = filled {
-            self.cursor += filled;
-        }
-        Ok(filled)
-    }
-
-    fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
-        match self.state {
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. } => None,
-            _ => self.source.progress_bytes(),
-        }
-    }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        match self.state {
-            CacheState::ReadyHardCall { .. } | CacheState::ReadyDense { .. } => {
-                Some((self.cursor.min(self.n_variants), Some(self.n_variants)))
-            }
-            _ => self.source.progress_variants(),
-        }
-    }
-
-    fn block_variant_keys(&self) -> Option<&[VariantKey]> {
-        self.source.block_variant_keys()
-    }
-
-    fn take_variant_keys(&mut self) -> Option<Vec<VariantKey>> {
-        self.source.take_variant_keys()
-    }
-
-    fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
-        match &self.state {
-            CacheState::ReadyHardCall {
-                packed,
-                bytes_per_variant,
-                n_variants,
-            } => Some(HardCallPacked {
-                data: packed,
-                bytes_per_variant: *bytes_per_variant,
-                physical_n_variants: *n_variants,
-                selection: None,
-                match_kinds: None,
-                sample_selection: None,
-                sample_byte_masks: None,
-                missing_variant: None,
-            }),
-            CacheState::Disabled => self.source.hard_call_packed(),
-            CacheState::BuildingHardCall { .. } | CacheState::BuildingDense { .. } => None,
-            CacheState::ReadyDense { .. } => None,
-        }
-    }
-}
-
-fn bytes_per_variant(n_samples: usize) -> usize {
-    (n_samples + 3) / 4
-}
-
-fn pack_hard_calls_into(dst: &mut [u8], src: &[f64], n_samples: usize) -> bool {
-    for (byte_idx, out) in dst.iter_mut().enumerate() {
-        let base = byte_idx * 4;
-        let mut byte = 0u8;
-        for offset in 0..4 {
-            let sample_idx = base + offset;
-            if sample_idx >= n_samples {
-                break;
-            }
-            let val = src[sample_idx];
-            let code = if val.is_nan() {
-                1u8
-            } else if val == 0.0 {
-                0u8
-            } else if val == 1.0 {
-                2u8
-            } else if val == 2.0 {
-                3u8
-            } else {
-                return false;
-            };
-            byte |= code << (offset * 2);
-        }
-        *out = byte;
-    }
-    true
-}
-
-fn decode_packed_hard_calls(
-    bytes: &[u8],
-    dest: &mut [f64],
-    n_samples: usize,
-    table: &[[f64; 4]; 256],
-) {
-    let mut sample_idx = 0usize;
-    for &byte in bytes {
-        if sample_idx >= n_samples {
-            break;
-        }
-        let decoded = &table[byte as usize];
-        let remaining = n_samples - sample_idx;
-        let take = remaining.min(4);
-        dest[sample_idx..sample_idx + take].copy_from_slice(&decoded[..take]);
-        sample_idx += take;
-    }
-}
-
-fn hard_call_decode_table() -> &'static [[f64; 4]; 256] {
-    static TABLE: OnceLock<[[f64; 4]; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [[0.0f64; 4]; 256];
-        for byte in 0u16..256 {
-            for offset in 0..4 {
-                let code = ((byte >> (offset * 2)) & 0b11) as u8;
-                table[byte as usize][offset] = match code {
-                    0 => 0.0,
-                    1 => f64::NAN,
-                    2 => 1.0,
-                    3 => 2.0,
-                    _ => unreachable!(),
-                };
-            }
-        }
-        table
-    })
-}
-
 fn hard_call_moment_table() -> &'static [[u8; 3]; 256] {
     static TABLE: OnceLock<[[u8; 3]; 256]> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -2086,71 +1639,6 @@ pub(crate) fn for_each_packed_masked_code(
         }
     }
     (logical == n_samples).then_some(())
-}
-
-struct DenseCacheBuilder {
-    data: Vec<f64>,
-    max_bytes: usize,
-}
-
-impl DenseCacheBuilder {
-    fn from_packed(
-        packed: Vec<u8>,
-        bytes_per_variant: usize,
-        n_samples: usize,
-        observed_variants: usize,
-    ) -> Option<Self> {
-        if n_samples == 0 {
-            return None;
-        }
-        let max_bytes = cache_budget_bytes();
-        if max_bytes == 0 {
-            return None;
-        }
-        let needed = n_samples
-            .checked_mul(observed_variants)?
-            .checked_mul(std::mem::size_of::<f64>())?;
-        if needed > max_bytes {
-            return None;
-        }
-        let mut data = Vec::with_capacity(n_samples.saturating_mul(observed_variants));
-        data.resize(n_samples.saturating_mul(observed_variants), 0.0);
-        if observed_variants > 0 {
-            let table = hard_call_decode_table();
-            for variant_idx in 0..observed_variants {
-                let byte_start = variant_idx * bytes_per_variant;
-                let byte_end = byte_start + bytes_per_variant;
-                if byte_end > packed.len() {
-                    break;
-                }
-                let dest_offset = variant_idx * n_samples;
-                let dest = &mut data[dest_offset..dest_offset + n_samples];
-                decode_packed_hard_calls(&packed[byte_start..byte_end], dest, n_samples, table);
-            }
-        }
-        Some(Self { data, max_bytes })
-    }
-
-    fn push_block_range(
-        &mut self,
-        storage: &[f64],
-        start_variant: usize,
-        end_variant: usize,
-        n_samples: usize,
-    ) {
-        if end_variant <= start_variant {
-            return;
-        }
-        let variant_count = end_variant - start_variant;
-        let needed = n_samples.saturating_mul(variant_count);
-        let offset = data_offset(start_variant, n_samples);
-        let src = &storage[offset..offset + needed];
-        self.data.extend_from_slice(src);
-    }
-}
-
-fn data_offset(variant_idx: usize, n_samples: usize) -> usize {
-    variant_idx.saturating_mul(n_samples)
 }
 
 pub struct DenseBlockSource<'a> {
@@ -3216,9 +2704,15 @@ impl HwePcaModel {
         let gram_mode =
             covariance_computation_mode(n_samples, n_variants_hint, target_components, gram_budget);
 
+        let keep_genotypes =
+            matches!(gram_mode, CovarianceComputationMode::Partial) || options.cache_source;
         let mut cached_source = CachedVariantBlockSource::new(
             source,
-            matches!(gram_mode, CovarianceComputationMode::Partial) || options.cache_source,
+            if keep_genotypes {
+                cache_budget_bytes()
+            } else {
+                0
+            },
         );
         let source = &mut cached_source;
 
@@ -6678,6 +6172,7 @@ impl<'de> Deserialize<'de> for HwePcaModel {
 
 #[cfg(test)]
 mod tests {
+    use super::super::store::pack_calls;
     use super::*;
     use crate::map::io::GenotypeDataset;
     use std::path::Path;
@@ -8335,11 +7830,7 @@ mod tests {
 
         for n_samples in 0..=values.len() {
             let mut packed = vec![0u8; n_samples.div_ceil(4)];
-            assert!(pack_hard_calls_into(
-                &mut packed,
-                &values[..n_samples],
-                n_samples,
-            ));
+            assert!(pack_calls(&mut packed, &values[..n_samples]));
 
             for swap in [false, true] {
                 let expected: Vec<f64> = values[..n_samples]
@@ -8411,7 +7902,7 @@ mod tests {
         for variant in 0..VARIANTS {
             let source = &data[variant * SAMPLES..(variant + 1) * SAMPLES];
             let packed = &mut bytes[variant * bytes_per_variant..(variant + 1) * bytes_per_variant];
-            assert!(pack_hard_calls_into(packed, source, SAMPLES));
+            assert!(pack_calls(packed, source));
         }
 
         let packed = HardCallPacked::new(&bytes, bytes_per_variant, VARIANTS);
@@ -8533,13 +8024,13 @@ mod tests {
     impl<'a> DirectPackedSource<'a> {
         fn new(data: &'a [f64], n_samples: usize, n_variants: usize) -> Self {
             let inner = DenseBlockSource::new(data, n_samples, n_variants).expect("dense source");
-            let bytes_per_variant = bytes_per_variant(n_samples);
+            let bytes_per_variant = n_samples.div_ceil(4);
             let mut packed = vec![0u8; bytes_per_variant * n_variants];
             for variant in 0..n_variants {
                 let src = &data[variant * n_samples..(variant + 1) * n_samples];
                 let dst =
                     &mut packed[variant * bytes_per_variant..(variant + 1) * bytes_per_variant];
-                assert!(pack_hard_calls_into(dst, src, n_samples));
+                assert!(pack_calls(dst, src));
             }
             Self {
                 inner,
@@ -8625,15 +8116,14 @@ mod tests {
         const N_VARIANTS: usize = 11;
         let data = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
         let mut source = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
-        let mut cached = CachedVariantBlockSource::new(&mut source, true);
+        let mut cached = CachedVariantBlockSource::new(&mut source, 1 << 30);
 
-        assert!(matches!(cached.state, CacheState::Disabled));
-        assert!(
-            cached.hard_call_packed().is_some(),
-            "the original packed view must pass through the disabled cache"
-        );
+        // A cache still being filled has no view to offer.
+        assert!(cached.hard_call_packed().is_some());
+        let mut block = vec![0.0; N_SAMPLES * 4];
+        assert_eq!(cached.next_block_into(4, &mut block).expect("block"), 4);
+        assert!(cached.hard_call_packed().is_some());
         assert_eq!(drain_source(&mut cached, 4), data);
-        assert!(matches!(cached.state, CacheState::Disabled));
     }
 
     #[test]
@@ -8671,7 +8161,7 @@ mod tests {
         kinds[SWAPPED] = MatchKind::Swap;
         let mut direct =
             DirectPackedSource::new(&physical, N_SAMPLES, N_VARIANTS).with_match_kinds(kinds);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, true);
+        let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
         let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
 
         let rhs = Mat::<f64>::from_fn(N_SAMPLES, 5, |row, col| {
@@ -8741,7 +8231,7 @@ mod tests {
 
         let mut direct = DirectPackedSource::new(&physical, PHYSICAL_SAMPLES, N_VARIANTS)
             .with_sample_selection(sample_selection);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, true);
+        let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
         let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
 
         let rhs = Mat::<f64>::from_fn(n_samples, 5, |row, col| {
@@ -8852,7 +8342,7 @@ mod tests {
         // full traversal so `hard_call_packed` has something to hand out.
         let mut packed_source =
             DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
-        let mut packed_cache = CachedVariantBlockSource::new(&mut packed_source, true);
+        let mut packed_cache = CachedVariantBlockSource::new(&mut packed_source, 1 << 30);
         let _ = drain_source(&mut packed_cache, BLOCK_CAPACITY);
         assert!(
             packed_cache.hard_call_packed().is_some(),
@@ -8974,7 +8464,7 @@ mod tests {
             if let Some(rows) = &selection {
                 direct = direct.with_sample_selection(rows.clone());
             }
-            let mut cached = CachedVariantBlockSource::new(&mut direct, true);
+            let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
             let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
             let packed_products = |threads: usize| {
                 rayon::ThreadPoolBuilder::new()
@@ -9070,7 +8560,7 @@ mod tests {
         let general =
             covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
         let mut direct = DirectPackedSource::new(&genotypes, N_SAMPLES, N_VARIANTS);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, true);
+        let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
         let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
 
         let column_norm = |matrix: &Mat<f64>, col: usize| {
@@ -9229,7 +8719,7 @@ mod tests {
                 if let Some(rows) = &selection {
                     direct = direct.with_sample_selection(rows.clone());
                 }
-                let mut cached = CachedVariantBlockSource::new(&mut direct, true);
+                let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
                 let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler.clone());
                 assert!(
                     packed.packed_gram_available(),
@@ -9333,7 +8823,7 @@ mod tests {
         let general =
             covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
         let mut direct = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
-        let mut cached = CachedVariantBlockSource::new(&mut direct, true);
+        let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
         let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
         assert!(!general.packed_gram_available());
         assert!(packed.packed_gram_available());

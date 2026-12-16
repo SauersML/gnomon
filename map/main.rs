@@ -1,7 +1,7 @@
 use super::fit::{
-    DEFAULT_BLOCK_WIDTH, DenseBlockSource, FitOptions, HardCallPacked, HwePcaError, HwePcaModel,
-    LdConfig, LdWindow, PrecomputedVariantStatistics, SampleSubsetSource,
-    StreamingVariantFilterSource, VariantBlockSource, variant_moments_pass_qc,
+    DEFAULT_BLOCK_WIDTH, FitOptions, HardCallPacked, HwePcaError, HwePcaModel, LdConfig, LdWindow,
+    PrecomputedVariantStatistics, SampleSubsetSource, StreamingVariantFilterSource,
+    VariantBlockSource, variant_moments_pass_qc,
 };
 use super::io::{
     DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
@@ -17,6 +17,7 @@ use super::progress::{
     projection_progress,
 };
 use super::project::{GappedProjectionSource, ProjectionOptions};
+use super::store::GenotypeStore;
 use super::variant_filter::{VariantFilter, VariantKey, VariantListError};
 use crate::adapt_plink2::GenomeBuild;
 use rayon::prelude::*;
@@ -357,13 +358,6 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
 
     let mut variant_keys: Option<Arc<Vec<VariantKey>>> = None;
     let mut selection_plan = SelectionPlan::All;
-    // Upper bound on the variants the fit will retain, as far as it is knowable
-    // before a single genotype is read. It is what lets the VCF path refuse a
-    // hopeless in-RAM copy without paying for a pass to discover the size. A
-    // PLINK/PGEN fileset knows its own count; a VCF does not, and reports
-    // `None` here until something has read it end to end, so this bound is an
-    // optimization and never the thing that enforces the budget.
-    let mut variant_upper_bound: Option<usize> = dataset.variant_count_hint();
 
     if let Some(list_path) = variant_list {
         let filter = VariantFilter::from_file(list_path)
@@ -402,11 +396,6 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
                 println!(
                     "Variant list contains {requested} unique variants; streaming match will be reported during fit",
                 );
-                // Each requested key is emitted at most once (the streaming
-                // match de-duplicates on first hit), so the list length is a
-                // genuine ceiling on the retained count even though the file's
-                // own variant count is still unknown.
-                variant_upper_bound = Some(requested);
                 selection_plan = SelectionPlan::ByKeys(Arc::new(filter));
             }
         }
@@ -418,9 +407,11 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
     // the PCA to one end of the genome, and a random draw would make the model
     // depend on a seed for no benefit, since variant order is already arbitrary
     // with respect to ancestry.
-    let indexed = matches!(dataset, GenotypeDataset::Plink(_) | GenotypeDataset::Pgen(_));
-    if let Some(budget) = effective_marker_budget(markers, ld.is_some(), indexed, &selection_plan)
-    {
+    let indexed = matches!(
+        dataset,
+        GenotypeDataset::Plink(_) | GenotypeDataset::Pgen(_)
+    );
+    if let Some(budget) = effective_marker_budget(markers, ld.is_some(), indexed, &selection_plan) {
         selection_plan = thin_selection_plan(&dataset, selection_plan, budget, indexed)?;
         if let Some(keys) = variant_keys.take() {
             // A list-backed selection cached model-oriented keys before
@@ -570,54 +561,25 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
     fit_options.cache_source = streaming_filter;
 
     let (mut model, retained_indices, selection_outcome, mut streamed_keys) = if is_vcf_like {
-        // Re-reading a VCF is expensive and the solver wants several passes, so
-        // a dense copy in RAM is the right call for every VCF that fits. It is
-        // also n_samples × n_variants × 8 B, which is 1.0 TiB at 200k samples
-        // and 700k variants: the plan decides against the budget, and the scan
-        // enforces the same budget again against the retained count that no VCF
-        // can report before it has been read.
-        let plan = VcfMaterializationPlan::new(fit_n_samples, variant_upper_bound, ld.is_some());
         let raw_source = subset_samples(
             dataset.block_source_with_plan(selection_plan.clone())?,
             keep_indices.as_deref(),
         )?;
         if streaming_filter {
             let mut source = StreamingVariantFilterSource::new(raw_source, maf, geno)?;
-            let (model, scanned_keys) = fit_vcf_source(
-                &mut source,
-                components,
-                &fit_options,
-                &progress,
-                fit_n_samples,
-                &plan,
-            )?;
-            // Whichever path ran, the keys are the post-QC list in stream
-            // order, which is why `retained_indices` stays `None` here exactly
-            // as it did on the materialized path: there is nothing left to
-            // subset. The scan takes the filter's key list when it runs, so the
-            // source is asked only when it did not.
-            let keys = match scanned_keys {
-                Some(keys) => Some(keys),
-                None => source.take_variant_keys(),
-            };
+            let (model, scanned_keys) =
+                fit_vcf_source(&mut source, components, &fit_options, &progress)?;
+            // The scan's keys are already the variants the filter kept.
+            let keys = scanned_keys.or_else(|| source.take_variant_keys());
             let retained = source.retained_indices().to_vec();
             let outcome = source.inner_mut().inner_mut().take_selection_outcome();
             let retained_indices = if keys.is_some() { None } else { Some(retained) };
             (model, retained_indices, outcome, keys)
         } else {
             let mut source = raw_source;
-            let (model, scanned_keys) = fit_vcf_source(
-                &mut source,
-                components,
-                &fit_options,
-                &progress,
-                fit_n_samples,
-                &plan,
-            )?;
-            let keys = match scanned_keys {
-                Some(keys) => Some(keys),
-                None => source.take_variant_keys(),
-            };
+            let (model, scanned_keys) =
+                fit_vcf_source(&mut source, components, &fit_options, &progress)?;
+            let keys = scanned_keys.or_else(|| source.take_variant_keys());
             let outcome = source.inner_mut().take_selection_outcome();
             (model, None, outcome, keys)
         }
@@ -1358,217 +1320,68 @@ fn format_id_sample(ids: &[&str]) -> String {
     }
 }
 
-/// Share of *available* memory a dense in-RAM copy of the retained genotypes
-/// may occupy.
-///
-/// A third, where the Gram and source-cache budgets in `fit.rs` take three
-/// quarters, because this copy is neither the only nor the last large
-/// allocation the fit makes. The block-Krylov basis (an eighth of memory), the
-/// Gram matrix when the dense covariance path is taken, and every pass's block
-/// buffers all have to live beside it. And when the retained variant count is
-/// not known up front — which is every VCF read without a variant list — the
-/// copy is *grown* rather than reserved, and `Vec` growth holds the old and the
-/// new buffer at once. A copy allowed to reach a third of memory therefore
-/// still peaks at half of it, which is the number this fraction is chosen for.
-const VCF_MATERIALIZATION_BUDGET_NUMERATOR: u64 = 1;
-const VCF_MATERIALIZATION_BUDGET_DENOMINATOR: u64 = 3;
-
-/// Bytes a dense `f64` copy of an `n_samples × n_variants` genotype matrix
-/// occupies.
-///
-/// Computed in `u128` because this product is precisely the quantity that
-/// overflows the moment the decision matters: the whole point of the caller is
-/// to weigh terabyte-scale numbers, and a wrapped `usize` would report a
-/// comfortable fit for a matrix that cannot be allocated at all.
-fn materialized_matrix_bytes(n_samples: usize, n_variants: usize) -> u128 {
-    (n_samples as u128)
-        .saturating_mul(n_variants as u128)
-        .saturating_mul(std::mem::size_of::<f64>() as u128)
-}
-
-/// Bytes the in-RAM copy of a VCF's retained genotypes is allowed.
-///
-/// Derived from *available* rather than total memory: the fit is not the only
-/// thing on the machine, and on a shared node the difference between the two is
-/// the difference between a fit that finishes and a fit that is killed. This is
-/// intersected host and cgroup headroom, so scheduler/container memory ceilings
-/// constrain materialization even on a much larger host.
-fn vcf_materialization_budget_bytes() -> u128 {
+/// Bytes the genotypes a VCF fit keeps in memory may take: a third of what the
+/// host and the cgroup have available. The Krylov basis and every pass's buffers
+/// live beside them, and a store that does not know its final size holds two
+/// buffers while it grows.
+fn vcf_store_budget_bytes() -> usize {
     let (_, available) = crate::memory::memory_bytes();
-    u128::from(
-        available.saturating_mul(VCF_MATERIALIZATION_BUDGET_NUMERATOR)
-            / VCF_MATERIALIZATION_BUDGET_DENOMINATOR,
-    )
+    usize::try_from(available / 3).unwrap_or(usize::MAX)
 }
 
-fn format_gib(bytes: u128) -> String {
-    format!("{:.1} GiB", bytes as f64 / (1024.0 * 1024.0 * 1024.0))
+/// What one read of a VCF's retained genotypes left behind.
+struct VcfScan {
+    /// The genotypes, unless they outgrew the budget.
+    store: Option<GenotypeStore>,
+    n_variants: usize,
+    keys: Option<Vec<VariantKey>>,
 }
 
-/// Prints why the fit is about to get slower.
-///
-/// The alternative to a slower fit here is not a faster fit; it is the
-/// allocator killing the process on exactly the datasets the streaming solver
-/// was written to serve. A user who is never told why a run takes longer will
-/// eventually go looking for the OOM instead.
-fn announce_streaming_fallback() {
-    println!(
-        "Streaming the VCF for every solver pass instead. Memory stays bounded, but the fit is slower: the solver takes several whole-genome passes and each one re-reads and re-decodes the input."
-    );
-}
-
-/// How a VCF fit should get at its genotypes, decided before any are read.
-struct VcfMaterializationPlan {
-    /// Ceiling on the dense in-RAM copy.
-    budget_bytes: u128,
-    /// Retained variants at most, when that is knowable without reading the
-    /// input; `None` for a VCF whose own count is still unknown.
-    variant_upper_bound: Option<usize>,
-    /// Whether the scan may hold genotypes at all. False once the bound above
-    /// has already proved the copy cannot fit, which also keeps the scan from
-    /// *reserving* the terabyte it would then have to give straight back.
-    attempt: bool,
-    /// Whether the scan must run even when it may not hold genotypes, because
-    /// every LD window needs one chromosome key per streamed variant (and a
-    /// base-pair window additionally needs its position).
-    scan_anyway: bool,
-}
-
-impl VcfMaterializationPlan {
-    fn new(
-        n_samples: usize,
-        variant_upper_bound: Option<usize>,
-        needs_variant_positions: bool,
-    ) -> Self {
-        let budget_bytes = vcf_materialization_budget_bytes();
-        let attempt = match variant_upper_bound {
-            Some(bound) => materialized_matrix_bytes(n_samples, bound) <= budget_bytes,
-            None => true,
-        };
-        Self {
-            budget_bytes,
-            variant_upper_bound,
-            attempt,
-            scan_anyway: needs_variant_positions,
-        }
-    }
-}
-
-/// What one scan of a VCF's retained genotypes left behind.
-enum VcfFitSource {
-    /// The whole retained matrix fit the budget and is held in RAM.
-    Materialized {
-        data: Vec<f64>,
-        n_variants: usize,
-        keys: Option<Vec<VariantKey>>,
-    },
-    /// The matrix did not fit. The scan still ran to the end of the stream, so
-    /// the count and the keys are exact — only the genotypes were dropped.
-    Oversized {
-        n_variants: usize,
-        keys: Option<Vec<VariantKey>>,
-        required_bytes: u128,
-    },
-}
-
-/// Reads the retained genotypes once, keeping them only while they fit
-/// `budget_bytes`.
-///
-/// The budget is checked against the copy's size *before* each block is
-/// appended, so the buffer never exceeds it — which is the only enforcement
-/// that works for a VCF, because the retained variant count is not knowable
-/// until this scan has finished. When the ceiling is reached the partial copy
-/// is handed straight back to the allocator and the scan reads on: the count
-/// and the variant keys are worth a completed pass on their own. They give the
-/// streaming fit an honest `n_variants` hint (which is what lets `fit.rs` size
-/// its own source cache instead of guessing from zero), the exact post-filter
-/// key list for the model, and a finalized variant-list selection outcome.
-fn scan_vcf_fit_source<S>(
-    source: &mut S,
-    budget_bytes: u128,
-    store_genotypes: bool,
-) -> Result<VcfFitSource, HwePcaError>
+/// Reads the retained genotypes to the end of the stream, keeping them for as
+/// long as they fit `budget_bytes`. The count and the keys are exact either way.
+fn scan_vcf<S>(source: &mut S, budget_bytes: usize) -> Result<VcfScan, HwePcaError>
 where
     S: VariantBlockSource + Send,
     S::Error: std::error::Error + Send + Sync + 'static,
 {
+    let failed = |err: S::Error| HwePcaError::Source(Box::new(err));
     let n_samples = source.n_samples();
     let hint = source.n_variants();
     let block_capacity = fit_scan_block_capacity(source.block_storage_samples(), hint);
-    let mut block = vec![0.0f64; n_samples.saturating_mul(block_capacity)];
-    // Reserved up front only when the caller has already established that the
-    // whole matrix fits. The hint is the variant list's length for a keyed
-    // selection, so reserving on it unconditionally is itself a way to die in
-    // the allocator before a single genotype has been read.
-    let mut data = if store_genotypes {
-        Vec::with_capacity(n_samples.saturating_mul(hint))
-    } else {
-        Vec::new()
-    };
-    let mut storing = store_genotypes;
+    let mut block = vec![0.0f64; n_samples * block_capacity];
+    // A variant list's length is only a ceiling, so one that is too long does
+    // not rule the store out; it starts empty and grows instead.
+    let mut store = GenotypeStore::new(n_samples, hint, budget_bytes)
+        .or_else(|| GenotypeStore::new(n_samples, 0, budget_bytes));
     let mut n_variants = 0usize;
-
-    source
-        .reset()
-        .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-
+    source.reset().map_err(failed)?;
     loop {
         let filled = source
             .next_block_into(block_capacity, &mut block)
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
+            .map_err(failed)?;
         if filled == 0 {
             break;
         }
-        let len = n_samples.checked_mul(filled).ok_or_else(|| {
-            HwePcaError::InvalidInput("materialized genotype matrix dimension overflow")
-        })?;
-        let scanned = n_variants
-            .checked_add(filled)
-            .ok_or(HwePcaError::InvalidInput(
-                "materialized variant count overflow",
-            ))?;
-        if storing {
-            if materialized_matrix_bytes(n_samples, scanned) > budget_bytes {
-                // Released before reading on, not at the end of the scan: the
-                // rest of the pass must not run while holding the allocation
-                // that was just judged unaffordable.
-                storing = false;
-                data = Vec::new();
-            } else {
-                data.extend_from_slice(&block[..len]);
-            }
-        }
-        n_variants = scanned;
+        n_variants += filled;
+        store =
+            store.and_then(|mut store| store.push(&block[..n_samples * filled]).then_some(store));
     }
-
     if n_variants == 0 {
         return Err(HwePcaError::InvalidInput(
             "VariantBlockSource yielded no variants",
         ));
     }
-
     let keys = source.take_variant_keys();
-    if let Some(keys) = &keys
-        && keys.len() != n_variants
-    {
+    if keys.as_ref().is_some_and(|keys| keys.len() != n_variants) {
         return Err(HwePcaError::InvalidInput(
-            "materialized variant key count does not match retained variants",
+            "variant key count does not match retained variants",
         ));
     }
-
-    if storing {
-        Ok(VcfFitSource::Materialized {
-            data,
-            n_variants,
-            keys,
-        })
-    } else {
-        Ok(VcfFitSource::Oversized {
-            n_variants,
-            keys,
-            required_bytes: materialized_matrix_bytes(n_samples, n_variants),
-        })
-    }
+    Ok(VcfScan {
+        store,
+        n_variants,
+        keys,
+    })
 }
 
 /// Points every LD window at the exact variants the fit will see. Site-count
@@ -1581,148 +1394,71 @@ fn set_ld_variant_keys(options: &mut FitOptions, keys: &[VariantKey]) {
     }
 }
 
-/// Fits a VCF-like source, copying the retained genotypes into RAM when they
-/// fit the budget and streaming the input on every solver pass when they do
-/// not.
+/// Fits a VCF-like source from one read of it, at 2 bits a hard call. Only
+/// genotypes that do not fit the memory budget are read again on every pass.
 ///
-/// Both paths leave the same model metadata behind: the returned keys are the
-/// variants the fit saw, in stream order and after variant filtering, and the
-/// caller's selection outcome is finalized either way because both paths reach
-/// the end of the stream at least once. The difference is only where the
-/// genotypes come from on the second and later passes.
+/// The returned keys are the variants the fit saw, in stream order and after
+/// variant filtering. The stream has been read to its end either way, which is
+/// what finalizes the caller's selection outcome.
 fn fit_vcf_source<S>(
     source: &mut S,
     components: usize,
     fit_options: &FitOptions,
     progress: &Arc<AdaptiveFitProgress>,
-    n_samples: usize,
-    plan: &VcfMaterializationPlan,
 ) -> Result<(HwePcaModel, Option<Vec<VariantKey>>), MapDriverError>
 where
     S: VariantBlockSource + Send,
     S::Error: std::error::Error + Send + Sync + 'static,
 {
-    if plan.attempt {
-        println!(
-            "Materializing retained VCF variants in RAM for single-pass fitting (budget {}).",
-            format_gib(plan.budget_bytes)
-        );
-    } else if plan.scan_anyway {
-        println!(
-            "Scanning the VCF once for the variant keys its chromosome-safe LD windows need; genotypes are not held in RAM."
-        );
-    }
+    let budget_bytes = vcf_store_budget_bytes();
+    let VcfScan {
+        store,
+        n_variants,
+        keys,
+    } = scan_vcf(source, budget_bytes)?;
 
-    let scan = if plan.attempt || plan.scan_anyway {
-        Some(scan_vcf_fit_source(
-            source,
-            plan.budget_bytes,
-            plan.attempt,
-        )?)
-    } else {
-        None
-    };
-    let scan_reached_end = scan.is_some();
-
-    let streamed_keys = match scan {
-        Some(VcfFitSource::Materialized {
-            data,
-            n_variants,
-            keys,
-        }) => {
-            let keys = keys.ok_or_else(|| {
-                MapDriverError::InvalidState(
-                    "VCF materialization did not capture variant keys for LD".into(),
-                )
-            })?;
-            if keys.len() != n_variants {
-                return Err(MapDriverError::InvalidState(format!(
-                    "VCF materialization captured {} keys for {n_variants} retained variants",
-                    keys.len()
-                )));
-            }
-            let mut materialized_options = fit_options.clone();
-            materialized_options.cache_source = false;
-            set_ld_variant_keys(&mut materialized_options, &keys);
-            let mut dense = DenseBlockSource::new(&data, n_samples, n_variants)?;
-            let model = HwePcaModel::fit_k_with_options_and_progress(
-                &mut dense,
-                components,
-                &materialized_options,
-                progress,
-            )?;
-            return Ok((model, Some(keys)));
-        }
-        Some(VcfFitSource::Oversized {
-            n_variants,
-            keys,
-            required_bytes,
-        }) => {
-            println!(
-                "Retained VCF genotypes would need {} in RAM ({n_samples} samples × {n_variants} variants × 8 B), above the {} materialization budget.",
-                format_gib(required_bytes),
-                format_gib(plan.budget_bytes)
-            );
-            announce_streaming_fallback();
-            keys
-        }
-        None => {
-            let bound = plan.variant_upper_bound.unwrap_or(0);
-            println!(
-                "Retained VCF genotypes would need up to {} in RAM ({n_samples} samples × at most {bound} variants × 8 B), above the {} materialization budget.",
-                format_gib(materialized_matrix_bytes(n_samples, bound)),
-                format_gib(plan.budget_bytes)
-            );
-            announce_streaming_fallback();
-            None
-        }
-    };
-
-    let mut streaming_options = fit_options.clone();
-    match streamed_keys.as_deref() {
-        Some(keys) => set_ld_variant_keys(&mut streaming_options, keys),
-        // Only the scan can supply the exact keys for a streamed fit, and it is
-        // run whenever LD is enabled. Reaching here means the source supplied
-        // no chromosome identities, which makes even a site-count window
-        // ambiguous at chromosome boundaries.
-        None if plan.scan_anyway => {
+    let mut options = fit_options.clone();
+    match &keys {
+        Some(keys) => set_ld_variant_keys(&mut options, keys),
+        // Without chromosome identities even a site-count window would run from
+        // one chromosome into the next.
+        None if options.ld.is_some() => {
             return Err(MapDriverError::InvalidState(
-                "streamed VCF fit did not capture variant keys for LD".into(),
+                "the VCF scan did not capture the variant keys LD windows need".into(),
             ));
         }
         None => {}
     }
 
-    if scan_reached_end {
-        // The scan left the stream at EOF; the fit expects to start from the
-        // first variant, as it does for a source it opened itself.
-        source
-            .reset()
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-    }
+    let model = match store {
+        Some(mut store) => {
+            options.cache_source = false;
+            HwePcaModel::fit_k_with_options_and_progress(
+                &mut store, components, &options, progress,
+            )?
+        }
+        None => {
+            println!(
+                "The genotypes of {} samples at {n_variants} variants do not fit in {:.1} GiB, a third of the available memory. The fit reads the VCF again for every solver pass, which is slower.",
+                source.n_samples(),
+                budget_bytes as f64 / (1u64 << 30) as f64
+            );
+            source
+                .reset()
+                .map_err(|err| HwePcaError::Source(Box::new(err)))?;
+            HwePcaModel::fit_k_with_options_and_progress(source, components, &options, progress)?
+        }
+    };
 
-    let model = HwePcaModel::fit_k_with_options_and_progress(
-        source,
-        components,
-        &streaming_options,
-        progress,
-    )?;
-
-    // The scan and the fit walk the same deterministic stream, so a divergence
-    // here is a bug and not a data condition — and a silent one, because a model
-    // whose keys do not line up with its loadings does not fail, it projects
-    // wrong answers onto every cohort it is ever applied to.
-    if let Some(keys) = streamed_keys.as_ref()
-        && keys.len() != model.n_variants()
-    {
+    // Keys that do not line up with the loadings would not fail later: the model
+    // would project wrong answers onto every cohort it is applied to.
+    if model.n_variants() != n_variants {
         return Err(MapDriverError::InvalidState(format!(
-            "streamed VCF fit observed {} variants but the scan captured {} keys",
-            model.n_variants(),
-            keys.len()
+            "the fit saw {} variants but the scan before it {n_variants}",
+            model.n_variants()
         )));
     }
-
-    Ok((model, streamed_keys))
+    Ok((model, keys))
 }
 
 fn retain_variant_keys_by_logical_indices(
@@ -2891,8 +2627,8 @@ mod tests {
     /// scores are `Vᵀy` of their own standardized dosages in whatever batch they
     /// arrive, and a training person's are the scores the fit gave them.
     #[test]
-    fn run_project_scores_a_person_the_same_in_every_imputation_batch()
-    -> Result<(), Box<dyn Error>> {
+    fn run_project_scores_a_person_the_same_in_every_imputation_batch() -> Result<(), Box<dyn Error>>
+    {
         const TRAIN: [[usize; 6]; 8] = [
             [0, 0, 1, 2, 2, 1],
             [1, 0, 0, 1, 2, 2],
@@ -2947,7 +2683,10 @@ mod tests {
         // evaluations are within twice that. A fully observed person's system is
         // VᵀV = I, so no solve follows the sum; the conditioning report of the
         // training cohort below certifies that path.
-        assert!(model.ld().is_none(), "the reference below carries no LD weights");
+        assert!(
+            model.ld().is_none(),
+            "the reference below carries no LD weights"
+        );
         let frequencies = model.scaler().allele_frequencies();
         let scales = model.scaler().variant_scales();
         let loadings = model.variant_loadings();
@@ -2959,8 +2698,8 @@ mod tests {
                 .map(|k| {
                     let (sum, magnitude) =
                         (0..dosages.len()).fold((0.0f64, 0.0f64), |(sum, magnitude), j| {
-                            let term = (dosages[j] - 2.0 * frequencies[j]) / scales[j]
-                                * loadings[(j, k)];
+                            let term =
+                                (dosages[j] - 2.0 * frequencies[j]) / scales[j] * loadings[(j, k)];
                             (sum + term, magnitude + term.abs())
                         });
                     (sum, 2.0 * gamma * magnitude)
@@ -2970,46 +2709,44 @@ mod tests {
 
         // One batch's VCF: every person's DS beside its best-guess GT and, with
         // `with_info`, each variant's DR2 computed over this batch.
-        let write_batch = |name: &str,
-                           people: &[[f64; 8]],
-                           with_info: bool|
-         -> Result<PathBuf, Box<dyn Error>> {
-            let mut text = String::from(
-                "##fileformat=VCFv4.2\n\
+        let write_batch =
+            |name: &str, people: &[[f64; 8]], with_info: bool| -> Result<PathBuf, Box<dyn Error>> {
+                let mut text = String::from(
+                    "##fileformat=VCFv4.2\n\
                  ##INFO=<ID=DR2,Number=A,Type=Float,Description=\"Imputation quality\">\n\
                  ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
                  ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"Dosage\">\n\
                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
-            );
-            for person in 0..people.len() {
-                text.push_str(&format!("\tP{person}"));
-            }
-            text.push('\n');
-            for variant in 0..TARGET.len() {
-                let dosages: Vec<f64> = people.iter().map(|person| person[variant]).collect();
-                let n = dosages.len() as f64;
-                let mean = dosages.iter().sum::<f64>() / n;
-                let variance = dosages.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / n;
-                let p = mean / 2.0;
-                let r2 = (variance / (2.0 * p * (1.0 - p))).min(1.0);
-                let info = if with_info {
-                    format!("DR2={r2:.4}")
-                } else {
-                    ".".to_string()
-                };
-                text.push_str(&format!(
-                    "1\t{}\tv{variant}\tA\tG\t.\tPASS\t{info}\tGT:DS",
-                    100 * (variant + 1)
-                ));
-                for dosage in dosages {
-                    text.push_str(&format!("\t{}:{dosage}", CALLS[dosage.round() as usize]));
+                );
+                for person in 0..people.len() {
+                    text.push_str(&format!("\tP{person}"));
                 }
                 text.push('\n');
-            }
-            let path = dir.path().join(name);
-            fs::write(&path, text)?;
-            Ok(path)
-        };
+                for variant in 0..TARGET.len() {
+                    let dosages: Vec<f64> = people.iter().map(|person| person[variant]).collect();
+                    let n = dosages.len() as f64;
+                    let mean = dosages.iter().sum::<f64>() / n;
+                    let variance = dosages.iter().map(|d| (d - mean).powi(2)).sum::<f64>() / n;
+                    let p = mean / 2.0;
+                    let r2 = (variance / (2.0 * p * (1.0 - p))).min(1.0);
+                    let info = if with_info {
+                        format!("DR2={r2:.4}")
+                    } else {
+                        ".".to_string()
+                    };
+                    text.push_str(&format!(
+                        "1\t{}\tv{variant}\tA\tG\t.\tPASS\t{info}\tGT:DS",
+                        100 * (variant + 1)
+                    ));
+                    for dosage in dosages {
+                        text.push_str(&format!("\t{}:{dosage}", CALLS[dosage.round() as usize]));
+                    }
+                    text.push('\n');
+                }
+                let path = dir.path().join(name);
+                fs::write(&path, text)?;
+                Ok(path)
+            };
 
         // Projects one batch holding TARGET at `row` among `mates` through the
         // `project` command, and returns TARGET's scores.
@@ -3092,14 +2829,18 @@ mod tests {
         let train_people: Vec<[f64; 8]> = (0..TRAIN[0].len())
             .map(|person| std::array::from_fn(|variant| TRAIN[variant][person] as f64))
             .collect();
-        let train_imputed =
-            GenotypeDataset::open(&write_batch("train_imputed.vcf", &train_people, true)?, None)?;
+        let train_imputed = GenotypeDataset::open(
+            &write_batch("train_imputed.vcf", &train_people, true)?,
+            None,
+        )?;
         let mut source = train_imputed.block_source()?;
         let options = ProjectionOptions {
             return_conditioning: true,
             ..ProjectionOptions::default()
         };
-        let result = model.projector().project_with_options(&mut source, &options)?;
+        let result = model
+            .projector()
+            .project_with_options(&mut source, &options)?;
         let conditioning = result
             .conditioning
             .ok_or("the conditioning report was requested")?;
@@ -3902,7 +3643,9 @@ mod tests {
 /// budget must never make a fit fail where the source cannot honour it.
 #[cfg(test)]
 mod ld_marker_budget_tests {
-    use super::{LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, effective_marker_budget, run};
+    use super::{
+        LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, effective_marker_budget, run,
+    };
     use crate::adapt_plink2::GenomeBuild;
     use crate::map::fit::{LdWindow, VariantBlockSource};
     use crate::map::io::{GenotypeDataset, SelectionPlan, fit_artifact_path};
@@ -3953,7 +3696,12 @@ mod ld_marker_budget_tests {
         }
         text.push('\n');
         for variant in 0..VARIANTS {
-            write!(text, "1\t{}\trs{variant}\tA\tG\t.\tPASS\t.\tGT", position(variant)).unwrap();
+            write!(
+                text,
+                "1\t{}\trs{variant}\tA\tG\t.\tPASS\t.\tGT",
+                position(variant)
+            )
+            .unwrap();
             for sample in 0..SAMPLES {
                 let genotype = match dosage(sample, variant) {
                     0 => "0/0",
@@ -4079,7 +3827,10 @@ mod ld_marker_budget_tests {
             }
             let len = object.len();
             let (head, body) = if request.starts_with("HEAD") {
-                (format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"), &object[..0])
+                (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"),
+                    &object[..0],
+                )
             } else if let Some((start, end)) = range {
                 (
                     format!(
@@ -4089,7 +3840,10 @@ mod ld_marker_budget_tests {
                     &object[start..=end],
                 )
             } else {
-                (format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"), object)
+                (
+                    format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n"),
+                    object,
+                )
             };
             if writer
                 .write_all(head.as_bytes())
@@ -4115,8 +3869,14 @@ mod ld_marker_budget_tests {
         assert_eq!(effective_marker_budget(None, true, false, &by_keys), None);
         assert_eq!(effective_marker_budget(None, false, true, &all), None);
         // An explicit budget always stands; thinning refuses it where it cannot apply.
-        assert_eq!(effective_marker_budget(Some(500), true, false, &by_keys), Some(500));
-        assert_eq!(effective_marker_budget(Some(500), false, true, &all), Some(500));
+        assert_eq!(
+            effective_marker_budget(Some(500), true, false, &by_keys),
+            Some(500)
+        );
+        assert_eq!(
+            effective_marker_budget(Some(500), false, true, &all),
+            Some(500)
+        );
     }
 
     #[test]
@@ -4135,8 +3895,15 @@ mod ld_marker_budget_tests {
         let dir = tempfile::tempdir().unwrap();
         let url = serve_http_object(vcf_text().into_bytes(), "cohort.vcf");
         let list = write_variant_list(dir.path());
-        let model = ld_fit(PathBuf::from(url), None, Some(list), None, 50_000, dir.path())
-            .expect("a remote VCF with --list and --ld must fit");
+        let model = ld_fit(
+            PathBuf::from(url),
+            None,
+            Some(list),
+            None,
+            50_000,
+            dir.path(),
+        )
+        .expect("a remote VCF with --list and --ld must fit");
         assert!(model.is_file(), "no model at {}", model.display());
     }
 
@@ -4158,8 +3925,15 @@ mod ld_marker_budget_tests {
             fs::copy(fixtures.join(&name), dir.path().join(&name)).unwrap();
         }
         let build = GenomeBuild::parse("38").expect("build");
-        let model = ld_fit(dir.path().join("ld_p.pgen"), Some(build), None, None, 1_000, dir.path())
-            .expect("a PGEN fileset with --ld must fit");
+        let model = ld_fit(
+            dir.path().join("ld_p.pgen"),
+            Some(build),
+            None,
+            None,
+            1_000,
+            dir.path(),
+        )
+        .expect("a PGEN fileset with --ld must fit");
         assert!(model.is_file(), "no model at {}", model.display());
     }
 
