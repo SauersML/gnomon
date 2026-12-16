@@ -1,0 +1,78 @@
+# Output files
+
+Text tables are tab-separated with one header line, `NA` for a missing value, and one row
+per sample in input order. `PREFIX` is `--out`, or the default location of the command.
+
+## `score`
+
+`PREFIX.sscore`. Lines that start with `#` come first; the last of them is the header.
+
+| Column | Meaning |
+| --- | --- |
+| `#IID` | Individual ID |
+| `<SCORE>_AVG` | Sum of weight times effect-allele count, divided by the number of the score's variants the person has a call for; 0 when there is none |
+| `<SCORE>_MISSING_PCT` | Percentage of the score's matched variants without a call |
+
+`--emit-components` replaces the two with `<SCORE>_SUM` and `<SCORE>_MISSING_CT`, and adds
+one `#SCORE_VARIANT_COUNT <SCORE> <COUNT>` line per score, so that scores of separate regions
+can be added up. A score limited to a region has a `#REGION <SCORE> <INTERVAL>` line.
+
+`--blocks` adds the same two columns per block, named `<SCORE>_b<ID>_...`, and
+`PREFIX.blocks.tsv` with `#BLOCK_ID`, `CHROM`, `START`, `END` (0-based, half-open) and `NAME`.
+
+`--unmatched-report FILE` has one row per weight that joined no variant: `#score`,
+`variant_id`, `effect_allele`, `other_allele`, `reason` and `alleles_seen` (`.` for none).
+
+## `sex`
+
+`PREFIX.sex.tsv`.
+
+| Column | Meaning |
+| --- | --- |
+| `IID` | Individual ID |
+| `Sex` | `male`, `female`, or `unknown` when the genotypes cannot tell |
+| `X_Copies` | `1` or `2` X chromosomes, or `NA` when the X does not tell |
+| `Y_Chromosome` | `present`, `absent`, or `NA` when the Y does not tell |
+| `X_AutoHet_Ratio` | Heterozygosity on X over heterozygosity on the autosomes |
+| `Y_Density` | Call rate on Y over call rate on the autosomes |
+| `Auto_Valid`, `Auto_Het` | Autosomal calls read, and how many were heterozygous |
+| `X_NonPAR_Valid`, `X_NonPAR_Het` | The same on X outside the pseudoautosomal regions |
+| `Y_NonPAR_Valid`, `Y_PAR_Valid` | Y calls outside and inside the pseudoautosomal regions |
+| `Build` | `GRCh37` or `GRCh38`, the build whose pseudoautosomal boundaries were used |
+
+## `project`
+
+`PREFIX.projection_scores.bin` holds a header of 32 bytes, the samples × components matrix as
+little-endian `f64` in column-major order, and the sample IDs.
+`PREFIX.projection_scores.metadata.json` gives the byte offset and meaning of every part, and
+is written last, so its presence means that the matrix is complete. `--output-manifest FILE`
+writes a JSON object with the paths of the files: `scores`, `scores_metadata`, `alignment` and
+`alignment_metadata`, the last two `null` when they were not requested.
+
+## `fit`
+
+| File | Content |
+| --- | --- |
+| `PREFIX.hwe.json` | The model |
+| `PREFIX.hwe_scores.bin`, `PREFIX.hwe_scores.metadata.json` | The fitted samples' coordinates, in the format of `project` |
+| `PREFIX.samples.tsv` | The samples used: `FID`, `IID`, `PAT`, `MAT`, `SEX`, `PHENOTYPE` |
+| `PREFIX.hwe_summary.tsv` | `metric` and `value`: counts, variance explained, and whether the solver converged |
+
+## `train` and `infer`
+
+`PREFIX.model.json` is the complete model. The columns of `PREFIX.predictions.tsv` depend on it.
+
+| Model | Columns |
+| --- | --- |
+| Binary phenotype | `sample_id`, `hull_signed_distance`, `probit_index`, `standard_error_probit_index`, `prediction`, `probability_lower_95`, `probability_upper_95` |
+| Continuous phenotype | `sample_id`, `hull_signed_distance`, `prediction`, `standard_error_mean`, `mean_lower_95`, `mean_upper_95` |
+| Survival | `sample_id`, `age_entry`, `age_exit`, `cumulative_hazard_entry`, `cumulative_hazard_exit`, `net_risk_entry`, `net_risk_exit`, `conditional_risk`, `logit_risk`, `logit_risk_standard_error` |
+
+`prediction` is the probability or the mean of the phenotype. `conditional_risk` is the risk
+between the two ages for a person free of the event at `age_entry`, and `net_risk_*` the risk up
+to each age. These are net risks: they assume that the competing event cannot occur.
+
+## `model-keys` and `correctability`
+
+`model-keys` prints `model`, `genome_build`, `n_variants` and `variant_keys`.
+[`map/README.md`](../map/README.md#correctability-diagnostic) describes `correctability`.

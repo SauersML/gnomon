@@ -12,11 +12,12 @@
 #![deny(dead_code)]
 #![deny(unused_imports)]
 
-use clap::{Parser, ValueEnum};
+use clap::Args;
 use gnomon::adapt_plink2::GenomeBuild;
+use gnomon::output::parse_out_prefix;
 use gnomon::score::download;
 use gnomon::score::genotype_convert;
-use gnomon::score::genotype_convert::{EnsurePlinkOptions, InputFormat, detect_input_format};
+use gnomon::score::genotype_convert::{InputFormat, detect_input_format};
 use gnomon::score::io::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
 use gnomon::score::native_vcf::{self, NativeVcfScoreResult};
 use gnomon::score::pipeline::{self, MemoryBudget, PipelineContext};
@@ -24,6 +25,7 @@ use gnomon::score::prepare;
 use gnomon::score::prepare::blocks::BlockPartition;
 use gnomon::score::reformat;
 use gnomon::score::types::{GenomicRegion, PreparationResult};
+use gnomon::terms::Sex;
 use natord::compare;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -40,130 +42,64 @@ use std::time::{Instant, UNIX_EPOCH};
 //                              Command-line interface definition
 // ========================================================================================
 
-/// Pre-computed sex from an upstream pipeline step. When supplied on the
-/// command line via `--inferred-sex`, `gnomon score` skips its own full-VCF
-/// sex-inference scan during the VCF→PLINK conversion (a ~4min pass on a
-/// whole-genome imputed VCF) and writes the supplied value into the FAM file
-/// directly. Intended for callers that
-/// already ran sex inference on a smaller upstream VCF and would otherwise
-/// pay the cost twice.
-#[derive(Copy, Clone, Debug, ValueEnum)]
-#[clap(rename_all = "lower")]
-pub enum InferredSexArg {
-    Male,
-    Female,
-    Unknown,
+/// What `gnomon score` reads besides the scores and the genotypes. `gnomon all` takes the same.
+#[derive(Args, Clone, Debug)]
+pub struct ScoreInputs {
+    /// Score only the individual IDs (IIDs) listed in this file, one per line
+    #[arg(long, value_name = "FILE")]
+    pub keep: Option<PathBuf>,
+
+    /// Reference genome FASTA for consumer (DTC) text and --panel inputs [default: downloaded]
+    #[arg(long, value_name = "FASTA")]
+    pub reference: Option<PathBuf>,
+
+    /// Reference panel VCF whose alleles the converted SNV calls are placed on; a call that fits
+    /// none of its site's panel alleles is left missing
+    #[arg(long, value_name = "VCF")]
+    pub panel: Option<PathBuf>,
+
+    /// The sample's sex, when it is known; --panel otherwise infers it from the whole VCF
+    #[arg(long, value_enum, value_name = "SEX")]
+    pub inferred_sex: Option<Sex>,
 }
 
-#[derive(Parser, Debug)]
-#[clap(
-    name = "gnomon",
-    version,
-    about = "A high-performance engine for polygenic score calculation."
-)]
-struct Args {
-    /// Path to a single score file or a directory containing multiple score files.
-    #[clap(value_name = "SCORE_PATH")]
-    score: PathBuf,
+#[derive(Args, Debug)]
+pub struct ScoreArgs {
+    /// A score file, a directory of score files, or PGS Catalog IDs separated by commas
+    #[arg(value_name = "SCORES")]
+    pub score: PathBuf,
 
-    /// Path to a file containing a list of individual IDs (IIDs) to include.
-    /// If not provided, all individuals in the .fam file will be scored.
-    #[clap(long)]
-    keep: Option<PathBuf>,
+    /// PLINK 1 or PLINK 2 fileset, VCF, BCF, or consumer (DTC) text file
+    #[arg(value_name = "GENOTYPES")]
+    pub genotypes: PathBuf,
 
-    /// Path to genotype data (PLINK .bed/.bim/.fam prefix, VCF, BCF, or DTC text file)
-    #[clap(value_name = "GENOTYPE_PATH")]
-    input_path: PathBuf,
+    /// Write PREFIX.sscore and keep caches beside it [default: <GENOTYPES>_<SCORES> beside the genotypes]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
+    pub out: Option<PathBuf>,
 
-    /// Reference genome FASTA for DTC and --panel inputs (auto-downloaded if not provided)
-    #[clap(long)]
-    reference: Option<PathBuf>,
+    /// Genome build: 37 or 38. Required for PLINK 2 (.pgen) input
+    #[arg(long, value_parser = GenomeBuild::parse)]
+    pub build: Option<GenomeBuild>,
 
-    /// Genome build (37 or 38); required for PLINK 2 PGEN input
-    #[clap(long)]
-    build: Option<String>,
+    #[command(flatten)]
+    pub inputs: ScoreInputs,
 
-    /// Reference panel VCF whose alleles the converted SNV calls are placed on
-    #[clap(long)]
-    panel: Option<PathBuf>,
+    /// Add raw sums and exact counts, for adding up scores computed on separate regions
+    #[arg(long)]
+    pub emit_components: bool,
 
-    /// Pre-computed sample sex (`male`, `female`, or `unknown`). When set,
-    /// skips the VCF→PLINK step's internal `infer_first_sample_sex` scan
-    /// and writes the supplied value into the FAM file. Use this to avoid
-    /// a redundant ~4min whole-VCF sex scan when sex has already been
-    /// inferred upstream (e.g. on a smaller pre-imputed VCF).
-    #[clap(long, value_enum, value_name = "SEX")]
-    inferred_sex: Option<InferredSexArg>,
+    /// Add partial scores per block: `chrom`, or a BED file of non-overlapping intervals.
+    /// PREFIX.blocks.tsv maps the block columns to intervals
+    #[arg(long, value_name = "chrom|BED")]
+    pub blocks: Option<String>,
 
-    /// Emit sufficient statistics for aggregation across scored regions.
-    #[clap(long)]
-    emit_components: bool,
+    /// The most blocks --blocks may name; required above 500
+    #[arg(long, value_name = "N", requires = "blocks")]
+    pub blocks_max: Option<usize>,
 
-    /// Output prefix: write PREFIX.sscore, and keep score-file caches under
-    /// PREFIX's directory, instead of beside the inputs.
-    #[clap(long, value_name = "PREFIX")]
-    out: Option<PathBuf>,
-
-    /// Also emit per-block partial scores: `chrom` splits every score by
-    /// chromosome; a BED file (0-based, half-open, non-overlapping rows) names
-    /// the blocks. Columns `<SCORE>_b<ID>_AVG` and `_MISSING_PCT` join the
-    /// unsplit ones, and `<OUTPUT>.blocks.tsv` maps block ids to intervals.
-    #[clap(long, value_name = "chrom|BED")]
-    blocks: Option<String>,
-
-    /// The most blocks --blocks may name; required above 500.
-    #[clap(long, value_name = "N", requires = "blocks")]
-    blocks_max: Option<usize>,
-
-    /// Write each weight of a score row that adds no variant to its score to PATH, with why and the
-    /// alleles the genotypes hold at its position.
-    #[clap(long, value_name = "PATH")]
-    unmatched_report: Option<PathBuf>,
-}
-
-// ========================================================================================
-//                              The main orchestration logic
-// ========================================================================================
-
-// Main function removed as it's now called through the main binary's subcommand system
-// and was causing dead_code warnings.
-
-/// Public interface for calling gnomon with explicit arguments, including a
-/// pre-computed sex to skip the internal VCF-scan sex inference. Pass `None`
-/// for `inferred_sex` to preserve the original full-scan behavior. `out` is
-/// `--out PREFIX`; `None` writes beside the inputs as before. `blocks` and
-/// `blocks_max` are `--blocks` and `--blocks-max`, and `unmatched_report` is
-/// `--unmatched-report PATH`.
-#[allow(clippy::too_many_arguments)]
-pub fn run_gnomon_with_args(
-    input_path: PathBuf,
-    score: PathBuf,
-    keep: Option<PathBuf>,
-    reference: Option<PathBuf>,
-    build: Option<String>,
-    panel: Option<PathBuf>,
-    inferred_sex: Option<InferredSexArg>,
-    emit_components: bool,
-    out: Option<PathBuf>,
-    blocks: Option<String>,
-    blocks_max: Option<usize>,
-    unmatched_report: Option<PathBuf>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let args = Args {
-        score,
-        keep,
-        input_path,
-        reference,
-        build,
-        panel,
-        inferred_sex,
-        emit_components,
-        out,
-        blocks,
-        blocks_max,
-        unmatched_report,
-    };
-    run_gnomon_impl(args)
+    /// Write every weight that matched no variant, with the reason, to this file
+    #[arg(long, value_name = "FILE")]
+    pub unmatched_report: Option<PathBuf>,
 }
 
 fn inline_pgs_output_suffix(score_arg: &str) -> String {
@@ -188,11 +124,8 @@ fn fnv1a64_hex8(bytes: &[u8]) -> String {
     format!("{:08x}", (hash & 0xffff_ffff) as u32)
 }
 
-/// The primary application logic
-// Function removed to eliminate dead code warnings
-
-/// Core implementation that takes args as parameter
-fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+/// Runs `gnomon score`, and returns the path of the `.sscore` it wrote.
+pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     gnomon::files::forget_remote_text();
     // Initialize the Rayon global thread pool to use all available cores.
     // Routed through the shared, idempotent helper so that the multi-phase
@@ -214,9 +147,6 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "scores".to_string())
     };
-    if let Some(prefix) = args.out.as_deref() {
-        gnomon::output::validate_out_prefix(prefix)?;
-    }
     if let Some(report) = args.unmatched_report.as_deref() {
         ensure_output_absent(report)?;
     }
@@ -232,10 +162,10 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     // Nothing behind the genotype path is not a format problem, so say that
     // before anything else runs.
-    if !genotype_input_exists(&args.input_path) {
+    if !genotype_input_exists(&args.genotypes) {
         return Err(format!(
             "no such file or PLINK/PGEN fileset: {}",
-            args.input_path.display()
+            args.genotypes.display()
         )
         .into());
     }
@@ -249,16 +179,16 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         })?;
     }
 
-    let input_format = detect_input_format(&args.input_path).ok_or_else(|| {
+    let input_format = detect_input_format(&args.genotypes).ok_or_else(|| {
         format!(
             "Could not determine input format for '{}'. Expected PLINK (.bed/.bim/.fam), VCF (.vcf, .vcf.gz), BCF (.bcf), or DTC text (.txt).",
-            args.input_path.display()
+            args.genotypes.display()
         )
     })?;
 
     let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
-    let use_native_vcf = variant_file && args.panel.is_none();
-    if variant_file && args.panel.is_some() {
+    let use_native_vcf = variant_file && args.inputs.panel.is_none();
+    if variant_file && args.inputs.panel.is_some() {
         eprintln!(
             "> --panel supplied; using PLINK conversion path so panel harmonization is applied."
         );
@@ -268,19 +198,19 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         if blocks.is_some() {
             return Err(format!(
                 "--blocks scores PLINK and PGEN filesets, and VCF/BCF through --panel; convert '{}' to PLINK first (plink2 --vcf ... --make-bed).",
-                args.input_path.display()
+                args.genotypes.display()
             )
             .into());
         }
         let output_path = match args.out.as_deref() {
             Some(prefix) => gnomon::output::prefixed_path(prefix, "sscore"),
-            None => score_output_path(&args.input_path, Some(&out_suffix)),
+            None => score_output_path(&args.genotypes, Some(&out_suffix)),
         };
         ensure_output_absent(&output_path)?;
         let (resolved_score_files, score_regions_map) = resolve_score_files(
             &args.score,
             &score_arg_str,
-            args.out.as_deref().unwrap_or(&args.input_path),
+            args.out.as_deref().unwrap_or(&args.genotypes),
         )?;
 
         if resolved_score_files.is_empty() {
@@ -295,9 +225,9 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         let prep_start = Instant::now();
         let native_score_files = normalize_score_files(&resolved_score_files, cache_dir.as_deref())?;
         let native_result = native_vcf::score_vcf_streaming_reporting(
-            &args.input_path,
+            &args.genotypes,
             &native_score_files,
-            args.keep.as_deref(),
+            args.inputs.keep.as_deref(),
             if score_regions_map.is_empty() {
                 None
             } else {
@@ -329,46 +259,37 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
             "\nSuccess! Total execution time: {:.2?}",
             overall_start_time.elapsed()
         );
-        return Ok(());
+        return Ok(output_path);
     }
 
     // --- Genotype Format Conversion (if needed) ---
     // PLINK inputs continue directly; DTC inputs, and VCF/BCF inputs with --panel,
     // use the conversion path.
-    let inferred_sex_override = args.inferred_sex.map(|s| match s {
-        InferredSexArg::Male => genotype_convert::ConvertSex::Male,
-        InferredSexArg::Female => genotype_convert::ConvertSex::Female,
-        InferredSexArg::Unknown => genotype_convert::ConvertSex::Unknown,
-    });
     // A converted input without --out keeps its conversion and its results in a
     // cache directory beside the input, so refuse before converting when that
     // location is not writable.
     if args.out.is_none()
-        && let Some(naming_prefix) = genotype_convert::default_output_prefix(&args.input_path)
+        && let Some(naming_prefix) = genotype_convert::default_output_prefix(&args.genotypes)
     {
         gnomon::output::ensure_output_writable(&fileset_output_path(
             &naming_prefix,
             Some(&out_suffix),
         ))?;
     }
-    let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
     // Under --out the conversion cache joins the score-file caches under PREFIX's
     // directory, so nothing is written beside the genotypes.
-    let effective_input_path = genotype_convert::ensure_plink_format_in(
-        &args.input_path,
-        args.reference.as_deref(),
-        args.build.as_deref(),
-        args.panel.as_deref(),
-        EnsurePlinkOptions {
-            skip_sex_inference: false,
-            inferred_sex: inferred_sex_override,
-        },
+    let effective_input_path = genotype_convert::ensure_plink_format(
+        &args.genotypes,
+        args.inputs.reference.as_deref(),
+        args.build,
+        args.inputs.panel.as_deref(),
+        args.inputs.inferred_sex,
         args.out.as_deref().and(cache_dir.as_deref()),
     )?;
 
     let fileset_prefixes = resolve_filesets(&effective_input_path)?;
     // Said before a score is downloaded. A remote fileset is refused when it is opened.
-    if genome_build.is_none()
+    if args.build.is_none()
         && fileset_prefixes.iter().any(|prefix| {
             !fileset_member(prefix, "bed").is_file() && fileset_member(prefix, "pgen").is_file()
         })
@@ -377,7 +298,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     }
     // A converted input's default results and downloads keep their place in its cache
     // directory, outside the generation directories that later conversions replace.
-    let naming_prefix = genotype_convert::default_output_prefix(&args.input_path)
+    let naming_prefix = genotype_convert::default_output_prefix(&args.genotypes)
         .unwrap_or_else(|| fileset_prefixes[0].clone());
     let output_path = match args.out.as_deref() {
         Some(prefix) => gnomon::output::prefixed_path(prefix, "sscore"),
@@ -410,7 +331,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     let prep_result = run_preparation_phase(
         &fileset_prefixes,
         &resolved_score_files,
-        args.keep.as_deref(),
+        args.inputs.keep.as_deref(),
         score_regions_ref,
         cache_dir.as_deref(),
         blocks.as_ref(),
@@ -424,7 +345,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     // A read-only context is created, which allocates all necessary memory pools
     // for the pipeline to use.
     let context =
-        PipelineContext::with_budget(Arc::clone(&prep_result), memory_budget, genome_build);
+        PipelineContext::with_budget(Arc::clone(&prep_result), memory_budget, args.build);
     eprintln!("> Resource allocation complete.");
 
     // --- Phase 3: Pipeline Execution ---
@@ -461,7 +382,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         "\nSuccess! Total execution time: {:.2?}",
         overall_start_time.elapsed()
     );
-    Ok(())
+    Ok(output_path)
 }
 
 /// The `--blocks` sidecar beside an `.sscore`: `<stem>.blocks.tsv`.

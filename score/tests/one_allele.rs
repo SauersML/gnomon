@@ -2,12 +2,9 @@
 //! `.bim`, an ALT of `.` in a VCF or `.pvar`. The same people must score the same whether or not
 //! the file names the allele they lack.
 
-use super::cli_outputs::{SCORE_BIN, assert_success, run, with_suffix};
-use std::ffi::OsStr;
+use super::cli_outputs::{assert_success, command, with_suffix};
 use std::fs;
 use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::process::Command;
 use tempfile::tempdir;
 
 /// Everyone's calls at one site, as copies of ALT (`None` is a missing call), with the alleles
@@ -139,17 +136,16 @@ fn score(dir: &Path, genotypes: &str, weights: &str) -> String {
     fs::write(dir.join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
     let out = dir.join("out").join(genotypes);
     let (weights, genotypes) = (dir.join("w.tsv"), dir.join(genotypes));
-    let mut args = vec![
-        weights.as_os_str(),
-        genotypes.as_os_str(),
-        OsStr::new("--emit-components"),
-        OsStr::new("--out"),
-        out.as_os_str(),
-    ];
-    if genotypes.extension() == Some(OsStr::new("pgen")) {
-        args.extend(["--build", "38"].map(OsStr::new));
+    let mut command = command("score");
+    command
+        .current_dir(dir)
+        .args([&weights, &genotypes])
+        .args(["--emit-components", "--out"])
+        .arg(&out);
+    if genotypes.extension().is_some_and(|ext| ext == "pgen") {
+        command.args(["--build", "38"]);
     }
-    assert_success(&run(SCORE_BIN, dir, &args));
+    assert_success(&command.output().unwrap());
     fs::read_to_string(with_suffix(&out, "sscore")).unwrap()
 }
 
@@ -408,7 +404,7 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
         let file = dir.path().join(format!("{name}.txt"));
         fs::write(&file, calls).unwrap();
         let out = dir.path().join("out").join(name);
-        let mut command = Command::new(SCORE_BIN);
+        let mut command = command("score");
         command
             .current_dir(dir.path())
             .env("XDG_CACHE_HOME", &cache)

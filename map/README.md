@@ -76,7 +76,7 @@ Optional arguments:
   arithmetic, not a random draw, so the same request selects the same markers
   everywhere. A thinned model can only project onto the markers it kept. Needs
   an indexed source (PLINK/PGEN) — a streamed VCF has no index to stride over —
-  and pairs with `--bp_window` rather than `--sites_window`, since thinned
+  and pairs with `--bp-window` rather than `--sites-window`, since thinned
   variants are no longer genomic neighbours.
 * `--maf <MAF>` – Retain only variants whose observed minor allele frequency in
   the fitting cohort is at least `MAF`. The threshold must be between `0` and
@@ -104,8 +104,8 @@ Optional arguments:
   lies inside a nearly degenerate ancestry/noise cluster and a fixed component
   count is operationally required; without it, an unconverged fit is refused.
 * `--ld` – Enable linkage disequilibrium flattening. When present, LD weights
-  use a 500 kbp window unless `--sites_window <SITES>` (odd number of variants)
-  or `--bp_window <BP>` (total genomic span in base pairs) is supplied. Without
+  use a 500 kbp window unless `--sites-window <SITES>` (odd number of variants)
+  or `--bp-window <BP>` (total genomic span in base pairs) is supplied. Without
   `--markers`, a PLINK or PGEN fit also keeps at most 100,000 evenly spaced
   markers. A streamed VCF/BCF cannot be thinned before it is read, so it keeps
   every variant it streams, or every `--list` variant it matches. Every window
@@ -504,7 +504,7 @@ mismatched cohorts from being processed.
 
 ## Correctability diagnostic
 
-`gnomon-map correctability DESIGN_JSON` evaluates a specified ancestry axis
+`gnomon correctability DESIGN_JSON` evaluates a specified ancestry axis
 against each available marker class. The input uses LD-adjusted effective
 marker counts, not raw SNP counts:
 

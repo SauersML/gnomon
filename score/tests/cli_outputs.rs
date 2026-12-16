@@ -1,4 +1,4 @@
-//! `--out PREFIX` and atomic publication, exercised through the real binaries on
+//! `--out PREFIX` and atomic publication, exercised through the real binary on
 //! the `data/testdata/ld` fixture (200 samples x 1500 variants).
 //!
 //! Each test stages its own copy of the inputs, and proves what a run wrote by
@@ -15,8 +15,12 @@ use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-pub(super) const SCORE_BIN: &str = env!("CARGO_BIN_EXE_gnomon-score");
-const TERMS_BIN: &str = env!("CARGO_BIN_EXE_gnomon-terms");
+/// `gnomon <name>`, for a test to add arguments to.
+pub(super) fn command(name: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_gnomon"));
+    command.arg(name);
+    command
+}
 
 /// Copies the fixture fileset into `dir` as `cohort.{bed,bim,fam}` and writes a
 /// native score file `w.tsv` over every seventh variant. Returns the genotype
@@ -70,8 +74,8 @@ pub(super) fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-pub(super) fn run(binary: &str, cwd: &Path, args: &[&OsStr]) -> Output {
-    Command::new(binary)
+pub(super) fn run(name: &str, cwd: &Path, args: &[&OsStr]) -> Output {
+    command(name)
         .current_dir(cwd)
         .args(args)
         .output()
@@ -119,10 +123,9 @@ fn terms_out_writes_only_the_prefixed_sex_table() -> TestResult {
 
     let prefix = tmp.path().join("results").join("eur");
     assert_success(&run(
-        TERMS_BIN,
+        "sex",
         &work,
         &[
-            OsStr::new("--sex"),
             OsStr::new("--out"),
             prefix.as_os_str(),
             genotypes.as_os_str(),
@@ -141,9 +144,9 @@ fn terms_out_writes_only_the_prefixed_sex_table() -> TestResult {
     let default_inputs = tmp.path().join("default");
     let (default_genotypes, _) = stage_inputs(&default_inputs)?;
     assert_success(&run(
-        TERMS_BIN,
+        "sex",
         &work,
-        &[OsStr::new("--sex"), default_genotypes.as_os_str()],
+        &[default_genotypes.as_os_str()],
     ));
     assert_eq!(
         results[Path::new("eur.sex.tsv")],
@@ -163,10 +166,9 @@ fn terms_out_succeeds_on_a_read_only_input_directory() -> TestResult {
 
     let prefix = tmp.path().join("results").join("eur");
     assert_success(&run(
-        TERMS_BIN,
+        "sex",
         tmp.path(),
         &[
-            OsStr::new("--sex"),
             OsStr::new("--out"),
             prefix.as_os_str(),
             genotypes.as_os_str(),
@@ -191,14 +193,14 @@ fn concurrent_terms_runs_agree_and_leave_no_partial_table() -> TestResult {
     let mut commands: Vec<Command> = prefixes
         .iter()
         .map(|prefix| {
-            let mut command = Command::new(TERMS_BIN);
-            command.arg("--sex").arg("--out").arg(prefix).arg(&genotypes);
+            let mut command = command("sex");
+            command.arg("--out").arg(prefix).arg(&genotypes);
             command
         })
         .collect();
     for _ in 0..2 {
-        let mut command = Command::new(TERMS_BIN);
-        command.arg("--sex").arg(&genotypes);
+        let mut command = command("sex");
+        command.arg(&genotypes);
         commands.push(command);
     }
     let children = commands
@@ -239,11 +241,10 @@ fn terms_out_rejects_a_directory_or_remote_prefix() -> TestResult {
     let (genotypes, _) = stage_inputs(&tmp.path().join("inputs"))?;
     for prefix in ["results/", "gs://bucket/eur"] {
         let output = run(
-            TERMS_BIN,
+            "sex",
             tmp.path(),
             &[
-                OsStr::new("--sex"),
-                OsStr::new("--out"),
+                    OsStr::new("--out"),
                 OsStr::new(prefix),
                 genotypes.as_os_str(),
             ],
@@ -267,7 +268,7 @@ fn score_out_writes_only_under_the_prefix_directory() -> TestResult {
 
     let prefix = tmp.path().join("results").join("eur");
     assert_success(&run(
-        SCORE_BIN,
+        "score",
         &work,
         &[
             score.as_os_str(),
@@ -292,7 +293,7 @@ fn score_out_writes_only_under_the_prefix_directory() -> TestResult {
     let default_inputs = tmp.path().join("default");
     let (default_genotypes, default_score) = stage_inputs(&default_inputs)?;
     assert_success(&run(
-        SCORE_BIN,
+        "score",
         &work,
         &[default_score.as_os_str(), default_genotypes.as_os_str()],
     ));
@@ -314,7 +315,7 @@ fn score_out_succeeds_on_a_read_only_input_directory() -> TestResult {
 
     let prefix = tmp.path().join("results").join("eur");
     assert_success(&run(
-        SCORE_BIN,
+        "score",
         tmp.path(),
         &[
             score.as_os_str(),
@@ -342,7 +343,7 @@ fn a_read_only_score_directory_caches_under_the_user_cache_directory() -> TestRe
     let scores_before = snapshot(&scores);
     let cache_home = tmp.path().join("xdg-cache");
 
-    let output = Command::new(SCORE_BIN)
+    let output = command("score")
         .current_dir(tmp.path())
         .env("XDG_CACHE_HOME", &cache_home)
         .arg(&score)
@@ -379,7 +380,7 @@ fn concurrent_score_runs_with_different_out_prefixes_agree() -> TestResult {
     let children = prefixes
         .iter()
         .map(|prefix| {
-            Command::new(SCORE_BIN)
+            command("score")
                 .current_dir(tmp.path())
                 .arg(&score)
                 .arg(&genotypes)
@@ -453,7 +454,7 @@ fn a_score_file_updated_under_an_older_timestamp_is_scored_as_updated() -> TestR
         let sscore = inputs.join(&sscore_name);
         let cache_home = tmp.path().join("xdg").join(&stem);
         let score_run = |score: &Path, genotypes: &Path, cache_home: &Path| {
-            Command::new(SCORE_BIN)
+            command("score")
                 .current_dir(tmp.path())
                 .env("XDG_CACHE_HOME", cache_home)
                 .arg(score)
@@ -510,7 +511,7 @@ fn a_score_file_updated_under_an_older_timestamp_is_scored_as_updated() -> TestR
 fn a_score_directory_updated_under_an_older_timestamp_is_scored_as_updated() -> TestResult {
     let tmp = tempdir()?;
     let score_run = |scores: &Path, genotypes: &Path, cache_home: &Path| {
-        Command::new(SCORE_BIN)
+        command("score")
             .current_dir(tmp.path())
             .env("XDG_CACHE_HOME", cache_home)
             .arg(scores)
@@ -574,7 +575,7 @@ fn score_out_rejects_a_directory_or_remote_prefix() -> TestResult {
     let (genotypes, score) = stage_inputs(&tmp.path().join("inputs"))?;
     for prefix in ["results/", "gs://bucket/eur"] {
         let output = run(
-            SCORE_BIN,
+            "score",
             tmp.path(),
             &[
                 score.as_os_str(),
@@ -600,7 +601,7 @@ fn score_without_out_refuses_a_read_only_input_directory_before_scoring() -> Tes
     let _read_only = ReadOnly::new(&inputs);
     let before = snapshot(&inputs);
 
-    let output = Command::new(SCORE_BIN)
+    let output = command("score")
         .current_dir(tmp.path())
         .env("XDG_CACHE_HOME", tmp.path().join("xdg-cache"))
         .arg(&score)
@@ -629,7 +630,7 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
     let _read_only = ReadOnly::new(&inputs);
     let before = snapshot(&inputs);
 
-    let output = run(TERMS_BIN, tmp.path(), &[genotypes.as_os_str(), OsStr::new("--sex")]);
+    let output = run("sex", tmp.path(), &[genotypes.as_os_str()]);
 
     if output.status.success() {
         return Ok(());
@@ -639,7 +640,7 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
     assert!(stderr.contains("sex.tsv"), "{stderr}");
     assert!(stderr.contains("--out PREFIX"), "{stderr}");
     assert!(
-        !stderr.contains("Inferred Genome Build"),
+        !stderr.contains("Genome build:"),
         "inference ran before refusing: {stderr}"
     );
     assert_eq!(snapshot(&inputs), before);
@@ -652,7 +653,7 @@ fn score_names_a_missing_genotype_path_as_missing() -> TestResult {
     let (_, score) = stage_inputs(&tmp.path().join("inputs"))?;
     let missing = tmp.path().join("no_such_panel");
 
-    let output = run(SCORE_BIN, tmp.path(), &[score.as_os_str(), missing.as_os_str()]);
+    let output = run("score", tmp.path(), &[score.as_os_str(), missing.as_os_str()]);
 
     assert!(!output.status.success(), "a missing genotype path was accepted");
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -672,7 +673,7 @@ fn a_pgen_without_a_build_is_refused_before_the_scores_are_read() -> TestResult 
     fs::create_dir(&no_scores)?;
     for input in ["cohort.chr22.pgen", "cohort.chr22"] {
         let input = tmp.path().join(input);
-        let output = run(SCORE_BIN, tmp.path(), &[no_scores.as_os_str(), input.as_os_str()]);
+        let output = run("score", tmp.path(), &[no_scores.as_os_str(), input.as_os_str()]);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(!output.status.success() && stderr.contains("--build 37 or --build 38"), "{stderr}");
     }
@@ -685,7 +686,7 @@ fn a_pgen_without_a_build_is_refused_before_the_scores_are_read() -> TestResult 
 #[test]
 fn warnings_are_logged_to_stderr_and_never_to_stdout() -> TestResult {
     let tmp = tempdir()?;
-    let loud = Command::new(TERMS_BIN)
+    let loud = command("sex")
         .current_dir(tmp.path())
         .env("GNOMON_LOG_LEVEL", "loud")
         .arg("--help")
@@ -701,7 +702,7 @@ fn warnings_are_logged_to_stderr_and_never_to_stdout() -> TestResult {
         "a log record reached stdout"
     );
 
-    let valid = Command::new(TERMS_BIN)
+    let valid = command("sex")
         .current_dir(tmp.path())
         .env("GNOMON_LOG_LEVEL", "debug")
         .arg("--help")
