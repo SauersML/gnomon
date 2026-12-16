@@ -947,6 +947,8 @@ struct DecodedAllele {
     column: DosageColumn,
     /// The column's scale, once it has been normalized where it was decoded.
     scale: Option<ColumnScale>,
+    /// Whether the record lists no ALT, and the allele is one it stands for.
+    one_allele: bool,
 }
 
 /// A decoded column's decimal places and largest doses.
@@ -2321,11 +2323,12 @@ impl PendingPosition {
                     totals.add_allele(rules_by_key, runs, own, column, allele.scale.take(), error)?;
                 }
                 _ => {
-                    let measurements = (0..row_variants.len())
+                    let mut measurements = (0..row_variants.len())
                         .filter(|&row| row_variants[row] == variant)
-                        .map(|row| decoded(row).map(|index| &alleles[index].1.column))
-                        .collect::<Option<Vec<&DosageColumn>>>()
+                        .map(|row| decoded(row).map(|index| &alleles[index].1))
+                        .collect::<Option<Vec<&DecodedAllele>>>()
                         .ok_or_else(|| undecoded_error(chromosome, position))?;
+                    measurements.sort_by_key(|allele| allele.one_allele);
                     // Each score's dose waits on the sides its own rules read, so scores reading
                     // different sides take different columns.
                     let (reads, _) = totals.reads(rules_by_key, runs, own);
@@ -2373,9 +2376,10 @@ fn run_names_reference(rules_by_key: &ScoreRules, (first_rule, first_is_ref): (u
 /// copies of every variant at the site, by the rule of [`reference_dosage`]. A person whose
 /// measurements disagree, or whose ALTs' copies pass the ploidy by more than rounding, has no dose,
 /// and is counted in the conflicts returned. A record with an ALT dose and no REF dose gives
-/// `ref_error`. Every dose is a whole number at the most decimal places any row's dose has, so each
-/// sum and comparison is one integer operation, and the people are built a range at a time on the
-/// pool.
+/// `ref_error`. A record without an ALT, which may come of a probe for another allele than the
+/// variant's, is read where no other has a dose. Every dose is a whole number at the most decimal
+/// places any row's dose has, so each sum and comparison is one integer operation, and the people
+/// are built a range at a time on the pool.
 fn site_column(
     site: &Site<'_>,
     variant: usize,
@@ -2394,8 +2398,15 @@ fn site_column(
     let people = columns.first().map_or(0, |column| column.people());
     let places = columns.iter().map(|column| column.most_places()).max().unwrap_or(0);
     let calls = columns.iter().all(|column| matches!(column, DosageColumn::Calls(_)));
-    // Each variant's rows, and each record's, which are consecutive and start at its first row.
-    let mut by_variant: Vec<(usize, usize)> = site.row_variants().iter().copied().zip(0..).collect();
+    // Each variant's rows, those of records without an ALT last, and each record's, which are
+    // consecutive and start at its first row.
+    let mut by_variant: Vec<(usize, bool, usize)> = site
+        .row_variants()
+        .iter()
+        .zip(alleles)
+        .enumerate()
+        .map(|(row, (&variant, (_, allele)))| (variant, allele.one_allele, row))
+        .collect();
     by_variant.sort_unstable();
     let by_record: Vec<(usize, usize)> = rows
         .chunk_by(|a, b| a.0 == b.0)
@@ -2418,8 +2429,8 @@ fn site_column(
         }
         let at = |row: usize| columns[row].dose_at(person, places).ok_or_else(inexact);
         // The copies that a variant's rows agree on.
-        let copies_of = |rows: &[(usize, usize)]| -> Result<i64, String> {
-            for &(_, row) in rows {
+        let copies_of = |rows: &[(usize, bool, usize)]| -> Result<i64, String> {
+            for &(.., row) in rows {
                 if let Some(copies) = at(row)?[0] {
                     return Ok(copies);
                 }
@@ -2430,8 +2441,10 @@ fn site_column(
         let (mut alternates, mut target, mut uncalled, mut disagreeing) = (0i64, None, false, false);
         for rows in by_variant.chunk_by(|a, b| a.0 == b.0) {
             let mut copies = Measure::Uncalled;
-            for &(_, row) in rows {
-                copies.measure(at(row)?[0]);
+            for &(_, one_allele, row) in rows {
+                if !one_allele || copies == Measure::Uncalled {
+                    copies.measure(at(row)?[0]);
+                }
             }
             match copies {
                 Measure::Uncalled => uncalled = true,
@@ -2501,22 +2514,26 @@ fn site_column(
 
 /// The column of one variant measured by several rows, for rules reading the `sides` it names
 /// (ALT, REF): each person's copies of each side read, the one value the rows that have it agree
-/// on, and the people whose rows disagree on a side read, who have no dose. A side no rule reads is
+/// on, and the people whose rows disagree on a side read, who have no dose. The rows of records
+/// without an ALT come last, and are read where no other has a dose. A side no rule reads is
 /// a present zero on the ALT side, and on the REF side missing, or zero among hard calls, which
 /// hold no side missing alone; no rule asks for it. Every dose is compared as a whole number at
 /// the most decimal places any row's dose has, and the people are built a range at a time on the
 /// pool. `None` when a dose leaves i64.
-fn consensus_column(measurements: &[&DosageColumn], sides: [bool; 2]) -> Option<(DosageColumn, u64)> {
-    let people = measurements.first().map_or(0, |column| column.people());
-    let places = measurements.iter().map(|column| column.most_places()).max().unwrap_or(0);
-    let calls = measurements.iter().all(|column| matches!(column, DosageColumn::Calls(_)));
+fn consensus_column(measurements: &[&DecodedAllele], sides: [bool; 2]) -> Option<(DosageColumn, u64)> {
+    let people = measurements.first().map_or(0, |allele| allele.column.people());
+    let places = measurements.iter().map(|allele| allele.column.most_places()).max().unwrap_or(0);
+    let calls = measurements.iter().all(|allele| matches!(allele.column, DosageColumn::Calls(_)));
     let dose = |person: usize| -> Result<Measure<(i64, Option<i64>)>, ()> {
-        if measurements.iter().any(|column| column.beyond_ploidy().binary_search(&person).is_ok()) {
+        if measurements.iter().any(|allele| allele.column.beyond_ploidy().binary_search(&person).is_ok()) {
             return Ok(Measure::Disagreeing);
         }
         let mut copies = [Measure::Uncalled; 2];
-        for column in measurements {
-            let doses = column.dose_at(person, places).ok_or(())?;
+        for allele in measurements {
+            if allele.one_allele && copies != [Measure::Uncalled; 2] {
+                break;
+            }
+            let doses = allele.column.dose_at(person, places).ok_or(())?;
             for side in 0..2 {
                 copies[side].measure(doses[side]);
             }
@@ -2967,6 +2984,7 @@ fn decode_scored_fields(
         )
         .map_err(|err| at_site(fields.chromosome, pos, err))?;
         allele.scale = Some(allele.column.normalize());
+        allele.one_allele = alt_count == 0;
         decoded.allele_count += 1;
     }
     Ok(Fit::Decoded)
@@ -3138,6 +3156,7 @@ fn decode_scored_bcf_record(
         )
         .map_err(|err| at_site(chromosome, pos, err))?;
         allele.scale = Some(allele.column.normalize());
+        allele.one_allele = alt_count == 0;
         decoded.allele_count += 1;
     }
     Ok(Fit::Decoded)

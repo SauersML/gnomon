@@ -310,11 +310,14 @@ pub(super) fn parse_bim_row(
         }
         Err(error) => return Some(Err(error)),
     };
+    let (allele1, allele2) = (allele(fields[4]), allele(fields[5]));
+    let one_allele = (allele1.as_str() == UNSEEN) != (allele2.as_str() == UNSEEN);
     Some(Ok(KeyedBimRecord {
         key,
         bim_row_index: row,
-        allele1: allele(fields[4]),
-        allele2: allele(fields[5]),
+        allele1,
+        allele2,
+        one_allele,
         reference_declared,
     }))
 }

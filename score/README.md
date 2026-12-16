@@ -102,7 +102,9 @@ the allele it holds is one of the score row's two. A person's copies of it are k
 they have none of the other. Alleles are taken as written, so an A/T or C/G site counts as
 it would with both alleles named. When the score's other allele goes on from the one the
 file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
-row does not match.
+row does not match. Where another row at the position names both alleles, as a second probe
+of an array does, a person's call there goes first, and the row with one allele fills in
+where that call is missing.
 
 #### Reference panels
 
@@ -150,9 +152,11 @@ needs `--blocks-max <n>` to proceed. Without `--blocks` nothing changes.
 
 #### Matched score rows
 
-A row of a score matches when the genotypes hold its alleles at its position. A row that does
-not match adds nothing to the score and is not in `_MISSING_PCT`, which is about the people's
-calls at the variants found. So every run writes `<results>.matched.tsv`:
+`_MISSING_PCT` is about one person: the share of the variants found for the score at which they
+have no call. It is 100 when none was found. What the genotypes lack of a score is the same for
+everyone in them, and is told apart: a row of a score matches when the genotypes hold its
+alleles at its position, and a row that does not match adds nothing to the score. Every run
+writes `<results>.matched.tsv`:
 
 ```
 #score	rows_matched	rows_unmatched	unmatched_weight_share
@@ -160,7 +164,8 @@ S1	812	188	0.123400
 ```
 
 The share is that of the score's total absolute weight. The run also prints it for the five
-scores that lose most. Rows outside a score's region are in neither count, nor are the rows
+scores that lose most, and warns when less than half of a score's rows match: people scored
+on different parts of a score cannot be compared. Rows outside a score's region are in neither count, nor are the rows
 that the normalization drops with a warning.
 
 #### Unmatched score rows

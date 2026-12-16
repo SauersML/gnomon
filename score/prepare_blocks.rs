@@ -225,13 +225,8 @@ impl BlockPartition {
     }
 
     /// Whether an expanded column is a block partial rather than an unsplit score.
-    pub fn is_block_column(&self, column: usize) -> bool {
+    fn is_block_column(&self, column: usize) -> bool {
         column % self.columns_per_score() != 0
-    }
-
-    /// The `_MISSING_PCT` convention for every expanded column, by column index.
-    pub fn block_column_flags(&self, columns: usize) -> Vec<bool> {
-        (0..columns).map(|c| self.is_block_column(c)).collect()
     }
 
     /// One line for the log.
@@ -474,6 +469,7 @@ pub(super) fn expand_plan(
         complex.push(GroupedComplexRule {
             locus_chr_pos: rule.locus_chr_pos,
             possible_contexts: rule.possible_contexts,
+            one_allele: rule.one_allele,
             score_applications: applications,
             reference_declared: rule.reference_declared,
         });
@@ -568,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn column_names_and_flags_follow_the_layout() {
+    fn column_names_follow_the_layout() {
         let partition = bed("1\t0\t100\n1\t100\t200\n");
         let names = partition.column_names(&["A".to_string(), "B".to_string()]);
         assert_eq!(
@@ -576,10 +572,6 @@ mod tests {
             [
                 "A", "A_b0000", "A_b0001", "A_b0002", "B", "B_b0000", "B_b0001", "B_b0002"
             ]
-        );
-        assert_eq!(
-            partition.block_column_flags(8),
-            [false, true, true, true, false, true, true, true]
         );
     }
 
@@ -641,6 +633,7 @@ mod tests {
             complex: vec![GroupedComplexRule {
                 locus_chr_pos: ("1".to_string(), 150),
                 possible_contexts: vec![(BimRowIndex(1), "A".to_string(), "C".to_string())],
+                one_allele: 0,
                 score_applications: vec![ScoreInfo {
                     effect_allele: "A".to_string(),
                     other_allele: "C".to_string(),

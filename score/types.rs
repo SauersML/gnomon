@@ -185,6 +185,10 @@ pub struct GroupedComplexRule {
     /// now stored only once per complex variant, not duplicated for every score.
     pub possible_contexts: Vec<(BimRowIndex, String, String)>, // (BimRowIndex, allele1, allele2)
 
+    /// How many contexts, the last ones, are rows that hold one allele alone. Their call of a
+    /// person counts where no other context of the variant has one.
+    pub one_allele: usize,
+
     /// A list of all scores that apply to this set of contexts.
     pub score_applications: Vec<ScoreInfo>,
 
