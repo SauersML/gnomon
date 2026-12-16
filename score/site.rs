@@ -215,17 +215,11 @@ impl<'a> Site<'a> {
             .map(|(&(x, y), rows)| !declared && rows.len() > 1 && x != y && (x.starts_with(y) || y.starts_with(x)))
             .collect();
 
-        // Readings: per variant, whether the REF is its pair's first allele, such that every row's
-        // REF as written is a prefix of the longest.
-        let readings = consistent_readings(rows, &pairs, &variant_rows, declared);
-        let (reference, chosen) = match readings.as_slice() {
-            [] => (SiteReference::Separate, vec![true; pairs.len()]),
-            [reading] => (SiteReference::Known, reading.clone()),
-            [reading, ..] => (SiteReference::Unread, reading.clone()),
+        let (reference, chosen, settled) = match read_site(rows, &pairs, &row_variants, declared) {
+            None => (SiteReference::Separate, vec![true; pairs.len()], vec![true; pairs.len()]),
+            Some((first, settled)) if settled.iter().all(|&settled| settled) => (SiteReference::Known, first, settled),
+            Some((first, settled)) => (SiteReference::Unread, first, settled),
         };
-        let settled = (0..pairs.len())
-            .map(|variant| readings.iter().all(|reading| reading[variant] == chosen[variant]))
-            .collect();
         let variants = pairs
             .iter()
             .zip(&variant_rows)
@@ -369,67 +363,56 @@ impl<'a> Site<'a> {
     }
 }
 
-/// Every reading of a site: per variant, whether the REF is the first allele of its trimmed pair,
-/// such that every row's REF as written is a prefix of the longest. A declared row's REF is its
-/// first written allele, so a site of declared rows has one reading or none. Undeclared variants
-/// are tried with their first allele as the REF first.
-fn consistent_readings(
+/// The first reading of a site, as whether each variant's REF is the first allele of its trimmed
+/// pair, and whether every reading gives each variant that REF; `None` when the site has none. A
+/// reading makes every row's REF as written a prefix of the longest. A declared row's REF is its
+/// first written allele; an undeclared variant's first allele is tried as the REF first.
+///
+/// Once the longest REF is fixed, each variant's choice is free of the others', so trying every
+/// written allele as the longest finds every reading without listing them: k insertions into one
+/// repeat have 2^k.
+fn read_site(
     rows: &[(usize, &str, &str)],
     pairs: &[(&str, &str)],
-    variant_rows: &[Vec<usize>],
+    row_variants: &[usize],
     declared: bool,
-) -> Vec<Vec<bool>> {
-    let mut readings = Readings {
-        rows,
-        pairs,
-        variant_rows,
-        declared,
-        choice: Vec::with_capacity(pairs.len()),
-        found: Vec::new(),
-    };
-    readings.search(0, "");
-    readings.found
-}
+) -> Option<(Vec<bool>, Vec<bool>)> {
+    // Each row's variant, and its REF when the variant's is its pair's first allele and its second.
+    let sides: Vec<(usize, [&str; 2])> = rows
+        .iter()
+        .zip(row_variants)
+        .map(|(&(_, first, second), &variant)| {
+            let as_paired = trimmed(first, second).0 == pairs[variant].0;
+            (variant, if as_paired { [first, second] } else { [second, first] })
+        })
+        .collect();
+    let mut longest: Vec<&str> = sides
+        .iter()
+        .flat_map(|(_, references)| &references[..if declared { 1 } else { 2 }])
+        .copied()
+        .collect();
+    longest.sort_unstable();
+    longest.dedup();
 
-/// The search [`consistent_readings`] runs, variant by variant.
-struct Readings<'s, 'a> {
-    rows: &'s [(usize, &'a str, &'a str)],
-    pairs: &'s [(&'a str, &'a str)],
-    variant_rows: &'s [Vec<usize>],
-    declared: bool,
-    choice: Vec<bool>,
-    found: Vec<Vec<bool>>,
-}
-
-impl<'a> Readings<'_, 'a> {
-    /// Reads every variant from `variant` on, the REFs chosen so far all prefixes of `longest`.
-    fn search(&mut self, variant: usize, longest: &'a str) {
-        if variant == self.pairs.len() {
-            self.found.push(self.choice.clone());
-            return;
-        }
-        let options: &[bool] = if self.declared { &[true] } else { &[true, false] };
-        for &pair_first in options {
-            let mut chain = longest;
-            let consistent = self.variant_rows[variant].iter().all(|&row| {
-                let (_, first, second) = self.rows[row];
-                let written_first = trimmed(first, second).0 == self.pairs[variant].0;
-                let reference = if written_first == pair_first { first } else { second };
-                if reference.len() > chain.len() {
-                    let prefix = reference.starts_with(chain);
-                    chain = reference;
-                    prefix
-                } else {
-                    chain.starts_with(reference)
-                }
-            });
-            if consistent {
-                self.choice.push(pair_first);
-                self.search(variant + 1, chain);
-                self.choice.pop();
+    let mut first: Option<Vec<bool>> = None;
+    let mut possible = vec![[false; 2]; pairs.len()];
+    for longest in longest {
+        let mut options = vec![[true, !declared]; pairs.len()];
+        for &(variant, references) in &sides {
+            for (option, reference) in options[variant].iter_mut().zip(references) {
+                *option &= longest.starts_with(reference);
             }
         }
+        if options.contains(&[false; 2]) {
+            continue;
+        }
+        for (possible, option) in possible.iter_mut().zip(&options) {
+            possible[0] |= option[0];
+            possible[1] |= option[1];
+        }
+        first = first.max(Some(options.iter().map(|option| option[0]).collect()));
     }
+    first.map(|first| (first, possible.iter().map(|possible| *possible != [true; 2]).collect()))
 }
 
 #[cfg(test)]
@@ -557,5 +540,82 @@ mod tests {
         assert!(!site.reads_whole_site(SiteAllele::Reference(0)));
         let site = records(&[(0, "CAG", "C"), (1, "C", "T"), (2, "CA", "C")]);
         assert!(site.reads_whole_site(SiteAllele::Reference(1)));
+    }
+
+    #[test]
+    fn reading_a_site_finds_what_listing_every_reading_finds() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut draw = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let pool = ["C", "CA", "CAA", "CAAA", "CT", "A", "G", "AC"];
+        let mut seen = [0usize; 3];
+        for _ in 0..20_000 {
+            let declared = draw(2) == 0;
+            let rows: Vec<(usize, &str, &str)> = (0..1 + draw(6))
+                .map(|row| {
+                    let first = draw(pool.len());
+                    (row, pool[first], pool[(first + 1 + draw(pool.len() - 1)) % pool.len()])
+                })
+                .collect();
+            let site = Site::new(&rows, declared);
+            // Every choice of a REF per row on which one variant's rows agree and one longest
+            // REF holds them all, as each row's choice of its first allele.
+            let readings: Vec<Vec<bool>> = (0..if declared { 1 } else { 1usize << rows.len() })
+                .map(|choice| (0..rows.len()).map(|row| choice >> row & 1 == 0).collect::<Vec<bool>>())
+                .filter(|reading| {
+                    let chosen: Vec<(&str, &str)> = rows
+                        .iter()
+                        .zip(reading)
+                        .map(|(&(_, first, second), &is_first)| {
+                            let (reference, alternate) = if is_first { (first, second) } else { (second, first) };
+                            (reference, trimmed(reference, alternate).0)
+                        })
+                        .collect();
+                    let longest = chosen.iter().map(|&(reference, _)| reference).max_by_key(|r| r.len()).unwrap();
+                    let variants = site.row_variants();
+                    (0..rows.len()).all(|row| {
+                        let measured_first = variants.iter().position(|&v| v == variants[row]).unwrap();
+                        longest.starts_with(chosen[row].0) && chosen[row].1 == chosen[measured_first].1
+                    })
+                })
+                .collect();
+            let expected = match readings.len() {
+                0 => SiteReference::Separate,
+                1 => SiteReference::Known,
+                _ => SiteReference::Unread,
+            };
+            assert_eq!(site.reference, expected, "{rows:?}, declared {declared}");
+            seen[readings.len().min(2)] += 1;
+            for (variant, &settled) in site.settled.iter().enumerate() {
+                let row = site.row_variants().iter().position(|&v| v == variant).unwrap();
+                let agree = readings.iter().all(|reading| reading[row] == readings[0][row]);
+                assert_eq!(settled, agree, "{rows:?}, declared {declared}, variant {variant}");
+            }
+            // The first reading takes each variant's first written allele as its REF where it can.
+            let measured_first = |reading: &Vec<bool>| -> Vec<bool> {
+                (0..site.variants().len())
+                    .map(|variant| reading[site.row_variants().iter().position(|&v| v == variant).unwrap()])
+                    .collect()
+            };
+            if let Some(first) = readings.iter().max_by_key(|reading| measured_first(reading)) {
+                assert_eq!(site.first_is_reference(), first, "{rows:?}, declared {declared}");
+            }
+        }
+        assert!(seen.iter().all(|&count| count > 500), "{seen:?}");
+    }
+
+    #[test]
+    fn a_long_repeat_with_many_insertions_is_read_at_once() {
+        // Any split into insertions and deletions has one longest REF, so there are 2^40 readings.
+        let repeats: Vec<String> = (0..=40).map(|length| format!("C{}", "A".repeat(length))).collect();
+        let rows: Vec<(&str, &str)> = repeats[1..].iter().map(|allele| ("C", allele.as_str())).collect();
+        let site = bim(&rows);
+        assert_eq!(site.reference, SiteReference::Unread);
+        assert_eq!(site.match_row("CA", "C"), RowMatch::Unread(0));
+        assert_eq!(site.match_row("G", "C"), RowMatch::NoVariant);
     }
 }
