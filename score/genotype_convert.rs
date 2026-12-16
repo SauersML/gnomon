@@ -967,6 +967,20 @@ mod tests {
     use crate::reader::bgzf::{EOF_BLOCK, compress};
     use std::path::Path;
 
+    /// Without its last, empty block every record left in the file still reads well, so the
+    /// converter would write a genome that ends early.
+    #[test]
+    fn a_vcf_cut_between_two_blocks_is_not_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.vcf.gz");
+        let text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tperson\n\
+                    1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n";
+        let compressed = compress(text.as_bytes(), 1000);
+        fs::write(&path, &compressed[..compressed.len() - EOF_BLOCK.len()]).unwrap();
+        let refused = ensure_plink_format(&path, None, None, None, None, None).unwrap_err().to_string();
+        assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
+    }
+
     /// Converting writes one genome, so a two-sample VCF or BCF must fail loudly
     /// with its sample count instead of being merged into one sample.
     #[test]

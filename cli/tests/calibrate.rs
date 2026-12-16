@@ -23,8 +23,8 @@ fn calibrate(dir: &Path, args: &[&str]) -> String {
 #[test]
 fn a_survival_model_gives_absolute_risk_or_the_reason_gam_refused_it() {
     let dir = tempdir().expect("tempdir");
-    let mut train = "age_entry\tage_exit\tevent_target\tevent_competing\tpgs\tsex\n".to_string();
-    let mut people = "sample_id\tage_entry\tage_exit\tpgs\tsex\n".to_string();
+    let mut train = "age_entry\tage_exit\tevent_target\tevent_competing\tscore\tsex\n".to_string();
+    let mut people = "sample_id\tage_entry\tage_exit\tscore\tsex\n".to_string();
     for i in 0..32 {
         let (entry, exit, competing) = (20 + i % 5, 40 + i % 13, u8::from(i % 3 == 0));
         let (score, sex) = (f64::from(i * 7 % 32) / 8.0 - 2.0, i % 2);

@@ -18,13 +18,16 @@ pub(crate) mod object;
 pub(crate) mod records;
 pub(crate) mod stream;
 
-use crate::files::{VariantFormat, has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths};
+use crate::files::{
+    VariantFormat, has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths, refuse_cut_bgzf,
+};
 use crate::pipeline_error::PipelineError;
 use crate::variant_header::{HeaderRead, read_bcf_header, read_vcf_header};
 use index::{Index, Place};
 use object::Object;
 use records::{Layout, bcf_header_len, check_end, complete_records, vcf_header_len};
 use std::error::Error;
+use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -82,6 +85,10 @@ impl VariantFile {
         let object = Arc::new(object);
         let mut stream = InflatedStream::whole(Arc::clone(&object))?;
         let compressed = stream.is_bgzf();
+        // Known at once here, and for a remote file once all of it is read.
+        if compressed && !object.is_remote() {
+            refuse_cut_bgzf(&mut File::open(object.path())?, object.path())?;
+        }
         let mut text = Bytes::default();
         let mut at_end = false;
         // The header is read a block at first and twice as many each time after, so past its end
@@ -121,6 +128,10 @@ impl VariantFile {
 
     pub(crate) fn format(&self) -> VariantFormat {
         self.format
+    }
+
+    pub(crate) fn header(&self) -> &noodles_vcf::Header {
+        &self.header
     }
 
     pub(crate) fn sample_names(&self) -> impl ExactSizeIterator<Item = &String> {

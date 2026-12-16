@@ -1169,6 +1169,11 @@ mod tests {
         std::fs::write(&cut, &compressed[..compressed.len() - 40])?;
         assert!(infer_path(&cut).is_err());
 
+        // Cut between two blocks, every record left reads well: refused when it is opened.
+        std::fs::write(&cut, &compressed[..compressed.len() - crate::files::BGZF_EOF_BLOCK.len()])?;
+        let refused = infer_path(&cut).err().expect("a cut file").to_string();
+        assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
+
         // noodles' writer leaves bytes past the series of a triploid call.
         let triploid = dir.path().join("triploid.vcf");
         std::fs::write(&triploid, messy_vcf(13, false, true))?;

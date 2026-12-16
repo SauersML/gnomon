@@ -7,7 +7,7 @@
 //! one-record-at-a-time scan, and the first error raised is that scan's.
 
 use super::{
-    DecodeContext, DecodedRecord, Fit, Inside, NativeVcfScoreResult, RecordAccumulator, ReferenceBlock,
+    Builds, DecodeContext, DecodedRecord, Fit, Inside, NativeVcfScoreResult, RecordAccumulator, ReferenceBlock,
     ScoreRules, Share, decode_scored_bcf_record, decode_vcf_line, grown_bytes, names_no_alternate,
     native_result, resolve_keep_indices, scan_record,
 };
@@ -315,8 +315,10 @@ pub(super) fn score_files(
     score_names: Vec<String>,
     rules_by_key: &ScoreRules,
     reference: Option<&Reference>,
+    builds: &Builds,
     budget: impl FnOnce() -> MemoryBudget,
 ) -> Result<NativeVcfScoreResult, BoxError> {
+    builds.check(file.header(), file.path())?;
     let all_samples: Vec<String> = file.sample_names().cloned().collect();
     if all_samples.is_empty() {
         let format_name = match file.format() {
@@ -1141,7 +1143,7 @@ mod tests {
             Err(err) => return (Err(err), 0),
         };
         let base = std::sync::atomic::AtomicIsize::new(0);
-        let result = score_files(file, &paths[1..], None, names.to_vec(), rules, None, || {
+        let result = score_files(file, &paths[1..], None, names.to_vec(), rules, None, &Builds::default(), || {
             let live = LIVE.load(Relaxed);
             base.store(live, Relaxed);
             PEAK.store(live, Relaxed);
@@ -1667,6 +1669,29 @@ mod tests {
     fn whole(path: &Path) -> InflatedStream {
         let object = Object::open(path).expect("open");
         InflatedStream::whole(Arc::new(object)).expect("read its first bytes")
+    }
+
+    /// A source that ends after a whole block of data, as a remote file cut there does, is an
+    /// error after that block, wherever the batches end.
+    #[test]
+    fn a_stream_without_its_empty_last_block_is_truncated() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("text.vcf.gz");
+        let text = [b'a'; 1000];
+        for blocks in [1, 3, 10, 64] {
+            let file = bgzf::compress(&text, 100);
+            std::fs::write(&path, &file[..file.len() - bgzf::EOF_BLOCK.len()]).expect("write bgzf");
+            let mut stream = whole(&path);
+            let mut bytes = Bytes::default();
+            let error = loop {
+                match stream.fill(&mut bytes, blocks) {
+                    Ok(more) => assert!(more, "read to its end without an error"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{error}");
+            assert_eq!(bytes.filled(), text);
+        }
     }
 
     /// A fill appends at most its count of BGZF blocks, or as many blocks' worth of plain text: the
