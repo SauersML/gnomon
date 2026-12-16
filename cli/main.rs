@@ -285,7 +285,8 @@ enum LatentLawArg {
 
 #[derive(Args)]
 struct TrainArgs {
-    /// Tab-separated table with phenotype, score, sex and PC1, PC2, ... columns
+    /// Tab-separated table with phenotype, score, sex and PC1, PC2, ... columns. A survival table has
+    /// age_entry, age_exit, event_target and event_competing in place of phenotype
     #[arg(value_name = "TABLE")]
     table: String,
 

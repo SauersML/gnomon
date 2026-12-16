@@ -1,3 +1,4 @@
+use crate::calibrate::construction::SCORE_COLUMN;
 use crate::calibrate::survival::{
     SurvivalError, SurvivalTrainingData, validate_survival_predictors, validate_survival_training,
 };
@@ -11,7 +12,7 @@ use thiserror::Error;
 /// Errors surfaced while reading or validating survival datasets.
 #[derive(Debug, Error)]
 pub enum SurvivalDataError {
-    #[error("unsupported survival covariate '{0}'; accepted predictors are pgs, sex, and configured PCs")]
+    #[error("unsupported survival covariate '{0}'; accepted predictors are score, sex, and configured PCs")]
     UnsupportedCovariate(String),
     #[error("Error from the underlying Polars library: {0}")]
     Polars(#[from] PolarsError),
@@ -53,7 +54,7 @@ pub struct SurvivalPredictionData {
 
 /// The columns a prediction needs, and those only training reads. A prediction table may hold the
 /// second kind; they are ignored.
-const PREDICTION_COLUMNS: [&str; 5] = ["sample_id", "age_entry", "age_exit", "pgs", "sex"];
+const PREDICTION_COLUMNS: [&str; 5] = ["sample_id", "age_entry", "age_exit", SCORE_COLUMN, "sex"];
 const TRAINING_COLUMNS: [&str; 3] = ["event_target", "event_competing", "sample_weight"];
 
 /// Load and validate survival training data from a TSV or Parquet file.
@@ -74,7 +75,7 @@ pub fn load_survival_training_data(
         event_target: extract_event_column(&df, &names, "event_target")?,
         event_competing: extract_event_column(&df, &names, "event_competing")?,
         sample_weight,
-        pgs: extract_f64_column(&df, &names, "pgs")?,
+        pgs: extract_f64_column(&df, &names, SCORE_COLUMN)?,
         sex: extract_f64_column(&df, &names, "sex")?,
         pcs: extract_pcs(&df, &names, num_pcs)?,
     };
@@ -93,7 +94,7 @@ pub fn load_survival_prediction_data(
         sample_ids: extract_sample_ids(&df, &names)?,
         age_entry: extract_f64_column(&df, &names, "age_entry")?,
         age_exit: extract_f64_column(&df, &names, "age_exit")?,
-        pgs: extract_f64_column(&df, &names, "pgs")?,
+        pgs: extract_f64_column(&df, &names, SCORE_COLUMN)?,
         sex: extract_f64_column(&df, &names, "sex")?,
         pcs: extract_pcs(&df, &names, num_pcs)?,
     };
@@ -276,7 +277,7 @@ mod tests {
             Series::new("event_target".into(), vec![1i32, 0, 0]).into(),
             Series::new("event_competing".into(), vec![0i32, 1, 0]).into(),
             Series::new("sample_weight".into(), vec![1.0, 2.0, 3.0]).into(),
-            Series::new("pgs".into(), vec![0.1, 0.2, 0.3]).into(),
+            Series::new(SCORE_COLUMN.into(), vec![0.1, 0.2, 0.3]).into(),
             Series::new("sex".into(), vec![0.0, 1.0, 0.0]).into(),
             Series::new("pc1".into(), vec![0.5, 0.6, 0.7]).into(),
             Series::new("pc2".into(), vec![1.5, 1.6, 1.7]).into(),
