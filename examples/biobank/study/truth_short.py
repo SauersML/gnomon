@@ -28,7 +28,6 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 HORIZONS = (0.25, 0.5, 1.0)     # the 1-y value is only the consistency check against truth.parquet
-DEFAULT_REFERENCE = "/scratch.global/sauer354/aou-study/study-sim/reference_pcs.parquet"
 
 
 def _sha(path) -> str:
@@ -74,7 +73,9 @@ def main(argv=None):
     sys.path.insert(0, str(Path(src) / "examples" / "biobank"))
     from study import simulate as sim
     sim.parallel_truth = lambda *a, **k: None       # the draws only; the short-horizon truth is computed below
-    reference = os.environ.get("STUDY_SIM_REFERENCE", DEFAULT_REFERENCE)
+    reference = os.environ.get("STUDY_SIM_REFERENCE")
+    if reference is None:
+        sys.exit("set STUDY_SIM_REFERENCE to the reference PCs the sets were made with (empty: the synthetic mixture)")
     groups, world_seed = _groups(sim, root, scenario, sizes)
     _refuse_foreign(sim, root, groups, reference)
     ref, ref_src = sim.load_reference(reference, 20260918)
