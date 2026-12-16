@@ -17,8 +17,6 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::fmt;
 
-/// Kernels step through lanes this many at a time; a stride is a multiple of it.
-pub(crate) const LANE_WIDTH: usize = 4;
 const FLIPPED: u8 = 1;
 const COUNTED: u8 = 2;
 /// Marks, in a saved plan's flags only, an entry whose weight is past i64 at its band's scale: its
@@ -692,7 +690,7 @@ impl ExactPlan {
             flags,
             entry_band,
             scores,
-            stride: lane.div_ceil(LANE_WIDTH).max(1) * LANE_WIDTH,
+            stride: lane.max(1),
             one_lane_per_score,
         }
     }
@@ -848,7 +846,7 @@ impl ExactPlan {
         Ok(plan)
     }
 
-    /// The lanes a person's cell takes, a multiple of [`LANE_WIDTH`].
+    /// The lanes a person's cells take: at least one.
     #[inline(always)]
     pub fn stride(&self) -> usize {
         self.stride
@@ -933,6 +931,40 @@ impl ExactPlan {
             0
         };
         [0, missing, weight, 2 * weight]
+    }
+
+    /// Calls `visit` with each lane that `entry`, an entry of `score`, adds to, and what it adds
+    /// there for PLINK codes 01, 10 and 11; code 00 adds nothing.
+    #[inline(always)]
+    pub(crate) fn for_each_lane_term(&self, entry: usize, score: usize, mut visit: impl FnMut(usize, [i64; 3])) {
+        if self.one_lane_per_score {
+            let (weight, flipped) = self.narrow_entry(entry);
+            let two = weight.wrapping_mul(2);
+            visit(score, [if flipped { two } else { 0 }, weight, two]);
+            return;
+        }
+        let Target { lane, split } = self.entry_target(entry, score);
+        let [_, missing, one, two] = self.entry_terms(entry);
+        let terms = [missing, one, two];
+        match split {
+            None => visit(lane, terms.map(|term| term as i64)),
+            Some(split) => {
+                let parts = terms.map(|term| split.parts(term));
+                visit(lane, parts.map(|(low, _)| low));
+                visit(lane + 1, parts.map(|(_, high)| high));
+            }
+        }
+    }
+
+    /// The score each lane belongs to.
+    pub(crate) fn lane_scores(&self) -> Vec<u32> {
+        let mut lanes = Vec::with_capacity(self.stride);
+        for (score, arithmetic) in self.scores.iter().enumerate() {
+            for band in &arithmetic.bands {
+                lanes.extend(std::iter::repeat_n(score as u32, if band.target.split.is_some() { 2 } else { 1 }));
+            }
+        }
+        lanes
     }
 
     /// Adds `term` to one person's lanes at `target`.
@@ -1206,7 +1238,7 @@ mod tests {
         let offsets = [0, 3, 4];
         let plan = ExactPlan::new(weights.to_vec(), &corrections, &columns, &offsets, &[], &names(2))
             .expect("plan");
-        assert_eq!(plan.stride(), LANE_WIDTH);
+        assert_eq!(plan.stride(), 2);
         assert!(plan.counts_missing(0) && !plan.counts_missing(1));
         assert!(plan.counts_missing(2) && plan.counts_missing(3));
         // Person: row 0 het, row 1 hom-alt.

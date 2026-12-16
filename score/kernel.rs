@@ -21,6 +21,8 @@ pub(crate) const TILE: usize = 2048;
 /// Calls in a word.
 pub(crate) const WORD_CALLS: usize = 32;
 const LOW_BITS: u64 = 0x5555_5555_5555_5555;
+/// A tile of a row that is not there: everyone's call is 00, which adds nothing.
+static ABSENT: [u8; TILE / 4] = [0; TILE / 4];
 
 /// One row's packed terms: what calls 00, 01, 10 and 11 add to each of a block's `W` lanes.
 pub(crate) type RowTerms<const W: usize> = [[i64; W]; 4];
@@ -68,7 +70,7 @@ pub(crate) fn add_rows<const W: usize>(
             for (group, keys) in rows.chunks(GROUP_ROWS).zip(scratch.keys.as_chunks_mut::<TILE>().0) {
                 let row = |v: usize| match group.get(v) {
                     Some(&row) => &calls[row as usize * row_bytes + start..][..bytes],
-                    None => &[0u8; TILE / 4][..bytes],
+                    None => &ABSENT[..bytes],
                 };
                 write_keys([row(0), row(1), row(2), row(3)], &mut keys[..4 * bytes]);
             }

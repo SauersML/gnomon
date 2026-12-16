@@ -20,7 +20,7 @@ use crate::score::pipeline::{MemoryBudget, Spool, format_bytes, thread_stack_byt
 use crate::score::types::{
     OriginalPersonIndex, PersonSubset, PipelineKind, PreparationResult, ReconciledVariantIndex,
 };
-use crossbeam_channel::bounded;
+use crossbeam_channel::{Receiver, Sender, bounded};
 use rayon::prelude::*;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -195,9 +195,9 @@ impl Cohort {
 // --------------------------------------------------------------------------- reading batches
 
 /// The rows a run reads, handed out a batch at a time.
-struct Genotypes<'a> {
-    prep: &'a PreparationResult,
-    sources: &'a [BedSource],
+struct Genotypes<'s, 'p> {
+    prep: &'p PreparationResult,
+    sources: &'s [BedSource],
     /// Where each source's rows start among all of them.
     starts: Vec<u64>,
     cohort: Cohort,
@@ -206,10 +206,10 @@ struct Genotypes<'a> {
     batch_rows: usize,
     next: AtomicUsize,
     /// Takes the rows the complex pass reads, when the genotypes serve each row only once.
-    spool: Mutex<Option<Spool<'a>>>,
+    spool: Mutex<Option<Spool<'p>>>,
 }
 
-impl Genotypes<'_> {
+impl Genotypes<'_, '_> {
     /// Fills `batch` with the next rows; false when there are none. After an error there are none.
     fn next<const W: usize>(&self, batch: &mut Batch<W>) -> Result<bool, PipelineError> {
         let start = self.next.fetch_add(self.batch_rows, Ordering::Relaxed).min(self.wanted.len());
@@ -286,6 +286,27 @@ impl Genotypes<'_> {
 /// Whether `bed` is a local `.bed`, which any thread may read at any place in any order.
 fn serves_any_row(bed: &BedSource) -> bool {
     bed.mmap().is_some()
+}
+
+/// What the genotype files are like to read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Input {
+    /// Whether every file serves any thread any row. Otherwise one thread reads, in order.
+    pub(crate) any_order: bool,
+    /// The bytes the files' own readers hold at once.
+    held: usize,
+}
+
+impl Input {
+    /// Before the files are open: what local ones are like.
+    pub(crate) const UNOPENED: Self = Self { any_order: true, held: 0 };
+
+    pub(crate) fn of(sources: &[BedSource]) -> Self {
+        Self {
+            any_order: sources.iter().all(serves_any_row),
+            held: sources.iter().map(|bed| bed.read_buffer_bytes().saturating_add(bed.read_stack_bytes())).sum(),
+        }
+    }
 }
 
 /// Reads `span` bytes at each of `offsets`, joining rows that lie together into one read, and
@@ -660,8 +681,6 @@ struct JobScratch<const W: usize> {
 }
 
 impl<const W: usize> JobScratch<W> {
-    const BYTES: usize = Scratch::<W>::BYTES + JOB_PEOPLE * W * size_of::<i64>();
-
     fn new() -> Self {
         Self { kernel: Scratch::default(), sums: Vec::new() }
     }
@@ -770,7 +789,7 @@ impl<const W: usize> Scorer<'_, W> {
         let lanes = index * W..self.lane_scores.len().min((index + 1) * W);
         // One lane a score, so a block's lanes and counts are the same places.
         let paired = self.exact.one_lane_per_score();
-        scratch.sums.resize(JOB_PEOPLE, [0; W]);
+        scratch.sums.resize(people.max(scratch.sums.len()), [0; W]);
         let sums = &mut scratch.sums[..people];
         for pass in &block.passes {
             sums.fill([0; W]);
@@ -824,50 +843,63 @@ struct Sizes {
     cells: usize,
     /// What each row of a batch holds.
     row: usize,
-    /// A worker's scratch and stack.
-    worker: usize,
-    /// The score plan, and what else the process holds.
+    /// What a batch reads at once, beside its rows.
+    read: usize,
+    /// A worker's table buffers.
+    scratch: usize,
+    /// The stack of a thread the run starts. The pool's are there already.
+    stack: usize,
+    /// The score plan, and what else the process and the files' readers hold.
     fixed: usize,
     rows: usize,
     threads: usize,
-    /// Whether every source serves any thread any row.
     any_order: bool,
 }
 
 impl Sizes {
-    fn of(prep: &PreparationResult, budget: MemoryBudget, any_order: bool) -> Self {
+    fn of(prep: &PreparationResult, budget: MemoryBudget, input: Input) -> Self {
         let exact = prep.exact();
         let people = prep.num_people_to_score;
-        let width = block_width(exact.lanes());
-        let rows = prep.required_bim_indices.len().max(1);
+        let width = block_width(exact.stride());
+        let rows = prep.required_bim_indices.len();
         let entries = prep.sparse_score_columns().len();
-        let blocks = entries.div_ceil(rows).min(exact.stride().div_ceil(width));
-        let stored = if any_order { 0 } else { prep.bytes_per_variant as usize };
+        let blocks = entries.div_ceil(rows.max(1)).min(exact.stride().div_ceil(width));
+        let stored = usize::try_from(prep.bytes_per_variant).unwrap_or(usize::MAX);
         let lane_bytes = people.saturating_mul(exact.stride()).saturating_mul(size_of::<i64>());
         let count_bytes = people.saturating_mul(prep.score_names.len()).saturating_mul(size_of::<u32>());
-        let scratch = match width {
-            1 => JobScratch::<1>::BYTES,
-            4 => JobScratch::<4>::BYTES,
-            _ => JobScratch::<8>::BYTES,
+        let tables = match width {
+            1 => Scratch::<1>::BYTES,
+            4 => Scratch::<4>::BYTES,
+            _ => Scratch::<8>::BYTES,
         };
         Self {
             cells: lane_bytes.saturating_add(count_bytes),
-            row: people.div_ceil(WORD_CALLS) * 8 + stored + blocks * 5 * width * size_of::<i64>() + 64,
-            worker: scratch + thread_stack_bytes(),
+            // A block's terms and counted flags sit in vectors that may hold twice what they need.
+            row: (people.div_ceil(WORD_CALLS) * 8)
+                .saturating_add(if input.any_order { 0 } else { stored })
+                .saturating_add(blocks * 2 * 5 * width * size_of::<i64>() + 64),
+            read: if input.any_order { READ_BYTES.max(stored).min(rows.saturating_mul(stored)) } else { 0 },
+            scratch: tables + JOB_PEOPLE.min(people) * width * size_of::<i64>(),
+            stack: thread_stack_bytes(),
             // The budget is read after preparation, so what that left resident is not free, but
             // counts toward the peak; the plan is part of it.
-            fixed: prep.csr_heap_bytes().max(budget.resident_bytes()),
-            rows,
+            fixed: prep.csr_heap_bytes().max(budget.resident_bytes()).saturating_add(input.held),
+            rows: rows.max(1),
             threads: rayon::current_num_threads().max(1),
-            any_order,
+            any_order: input.any_order,
         }
     }
 
     fn bytes(&self, shape: Shape) -> usize {
+        // The monitor that shows progress, the readers, and the workers beside them that are not
+        // the pool's.
+        let started = 1 + shape.readers + if shape.readers > 0 { shape.own } else { 0 };
+        let batch = shape.batch_rows.saturating_mul(self.row).saturating_add(self.read);
         self.cells
             .saturating_mul(shape.own.max(1))
-            .saturating_add(shape.batches.saturating_mul(shape.batch_rows.saturating_mul(self.row) + 2 * READ_BYTES))
-            .saturating_add((self.threads + shape.readers).saturating_mul(self.worker))
+            .saturating_add(batch.saturating_mul(shape.batches))
+            .saturating_add(self.scratch.saturating_mul(self.threads))
+            .saturating_add(self.stack.saturating_mul(started))
             .saturating_add(self.fixed)
     }
 
@@ -916,9 +948,9 @@ pub(crate) fn plan_shape(
     prep: &PreparationResult,
     budget: MemoryBudget,
     split: Split,
-    any_order: bool,
+    input: Input,
 ) -> Result<(Shape, usize), PipelineError> {
-    let sizes = Sizes::of(prep, budget, any_order);
+    let sizes = Sizes::of(prep, budget, input);
     match sizes.shape(split, budget.max_ram_bytes()) {
         Ok(shape) => Ok((shape, sizes.bytes(shape))),
         Err(least) => Err(PipelineError::Compute(format!(
@@ -953,22 +985,27 @@ pub(crate) struct Settings<'a> {
     pub(crate) scored: &'a AtomicU64,
 }
 
-/// Every scored person's cells and missing counts from the plan's simple weights, and `spool`,
-/// holding the rows the complex pass needs when one was given.
-pub(crate) fn run<'a>(
-    prep: &'a PreparationResult,
-    sources: &'a [BedSource],
-    spool: Option<Spool<'a>>,
+/// What a run gives: every scored person's cells and missing counts from the plan's simple
+/// weights, and the spool it was given, holding the rows the complex pass needs.
+type Outcome<'p> = (Vec<i64>, Vec<u32>, Option<Spool<'p>>);
+
+/// Scores the plan's rows `wanted`, which [`wanted_rows`] gives.
+pub(crate) fn run<'p>(
+    prep: &'p PreparationResult,
+    sources: &[BedSource],
+    wanted: Vec<u32>,
+    spool: Option<Spool<'p>>,
     settings: &Settings<'_>,
-) -> Result<(Vec<i64>, Vec<u32>, Option<Spool<'a>>), PipelineError> {
-    match block_width(prep.exact().lanes()) {
-        1 => run_blocks::<1>(prep, sources, spool, settings),
-        4 => run_blocks::<4>(prep, sources, spool, settings),
-        _ => run_blocks::<8>(prep, sources, spool, settings),
+) -> Result<Outcome<'p>, PipelineError> {
+    match block_width(prep.exact().stride()) {
+        1 => run_blocks::<1>(prep, sources, wanted, spool, settings),
+        4 => run_blocks::<4>(prep, sources, wanted, spool, settings),
+        _ => run_blocks::<8>(prep, sources, wanted, spool, settings),
     }
 }
 
-/// How many rows a run reads: what `Settings::scored` ends at.
+/// The required rows a run reads: those with a simple weight and, when it `spools`, those the
+/// complex pass needs.
 pub(crate) fn wanted_rows(prep: &PreparationResult, spools: bool) -> Vec<u32> {
     let offsets = prep.sparse_row_offsets();
     let complex = prep.required_is_complex();
@@ -997,15 +1034,43 @@ impl Part {
     }
 }
 
-fn run_blocks<'a, const W: usize>(
-    prep: &'a PreparationResult,
-    sources: &'a [BedSource],
-    spool: Option<Spool<'a>>,
+/// A batch read and planned, or why there is none.
+type Read<const W: usize> = Result<Batch<W>, PipelineError>;
+
+/// Scores every batch that comes from `full` into `part`, and hands each back to `free`. Ends when
+/// the readers have stopped, or at an error of theirs.
+fn consume<const W: usize>(
+    prep: &PreparationResult,
+    (full, free): (&Receiver<Read<W>>, &Sender<Batch<W>>),
+    scored: &AtomicU64,
+    part: &mut Part,
+    mut score: impl FnMut(&Batch<W>, &Cells<'_>),
+) -> Result<(), PipelineError> {
+    let cells = Cells::new(prep, &mut part.cells, &mut part.counts);
+    for batch in full {
+        let mut batch = batch?;
+        score(&batch, &cells);
+        scored.fetch_add(batch.rows.len() as u64, Ordering::Relaxed);
+        part.everyone.absorb(&mut batch.everyone);
+        // The channel holds every batch there is, so this never waits; with no reader left to
+        // take one, it fails, and the batch is done with.
+        let _ = free.send(batch);
+    }
+    Ok(())
+}
+
+fn run_blocks<'p, const W: usize>(
+    prep: &'p PreparationResult,
+    sources: &[BedSource],
+    wanted: Vec<u32>,
+    spool: Option<Spool<'p>>,
     settings: &Settings<'_>,
-) -> Result<(Vec<i64>, Vec<u32>, Option<Spool<'a>>), PipelineError> {
-    let any_order = sources.iter().all(serves_any_row);
-    let (shape, _) = plan_shape(prep, settings.budget, settings.split, any_order)?;
+) -> Result<Outcome<'p>, PipelineError> {
+    let (shape, _) = plan_shape(prep, settings.budget, settings.split, Input::of(sources))?;
     let cohort = Cohort::new(prep);
+    if cohort.count == 0 {
+        return Ok((Vec::new(), Vec::new(), spool));
+    }
     let scorer = Scorer::<W> {
         prep,
         exact: prep.exact(),
@@ -1022,104 +1087,115 @@ fn run_blocks<'a, const W: usize>(
             PipelineKind::MultiFile(boundaries) => boundaries.iter().map(|file| file.starting_global_index).collect(),
         },
         cohort,
-        wanted: wanted_rows(prep, spool.is_some()),
+        wanted,
         batch_rows: shape.batch_rows,
         next: AtomicUsize::new(0),
         spool: Mutex::new(spool),
     };
-    if scorer.people == 0 {
-        return Ok((Vec::new(), Vec::new(), genotypes.spool.into_inner().unwrap_or_else(PoisonError::into_inner)));
-    }
-    let scored = |batch: &Batch<W>| settings.scored.fetch_add(batch.rows.len() as u64, Ordering::Relaxed);
-
-    let parts: Vec<Part> = if shape.readers == 0 {
-        (0..shape.own.max(1))
-            .into_par_iter()
-            .with_max_len(1)
-            .map(|_| {
-                let mut part = Part::new(prep);
-                let mut batch = Batch::<W>::new(prep);
-                let mut scratch = JobScratch::new();
-                let cells = Cells::new(prep, &mut part.cells, &mut part.counts);
-                while genotypes.next(&mut batch)? {
-                    batch.plan(&scorer);
-                    scorer.score_alone(&batch, &cells, &mut scratch);
-                    scored(&batch);
-                }
-                part.everyone.absorb(&mut batch.everyone);
-                Ok(part)
-            })
-            .collect::<Result<_, PipelineError>>()?
+    let parts = if shape.readers == 0 {
+        read_and_score(&genotypes, &scorer, shape, settings.scored)?
     } else {
-        std::thread::scope(|threads| {
-            let (full_tx, full_rx) = bounded::<Result<Batch<W>, PipelineError>>(shape.batches);
-            let (free_tx, free_rx) = bounded::<Batch<W>>(shape.batches);
-            for _ in 0..shape.batches {
-                // The channel holds them all, and its other end is open.
-                let _ = free_tx.send(Batch::new(prep));
-            }
-            for _ in 0..shape.readers {
-                let (full_tx, free_rx) = (full_tx.clone(), free_rx.clone());
-                let (genotypes, scorer) = (&genotypes, &scorer);
-                threads.spawn(move || {
-                    // Either end closing means the workers have stopped, and say why.
-                    for mut batch in free_rx {
-                        let read = genotypes.next(&mut batch);
-                        let more = matches!(read, Ok(true));
-                        if more {
-                            batch.plan(scorer);
-                        }
-                        if let Err(error) = read {
-                            let _ = full_tx.send(Err(error));
-                        } else if more && full_tx.send(Ok(batch)).is_ok() {
-                            continue;
-                        }
-                        break;
-                    }
-                });
-            }
-            // The readers hold the only senders, so the batches end when they do.
-            std::mem::drop((full_tx, free_rx));
-            let consume = |part: &mut Part, score: &mut dyn FnMut(&Batch<W>, &Cells<'_>)| -> Result<(), PipelineError> {
-                let cells = Cells::new(prep, &mut part.cells, &mut part.counts);
-                for batch in full_rx.clone() {
-                    let mut batch = batch?;
-                    score(&batch, &cells);
-                    scored(&batch);
-                    part.everyone.absorb(&mut batch.everyone);
-                    let _ = free_tx.send(batch);
-                }
-                Ok(())
-            };
-            if shape.own == 0 {
-                let scratch: Vec<_> =
-                    (0..rayon::current_num_threads().max(1)).map(|_| Mutex::new(JobScratch::new())).collect();
-                let mut part = Part::new(prep);
-                consume(&mut part, &mut |batch, cells| scorer.score_together(batch, cells, &scratch))?;
-                return Ok(vec![part]);
-            }
-            let workers: Vec<_> = (0..shape.own)
-                .map(|_| {
-                    let (consume, scorer) = (&consume, &scorer);
-                    threads.spawn(move || {
-                        let mut part = Part::new(prep);
-                        let mut scratch = JobScratch::new();
-                        consume(&mut part, &mut |batch, cells| scorer.score_alone(batch, cells, &mut scratch))?;
-                        Ok(part)
-                    })
-                })
-                .collect();
-            workers
-                .into_iter()
-                .map(|worker| {
-                    worker.join().map_err(|_| PipelineError::Compute("A scoring worker panicked.".to_string()))?
-                })
-                .collect::<Result<_, PipelineError>>()
-        })?
+        read_ahead(&genotypes, &scorer, shape, settings.scored)?
     };
     let spool = genotypes.spool.into_inner().unwrap_or_else(PoisonError::into_inner);
     let (cells, counts) = gather(parts, prep);
     Ok((cells, counts, spool))
+}
+
+/// Each worker reads, plans and scores batches of its own, into cells of its own.
+fn read_and_score<const W: usize>(
+    genotypes: &Genotypes<'_, '_>,
+    scorer: &Scorer<'_, W>,
+    shape: Shape,
+    scored: &AtomicU64,
+) -> Result<Vec<Part>, PipelineError> {
+    let prep = scorer.prep;
+    (0..shape.own.max(1))
+        .into_par_iter()
+        .with_max_len(1)
+        .map(|_| -> Result<Part, PipelineError> {
+            let mut part = Part::new(prep);
+            let mut batch = Batch::<W>::new(prep);
+            let mut scratch = JobScratch::new();
+            let cells = Cells::new(prep, &mut part.cells, &mut part.counts);
+            while genotypes.next(&mut batch)? {
+                batch.plan(scorer);
+                scorer.score_alone(&batch, &cells, &mut scratch);
+                scored.fetch_add(batch.rows.len() as u64, Ordering::Relaxed);
+            }
+            part.everyone.absorb(&mut batch.everyone);
+            Ok(part)
+        })
+        .collect()
+}
+
+/// Readers read and plan batches ahead of the workers, which score each into cells of their own
+/// or, sharing one set, all together.
+fn read_ahead<const W: usize>(
+    genotypes: &Genotypes<'_, '_>,
+    scorer: &Scorer<'_, W>,
+    shape: Shape,
+    scored: &AtomicU64,
+) -> Result<Vec<Part>, PipelineError> {
+    let prep = scorer.prep;
+    std::thread::scope(|threads| -> Result<Vec<Part>, PipelineError> {
+        let (full_tx, full_rx) = bounded::<Read<W>>(shape.batches);
+        let (free_tx, free_rx) = bounded::<Batch<W>>(shape.batches);
+        for _ in 0..shape.batches {
+            // Room for each, and the other end is open.
+            let _ = free_tx.send(Batch::new(prep));
+        }
+        for _ in 0..shape.readers {
+            let (full, free) = (full_tx.clone(), free_rx.clone());
+            threads.spawn(move || {
+                for mut batch in free {
+                    match genotypes.next(&mut batch) {
+                        Ok(true) => batch.plan(scorer),
+                        Ok(false) => break,
+                        Err(error) => {
+                            let _ = full.send(Err(error));
+                            break;
+                        }
+                    }
+                    if full.send(Ok(batch)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        // Only the readers hold these ends now: the batches end when the readers do. In the same
+        // way the readers end when nothing is left that could hand them a batch, which after an
+        // error is when this function returns.
+        std::mem::drop((full_tx, free_rx));
+        if shape.own == 0 {
+            let scratch: Vec<_> = (0..rayon::current_num_threads().max(1)).map(|_| Mutex::new(JobScratch::new())).collect();
+            let mut part = Part::new(prep);
+            consume(prep, (&full_rx, &free_tx), scored, &mut part, |batch, cells| {
+                scorer.score_together(batch, cells, &scratch);
+            })?;
+            return Ok(vec![part]);
+        }
+        let workers: Vec<_> = (0..shape.own)
+            .map(|_| {
+                let (full, free) = (full_rx.clone(), free_tx.clone());
+                threads.spawn(move || -> Result<Part, PipelineError> {
+                    let mut part = Part::new(prep);
+                    let mut scratch = JobScratch::new();
+                    consume(prep, (&full, &free), scored, &mut part, |batch, cells| {
+                        scorer.score_alone(batch, cells, &mut scratch);
+                    })?;
+                    Ok(part)
+                })
+            })
+            .collect();
+        std::mem::drop((full_rx, free_tx));
+        workers
+            .into_iter()
+            .map(|worker| {
+                worker.join().unwrap_or_else(|_| Err(PipelineError::Compute("A scoring worker panicked.".to_string())))
+            })
+            .collect()
+    })
 }
 
 /// Adds the parts into the first, and to every person what all of them gain.
@@ -1254,7 +1330,9 @@ mod tests {
         let sizes = Sizes {
             cells: 1 << 20,
             row: 1000,
-            worker: 1 << 20,
+            read: 1 << 20,
+            scratch: 1 << 18,
+            stack: 2 << 20,
             fixed: 0,
             rows: 1_000_000,
             threads: 16,

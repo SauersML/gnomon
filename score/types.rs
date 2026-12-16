@@ -102,14 +102,6 @@ mod tests {
     }
 }
 
-/// The payload sent from the I/O producer to the compute consumers. It contains
-/// the raw data for one variant and the necessary metadata to process it.
-#[derive(Debug)]
-pub struct WorkItem {
-    pub data: Vec<u8>,
-    pub reconciled_variant_index: ReconciledVariantIndex,
-}
-
 /// A boundary marker for a single fileset within a virtually-merged collection.
 /// It contains the path to the .bed file and the starting global index for its variants.
 #[derive(Debug, Clone)]

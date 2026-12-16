@@ -150,17 +150,9 @@ serial_test = "3.2.0"
 walkdir = "2.5.0"
 grep = "0.3.2"
 
-[[bench]]
-name = "path_benchmark"
-harness = false
-
 # The probes are programs with their own main, which the default bench harness would never call.
 [[bench]]
 name = "map_memory_probe"
-harness = false
-
-[[bench]]
-name = "packed_score_probe"
 harness = false
 
 [[bench]]

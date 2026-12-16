@@ -1,7 +1,8 @@
 //! Exact score arithmetic along every dispatch path. Random panels with missing calls, flipped
 //! alleles, duplicate score lines, present zero weights, split multiallelic loci, variants measured
-//! by two rows and all four PLINK codes are scored through the dense and sparse kernels, the
-//! bounded accumulator, small-keep direct scoring and split filesets. Every path must leave bit-identical cells and counts, and
+//! by two rows and all four PLINK codes are scored through tables and walks, by workers with cells
+//! of their own and by workers that share them, for everyone and for a few, from whole and split
+//! filesets. Every path must leave bit-identical cells and counts, and
 //! every sum and average must be the correctly rounded exact rational, which this file derives
 //! from the written weights with its own integer arithmetic. The same holds for VCF and BCF
 //! input scored natively, from GT calls, DS dosages and GP probabilities, and a GT panel prints
@@ -13,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
-use gnomon::pipeline::{Dispatch, PipelineContext, run};
+use gnomon::pipeline::{Dispatch, PipelineContext, Split, run};
 use gnomon::prepare::prepare_for_computation;
 use gnomon::score::native_vcf::{NativeVcfScoreResult, score_vcf_streaming};
 
@@ -294,11 +295,12 @@ fn every_dispatch_path_gives_the_correctly_rounded_exact_scores() -> TestResult 
     let dir = tempfile::tempdir()?;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let plans = [
-        (Dispatch::Decide, false),
-        (Dispatch::Dense, false),
-        (Dispatch::Sparse, false),
-        (Dispatch::Dense, true),
-        (Dispatch::Sparse, true),
+        (Dispatch::Decide, Split::Decide),
+        (Dispatch::Dense, Split::Rows),
+        (Dispatch::Sparse, Split::Rows),
+        (Dispatch::Dense, Split::People),
+        (Dispatch::Sparse, Split::People),
+        (Dispatch::Decide, Split::People),
     ];
     for (seed, (people, scores)) in [(5usize, 1usize), (37, 3), (64, 17), (257, 70)].into_iter().enumerate() {
         let panel = Panel::random(&mut rng, people, scores);
@@ -319,13 +321,13 @@ fn every_dispatch_path_gives_the_correctly_rounded_exact_scores() -> TestResult 
                 let prefixes = panel.write_filesets(&scenario, split)?;
                 let subset = (keep_index > 0).then_some(keep_file.as_path());
                 let prep = Arc::new(prepare_for_computation(&prefixes, &[score_path.clone()], subset, None)?);
-                for (dispatch, bounded) in plans {
+                for (dispatch, workers) in plans {
                     let mut context = PipelineContext::new(Arc::clone(&prep));
                     context.dispatch = dispatch;
-                    context.force_bounded_accumulator = bounded;
+                    context.split = workers;
                     let (cells, counts) = run(&context)?;
                     let label = format!(
-                        "people {people} scores {scores} keep {keep_index} split {split} {dispatch:?} bounded {bounded}"
+                        "people {people} scores {scores} keep {keep_index} files split {split} {dispatch:?} {workers:?}"
                     );
                     match &reference {
                         None => reference = Some((cells.clone(), counts.clone())),
@@ -334,7 +336,7 @@ fn every_dispatch_path_gives_the_correctly_rounded_exact_scores() -> TestResult 
                             assert!(&counts == want_counts, "counts differ: {label}");
                         }
                     }
-                    if split || dispatch != Dispatch::Decide || bounded {
+                    if split || dispatch != Dispatch::Decide || workers != Split::Decide {
                         continue;
                     }
                     // The oracle, once per keep: people in output order, scores by name.
