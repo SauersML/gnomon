@@ -52,6 +52,7 @@ for bash in bashes:
     for pretty in (True, False):
         p, f, b, u, left = run(bash, [models, main1, main0], good, pretty=pretty)
         check("newest release with a binary", p.returncode == 0 and b == good_body and u[1].endswith(f"main-abc/{name}.tar.gz") and ".zshrc" in f and not left, p)
+    p, f, b, u, left = run(bash, [main1] + [main0] * 2000, good); check("a long release list", p.returncode == 0 and b == good_body, p)
     p, f, b, u, left = run(bash, [main1], good, ["--no-modify-path"], seed=old); check("replaces", p.returncode == 0 and b == good_body and f == [".local/bin/gnomon"], p)
     p, f, b, u, left = run(bash, main1, good, env=[("GNOMON_INSTALL_MAIN_SHA", "abc")]); check("pin", p.returncode == 0 and u[0].endswith("/tags/main-abc"), p)
     for label, api, arc, args in [("tampered archive", [main1], good + b"x", []), ("truncated archive", [main1], good[:-9], []), ("binary does not run", [release("main-abc", [(name + ".tar.gz", bdig)], True)], bad, []),

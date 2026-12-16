@@ -61,11 +61,13 @@ api_get() {
 }
 
 # Reads release JSON and prints "tag asset sha256 url" for the first release that
-# has one of the wanted assets, preferring the assets in the order given.
+# has one of the wanted assets, preferring the assets in the order given. It reads to
+# the end: leaving early would kill `tr` with SIGPIPE, which pipefail reports.
 select_asset() {
     tr -d '\r' | tr ',' '\n' | awk -F '"' -v wanted="$*" '
         BEGIN { count = split(wanted, names, " "); best = count + 1 }
-        $2 == "tag_name" { if (best <= count) exit; tag = $4 }
+        done { next }
+        $2 == "tag_name" { if (best <= count) { done = 1; next } tag = $4 }
         $2 == "name" { name = $4 }
         $2 == "digest" { digest = $4 }
         $2 == "browser_download_url" {

@@ -8,17 +8,12 @@
 // for use with the gnomon scoring pipeline. It includes caching to avoid re-conversion
 // on repeated runs, and automatic reference genome downloading for DTC files.
 
-use convert_genome::cli::Sex;
 use convert_genome::conversion::{
     DEFAULT_MAX_PARSE_ERROR_RATIO, DEFAULT_MIN_BUILD_CONFIDENCE, DEFAULT_MIN_EMITTED_VARIANTS,
 };
 use convert_genome::input::InputFormat as ConvertInputFormat;
 use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 
-// Re-export the underlying Sex enum so callers (e.g. `score/main.rs`) can
-// construct `EnsurePlinkOptions { inferred_sex: Some(...) }` without a
-// direct dependency on `convert_genome`.
-pub use convert_genome::cli::Sex as ConvertSex;
 use flate2::read::MultiGzDecoder;
 use sha2::{Digest, Sha256};
 use std::error::Error;
@@ -28,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::adapt_plink2::GenomeBuild;
-use crate::terms::{Sex as InferredSex, infer_first_sample_sex};
+use crate::terms::{Sex, infer_first_sample_sex};
 
 /// Reference genome sources: (FASTA URL, optional FAI URL)
 /// Sources with pre-built .fai indexes are preferred as they're more reliable
@@ -96,11 +91,11 @@ fn parse_genome_build_hint(build: &str) -> Option<GenomeBuild> {
     }
 }
 
-fn to_convert_sex(inferred: InferredSex) -> Sex {
-    match inferred {
-        InferredSex::Male => Sex::Male,
-        InferredSex::Female => Sex::Female,
-        InferredSex::Unknown => Sex::Unknown,
+fn to_convert_sex(sex: Sex) -> convert_genome::cli::Sex {
+    match sex {
+        Sex::Male => convert_genome::cli::Sex::Male,
+        Sex::Female => convert_genome::cli::Sex::Female,
+        Sex::Unknown => convert_genome::cli::Sex::Unknown,
     }
 }
 
@@ -795,65 +790,6 @@ fn prune_superseded_generations(cache_dir: &Path, current: &Path, fingerprint: &
     }
 }
 
-/// Options controlling how `ensure_plink_format_with_options` performs its work.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct EnsurePlinkOptions {
-    /// If true, skip the pre-conversion `infer_first_sample_sex` pass on VCF/BCF
-    /// inputs. The FAM file will then be written with `Sex::Unknown`. Callers that
-    /// run sex inference downstream (e.g. `gnomon all` invoking `terms`) can set
-    /// this to avoid a redundant whole-VCF scan.
-    pub skip_sex_inference: bool,
-    /// Pre-computed sex to use instead of running `infer_first_sample_sex` on
-    /// VCF/BCF inputs. When `Some`, the VCF-scan is skipped and this value is
-    /// written into the FAM file directly. Takes precedence over
-    /// `skip_sex_inference`. Intended for pipelines (e.g. pgsEngine gather)
-    /// that already ran sex inference upstream on the pre-imputed VCF and
-    /// would otherwise pay the ~4min full-VCF scan again.
-    pub inferred_sex: Option<Sex>,
-}
-
-/// Ensures the input is in PLINK format, converting from VCF/BCF/DTC if necessary.
-///
-/// # Arguments
-/// * `input_path` - Path to the input genotype file (PLINK prefix, VCF, BCF, or DTC text)
-/// * `reference` - Optional path to reference genome FASTA (required for DTC, auto-downloaded if None)
-/// * `build` - Optional genome build override (auto-detected or defaults to GRCh38)
-/// * `panel` - Optional reference panel VCF for strand harmonization (flips alleles to match panel)
-///
-/// # Returns
-/// * `Ok(PathBuf)` - Path to the PLINK prefix (either original or converted)
-/// * `Err` - If conversion fails
-pub fn ensure_plink_format(
-    input_path: &Path,
-    reference: Option<&Path>,
-    build: Option<&str>,
-    panel: Option<&Path>,
-) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
-    ensure_plink_format_with_options(
-        input_path,
-        reference,
-        build,
-        panel,
-        EnsurePlinkOptions::default(),
-    )
-}
-
-/// Variant of [`ensure_plink_format`] that accepts additional runtime options.
-///
-/// Behaves identically when `options` is left at its default; in particular,
-/// the cache directory, cache filenames, and PLINK prefix layout are unchanged,
-/// so a conversion produced with options is interchangeable with one produced
-/// by the plain `ensure_plink_format`.
-pub fn ensure_plink_format_with_options(
-    input_path: &Path,
-    reference: Option<&Path>,
-    build: Option<&str>,
-    panel: Option<&Path>,
-    options: EnsurePlinkOptions,
-) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
-    ensure_plink_format_in(input_path, reference, build, panel, options, None)
-}
-
 /// The number of samples a VCF or BCF header lists.
 fn variant_file_sample_count(
     path: &Path,
@@ -875,20 +811,31 @@ fn variant_file_sample_count(
     Ok(header.sample_names().len())
 }
 
-/// Variant of [`ensure_plink_format_with_options`] that keeps the conversion cache
-/// under `cache_root` (the directory of `--out PREFIX`) instead of beside the input.
+/// Ensures the input is in PLINK format, converting from VCF/BCF/DTC if necessary.
+///
+/// # Arguments
+/// * `input_path` - Path to the input genotype file (PLINK prefix, VCF, BCF, or DTC text)
+/// * `reference` - Optional path to reference genome FASTA (required for DTC, auto-downloaded if None)
+/// * `build` - Optional genome build override (auto-detected or defaults to GRCh38)
+/// * `panel` - Optional reference panel VCF for strand harmonization (flips alleles to match panel)
+/// * `inferred_sex` - The sample's sex, when it is known; `None` reads it from the whole VCF or BCF
+/// * `cache_root` - Where the conversion cache goes; `None` keeps it beside the input
+///
+/// # Returns
+/// * `Ok(PathBuf)` - Path to the PLINK prefix (either original or converted)
+/// * `Err` - If conversion fails
 ///
 /// Converted filesets are published whole. Each lives in a generation directory
 /// keyed by the conversion parameters and the source's size and modification time,
 /// and is written under a private staging name, then renamed into place once
 /// complete. A reader, a concurrent run, or a run after a killed conversion
 /// therefore never reads a partial or mixed fileset.
-pub fn ensure_plink_format_in(
+pub fn ensure_plink_format(
     input_path: &Path,
     reference: Option<&Path>,
     build: Option<&str>,
     panel: Option<&Path>,
-    options: EnsurePlinkOptions,
+    inferred_sex: Option<Sex>,
     cache_root: Option<&Path>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let format = detect_input_format(input_path).ok_or_else(|| {
@@ -945,36 +892,20 @@ pub fn ensure_plink_format_in(
             };
 
             let assembly = build.unwrap_or("GRCh38").to_string();
-            let inferred_sex = if let Some(preset) = options.inferred_sex {
-                eprintln!(
-                    "> Using caller-provided sex {:?}; skipping pre-conversion sex inference pass.",
-                    preset
-                );
-                preset
-            } else if options.skip_sex_inference {
-                eprintln!(
-                    "> Skipping pre-conversion sex inference pass (sex will be written as Unknown; downstream `terms` pass will recompute)."
-                );
-                Sex::Unknown
-            } else {
-                let build_hint = parse_genome_build_hint(&assembly);
-                match infer_first_sample_sex(input_path, build_hint) {
-                    Ok(Some(sex)) => {
-                        let convert_sex = to_convert_sex(sex);
-                        eprintln!("> Inferred sample sex from input: {:?}", convert_sex);
-                        convert_sex
-                    }
-                    Ok(None) => {
-                        eprintln!(
-                            "> Sex inference produced no sample calls; defaulting to Unknown"
-                        );
-                        Sex::Unknown
+            let sample_sex = match inferred_sex {
+                Some(sex) => sex,
+                // Without --build the positions say which build the input is in.
+                None => match infer_first_sample_sex(input_path, build.and_then(parse_genome_build_hint)) {
+                    Ok(sex) => {
+                        let sex = sex.unwrap_or(Sex::Unknown);
+                        eprintln!("> Sex read from the input: {}", sex.label());
+                        sex
                     }
                     Err(err) => {
-                        eprintln!("> Sex inference unavailable ({err}); defaulting to Unknown");
+                        eprintln!("> Sex could not be read from the input, continuing with unknown: {err}");
                         Sex::Unknown
                     }
-                }
+                },
             };
 
             publish_generation(&generation, &cache_fingerprint, |staging| {
@@ -994,7 +925,7 @@ pub fn ensure_plink_format_in(
                     assembly,
                     input_build: build.map(|b| b.to_string()),
                     include_reference_sites: false,
-                    sex: Some(inferred_sex),
+                    sex: Some(to_convert_sex(sample_sex)),
                     par_boundaries: None,
                     standardize: false,
                     panel: panel.map(|p| p.to_path_buf()),
@@ -1144,7 +1075,7 @@ mod tests {
         writer.try_finish().unwrap();
 
         for path in [&vcf_path, &bcf_path] {
-            let error = ensure_plink_format(path, None, Some("GRCh38"), None)
+            let error = ensure_plink_format(path, None, Some("GRCh38"), None, None, None)
                 .expect_err("a two-sample input must be refused")
                 .to_string();
             assert!(

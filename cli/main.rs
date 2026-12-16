@@ -25,8 +25,8 @@ use gnomon::calibrate::survival_data::{
 };
 use gnomon::map::LdWindow;
 use gnomon::map::main as map_cli;
-use gnomon::output::{ensure_output_writable, prefixed_path, validate_out_prefix, write_atomically};
-use gnomon::score_main;
+use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
+use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
 use gnomon::terms::{infer_sex_to_tsv, infer_sex_to_tsv_at};
 use ndarray::ArrayView1;
 use std::error::Error;
@@ -84,65 +84,6 @@ enum Command {
     Correctability(CorrectabilityArgs),
 }
 
-/// What `score` reads besides the scores and the genotypes. `all` takes the same.
-#[derive(Args, Clone)]
-struct ScoreInputs {
-    /// Score only the individual IDs (IIDs) listed in this file, one per line
-    #[arg(long, value_name = "FILE")]
-    keep: Option<PathBuf>,
-
-    /// Reference genome FASTA for consumer (DTC) text input [default: downloaded]
-    #[arg(long, value_name = "FASTA")]
-    reference: Option<PathBuf>,
-
-    /// Reference panel VCF used to harmonize strands
-    #[arg(long, value_name = "VCF")]
-    panel: Option<PathBuf>,
-
-    /// The sample's sex, when it is known; --panel otherwise infers it from the whole VCF
-    #[arg(long, value_enum, value_name = "SEX")]
-    inferred_sex: Option<score_main::InferredSexArg>,
-}
-
-#[derive(Args)]
-struct ScoreArgs {
-    /// A score file, a directory of score files, or PGS Catalog IDs separated by commas
-    #[arg(value_name = "SCORES")]
-    score: PathBuf,
-
-    /// PLINK 1 or PLINK 2 fileset, VCF, BCF, or consumer (DTC) text file
-    #[arg(value_name = "GENOTYPES")]
-    genotypes: PathBuf,
-
-    /// Write PREFIX.sscore and keep caches beside it [default: <GENOTYPES>_<SCORES> beside the genotypes]
-    #[arg(long, value_name = "PREFIX", value_parser = out_prefix)]
-    out: Option<PathBuf>,
-
-    /// Genome build: 37 or 38. Required for PLINK 2 (.pgen) input
-    #[arg(long, value_parser = genome_build)]
-    build: Option<GenomeBuild>,
-
-    #[command(flatten)]
-    inputs: ScoreInputs,
-
-    /// Add raw sums and exact counts, for adding up scores computed on separate regions
-    #[arg(long)]
-    emit_components: bool,
-
-    /// Add partial scores per block: `chrom`, or a BED file of non-overlapping intervals.
-    /// PREFIX.blocks.tsv maps the block columns to intervals
-    #[arg(long, value_name = "chrom|BED")]
-    blocks: Option<String>,
-
-    /// The most blocks --blocks may name; required above 500
-    #[arg(long, value_name = "N", requires = "blocks")]
-    blocks_max: Option<usize>,
-
-    /// Write every weight that matched no variant, with the reason, to this file
-    #[arg(long, value_name = "FILE")]
-    unmatched_report: Option<PathBuf>,
-}
-
 #[derive(Args)]
 struct ProjectArgs {
     /// PLINK 1 or PLINK 2 fileset, VCF or BCF, or a directory of VCF/BCF parts
@@ -150,11 +91,11 @@ struct ProjectArgs {
     genotypes: PathBuf,
 
     /// Write PREFIX.projection_scores.bin [default: beside the genotypes]
-    #[arg(long, value_name = "PREFIX", value_parser = out_prefix)]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     out: Option<PathBuf>,
 
     /// Genome build: 37 or 38. Required for PLINK 2 (.pgen) input
-    #[arg(long, value_parser = genome_build)]
+    #[arg(long, value_parser = GenomeBuild::parse)]
     build: Option<GenomeBuild>,
 
     /// Built-in model to use, downloaded once [default: <GENOTYPES>.hwe.json]
@@ -173,11 +114,11 @@ struct SexArgs {
     genotypes: PathBuf,
 
     /// Write PREFIX.sex.tsv [default: beside the genotypes]
-    #[arg(long, value_name = "PREFIX", value_parser = out_prefix)]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     out: Option<PathBuf>,
 
     /// Genome build: 37 or 38 [default: read from the X and Y positions]. Required for .pgen input
-    #[arg(long, value_parser = genome_build)]
+    #[arg(long, value_parser = GenomeBuild::parse)]
     build: Option<GenomeBuild>,
 }
 
@@ -192,11 +133,11 @@ struct AllArgs {
     genotypes: PathBuf,
 
     /// Prefix of every output [default: each command's own name beside the genotypes]
-    #[arg(long, value_name = "PREFIX", value_parser = out_prefix)]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     out: Option<PathBuf>,
 
     /// Genome build: 37 or 38. Required for PLINK 2 (.pgen) input
-    #[arg(long, value_parser = genome_build)]
+    #[arg(long, value_parser = GenomeBuild::parse)]
     build: Option<GenomeBuild>,
 
     #[command(flatten)]
@@ -218,11 +159,11 @@ struct FitArgs {
     genotypes: PathBuf,
 
     /// Prefix of every output [default: beside the genotypes]
-    #[arg(long, value_name = "PREFIX", value_parser = out_prefix)]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     out: Option<PathBuf>,
 
     /// Genome build: 37 or 38. Required for PLINK 2 (.pgen) input
-    #[arg(long, value_parser = genome_build)]
+    #[arg(long, value_parser = GenomeBuild::parse)]
     build: Option<GenomeBuild>,
 
     /// Number of principal components to fit
@@ -308,7 +249,7 @@ struct TrainArgs {
     num_pcs: usize,
 
     /// Write PREFIX.model.json [default: model.json in the working directory]
-    #[arg(long, value_name = "PREFIX", value_parser = out_prefix)]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     out: Option<PathBuf>,
 
     /// Kind of model
@@ -371,7 +312,7 @@ struct InferArgs {
     model: String,
 
     /// Write PREFIX.predictions.tsv [default: predictions.tsv in the working directory]
-    #[arg(long, value_name = "PREFIX", value_parser = out_prefix)]
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     out: Option<PathBuf>,
 }
 
@@ -387,16 +328,6 @@ struct CorrectabilityArgs {
     /// Study design as JSON: cohort and subgroup sizes, marker classes, and optional score inputs
     #[arg(value_name = "DESIGN_JSON")]
     design: PathBuf,
-}
-
-fn genome_build(text: &str) -> Result<GenomeBuild, String> {
-    GenomeBuild::parse(text).map_err(|_| "expected 37 or 38".to_string())
-}
-
-fn out_prefix(text: &str) -> Result<PathBuf, String> {
-    let prefix = PathBuf::from(text);
-    validate_out_prefix(&prefix).map_err(|err| err.to_string())?;
-    Ok(prefix)
 }
 
 fn fraction(text: &str, max: f64) -> Result<f64, String> {
@@ -488,52 +419,31 @@ fn run(command: Command) -> CliResult {
 }
 
 fn run_score(args: ScoreArgs) -> CliResult {
-    score_main::run_gnomon_with_args(
-        args.genotypes,
-        args.score,
-        args.inputs.keep,
-        args.inputs.reference,
-        args.build.map(|build| build.to_string()),
-        args.inputs.panel,
-        args.inputs.inferred_sex,
-        args.emit_components,
-        args.out,
-        args.blocks,
-        args.blocks_max,
-        args.unmatched_report,
-    )
-    .map_err(|err| err as Box<dyn Error>)
+    let scores = score_main::run(args).map_err(|err| err as Box<dyn Error>)?;
+    println!("{}", scores.display());
+    Ok(())
 }
 
 fn run_project(args: ProjectArgs) -> CliResult {
-    match args.out {
-        Some(prefix) => map_cli::run_project_with_output(
-            &args.genotypes,
-            args.build,
-            args.model.as_deref(),
-            args.output_manifest.as_deref(),
-            &prefixed_path(&prefix, "projection_scores.bin"),
-        )?,
-        None => map_cli::run(map_cli::MapCommand::Project {
-            genotype_path: args.genotypes,
-            genome_build: args.build,
-            model: args.model,
-            output_manifest: args.output_manifest,
-        })?,
-    }
+    let scores = map_cli::run(map_cli::MapCommand::Project {
+        genotype_path: args.genotypes,
+        genome_build: args.build,
+        output_prefix: args.out,
+        model: args.model,
+        output_manifest: args.output_manifest,
+    })?;
+    println!("{}", scores.display());
     Ok(())
 }
 
 fn run_sex(args: SexArgs) -> CliResult {
-    let written = match args.out {
+    let table = match args.out {
         Some(prefix) => {
-            let path = prefixed_path(&prefix, "sex.tsv");
-            infer_sex_to_tsv_at(&args.genotypes, args.build, &path)?;
-            path
+            infer_sex_to_tsv_at(&args.genotypes, args.build, &prefixed_path(&prefix, "sex.tsv"))?
         }
         None => infer_sex_to_tsv(&args.genotypes, args.build)?,
     };
-    println!("{}", written.display());
+    println!("{}", table.display());
     Ok(())
 }
 
@@ -549,7 +459,7 @@ fn run_fit(args: FitArgs) -> CliResult {
         (None, Some(sites)) => LdWindow::Sites(sites),
         (None, None) => LdWindow::BasePairs(500_000),
     });
-    map_cli::run(map_cli::MapCommand::Fit {
+    let model = map_cli::run(map_cli::MapCommand::Fit {
         genotype_path: args.genotypes,
         genome_build: args.build,
         output_prefix: args.out,
@@ -566,6 +476,7 @@ fn run_fit(args: FitArgs) -> CliResult {
         mind: args.mind.filter(|&rate| rate < 1.0),
         ld,
     })?;
+    println!("{}", model.display());
     Ok(())
 }
 

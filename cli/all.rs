@@ -11,8 +11,9 @@ use std::time::Instant;
 
 use gnomon::map::prefit;
 use gnomon::output::prefixed_path;
+use gnomon::score_main::ScoreArgs;
 
-use super::{AllArgs, CliResult, ProjectArgs, ScoreArgs, SexArgs};
+use super::{AllArgs, CliResult, ProjectArgs, SexArgs};
 
 /// How one phase ended, and how many seconds it ran.
 struct PhaseOutcome {

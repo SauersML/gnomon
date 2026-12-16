@@ -25,71 +25,71 @@ jobs:
         window:
           - label: sites-3
             description: 'sites window=3'
-            args: '--sites_window 3'
+            args: '--sites-window 3'
             artifact_suffix: 'ld_sites_3'
           - label: sites-5
             description: 'sites window=5'
-            args: '--sites_window 5'
+            args: '--sites-window 5'
             artifact_suffix: 'ld_sites_5'
           - label: sites-11
             description: 'sites window=11'
-            args: '--sites_window 11'
+            args: '--sites-window 11'
             artifact_suffix: 'ld_sites_11'
           - label: sites-21
             description: 'sites window=21'
-            args: '--sites_window 21'
+            args: '--sites-window 21'
             artifact_suffix: 'ld_sites_21'
           - label: sites-31
             description: 'sites window=31'
-            args: '--sites_window 31'
+            args: '--sites-window 31'
             artifact_suffix: 'ld_sites_31'
           - label: sites-41
             description: 'sites window=41'
-            args: '--sites_window 41'
+            args: '--sites-window 41'
             artifact_suffix: 'ld_sites_41'
           - label: sites-51
             description: 'sites window=51'
-            args: '--sites_window 51'
+            args: '--sites-window 51'
             artifact_suffix: 'ld_sites_51'
           - label: sites-71
             description: 'sites window=71'
-            args: '--sites_window 71'
+            args: '--sites-window 71'
             artifact_suffix: 'ld_sites_71'
           - label: sites-101
             description: 'sites window=101'
-            args: '--sites_window 101'
+            args: '--sites-window 101'
             artifact_suffix: 'ld_sites_101'
           - label: sites-201
             description: 'sites window=201'
-            args: '--sites_window 201'
+            args: '--sites-window 201'
             artifact_suffix: 'ld_sites_201'
           - label: sites-301
             description: 'sites window=301'
-            args: '--sites_window 301'
+            args: '--sites-window 301'
             artifact_suffix: 'ld_sites_301'
           - label: bp-51
             description: 'bp window=51'
-            args: '--bp_window 51'
+            args: '--bp-window 51'
             artifact_suffix: 'ld_bp_51'
           - label: bp-101
             description: 'bp window=101'
-            args: '--bp_window 101'
+            args: '--bp-window 101'
             artifact_suffix: 'ld_bp_101'
           - label: bp-501
             description: 'bp window=501'
-            args: '--bp_window 501'
+            args: '--bp-window 501'
             artifact_suffix: 'ld_bp_501'
           - label: bp-1001
             description: 'bp window=1001'
-            args: '--bp_window 1001'
+            args: '--bp-window 1001'
             artifact_suffix: 'ld_bp_1001'
           - label: bp-5001
             description: 'bp window=5001'
-            args: '--bp_window 5001'
+            args: '--bp-window 5001'
             artifact_suffix: 'ld_bp_5001'
           - label: bp-10001
             description: 'bp window=10001'
-            args: '--bp_window 10001'
+            args: '--bp-window 10001'
             artifact_suffix: 'ld_bp_10001'
     steps:
       - name: Checkout repository
