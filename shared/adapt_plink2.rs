@@ -2160,6 +2160,11 @@ impl PgenHeader {
             src.read_at(11, &mut b)?;
             b[0]
         };
+        if fmt & 0x08 != 0 {
+            return Err(ioerr(
+                "It joins record types and lengths in one field, which gnomon does not read; re-encode it with `plink2 --pgen ... --make-pgen`",
+            ));
+        }
         let type_bits = if (fmt & 0x0f) <= 3 { 4 } else { 8 };
         let len_bytes = match fmt & 0x07 {
             0 | 4 => 1,
@@ -2391,16 +2396,15 @@ fn read_packed_fixed_width(
     Ok(out)
 }
 
+/// The bytes a difference list writes a sample number in: as many as the sample count takes, so
+/// two for 256 people, although the last of them is number 255.
 #[inline]
 fn sample_id_bytes(n_samples: usize) -> usize {
-    if n_samples <= (1 << 8) {
-        1
-    } else if n_samples <= (1 << 16) {
-        2
-    } else if n_samples <= (1 << 24) {
-        3
-    } else {
-        4
+    match n_samples {
+        0..=0xff => 1,
+        0x100..=0xffff => 2,
+        0x1_0000..=0xff_ffff => 3,
+        _ => 4,
     }
 }
 
@@ -2412,6 +2416,9 @@ fn difflist_ids(
     let l = read_base128_varint(buf, cursor)? as usize;
     if l == 0 {
         return Ok(vec![]);
+    }
+    if l > n_samples {
+        return Err(ioerr("Difflist names more people than the file holds"));
     }
     let g = l.div_ceil(64);
     let sid_bytes = sample_id_bytes(n_samples);
@@ -2497,6 +2504,9 @@ fn difflist_ids(
     if ids.len() != l {
         return Err(ioerr("Difflist decode count mismatch"));
     }
+    if ids.iter().any(|&id| id as usize >= n_samples) {
+        return Err(ioerr("Difflist names a person past the last"));
+    }
     Ok(ids)
 }
 
@@ -2508,6 +2518,9 @@ fn difflist_pairs(
     let l = read_base128_varint(buf, cursor)? as usize;
     if l == 0 {
         return Ok(vec![]);
+    }
+    if l > n_samples {
+        return Err(ioerr("Difflist names more people than the file holds"));
     }
     let g = l.div_ceil(64);
     let sid_bytes = sample_id_bytes(n_samples);
@@ -2616,6 +2629,9 @@ fn difflist_pairs(
     if ids.len() != l || vals.len() != l {
         return Err(ioerr("Difflist decode count mismatch"));
     }
+    if ids.iter().any(|&id| id as usize >= n_samples) {
+        return Err(ioerr("Difflist names a person past the last"));
+    }
     Ok(ids.into_iter().zip(vals.into_iter()).collect())
 }
 
@@ -2626,17 +2642,15 @@ fn difflist_pairs(
 /// for a WGS chr1 with 8.45M variants.
 const OFFSET_STRIDE: usize = 64;
 
-/// Offset of the first fixed-width record body, past the header and the
-/// optional provisional-REF bitarray.
-fn fixhard_body_offset(hdr: &PgenHeader) -> Result<u64, PipelineError> {
-    let ref_flag_mode = (hdr.fmt_byte >> 6) & 0x03;
-    let mut base = 12u64 + 1; // 11-byte header + format byte
-    if ref_flag_mode == 3 {
-        base = base
-            .checked_add((hdr.m_variants as u64).div_ceil(8))
-            .ok_or_else(|| ioerr("Header overflow"))?;
-    }
-    Ok(base)
+/// Where the records of a fixed-width file start: past the header and, where its control byte
+/// asks for them, a bit for each variant.
+fn fixhard_body_offset(hdr: &PgenHeader) -> u64 {
+    let bits = if hdr.fmt_byte >> 6 == 3 {
+        u64::from(hdr.m_variants).div_ceil(8)
+    } else {
+        0
+    };
+    12 + bits
 }
 
 /// Precomputes the absolute file offset of every `OFFSET_STRIDE`-th record.
@@ -2654,7 +2668,7 @@ fn build_stride_offsets(hdr: &PgenHeader, n_samples: usize) -> Result<Vec<u64>, 
 
     match hdr.mode {
         PgenMode::FixHard => {
-            let base = fixhard_body_offset(hdr)?;
+            let base = fixhard_body_offset(hdr);
             let rec_len = n_samples.div_ceil(4) as u64;
             Ok((0..entries)
                 .map(|k| base + (k * OFFSET_STRIDE) as u64 * rec_len)
@@ -2726,7 +2740,9 @@ impl PgenDecoder {
         match hdr.mode {
             PgenMode::Bed => return Err(ioerr("Mode 0x01 passthrough handled elsewhere")),
             PgenMode::FixDosage | PgenMode::FixPhDosage => {
-                return Err(ioerr("Fixed-width dosage modes carry no hard-calls"));
+                return Err(ioerr(
+                    "The .pgen stores dosages in fixed-width records, which gnomon does not read; re-encode it with `plink2 --pgen ... --make-pgen`",
+                ));
             }
             _ => {}
         }
@@ -2743,6 +2759,17 @@ impl PgenDecoder {
                 "Sample count mismatch: .pgen {0} vs .psam {1}",
                 hdr.n_samples, n_samples_from_psam
             )));
+        }
+
+        if hdr.mode == PgenMode::FixHard {
+            let record = n_samples_from_psam.div_ceil(4) as u64;
+            let expected = fixhard_body_offset(&hdr) + in_variants as u64 * record;
+            if src.len() != expected {
+                return Err(PipelineError::Io(format!(
+                    "The .pgen holds {} bytes, not the {expected} of {in_variants} variants and {n_samples_from_psam} people: it is truncated or damaged",
+                    src.len()
+                )));
+            }
         }
 
         let stride_offsets = build_stride_offsets(&hdr, n_samples_from_psam)?;
@@ -2784,7 +2811,7 @@ impl PgenDecoder {
         match self.hdr.mode {
             PgenMode::FixHard => {
                 let rec_len = self.n.div_ceil(4);
-                let base = fixhard_body_offset(&self.hdr)?;
+                let base = fixhard_body_offset(&self.hdr);
                 Ok((base + (idx as u64) * (rec_len as u64), rec_len, 0))
             }
             PgenMode::Var | PgenMode::VarIgnorable => {
@@ -2955,8 +2982,10 @@ impl PgenDecoder {
 
         let has_multiallelic = (rec_ty & 0b0000_1000) != 0;
         let mut a1dosage = vec![255u8; n];
+        // The phase track covers every heterozygous call, those of two ALTs among them.
+        let mut hets_of_alts = 0usize;
         if has_multiallelic {
-            apply_multiallelic_and_project(
+            hets_of_alts = apply_multiallelic_and_project(
                 buf,
                 &mut cursor,
                 n,
@@ -2986,7 +3015,7 @@ impl PgenDecoder {
             let mut bit_cursor = 0usize;
             let phasepresent = (buf[start] & 1) == 1;
             bit_cursor += 1;
-            let h = cats.iter().filter(|&&c| c == 1).count();
+            let h = cats.iter().filter(|&&c| c == 1).count() + hets_of_alts;
             let mut phased_count = h;
             if phasepresent {
                 let mut present_count = 0usize;
@@ -3391,6 +3420,8 @@ fn decode_main_track_packed(
             cats.fill(repeated_category(category));
             patch_packed_categories(buf, cursor, n, cats)?;
         }
+        // Everyone is called and carries the REF twice: the track is empty.
+        5 => cats.fill(repeated_category(0)),
         _ => {
             return Err(PipelineError::Io(format!(
                 "Unsupported main-track type {main_kind}"
@@ -3618,6 +3649,7 @@ fn decode_main_track_into(
                 }
             }
         }
+        5 => cats.fill(0),
         _ => {
             return Err(PipelineError::Io(format!(
                 "Unsupported main-track type {main_kind}"
@@ -3663,6 +3695,8 @@ fn collect_cat_ids(cats: &[u8], cat: u8) -> Vec<u32> {
     out
 }
 
+/// Counts each person's copies of ALT `alt_ord_1b` into `out`, and returns how many people
+/// carry two ALTs that differ.
 fn apply_multiallelic_and_project(
     record: &[u8],
     cursor: &mut usize,
@@ -3671,10 +3705,10 @@ fn apply_multiallelic_and_project(
     alt_count: u16,
     alt_ord_1b: u16,
     out: &mut [u8],
-) -> Result<(), PipelineError> {
+) -> Result<usize, PipelineError> {
     if alt_count <= 1 {
         cats_to_a1dosage(out, cats);
-        return Ok(());
+        return Ok(0);
     }
 
     if *cursor >= record.len() {
@@ -3839,7 +3873,7 @@ fn apply_multiallelic_and_project(
         };
     }
 
-    Ok(())
+    Ok(cat2_override.iter().filter(|(_, (a, b))| a != b).count())
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -5080,6 +5114,124 @@ mod tests {
         assert_eq!(meter.report(), expected);
     }
 
+    /// Seven people carry REF and ALT1, the eighth ALT1 and ALT2: eight phase bits and the flag
+    /// before them take two bytes, not the one that seven would.
+    #[test]
+    fn a_phase_track_covers_calls_of_two_alts() {
+        let n = 9usize;
+        let mut record = pack_twobit_values(&[1, 1, 1, 1, 1, 1, 1, 2, 0]);
+        // No REF/ALT2 calls, and the one call of two ALTs is not ALT2 twice.
+        record.extend([0x0f, 0b1, 0b0]);
+        record.extend([0b1010_1010, 0b1]);
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: 1,
+            n_samples: n as u32,
+            fmt_byte: 0,
+            block_offsets: vec![0],
+            rec_types: vec![0x18],
+            rec_lens: vec![record.len() as u32],
+        };
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(record));
+        let mut decoder = PgenDecoder::new(src, hdr, n, 1, vec![2]).unwrap();
+        for (alt, expected) in [(1, [1, 1, 1, 1, 1, 1, 1, 1, 0]), (2, [0, 0, 0, 0, 0, 0, 0, 1, 0])] {
+            let mut calls = vec![0u8; n];
+            decoder
+                .decode_variant_hardcalls(0, alt, &mut calls, None)
+                .unwrap();
+            assert_eq!(calls, expected, "ALT{alt}");
+        }
+    }
+
+    /// Records of nine people: all REF without a byte of track, one written against it in which
+    /// person 4 carries a copy, and lists that name a person or a number of people past the last.
+    #[test]
+    fn an_empty_track_is_all_reference_and_lists_stay_within_the_people() {
+        let n = 9usize;
+        let records = [
+            (5u8, vec![]),
+            (2, vec![1u8, 4, 1]),
+            (4, vec![1, 9, 1]),
+            (4, vec![10, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        ];
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: records.len() as u32,
+            n_samples: n as u32,
+            fmt_byte: 4,
+            block_offsets: vec![0],
+            rec_types: records.iter().map(|(kind, _)| *kind).collect(),
+            rec_lens: records.iter().map(|(_, record)| record.len() as u32).collect(),
+        };
+        let bytes: Vec<u8> = records.iter().flat_map(|(_, record)| record.clone()).collect();
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(bytes));
+        let mut decoder = PgenDecoder::new(src, hdr, n, records.len(), vec![1; records.len()]).unwrap();
+        let mut calls = vec![0u8; n];
+        let mut block = vec![0u8; n.div_ceil(4)];
+        for (record, expected) in [(0, [0; 9]), (1, [0, 0, 0, 0, 1, 0, 0, 0, 0])] {
+            decoder
+                .decode_variant_hardcalls(record, 1, &mut calls, None)
+                .unwrap();
+            assert_eq!(calls, expected, "record {record}");
+            assert!(decoder.try_decode_packed_block(record, &mut block));
+            let mut unpacked = vec![0u8; n];
+            unpack_plink1_block(&block, &mut unpacked, n);
+            assert_eq!(unpacked, expected, "packed record {record}");
+        }
+        for record in [2, 3] {
+            let error = decoder
+                .decode_variant_hardcalls(record, 1, &mut calls, None)
+                .expect_err("a list past the last person");
+            assert!(error.to_string().contains("Difflist names"), "{error}");
+        }
+    }
+
+    /// Control bytes 8 and above join a record's type and length in one field.
+    #[test]
+    fn a_header_of_joined_types_and_lengths_is_refused() {
+        let mut file = vec![0x6c, 0x1b, 0x10, 1, 0, 0, 0, 1, 0, 0, 0, 8];
+        file.extend(21u64.to_le_bytes());
+        file.extend([1, 0]);
+        let error = PgenHeader::parse(&VecSource::new(file)).expect_err("a joined field");
+        assert!(error.to_string().contains("re-encode it"), "{error}");
+    }
+
+    #[test]
+    fn difflist_ids_are_as_wide_as_the_sample_count() {
+        for (people, width) in [
+            (255, 1),
+            (256, 2),
+            (65_535, 2),
+            (65_536, 3),
+            ((1 << 24) - 1, 3),
+            (1 << 24, 4),
+        ] {
+            assert_eq!(sample_id_bytes(people), width, "{people} people");
+        }
+
+        // A variant that people 10, 15, 115 and 235 of 256 carry once and nobody else does.
+        let n = 256usize;
+        let record = vec![4u8, 10, 0, 0b01_01_01_01, 5, 100, 120];
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: 1,
+            n_samples: n as u32,
+            fmt_byte: 0,
+            block_offsets: vec![0],
+            rec_types: vec![4],
+            rec_lens: vec![record.len() as u32],
+        };
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(record));
+        let mut decoder = PgenDecoder::new(src, hdr, n, 1, vec![1]).unwrap();
+        let mut calls = vec![0u8; n];
+        decoder
+            .decode_variant_hardcalls(0, 1, &mut calls, None)
+            .unwrap();
+        let carriers: Vec<usize> = (0..n).filter(|&person| calls[person] != 0).collect();
+        assert_eq!(carriers, [10, 15, 115, 235]);
+        assert!(carriers.iter().all(|&person| calls[person] == 1));
+    }
+
     #[test]
     fn difflist_two_group_round_trip() {
         let n_samples = 2_000_000usize;
@@ -5671,60 +5823,36 @@ mod tests {
         assert_eq!(cursor, record.len());
     }
 
+    /// The records of a fixed-width file follow its 12-byte header, or the bit for each variant
+    /// that the control byte may put between them.
     #[test]
-    fn fixed_width_offsets_include_header_components() {
-        let n_samples = 10usize;
-        let m_variants = 10u32;
-        let rec_len = (n_samples + 3) / 4;
-
-        let hdr_plain = PgenHeader {
-            mode: PgenMode::FixHard,
-            m_variants,
-            n_samples: n_samples as u32,
-            fmt_byte: 0,
-            block_offsets: vec![],
-            rec_types: vec![],
-            rec_lens: vec![],
+    fn fixed_width_records_follow_the_header() {
+        let open = |file: Vec<u8>| -> Result<PgenDecoder, PipelineError> {
+            let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(file));
+            let hdr = PgenHeader::parse(&*src)?;
+            PgenDecoder::new(src, hdr, 8, 3, vec![1; 3])
         };
-        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(vec![]));
-        let decoder_plain = PgenDecoder::new(
-            Arc::clone(&src),
-            hdr_plain,
-            n_samples,
-            m_variants as usize,
-            vec![0; m_variants as usize],
-        )
-        .unwrap();
-        let (off0, len0, ty0) = decoder_plain.record_offset_len(0).unwrap();
-        assert_eq!(off0, 12 + 1);
-        assert_eq!(len0, rec_len);
-        assert_eq!(ty0, 0);
-        let (off1, _, _) = decoder_plain.record_offset_len(1).unwrap();
-        assert_eq!(off1, 12 + 1 + rec_len as u64);
-
-        let hdr_ref = PgenHeader {
-            mode: PgenMode::FixHard,
-            m_variants,
-            n_samples: n_samples as u32,
-            fmt_byte: 0b1100_0000,
-            block_offsets: vec![],
-            rec_types: vec![],
-            rec_lens: vec![],
-        };
-        let decoder_ref = PgenDecoder::new(
-            src,
-            hdr_ref,
-            n_samples,
-            m_variants as usize,
-            vec![0; m_variants as usize],
-        )
-        .unwrap();
-        let (off0_ref, len_ref, _) = decoder_ref.record_offset_len(0).unwrap();
-        let expected_base = 12 + 1 + ((m_variants as u64 + 7) / 8);
-        assert_eq!(off0_ref, expected_base);
-        assert_eq!(len_ref, rec_len);
-        let (off2_ref, _, _) = decoder_ref.record_offset_len(2).unwrap();
-        assert_eq!(off2_ref, expected_base + (rec_len as u64) * 2);
+        let records = [0xaau8, 0x00, 0x00, 0x00, 0x00, 0x01];
+        for (control, bits) in [(0x40u8, vec![]), (0xc0, vec![0b101u8])] {
+            let header = [0x6c, 0x1b, 0x02, 3, 0, 0, 0, 8, 0, 0, 0, control];
+            let file = [&header[..], &bits[..], &records[..]].concat();
+            let mut decoder = open(file.clone()).unwrap();
+            for (record, expected) in [
+                (0, [2, 2, 2, 2, 0, 0, 0, 0]),
+                (1, [0; 8]),
+                (2, [0, 0, 0, 0, 1, 0, 0, 0]),
+            ] {
+                let mut calls = [0u8; 8];
+                decoder
+                    .decode_variant_hardcalls(record, 1, &mut calls, None)
+                    .unwrap();
+                assert_eq!(calls, expected, "control byte {control:#x}, record {record}");
+            }
+            for damaged in [file[..file.len() - 1].to_vec(), [&file[..], &[0]].concat()] {
+                let error = open(damaged).err().expect("a file of another length");
+                assert!(error.to_string().contains("bytes, not the"), "{error}");
+            }
+        }
     }
 
     #[test]

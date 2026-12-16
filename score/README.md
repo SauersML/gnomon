@@ -62,8 +62,8 @@ intermediate still goes beside the genotypes: the re-sorted fileset written when
 Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input,
 and so do the results. Each conversion is written to a private temporary directory and
 renamed into place as `g-<key>/` once complete. The key covers the source file's size
-and modification time and the `--build`, `--panel` and `--reference` in use, so a run
-never reads a partial conversion or one made from something else. Once a newer
+and modification time and the `--build`, `--inferred-sex`, `--panel` and `--reference` in
+use, so a run never reads a partial conversion or one made from something else. Once a newer
 conversion under the same parameters is published, the older one is removed. Caches
 written by earlier gnomon versions are ignored and left in place.
 
