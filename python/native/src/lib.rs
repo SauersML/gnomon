@@ -22,6 +22,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use gnomon::adapt_plink2::GenomeBuild;
+use gnomon::map::ProjectRequest;
 use gnomon::map::main as map_cli;
 use gnomon::output::{parse_out_prefix, prefixed_path};
 use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
@@ -72,6 +73,7 @@ fn parse_sex(value: &str) -> PyResult<Sex> {
     emit_components = false,
     out = None,
     set_failed_calls_missing = false,
+    leave_out_joint_rows = false,
 ))]
 fn score(
     py: Python<'_>,
@@ -85,6 +87,7 @@ fn score(
     emit_components: bool,
     out: Option<String>,
     set_failed_calls_missing: bool,
+    leave_out_joint_rows: bool,
 ) -> PyResult<String> {
     let args = ScoreArgs {
         score: PathBuf::from(score),
@@ -97,6 +100,7 @@ fn score(
             panel: panel.map(PathBuf::from),
             inferred_sex: inferred_sex.as_deref().map(parse_sex).transpose()?,
             set_failed_calls_missing,
+            leave_out_joint_rows,
         },
         emit_components,
         blocks: None,
@@ -118,7 +122,7 @@ fn score(
 /// `<out>.projection_scores.bin`, or beside the genotypes when `out` is not given.
 /// Returns the path of that file.
 #[pyfunction]
-#[pyo3(signature = (genotype_path, build = None, model = None, output_manifest = None, out = None))]
+#[pyo3(signature = (genotype_path, build = None, model = None, output_manifest = None, out = None, absent_is_reference = false))]
 fn project(
     py: Python<'_>,
     genotype_path: String,
@@ -126,14 +130,17 @@ fn project(
     model: Option<String>,
     output_manifest: Option<String>,
     out: Option<String>,
+    absent_is_reference: bool,
 ) -> PyResult<String> {
-    let command = map_cli::MapCommand::Project {
+    let prefix = parse_out(out.as_deref())?;
+    let command = map_cli::MapCommand::Project(ProjectRequest {
         genotype_path: PathBuf::from(genotype_path),
         genome_build: parse_build(build.as_deref())?,
-        output_prefix: parse_out(out.as_deref())?,
         model,
+        scores_path: prefix.map(|prefix| prefixed_path(&prefix, "projection_scores.bin")),
         output_manifest: output_manifest.map(PathBuf::from),
-    };
+        absent_is_reference,
+    });
     let scores = py
         .detach(|| map_cli::run(command))
         .map_err(|err| PyRuntimeError::new_err(format!("gnomon project failed: {err}")))?;
@@ -198,7 +205,7 @@ fn infer_sex(
 #[pyfunction]
 #[pyo3(signature = (model))]
 fn model(py: Python<'_>, model: String) -> PyResult<String> {
-    py.detach(|| map_cli::model_variant_keys_json(&model))
+    py.detach(|| gnomon::map::project_command::model_variant_keys_json(&model))
         .map_err(|err| PyRuntimeError::new_err(format!("gnomon model-keys failed: {err}")))
 }
 

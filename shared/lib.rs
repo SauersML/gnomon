@@ -21,7 +21,6 @@ pub mod pipeline_error;
 pub mod logging;
 
 pub(crate) mod assembly;
-
 pub(crate) mod genotype_table;
 
 pub mod files;
@@ -41,6 +40,12 @@ pub mod cpu;
 
 mod range_fetch;
 
+/// VCF and BCF files, local or remote, as batches of whole records.
+pub(crate) mod reader;
+
+/// Genotypes of every format as one stream of batches of whole sites.
+pub mod calls;
+
 pub mod shared {
     pub use super::files;
 }
@@ -53,11 +58,7 @@ pub mod score;
 #[path = "../terms/mod.rs"]
 pub mod terms;
 
-pub mod batch {
-    pub use crate::score::batch::*;
-}
-
-pub use score::{complex, decide, download, io, pipeline, prepare, reformat, types};
+pub use score::{download, types};
 
 #[path = "../map/mod.rs"]
 pub mod map;

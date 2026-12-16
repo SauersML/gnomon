@@ -1,4 +1,4 @@
-//! The FILTER of VCF and BCF records: whether a record failed one, and what a run says about those.
+//! The FILTER of VCF, BCF and `.pvar` records: whether a record failed one, and what a run says about those.
 
 use std::collections::BTreeMap;
 
@@ -10,8 +10,8 @@ pub(crate) fn failed(filter: &str) -> &str {
 
 /// The sites a run read whose record failed a filter, and how many of them failed each. The
 /// converter's report names them as here.
-#[derive(Debug, Default, serde::Deserialize)]
-pub(crate) struct FailedFilters {
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+pub struct FailedFilters {
     #[serde(rename = "failed_filter_records")]
     sites: usize,
     #[serde(rename = "failed_filters")]
@@ -30,9 +30,17 @@ impl FailedFilters {
         }
     }
 
+    /// Adds the sites that `other` counts.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.sites += other.sites;
+        for (name, sites) in &other.by_name {
+            *self.by_name.entry(name.clone()).or_default() += sites;
+        }
+    }
+
     /// Says how many of the sites a run `used` failed a filter and which, and what became of their
     /// calls: `missing` with `--set-failed-calls-missing`.
-    pub(crate) fn report(&self, used: &str, missing: bool) {
+    pub fn report(&self, used: &str, missing: bool) {
         if self.sites == 0 {
             return;
         }

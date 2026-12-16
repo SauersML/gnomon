@@ -17,9 +17,8 @@
 //!   then becomes the nearest whole allele count within ±0.10, else missing.
 //!   A dosage-valued (imputed) fileset therefore reaches consumers as hard
 //!   calls, which is a different analysis from the one it looks like. What
-//!   that costs is counted as the `.pgen` is read and reported: see
-//!   `VirtualPlink19::dosage_coercion_report`, and the stderr warning the
-//!   adapter raises on its own once the counts are decisive.
+//!   that costs is counted as the `.pgen` is read, and the adapter warns on
+//!   stderr once the counts are decisive.
 //! - Ploidy: no call depends on the `.psam` SEX column. Stored hard calls pass
 //!   through as they are, heterozygous haploid ones included, as plink2
 //!   `--make-bed` writes them without `--set-invalid-haploid-missing`, and a
@@ -69,10 +68,6 @@ pub struct VirtualPlink19 {
     fam_rows: Vec<FamRow>,
     n_samples: usize,
     n_variants: usize,
-    /// Shared with the decoder behind `bed`, so the counts a caller reads are
-    /// the ones the decode path is writing. `None` for mode 0x01, which *is* a
-    /// PLINK 1.9 `.bed`: it carries no dosages, so there is nothing to lose.
-    dosage: Option<Arc<DosageCoercionMeter>>,
 }
 
 /// Reopens a `.pvar` text stream. Boxed rather than a path so remote (`gs://`,
@@ -92,20 +87,6 @@ impl VirtualPlink19 {
         self.n_variants
     }
 
-    /// What presenting this fileset as PLINK 1.9 hard calls has cost so far.
-    ///
-    /// The counts accumulate as the virtual `.bed` is read, so exact totals
-    /// mean asking after the final pass; before that they describe the records
-    /// visited. A caller is not obliged to ask — the adapter warns on stderr by
-    /// itself, precisely because a consumer that never asks must still not be
-    /// left believing it fitted on dosages.
-    pub fn dosage_coercion_report(&self) -> DosageCoercionReport {
-        self.dosage
-            .as_ref()
-            .map(|meter| meter.report())
-            .unwrap_or_default()
-    }
-
     /// A fresh forward pass over the virtual `.bim`.
     ///
     /// Each call reopens the `.pvar` and regenerates rows as it goes; nothing
@@ -122,28 +103,6 @@ impl VirtualPlink19 {
     }
 }
 
-/// A streaming virtual `.bim` over a `.pvar`, without touching the `.pgen`.
-///
-/// The transform is purely textual — split multiallelic ALTs, synthesise IDs,
-/// emit A1=ALT/A2=REF — so consumers that only need variant metadata (variant
-/// reconciliation, coverage QC) can avoid opening the genotype table at all.
-pub fn open_virtual_bim(pvar_path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
-    Ok(Box::new(StreamingVirtualBim::new(
-        open_text_source(pvar_path)?,
-        None,
-    )))
-}
-
-/// A virtual `.fam` over a `.psam`.
-///
-/// Sample counts are bounded by cohort size (hundreds of thousands), not
-/// variant count, so unlike the `.bim` this is materialized.
-pub fn open_virtual_fam(psam_path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
-    let mut psam = open_text_source(psam_path)?;
-    let info = PsamInfo::from_psam(&mut *psam)?;
-    Ok(Box::new(VirtualFam::from_rows(info.fam_rows)))
-}
-
 /// Open from filesystem paths. `.pvar` and `.psam` are opened with your existing
 /// `open_text_source`. The `.pgen` is opened as a local file here.
 /// If you need remote `.pgen` support, use `open_virtual_plink19_from_sources`
@@ -154,52 +113,24 @@ pub fn open_virtual_plink19_from_paths(
     psam_path: &Path,
     build: GenomeBuild,
 ) -> Result<VirtualPlink19, PipelineError> {
-    open_paths_reading(pgen_path, pvar_path, psam_path, build, PlanBuilder::default())
-        .map(|(plink, _)| plink)
-}
-
-/// [`open_virtual_plink19_from_paths`], with the chromosome and position of every row
-/// of the virtual `.bim`, in row order, read from each `.pvar` line as the variant
-/// plan reads it, in the same pass.
-pub(crate) fn open_virtual_plink19_and_pvar_rows_from_paths(
-    pgen_path: &Path,
-    pvar_path: &Path,
-    psam_path: &Path,
-    build: GenomeBuild,
-) -> Result<(VirtualPlink19, Vec<PvarRowRun>), PipelineError> {
-    open_paths_reading(pgen_path, pvar_path, psam_path, build, PlanBuilder::reading_rows())
-}
-
-fn open_paths_reading(
-    pgen_path: &Path,
-    pvar_path: &Path,
-    psam_path: &Path,
-    build: GenomeBuild,
-    builder: PlanBuilder,
-) -> Result<(VirtualPlink19, Vec<PvarRowRun>), PipelineError> {
     let mut psam_for_plan = open_text_source(psam_path)?;
     let pgen = Arc::new(LocalFileByteRangeSource::open(pgen_path)?);
     let factory_path = pvar_path.to_path_buf();
     let pvar: PvarFactory = Arc::new(move || open_text_source(&factory_path));
 
-    open_reading(pgen, pvar, Some(pvar_path), &mut *psam_for_plan, build, builder)
+    open_virtual_plink19_with_local_pvar(pgen, pvar, Some(pvar_path), &mut *psam_for_plan, build)
 }
 
 /// Bytes of `.pvar` data one chunk of the parallel variant-plan scan takes.
 const PLAN_SCAN_CHUNK_BYTES: usize = 4 << 20;
 
 /// The variant plan of the `.pvar` that `pvar` opens, its lines read in pieces at
-/// once by `builder`: the mapped file's pieces when `local_pvar` names it, and
-/// otherwise pieces of the lines the stream gives, a batch at a time. With it come
-/// the loci of the plan's rows when `builder` reads them.
-fn plan_for(
-    pvar: &PvarFactory,
-    local_pvar: Option<&Path>,
-    builder: PlanBuilder,
-) -> Result<(VariantPlan, Vec<PvarRowRun>), PipelineError> {
+/// once: the mapped file's pieces when `local_pvar` names it, and otherwise pieces
+/// of the lines the stream gives, a batch at a time.
+fn plan_for(pvar: &PvarFactory, local_pvar: Option<&Path>) -> Result<VariantPlan, PipelineError> {
     match local_pvar {
-        Some(path) => VariantPlan::read_local_pvar(path, PLAN_SCAN_CHUNK_BYTES, builder),
-        None => VariantPlan::read_pvar_in_pieces(&mut *pvar()?, PLAN_SCAN_CHUNK_BYTES, builder),
+        Some(path) => VariantPlan::read_local_pvar(path, PLAN_SCAN_CHUNK_BYTES),
+        None => VariantPlan::read_pvar_in_pieces(&mut *pvar()?, PLAN_SCAN_CHUNK_BYTES),
     }
 }
 
@@ -243,30 +174,16 @@ pub fn open_virtual_plink19_from_sources(
 /// [`open_virtual_plink19_from_sources`], given the local path of the `.pvar`
 /// the factory opens when there is one, so that the variant plan can come from
 /// a parallel scan of the mapped file; see [`plan_for`].
-pub(crate) fn open_virtual_plink19_with_local_pvar(
-    pgen: Arc<dyn ByteRangeSource>,
-    pvar: PvarFactory,
-    local_pvar: Option<&Path>,
-    psam_for_plan: &mut dyn TextSource,
-    build: GenomeBuild,
-) -> Result<VirtualPlink19, PipelineError> {
-    open_reading(pgen, pvar, local_pvar, psam_for_plan, build, PlanBuilder::default())
-        .map(|(plink, _)| plink)
-}
-
-/// Opens the PGEN, its variant plan read by `builder`, with the loci of the plan's
-/// rows when `builder` reads them.
-fn open_reading(
+fn open_virtual_plink19_with_local_pvar(
     pgen: Arc<dyn ByteRangeSource>,
     pvar: PvarFactory,
     local_pvar: Option<&Path>,
     psam_for_plan: &mut dyn TextSource,
     _build: GenomeBuild,
-    builder: PlanBuilder,
-) -> Result<(VirtualPlink19, Vec<PvarRowRun>), PipelineError> {
+) -> Result<VirtualPlink19, PipelineError> {
     let header = PgenHeader::parse(&*pgen)?;
     let psam_info = PsamInfo::from_psam(psam_for_plan)?;
-    let (plan, rows) = plan_for(&pvar, local_pvar, builder)?;
+    let plan = plan_for(&pvar, local_pvar)?;
 
     if header.m_variants != 0 && header.m_variants as usize != plan.in_variants {
         return Err(PipelineError::Io(format!(
@@ -284,44 +201,35 @@ fn open_reading(
 
     let fam_rows = psam_info.fam_rows.clone();
 
-    let (bed_source, dosage): (Arc<dyn ByteRangeSource>, Option<Arc<DosageCoercionMeter>>) =
-        match header.mode {
-            PgenMode::Bed => {
-                if plan.out_variants != plan.in_variants {
-                    return Err(PipelineError::Io(
-                        "Mode 0x01 (.bed) cannot expand multiallelic variants; re-encode the input to mode 0x10/0x11"
-                            .into(),
-                    ));
-                }
-                let bed: Arc<dyn ByteRangeSource> = pgen.clone();
-                (bed, None)
+    let bed: Arc<dyn ByteRangeSource> = match header.mode {
+        PgenMode::Bed => {
+            if plan.out_variants != plan.in_variants {
+                return Err(PipelineError::Io(
+                    "Mode 0x01 (.bed) cannot expand multiallelic variants; re-encode the input to mode 0x10/0x11"
+                        .into(),
+                ));
             }
-            _ => {
-                let decoder = PgenDecoder::new(
-                    pgen.clone(),
-                    header,
-                    psam_info.n_samples,
-                    plan.in_variants,
-                    plan.alts_per_in.clone(),
-                )?;
-                // Taken before the decoder is moved into the block source: the
-                // decoder is the only writer, and this handle the only reader.
-                let meter = Arc::clone(&decoder.dosage_meter);
-                let bed: Arc<dyn ByteRangeSource> =
-                    Arc::new(VirtualBed::new(decoder, plan.clone(), psam_info.n_samples));
-                (bed, Some(meter))
-            }
-        };
+            pgen
+        }
+        _ => {
+            let decoder = PgenDecoder::new(
+                pgen,
+                header,
+                psam_info.n_samples,
+                plan.in_variants,
+                plan.alts_per_in.clone(),
+            )?;
+            Arc::new(VirtualBed::new(decoder, plan.clone(), psam_info.n_samples))
+        }
+    };
 
-    let plink = VirtualPlink19 {
-        bed: bed_source,
+    Ok(VirtualPlink19 {
+        bed,
         pvar,
         fam_rows,
         n_samples: psam_info.n_samples,
         n_variants: plan.out_variants,
-        dosage,
-    };
-    Ok((plink, rows))
+    })
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -329,9 +237,9 @@ fn open_reading(
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #[derive(Clone)]
-struct PsamInfo {
+pub(crate) struct PsamInfo {
     n_samples: usize,
-    fam_rows: Vec<FamRow>,
+    pub(crate) fam_rows: Vec<FamRow>,
 }
 
 #[derive(Clone, Default)]
@@ -347,12 +255,12 @@ struct PsamColumns {
 }
 
 #[derive(Clone, Default)]
-struct FamRow {
-    fid: String,
-    iid: String,
+pub(crate) struct FamRow {
+    pub(crate) fid: String,
+    pub(crate) iid: String,
     pat: String,
     mat: String,
-    sex: String,
+    pub(crate) sex: String,
     phe: String,
 }
 
@@ -366,7 +274,7 @@ impl FamRow {
 }
 
 impl PsamInfo {
-    fn from_psam(source: &mut dyn TextSource) -> Result<Self, PipelineError> {
+    pub(crate) fn from_psam(source: &mut dyn TextSource) -> Result<Self, PipelineError> {
         let mut header_tokens: Option<Vec<String>> = None;
         let mut columns: Option<PsamColumns> = None;
         let mut fam_rows: Vec<FamRow> = Vec::new();
@@ -559,12 +467,13 @@ struct VariantPlan {
 }
 
 #[derive(Clone, Copy)]
-struct PvarCols {
+pub(crate) struct PvarCols {
     chrom: usize,
     id: usize,
     pos: usize,
     refa: usize,
     alt: usize,
+    filter: Option<usize>,
     /// Whether no header line names the columns.
     headerless: bool,
 }
@@ -585,6 +494,7 @@ impl PvarCols {
         let mut pos = None;
         let mut refa = None;
         let mut alt = None;
+        let mut filter = None;
 
         for (i, token) in tokens.iter().enumerate() {
             let upper = token.trim().trim_start_matches('#').to_ascii_uppercase();
@@ -594,6 +504,7 @@ impl PvarCols {
                 "POS" | "BP" => pos = Some(i),
                 "REF" => refa = Some(i),
                 "ALT" => alt = Some(i),
+                "FILTER" => filter = Some(i),
                 _ => {}
             }
         }
@@ -610,6 +521,7 @@ impl PvarCols {
             pos,
             refa,
             alt,
+            filter,
             headerless: false,
         })
     }
@@ -624,6 +536,7 @@ impl PvarCols {
                 pos: 3,
                 alt: 4,
                 refa: 5,
+                filter: None,
                 headerless: true,
             })
         } else if field_count == 5 {
@@ -633,6 +546,7 @@ impl PvarCols {
                 pos: 2,
                 alt: 3,
                 refa: 4,
+                filter: None,
                 headerless: true,
             })
         } else {
@@ -658,14 +572,10 @@ impl PvarCols {
 }
 
 impl VariantPlan {
-    /// The plan of the `.pvar` that `pvar` streams, read by `builder` in batches of
-    /// pieces of about `piece_bytes` of lines, a batch as wide as the rayon pool, and
-    /// the loci of its rows when `builder` reads them.
-    fn read_pvar_in_pieces(
-        pvar: &mut dyn TextSource,
-        piece_bytes: usize,
-        mut builder: PlanBuilder,
-    ) -> Result<(Self, Vec<PvarRowRun>), PipelineError> {
+    /// The plan of the `.pvar` that `pvar` streams, read in batches of pieces of about
+    /// `piece_bytes` of lines, a batch as wide as the rayon pool.
+    fn read_pvar_in_pieces(pvar: &mut dyn TextSource, piece_bytes: usize) -> Result<Self, PipelineError> {
+        let mut builder = PlanBuilder::default();
         let batch = rayon::current_num_threads().max(1);
         loop {
             let mut pieces = Vec::with_capacity(batch);
@@ -698,14 +608,10 @@ impl VariantPlan {
         }
     }
 
-    /// The plan of the local `.pvar` at `pvar_path`, its lines read by `builder` at
-    /// once in newline-aligned pieces of about `chunk_bytes` of the mapped file, and
-    /// the loci of its rows when `builder` reads them.
-    fn read_local_pvar(
-        pvar_path: &Path,
-        chunk_bytes: usize,
-        mut builder: PlanBuilder,
-    ) -> Result<(Self, Vec<PvarRowRun>), PipelineError> {
+    /// The plan of the local `.pvar` at `pvar_path`, its lines read at once in
+    /// newline-aligned pieces of about `chunk_bytes` of the mapped file.
+    fn read_local_pvar(pvar_path: &Path, chunk_bytes: usize) -> Result<Self, PipelineError> {
+        let mut builder = PlanBuilder::default();
         let file = File::open(pvar_path)
             .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", pvar_path.display())))?;
         let len = file
@@ -939,42 +845,49 @@ fn trim_text(text: &str) -> (&str, bool) {
 }
 
 /// The ALT alleles of a `.pvar` ALT field, in order: its comma-separated parts but
-/// the empty ones and `.`, or one `.` when it names none, so that the calls of people
-/// who all carry the REF still make a row. A field holds no whitespace, so no part
-/// needs trimming.
-fn alt_alleles(alt: &str) -> impl Iterator<Item = &str> {
-    let named = alt.split(',').filter(|a| !a.is_empty() && *a != ".");
+/// the empty ones and `.`. A field holds no whitespace, so no part needs trimming.
+pub(crate) fn alt_alleles(alt: &str) -> impl Iterator<Item = &str> + Clone {
+    alt.split(',').filter(|a| !a.is_empty() && *a != ".")
+}
+
+/// The second allele of each row a `.pvar` record makes: its ALT alleles, or one `.` when it
+/// names none, so that the calls of people who all carry the REF still make a row.
+pub(crate) fn row_alleles(alt: &str) -> impl Iterator<Item = &str> {
+    let named = alt_alleles(alt);
     let unnamed = named.clone().next().is_none().then_some(".");
     named.chain(unnamed)
 }
 
 /// The columns of one `.pvar` data line that a plan or a virtual `.bim` row
 /// needs, split without collecting every field.
-struct PvarFields<'a> {
-    chrom: Option<&'a str>,
+pub(crate) struct PvarFields<'a> {
+    pub(crate) chrom: Option<&'a str>,
     id: Option<&'a str>,
-    pos: Option<&'a str>,
-    refa: Option<&'a str>,
-    alt: Option<&'a str>,
+    pub(crate) pos: Option<&'a str>,
+    pub(crate) refa: Option<&'a str>,
+    pub(crate) alt: Option<&'a str>,
+    pub(crate) filter: Option<&'a str>,
 }
 
 impl<'a> PvarFields<'a> {
     /// `line`'s fields, split as `split_whitespace` splits it; `ascii` says `line` is
     /// known to be ASCII, which lets it be split on bytes.
-    fn split(line: &'a str, cols: PvarCols, ascii: bool) -> Self {
+    pub(crate) fn split(line: &'a str, cols: PvarCols, ascii: bool) -> Self {
         let mut fields = Self {
             chrom: None,
             id: None,
             pos: None,
             refa: None,
             alt: None,
+            filter: None,
         };
         let last = cols
             .chrom
             .max(cols.id)
             .max(cols.pos)
             .max(cols.refa)
-            .max(cols.alt);
+            .max(cols.alt)
+            .max(cols.filter.unwrap_or(0));
         let mut keep = |column: usize, field: &'a str| {
             if column == cols.chrom {
                 fields.chrom = Some(field);
@@ -990,6 +903,9 @@ impl<'a> PvarFields<'a> {
             }
             if column == cols.alt {
                 fields.alt = Some(field);
+            }
+            if Some(column) == cols.filter {
+                fields.filter = Some(field);
             }
         };
         if ascii {
@@ -1074,7 +990,7 @@ pub(crate) struct PvarLayout {
 }
 
 /// A `.pvar` line as every reader of the file reads it.
-enum PvarLine<'l> {
+pub(crate) enum PvarLine<'l> {
     /// A data line, trimmed, with the columns that read it and whether it is known to
     /// be ASCII.
     Data(&'l str, PvarCols, bool),
@@ -1087,7 +1003,7 @@ enum PvarLine<'l> {
 impl PvarLayout {
     /// Reads one line, without its line ending, in this layout, which a header line
     /// replaces and a first data line sets.
-    fn read<'l>(&mut self, line: &'l [u8]) -> Result<PvarLine<'l>, PipelineError> {
+    pub(crate) fn read<'l>(&mut self, line: &'l [u8]) -> Result<PvarLine<'l>, PipelineError> {
         let s = str::from_utf8(line)
             .map_err(|e| PipelineError::Io(format!("Invalid UTF-8 in .pvar: {e}")))?;
         let (trimmed, ascii) = trim_text(s);
@@ -1287,7 +1203,7 @@ impl VirtualBimLines {
             .alt
             .ok_or_else(|| ioerr(".pvar missing ALT column"))?;
 
-        let alts = || alt_alleles(alt_raw);
+        let alts = || row_alleles(alt_raw);
         let split = alts().nth(1).is_some();
         // Rows in ALT order, matching the variant order the plan assigned
         // during the indexing pass.
@@ -1308,37 +1224,13 @@ impl VirtualBimLines {
     }
 }
 
-/// Renders the `.pvar` text split into `pieces` of whole lines, in file order, as
-/// the virtual `.bim` a pass over the whole file renders it, and returns one state
-/// per piece. Pieces are rendered at once on the rayon pool; within a piece,
-/// `each_line` is given every line in order, as the renderer holding its rows or
-/// as its error, with the layout the lines before it set.
-pub(crate) fn render_virtual_bim_pieces<S: Default + Send>(
-    pieces: &[&[u8]],
-    each_line: impl Fn(&mut S, Result<&VirtualBimLines, PipelineError>) + Sync,
-) -> Vec<S> {
-    let pieces: Vec<PvarPiece<'_>> = pieces.iter().map(|&text| PvarPiece::Text(text)).collect();
-    let (rendered, _) = for_each_pvar_piece(&pieces, PvarLayout::default(), |layout, piece| {
-        let mut lines = VirtualBimLines::new(layout);
-        let mut state = S::default();
-        for line in piece.lines() {
-            let rendered = lines.render(line).map(|()| &lines);
-            each_line(&mut state, rendered);
-        }
-        state
-    });
-    rendered
-}
-
 /// One piece of a `.pvar` read for the variant plan: each record's ALT count, the
-/// chromosome runs the records form, the line that ends the plan, if one does, and,
-/// when the plan reads its rows' loci too, each record's position.
+/// chromosome runs the records form, and the line that ends the plan, if one does.
 #[derive(Default)]
 struct PlanPiece {
     alts: Vec<u16>,
     runs: Vec<PlanRun>,
     end: Option<PlanEnd>,
-    positions: Vec<u64>,
 }
 
 /// Records of one chromosome in a row, positions ascending: the first and last
@@ -1361,9 +1253,8 @@ enum PlanEnd {
 
 /// Reads one piece of a `.pvar` for the variant plan, line by line from `layout`, as
 /// [`VariantPlan`] requires of every record: its columns present, a positive
-/// integer position, and positions that do not descend on a chromosome. With
-/// `positions`, each record's position is kept.
-fn plan_piece(mut layout: PvarLayout, piece: &PvarPiece<'_>, positions: bool) -> PlanPiece {
+/// integer position, and positions that do not descend on a chromosome.
+fn plan_piece(mut layout: PvarLayout, piece: &PvarPiece<'_>) -> PlanPiece {
     let mut read = PlanPiece::default();
     // The last raw label, and the label it normalizes to.
     let mut label = None;
@@ -1400,9 +1291,6 @@ fn plan_piece(mut layout: PvarLayout, piece: &PvarPiece<'_>, positions: bool) ->
             }),
         }
         read.alts.push(alt_count);
-        if positions {
-            read.positions.push(position);
-        }
     }
     read
 }
@@ -1443,7 +1331,7 @@ fn plan_record<'l>(
     // ordinary allele codes, as plink2's own .bim export and the VCF
     // readers keep them: dropping or rejecting them would make a PGEN
     // disagree with the same data read as BED or VCF.
-    let alt_count = alt_alleles(alt_raw).count();
+    let alt_count = row_alleles(alt_raw).count();
     Ok(Some((chrom_raw, pos, alt_count as u16)))
 }
 
@@ -1452,30 +1340,16 @@ fn plan_record<'l>(
 /// in order applies the sort check to every record the pieces read, as a reader
 /// of one line after another applies it, and stops at the first record or line
 /// it refuses.
-///
-/// A builder made by [`PlanBuilder::reading_rows`] also keeps the loci of the virtual
-/// `.bim` rows the plan gives, from the same reading of each line.
 #[derive(Default)]
 struct PlanBuilder {
     layout: PvarLayout,
     sorted_positions: PvarPositionSortState,
     alts_per_in: Vec<u16>,
-    rows: Option<Vec<PvarRowRun>>,
 }
 
 impl PlanBuilder {
-    fn reading_rows() -> Self {
-        Self {
-            rows: Some(Vec::new()),
-            ..Self::default()
-        }
-    }
-
     fn add(&mut self, pieces: &[PvarPiece<'_>]) -> Result<(), PipelineError> {
-        let positions = self.rows.is_some();
-        let (read, layout) = for_each_pvar_piece(pieces, self.layout, |layout, piece| {
-            plan_piece(layout, piece, positions)
-        });
+        let (read, layout) = for_each_pvar_piece(pieces, self.layout, plan_piece);
         self.layout = layout;
         for piece in read {
             let before = self.alts_per_in.len();
@@ -1506,16 +1380,11 @@ impl PlanBuilder {
                 None => {}
             }
             self.alts_per_in.extend_from_slice(&piece.alts);
-            if let Some(rows) = &mut self.rows {
-                add_row_runs(rows, &piece.runs, &piece.alts, &piece.positions);
-            }
         }
         Ok(())
     }
 
-    /// The plan, and the loci of its rows when the builder read them; otherwise no
-    /// rows.
-    fn finish(self) -> Result<(VariantPlan, Vec<PvarRowRun>), PipelineError> {
+    fn finish(self) -> Result<VariantPlan, PipelineError> {
         if self.layout.cols.is_none() {
             return Err(PipelineError::Io(
                 "Missing .pvar header or inferable columns".to_string(),
@@ -1532,50 +1401,13 @@ impl PlanBuilder {
                 .map_err(|_| ioerr(".pvar holds more records than a plan can index"))?;
             out_to_in.extend((1..=count).map(|alt_ord| (in_idx, alt_ord)));
         }
-        let plan = VariantPlan {
+        Ok(VariantPlan {
             in_variants: self.alts_per_in.len(),
             out_variants: out_to_in.len(),
             out_to_in,
             alts_per_in: self.alts_per_in,
-        };
-        Ok((plan, self.rows.unwrap_or_default()))
+        })
     }
-}
-
-/// Appends the rows of one piece the plan accepted to `rows`: each record's position
-/// once per ALT, in runs of one chromosome, as the virtual `.bim` renders them.
-fn add_row_runs(
-    rows: &mut Vec<PvarRowRun>,
-    runs: &[PlanRun],
-    alts: &[u16],
-    positions: &[u64],
-) {
-    for run in runs {
-        let records = run.first_record..=run.last_record;
-        let positions = positions[records.clone()]
-            .iter()
-            .zip(&alts[records])
-            .flat_map(|(&position, &count)| std::iter::repeat_n(position, usize::from(count)));
-        match rows.last_mut() {
-            Some(last) if last.chrom == run.chrom => last.positions.extend(positions),
-            _ => {
-                let positions: Vec<u64> = positions.collect();
-                if !positions.is_empty() {
-                    rows.push(PvarRowRun {
-                        chrom: run.chrom.clone(),
-                        positions,
-                    });
-                }
-            }
-        }
-    }
-}
-
-/// The rows of the virtual `.bim` that share one chromosome label, with the
-/// label as the `.bim` writes it and each row's position.
-pub(crate) struct PvarRowRun {
-    pub(crate) chrom: String,
-    pub(crate) positions: Vec<u64>,
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -1633,9 +1465,44 @@ struct VirtualBed {
 }
 
 /// A decoder and the hard-call scratch it decodes into.
-struct Decoding {
+pub(crate) struct Decoding {
     decoder: PgenDecoder,
     hard_buf: Vec<u8>,
+}
+
+impl Decoding {
+    /// Writes each person's copies of `record`'s ALT number `alt`, from 1, into `row` as PLINK
+    /// 2-bit codes.
+    pub(crate) fn hard_calls(&mut self, record: u32, alt: u16, row: &mut [u8]) -> Result<(), PipelineError> {
+        let one_alt = self.decoder.alt_counts.get(record as usize) == Some(&1);
+        if !(one_alt && self.decoder.try_decode_packed_block(record, row)) {
+            self.hard_buf.clear();
+            self.hard_buf.resize(self.decoder.n, 255);
+            self.decoder
+                .decode_variant_hardcalls(record, alt, &mut self.hard_buf, None)?;
+            VirtualBed::pack_to_block(row, &self.hard_buf);
+        }
+        count_other_allele(row);
+        Ok(())
+    }
+
+    /// Writes each person's copies of `record`'s ALT number `alt`, from 1, into `row`, in 16,384ths
+    /// of a copy, and `i32::MIN` for a missing call. A stored dosage stands before the hard call
+    /// beside it, as in plink2.
+    pub(crate) fn dosages(&mut self, record: u32, alt: u16, row: &mut [i32]) -> Result<(), PipelineError> {
+        self.hard_buf.clear();
+        self.hard_buf.resize(self.decoder.n, 255);
+        self.decoder
+            .decode_variant(record, alt, &mut self.hard_buf, None, Some(row))
+    }
+}
+
+/// Makes 2-bit codes that count one of two alleles count the other: 0 and 3 trade places.
+pub(crate) fn count_other_allele(row: &mut [u8]) {
+    for codes in row {
+        let homozygous = !(*codes ^ (*codes >> 1)) & 0x55;
+        *codes ^= homozygous | (homozygous << 1);
+    }
 }
 
 /// The decoders no read holds, in a lock-free queue. A read takes one for the blocks it
@@ -1644,26 +1511,26 @@ struct Decoding {
 /// never more than reads ever ran at once. A decoder keeps the LD anchor it decoded last,
 /// which serves the records after it in its variant block. Which decoder serves a block
 /// decides nothing about its bytes.
-struct DecoderPool {
+pub(crate) struct DecoderPool {
     template: PgenDecoder,
     idle: SegQueue<Decoding>,
 }
 
 /// A decoder taken from a [`DecoderPool`], given back when this is dropped.
-struct TakenDecoding<'a> {
+pub(crate) struct TakenDecoding<'a> {
     pool: &'a DecoderPool,
     decoding: Option<Decoding>,
 }
 
 impl DecoderPool {
-    fn new(template: PgenDecoder) -> Self {
+    pub(crate) fn new(template: PgenDecoder) -> Self {
         Self {
             template,
             idle: SegQueue::new(),
         }
     }
 
-    fn take(&self) -> TakenDecoding<'_> {
+    pub(crate) fn take(&self) -> TakenDecoding<'_> {
         let decoding = self.idle.pop().unwrap_or_else(|| Decoding {
             decoder: self.template.fork(),
             hard_buf: Vec::new(),
@@ -1673,10 +1540,16 @@ impl DecoderPool {
             decoding: Some(decoding),
         }
     }
+
+    /// Where `record` lies in the file, and where the record does that it is written against, or
+    /// an empty range.
+    pub(crate) fn record_ranges(&self, record: u32) -> Result<[std::ops::Range<u64>; 2], PipelineError> {
+        self.template.record_ranges(record as usize)
+    }
 }
 
 impl TakenDecoding<'_> {
-    fn decoding(&mut self) -> &mut Decoding {
+    pub(crate) fn decoding(&mut self) -> &mut Decoding {
         self.decoding
             .as_mut()
             .expect("a taken decoder is held until it is given back")
@@ -2068,7 +1941,7 @@ impl ByteRangeSource for LocalFileByteRangeSource {
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PgenMode {
+pub(crate) enum PgenMode {
     Bed = 0x01,
     FixHard = 0x02,
     FixDosage = 0x03,
@@ -2115,7 +1988,7 @@ fn read_varint_from_source(
 }
 
 #[derive(Debug, Clone)]
-struct PgenHeader {
+pub(crate) struct PgenHeader {
     mode: PgenMode,
     m_variants: u32,
     n_samples: u32,
@@ -2126,7 +1999,30 @@ struct PgenHeader {
 }
 
 impl PgenHeader {
-    fn parse(src: &dyn ByteRangeSource) -> Result<Self, PipelineError> {
+    /// Whether the file is a `.bed` under another name.
+    pub(crate) fn is_bed(&self) -> bool {
+        self.mode == PgenMode::Bed
+    }
+
+    /// Whether `record` stores dosages beside its hard calls.
+    pub(crate) fn holds_dosages(&self, record: u32) -> bool {
+        self.rec_types
+            .get(record as usize)
+            .is_some_and(|kind| kind & 0b0110_0000 != 0)
+    }
+
+    /// How many bytes `record` takes, or `None` in a file whose records all take as many as their
+    /// hard calls.
+    pub(crate) fn record_len(&self, record: u32) -> Option<u32> {
+        self.rec_lens.get(record as usize).copied()
+    }
+
+    /// Whether any record stores dosages.
+    pub(crate) fn holds_any_dosages(&self) -> bool {
+        self.rec_types.iter().any(|kind| kind & 0b0110_0000 != 0)
+    }
+
+    pub(crate) fn parse(src: &dyn ByteRangeSource) -> Result<Self, PipelineError> {
         if src.len() < 3 {
             return Err(ioerr("PGEN file too small"));
         }
@@ -2199,20 +2095,8 @@ impl PgenHeader {
             ));
         }
         let type_bits = if (fmt & 0x0f) <= 3 { 4 } else { 8 };
-        let len_bytes = match fmt & 0x07 {
-            0 | 4 => 1,
-            1 | 5 => 2,
-            2 | 6 => 3,
-            3 | 7 => 4,
-            _ => unreachable!(),
-        };
-        let ac_bytes = match (fmt >> 4) & 0x03 {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            3 => 4,
-            _ => unreachable!(),
-        };
+        let len_bytes = (fmt & 0x03) + 1;
+        let ac_bytes = (fmt >> 4) & 0x03;
         let ref_flag_mode = (fmt >> 6) & 0x03;
 
         let blocks = ((m_variants as u64) + ((1u64 << 16) - 1)) >> 16;
@@ -2735,7 +2619,7 @@ fn build_stride_offsets(hdr: &PgenHeader, n_samples: usize) -> Result<Vec<u64>, 
     }
 }
 
-struct PgenDecoder {
+pub(crate) struct PgenDecoder {
     src: Arc<dyn ByteRangeSource>,
     hdr: Arc<PgenHeader>,
     n: usize,
@@ -2763,7 +2647,7 @@ struct PgenDecoder {
 }
 
 impl PgenDecoder {
-    fn new(
+    pub(crate) fn new(
         src: Arc<dyn ByteRangeSource>,
         hdr: PgenHeader,
         n_samples_from_psam: usize,
@@ -2883,6 +2767,21 @@ impl PgenDecoder {
         }
     }
 
+    /// As [`DecoderPool::record_ranges`].
+    fn record_ranges(&self, idx: usize) -> Result<[std::ops::Range<u64>; 2], PipelineError> {
+        let range = |idx| {
+            self.record_offset_len(idx)
+                .map(|(offset, len, _)| offset..offset + len as u64)
+        };
+        let (_, _, kind) = self.record_offset_len(idx)?;
+        let anchor = if matches!(kind & 0x07, 2 | 3) {
+            range(self.ld_anchor_index(idx)?)?
+        } else {
+            0..0
+        };
+        Ok([range(idx)?, anchor])
+    }
+
     /// Reads record `idx` into `self.scratch`, returning its byte length and
     /// record type.
     fn load_record(&mut self, idx: usize) -> Result<(usize, u8), PipelineError> {
@@ -2962,6 +2861,19 @@ impl PgenDecoder {
         alt_ord_1b: u16,
         dst: &mut [u8],
         sample_ploidy: Option<&[u8]>,
+    ) -> Result<(), PipelineError> {
+        self.decode_variant(in_idx, alt_ord_1b, dst, sample_ploidy, None)
+    }
+
+    /// Decodes a record's hard calls into `dst`. A stored dosage is rounded into a missing one, or,
+    /// with `kept`, every person's copies of the ALT are written there, dosages first.
+    fn decode_variant(
+        &mut self,
+        in_idx: u32,
+        alt_ord_1b: u16,
+        dst: &mut [u8],
+        sample_ploidy: Option<&[u8]>,
+        mut kept: Option<&mut [i32]>,
     ) -> Result<(), PipelineError> {
         if dst.len() != self.n {
             return Err(ioerr("Hardcall buffer length must equal sample count"));
@@ -3091,6 +3003,19 @@ impl PgenDecoder {
         }
 
         let has_dosage = (rec_ty & 0b0110_0000) != 0;
+        if let Some(kept) = kept.as_deref_mut() {
+            if kept.len() != n {
+                return Err(ioerr("Dosage buffer length must equal sample count"));
+            }
+            if has_dosage && alt_count > 1 {
+                return Err(ioerr(
+                    "it stores dosages of several ALT alleles, which plink2 does not read either; split it by allele",
+                ));
+            }
+            for (copies, &call) in kept.iter_mut().zip(&a1dosage) {
+                *copies = if call == 255 { i32::MIN } else { i32::from(call) << 14 };
+            }
+        }
 
         // Multiallelic dosage tracks (#5-#10) are intentionally ignored for
         // alternate alleles beyond the first; keep hard-call derived values
@@ -3105,7 +3030,7 @@ impl PgenDecoder {
         // the dosage track leaves the variant unclaimed, so a later
         // representative visit can still count it.
         let meter: &DosageCoercionMeter = &**dosage_meter;
-        let accounting = (!has_dosage || decode_dosage) && meter.claim(idx);
+        let accounting = kept.is_none() && (!has_dosage || decode_dosage) && meter.claim(idx);
         if accounting {
             meter.note_variant(has_dosage);
         }
@@ -3128,13 +3053,11 @@ impl PgenDecoder {
                 if decode_dosage {
                     for (i, &sid) in ids.iter().enumerate() {
                         let v = u16::from_le_bytes([buf[cursor + 2 * i], buf[cursor + 2 * i + 1]]);
-                        absorb_dosage_entry(
-                            &mut a1dosage,
-                            sid as usize,
-                            v,
-                            sample_ploidy,
-                            entry_meter,
-                        );
+                        let s = sid as usize;
+                        match kept.as_deref_mut() {
+                            Some(kept) => keep_dosage(kept, s, v)?,
+                            None => absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter),
+                        }
                     }
                 }
                 cursor += need;
@@ -3149,7 +3072,10 @@ impl PgenDecoder {
                 if decode_dosage {
                     for s in 0..n {
                         let v = u16::from_le_bytes([buf[cursor + 2 * s], buf[cursor + 2 * s + 1]]);
-                        absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter);
+                        match kept.as_deref_mut() {
+                            Some(kept) => keep_dosage(kept, s, v)?,
+                            None => absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter),
+                        }
                     }
                 }
                 cursor += need;
@@ -3166,7 +3092,10 @@ impl PgenDecoder {
                 if decode_dosage {
                     for (i, &s) in present.iter().enumerate() {
                         let v = u16::from_le_bytes([buf[cursor + 2 * i], buf[cursor + 2 * i + 1]]);
-                        absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter);
+                        match kept.as_deref_mut() {
+                            Some(kept) => keep_dosage(kept, s, v)?,
+                            None => absorb_dosage_entry(&mut a1dosage, s, v, sample_ploidy, entry_meter),
+                        }
                     }
                 }
                 cursor += need;
@@ -4199,6 +4128,18 @@ fn format_dosage_alarm(report: &DosageCoercionReport, n_samples: usize) -> Strin
     out
 }
 
+/// Writes the stored dosage `v` of person `s`, in 16,384ths of a copy, unless it is missing.
+fn keep_dosage(kept: &mut [i32], s: usize, v: u16) -> Result<(), PipelineError> {
+    match (kept.get_mut(s), v) {
+        (Some(_), 65535) => Ok(()),
+        (Some(copies), 0..=32768) => {
+            *copies = i32::from(v);
+            Ok(())
+        }
+        _ => Err(ioerr("it holds a dosage above two copies, or of a person past the last")),
+    }
+}
+
 /// Applies one PGEN dosage entry to the hard-call vector, and records what that
 /// cost.
 ///
@@ -4312,164 +4253,6 @@ mod tests {
     use std::convert::TryFrom;
     use std::sync::Arc;
 
-    /// Pieces of a `.pvar` rendered at once give every line the rows, and every
-    /// refused line the error, that one streaming pass over the file gives it,
-    /// wherever the pieces split: header lines before and among the data, a header
-    /// that does not parse, a layout derived from the first data line with enough
-    /// fields, and lines the renderer refuses, with every line ending and whitespace
-    /// the streaming reader accepts.
-    #[test]
-    fn pvar_pieces_render_the_streamed_virtual_bim() {
-        let texts: [&[u8]; 4] = [
-            b"##fileformat=PVARv1.0\n#CHROM\tPOS\tID\tREF\tALT\nchr1\t100\trs1\tA\tG\n\
-              1  200 . AC A,T\r\n\n1\t300\trs3\tA\n1\x0b400\x0crs4 G T\n2\tx\trs5\tA\tC\n\
-              4\t10\trs6\t\xff\tC\n5\xc2\xa011 rs7 A C,T\n#CHROM\tID\tPOS\tREF\tALT\n\
-              6\trs8\t12\tA\t.\nMT\trs9\t13\tA\tC\n#NOT\ta header\n7\trs10\t14\tA\tG\r\n\
-              8\trs11\t15\tA\tG",
-            b"\n##meta\n22 rs1 0 13 A G\n\n\ny rs2 0 14 C T\n",
-            b"1 2 3\n\xff\xfe\n22 rs1 13 A G\n#CHROM POS ID REF ALT\n3 30 rs3 G A\n",
-            b"1 rs1 0 10 A C,T\n1 rs2 20 G A\n1 rs3 0 30 G A\n",
-        ];
-        let dir = tempfile::tempdir().unwrap();
-        for (file, text) in texts.iter().enumerate() {
-            let path = dir.path().join(format!("{file}.pvar"));
-            std::fs::write(&path, text).unwrap();
-            let mut bim = StreamingVirtualBim::new(open_text_source(&path).unwrap(), None);
-            let mut expected = Vec::new();
-            loop {
-                match bim.next_line() {
-                    Ok(Some(row)) => expected.push(format!("row {}", String::from_utf8_lossy(row))),
-                    Ok(None) => break,
-                    Err(error) => expected.push(format!("error {error}")),
-                }
-            }
-            // The second file reads cleanly; the others hold lines that are refused.
-            assert_eq!(
-                expected.iter().any(|item| item.starts_with("error")),
-                file != 1,
-                "file {file}"
-            );
-            if file == 0 {
-                assert!(
-                    expected.contains(&"row MT\trs9\t0\t13\tC\tA".to_string()),
-                    "the header among the data reorders the columns after it"
-                );
-            }
-
-            let line_starts: Vec<usize> = std::iter::once(0)
-                .chain(memchr::memchr_iter(b'\n', text).map(|newline| newline + 1))
-                .filter(|&start| start < text.len())
-                .collect();
-            for (i, &first) in line_starts.iter().enumerate() {
-                for &second in &line_starts[i..] {
-                    let pieces = [&text[..first], &text[first..second], &text[second..]];
-                    let rendered = render_virtual_bim_pieces(
-                        &pieces,
-                        |out: &mut Vec<String>, line| match line {
-                            Ok(lines) => {
-                                let mut index = 0;
-                                while let Some(row) = lines.row(index) {
-                                    out.push(format!("row {}", String::from_utf8_lossy(row)));
-                                    index += 1;
-                                }
-                            }
-                            Err(error) => out.push(format!("error {error}")),
-                        },
-                    );
-                    assert_eq!(
-                        rendered.concat(),
-                        expected,
-                        "file {file} split at bytes {first} and {second}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// The loci a variant plan reads with its rows are the rows the streaming virtual
-    /// `.bim` renders, and the plan is the plan read without them, on any piece size,
-    /// mapped or streamed, and with or without a header: across multiallelic sites,
-    /// sites without an ALT, labels the `.bim` normalizes, blank lines and line
-    /// endings, a non-ASCII label, a vertical tab, a chromosome entered again, and a
-    /// header among the data.
-    #[test]
-    fn plan_rows_are_the_virtual_bim_rows() {
-        let with_header = concat!(
-            "##fileformat=PVARv1.0\n",
-            "#CHROM\tPOS\tID\tREF\tALT\n",
-            "chr1\t100\trs1\tA\tG\n",
-            "chr1  200 . A C,T\r\n",
-            "\n",
-            "1\t300\trs3\tA\t.\n",
-            "Chr1\t400\trs4\tA\tG,.,T\n",
-            "chrM\t10\trs5\tA\tG\n",
-            "\u{1f9ec}1\t20\trs8\tA\tG\n",
-            "chrM\u{0b}30\trs9\tA\t\u{0b}T\n",
-            "X\t155800000\trs6\tA\tG\n",
-            "PAR2\t155900000\trs7\tC\tA",
-        );
-        let headerless = concat!(
-            "chr1 rs1 0 100 A G\n",
-            "chr1 . 0 200 C A\n",
-            "chrX rs3 0 3000000 A G\n",
-            "Y rs4 0 4000000 . A\n",
-            "Y rs5 0 5000000 A T\n",
-        );
-        let late_header = format!("{headerless}#CHROM\tPOS\tID\tREF\tALT\nY\t6000000\trs9\tA\tG,C\n");
-        fn flat(rows: Vec<PvarRowRun>) -> Vec<(String, u64)> {
-            rows.into_iter()
-                .flat_map(|run| {
-                    run.positions
-                        .into_iter()
-                        .map(move |position| (run.chrom.clone(), position))
-                })
-                .collect()
-        }
-        fn parts(plan: &VariantPlan) -> (usize, usize, Vec<(u32, u16)>, Vec<u16>) {
-            let plan = plan.clone();
-            (
-                plan.in_variants,
-                plan.out_variants,
-                plan.out_to_in,
-                plan.alts_per_in,
-            )
-        }
-        let dir = tempfile::tempdir().unwrap();
-        for (name, text) in [
-            ("header.pvar", with_header),
-            ("headerless.pvar", headerless),
-            ("late_header.pvar", late_header.as_str()),
-        ] {
-            let path = dir.path().join(name);
-            std::fs::write(&path, text).unwrap();
-            let mut bim = open_virtual_bim(&path).unwrap();
-            let mut expected: Vec<(String, u64)> = Vec::new();
-            while let Some(line) = bim.next_line().unwrap() {
-                let fields: Vec<&str> = str::from_utf8(line).unwrap().split('\t').collect();
-                expected.push((fields[0].to_string(), fields[3].parse().unwrap()));
-            }
-            assert!(expected.len() >= 5, "{name}: {expected:?}");
-            for piece_bytes in [1, 7, 64, 1 << 20] {
-                let (plan, none) =
-                    VariantPlan::read_local_pvar(&path, piece_bytes, PlanBuilder::default()).unwrap();
-                assert!(none.is_empty(), "{name}: rows read unasked");
-                let (mapped, rows) =
-                    VariantPlan::read_local_pvar(&path, piece_bytes, PlanBuilder::reading_rows())
-                        .unwrap();
-                assert_eq!(parts(&mapped), parts(&plan), "{name}: mapped, {piece_bytes}");
-                assert_eq!(flat(rows), expected, "{name}: mapped, {piece_bytes}");
-                let (streamed, rows) = VariantPlan::read_pvar_in_pieces(
-                    &mut *open_text_source(&path).unwrap(),
-                    piece_bytes,
-                    PlanBuilder::reading_rows(),
-                )
-                .unwrap();
-                assert_eq!(parts(&streamed), parts(&plan), "{name}: streamed, {piece_bytes}");
-                assert_eq!(flat(rows), expected, "{name}: streamed, {piece_bytes}");
-            }
-        }
-    }
-
     /// Without a header line the ALT stands before the REF, as in a `.bim`, so a file and its copy
     /// with a header that names those columns give the same rows.
     #[test]
@@ -4478,7 +4261,7 @@ mod tests {
         let path = dir.path().join("cohort.pvar");
         let rows = |text: &str| {
             std::fs::write(&path, text).unwrap();
-            let mut bim = open_virtual_bim(&path).unwrap();
+            let mut bim = StreamingVirtualBim::new(open_text_source(&path).unwrap(), None);
             let mut rows = Vec::new();
             while let Some(row) = bim.next_line().unwrap() {
                 rows.push(str::from_utf8(row).unwrap().to_string());
@@ -4520,7 +4303,7 @@ mod tests {
         fn opened(path: &Path) -> Result<Parts, String> {
             let factory_path = path.to_path_buf();
             let pvar: PvarFactory = Arc::new(move || open_text_source(&factory_path));
-            words(plan_for(&pvar, Some(path), PlanBuilder::default()).map(|(plan, _)| plan))
+            words(plan_for(&pvar, Some(path)))
         }
 
         let cases = [
@@ -4625,22 +4408,15 @@ mod tests {
             }
             for piece_bytes in [1, 7, 64, 1 << 20] {
                 assert_eq!(
-                    words(
-                        VariantPlan::read_local_pvar(&path, piece_bytes, PlanBuilder::default())
-                            .map(|(plan, _)| plan)
-                    ),
+                    words(VariantPlan::read_local_pvar(&path, piece_bytes)),
                     expected,
                     "{name}: mapped file in {piece_bytes}-byte pieces"
                 );
                 assert_eq!(
-                    words(
-                        VariantPlan::read_pvar_in_pieces(
-                            &mut *open_text_source(&path).unwrap(),
-                            piece_bytes,
-                            PlanBuilder::default()
-                        )
-                        .map(|(plan, _)| plan)
-                    ),
+                    words(VariantPlan::read_pvar_in_pieces(
+                        &mut *open_text_source(&path).unwrap(),
+                        piece_bytes
+                    )),
                     expected,
                     "{name}: streamed lines in {piece_bytes}-byte pieces"
                 );
@@ -4877,9 +4653,7 @@ mod tests {
             "1\t100\tv2\tC\tT",
         ]);
 
-        let read =
-            VariantPlan::read_pvar_in_pieces(&mut pvar, PLAN_SCAN_CHUNK_BYTES, PlanBuilder::default());
-        let err = match read {
+        let err = match VariantPlan::read_pvar_in_pieces(&mut pvar, PLAN_SCAN_CHUNK_BYTES) {
             Ok(_) => panic!("expected unsorted .pvar to fail"),
             Err(err) => err,
         };
@@ -4905,10 +4679,9 @@ mod tests {
             "22\t10600000\tv2\tA\tG,*",
             "22\t10700000\tbnd1\tG\tG]22:10800000]",
         ];
-        let (plan, _) = VariantPlan::read_pvar_in_pieces(
+        let plan = VariantPlan::read_pvar_in_pieces(
             &mut LineSource::new(lines.clone()),
             PLAN_SCAN_CHUNK_BYTES,
-            PlanBuilder::default(),
         )
         .expect("symbolic ALTs are allele codes");
         assert_eq!(plan.in_variants, 3);

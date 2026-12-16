@@ -20,10 +20,10 @@ use gnomon::calibrate::model::{
 };
 use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
 use gnomon::calibrate::table::{has_survival_columns, load_prediction_table, load_training_table};
-use gnomon::map::LdWindow;
+use gnomon::map::{LdWindow, ProjectRequest};
 use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
-use gnomon::score::genotype_convert::{InputFormat, detect_input_format, ensure_plink_format};
+use gnomon::score::genotype_convert::{ConvertOptions, InputFormat, detect_input_format, ensure_plink_format};
 use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
 use gnomon::terms::{Sex, infer_sex_to_tsv, infer_sex_to_tsv_at};
 use std::error::Error;
@@ -103,28 +103,34 @@ struct GenotypeArgs {
 
 impl GenotypeArgs {
     /// Replaces a consumer text file by the fileset that `gnomon score` makes of it and keeps,
-    /// and says whether it did. The results keep the names they have for any other input.
+    /// and says whether it did. The results keep the names they have for any other input, which
+    /// makes no use of a reference genome.
     fn convert_consumer_file(
         &mut self,
         panel: Option<&Path>,
         inferred_sex: Option<Sex>,
     ) -> Result<bool, Box<dyn Error>> {
-        if !self.genotypes.is_file()
-            || detect_input_format(&self.genotypes) != Some(InputFormat::Dtc)
-        {
+        let reference = self.reference.take();
+        if detect_input_format(&self.genotypes) != Some(InputFormat::Dtc) {
+            if reference.is_some() {
+                let genotypes = self.genotypes.display();
+                return Err(format!("--reference is for a consumer (DTC) text file, which '{genotypes}' is not: leave it out.").into());
+            }
+            return Ok(false);
+        }
+        if !self.genotypes.is_file() {
             return Ok(false);
         }
         let cache_root = self.out.as_deref().map(score_main::cache_dir_beside);
-        let fileset = ensure_plink_format(
-            &self.genotypes,
-            self.reference.as_deref(),
-            self.build,
+        let options = ConvertOptions {
+            reference: reference.as_deref(),
+            build: self.build,
             panel,
-            inferred_sex,
-            false,
-            cache_root.as_deref(),
-        )
-        .map_err(|err| err as Box<dyn Error>)?;
+            sex: inferred_sex,
+            cache_root: cache_root.as_deref(),
+            ..ConvertOptions::default()
+        };
+        let fileset = ensure_plink_format(&self.genotypes, &options).map_err(|err| err as Box<dyn Error>)?;
         let file = std::mem::replace(&mut self.genotypes, fileset);
         self.out.get_or_insert(file.with_extension(""));
         // Without a stated build the positions were lifted to GRCh38.
@@ -141,6 +147,11 @@ struct ProjectArgs {
     /// Built-in model, downloaded once, or the path of a .json model [default: <GENOTYPES>.hwe.json]
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
+
+    /// Count everyone as homozygous for the reference allele at the model's variants that the
+    /// genotypes do not list, as for a VCF of variant sites only
+    #[arg(long)]
+    absent_is_reference: bool,
 
     /// Also write a JSON list of the files created
     #[arg(long, value_name = "FILE")]
@@ -188,6 +199,11 @@ struct AllArgs {
     /// [default: <GENOTYPES>.hwe.json]
     #[arg(long, value_name = "MODEL")]
     model: Option<String>,
+
+    /// Count everyone as homozygous for the reference allele at the projection model's variants that the
+    /// genotypes do not list, as for a VCF of variant sites only
+    #[arg(long)]
+    absent_is_reference: bool,
 
     /// Also write a JSON list of the projection files created
     #[arg(long, value_name = "FILE")]
@@ -440,7 +456,7 @@ fn run(command: Command) -> CliResult {
         Command::Train(args) => run_train(args),
         Command::Infer(args) => run_infer(args),
         Command::ModelKeys(args) => {
-            println!("{}", map_cli::model_variant_keys_json(&args.model)?);
+            println!("{}", gnomon::map::project_command::model_variant_keys_json(&args.model)?);
             Ok(())
         }
         Command::Correctability(args) => {
@@ -459,13 +475,14 @@ fn run_score(args: ScoreArgs) -> CliResult {
 
 fn run_project(mut args: ProjectArgs) -> CliResult {
     args.convert_consumer_file(None, None)?;
-    let scores = map_cli::run(map_cli::MapCommand::Project {
+    let scores = map_cli::run(map_cli::MapCommand::Project(ProjectRequest {
         genotype_path: args.input.genotypes,
         genome_build: args.input.build,
-        output_prefix: args.input.out,
         model: args.model,
+        scores_path: args.input.out.map(|prefix| prefixed_path(&prefix, "projection_scores.bin")),
         output_manifest: args.output_manifest,
-    })?;
+        absent_is_reference: args.absent_is_reference,
+    }))?;
     println!("{}", scores.display());
     Ok(())
 }

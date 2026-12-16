@@ -116,18 +116,6 @@ impl EvidenceCounts {
             *count += het;
         }
     }
-
-    pub(super) fn add_counts(&mut self, other: &Self) {
-        self.add(LocusClass::Autosome, other.auto_valid, other.auto_het);
-        self.add(LocusClass::XPar, other.x_par_valid, other.x_par_het);
-        self.add(
-            LocusClass::XNonPar,
-            other.x_non_par_valid,
-            other.x_non_par_het,
-        );
-        self.add(LocusClass::YPar, other.y_par_valid, 0);
-        self.add(LocusClass::YNonPar, other.y_non_par_valid, 0);
-    }
 }
 
 /// The loci every sample was genotyped at.
