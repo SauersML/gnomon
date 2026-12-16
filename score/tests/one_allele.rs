@@ -214,6 +214,22 @@ fn people_score_alike_where_some_sites_hold_one_allele() {
     assert_every_format_scores(&rows, 0, weights, &want);
 }
 
+/// Two records of one variant, where the first names one allele: a call beside a missing one counts,
+/// calls that agree count once, and calls that disagree leave the person missing.
+#[test]
+fn records_repeating_a_variant_score_alike_whether_or_not_each_names_both_alleles() {
+    let rows = [
+        row(1010, "A", &["G"], &[Some(0)]),
+        row(1010, "A", &["G"], &[Some(1)]),
+        row(1040, "C", &["T"], &[None]),
+        row(1040, "C", &["T"], &[Some(1)]),
+        row(1070, "G", &["A"], &[Some(0)]),
+        row(1070, "G", &["A"], &[Some(0)]),
+    ];
+    let weights = "1:1010\tG\tA\t1\n1:1040\tT\tC\t10\n1:1070\tG\tA\t100\n";
+    assert_every_format_scores(&rows, 0, weights, &expected(3, &[("210.0", 1)]));
+}
+
 /// A man's X, called as one allele or as two copies of it.
 #[test]
 fn a_mans_x_scores_alike_whether_or_not_the_allele_he_lacks_is_named() {
