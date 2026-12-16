@@ -22,6 +22,7 @@ use noodles_bcf::io::Reader as BcfReader;
 use noodles_vcf::io::Reader as VcfReader;
 use rayon::prelude::*;
 use std::error::Error;
+use std::fmt;
 use std::io::{self, Cursor, Read};
 use std::ops::Range;
 use std::path::Path;
@@ -54,6 +55,29 @@ struct Buffers {
 fn buffer_bytes(held: usize, capacity: usize, needed: usize) -> usize {
     held.max(needed).saturating_add(if needed > capacity { held } else { 0 })
 }
+
+/// A run that its memory budget cannot hold.
+#[derive(Debug)]
+struct Refusal {
+    what: String,
+    /// The least budget that holds it.
+    least: usize,
+    budget: usize,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} requires at least {}, exceeding the {} memory budget. Reduce the kept cohort or score panel.",
+            self.what,
+            format_bytes(self.least),
+            format_bytes(self.budget),
+        )
+    }
+}
+
+impl Error for Refusal {}
 
 /// What a native run holds against its memory budget, and so how large a batch it may take.
 ///
@@ -169,9 +193,8 @@ impl MemoryCharge {
             .saturating_add(self.least_need);
         let required = self.fixed(0).saturating_add(batch);
         if required > self.budget.max_ram_bytes() {
-            return Err(format!(
-                "Scoring requires at least {} for {} people and {} scores ({} for their sums, {} for the stacks of {} threads, {} for a batch of one record, {} this process already holds), exceeding the {} memory budget. Reduce the kept cohort or score panel.",
-                format_bytes(required),
+            let what = format!(
+                "Scoring {} people and {} scores ({} for their sums, {} for the stacks of {} threads, {} for a batch of one record, {} this process already holds)",
                 self.people,
                 self.scores,
                 format_bytes(self.sums),
@@ -179,9 +202,8 @@ impl MemoryCharge {
                 self.threads,
                 format_bytes(batch),
                 format_bytes(self.budget.resident_bytes()),
-                format_bytes(self.budget.max_ram_bytes()),
-            )
-            .into());
+            );
+            return Err(self.refusal(what, required));
         }
         Ok(())
     }
@@ -218,34 +240,20 @@ impl MemoryCharge {
         if carried {
             return Ok(0);
         }
-        Err(format!(
-            "A record longer than {leftover} bytes needs {} with its decoded dosages, exceeding the {} memory budget. Reduce the kept cohort or score panel.",
-            format_bytes(one),
-            format_bytes(self.budget.max_ram_bytes()),
-        )
-        .into())
+        Err(self.refusal(format!("A record longer than {leftover} bytes, with its decoded dosages,"), one))
     }
 
-    /// What a batch's decoded records may allocate, from `buffers` once it is read, with `held`
-    /// held between batches, beyond its parts' buffers.
-    fn decode_allowance(&self, buffers: Buffers, held: usize) -> usize {
-        self.budget
-            .max_ram_bytes()
-            .saturating_sub(self.fixed(held))
-            .saturating_sub(buffers.text)
-            .saturating_sub(buffers.compressed)
-            .saturating_sub(self.parts.saturating_mul(super::part_need()))
+    /// What the run holds beside the decoded records of a batch, once it is read into `buffers`,
+    /// with `held` held between batches.
+    fn beside(&self, buffers: Buffers, held: usize) -> usize {
+        self.fixed(held)
+            .saturating_add(buffers.text)
+            .saturating_add(buffers.compressed)
+            .saturating_add(self.parts.saturating_mul(super::part_need()))
     }
 
-    /// The refusal of a record needing `need` bytes at `locus`, beyond the `allowance` its batch
-    /// may allocate.
-    fn record_refusal(&self, need: usize, locus: &str, allowance: usize) -> String {
-        format!(
-            "Scoring {locus} requires {} for its decoded dosages, exceeding the {} the {} memory budget leaves beside the sums, the text and what this process already holds. Reduce the kept cohort or score panel.",
-            format_bytes(need),
-            format_bytes(allowance),
-            format_bytes(self.budget.max_ram_bytes()),
-        )
+    fn refusal(&self, what: String, least: usize) -> BoxError {
+        Box::new(Refusal { what, least, budget: self.budget.max_ram_bytes() })
     }
 }
 
@@ -498,7 +506,9 @@ fn next_batch(
             }
         }
     }
-    let allowance = charge.decode_allowance(stream.buffers(bytes), held);
+    // What the batch's records may allocate.
+    let beside = charge.beside(stream.buffers(bytes), held);
+    let allowance = charge.budget.max_ram_bytes().saturating_sub(beside);
     let filled = bytes.filled();
     // A read that failed leaves its last record unread, as noodles leaves it.
     let (complete, stops) = complete_records(layout, filled, *at_end);
@@ -536,7 +546,8 @@ fn next_batch(
         if let Some((_, need, locus)) = alone.cut {
             // Read again once less is held, the batch decodes this text before it reads more.
             *read = false;
-            return Err(charge.record_refusal(need, &locus, allowance).into());
+            let what = format!("Scoring {locus}, with {} for its decoded dosages,", format_bytes(need));
+            return Err(charge.refusal(what, beside.saturating_add(need)));
         }
         kept.push(alone.records);
         used = used
@@ -1138,7 +1149,7 @@ fn read_text(reader: &mut dyn Read, out: &mut Bytes, len: usize) -> io::Result<b
 mod tests {
     use super::super::tests::cohort_files;
     use super::super::*;
-    use super::{BoxError, Bytes, InflatedStream, Layout, for_each_line, format_bytes, score_source};
+    use super::{BoxError, Bytes, InflatedStream, Layout, Refusal, for_each_line, score_source};
     use flate2::Crc;
     use std::io::Write as _;
 
@@ -1210,6 +1221,7 @@ mod tests {
         assert_eq!(charge(one - 1).blocks(leftover, EMPTY, 500, 64, true).expect("carried"), 0);
         let refused = charge(one - 1).blocks(leftover, EMPTY, 500, 64, false).expect_err("not one block fits");
         assert!(refused.to_string().starts_with("A record longer than 300 bytes"), "{refused}");
+        assert_eq!(least_of(&refused), one);
         // A buffer that must move to a larger one holds the one it moves from as well.
         let grown = super::Buffers {
             text: 70_000,
@@ -1222,13 +1234,13 @@ mod tests {
         );
         // What one block needs is the same from buffers that larger batches grew.
         let refused = charge(one - 1).blocks(leftover, grown, 500, 64, false).expect_err("not one block fits");
-        assert!(refused.to_string().contains(&format!("needs {}", format_bytes(one))), "{refused}");
+        assert_eq!(least_of(&refused), one);
         assert_eq!(charge(one).blocks(leftover, grown, 500, 64, false).expect("one block"), 1);
 
         let floor = fixed(0) + shortest + 65_536 + compressed(1) + part_need() + least;
         assert!(charge(floor).check_floor(EMPTY).is_ok());
         let refused = charge(floor - 1).check_floor(EMPTY).expect_err("one byte below the floor");
-        assert!(refused.to_string().starts_with("Scoring requires at least"), "{refused}");
+        assert_eq!(least_of(&refused), floor);
 
         let read = super::Buffers {
             text: 200_000,
@@ -1237,10 +1249,7 @@ mod tests {
             compressed_capacity: 4 << 20,
             decoder: 0,
         };
-        assert_eq!(
-            charge(10 << 30).decode_allowance(read, 500),
-            (10 << 30) - fixed(500) - 200_000 - (3 << 20) - parts * part_need()
-        );
+        assert_eq!(charge(0).beside(read, 500), fixed(500) + 200_000 + (3 << 20) + parts * part_need());
     }
 
     /// A batch refused beside another leaves the reading as a batch read with less held continues
@@ -1336,10 +1345,8 @@ mod tests {
         let refused = super::next_batch(&mut reading, &plan, held)
             .err()
             .expect("refused beside");
-        assert!(
-            refused.to_string().starts_with("Scoring 1:100 requires"),
-            "{refused}"
-        );
+        assert!(refused.to_string().starts_with("Scoring 1:100, with"), "{refused}");
+        assert_eq!(least_of(&refused), budget + 1);
         assert_eq!(
             reading.bytes.filled().len(),
             65_536,
@@ -1431,14 +1438,9 @@ mod tests {
     #[global_allocator]
     static ALLOCATOR: CountingAllocator = CountingAllocator;
 
-    /// The sizes `message` states as [`format_bytes`] writes them, in bytes.
-    fn sizes_in(message: &str) -> Vec<f64> {
-        let words: Vec<&str> = message.split_whitespace().collect();
-        let size = |pair: &[&str]| {
-            let unit = ["B", "KiB", "MiB", "GiB"].iter().position(|unit| *unit == pair[1])?;
-            Some(pair[0].trim_start_matches('(').parse::<f64>().ok()? * 1024f64.powi(unit as i32))
-        };
-        words.windows(2).filter_map(size).collect()
+    /// The least budget the refusal `err` names.
+    fn least_of(err: &BoxError) -> usize {
+        err.downcast_ref::<Refusal>().unwrap_or_else(|| panic!("not a refusal: {err}")).least
     }
 
     /// Scores `path` with the rules of the scores `names` within a budget of `budget` bytes, read
@@ -1472,12 +1474,10 @@ mod tests {
     /// records at a position where a rule names no single other allele, split multiallelic records,
     /// some repeated, whose sites build columns for a REF-effect row and a repeated ALT, the same
     /// reporting the rows it does not score (--unmatched-report), and 500 scores at every
-    /// position; each as plain VCF, BGZF VCF and BCF. For each, the least budget that runs
-    /// it is found: one byte less refuses by name and states that budget as the need, to the two
-    /// decimals of a MiB it is written with (#2409), and at it and above it the run scores what an
-    /// unbounded run scores, adding no more to the heap than its budget. A budget too small for
-    /// the sums refuses before allocating anything, and a record no budget below its own need
-    /// decodes is refused by its position.
+    /// position; each as plain VCF, BGZF VCF and BCF. A budget too small for the sums refuses before
+    /// allocating anything. Every refusal names a larger budget, up to the least one that runs: one
+    /// byte below it, the refusal names it (#2409), and at it and above it the run scores what an
+    /// unbounded run scores, adding no more to the heap than its budget.
     #[test]
     fn the_budget_bounds_the_heap_a_native_run_allocates() {
         const CHILD: &str = "GNOMON_NATIVE_HEAP_CHILD";
@@ -1607,35 +1607,17 @@ mod tests {
                 assert_eq!(unbounded.report.as_ref().map(|report| report.lines.len()), expected_lines, "{name} {path:?}");
                 let (refused, added) = run(1 << 10);
                 let refused = refused.expect_err("a budget below the sums");
-                assert!(refused.to_string().starts_with("Scoring requires at least"), "{name} {path:?}: {refused}");
                 assert!(added < 1 << 10, "{name} {path:?}: {added} bytes allocated before refusing");
-                // The least budget that runs the cohort, between one that refuses and one that runs.
-                // The bracket is found by doubling, as a refusal costs far less than a run.
-                let (mut low, mut high) = (1usize << 10, 1usize << 11);
-                while run(high).0.is_err() {
-                    (low, high) = (high, 2 * high);
+                let mut least = least_of(&refused);
+                while let Err(err) = run(least).0 {
+                    let named = least_of(&err);
+                    assert!(named > least, "{name} {path:?} at {least}: {err}");
+                    least = named;
                 }
-                while high - low > 1 {
-                    let mid = low + (high - low) / 2;
-                    if run(mid).0.is_ok() { high = mid } else { low = mid }
-                }
-                let (below, _) = run(high - 1);
-                let below = below.expect_err("one byte below the least budget");
-                let message = below.to_string();
-                let sizes = sizes_in(&message);
-                let stated = if message.starts_with("Scoring 1:") {
-                    // The record's need, against what the budget leaves it.
-                    (high - 1) as f64 + sizes[0] - sizes[1]
-                } else {
-                    assert!(
-                        ["Scoring requires at least", "A record longer than"].iter().any(|refusal| message.starts_with(refusal)),
-                        "{name} {path:?}: {message}"
-                    );
-                    sizes[0]
-                };
-                assert!((stated - high as f64).abs() <= 0.02 * f64::from(1 << 20), "{name} {path:?} runs within {high}: {message}");
+                let (below, _) = run(least - 1);
+                assert_eq!(least_of(&below.expect_err("one byte below the least budget")), least, "{name} {path:?}");
                 let mut report = Vec::new();
-                for budget in [high, high + high / 2, 3 * high] {
+                for budget in [least, least + least / 2, 3 * least] {
                     let (bounded, added) = run(budget);
                     let bounded = bounded.unwrap_or_else(|err| panic!("{name} {path:?} at {budget}: {err}"));
                     // The budget charges the workers' stacks too, which are not on the heap.
@@ -1649,7 +1631,7 @@ mod tests {
                     report.push(format!("{added} of {heap}"));
                 }
                 eprintln!(
-                    "{name} {path:?}: runs within {high} bytes; unbounded adds {unbounded_added}; heap added {}",
+                    "{name} {path:?}: runs within {least} bytes; unbounded adds {unbounded_added}; heap added {}",
                     report.join(", ")
                 );
             }
