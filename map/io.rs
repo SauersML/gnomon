@@ -1672,17 +1672,6 @@ impl PlinkDataset {
         Ok(())
     }
 
-    pub fn into_block_source(self) -> PlinkVariantBlockSource {
-        PlinkVariantBlockSource::new(
-            self.bed,
-            self.bytes_per_variant,
-            self.samples.len(),
-            self.n_variants,
-            None,
-            None,
-        )
-    }
-
     pub fn block_source(&self) -> PlinkVariantBlockSource {
         self.block_source_with_selection(None, None)
     }
