@@ -91,7 +91,9 @@ scores the others, and the `.sscore` header then has a line for each such score,
 
 Of `d` copies of the effect allele, a dominant row (`is_dominant`) counts `min(d, 1)` and a
 recessive one (`is_recessive`) `max(d - 1, 0)`, dosages too, as `plink2 --score` does with
-`dominant` and `recessive`.
+`dominant` and `recessive`. A man's one allele on X is two copies, so a recessive row counts
+it. Y and MT have one copy to count: a dominant row counts it, and a recessive one never
+does.
 
 A PGS Catalog file says which genome build its positions are on. The run stops when the
 genotypes are on another one. `--build` says so, or else the conversion of a consumer file
