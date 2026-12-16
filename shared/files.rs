@@ -3597,29 +3597,30 @@ mod tests {
     const PUBLIC_BUCKET: &str = "genomics-public-data";
     const PUBLIC_REFERENCE_OBJECT: &str = "references/hg38/v0/Homo_sapiens_assembly38.fasta";
 
-    fn serve_http_responses(responses: Vec<String>) -> (String, thread::JoinHandle<Vec<String>>) {
+    fn serve_http_responses(responses: Vec<String>) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTP fixture");
         let url = format!(
             "http://{}/cohort.bed",
             listener.local_addr().expect("address")
         );
         let worker = thread::spawn(move || {
-            let mut requests = Vec::new();
             for response in responses {
                 let (mut socket, _) = listener.accept().expect("accept request");
                 socket
                     .set_read_timeout(Some(Duration::from_secs(2)))
                     .expect("timeout");
-                let mut request = String::new();
-                let mut lines = BufReader::new(&mut socket);
-                while !request.ends_with("\r\n\r\n") {
-                    assert!(lines.read_line(&mut request).expect("read request") > 0);
+                let mut request = BufReader::new(&mut socket);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(request.read_line(&mut line).expect("read request") > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
                 }
-                requests.push(request);
                 // Rejection of oversized bodies may close the client early.
                 let _ = socket.write_all(response.as_bytes());
             }
-            requests
         });
         (url, worker)
     }
@@ -4097,13 +4098,10 @@ mod tests {
             let mut bytes = [0u8; 4];
             source.read_at(0, &mut bytes).expect("the first range");
             let read = source.read_at(4, &mut bytes);
-            let requests = server.join().expect("HTTP server");
+            server.join().expect("HTTP server");
             match read {
                 Ok(()) => assert!(!replaced && &bytes == b"EFGH", "{first} then {second}"),
-                Err(error) => assert!(
-                    replaced && error.to_string().contains("uploaded again"),
-                    "{first} then {second}: {error}, asked {requests:#?}"
-                ),
+                Err(error) => assert!(replaced && error.to_string().contains("uploaded again"), "{error}"),
             }
         }
     }
