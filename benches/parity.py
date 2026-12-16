@@ -17,7 +17,7 @@ With --old, the report also has that version's time and memory, and names the re
 change fails only where nothing independent checks the case.
 
 When you change the command line or an output file, change COMMANDS or OUTPUTS in the same commit, and
-put the old form in OLD_COMMANDS or OLD_OUTPUTS. An input that must be refused is a case with
+put the old form in OLD_WORDS or OLD_OUTPUTS. An input that must be refused is a case with
 refuses=True. Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux when it is not
 on PATH.
 """
@@ -56,7 +56,7 @@ COMMANDS = {
     "train": "train {table} --num-pcs {pcs}",
     "infer": "infer {table} --model model.json",
 }
-OLD_COMMANDS = {}  # those that the --old version spells differently
+OLD_WORDS = {}  # of a command line, that the --old version spells differently: this version's word -> the old one's
 
 # Where each command leaves its results, relative to its working directory. {stem} is the genotype
 # path without its format's extension.
@@ -400,8 +400,8 @@ def stem(geno):
 
 def argv(which, step):
     command, values, flags = step
-    form = which == "old" and OLD_COMMANDS.get(command) or COMMANDS[command]
-    return (form.format(**values) + " " + flags).split()
+    words = (COMMANDS[command].format(**values) + " " + flags).split()
+    return " ".join(OLD_WORDS.get(w, w) for w in words).split() if which == "old" else words
 
 
 def expected_outputs(which, case):
