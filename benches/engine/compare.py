@@ -111,7 +111,7 @@ def main():
                 f.writelines(f"I{p * 7 + 3}\n" for p in range(kept))
         warm(prefix + ".bed")
         reference = None
-        for turn_kind, repeats in (("first", 1), ("again", args.repeats)) + ((("cold", 1),) if args.cold else ()):
+        for turn_kind, repeats in (("first", 1), ("again", args.repeats)) + ((("cold", args.repeats),) if args.cold else ()):
             measured = {name: [] for name, _ in builds}
             began = time.monotonic()
             for turn in range(repeats):
