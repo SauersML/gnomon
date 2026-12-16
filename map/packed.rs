@@ -21,10 +21,10 @@
 //!
 //! # The same bits on every machine
 //!
-//! The kernels only add, and multiply once a missing call, so vector width and
-//! fused instructions cannot reach the answer. Leaves, tiles and slabs are
-//! fixed by the shape of the product, partial sums merge in a fixed order, and
-//! rayon decides only which thread computes which.
+//! The kernels only add, and multiply once a missing call, so vector width cannot
+//! reach the answer. Leaves, tiles and slabs are fixed by the shape of the
+//! product, partial sums merge in a fixed order, and rayon decides only which
+//! thread computes which.
 //!
 //! # Single and double precision
 //!
@@ -37,7 +37,7 @@
 use super::fit::{HardCallPacked, even_bits};
 use faer::{MatMut, MatRef};
 use rayon::prelude::*;
-use std::ops::{Add, Mul, Range};
+use std::ops::{Add, Range};
 use std::sync::{Mutex, MutexGuard};
 
 /// Rows per leaf, a multiple of the 32 calls in a word.
@@ -65,9 +65,13 @@ const CALLS_PER_WORD: usize = 32;
 const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
 
 /// Bound on the error of a single-precision product, relative to the norm of
-/// the operator, that callers may plan with. Ordinary blocks stay near 2e-7. The
-/// worst is a constant column, whose running sums grow without cancelling: it
-/// was 3e-6 off on 2,107 samples by 2,125 independent variants.
+/// the operator, that callers may plan with. Ordinary blocks stay near 2e-7.
+///
+/// A constant column is the worst, since its running sums never cancel and
+/// round alike in every leaf: 5e-6 on 2,107 samples by 2,125 independent
+/// variants, and more on more samples. The solver has none to give. A
+/// standardized variant sums to zero, so every image, and with it every block
+/// after the first, is orthogonal to the constant.
 pub(crate) const SINGLE_PRODUCT_ERROR: f64 = 1.0e-5;
 
 /// The arithmetic of the running sums; see the module documentation.
@@ -77,7 +81,7 @@ pub(crate) enum Precision {
     Double,
 }
 
-trait Real: Copy + Default + Send + Sync + Add<Output = Self> + Mul<Output = Self> {
+trait Real: Copy + Default + Send + Sync + Add<Output = Self> {
     fn from_f64(value: f64) -> Self;
     fn to_f64(self) -> f64;
 }
@@ -684,12 +688,15 @@ impl<'a> Product<'a> {
                     build_table(&rows[..members], table);
                     accumulate(sums, masks, table);
                 }
+                // Not onto `sums`: they are at their largest by now, and equal
+                // terms would all round the same way.
                 for &(sample, variant) in missing.iter() {
-                    let mean = T::from_f64(codings[variant as usize].mean);
+                    let variant = variant as usize;
+                    let mean = codings[variant].mean;
                     let values: &[T; W] = row(q, sample as usize, self.stride, first);
-                    let sum = &mut sums[variant as usize];
-                    for column in 0..W {
-                        sum[column] = sum[column] + mean * values[column];
+                    let partial = &mut partial[variant * self.stride + first..][..W];
+                    for (partial, value) in partial.iter_mut().zip(values) {
+                        *partial += mean * value.to_f64();
                     }
                 }
                 for (partial, sums) in partial.chunks_exact_mut(self.stride).zip(sums.iter()) {

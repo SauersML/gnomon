@@ -115,8 +115,9 @@
 //! `j` falls as the solve converges: late blocks only correct what early ones
 //! found. So early passes have to be accurate and late ones do not (inexact
 //! Krylov methods: Bouras & Frayssé; Simoncini & Szyld). Once the residual is
-//! small enough that a coarse pass is predicted to cost a tenth of the
-//! tolerance, the solver uses [`BlockOperator::apply_block_coarse`].
+//! small enough, and falling fast enough, that all passes still to come are
+//! predicted to cost a tenth of the tolerance between them, the solver uses
+//! [`BlockOperator::apply_block_coarse`].
 //!
 //! The prediction only chooses the pass. What counts is measured afterwards from
 //! the weights themselves: `‖E‖·Σ‖s_j‖` over the coarse blocks is added to the
@@ -534,9 +535,11 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
         // over this basis. A restart changes the recurrence, so a rate measured
         // across one describes neither basis.
         let mut boundary_history: Vec<(Option<f64>, f64)> = Vec::new();
-        // The worst relative residual over this basis, times `θ₁/θ` of the last
-        // certified pair: what a unit of coarse error would cost the next pass.
+        // What a unit of coarse error in every pass from here on would cost the
+        // worst residual: its latest value times `θ₁/θ` of the last certified
+        // pair, summed as the geometric series its last decrease foretells.
         let mut exposure = f64::INFINITY;
+        let mut last_relative = f64::INFINITY;
         // The first block a coarse pass was applied to; later ones are coarse too.
         let mut coarse_from: Option<usize> = None;
 
@@ -691,7 +694,13 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 .iter()
                 .fold(0.0f64, |worst, value| worst.max(*value));
             boundary_history.push((boundary_gap, relative[output - 1]));
-            exposure = max_relative * theta[0].abs() / scale(certified - 1);
+            let decay = max_relative / last_relative;
+            exposure = if decay < 1.0 {
+                max_relative * theta[0].abs() / scale(certified - 1) / (1.0 - decay)
+            } else {
+                f64::INFINITY
+            };
+            last_relative = max_relative;
 
             let mut coefficients = Mat::<f64>::zeros(dim, guard);
             copy_into(&mut coefficients, s.as_ref(), dim, guard);

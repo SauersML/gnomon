@@ -3571,9 +3571,10 @@ where
 const NO_VARIANTS: &str = "VariantBlockSource yielded no variants";
 const MORE_THAN_HINTED: &str = "VariantBlockSource returned more variants than reported hint";
 
-/// Reads `source` from its start and hands every decoded block to `consume` with
-/// the position of its first variant. Returns the number of variants, which is
-/// never 0. Progress is told in bytes where the source can, else in variants.
+/// Reads `source`, which the caller has just reset, to its end and hands every
+/// decoded block to `consume` with the position of its first variant. Returns the
+/// number of variants, which is never 0. Progress is told in bytes where the
+/// source can, else in variants.
 fn for_each_block<S, P>(
     source: &mut S,
     block_capacity: usize,
@@ -3585,15 +3586,13 @@ where
     S::Error: Error + Send + Sync + 'static,
     P: FitProgressObserver + Send + Sync,
 {
-    let failed = |err: S::Error| HwePcaError::Source(Box::new(err));
     let (n_samples, hint) = (source.n_samples(), source.n_variants());
     let mut storage = vec![0.0f64; n_samples * block_capacity];
     let mut processed = 0usize;
-    source.reset().map_err(failed)?;
     loop {
         let filled = source
             .next_block_into(block_capacity, &mut storage)
-            .map_err(failed)?;
+            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
         if filled == 0 {
             break;
         }
@@ -3718,6 +3717,9 @@ where
     let n_samples = source.n_samples();
     let mut statistics = VariantStatistics::default();
     let mut covariance = Mat::<f64>::zeros(n_samples, n_samples);
+    source
+        .reset()
+        .map_err(|err| HwePcaError::Source(Box::new(err)))?;
     progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
     let stats_progress =
         StageProgressHandle::new(Arc::clone(progress), FitProgressStage::AlleleStatistics);
