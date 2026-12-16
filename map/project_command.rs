@@ -1479,7 +1479,7 @@ mod tests {
         let model = ProjectionModel::load(&fixture.model).unwrap();
         let dataset = GenotypeDataset::open_to_project(&path, None).unwrap();
         let place = |round: usize| {
-            let mut genotypes = Genotypes::open(&dataset, &model, None).unwrap();
+            let mut genotypes = Genotypes::open(&dataset, &model, None, false).unwrap();
             genotypes.round = round;
             let mut projector = Projector::new(&model, 0..2);
             let mut census = Census::new(&dataset);
@@ -1504,7 +1504,7 @@ mod tests {
         let path = fixture.bed("many.bed", &calls, &fixture.keys);
         let model = ProjectionModel::load(&fixture.model).unwrap();
         let dataset = GenotypeDataset::open_to_project(&path, None).unwrap();
-        let mut genotypes = Genotypes::open(&dataset, &model, None).unwrap();
+        let mut genotypes = Genotypes::open(&dataset, &model, None, false).unwrap();
         let mut place = |people: Range<usize>| {
             let mut projector = Projector::new(&model, people);
             genotypes.feed(&mut projector, None).unwrap();

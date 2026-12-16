@@ -15,7 +15,7 @@ use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// One cohort in one or more PLINK 2 filesets.
@@ -350,7 +350,6 @@ impl CallSource for PgenCalls {
 mod tests {
     use super::*;
     use crate::reader::tests::serve;
-    use std::path::Path;
 
     /// Six people at five records, as plink2 stores them: codes, dosages for some, codes written
     /// against the record before, two ALTs with phase, and a rare variant.
