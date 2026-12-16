@@ -346,8 +346,11 @@ fn download(
 }
 
 /// The innermost reason of an error, such as a refused connection.
-fn root_cause(error: &dyn Error) -> String {
-    std::iter::successors(Some(error), |error| error.source()).last().unwrap_or(error).to_string()
+fn root_cause(mut error: &dyn Error) -> String {
+    while let Some(source) = error.source() {
+        error = source;
+    }
+    error.to_string()
 }
 
 /// One attempt, and whether its failure may pass: one of the connection or of the server, but not
