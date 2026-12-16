@@ -75,6 +75,11 @@ pub(crate) fn trimmed<'a>(reference: &'a str, alternate: &'a str) -> (&'a str, &
 /// The text of an allele that nobody carries and a row leaves unnamed.
 pub(crate) const UNSEEN: &str = ".";
 
+/// The FORMAT fields of which a 0 says that the file has no data for a person's call. Where a record
+/// names no ALT, a stretch without reads can be written as 0/0 with 0 in these, and such a call is
+/// missing. RGQ stands in for GQ where nobody has a variant.
+pub(crate) const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
+
 /// The alleles a row holding `known` alone stands for beside it: each allele that `rows`, the
 /// (effect, other) alleles of the score rows at its position, put there, once, or [`UNSEEN`] when
 /// they put none.
@@ -97,7 +102,7 @@ pub(crate) fn unseen_alleles<'r>(
 /// it names no single other allele, a candidate beside its effect allele. `None` when neither is
 /// `known`, and when the other goes on from it: two copies of C at a position say nothing about an
 /// insertion C>CA there.
-fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allele: &'r str) -> Option<&'r str> {
+pub(crate) fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allele: &'r str) -> Option<&'r str> {
     let differs = |allele: &&str| !allele.starts_with(known);
     if names_no_single_other_allele(other_allele) {
         let mut candidates = other_allele.split('/').filter(|&allele| allele != UNSEEN);
