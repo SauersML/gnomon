@@ -23,7 +23,14 @@ impl Scored {
     ) -> io::Result<()> {
         crate::output::write_atomically(path, |writer| {
             self.write_header(writer, regions, components)?;
-            write_rows(writer, &self.people, self.columns.len(), |text, person, column| {
+            writer.flush()?;
+            let file = writer.get_mut();
+            let write = |text: &[u8]| {
+                file.write_all(text)?;
+                crate::output::begin_writeback(file);
+                Ok(())
+            };
+            write_rows(write, &self.people, self.columns.len(), |text, person, column| {
                 let missing = self.missing[person * self.columns.len() + column];
                 let mut buffer = ryu::Buffer::new();
                 text.push(b'\t');
@@ -77,10 +84,11 @@ impl Scored {
     }
 }
 
-/// Writes a row for each of `people`: the IID, and what `cell` adds to the text for the person's place
-/// and each column. Threads format blocks of rows, which are written in order.
+/// Gives `write` a row for each of `people`: the IID, and what `cell` adds to the text for the person's
+/// place and each column. Threads format blocks of rows, which are written in order, and their next
+/// blocks meanwhile.
 fn write_rows(
-    writer: &mut impl Write,
+    mut write: impl FnMut(&[u8]) -> io::Result<()> + Send,
     people: &[String],
     columns: usize,
     cell: impl Fn(&mut Vec<u8>, usize, usize) + Sync,
@@ -88,21 +96,25 @@ fn write_rows(
     // A cell is mostly two tabs, a sum of up to 24 characters and a short share.
     let row_bytes = people.first().map_or(16, String::len) + 1 + columns * 36;
     let rows = (BLOCK_BYTES / row_bytes).max(1);
-    let mut texts = vec![Vec::new(); rayon::current_num_threads()];
-    let together = rows * texts.len();
-    for (round, of_round) in people.chunks(together).enumerate() {
-        texts.par_iter_mut().zip(of_round.par_chunks(rows)).enumerate().for_each(|(block, (text, of_block))| {
+    let format = |texts: &mut [Vec<u8>], round: usize| {
+        let first = round * rows * texts.len();
+        texts.par_iter_mut().enumerate().for_each(|(block, text)| {
             text.clear();
-            let first = round * together + block * rows;
-            for (person, iid) in (first..).zip(of_block) {
+            for (person, iid) in people.iter().enumerate().skip(first + block * rows).take(rows) {
                 text.extend_from_slice(iid.as_bytes());
                 (0..columns).for_each(|column| cell(text, person, column));
                 text.push(b'\n');
             }
         });
-        for text in &texts[..of_round.len().div_ceil(rows)] {
-            writer.write_all(text)?;
-        }
+    };
+    let mut ready = vec![Vec::new(); rayon::current_num_threads()];
+    let mut next = ready.clone();
+    format(&mut ready, 0);
+    for round in 1..=people.len().div_ceil(rows * ready.len()) {
+        let (written, ()) =
+            rayon::join(|| ready.iter().try_for_each(|text| write(text)), || format(&mut next, round));
+        written?;
+        std::mem::swap(&mut ready, &mut next);
     }
     Ok(())
 }
@@ -122,8 +134,11 @@ mod tests {
             let people: Vec<String> = (0..people).map(|person| format!("P{person}")).collect();
             let digit = |person: usize, column: usize| b'0' + ((7 * person + column) % 10) as u8;
             let mut written = Vec::new();
-            write_rows(&mut written, &people, columns, |text, person, column| text.push(digit(person, column)))
-                .expect("written");
+            let write = |text: &[u8]| {
+                written.extend_from_slice(text);
+                Ok(())
+            };
+            write_rows(write, &people, columns, |text, person, column| text.push(digit(person, column))).expect("written");
             let mut expected = Vec::new();
             for (person, iid) in people.iter().enumerate() {
                 expected.extend_from_slice(iid.as_bytes());
@@ -132,6 +147,18 @@ mod tests {
             }
             assert!(written == expected, "{} people", people.len());
         }
+    }
+
+    #[test]
+    fn a_failed_write_ends_the_rows() {
+        let people: Vec<String> = (0..4 * rayon::current_num_threads()).map(|person| format!("P{person}")).collect();
+        let mut left = 3;
+        let write = |_: &[u8]| {
+            left -= 1;
+            if left == 0 { Err(io::ErrorKind::StorageFull.into()) } else { Ok(()) }
+        };
+        let error = write_rows(write, &people, BLOCK_BYTES, |text, _, _| text.push(b'0')).expect_err("a full disk");
+        assert_eq!((error.kind(), left), (io::ErrorKind::StorageFull, 0));
     }
 
     /// The genotypes hold no variant of T, so nothing is known of it.
