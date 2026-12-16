@@ -75,7 +75,7 @@ OLD_OUTPUTS = {}
 TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
              "predictions": 1e-4}
 PERCENT_TOLERANCE = 2e-7  # of a percentage, which is worked out and printed in single precision
-ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file, in another format or with another number of threads
+ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file or in another format
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
 MODEL_TOLERANCE = 0.5  # typical error of a prediction, as a share of how much the true risks vary
@@ -217,6 +217,8 @@ def cases():
         add("project/%s" % geno, "large", [fit(geno, "--keep tenth.txt"), ("project", {"geno": geno}, "")])
         add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"})
     add("fit/cohort.bed/ld", "large", [fit("cohort.bed", "--ld")])
+    for threads in (1, 4):
+        add("fit/cohort.bed/%d-threads" % threads, "large", [fit("cohort.bed")], like=[fit("cohort.bed")], threads=threads)
     for geno, flag in [("tenth.vcf.gz", "--vcf tenth.vcf.gz --update-sex sex.txt"),
                        ("tenth.bcf", "--bcf tenth.bcf --update-sex sex.txt")]:
         for table in ["one", "hundred", "sparse"]:
@@ -761,6 +763,12 @@ class Session(object):
                 how = "scores" if kind == "pcs" and case.steps[0][1] == case.like[0][1] else kind
                 gap, wrong = compare(how, theirs, as_text(os.path.join(place, path)), min(TOLERANCE[kind], ALONE_TOLERANCE))
                 worst = max(worst, gap)
+        if case.threads and wrong is None:  # the number of threads may change the time, not one byte
+            model = {path.replace("hwe_scores.bin", "hwe.json") for path in paths.values()}
+            for path in sorted(model.union(paths.values())):
+                pair = [os.path.join(folder, path) for folder in (other, place)]
+                if os.path.exists(pair[0]) and not filecmp.cmp(pair[0], pair[1], shallow=False):
+                    wrong = "%s is not the same file with %d threads" % (path, case.threads)
         return worst, wrong
 
     def run_plink2(self, case):
