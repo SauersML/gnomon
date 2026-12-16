@@ -1848,16 +1848,14 @@ mod tests {
 
             let mut fast_dosages = Doses::default();
             let fast = vcf_gt_ds_dosages(&samples, alt, kept, &ref_effect_error, &mut fast_dosages);
-            let mut visits: Vec<[Dose; 2]> = Vec::new();
+            let mut visited = Doses::default();
             let text = for_each_vcf_dosage_best(&samples, alt, kept, |_, dosage| {
-                let pair = dosage_pair(dosage, &ref_effect_error)?;
-                visits.push(pair);
-                Ok(())
+                visited.push_visited(dosage, &ref_effect_error)
             });
             match fast {
                 Ok(true) => {
                     text.unwrap_or_else(|err| panic!("{samples:?}: {err}"));
-                    assert_eq!(fast_dosages.pairs(), visits, "{samples:?} kept {kept:?}");
+                    assert_eq!(fast_dosages.pairs(), visited.pairs(), "{samples:?} kept {kept:?}");
                     decoded += 1;
                 }
                 Ok(false) => other_layouts += 1,
