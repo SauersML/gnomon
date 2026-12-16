@@ -264,7 +264,9 @@ alone.
 
 Two values stop the run, because they say that the whole file counts in another way: a
 `DS` above 1 beside a `GT` of one allele (men's dosages on X written from 0 to 2), and a
-single `GP` above 1 (VCF 4.2 and older define `GP` as phred-scaled).
+single `GP` above 1 (VCF 4.2 and older define `GP` as phred-scaled). When the header
+itself calls `GP` phred-scaled, `GP` is not read: a person counts by their `DS` or `GT`,
+and a warning says so.
 
 #### Example:
 ```

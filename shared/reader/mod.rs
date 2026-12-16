@@ -134,6 +134,11 @@ impl VariantFile {
         self.header.formats().contains_key(key)
     }
 
+    /// Whether the header calls the FORMAT field GP phred-scaled, as VCF 4.2 and older define it.
+    pub(crate) fn has_phred_gp(&self) -> bool {
+        self.header.formats().get("GP").is_some_and(|gp| gp.description().to_ascii_lowercase().contains("phred"))
+    }
+
     pub(crate) fn header(&self) -> &noodles_vcf::Header {
         &self.header
     }
