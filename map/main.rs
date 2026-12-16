@@ -1750,7 +1750,7 @@ mod tests {
         retain_selection_plan_by_logical_indices, run, run_project, samples_passing_missingness,
         scan_sample_missing_filter,
     };
-    use crate::map::fit::{DenseBlockSource, HardCallPacked, HwePcaModel};
+    use crate::map::fit::{DenseBlockSource, HardCallPacked, HwePcaModel, VariantBlockSource};
     use crate::map::io::{
         GenotypeDataset, OrderedSelectionPlan, SampleRecord, SelectionPlan, save_hwe_model,
         save_hwe_model_at,
@@ -2272,19 +2272,42 @@ mod tests {
         model.set_variant_keys(Some(dataset.variant_keys_for_plan(&SelectionPlan::All)?));
         save_hwe_model(&dataset, &model)?;
 
-        // Projecting the people of the fit gives them the coordinates of the fit.
         let outputs = run_project(&project_request(&bed_path))?;
-        let people = dataset.n_samples();
-        let scores =
-            read_projection_scores_column_major(&outputs.scores, people, model.components())?;
+        let (people, components) = (dataset.n_samples(), model.components());
+        let scores = read_projection_scores_column_major(&outputs.scores, people, components)?;
+
+        // The fit takes a missing call for the mean, so its scores are `Vᵀy`. The
+        // projection `s` solves `(I - Σ vvᵀ) s = Vᵀy`, the sum over missing calls.
+        let mut imputed = scores.clone();
+        let loadings = model.variant_loadings();
+        let mut source = dataset.block_source()?;
+        let mut block = vec![0.0; 4096 * people];
+        let mut variant = 0;
+        loop {
+            let filled = source.next_block_into(4096, &mut block)?;
+            if filled == 0 {
+                break;
+            }
+            for calls in block.chunks_exact(people).take(filled) {
+                for person in (0..people).filter(|&person| calls[person].is_nan()) {
+                    let value: f64 = (0..components)
+                        .map(|axis| loadings[(variant, axis)] * scores[axis * people + person])
+                        .sum();
+                    for axis in 0..components {
+                        imputed[axis * people + person] -= loadings[(variant, axis)] * value;
+                    }
+                }
+                variant += 1;
+            }
+        }
         let fitted = model.sample_scores();
-        for (at, &score) in scores.iter().enumerate() {
-            let expected = fitted[(at % people, at / people)];
+        for (at, &imputed) in imputed.iter().enumerate() {
+            let (person, axis) = (at % people, at / people);
+            let expected = fitted[(person, axis)];
             assert!(
-                (score - expected).abs() <= 1e-8 * fitted.col(at / people).norm_l2(),
-                "person {} PC{}: {score} projected, {expected} fitted",
-                at % people,
-                at / people + 1
+                (imputed - expected).abs() <= 1e-8 * fitted.col(axis).norm_l2(),
+                "person {person} PC{}: {imputed} from the projection, {expected} fitted",
+                axis + 1
             );
         }
         assert!(outputs.scores_metadata.exists());
@@ -2312,8 +2335,8 @@ mod tests {
             &project_path,
             &[
                 "1\t100\tv1\tA\tG\t.\tPASS\t.\tGT\t0/0\t1/1\t0/1",
+                "1\t200\tv2\tC\tT\t.\tPASS\t.\tGT\t0/1\t1/1\t0/0",
                 "1\t250\textra\tG\tT\t.\tPASS\t.\tGT\t0/1\t0/1\t0/1",
-                "1\t300\tv3\tG\tA\t.\tPASS\t.\tGT\t0/1\t1/1\t0/0",
             ],
         )?;
 
