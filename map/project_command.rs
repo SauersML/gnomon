@@ -1057,6 +1057,8 @@ mod tests {
     /// of the model the reference is. A block nobody has a call in says nothing.
     #[test]
     fn the_blocks_of_a_gvcf_are_calls_at_every_position_they_cover() {
+        use noodles_vcf::variant::io::Write as _;
+
         let fixture = Fixture::new(snps(VARIANTS));
         let mut calls = cohort(1, VARIANTS, 2);
         let missing = (100..VARIANTS - 1)
