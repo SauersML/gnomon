@@ -75,10 +75,11 @@ intermediate still goes beside the genotypes: the re-sorted fileset written when
 Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input,
 and so do the results. Each conversion is written to a private temporary directory and
 renamed into place as `g-<key>/` once complete. The key covers the source file's size
-and modification time and the `--build`, `--panel` and `--reference` in use, so a run
-never reads a partial conversion or one made from something else. Once a newer
-conversion under the same parameters is published, the older one is removed. Caches
-written by earlier gnomon versions are ignored and left in place.
+and modification time and the `--build`, `--inferred-sex`, `--set-failed-calls-missing`,
+`--panel` and `--reference` in use, so a run never reads a partial conversion or one made
+from something else. Once a newer conversion under the same parameters is published, the
+older one is removed. Caches written by earlier gnomon versions are ignored and left in
+place.
 
 Each score-file cache entry under `gnomon_score_cache/` is named with a key over the
 gnomon build and the score file's path, size and modification time, so an edited score
@@ -113,6 +114,16 @@ gives the others, and the score rows inside blocks are scored like the rest. Wit
 are not, since the file does not say which of their alleles the reference is: the run says
 how many there are, and `--unmatched-report` names them.
 
+#### Records that failed a filter
+
+The FILTER column of a VCF or BCF says `PASS`, or which of the caller's filters a record
+failed. Calls that failed one count like any others: reference panels and imputed cohorts
+often use the column for something else than wrong calls. The run says how many of the
+scored sites failed a filter, and which. `--set-failed-calls-missing` leaves their calls
+missing, dosages too, also with `--panel`. Use it for a single genome from a sequencing
+lab, where a failed record is a call the lab does not stand behind. The FILTER column of a
+`.pvar` is not read.
+
 #### Reference panels
 
 `--panel PANEL.vcf` places each SNV call of a DTC file or a single-sample VCF or BCF on
@@ -126,7 +137,9 @@ probability that a site is reported on the other strand. From 0.01, a call that 
 once complemented is complemented; above 0, an A/T or C/G homozygote is kept, complemented
 or left missing by the panel's allele frequency. `##pgsAbsentGenotypes=HomRef` says the
 input is a complete call set, so the panel sites it does not mention are homozygous
-reference.
+reference. Such a file, and a gVCF, cannot be moved to GRCh38 and placed on a panel in one
+run: the two builds have different bases at some of the sites it leaves out. The run stops
+and asks for `--build GRCh37`, with a panel and score files on GRCh37.
 
 #### Per-block partial scores
 

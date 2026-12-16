@@ -69,31 +69,21 @@ fn score(
     inferred_sex: Option<String>,
     emit_components: bool,
 ) -> PyResult<String> {
-    let input_path_buf = PathBuf::from(&input_path);
-    let inferred = parse_inferred_sex(inferred_sex.as_deref())?;
-    let score_buf = PathBuf::from(score);
-    let keep_buf = keep.map(PathBuf::from);
-    let reference_buf = reference.map(PathBuf::from);
-    let panel_buf = panel.map(PathBuf::from);
+    let args = score_main::ScoreArgs {
+        score: PathBuf::from(score),
+        input_path: PathBuf::from(&input_path),
+        keep: keep.map(PathBuf::from),
+        reference: reference.map(PathBuf::from),
+        build,
+        panel: panel.map(PathBuf::from),
+        inferred_sex: parse_inferred_sex(inferred_sex.as_deref())?,
+        emit_components,
+        ..Default::default()
+    };
 
     // Heavy work: release the GIL so other Python threads can run.
-    py.detach(|| {
-        score_main::run_gnomon_with_args(
-            input_path_buf,
-            score_buf,
-            keep_buf,
-            reference_buf,
-            build,
-            panel_buf,
-            inferred,
-            emit_components,
-            None,
-            None,
-            None,
-            None,
-        )
-    })
-    .map_err(|err| PyRuntimeError::new_err(format!("gnomon score failed: {err}")))?;
+    py.detach(|| score_main::run_gnomon(args))
+        .map_err(|err| PyRuntimeError::new_err(format!("gnomon score failed: {err}")))?;
 
     Ok(input_path)
 }

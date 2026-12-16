@@ -3,7 +3,7 @@
 predict -> evaluate -> digest.
 
 The cohort stage produces the SCHEMA.md tables (BigQuery and release files in
-the workspace; the simulator writes the same tables on MSI), so every later
+the workspace; the simulator writes the same tables on the cluster), so every later
 stage runs identically on synthetic data and in AoU. Scores come first because
 the tables' score cache must hold every study score before they are exported:
 scoring needs no cohort, since it covers every array sample.
@@ -15,7 +15,7 @@ hot loop is partly serial, so concurrency across fits is what fills the task. A
 failed fit is a result, recorded and reported, never a reason to stop the
 others. Only aggregate tokens leave the workspace (study/digest.py).
 
-  study.py run --work DIR --source parquet --input tables=DIR            (MSI, simulator tables)
+  study.py run --work DIR --source parquet --input tables=DIR            (cluster, simulator tables)
   study.py run --work DIR --input NAME=PATH ... --checkpoint gs://BUCKET/PREFIX \\
                --status-uri gs://BUCKET/OBJECT                          (AoU task)
   study.py worker                                                        (pool worker, internal)

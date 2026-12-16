@@ -5,7 +5,7 @@
 
 ## Overview
 
-Gnomon is a high-performance Rust engine for computing and calibrating polygenic scores at biobank scale. It combines streaming genotype processing with penalized generalized additive models to produce calibrated risk predictions that account for population structure and sex-specific effects.
+Gnomon is a Rust engine for computing and calibrating polygenic scores at biobank scale. It combines streaming genotype processing with penalized generalized additive models to produce calibrated risk predictions that account for population structure and sex-specific effects.
 
 ## Architecture
 
@@ -87,8 +87,7 @@ remain beside the input for quick interactive runs.
 
 `--ld` is safe by default on biobank arrays: when no expert overrides are
 provided it uses a 500 kbp physical window and, on a PLINK or PGEN source, an
-evenly spaced 100,000-marker budget. This matters because a full 1.2M-marker
-array with 500 kbp local solves can take days. A streamed VCF or BCF cannot be
+evenly spaced 100,000-marker budget. A streamed VCF or BCF cannot be
 thinned before it is read, so there the fit keeps every variant it streams, or
 every `--list` variant it matches; pass a shorter `--list` to fit on fewer.
 Pass `--markers`, `--bp_window`, or `--sites_window` explicitly to override the
@@ -121,7 +120,7 @@ Each subcommand writes outputs to the current directory or alongside the input d
 Use `gnomon terms --sex` to derive per-sample sex labels directly from genotype
 data. The command accepts any input supported by the PCA and scoring pipelines
 (PLINK trios, per-chromosome directories, or VCF/BCF files, including remote
-URIs) and streams variants in blocks so even biobank-scale cohorts fit in memory.
+URIs) and streams variants in blocks.
 
 `sex.tsv` is written next to the genotype source (or to `PREFIX.sex.tsv` with
 `--out PREFIX`) with one row per individual and
