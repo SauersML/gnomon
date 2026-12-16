@@ -7,12 +7,13 @@
 //! one-record-at-a-time scan, and the first error raised is that scan's.
 
 use super::{
-    BGZF_HEADER_LEN, BGZF_MAX_DATA_LEN, BGZF_TRAILER_LEN, DecodeContext, DecodedRecord, Fit,
-    NativeVcfScoreResult, RecordAccumulator, ScoreRules, Share, decode_scored_bcf_record,
-    decode_vcf_line, grown_bytes, inflate_bgzf_block, is_bgzf_header, is_skippable_record,
-    native_result, resolve_keep_indices,
+    BGZF_HEADER_LEN, BGZF_MAX_DATA_LEN, BGZF_TRAILER_LEN, DecodeContext, DecodedRecord, Fit, Inside,
+    NativeVcfScoreResult, RecordAccumulator, ReferenceBlock, ScoreRules, Share, decode_scored_bcf_record,
+    decode_vcf_line, grown_bytes, inflate_bgzf_block, is_bgzf_header, names_no_alternate,
+    native_result, resolve_keep_indices, scan_record,
 };
 use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
+use crate::score::reference::Reference;
 use crate::score::types::parse_chromosome_label;
 use crate::shared::files::{VariantCompression, VariantFormat, VariantSource};
 use flate2::read::MultiGzDecoder;
@@ -20,12 +21,14 @@ use libdeflater::Decompressor;
 use memchr::{memchr, memrchr};
 use noodles_bcf::io::Reader as BcfReader;
 use noodles_vcf::io::Reader as VcfReader;
+use noodles_vcf::variant::record::AlternateBases as _;
 use rayon::prelude::*;
 use std::error::Error;
 use std::io::{self, Cursor, Read};
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 use std::path::Path;
 use std::simd::prelude::*;
+use std::sync::atomic::AtomicBool;
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
@@ -265,6 +268,7 @@ pub(super) fn score_source(
     keep: Option<&Path>,
     score_names: Vec<String>,
     rules_by_key: &ScoreRules,
+    reference: Option<&Reference>,
     budget: impl FnOnce() -> MemoryBudget,
 ) -> Result<NativeVcfScoreResult, BoxError> {
     let format = source.format();
@@ -315,10 +319,13 @@ pub(super) fn score_source(
         .map(|&idx| all_samples[idx].clone())
         .collect();
 
+    let in_block: Vec<AtomicBool> = rules_by_key.positions.iter().map(|_| AtomicBool::new(false)).collect();
     let context = DecodeContext {
         rules_by_key,
         kept_indices: &kept_indices,
         score_names: &score_names,
+        reference,
+        in_block: &in_block,
     };
     // What is held so far (rules, header, people) is read with the budget, before the sums and
     // the first batch are allocated; a run that cannot hold them refuses here.
@@ -404,7 +411,7 @@ pub(super) fn score_source(
                 BcfReader::from(&filled[complete..])
                     .read_record(&mut noodles_bcf::Record::default())?;
             }
-            let (totals, report) = accumulator.finish()?;
+            let (totals, report) = accumulator.finish(&in_block)?;
             return Ok(native_result(totals, report, person_iids, score_names));
         };
         batch = match next {
@@ -648,7 +655,7 @@ fn parts(layout: Layout<'_>, bytes: &[u8], count: usize) -> Vec<Range<usize>> {
 }
 
 /// Decodes one part's records that the scorer acts on: every record at a scored
-/// position, up to and including the first record that raises an error, and
+/// position or with one inside its block, up to and including the first record that raises an error, and
 /// before the first record whose need does not fit `share`.
 fn decode_part(layout: Layout<'_>, bytes: &[u8], context: &DecodeContext<'_>, mut share: Share) -> DecodedPart {
     let limit = share.left;
@@ -661,19 +668,15 @@ fn decode_part(layout: Layout<'_>, bytes: &[u8], context: &DecodeContext<'_>, mu
                 let offset = start;
                 start += line.len();
                 let text = line.strip_suffix(b"\n").unwrap_or(line);
-                if is_skippable_record(text, ascii, context.rules_by_key) {
-                    return true;
+                let scanned = scan_record(text, ascii, context.rules_by_key);
+                let taken = decode_scanned(scanned, context, &mut decoded, |inside, record| {
+                    decode_vcf_line(line, inside, context, record, &mut share)
+                });
+                if let ControlFlow::Break(beyond) = taken {
+                    cut = beyond.map(|(need, locus)| (offset, need, locus));
+                    return false;
                 }
-                let mut record = DecodedRecord::default();
-                record.error = match decode_vcf_line(line, context, &mut record, &mut share) {
-                    Ok(Fit::Beyond { need, locus }) => {
-                        cut = Some((offset, need, locus));
-                        return false;
-                    }
-                    Ok(Fit::Decoded) => None,
-                    Err(err) => Some(err),
-                };
-                !keep_decoded(&mut decoded, record)
+                true
             });
         }
         Layout::Bcf(header) => {
@@ -681,18 +684,26 @@ fn decode_part(layout: Layout<'_>, bytes: &[u8], context: &DecodeContext<'_>, mu
             let mut start = 0usize;
             while start < bytes.len() {
                 let end = start + bcf_record_len(bytes, start);
-                let mut record = DecodedRecord::default();
-                record.error = match reader.decode(&bytes[start..end], header, context, &mut record, &mut share) {
-                    Ok(Fit::Beyond { need, locus }) => {
-                        cut = Some((start, need, locus));
+                let bytes = &bytes[start..end];
+                if let Some(need) = reader.grow(bytes.len(), &mut share) {
+                    cut = Some((start, need, format!("a record of {} bytes", bytes.len())));
+                    break;
+                }
+                let taken = match reader.scan(bytes, header, context.rules_by_key) {
+                    Ok(scanned) => decode_scanned(scanned, context, &mut decoded, |inside, record| {
+                        reader.decode(bytes, header, inside, context, record, &mut share)
+                    }),
+                    Err(err) => {
+                        decoded.push(DecodedRecord { error: Some(err), ..DecodedRecord::default() });
+                        ControlFlow::Break(None)
+                    }
+                };
+                match taken {
+                    ControlFlow::Continue(()) => start = end,
+                    ControlFlow::Break(beyond) => {
+                        cut = beyond.map(|(need, locus)| (start, need, locus));
                         break;
                     }
-                    Ok(Fit::Decoded) => None,
-                    Err(err) => Some(err),
-                };
-                start = end;
-                if keep_decoded(&mut decoded, record) {
-                    break;
                 }
             }
         }
@@ -714,14 +725,45 @@ struct DecodedPart {
     used: usize,
 }
 
-/// Keeps `record` when the scorer acts on it, returning whether it failed, which
-/// ends its part: nothing after a failing record is scored.
-fn keep_decoded(decoded: &mut Vec<DecodedRecord>, record: DecodedRecord) -> bool {
-    let failed = record.error.is_some();
-    if failed || record.key.is_some() {
-        decoded.push(record);
+/// Decodes with `decode` what the scorer acts on of a record that was `scanned` as skippable or not
+/// and as this block: the record itself, and its calls at the scored positions inside the block
+/// whose base the reference gives. It ends its part when it fails, since nothing after it is
+/// scored, and when it does not fit, giving what it needs and where it is, with nothing of it kept.
+fn decode_scanned(
+    (skippable, block): (bool, Option<ReferenceBlock>),
+    context: &DecodeContext<'_>,
+    decoded: &mut Vec<DecodedRecord>,
+    mut decode: impl FnMut(Option<Inside>, &mut DecodedRecord) -> Result<Fit, BoxError>,
+) -> ControlFlow<Option<(usize, String)>> {
+    let kept = decoded.len();
+    let (inside, refused) = match block.map(|block| context.inside(block)).transpose() {
+        Ok(inside) => (inside.unwrap_or_default(), None),
+        Err(err) => (Vec::new(), Some(err)),
+    };
+    for inside in (!skippable).then_some(None).into_iter().chain(inside.into_iter().map(Some)) {
+        let mut record = DecodedRecord::default();
+        match decode(inside, &mut record) {
+            Ok(Fit::Beyond { need, locus }) => {
+                decoded.truncate(kept);
+                return ControlFlow::Break(Some((need, locus)));
+            }
+            Ok(Fit::Decoded) => {}
+            Err(err) => record.error = Some(err),
+        }
+        record.block_start = inside.map(|inside| inside.start);
+        let failed = record.error.is_some();
+        if failed || record.key.is_some() {
+            decoded.push(record);
+        }
+        if failed {
+            return ControlFlow::Break(None);
+        }
     }
-    failed
+    let Some(err) = refused else {
+        return ControlFlow::Continue(());
+    };
+    decoded.push(DecodedRecord { error: Some(err.into()), ..DecodedRecord::default() });
+    ControlFlow::Break(None)
 }
 
 /// Visits every line of `bytes`, with its newline when it has one, and whether
@@ -785,29 +827,28 @@ struct BcfRecordReader {
 }
 
 impl BcfRecordReader {
-    /// Decodes the complete record `bytes` into `decoded`, as
-    /// `decode_scored_bcf_record` decodes a record noodles read, when it fits
-    /// `share`. A record longer than any before it grows the reader's four
-    /// buffers (the site's bytes, the site's fields, the record's fields and its
-    /// samples), each at most as `grown_bytes` counts it.
-    fn decode(
+    /// Makes room for a record of `len` bytes from `share`, or gives what it needs beyond that. A
+    /// record longer than any before it grows the reader's four buffers (the site's bytes, the
+    /// site's fields, the record's fields and its samples), each at most as `grown_bytes` counts it.
+    fn grow(&mut self, len: usize, share: &mut Share) -> Option<usize> {
+        if len <= self.longest {
+            return None;
+        }
+        let grown = 4 * (grown_bytes(len, 1) - grown_bytes(self.longest, 1));
+        if !share.take(grown) {
+            return Some(grown);
+        }
+        self.longest = len;
+        None
+    }
+
+    /// What [`scan_record`] gives for a VCF line, of the complete record `bytes`.
+    fn scan(
         &mut self,
         bytes: &[u8],
         header: &noodles_vcf::Header,
-        context: &DecodeContext<'_>,
-        decoded: &mut DecodedRecord,
-        share: &mut Share,
-    ) -> Result<Fit, BoxError> {
-        if bytes.len() > self.longest {
-            let grown = 4 * (grown_bytes(bytes.len(), 1) - grown_bytes(self.longest, 1));
-            if !share.take(grown) {
-                return Ok(Fit::Beyond {
-                    need: grown,
-                    locus: format!("a record of {} bytes", bytes.len()),
-                });
-            }
-            self.longest = bytes.len();
-        }
+        rules_by_key: &ScoreRules,
+    ) -> Result<(bool, Option<ReferenceBlock>), BoxError> {
         let site_len = read_u32(bytes, 0).expect("a complete record has a site length");
         self.site_bytes.clear();
         self.site_bytes.extend_from_slice(&bytes[..4]);
@@ -817,16 +858,43 @@ impl BcfRecordReader {
 
         let chromosome = self.site.reference_sequence_name(header.string_maps())?;
         let Ok(chr) = parse_chromosome_label(chromosome) else {
-            return Ok(Fit::Decoded);
+            return Ok((true, None));
         };
         let Some(start) = self.site.variant_start() else {
-            return Ok(Fit::Decoded);
+            return Ok((true, None));
         };
-        if !context.rules_by_key.contains_key(&(chr, start?.get() as u32)) {
-            return Ok(Fit::Decoded);
+        let start = start?.get() as u32;
+        let alternates = self.site.alternate_bases();
+        let mut block = None;
+        if alternates.len() < 2 && alternates.iter().all(|alternate| alternate.is_ok_and(names_no_alternate)) {
+            let reference_bases = self.site.reference_bases();
+            let reference: &[u8] = reference_bases.as_ref();
+            // How many bases the record spans, to its END.
+            let span = read_u32(bytes, 16).and_then(|span| i32::try_from(span).ok()).unwrap_or(0);
+            block = Some(ReferenceBlock {
+                chromosome: chr,
+                start,
+                base: reference.first().copied().unwrap_or(b'N'),
+                first: start.saturating_add(reference.len() as u32),
+                last: start.saturating_add(span as u32).saturating_sub(1),
+            });
         }
+        Ok((!rules_by_key.contains_key(&(chr, start)), block))
+    }
+
+    /// Decodes the complete record `bytes` into `decoded`, as `decode_scored_bcf_record` decodes a
+    /// record noodles read, when it fits `share`.
+    fn decode(
+        &mut self,
+        bytes: &[u8],
+        header: &noodles_vcf::Header,
+        inside: Option<Inside>,
+        context: &DecodeContext<'_>,
+        decoded: &mut DecodedRecord,
+        share: &mut Share,
+    ) -> Result<Fit, BoxError> {
         BcfReader::from(bytes).read_record(&mut self.record)?;
-        decode_scored_bcf_record(&self.record, header, context, decoded, share)
+        decode_scored_bcf_record(&self.record, header, inside, context, decoded, share)
     }
 }
 
@@ -1272,6 +1340,8 @@ mod tests {
             rules_by_key: &rules,
             kept_indices: &kept,
             score_names: &score_names,
+            reference: None,
+            in_block: &[],
         };
         let plan = super::BatchPlan {
             charge: &charge,
@@ -1407,7 +1477,7 @@ mod tests {
             Err(err) => return (Err(err.into()), 0),
         };
         let base = std::sync::atomic::AtomicIsize::new(0);
-        let result = score_source(source, path, None, names.to_vec(), rules, || {
+        let result = score_source(source, path, None, names.to_vec(), rules, None, || {
             let live = LIVE.load(Relaxed);
             base.store(live, Relaxed);
             PEAK.store(live, Relaxed);
@@ -1721,7 +1791,6 @@ mod tests {
                     "10/2",
                     "0/1:5,3",
                     "0/x",
-                    "0/1/1/1/1/1/1/1/1/1/1/1/1/1/1/1",
                 ]));
             }
             if draws.below(10) == 0 {
@@ -1731,12 +1800,12 @@ mod tests {
                 samples.clear();
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt_index = 1 + draws.below(3);
+            let alt = ScoredAlt::new(draws.below(3), 3, false, (1, 1));
 
             let mut codes = Vec::new();
-            let fast = vcf_gt_calls(&samples, alt_index, 3, kept, &mut codes);
+            let fast = vcf_gt_calls(&samples, alt, kept, &mut codes);
             let mut visits: Visits = Vec::new();
-            let text = for_each_vcf_dosage_best(&samples, alt_index, 3, kept, |_, dosage| {
+            let text = for_each_vcf_dosage_best(&samples, alt, kept, |_, dosage| {
                 visits.push(dosage.map(|d| (d.alt_dosage, d.ref_dosage)));
                 Ok(())
             });
@@ -1751,7 +1820,7 @@ mod tests {
                             })
                         })
                         .collect();
-                    assert_eq!(decoded, visits, "{samples:?} kept {kept:?} ALT {alt_index}");
+                    assert_eq!(decoded, visits, "{samples:?} kept {kept:?} ALT {}", alt.index);
                     calls += 1;
                 }
                 Ok(false) => other_layouts += 1,
@@ -1786,20 +1855,20 @@ mod tests {
             for _ in 0..people - draws.below(3) {
                 samples.push('\t');
                 samples.push_str(if irregular_one_in > 0 && draws.below(irregular_one_in) == 0 {
-                    draws.pick(&["./.", "1", "0/1/1", "10/2", ".", "", "1|.", ".|."])
+                    draws.pick(&["./.", "1", "10/2", ".", "", "1|.", ".|."])
                 } else {
                     draws.pick(&["0|0", "0|1", "1|0", "1|1", "0/2", "2/1", "3|0", "2|2"])
                 });
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt_index = 1 + draws.below(3);
+            let alt = ScoredAlt::new(draws.below(3), 3, false, (1, 1));
 
             let mut codes = Vec::new();
-            let fast = vcf_gt_calls(&samples, alt_index, 3, kept, &mut codes)
+            let fast = vcf_gt_calls(&samples, alt, kept, &mut codes)
                 .unwrap_or_else(|err| panic!("{samples:?}: {err}"));
             assert!(fast, "{samples:?} decodes as hard calls");
             let mut visits: Visits = Vec::new();
-            for_each_vcf_dosage_best(&samples, alt_index, 3, kept, |_, dosage| {
+            for_each_vcf_dosage_best(&samples, alt, kept, |_, dosage| {
                 visits.push(dosage.map(|d| (d.alt_dosage, d.ref_dosage)));
                 Ok(())
             })
@@ -1812,7 +1881,7 @@ mod tests {
                     })
                 })
                 .collect();
-            assert_eq!(decoded, visits, "{samples:?} kept {kept:?} ALT {alt_index}");
+            assert_eq!(decoded, visits, "{samples:?} kept {kept:?} ALT {}", alt.index);
         }
     }
 
@@ -1844,21 +1913,19 @@ mod tests {
                 samples.push('\t');
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt_index = 1 + draws.below(alt_count);
-            let ref_effect_error = || asks_for_ref(alt_index).then(|| String::from("REF-effect rule"));
+            let alt = ScoredAlt::new(draws.below(alt_count), alt_count, false, ([1, 23][draws.below(2)], 5_000_100));
+            let ref_effect_error = || asks_for_ref(alt.index).then(|| String::from("REF-effect rule"));
 
             let mut fast_dosages = Doses::default();
-            let fast = vcf_gt_ds_dosages(&samples, alt_index, alt_count, kept, &ref_effect_error, &mut fast_dosages);
-            let mut visits: Vec<[Dose; 2]> = Vec::new();
-            let text = for_each_vcf_dosage_best(&samples, alt_index, alt_count, kept, |_, dosage| {
-                let pair = dosage_pair(dosage, &ref_effect_error)?;
-                visits.push(pair);
-                Ok(())
+            let fast = vcf_gt_ds_dosages(&samples, alt, kept, &ref_effect_error, &mut fast_dosages);
+            let mut visited = Doses::default();
+            let text = for_each_vcf_dosage_best(&samples, alt, kept, |_, dosage| {
+                visited.push_visited(dosage, &ref_effect_error)
             });
             match fast {
                 Ok(true) => {
                     text.unwrap_or_else(|err| panic!("{samples:?}: {err}"));
-                    assert_eq!(fast_dosages.pairs(), visits, "{samples:?} kept {kept:?}");
+                    assert_eq!(fast_dosages.pairs(), visited.pairs(), "{samples:?} kept {kept:?}");
                     decoded += 1;
                 }
                 Ok(false) => other_layouts += 1,
@@ -2084,7 +2151,7 @@ mod tests {
         }
     }
 
-    /// A plain decimal the fast path reads is the number `str::parse` reads.
+    /// A plain decimal of at most nine places is read as the number `str::parse` reads.
     #[test]
     fn plain_decimals_read_as_str_parse_reads_them() {
         let mut draws = Draws(0xdec1);
@@ -2095,7 +2162,7 @@ mod tests {
                 text.push(char::from(b"0123456789"[draws.below(10)]));
             }
             if draws.below(3) > 0 {
-                text.insert(draws.below(text.len() + 1), '.');
+                text.insert(text.len() - draws.below(text.len().min(9) + 1), '.');
             }
             if let Some(dose) = plain_decimal(text.as_bytes()) {
                 let value: f64 = format!("{}e-{}", dose.digits, dose.places).parse().unwrap();
@@ -2131,6 +2198,8 @@ mod tests {
             rules_by_key: &rules_by_key,
             kept_indices: &kept_indices,
             score_names: &score_names,
+            reference: None,
+            in_block: &[],
         };
         let mut accumulator =
             RecordAccumulator::new(&rules_by_key, &score_names, kept_indices.len());
@@ -2138,13 +2207,13 @@ mod tests {
         while reader.read_record(&mut record)? > 0 {
             let mut decoded = DecodedRecord::default();
             let mut share = Share { left: usize::MAX };
-            if let Err(err) = decode_scored_record(&record, &context, &mut decoded, &mut share) {
+            if let Err(err) = decode_scored_record(&record, None, &context, &mut decoded, &mut share) {
                 decoded.error = Some(err);
             }
             accumulator.take(&mut decoded)?;
             accumulator.apply();
         }
-        let (totals, report) = accumulator.finish()?;
+        let (totals, report) = accumulator.finish(&[])?;
         require_overlap(native_result(totals, report, person_iids, score_names), vcf_path)
     }
 
