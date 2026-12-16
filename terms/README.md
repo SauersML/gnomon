@@ -1,109 +1,75 @@
-# Terms module
-
-The `terms` crate provides reusable utilities for inferring sample-level
-metadata terms from genotype data. It currently powers the `gnomon terms`
-command's sex inference pipeline and exposes convenience helpers for writing the
-results alongside the source dataset.
-
-## CLI entry point: `gnomon terms`
+# Sex inference
 
 ```
-gnomon terms --sex [--out <PREFIX>] <GENOTYPE_PATH>
+gnomon sex GENOTYPES [--build 37|38] [--out PREFIX]
 ```
 
-| Flag | Required | Purpose |
-| --- | --- | --- |
-| `<GENOTYPE_PATH>` | ✅ | Path or URI identifying the genotype dataset. The loader accepts PLINK `.bed/.bim/.fam` trios, directories of per-chromosome trios, and VCF/BCF files that share the same basename. Remote objects are supported anywhere the standard gnomon genotype I/O layer can reach them. |
-| `--sex` | ✅ | Enables sex inference. Additional term inference modes will appear behind their own flags as they are implemented. |
-| `--out <PREFIX>` | | Writes the table to `PREFIX.sex.tsv` (for example, `results/ukb.sex.tsv` for `--out results/ukb`) instead of beside the genotype input. Nothing is written beside the input, so it may live in a read-only directory. The prefix must be a local file prefix, not a directory or a remote URI. |
+Reads each sample's sex from its X and Y genotypes and writes `PREFIX.sex.tsv`
+([columns](../cli/OUTPUTS.md#sex)). The input is a PLINK 1 or PLINK 2 fileset, a VCF or BCF,
+a directory of per-chromosome files, local or remote, or a consumer DNA text file.
 
-Running the command prints high-level progress and writes a tab-delimited
-`sex.tsv` file next to the genotype input (for example, `data/ukb.sex.tsv` when
-pointing at `data/ukb.bed`; the working directory for remote inputs), or to
-`PREFIX.sex.tsv` under `--out PREFIX`. The command fails fast if no inference
-mode was requested, so remember to include the `--sex` flag.
+## The call
 
-The table is written to a temporary file in the destination directory and
-renamed into place once complete. Readers and concurrent runs never see a
-partial table: runs that share a destination replace one another's output
-whole, and runs with different `--out` prefixes do not interact at all.
+Two questions are answered separately, on variants outside the pseudoautosomal regions:
 
-### Output schema
+- **How many X chromosomes?** Heterozygosity on X relative to the sample's own autosomes. A
+  single X is never heterozygous.
+- **Is there a Y?** The call rate on Y relative to the sample's own autosomes. Without a Y those
+  probes have nothing to read.
 
-`sex.tsv` captures one row per sample:
+An answer needs a rate on one side of a gap, and enough variants that the other answer would
+produce that rate less than once in a thousand times. X variants within 250 kb count as one
+heterozygous call at most, because they are inherited together. The constants are at the top of
+[`sex_call.rs`](sex_call.rs).
 
-| Column | Description |
-| --- | --- |
-| `IID` | Sample identifier sourced from the PLINK `.fam` file or VCF/BCF header. |
-| `Sex` | Final call (`male` or `female`). |
-| `Y_Density` | Coverage density estimate across chromosome Y when enough variants were observed; otherwise `NA`. |
-| `X_AutoHet_Ratio` | Ratio of X heterozygosity to the autosomal baseline; `NA` when insufficient variants remain. |
-| `Composite_Index` | The upstream library's composite sex index when available; otherwise `NA`. |
-| `Auto_Valid` | Number of autosomal variants processed. |
-| `Auto_Het` | Number of heterozygous autosomal variants processed. |
-| `X_NonPAR_Valid` | Number of non-PAR X variants processed. |
-| `X_NonPAR_Het` | Number of heterozygous non-PAR X variants processed. |
-| `Y_NonPAR_Valid` | Number of non-PAR Y variants processed. |
-| `Y_PAR_Valid` | Number of Y PAR variants processed. |
+| | Y present | Y absent | Y does not tell |
+| --- | --- | --- | --- |
+| **One X** | male | unknown | male |
+| **Two X** | unknown | female | female |
+| **X does not tell** | male | unknown | unknown |
 
-The header is always included and the file is written with Unix newlines. Parent
-directories are created automatically when the resolved output lives outside the
-current working directory.
+A missing Y alone is no call, because some men have lost it in the sampled tissue: 5 of 1,715 on
+one array.
 
-### Sex inference algorithm
+`unknown` therefore means one of two things, and `X_Copies` and `Y_Chromosome` say which. Either
+there was too little to read, or the two contradict each other: an unusual karyotype such as X0 or
+XXY, a lost Y, two mixed samples, or a long homozygous X.
 
-Every format is read the same way, twice. The first pass finds the chromosome and
-position of every variant. The second reads the calls of the X and Y variants and
-of up to 2,000 autosomal ones, spaced evenly over the input, and counts each
-sample's valid and heterozygous calls. The [`infer_sex`](https://docs.rs/infer_sex)
-rule then sets heterozygosity on X and coverage of Y against the autosomes. Both
-pseudoautosomal (PAR) and non-PAR Y variants are counted and written to
-`sex.tsv`; the decision uses the non-PAR ones.
+## Cases to know
 
-Calls are counted as plink2 imports them. Wherever a VCF or BCF record has GT,
-its calls are read, whatever DS or GP sits beside them, and a haploid call counts
-as homozygous. In a record with only DS or GP, a dosage within 0.1 of an allele
-count is that call (plink2's default `--hard-call-threshold`), and any other
-dosage is a missing call.
+- **No Y on the array.** The X decides alone. A woman who has lost an X, as some cell lines have, is
+  then called male: 6 of 1,735 and 9 of 1,160 women on two 1000 Genomes arrays read without their Y.
+- **No X on the array.** Men are called and women are `unknown`.
+- **Another array.** The constants were chosen on those two arrays, Affymetrix 6.0 and Omni 2.5, and
+  have never been tested on one that had no part in the choice. So the counts above are not an
+  independent test. When a search over gaps and windows sees only one array, and its best setting is used on
+  the other, Omni's setting makes 25 wrong calls on Affymetrix instead of 22, and Affymetrix's makes
+  73 on Omni instead of 39. That is of 110,400 and 72,800 calls: each array whole and thinned, with
+  and without its Y.
+- **Y calls that do not follow the Y.** Some files have the Y blanked or its missing calls filled in
+  for everybody. When no sample misses a Y call, or at least ten samples and most of their kind
+  contradict their X, the Y is ignored for the whole file.
+- **A single sample.** A file that lists only the sites where that one sample has a call cannot show
+  that a Y is missing, so the X decides.
+- **Genome build.** Positions that exist in only one of GRCh37 and GRCh38 settle it. Otherwise GRCh38
+  or GRCh37 is assumed from the last X position, with a warning when that could change a call. A
+  position that exists in neither is refused; `--build` overrides.
+- **Codes of the pseudoautosomal regions.** A row on `25`, `XY`, `PAR1` or `PAR2` is read at its
+  position on X. One that lies outside those regions in this build is left out, with any X row there.
+- **No autosomes.** Refused, because both answers are relative to them. An even sample of
+  autosomal variants is read, as many as the X has, but at least 2,000 and at most 20,000.
+- **Dosages.** Genotype calls are read where a record has them. Otherwise a dosage within 0.1 of a
+  whole number is a call and any other is missing. A dosage on X, Y or MT without a genotype call is
+  refused, since a man's could be on either of two scales. A haploid call counts as homozygous, and
+  a call of three or more alleles as missing.
+- **Calls without a read.** Joint calling may write `0/0` for a person without a single read. A call
+  of the reference allele alone with a depth (DP) of 0 is missing, by the same rule as
+  [in a score](../score/README.md), and the run says how many there are.
+- **Damaged files.** Refused: a file that ends early, a VCF or BCF record without one call for each
+  sample or with a call of an allele that it does not list, and a `.bed` or `.pgen` that does not fit
+  its other files.
 
-Before processing, gnomon inspects the maximum observed X-chromosome position to
-automatically select between the GRCh37 and GRCh38 coordinate systems. This is
-important because the reference position threshold for pseudoautosomal boundary
-detection differs by build.
+## Library
 
-### Library API
-
-The CLI experience is backed by two convenience APIs:
-
-* `terms::infer_sex_to_tsv(genotype_path: &Path, force_build: Option<GenomeBuild>)` – Loads the dataset, performs
-  inference, writes `sex.tsv`, and returns the resolved output path.
-* `terms::infer_sex_to_tsv_at(genotype_path, force_build, output_path: &Path)` – The same, but writes the
-  table at an explicit path. `--out PREFIX` and `gnomon all` use it.
-* `terms::SexInferenceRecord` – Bundles the `individual_id` with the raw
-  `InferenceResult` produced by the upstream crate, giving downstream code
-  access to the detailed evidence that informed the final label written to
-  `sex.tsv`.
-
-These helpers make it straightforward to integrate sex inference into larger
-pipelines without shelling out to the CLI.
-
-### Failure modes and validation
-
-* **Files that are damaged, or change during a run.** A VCF or BCF record that
-  does not hold a call for each sample, a truncated file and a `.bed` or `.pgen`
-  that does not fit its other files are refused.
-* **Insufficient informative loci.** Sex inference requires at least one
-  autosomal variant after selection; Y evidence is optional to support X-only
-  datasets. Runs missing the autosomal baseline terminate with a clear error
-  instead of synthesizing placeholder labels.
-* **Dosages without calls on X, Y or MT.** Such a record cannot say whether a
-  male's dosage is on the 0..1 or the 0..2 scale, so it is refused, as plink2
-  refuses it. Add GT to the file.
-* **Unsupported chromosome labels.** Only chromosome labels recognised as X or Y
-  contribute to the inference. Everything else—including haploid or mitochondrial
-  contigs—is ignored.
-* **I/O errors.** Any underlying read/write failures are surfaced as structured
-  errors that bubble up to the CLI.
-
-In all cases the CLI exits with a non-zero status and prints the diagnostic so
-batch pipelines can react accordingly.
+`terms::infer_sex_to_tsv` writes the table at its default path, `infer_sex_to_tsv_at` at a given
+one, and `infer_first_sample_sex` returns the first sample's `Sex`.

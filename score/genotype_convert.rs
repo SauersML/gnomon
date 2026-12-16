@@ -8,7 +8,6 @@
 // for use with the gnomon scoring pipeline. It includes caching to avoid re-conversion
 // on repeated runs, and automatic reference genome downloading for DTC files.
 
-use convert_genome::cli::Sex;
 use convert_genome::conversion::{
     DEFAULT_MAX_PARSE_ERROR_RATIO, DEFAULT_MIN_BUILD_CONFIDENCE, DEFAULT_MIN_EMITTED_VARIANTS,
 };
@@ -17,9 +16,6 @@ use convert_genome::inference::UnclearBuild;
 use convert_genome::reference::ParBoundaries;
 use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 
-/// The sex of [`ConvertOptions::sex`].
-pub use convert_genome::cli::Sex as ConvertSex;
-use infer_sex::{GenomeBuild, InferredSex};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
@@ -28,12 +24,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::files::refuse_cut_bgzf;
+use crate::adapt_plink2::GenomeBuild;
 use crate::filters::FailedFilters;
-use crate::reader::{BLOCKS_PER_WORKER, VariantFile};
 use crate::reader::object::Object;
 use crate::reader::stream::{Bytes, InflatedStream};
-use crate::terms::infer_first_sample_sex;
+use crate::reader::{BLOCKS_PER_WORKER, VariantFile};
+use crate::terms::{Sex, infer_first_sample_sex};
 
 /// Where each reference genome can be downloaded, the most reliable first.
 const GRCH37_SOURCES: &[&str] = &[
@@ -61,22 +57,11 @@ pub enum InputFormat {
     Dtc,
 }
 
-fn parse_genome_build_hint(build: &str) -> Option<GenomeBuild> {
-    let lower = build.to_ascii_lowercase();
-    if lower.contains("37") || lower.contains("hg19") || lower.contains("grch37") {
-        Some(GenomeBuild::Build37)
-    } else if lower.contains("38") || lower.contains("hg38") || lower.contains("grch38") {
-        Some(GenomeBuild::Build38)
-    } else {
-        None
-    }
-}
-
-fn to_convert_sex(inferred: InferredSex) -> Sex {
-    match inferred {
-        InferredSex::Male => Sex::Male,
-        InferredSex::Female => Sex::Female,
-        InferredSex::Indeterminate => Sex::Unknown,
+fn to_convert_sex(sex: Sex) -> convert_genome::cli::Sex {
+    match sex {
+        Sex::Male => convert_genome::cli::Sex::Male,
+        Sex::Female => convert_genome::cli::Sex::Female,
+        Sex::Unknown => convert_genome::cli::Sex::Unknown,
     }
 }
 
@@ -243,6 +228,7 @@ fn download_reference(
     )
     .into())
 }
+
 
 /// Decompresses a gzipped file into `dest`, which appears only once complete.
 ///
@@ -411,19 +397,6 @@ fn conversion_cache_dir(input_path: &Path, cache_root: Option<&Path>) -> PathBuf
     root.join(format!("{}.{key}.gnomon_cache", cache_stem(input_path)))
 }
 
-/// The prefix a default run names its results after when `input_path` needs conversion:
-/// `{parent}/{stem}.gnomon_cache/genotypes`, where those results have always landed. It
-/// is not the converted fileset, which sits in a generation directory below it. `None`
-/// for PLINK inputs, which name results after their own prefix.
-pub fn default_output_prefix(input_path: &Path) -> Option<PathBuf> {
-    match detect_input_format(input_path)? {
-        InputFormat::Plink => None,
-        InputFormat::Vcf | InputFormat::Bcf | InputFormat::Dtc => {
-            Some(get_cache_dir(input_path).join("genotypes"))
-        }
-    }
-}
-
 /// File recording the conversion parameters a cache was produced under.
 const CACHE_PARAMS_FILE: &str = "conversion_params.txt";
 
@@ -451,7 +424,7 @@ fn cache_params_fingerprint(
         None => String::new(),
     };
     format!(
-        "v7\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
+        "v8\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
         named(panel),
         named(reference)
     )
@@ -464,12 +437,17 @@ fn file_identity(path: &Path) -> Option<(u64, u128)> {
     Some((metadata.len(), modified.as_nanos()))
 }
 
-/// Runs the converter. An input whose build it cannot tell stops, naming the option that states it.
+/// Runs the converter. An input whose build it cannot tell, or that cannot be lifted with a panel, stops,
+/// naming the options that help.
 fn run_converter(config: ConversionConfig) -> Result<(), Box<dyn Error + Send + Sync>> {
     match convert_dtc_file(config) {
         Ok(_) => Ok(()),
         Err(error) if error.is::<UnclearBuild>() => Err(format!(
             "{error} Use --build GRCh37 or --build GRCh38. The positions then stay as they are, so score files and models have to be on that build too."
+        )
+        .into()),
+        Err(error) if error.to_string().contains("does not name its homozygous reference sites") => Err(format!(
+            "{error} For a file on GRCh37, add --build GRCh37, with a --panel and score files on GRCh37 too."
         )
         .into()),
         Err(error) => Err(error.into()),
@@ -778,13 +756,18 @@ fn prune_superseded_generations(cache_dir: &Path, current: &Path, fingerprint: &
     }
 }
 
+/// The number of samples a VCF or BCF header lists.
+fn variant_file_sample_count(path: &Path) -> Result<usize, Box<dyn Error + Send + Sync>> {
+    Ok(VariantFile::open(path)?.sample_names().len())
+}
+
 /// How to convert a genotype file.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ConvertOptions<'a> {
     /// The genome FASTA for a DTC file or a panel. Without one the converter downloads it.
     pub reference: Option<&'a Path>,
     /// The genome build to write, GRCh38 when none is given.
-    pub build: Option<&'a str>,
+    pub build: Option<GenomeBuild>,
     /// The VCF of a reference panel to place SNV calls on. One that fits none of its site's alleles
     /// is left missing.
     pub panel: Option<&'a Path>,
@@ -792,18 +775,8 @@ pub struct ConvertOptions<'a> {
     pub sex: Option<Sex>,
     /// Leave the calls of VCF and BCF records missing that failed a filter.
     pub set_failed_calls_missing: bool,
-    /// The directory of `--out PREFIX`, to keep conversions there and not beside the input.
+    /// Where the conversions go. Without one they stay beside the input.
     pub cache_root: Option<&'a Path>,
-}
-
-/// Where a run with `--out` keeps its conversions, and the scores it downloads: beside its results.
-pub fn cache_beside(out: &Path) -> PathBuf {
-    out.with_file_name("gnomon_score_cache")
-}
-
-/// The number of samples a VCF or BCF header lists.
-fn variant_file_sample_count(path: &Path) -> Result<usize, Box<dyn Error + Send + Sync>> {
-    Ok(VariantFile::open(path)?.sample_names().len())
 }
 
 /// The prefix of the PLINK fileset at `input_path`, or of the one that its VCF, BCF or DTC file is
@@ -819,6 +792,7 @@ pub fn ensure_plink_format(
     options: &ConvertOptions<'_>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let ConvertOptions { reference, build, panel, sex, set_failed_calls_missing, cache_root } = *options;
+    let build_name = build.map(GenomeBuild::name);
     let format = detect_input_format(input_path).ok_or_else(|| {
         format!(
             "Could not determine input format for '{}'. \
@@ -830,8 +804,6 @@ pub fn ensure_plink_format(
     match format {
         InputFormat::Plink => Ok(input_path.to_path_buf()),
         InputFormat::Vcf | InputFormat::Bcf => {
-            refuse_cut_bgzf(&mut File::open(input_path)?, input_path)?;
-
             // Conversion writes one genome, so a cohort would be merged into a single
             // sample. Refuse before anything else, a cached conversion included.
             let sample_count = variant_file_sample_count(input_path)?;
@@ -844,7 +816,8 @@ pub fn ensure_plink_format(
             }
 
             // Check cache validity
-            let cache_fingerprint = cache_params_fingerprint(build, panel, reference, sex, set_failed_calls_missing);
+            let cache_fingerprint =
+                cache_params_fingerprint(build_name, panel, reference, sex, set_failed_calls_missing);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -867,28 +840,20 @@ pub fn ensure_plink_format(
                 _ => unreachable!(),
             };
 
-            let assembly = build.unwrap_or("GRCh38").to_string();
-            let sex = if let Some(preset) = sex {
-                eprintln!("> Using the stated sex, without a pass that infers it.");
-                preset
-            } else {
-                let build_hint = parse_genome_build_hint(&assembly);
-                match infer_first_sample_sex(input_path, build_hint) {
-                    Ok(Some(sex)) => {
+            let assembly = build_name.unwrap_or("GRCh38").to_string();
+            let sample_sex = match sex {
+                Some(sex) => sex,
+                // Without --build the positions say which build the input is in.
+                None => match infer_first_sample_sex(input_path, build) {
+                    Ok(sex) => {
                         eprintln!("> Inferred the sample's sex from the input; the converted .fam has it.");
-                        to_convert_sex(sex)
-                    }
-                    Ok(None) => {
-                        eprintln!(
-                            "> Sex inference produced no sample calls; defaulting to Unknown"
-                        );
-                        Sex::Unknown
+                        sex.unwrap_or(Sex::Unknown)
                     }
                     Err(err) => {
-                        eprintln!("> Sex inference unavailable ({err}); defaulting to Unknown");
+                        eprintln!("> Sex could not be read from the input, continuing with unknown: {err}");
                         Sex::Unknown
                     }
-                }
+                },
             };
 
             publish_generation(&generation, &cache_fingerprint, |staging| {
@@ -907,10 +872,10 @@ pub fn ensure_plink_format(
                     output_format: OutputFormat::Plink,
                     sample_id: "sample".to_string(),
                     assembly,
-                    input_build: build.map(|b| b.to_string()),
+                    input_build: build_name.map(str::to_string),
                     include_reference_sites: true,
                     set_failed_calls_missing,
-                    sex: Some(sex),
+                    sex: Some(to_convert_sex(sample_sex)),
                     par_boundaries: None,
                     standardize: false,
                     panel: panel.map(|p| p.to_path_buf()),
@@ -941,7 +906,7 @@ pub fn ensure_plink_format(
         InputFormat::Dtc => {
             // Check cache validity
             // The converter finds the sex of a consumer file itself.
-            let cache_fingerprint = cache_params_fingerprint(build, panel, reference, None, false);
+            let cache_fingerprint = cache_params_fingerprint(build_name, panel, reference, None, false);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -955,7 +920,7 @@ pub fn ensure_plink_format(
             }
 
             // Determine build (default to GRCh38 for modern DTC tests)
-            let assembly = build.unwrap_or("GRCh38").to_string();
+            let assembly = build_name.unwrap_or("GRCh38").to_string();
 
             eprintln!("> Detected format: DTC text file");
             eprintln!("> Using genome build: {}", assembly);
@@ -993,7 +958,7 @@ pub fn ensure_plink_format(
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_else(|| "sample".to_string()),
                     assembly,
-                    input_build: build.map(|b| b.to_string()),
+                    input_build: build_name.map(str::to_string),
                     include_reference_sites: true,
                     set_failed_calls_missing: false,
                     sex: None,
@@ -1039,8 +1004,7 @@ mod tests {
         let path = dir.path().join("cut.vcf.gz");
         let text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tperson\n\
                     1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n";
-        let mut compressed = Vec::new();
-        noodles_bgzf::io::Writer::new(&mut compressed).write_all(text.as_bytes()).unwrap();
+        let compressed = compress(text.as_bytes(), 1000);
         fs::write(&path, &compressed[..compressed.len() - EOF_BLOCK.len()]).unwrap();
         let refused = ensure_plink_format(&path, &ConvertOptions::default()).unwrap_err().to_string();
         assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
@@ -1085,7 +1049,7 @@ mod tests {
         std::fs::write(&imputed_path, compress(imputed.as_bytes(), 100)).unwrap();
 
         for path in [&vcf_path, &bcf_path, &imputed_path] {
-            let error = ensure_plink_format(path, &ConvertOptions { build: Some("GRCh38"), ..ConvertOptions::default() })
+            let error = ensure_plink_format(path, &ConvertOptions::default())
                 .expect_err("a two-sample input must be refused")
                 .to_string();
             assert!(
@@ -1131,7 +1095,7 @@ mod tests {
 
         let options = ConvertOptions {
             reference: Some(&reference),
-            build: Some("GRCh38"),
+            build: Some(GenomeBuild::Grch38),
             panel: Some(&panel),
             sex: Some(Sex::Unknown),
             ..ConvertOptions::default()
@@ -1528,15 +1492,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn converted_inputs_name_default_results_after_their_cache_directory() {
-        assert_eq!(
-            default_output_prefix(Path::new("/data/sample.bcf")),
-            Some(PathBuf::from("/data/sample.gnomon_cache/genotypes"))
-        );
-        assert_eq!(default_output_prefix(Path::new("/data/arrays.bed")), None);
-    }
-
     fn staging_dir(cache_dir: &Path, name: &str) -> PathBuf {
         let dir = cache_dir.join(name);
         fs::create_dir_all(&dir).expect("mkdir staging");
@@ -1632,7 +1587,7 @@ mod tests {
         }
         fs::write(&input, text).expect("write");
 
-        let options = ConvertOptions { reference: Some(&reference), build: Some("GRCh38"), ..ConvertOptions::default() };
+        let options = ConvertOptions { reference: Some(&reference), build: Some(GenomeBuild::Grch38), ..ConvertOptions::default() };
         let prefix = ensure_plink_format(&input, &options).expect("convert");
         let bim = fs::read_to_string(prefix.with_extension("bim")).expect("read .bim");
         let bed = fs::read(prefix.with_extension("bed")).expect("read .bed");

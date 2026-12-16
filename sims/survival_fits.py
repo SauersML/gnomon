@@ -1,7 +1,7 @@
-"""How often `gnomon-calibrate` can fit a survival model with a competing event, and how close its risks come
+"""How often `gnomon` can fit a survival model with a competing event, and how close its risks come
 to the true ones (gnomon#2384).
 
-    python sims/survival_fits.py path/to/gnomon-calibrate [--draws 5] [--jobs 4] [--limit 600]
+    python sims/survival_fits.py path/to/gnomon [--draws 5] [--jobs 4] [--limit 600]
 
 Both events follow probit models with a constant score effect and an index linear in log age. People enter at
 ages 40 to 65 and are followed for 3 to 20 years. The score's mean and spread move with ancestry, as real scores
@@ -89,10 +89,10 @@ def case(binary, work, limit, n, effect, draw):
     leave = np.minimum(np.minimum(*ages), entry + rng.uniform(3, 20, n))
     events = [(age == leave).astype(int) for age in ages]
     write(f"{folder}/train.tsv", age_entry=entry, age_exit=leave, event_target=events[0], event_competing=events[1],
-          pgs=score, sex=sex, PC1=pcs[:, 0], PC2=pcs[:, 1])
+          score=score, sex=sex, PC1=pcs[:, 0], PC2=pcs[:, 1])
     pcs, sex, u, score = people(NEW_PEOPLE, rng)
     entry = rng.uniform(40, 65, NEW_PEOPLE)
-    write(f"{folder}/new.tsv", sample_id=range(NEW_PEOPLE), age_entry=entry, age_exit=entry + YEARS, pgs=score, sex=sex,
+    write(f"{folder}/new.tsv", sample_id=range(NEW_PEOPLE), age_entry=entry, age_exit=entry + YEARS, score=score, sex=sex,
           PC1=pcs[:, 0], PC2=pcs[:, 1])
 
     text, trained, seconds = run(binary, folder, limit, "train", "train.tsv", "--num-pcs", "2")

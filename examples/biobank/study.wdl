@@ -99,7 +99,7 @@ task analyze {
     # The pinned portable scorer and a Catalog scoring file for each uncached score.
     mkdir -p work/scorer
     tar -xf "~{scorer_archive}" -C work/scorer
-    scorer=$(find work/scorer -type f -name gnomon-score | head -n 1)
+    scorer=$(find work/scorer -type f -name gnomon | head -n 1)
     chmod +x "$scorer"
     weights=()
     for file in ~{sep=" " score_weights}; do

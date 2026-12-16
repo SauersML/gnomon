@@ -732,9 +732,9 @@ impl FitProgressObserver for CiFitProgress {
         // Emit initial log line
         let stage_name = ConsoleFitProgress::stage_message(stage);
         if total_variants > 0 {
-            println!("[PCA] {}... (0 / {} variants)", stage_name, total_variants);
+            eprintln!("[PCA] {}... (0 / {} variants)", stage_name, total_variants);
         } else {
-            println!("[PCA] {}...", stage_name);
+            eprintln!("[PCA] {}...", stage_name);
         }
     }
 
@@ -760,7 +760,7 @@ impl FitProgressObserver for CiFitProgress {
         if let Some(state) = inner.get_mut(&stage) {
             state.processed = processed_variants;
             if state.should_log() {
-                println!("{}", state.format_progress(stage));
+                eprintln!("{}", state.format_progress(stage));
                 state.mark_logged();
             }
         }
@@ -771,7 +771,7 @@ impl FitProgressObserver for CiFitProgress {
         if let Some(state) = inner.get_mut(&stage) {
             state.processed = state.processed.saturating_add(delta);
             if state.should_log() {
-                println!("{}", state.format_progress(stage));
+                eprintln!("{}", state.format_progress(stage));
                 state.mark_logged();
             }
         }
@@ -781,7 +781,7 @@ impl FitProgressObserver for CiFitProgress {
         let mut inner = self.inner.lock().unwrap();
         if let Some(state) = inner.get_mut(&stage) {
             state.begin_pass(pass, max_passes);
-            println!(
+            eprintln!(
                 "[PCA] {} • pass {pass}/{max_passes} • 0% (0 / {} variants)",
                 ConsoleFitProgress::stage_message(stage),
                 state.total.unwrap_or(0)
@@ -816,7 +816,7 @@ impl FitProgressObserver for CiFitProgress {
                     HumanBytes(processed_bytes),
                     HumanBytes(total)
                 );
-                println!("{}", msg);
+                eprintln!("{}", msg);
                 state.mark_logged();
             }
         }
@@ -825,7 +825,7 @@ impl FitProgressObserver for CiFitProgress {
     fn on_stage_finish(&self, stage: FitProgressStage) {
         let mut inner = self.inner.lock().unwrap();
         if let Some(state) = inner.remove(&stage) {
-            println!("{}", state.format_complete(stage));
+            eprintln!("{}", state.format_complete(stage));
         }
     }
 }
@@ -1094,9 +1094,9 @@ impl ProjectionProgressObserver for CiProjectionProgress {
         inner.insert(stage, CiStageState::new(total_variants));
         let label = projection_stage_label(stage);
         if total_variants > 0 {
-            println!("[PCA] {label}... (0 / {total_variants} variants)");
+            eprintln!("[PCA] {label}... (0 / {total_variants} variants)");
         } else {
-            println!("[PCA] {label}...");
+            eprintln!("[PCA] {label}...");
         }
     }
 
@@ -1116,13 +1116,13 @@ impl ProjectionProgressObserver for CiProjectionProgress {
                     let eta = estimate_eta(elapsed, state.processed, total)
                         .map(|eta| format!(" • ETA {}", format_duration(eta)))
                         .unwrap_or_default();
-                    println!(
+                    eprintln!(
                         "[PCA] {label} • {percent:.0}% ({} / {total} variants) • elapsed {}{eta}",
                         state.processed,
                         format_duration(elapsed)
                     );
                 } else {
-                    println!("[PCA] {label}... {} variants", state.processed);
+                    eprintln!("[PCA] {label}... {} variants", state.processed);
                 }
                 state.mark_logged();
             }
@@ -1144,7 +1144,7 @@ impl ProjectionProgressObserver for CiProjectionProgress {
             let elapsed = format_duration(state.stage_started.elapsed());
             let label = projection_stage_label(stage);
             let count = state.total.unwrap_or(state.processed);
-            println!("[PCA] {label} complete ({count} variants, {elapsed})");
+            eprintln!("[PCA] {label} complete ({count} variants, {elapsed})");
         }
     }
 }
