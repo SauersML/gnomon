@@ -7,7 +7,7 @@ on:
     paths:
       - 'examples/misc/convert_score.py'
       - 'examples/tests/test_convert_score.py'
-      - 'tests/gnomon_all_parity.sh'
+      - 'tests/**'
       - 'score/**'
       - 'cli/convert_genome.rs'
       - 'Cargo.toml'
@@ -19,7 +19,7 @@ on:
     paths:
       - 'examples/misc/convert_score.py'
       - 'examples/tests/test_convert_score.py'
-      - 'tests/gnomon_all_parity.sh'
+      - 'tests/**'
       - 'score/**'
       - 'cli/convert_genome.rs'
       - 'Cargo.toml'
@@ -103,3 +103,6 @@ jobs:
 
       - name: Run convert_score example
         run: python examples/misc/convert_score.py
+
+      - name: Check consumer files with known answers
+        run: python tests/array_known_answers.py

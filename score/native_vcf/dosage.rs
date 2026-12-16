@@ -184,6 +184,8 @@ pub(super) fn dosage_from_values<I>(
 where
     I: Iterator<Item = Result<Option<Dose>, DecodeError>>,
 {
+    // A record without an ALT may still write one dosage, of the allele nobody carries.
+    let alt_count = alt_count.max(1);
     if alt_index == 0 || alt_index > alt_count {
         return Err("ALT allele index is out of range".into());
     }
@@ -246,6 +248,10 @@ pub(super) fn gp_from_values<I>(
 where
     I: Iterator<Item = Result<Option<Dose>, DecodeError>>,
 {
+    if alt_count == 0 {
+        // Without an ALT there is one genotype, and its probability says no more than GT does.
+        return Ok(None);
+    }
     if alt_index == 0 || alt_index > alt_count {
         return Err(format!(
             "ALT allele index {alt_index} is out of range for {alt_count} alternate alleles"
