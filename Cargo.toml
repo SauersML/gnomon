@@ -73,9 +73,7 @@ flate2 = "1.1.5"
 ndarray = { version = "0.17.1", features = ["serde", "rayon"] }
 serde = { version = "1.0.228", features = ["derive"] }
 thiserror = "2.0.17"
-toml = "0.9.7"
 polars = { version = "0.51.0", features = ["csv", "ndarray", "parquet"] }
-wolfe_bfgs = "0.2.2"
 log = "0.4.28"
 faer = "0.23.2"
 spindle = "0.2.6"
@@ -91,8 +89,6 @@ rustls = { version = "0.23.36", features = ["ring"] }
 # the fitted model's values.
 serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
 sysinfo = "0.30.12"
-ratatui = "0.30"
-crossterm = "0.28.1"
 
 # Built-in model download and caching
 ureq = "2.10"
@@ -105,7 +101,7 @@ blake3 = "1.8.4"
 fs4 = "0.13.1"
 
 infer_sex = "0.1.0"
-convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "f7d0c0323e6e3ad71fe68523930b64a0d8329ae7" }
+convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "e6f516921e4930bb1d0fe73fc65218adf947563e" }
 
 planus = "=1.1.1" # cf. https://github.com/pola-rs/polars/issues/24208
 
