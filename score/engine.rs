@@ -1030,8 +1030,9 @@ impl Sizes {
         let started = 1 + shape.planners + shape.own.max(1);
         // A piece may fill all it may keep of the last ones, and then need as much of another kind.
         let piece = shape.piece_bytes.saturating_mul(2).saturating_add(self.beside);
+        // The workers' own cells are added into one more set at the end.
         self.cells
-            .saturating_mul(shape.own.max(1))
+            .saturating_mul(shape.own + 1)
             .saturating_add(piece.saturating_mul(shape.pieces))
             .saturating_add(self.scratch.saturating_mul(self.threads))
             .saturating_add(self.stack.saturating_mul(started))
@@ -1422,6 +1423,10 @@ mod tests {
         let many = Sizes { cells: 1 << 30, ..sizes };
         let shared = many.shape(Split::Decide, usize::MAX).unwrap();
         assert_eq!((shared.own, shared.planners), (0, 8));
+        let twice = Sizes { cells: 2 * sizes.cells, ..sizes };
+        for (shape, sets) in [(few, 17), (shared, 1)] {
+            assert_eq!(twice.bytes(shape) - sizes.bytes(shape), sets * sizes.cells);
+        }
         let tight = many.shape(Split::Decide, many.bytes(shared) - 1).unwrap();
         assert!(many.bytes(tight) < many.bytes(shared) && tight.own == 0);
         let least = many.shape(Split::Decide, 1 << 30).unwrap_err();
