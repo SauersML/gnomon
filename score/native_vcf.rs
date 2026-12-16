@@ -558,6 +558,13 @@ impl<'a> RecordAccumulator<'a> {
         self.totals.apply(self.rules_by_key);
     }
 
+    /// Gives back the queues of the batches applied so far.
+    fn release(&mut self) {
+        self.totals.unapplied = Vec::new();
+        self.totals.unapplied_runs = Vec::new();
+        self.totals.unapplied_weights = Vec::new();
+    }
+
     /// What the accumulator holds between batches besides [`RecordAccumulator::bytes`]: the
     /// records taken at a position not yet decided and those waiting inside blocks, the buffers of
     /// its queues, which keep their size once emptied, and with `--unmatched-report`, the alleles seen kept so far.
@@ -3023,11 +3030,14 @@ fn decode_vcf_line(
         });
     }
     let mut record = noodles_vcf::Record::default();
-    let fit = VcfReader::new(line)
+    let mut fit = VcfReader::new(line)
         .read_record(&mut record)
         .map_err(Into::into)
         .and_then(|_| decode_scored_record(&record, inside, context, decoded, share));
     share.give(read);
+    if let Ok(Fit::Beyond { need, .. }) = &mut fit {
+        *need = need.saturating_add(read);
+    }
     fit
 }
 

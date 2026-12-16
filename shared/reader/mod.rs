@@ -99,6 +99,7 @@ impl VariantFile {
         };
         let header = header.warned(object.path());
         text.consume(len);
+        stream.release(&mut text, bgzf::MAX_DATA_LEN);
         Ok(Self {
             object,
             format,

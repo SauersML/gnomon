@@ -51,6 +51,14 @@ impl Bytes {
         self.buf.reserve((self.len + extra).saturating_sub(self.buf.len()));
     }
 
+    /// Gives back what the buffer holds past the filled bytes and untouched room for `extra` more.
+    fn release(&mut self, extra: usize) {
+        let kept = self.len + extra;
+        self.buf.truncate(self.len);
+        self.buf.shrink_to(if self.buf.capacity() < kept { self.len } else { kept });
+        self.buf.reserve_exact(extra);
+    }
+
     fn commit(&mut self, amt: usize) {
         self.len += amt;
     }
@@ -208,6 +216,17 @@ impl InflatedStream {
             Input::Blocks(blocks) => (blocks.compressed.touched(), blocks.compressed.capacity()),
             Input::Plain { .. } | Input::Gzip(_) | Input::Done => (self.fallback, 0),
         }
+    }
+
+    /// Gives back what `text` and this stream's buffers hold besides the bytes still to be used
+    /// and room for `room` bytes of text.
+    pub(crate) fn release(&mut self, text: &mut Bytes, room: usize) {
+        if let Input::Blocks(blocks) = &mut self.input {
+            blocks.compressed.consume(std::mem::take(&mut blocks.next));
+            blocks.compressed.release(0);
+            blocks.frames = Vec::new();
+        }
+        text.release(room);
     }
 
     /// The most bytes held besides [`Self::compressed`]: those fetched ahead of the reader.
