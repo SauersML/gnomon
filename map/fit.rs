@@ -1858,7 +1858,6 @@ impl HwePcaModel {
                     source,
                     block_capacity,
                     product_chunk,
-                    statistics.len(),
                     statistics.scaler.clone(),
                     ld_weights_arc.clone(),
                     gram_progress_handle,
@@ -1929,7 +1928,6 @@ impl HwePcaModel {
                     source,
                     block_capacity,
                     product_chunk,
-                    variant_count,
                     scaler.clone(),
                     ld_weights_arc.clone(),
                     Some(StageProgressHandle::new(
@@ -2269,7 +2267,6 @@ where
         source: &'a mut S,
         block_capacity: usize,
         product_chunk: usize,
-        observed_variants: usize,
         scaler: HweScaler,
         ld_weights: Option<Arc<[f64]>>,
         progress: Option<StageProgressHandle<P>>,
@@ -2282,8 +2279,8 @@ where
             block_capacity,
             product_chunk,
             scale,
+            observed_variants: scaler.scales.len(),
             scaler,
-            observed_variants,
             ld_weights,
             progress,
         }
@@ -4518,7 +4515,7 @@ mod tests {
     ) -> (HweScaler, Vec<f64>) {
         let n_variants = data.len() / n_samples;
         let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("dense source");
-        let (scaler, _, observed, weights) = compute_stats_and_ld_weights(
+        let (statistics, weights) = compute_stats_and_ld_weights(
             &mut source,
             block_capacity,
             windows.clone(),
@@ -4527,8 +4524,8 @@ mod tests {
             par,
         )
         .expect("ld weights");
-        assert_eq!(observed, n_variants);
-        (scaler, weights.weights)
+        assert_eq!(statistics.len(), n_variants);
+        (statistics.scaler, weights.weights)
     }
 
     fn assert_ld_weights_match_reference(data: &[f64], n_samples: usize, windows: &LdWindows) {
@@ -5138,9 +5135,9 @@ mod tests {
             Arc::new(NoopFitProgress),
             FitProgressStage::AlleleStatistics,
         );
-        let (scaler, _, observed) = compute_variant_statistics(&mut source, 8, Par::Seq, progress)
+        let statistics = compute_variant_statistics(&mut source, 8, Par::Seq, progress)
             .expect("the first traversal succeeds");
-        let operator = covariance_operator(&mut source, 8, observed, scaler);
+        let operator = covariance_operator(&mut source, 8, statistics.scaler);
         let error = compute_covariance_eigenpairs(&operator, Par::Seq, 3, None)
             .err()
             .expect("the second traversal fails");
@@ -5295,7 +5292,7 @@ mod tests {
         for par in [Par::Seq, Par::rayon(4)] {
             let mut source =
                 DenseBlockSource::new(&data, N_SAMPLES, n_variants).expect("dense source");
-            let (scaler, _, _, weights) = compute_stats_and_ld_weights(
+            let (VariantStatistics { scaler, .. }, weights) = compute_stats_and_ld_weights(
                 &mut source,
                 4,
                 config.clone(),
@@ -5433,43 +5430,40 @@ mod tests {
                 let progress = Arc::new(NoopFitProgress);
                 let mut decoded =
                     DenseBlockSource::new(&logical, N_SAMPLES, N_VARIANTS).expect("dense source");
-                let (decoded_scaler, decoded_sums, decoded_count, decoded_weights) =
-                    compute_stats_and_ld_weights(
-                        &mut decoded,
-                        8,
-                        config.clone(),
-                        N_VARIANTS,
-                        &progress,
-                        par,
-                    )
-                    .expect("decoded pass");
+                let (decoded_statistics, decoded_weights) = compute_stats_and_ld_weights(
+                    &mut decoded,
+                    8,
+                    config.clone(),
+                    N_VARIANTS,
+                    &progress,
+                    par,
+                )
+                .expect("decoded pass");
                 let mut packed = DirectPackedSource::new(&physical, N_SAMPLES, N_VARIANTS)
                     .with_match_kinds(kinds.clone());
-                let (packed_scaler, packed_sums, packed_count, packed_weights) =
-                    compute_stats_and_ld_weights(
-                        &mut packed,
-                        8,
-                        config.clone(),
-                        N_VARIANTS,
-                        &progress,
-                        par,
-                    )
-                    .expect("packed pass");
+                let (packed_statistics, packed_weights) = compute_stats_and_ld_weights(
+                    &mut packed,
+                    8,
+                    config.clone(),
+                    N_VARIANTS,
+                    &progress,
+                    par,
+                )
+                .expect("packed pass");
 
-                assert_eq!(decoded_count, packed_count);
                 assert_eq!(
                     bits(&decoded_weights.weights),
                     bits(&packed_weights.weights)
                 );
-                assert_eq!(
-                    bits(decoded_scaler.allele_frequencies()),
-                    bits(packed_scaler.allele_frequencies())
-                );
-                assert_eq!(
-                    bits(decoded_scaler.variant_scales()),
-                    bits(packed_scaler.variant_scales())
-                );
-                assert_eq!(bits(&decoded_sums), bits(&packed_sums));
+                let [decoded, packed] =
+                    [&decoded_statistics, &packed_statistics].map(|statistics| {
+                        [
+                            bits(&statistics.scaler.frequencies),
+                            bits(&statistics.scaler.scales),
+                            bits(&statistics.standardized_sums_sq),
+                        ]
+                    });
+                assert_eq!(decoded, packed);
                 assert!(
                     decoded_weights
                         .weights
@@ -6178,27 +6172,18 @@ mod tests {
             *value = 2.0 - *value;
         }
 
-        let mut stats_source =
-            DenseBlockSource::new(&oriented, N_SAMPLES, N_VARIANTS).expect("stats source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed) =
-            compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
-                .expect("variant statistics");
+        let scaler = scaler_of(&oriented, N_SAMPLES);
 
         let mut general_source =
             DenseBlockSource::new(&oriented, N_SAMPLES, N_VARIANTS).expect("general source");
-        let general =
-            covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+        let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
 
         let mut kinds = vec![MatchKind::Exact; N_VARIANTS];
         kinds[SWAPPED] = MatchKind::Swap;
         let mut direct =
             DirectPackedSource::new(&physical, N_SAMPLES, N_VARIANTS).with_match_kinds(kinds);
         let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+        let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
 
         let rhs = Mat::<f64>::from_fn(N_SAMPLES, 5, |row, col| {
             ((row * 11 + col * 7) % 13) as f64 - 6.0
@@ -6240,25 +6225,16 @@ mod tests {
             }
         }
 
-        let mut stats_source =
-            DenseBlockSource::new(&selected, n_samples, N_VARIANTS).expect("stats source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed) =
-            compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
-                .expect("variant statistics");
+        let scaler = scaler_of(&selected, n_samples);
 
         let mut general_source =
             DenseBlockSource::new(&selected, n_samples, N_VARIANTS).expect("general source");
-        let general =
-            covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+        let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
 
         let mut direct = DirectPackedSource::new(&physical, PHYSICAL_SAMPLES, N_VARIANTS)
             .with_sample_selection(sample_selection);
         let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+        let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
 
         let rhs = Mat::<f64>::from_fn(n_samples, 5, |row, col| {
             ((row * 11 + col * 7) % 13) as f64 - 6.0
@@ -6284,27 +6260,31 @@ mod tests {
         );
     }
 
+    /// What a fit standardizes the variants of `data` with.
+    fn scaler_of(data: &[f64], n_samples: usize) -> HweScaler {
+        let n_variants = data.len() / n_samples;
+        let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("source");
+        let progress = StageProgressHandle::new(
+            Arc::new(NoopFitProgress),
+            FitProgressStage::AlleleStatistics,
+        );
+        compute_variant_statistics(&mut source, n_variants, Par::Seq, progress)
+            .expect("variant statistics")
+            .scaler
+    }
+
     /// Builds a streaming covariance operator over `source`, pinning the
     /// progress-observer type parameter for a test with no progress output.
     fn covariance_operator<S>(
         source: &mut S,
         block_capacity: usize,
-        observed_variants: usize,
         scaler: HweScaler,
     ) -> StandardizedCovarianceOp<'_, S, NoopFitProgress>
     where
         S: VariantBlockSource + Send,
         S::Error: Error + Send + Sync + 'static,
     {
-        StandardizedCovarianceOp::new(
-            source,
-            block_capacity,
-            block_capacity,
-            observed_variants,
-            scaler,
-            None,
-            None,
-        )
+        StandardizedCovarianceOp::new(source, block_capacity, block_capacity, scaler, None, None)
     }
 
     /// The packed 2-bit kernel must compute the same operator application as
@@ -6332,27 +6312,13 @@ mod tests {
             }
         }
 
-        let mut stats_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed_variants) =
-            compute_variant_statistics(&mut stats_source, BLOCK_CAPACITY, Par::Seq, stats_progress)
-                .expect("variant statistics");
-        assert_eq!(observed_variants, N_VARIANTS);
+        let scaler = scaler_of(&data, N_SAMPLES);
 
         // General path: a source with no packed view at all, so the operator
         // decodes f64 tiles and multiplies them with faer.
         let mut general_source =
             DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
-        let general = covariance_operator(
-            &mut general_source,
-            BLOCK_CAPACITY,
-            observed_variants,
-            scaler.clone(),
-        );
+        let general = covariance_operator(&mut general_source, BLOCK_CAPACITY, scaler.clone());
 
         // Packed path: the same genotypes behind the 2-bit cache, warmed by one
         // full traversal so `hard_call_packed` has something to hand out.
@@ -6364,8 +6330,7 @@ mod tests {
             packed_cache.hard_call_packed().is_some(),
             "the 2-bit cache must be warm, or this test compares the general path with itself"
         );
-        let packed =
-            covariance_operator(&mut packed_cache, BLOCK_CAPACITY, observed_variants, scaler);
+        let packed = covariance_operator(&mut packed_cache, BLOCK_CAPACITY, scaler);
 
         for &ncols in &[1usize, 3, 4, 5, 8, 31, 32, 33, 40, 48, 49, 53] {
             let rhs = Mat::<f64>::from_fn(N_SAMPLES, ncols, |row, col| {
@@ -6437,15 +6402,7 @@ mod tests {
                 }
             }
 
-            let mut stats_source =
-                DenseBlockSource::new(&logical, n_samples, N_VARIANTS).expect("stats source");
-            let stats_progress = StageProgressHandle::new(
-                Arc::new(NoopFitProgress),
-                FitProgressStage::AlleleStatistics,
-            );
-            let (scaler, _, observed) =
-                compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
-                    .expect("variant statistics");
+            let scaler = scaler_of(&logical, n_samples);
 
             let rhs = Mat::<f64>::from_fn(n_samples, WIDTH, |row, col| {
                 (((row * 31 + col * 17) % 29) as f64 - 14.0) / 7.0
@@ -6453,10 +6410,9 @@ mod tests {
 
             let mut general_source =
                 DenseBlockSource::new(&logical, n_samples, N_VARIANTS).expect("general source");
-            let general =
-                covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+            let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
             let mut expected_out = Mat::<f64>::zeros(n_samples, WIDTH);
-            let mut expected_factor = Mat::<f64>::zeros(observed, WIDTH);
+            let mut expected_factor = Mat::<f64>::zeros(N_VARIANTS, WIDTH);
             general
                 .apply_with_factor(
                     expected_out.as_mut(),
@@ -6471,7 +6427,7 @@ mod tests {
                 direct = direct.with_sample_selection(rows.clone());
             }
             let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-            let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+            let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
             let packed_products = |threads: usize| {
                 rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
@@ -6479,7 +6435,7 @@ mod tests {
                     .expect("thread pool")
                     .install(|| {
                         let mut out = Mat::<f64>::zeros(n_samples, WIDTH);
-                        let mut factor = Mat::<f64>::zeros(observed, WIDTH);
+                        let mut factor = Mat::<f64>::zeros(N_VARIANTS, WIDTH);
                         assert!(
                             packed.try_apply_hardcall_packed(
                                 out.as_mut(),
@@ -6544,23 +6500,14 @@ mod tests {
                 *value = f64::NAN;
             }
         }
-        let mut stats_source =
-            DenseBlockSource::new(&genotypes, N_SAMPLES, N_VARIANTS).expect("stats source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed) =
-            compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
-                .expect("variant statistics");
+        let scaler = scaler_of(&genotypes, N_SAMPLES);
 
         let mut general_source =
             DenseBlockSource::new(&genotypes, N_SAMPLES, N_VARIANTS).expect("general source");
-        let general =
-            covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+        let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
         let mut direct = DirectPackedSource::new(&genotypes, N_SAMPLES, N_VARIANTS);
         let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+        let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
 
         let column_norm = |matrix: &Mat<f64>, col: usize| {
             (0..matrix.nrows())
@@ -6590,7 +6537,7 @@ mod tests {
                 }
             }
             let mut decoded = Mat::<f64>::zeros(N_SAMPLES, WIDTH);
-            let mut decoded_factor = Mat::<f64>::zeros(observed, WIDTH);
+            let mut decoded_factor = Mat::<f64>::zeros(N_VARIANTS, WIDTH);
             general
                 .apply_with_factor(
                     decoded.as_mut(),
@@ -6605,7 +6552,7 @@ mod tests {
                 .fold(0.0f64, f64::max);
             let factor_norm = (norm * (N_SAMPLES - 1) as f64).sqrt();
             let mut image = Mat::<f64>::zeros(N_SAMPLES, WIDTH);
-            let mut factor = Mat::<f64>::zeros(observed, WIDTH);
+            let mut factor = Mat::<f64>::zeros(N_VARIANTS, WIDTH);
             assert!(packed.try_apply_hardcall_packed(
                 image.as_mut(),
                 Some(factor.as_mut()),
@@ -6653,24 +6600,15 @@ mod tests {
                 }
             }
 
-            let mut stats_source =
-                DenseBlockSource::new(&logical, n_samples, N_VARIANTS).expect("stats source");
-            let stats_progress = StageProgressHandle::new(
-                Arc::new(NoopFitProgress),
-                FitProgressStage::AlleleStatistics,
-            );
-            let (scaler, _, observed) =
-                compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
-                    .expect("variant statistics");
+            let scaler = scaler_of(&logical, n_samples);
 
             // Xᵀ, from the tile path's factor image of the identity.
             let mut general_source =
                 DenseBlockSource::new(&logical, n_samples, N_VARIANTS).expect("general source");
-            let general =
-                covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+            let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
             let identity = Mat::<f64>::identity(n_samples, n_samples);
             let mut discarded = Mat::<f64>::zeros(n_samples, n_samples);
-            let mut transpose = Mat::<f64>::zeros(observed, n_samples);
+            let mut transpose = Mat::<f64>::zeros(N_VARIANTS, n_samples);
             general
                 .apply_with_factor(
                     discarded.as_mut(),
@@ -6682,7 +6620,7 @@ mod tests {
             let scale = 1.0 / (n_samples as f64 - 1.0);
 
             for width in [1usize, 5, 13] {
-                let rhs = Mat::<f64>::from_fn(observed, width, |row, col| {
+                let rhs = Mat::<f64>::from_fn(N_VARIANTS, width, |row, col| {
                     (((row * 13 + col * 7) % 17) as f64 - 8.0) / 5.0
                 });
                 let mut expected_image = Mat::<f64>::zeros(n_samples, width);
@@ -6693,7 +6631,7 @@ mod tests {
                     rhs.as_ref(),
                     1.0,
                 );
-                let mut expected_out = Mat::<f64>::zeros(observed, width);
+                let mut expected_out = Mat::<f64>::zeros(N_VARIANTS, width);
                 mul_rows(
                     expected_out.as_mut(),
                     Accum::Replace,
@@ -6707,7 +6645,7 @@ mod tests {
                     direct = direct.with_sample_selection(rows.clone());
                 }
                 let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-                let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler.clone());
+                let packed = covariance_operator(&mut cached, N_VARIANTS, scaler.clone());
                 assert!(
                     packed.packed_gram_available(),
                     "the packed view must serve the variant side"
@@ -6719,7 +6657,7 @@ mod tests {
                         .expect("thread pool")
                         .install(|| {
                             let mut image = Mat::<f64>::zeros(n_samples, width);
-                            let mut out = Mat::<f64>::zeros(observed, width);
+                            let mut out = Mat::<f64>::zeros(N_VARIANTS, width);
                             assert!(
                                 packed.try_apply_gram_packed(
                                     image.as_mut(),
@@ -6789,23 +6727,14 @@ mod tests {
                 *value = f64::NAN;
             }
         }
-        let mut stats_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("stats source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed) =
-            compute_variant_statistics(&mut stats_source, N_VARIANTS, Par::Seq, stats_progress)
-                .expect("variant statistics");
+        let scaler = scaler_of(&data, N_SAMPLES);
 
         let mut general_source =
             DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("general source");
-        let general =
-            covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+        let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
         let mut direct = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
         let mut cached = CachedVariantBlockSource::new(&mut direct, 1 << 30);
-        let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+        let packed = covariance_operator(&mut cached, N_VARIANTS, scaler);
         assert!(!general.packed_gram_available());
         assert!(packed.packed_gram_available());
 
@@ -6853,7 +6782,7 @@ mod tests {
             .as_ref()
             .expect("the variant side lifts its cross-products");
         let mut discarded = Mat::<f64>::zeros(N_SAMPLES, COMPONENTS);
-        let mut expected = Mat::<f64>::zeros(observed, COMPONENTS);
+        let mut expected = Mat::<f64>::zeros(N_VARIANTS, COMPONENTS);
         general
             .apply_with_factor(
                 discarded.as_mut(),
@@ -6865,7 +6794,7 @@ mod tests {
         let mut magnitude = 0.0f64;
         let mut max_diff = 0.0f64;
         for col in 0..COMPONENTS {
-            for row in 0..observed {
+            for row in 0..N_VARIANTS {
                 magnitude = magnitude.max(expected[(row, col)].abs());
                 max_diff = max_diff.max((expected[(row, col)] - cross_products[(row, col)]).abs());
             }
@@ -6974,16 +6903,7 @@ mod tests {
         const CHUNK: usize = 16;
 
         let data = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
-        let mut stats_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
-        let stats_progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let (scaler, _, observed_variants) =
-            compute_variant_statistics(&mut stats_source, CHUNK, Par::Seq, stats_progress)
-                .expect("variant statistics");
-        assert_eq!(observed_variants, N_VARIANTS);
+        let scaler = scaler_of(&data, N_SAMPLES);
 
         let rhs = Mat::<f64>::from_fn(N_SAMPLES, 12, |row, col| {
             ((row * 31 + col * 17) % 29) as f64 - 14.0
@@ -6993,13 +6913,12 @@ mod tests {
             let mut source =
                 DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source");
             let mut image = Mat::<f64>::zeros(N_SAMPLES, rhs.ncols());
-            let mut factor = Mat::<f64>::zeros(observed_variants, rhs.ncols());
+            let mut factor = Mat::<f64>::zeros(N_VARIANTS, rhs.ncols());
             {
                 let operator = StandardizedCovarianceOp::<_, NoopFitProgress>::new(
                     &mut source,
                     capacity,
                     CHUNK,
-                    observed_variants,
                     scaler.clone(),
                     None,
                     None,
