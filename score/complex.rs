@@ -561,6 +561,7 @@ mod tests {
                 rules.push(GroupedComplexRule {
                     locus_chr_pos: ("22".to_string(), 1000 + rule_idx),
                     possible_contexts,
+                    one_allele: rng.below(num_contexts),
                     score_applications,
                     reference_declared: false,
                 });
@@ -571,6 +572,7 @@ mod tests {
                 possible_contexts: (0..6)
                     .map(|variant| (BimRowIndex(variant), "G".to_string(), "A".to_string()))
                     .collect(),
+                one_allele: 0,
                 score_applications: vec![
                     ScoreInfo {
                         effect_allele: "G".to_string(),
@@ -736,7 +738,10 @@ mod tests {
                     };
                     // A row whose REF is allele 2 has allele 1 as its ALT.
                     let copies = if site.first_is_reference()[context] { allele1 } else { 2 - allele1 };
-                    called[site.row_variants()[context]].push(copies);
+                    let called = &mut called[site.row_variants()[context]];
+                    if called.is_empty() || context < rows.len() - rule.one_allele {
+                        called.push(copies);
+                    }
                 }
                 // Each variant's copies: Some(Ok) when its calls agree, Some(Err) when they do not.
                 let copies: Vec<Option<Result<u32, ()>>> = called
@@ -905,6 +910,7 @@ mod tests {
                 .enumerate()
                 .map(|(row, (allele1, allele2, _))| (BimRowIndex(row as u64), allele1.to_string(), allele2.to_string()))
                 .collect(),
+            one_allele: 0,
             score_applications: applications
                 .iter()
                 .map(|&(effect, other, weight)| ScoreInfo {
@@ -1098,6 +1104,7 @@ mod tests {
         let rules = vec![GroupedComplexRule {
             locus_chr_pos: ("22".to_string(), 1),
             possible_contexts: vec![(BimRowIndex(last_variant), "A".to_string(), "G".to_string())],
+            one_allele: 0,
             score_applications: vec![ScoreInfo {
                 effect_allele: "A".to_string(),
                 other_allele: "G".to_string(),
@@ -1234,12 +1241,15 @@ struct SiteRows<'p> {
     variants: &'p [usize],
     /// Whether each context's ALT is its allele 1: its REF is allele 2.
     alternate_is_allele1: &'p [bool],
+    /// How many contexts name both of their alleles. The ones after them hold one allele alone.
+    naming: usize,
 }
 
 /// The outcome of one application for `genotypes` on its `matching` contexts. A variant's copies
 /// of its ALT is the one value its called rows agree on: its rows are measurements of one
-/// quantity, and a missing call is no measurement. The site's REF copies are the ploidy, two on a
-/// `.bed`, less every ALT's at the site; a variant's own REF copies are two less its ALT's.
+/// quantity, and a missing call is no measurement. A row holding one allele alone, which may be a
+/// probe for another allele than the variant's, is read where no other row has a call. The site's
+/// REF copies are the ploidy, two on a `.bed`, less every ALT's at the site; a variant's own REF copies are two less its ALT's.
 fn resolve_outcome(
     exact: &ExactPlan,
     score_info: &ScoreInfo,
@@ -1259,6 +1269,7 @@ fn resolve_outcome(
         let slot = &mut measured[rows.variants[context]];
         *slot = match *slot {
             Measured::Uncalled => Measured::Copies(copies),
+            called if context >= rows.naming => called,
             Measured::Copies(earlier) if earlier == copies => Measured::Copies(copies),
             _ => Measured::Disagreeing,
         };
@@ -1378,6 +1389,8 @@ struct RulePlan {
     row_variants: Vec<usize>,
     /// Whether each context's ALT is its allele 1.
     alternate_is_allele1: Vec<bool>,
+    /// How many contexts name both of their alleles.
+    naming: usize,
     applications: Vec<ApplicationPlan>,
 }
 
@@ -1386,6 +1399,7 @@ impl RulePlan {
         SiteRows {
             variants: &self.row_variants,
             alternate_is_allele1: &self.alternate_is_allele1,
+            naming: self.naming,
         }
     }
 }
@@ -1416,9 +1430,11 @@ impl RulePlan {
         let row_variants = site.row_variants().to_vec();
         // A row whose first written allele, allele 2, is its REF has allele 1 as its ALT.
         let alternate_is_allele1 = site.first_is_reference().to_vec();
+        let naming = num_contexts - rule.one_allele;
         let site_rows = SiteRows {
             variants: &row_variants,
             alternate_is_allele1: &alternate_is_allele1,
+            naming,
         };
         let group = |index: usize| {
             (
@@ -1473,6 +1489,7 @@ impl RulePlan {
             table_contexts,
             row_variants,
             alternate_is_allele1,
+            naming,
             applications,
         })
     }

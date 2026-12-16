@@ -87,7 +87,9 @@ the allele it holds is one of the score row's two. A person's copies of it are k
 they have none of the other. Alleles are taken as written, so an A/T or C/G site counts as
 it would with both alleles named. When the score's other allele goes on from the one the
 file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
-row does not match.
+row does not match. Where another row at the position names both alleles, as a second probe
+of an array does, a person's call there goes first, and the row with one allele fills in
+where that call is missing.
 
 #### Reference panels
 
