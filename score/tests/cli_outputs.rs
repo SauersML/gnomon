@@ -329,11 +329,10 @@ fn score_out_succeeds_on_a_read_only_input_directory() -> TestResult {
     Ok(())
 }
 
-/// Without `--out`, a score file in a directory gnomon cannot write still gets
-/// its sorted cache, under the user cache directory instead of beside it.
+/// A score file needs nothing written beside it.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_read_only_score_directory_caches_under_the_user_cache_directory() -> TestResult {
+fn a_read_only_score_directory_is_scored() -> TestResult {
     let tmp = tempdir()?;
     let (genotypes, _) = stage_inputs(&tmp.path().join("genotypes"))?;
     let scores = tmp.path().join("scores");
@@ -352,14 +351,6 @@ fn a_read_only_score_directory_caches_under_the_user_cache_directory() -> TestRe
 
     assert!(tmp.path().join("genotypes").join("cohort_w.sscore").is_file());
     assert_eq!(snapshot(&scores), scores_before);
-    let cached = snapshot(&cache_home.join("gnomon").join("score_cache"));
-    assert!(
-        cached
-            .keys()
-            .any(|path| path.to_string_lossy().ends_with(".sorted.gnomon.tsv")),
-        "no sorted cache under the user cache directory: {:?}",
-        cached.keys().collect::<Vec<_>>()
-    );
     Ok(())
 }
 
@@ -367,7 +358,7 @@ fn a_read_only_score_directory_caches_under_the_user_cache_directory() -> TestRe
 fn concurrent_score_runs_with_different_out_prefixes_agree() -> TestResult {
     let tmp = tempdir()?;
     let (genotypes, score) = stage_inputs(&tmp.path().join("inputs"))?;
-    // The last two prefixes share a directory, and therefore one score-file cache.
+    // The last two prefixes share a directory.
     let prefixes = [
         "results/a/eur",
         "results/b/eur",
@@ -501,70 +492,6 @@ fn a_score_file_updated_under_an_older_timestamp_is_scored_as_updated() -> TestR
             score.display()
         );
     }
-    Ok(())
-}
-
-/// The same through a directory of score files, where a previous run's converted
-/// copy beside the replaced source must not be scored in its place.
-#[test]
-fn a_score_directory_updated_under_an_older_timestamp_is_scored_as_updated() -> TestResult {
-    let tmp = tempdir()?;
-    let score_run = |scores: &Path, genotypes: &Path, cache_home: &Path| {
-        Command::new(SCORE_BIN)
-            .current_dir(tmp.path())
-            .env("XDG_CACHE_HOME", cache_home)
-            .arg(scores)
-            .arg(genotypes)
-            .output()
-    };
-    let inputs = tmp.path().join("inputs");
-    let (genotypes, native) = stage_inputs(&inputs)?;
-    let original = catalog_text(&fs::read_to_string(&native)?);
-    let updated = swap_alleles(&original, 2);
-    assert_eq!(updated.len(), original.len());
-    let scores = inputs.join("scores");
-    fs::create_dir(&scores)?;
-    let catalog = scores.join("catalog.txt");
-    fs::write(&catalog, &original)?;
-    let sscore = inputs.join("cohort_scores.sscore");
-    let cache_home = tmp.path().join("xdg");
-
-    assert_success(&score_run(&scores, &genotypes, &cache_home)?);
-    let before = fs::read(&sscore)?;
-    assert!(
-        scores.join("catalog.gnomon.tsv").is_file(),
-        "no converted copy was left beside the source"
-    );
-
-    let modified = fs::metadata(&catalog)?.modified()?;
-    fs::write(&catalog, &updated)?;
-    fs::File::options()
-        .write(true)
-        .open(&catalog)?
-        .set_times(fs::FileTimes::new().set_modified(modified))?;
-    assert_eq!(fs::metadata(&catalog)?.modified()?, modified);
-
-    fs::remove_file(&sscore)?;
-    assert_success(&score_run(&scores, &genotypes, &cache_home)?);
-    let repeat = fs::read(&sscore)?;
-    assert!(repeat != before, "the old version was scored");
-
-    // The catalog file is labelled by its directory's name, so the fresh copy sits in
-    // a directory of the same name.
-    let fresh = tmp.path().join("fresh").join("inputs");
-    let (fresh_genotypes, _) = stage_inputs(&fresh)?;
-    let fresh_scores = fresh.join("scores");
-    fs::create_dir(&fresh_scores)?;
-    fs::write(fresh_scores.join("catalog.txt"), &updated)?;
-    assert_success(&score_run(
-        &fresh_scores,
-        &fresh_genotypes,
-        &tmp.path().join("xdg-fresh"),
-    )?);
-    assert!(
-        repeat == fs::read(fresh.join("cohort_scores.sscore"))?,
-        "a repeat run differs from a cold run"
-    );
     Ok(())
 }
 

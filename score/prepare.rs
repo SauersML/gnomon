@@ -18,17 +18,16 @@ use crate::score::types::{
 };
 use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
 use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
+use crate::score::weights::Weights;
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
-use std::num::ParseFloatError;
 use std::path::{Path, PathBuf};
-use std::str::Utf8Error;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -37,9 +36,6 @@ mod cache;
 
 #[path = "prepare_parse.rs"]
 mod parse;
-
-#[path = "prepare_scores.rs"]
-mod scores;
 
 #[path = "prepare_blocks.rs"]
 pub mod blocks;
@@ -74,7 +70,7 @@ struct KeyedBimRecord {
     reference_declared: bool,
 }
 
-/// A parsed record from a score file.
+/// One weight of a score row.
 #[derive(Debug, Clone)]
 struct KeyedScoreRecord {
     key: VariantKey,
@@ -91,15 +87,24 @@ impl KeyedScoreRecord {
     }
 }
 
-/// A score weight the score reader drops, for `--unmatched-report`: its score, its row's
-/// position and alleles, and why.
-#[derive(Debug, Clone)]
-struct ScoreDrop {
-    score: usize,
-    key: VariantKey,
-    effect_allele: Allele,
-    other_allele: Allele,
-    reason: Unmatched,
+/// Every weight of the score files, in their order.
+fn score_records(weights: &Weights) -> Vec<KeyedScoreRecord> {
+    let pairs: Vec<(Allele, Allele)> =
+        weights.pairs().iter().map(|(effect, other)| (Allele::new(effect), Allele::new(other))).collect();
+    weights
+        .weights
+        .par_iter()
+        .map(|weight| {
+            let (effect_allele, other_allele) = pairs[weight.pair as usize].clone();
+            KeyedScoreRecord {
+                key: weight.key,
+                effect_allele,
+                other_allele,
+                score_column_index: ScoreColumnIndex(weight.column as usize),
+                weight: weight.value,
+            }
+        })
+        .collect()
 }
 
 /// Most genome rows contain one of a handful of literal alleles. Borrow those
@@ -152,68 +157,6 @@ impl Display for Allele {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.as_str())
     }
-}
-
-// Manual implementation to handle f64 comparison correctly.
-impl PartialEq for KeyedScoreRecord {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.weight.to_bits() == other.weight.to_bits()
-    }
-}
-impl Eq for KeyedScoreRecord {}
-
-/// A self-contained item for the merge heap.
-#[derive(Debug, Clone)]
-struct HeapItem {
-    record: KeyedScoreRecord,
-    file_idx: usize,
-}
-
-impl PartialEq for HeapItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.record == other.record
-    }
-}
-
-impl Eq for HeapItem {}
-
-impl PartialOrd for HeapItem {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapItem {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // We want a min-heap, so we reverse the comparison on the key.
-        // Tie-break by file_idx to ensure deterministic order.
-        other
-            .record
-            .key
-            .cmp(&self.record.key)
-            .then_with(|| other.file_idx.cmp(&self.file_idx))
-    }
-}
-
-/// Manages the state of a single file reader in the KWayMergeIterator.
-struct FileStream {
-    reader: BufReader<File>,
-    /// A buffer for weights and column indices from the current line being processed.
-    line_buffer: std::collections::VecDeque<(f64, ScoreColumnIndex)>,
-    /// The key and alleles for the current buffered line.
-    current_line_info: Option<(VariantKey, Allele, Allele)>,
-    // Temporary buffer reused for reading raw line data from the file.
-    line_string_buffer: String,
-    /// 1-based line number in the currently read file.
-    file_line_number: u64,
-    /// Counter for malformed lines in this specific file stream.
-    malformed_lines_count: usize,
-    /// The file, named in messages about its rows.
-    path: PathBuf,
-    /// Lines through the header, so messages can give physical line numbers.
-    header_lines: u64,
-    /// Rows and weight fields skipped because they cannot be used.
-    rejected: RejectedScoreRows,
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -734,179 +677,99 @@ impl JoinOutputs {
     }
 }
 
-/// The merge-join over rows streamed in key order. Unparsable rows are reported as
+/// Reports a `.bim` row on a contig gnomon cannot key, once a contig, or fails with any other error.
+fn skip_bim_row(error: PrepError, seen_invalid_chrs: &mut AHashSet<String>) -> Result<(), PrepError> {
+    let PrepError::Parse(msg) = error else {
+        return Err(error);
+    };
+    if let Some(chr_name) = extract_chr_from_parse_error(&msg)
+        && seen_invalid_chrs.insert(chr_name.to_string())
+    {
+        eprintln!("Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'.");
+    }
+    Ok(())
+}
+
+/// The merge-join over `.bim` rows streamed in key order. Unparsable rows are reported as
 /// the join meets them, and what it walks past is kept for the diagnostics of a
 /// join that matches nothing.
-fn join_streams<B, S>(
+fn join_streams<B>(
     bim_iter: &mut std::iter::Peekable<B>,
-    score_iter: &mut std::iter::Peekable<S>,
+    scores: &[KeyedScoreRecord],
     outputs: &mut JoinOutputs,
     diagnostics: &mut MergeDiagnosticInfo,
     seen_invalid_bim_chrs: &mut AHashSet<String>,
-    seen_invalid_score_chrs: &mut AHashSet<String>,
     effect_only_matches: &mut EffectOnlyMatches,
 ) -> Result<(), PrepError>
 where
     B: Iterator<Item = Result<KeyedBimRecord, PrepError>>,
-    S: Iterator<Item = Result<KeyedScoreRecord, PrepError>>,
 {
     let mut bim_group = Vec::new();
-    let mut score_group = Vec::new();
-    while bim_iter.peek().is_some() && score_iter.peek().is_some() {
-        let bim_key = match bim_iter.peek().unwrap() {
-            Ok(rec) => rec.key,
-            Err(_) => match bim_iter.next().unwrap().unwrap_err() {
-                PrepError::Parse(msg) => {
-                    if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                        && seen_invalid_bim_chrs.insert(chr_name.to_string())
-                    {
-                        eprintln!(
-                            "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                        );
-                    }
-                    continue;
-                }
-                e => return Err(e),
-            },
+    let mut s = 0;
+    while let (Some(row), Some(score)) = (bim_iter.peek(), scores.get(s)) {
+        let Ok(key) = row.as_ref().map(|row| row.key) else {
+            if let Some(Err(error)) = bim_iter.next() {
+                skip_bim_row(error, seen_invalid_bim_chrs)?;
+            }
+            continue;
         };
-
-        let score_key = match score_iter.peek().unwrap() {
-            Ok(rec) => rec.key,
-            Err(_) => match score_iter.next().unwrap().unwrap_err() {
-                PrepError::Parse(msg) => {
-                    // Only a row on a contig gnomon cannot key is skipped here; any
-                    // other unusable score row fails the run.
-                    let Some(chr_name) = extract_chr_from_parse_error(&msg) else {
-                        return Err(PrepError::Parse(msg));
-                    };
-                    if seen_invalid_score_chrs.insert(chr_name.to_string()) {
-                        eprintln!(
-                            "Warning: Skipping variant(s) in score file due to unparsable chromosome name: '{chr_name}'."
-                        );
-                    }
-                    continue;
-                }
-                e => return Err(e),
-            },
-        };
-
-        match bim_key.cmp(&score_key) {
+        match key.cmp(&score.key) {
             Ordering::Less => {
-                diagnostics.add_bim_key(bim_key);
+                diagnostics.add_bim_key(key);
                 diagnostics.total_bim_variants_processed += 1;
                 bim_iter.next();
             }
             Ordering::Greater => {
-                diagnostics.add_score_key(score_key);
+                diagnostics.add_score_key(score.key);
                 diagnostics.total_score_records_processed += 1;
-                if let Some(Ok(record)) = score_iter.next() {
-                    outputs.report_absent(std::slice::from_ref(&record));
-                }
+                outputs.report_absent(&scores[s..=s]);
+                s += 1;
             }
             Ordering::Equal => {
-                let key = bim_key;
                 diagnostics.add_bim_key(key);
                 diagnostics.add_score_key(key);
-
                 bim_group.clear();
-                while let Some(Ok(peek_item)) = bim_iter.peek() {
-                    if peek_item.key != key {
-                        break;
-                    }
-                    match bim_iter.next().unwrap() {
-                        Ok(item) => bim_group.push(item),
-                        Err(PrepError::Parse(msg)) => {
-                            if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                                && seen_invalid_bim_chrs.insert(chr_name.to_string())
-                            {
-                                eprintln!(
-                                    "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                                );
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
+                while let Some(Ok(row)) =
+                    bim_iter.next_if(|row| row.as_ref().is_ok_and(|row| row.key == key))
+                {
+                    bim_group.push(row);
                 }
+                let score_group = &scores[s..s + leading_count(&scores[s..], |record| record.key == key)];
+                s += score_group.len();
                 diagnostics.total_bim_variants_processed += bim_group.len() as u64;
-
-                score_group.clear();
-                while let Some(Ok(peek_item)) = score_iter.peek() {
-                    if peek_item.key != key {
-                        break;
-                    }
-                    match score_iter.next().unwrap() {
-                        Ok(item) => score_group.push(item),
-                        Err(PrepError::Parse(msg)) => {
-                            if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                                && seen_invalid_score_chrs.insert(chr_name.to_string())
-                            {
-                                eprintln!(
-                                    "Warning: Skipping variant(s) in score file due to unparsable chromosome name: '{chr_name}'."
-                                );
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
                 diagnostics.total_score_records_processed += score_group.len() as u64;
-
-                outputs.report_locus(key, &bim_group, &score_group);
-                if score_group
-                    .iter()
-                    .any(|record| names_no_single_other_allele(record.other_allele.as_str()))
-                {
-                    resolve_effect_only_records(
-                        key,
-                        &bim_group,
-                        &mut score_group,
-                        effect_only_matches,
-                    );
-                }
-                outputs.reconcile_locus(key, &bim_group, &score_group)?;
+                join_locus(key, &bim_group, score_group, outputs, effect_only_matches)?;
             }
         }
     }
-    // Score rows past the last `.bim` row sit where no row does. Without a report, the reader
-    // walks them later only for the errors they raise.
-    while outputs.report.is_some() {
-        match score_iter.peek() {
-            Some(Ok(_)) => {
-                if let Some(Ok(record)) = score_iter.next() {
-                    outputs.report_absent(std::slice::from_ref(&record));
-                }
-            }
-            Some(Err(PrepError::Parse(msg))) if extract_chr_from_parse_error(msg).is_some() => {
-                if let Some(Err(PrepError::Parse(msg))) = score_iter.next()
-                    && let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                    && seen_invalid_score_chrs.insert(chr_name.to_string())
-                {
-                    eprintln!(
-                        "Warning: Skipping variant(s) in score file due to unparsable chromosome name: '{chr_name}'."
-                    );
-                }
-            }
-            _ => break,
-        }
-    }
+    outputs.report_absent(&scores[s..]);
     for result in bim_iter.by_ref() {
         match result {
             Ok(record) => {
                 diagnostics.add_bim_key(record.key);
                 diagnostics.total_bim_variants_processed += 1;
             }
-            Err(PrepError::Parse(msg)) => {
-                if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                    && seen_invalid_bim_chrs.insert(chr_name.to_string())
-                {
-                    eprintln!(
-                        "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                    );
-                }
-            }
-            Err(e) => return Err(e),
+            Err(error) => skip_bim_row(error, seen_invalid_bim_chrs)?,
         }
     }
     Ok(())
+}
+
+/// Joins the `.bim` rows and the score records at one position.
+fn join_locus(
+    key: VariantKey,
+    bim_group: &[KeyedBimRecord],
+    score_group: &[KeyedScoreRecord],
+    outputs: &mut JoinOutputs,
+    effect_only_matches: &mut EffectOnlyMatches,
+) -> Result<(), PrepError> {
+    outputs.report_locus(key, bim_group, score_group);
+    if !score_group.iter().any(|record| names_no_single_other_allele(record.other_allele.as_str())) {
+        return outputs.reconcile_locus(key, bim_group, score_group);
+    }
+    let mut resolved = score_group.to_vec();
+    resolve_effect_only_records(key, bim_group, &mut resolved, effect_only_matches);
+    outputs.reconcile_locus(key, bim_group, &resolved)
 }
 
 /// The merge-join over rows already in memory, each side sorted by key with no row
@@ -923,8 +786,6 @@ fn join_sorted_slices(
     outputs: &mut JoinOutputs,
     effect_only_matches: &mut EffectOnlyMatches,
 ) -> Result<(), PrepError> {
-    // Records are borrowed; only a locus with a record to resolve is copied.
-    let mut resolved = Vec::new();
     let mut s = 0;
     // The rows of the key that ended the last run, and those of it that go on.
     let mut group: Vec<KeyedBimRecord> = Vec::new();
@@ -937,7 +798,7 @@ fn join_sorted_slices(
             if run.is_empty() {
                 continue;
             }
-            s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches, &mut resolved)?;
+            s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches)?;
             group.clear();
         }
         let Some(last) = run.last().map(|row| row.key) else {
@@ -945,10 +806,10 @@ fn join_sorted_slices(
         };
         let ends = run.iter().rev().take_while(|row| row.key == last).count();
         let (rows, end) = run.split_at(run.len() - ends);
-        s = join_sorted_rows(rows, scores, s, outputs, effect_only_matches, &mut resolved)?;
+        s = join_sorted_rows(rows, scores, s, outputs, effect_only_matches)?;
         group.extend_from_slice(end);
     }
-    s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches, &mut resolved)?;
+    s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches)?;
     outputs.report_absent(&scores[s..]);
     Ok(())
 }
@@ -961,7 +822,6 @@ fn join_sorted_rows(
     mut s: usize,
     outputs: &mut JoinOutputs,
     effect_only_matches: &mut EffectOnlyMatches,
-    resolved: &mut Vec<KeyedScoreRecord>,
 ) -> Result<usize, PrepError> {
     let mut b = 0;
     while b < bim.len() && s < scores.len() {
@@ -976,24 +836,7 @@ fn join_sorted_rows(
             Ordering::Equal => {
                 let bim_end = b + leading_count(&bim[b..], |row| row.key == bim_key);
                 let score_end = s + leading_count(&scores[s..], |record| record.key == bim_key);
-                let (bim_group, score_group) = (&bim[b..bim_end], &scores[s..score_end]);
-                outputs.report_locus(bim_key, bim_group, score_group);
-                if score_group
-                    .iter()
-                    .any(|record| names_no_single_other_allele(record.other_allele.as_str()))
-                {
-                    resolved.clear();
-                    resolved.extend_from_slice(score_group);
-                    resolve_effect_only_records(
-                        bim_key,
-                        bim_group,
-                        resolved,
-                        effect_only_matches,
-                    );
-                    outputs.reconcile_locus(bim_key, bim_group, resolved)?;
-                } else {
-                    outputs.reconcile_locus(bim_key, bim_group, score_group)?;
-                }
+                join_locus(bim_key, &bim[b..bim_end], &scores[s..score_end], outputs, effect_only_matches)?;
                 (b, s) = (bim_end, score_end);
             }
         }
@@ -1175,28 +1018,6 @@ impl EffectOnlyMatches {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LineReadOutcome {
-    Pushed,
-    Skipped,
-    Eof,
-}
-
-/// An iterator that merges multiple, sorted score files on the fly.
-struct KWayMergeIterator {
-    streams: Vec<FileStream>,
-    heap: BinaryHeap<HeapItem>,
-    file_column_maps: Vec<Vec<ScoreColumnIndex>>,
-    /// Errors to yield before the next record: rows on contigs gnomon cannot key,
-    /// each skipped on its own, and then any error that ends a file.
-    pending_errors: std::collections::VecDeque<PrepError>,
-    region_filters: Option<Vec<Option<GenomicRegion>>>,
-    region_filter_hits: Option<Vec<bool>>,
-    /// With `--unmatched-report`, the weights the reader drops: those a score's region leaves out,
-    /// and those of rows whose other allele is N.
-    unmatched_drops: Option<Vec<ScoreDrop>>,
-}
-
 /// An iterator that streams over one or more `.bim` files.
 struct BimIterator<'a> {
     filesets: std::slice::Iter<'a, FilesetPaths>,
@@ -1259,18 +1080,12 @@ impl MergeDiagnosticInfo {
         self.active_region_filters
             .sort_unstable_by(|a, b| a.0.cmp(&b.0));
     }
-
-    fn record_region_without_hits(&mut self, score_name: &str) {
-        self.region_filters_without_hits
-            .push(score_name.to_string());
-    }
 }
 
 #[derive(Debug)]
 pub enum PrepError {
     Io(io::Error, PathBuf),
     Parse(String),
-    Header(String),
     InconsistentKeepId(String),
     PipelineIo {
         path: PathBuf,
@@ -1279,13 +1094,6 @@ pub enum PrepError {
     /// An error indicating that no variants from the score files could be matched
     /// to variants in the genotype data.
     NoOverlappingVariants(MergeDiagnosticInfo),
-    UnsortedInput {
-        source: &'static str,
-        path: PathBuf,
-        line_number: u64,
-        previous_key: VariantKey,
-        current_key: VariantKey,
-    },
     GenomeBuildMismatch,
     DisjointChromosomes,
     AmbiguousReconciliation(String),
@@ -1294,20 +1102,16 @@ pub enum PrepError {
     Invariant(String),
 }
 
-enum PostMortemAction {
-    None,
-    Fatal(PrepError),
-}
 
 pub fn prepare_for_computation(
     fileset_prefixes: &[PathBuf],
-    sorted_score_files: &[PathBuf],
+    score_files: &[PathBuf],
     keep_file: Option<&Path>,
     score_regions: Option<&HashMap<String, GenomicRegion>>,
 ) -> Result<PreparationResult, PrepError> {
     prepare_for_computation_with_blocks(
         fileset_prefixes,
-        sorted_score_files,
+        score_files,
         keep_file,
         score_regions,
         None,
@@ -1322,7 +1126,7 @@ pub fn prepare_for_computation(
 /// saved plan, which does not hold them, is compiled again.
 pub fn prepare_for_computation_with_blocks(
     fileset_prefixes: &[PathBuf],
-    sorted_score_files: &[PathBuf],
+    score_files: &[PathBuf],
     keep_file: Option<&Path>,
     score_regions: Option<&HashMap<String, GenomicRegion>>,
     blocks: Option<&blocks::BlockPartition>,
@@ -1330,10 +1134,12 @@ pub fn prepare_for_computation_with_blocks(
     unmatched_report: Option<&Path>,
 ) -> Result<PreparationResult, PrepError> {
     let filesets = build_fileset_paths(fileset_prefixes)?;
+    let weights = Weights::read(score_files, score_regions, unmatched_report.is_some()).map_err(PrepError::Parse)?;
+    weights.report();
     // The plan cache only saves time. A plan that cannot be hashed, read, trusted or
     // held within this machine's memory budget is compiled again instead.
     let cache =
-        match cache::PlanCache::discover(&filesets, sorted_score_files, score_regions, blocks) {
+        match cache::PlanCache::discover(&filesets, score_files, score_regions, blocks) {
             Ok(cache) => cache,
             Err(error) => {
                 eprintln!("> Compiled variant plans are unavailable for these inputs: {error}.");
@@ -1374,7 +1180,7 @@ pub fn prepare_for_computation_with_blocks(
     }
     let (prep, clean) = prepare_for_computation_with_retry(
         fileset_prefixes,
-        sorted_score_files,
+        &weights,
         keep_file,
         score_regions,
         blocks,
@@ -1387,7 +1193,7 @@ pub fn prepare_for_computation_with_blocks(
         // under the digest taken before the compiler opened its readers. A
         // rehash that cannot run now, such as when memory has become short,
         // publishes nothing; only a different digest means the inputs changed.
-        match cache::PlanCache::discover(&filesets, sorted_score_files, score_regions, blocks) {
+        match cache::PlanCache::discover(&filesets, score_files, score_regions, blocks) {
             Ok(Some(current)) if !cache.same_inputs(&current) => {
                 return Err(PrepError::Invariant(
                     "Variant inputs changed during compilation; retry with stable inputs.".into(),
@@ -1408,7 +1214,7 @@ pub fn prepare_for_computation_with_blocks(
 #[allow(clippy::too_many_arguments)]
 fn prepare_for_computation_with_retry(
     fileset_prefixes: &[PathBuf],
-    sorted_score_files: &[PathBuf],
+    weights: &Weights,
     keep_file: Option<&Path>,
     score_regions: Option<&HashMap<String, GenomicRegion>>,
     blocks: Option<&blocks::BlockPartition>,
@@ -1427,16 +1233,10 @@ fn prepare_for_computation_with_retry(
 
     // --- Stage 2: Global metadata discovery ---
     eprintln!("> Stage 2: Discovering all score columns...");
-    let score_names = parse_score_file_headers_only(sorted_score_files)?;
+    let score_names = weights.names.clone();
     if let Some(partition) = blocks {
         partition.check_block_budget(blocks_max, score_names.len(), final_person_iids.len())?;
     }
-    let score_name_to_col_index: AHashMap<String, ScoreColumnIndex> = score_names
-        .iter()
-        .enumerate()
-        .map(|(i, s)| (s.clone(), ScoreColumnIndex(i)))
-        .collect();
-
     // --- Stage 3: Single-pass data collection ---
     eprintln!("> Stage 3: Streaming and collecting data from all input files...");
     let overall_start_time = Instant::now();
@@ -1445,9 +1245,9 @@ fn prepare_for_computation_with_retry(
     let mut effect_only_matches = EffectOnlyMatches::default();
     if let Some(regions) = score_regions {
         diagnostics.record_region_filters(regions);
+        diagnostics.region_filters_without_hits = weights.empty_regions.clone();
     }
     let mut seen_invalid_bim_chrs: AHashSet<String> = AHashSet::new();
-    let mut seen_invalid_score_chrs: AHashSet<String> = AHashSet::new();
 
     // Local `.bim` files within the memory budget are read whole and parsed on
     // the pool; anything else streams line by line.
@@ -1472,37 +1272,7 @@ fn prepare_for_computation_with_retry(
             }
         }
     };
-    let region_filters = score_regions.and_then(|regions| {
-        let mut has_any = false;
-        let mut filters = Vec::with_capacity(score_names.len());
-        for name in &score_names {
-            let region = regions.get(name).copied();
-            if region.is_some() {
-                has_any = true;
-            }
-            filters.push(region);
-        }
-        has_any.then_some(filters)
-    });
-
-    // Score files within the budget are parsed whole on the pool as well. Region
-    // filters, a report of the rows the reader drops, and files the streaming merge
-    // would refuse, stream as before.
-    let parsed_scores = match (&region_filters, unmatched_report) {
-        (None, None) => scores::parse_score_files(sorted_score_files, &score_name_to_col_index),
-        _ => None,
-    };
-    let mut score_iterator = match parsed_scores {
-        Some(parsed) => ScoreRows::Parsed(parsed),
-        None => ScoreRows::Streamed(KWayMergeIterator::new(
-            sorted_score_files,
-            &score_name_to_col_index,
-            region_filters.clone(),
-        )?),
-    };
-    if unmatched_report.is_some() {
-        score_iterator.record_unmatched_drops();
-    }
+    let scores = score_records(weights);
 
     let rows_sorted_by_key = matches!(bim_rows, BimRows::Sorted(_));
 
@@ -1517,20 +1287,10 @@ fn prepare_for_computation_with_retry(
     }
 
     // Rows already in memory, in key order and with nothing to report between
-    // them, are joined as slices. Anything else walks the streams. Nothing checks
-    // that a score file ascends, so the slice join checks it for itself: over a
-    // descending file the streaming join's one-row steps decide what matches.
-    let plain_rows = if streaming_join_forced() {
-        None
-    } else {
-        bim_rows.plain_records().zip(
-            score_iterator
-                .plain_records()
-                .filter(|records| records.windows(2).all(|pair| pair[0].key <= pair[1].key)),
-        )
-    };
-    if let Some((bim, scores)) = plain_rows {
-        join_sorted_slices(&bim, scores, &mut outputs, &mut effect_only_matches)?;
+    // them, are joined as slices. Anything else walks the stream.
+    let plain_rows = if streaming_join_forced() { None } else { bim_rows.plain_records() };
+    if let Some(bim) = plain_rows {
+        join_sorted_slices(&bim, &scores, &mut outputs, &mut effect_only_matches)?;
         if outputs.required_bim_indices.is_empty() {
             // Only a join that matched nothing reports what it walked past, so
             // walk the same rows the streaming way to describe them, counting
@@ -1550,11 +1310,10 @@ fn prepare_for_computation_with_retry(
                     .cloned()
                     .map(Ok::<_, PrepError>)
                     .peekable(),
-                &mut scores.iter().cloned().map(Ok::<_, PrepError>).peekable(),
+                &scores,
                 &mut outputs,
                 &mut diagnostics,
                 &mut seen_invalid_bim_chrs,
-                &mut seen_invalid_score_chrs,
                 &mut effect_only_matches,
             )?;
         }
@@ -1564,14 +1323,12 @@ fn prepare_for_computation_with_retry(
         }
     } else {
         let mut bim_iter = bim_rows.by_ref().peekable();
-        let mut score_iter = score_iterator.by_ref().peekable();
         join_streams(
             &mut bim_iter,
-            &mut score_iter,
+            &scores,
             &mut outputs,
             &mut diagnostics,
             &mut seen_invalid_bim_chrs,
-            &mut seen_invalid_score_chrs,
             &mut effect_only_matches,
         )?;
         drop(bim_iter);
@@ -1585,7 +1342,7 @@ fn prepare_for_computation_with_retry(
             );
             return prepare_for_computation_with_retry(
                 fileset_prefixes,
-                sorted_score_files,
+                weights,
                 keep_file,
                 score_regions,
                 blocks,
@@ -1597,14 +1354,6 @@ fn prepare_for_computation_with_retry(
         if rows_sorted_by_key {
             // Rows were emitted in key order; readers visit them in file order.
             outputs.sort_rows_by_bim_index()?;
-        }
-        // A score row the join peeked at but never took can still be one that fails
-        // the run; finish() below reads the rows beyond it the same way.
-        if let Some(Err(_)) = score_iter.peek()
-            && let Some(Err(error)) = score_iter.next()
-            && !is_unkeyable_contig(&error)
-        {
-            return Err(error);
         }
     }
     let JoinOutputs {
@@ -1620,23 +1369,6 @@ fn prepare_for_computation_with_retry(
         ..
     } = outputs;
 
-    let region_filter_hits = score_iterator.take_region_filter_hits();
-    let mut rejected_score_rows = score_iterator.finish()?;
-    if let (Some(filters), Some(hit_flags)) = (region_filters.as_ref(), region_filter_hits.as_ref())
-    {
-        for (idx, region_opt) in filters.iter().enumerate() {
-            if let Some(region) = region_opt
-                && !hit_flags.get(idx).copied().unwrap_or(false)
-            {
-                let score_name = &score_names[idx];
-                eprintln!(
-                    "Warning: Score '{score_name}' has no variants within the requested region {region}."
-                );
-                diagnostics.record_region_without_hits(score_name);
-            }
-        }
-    }
-
     let (total_variants_in_bim, bim_boundaries) = match (parsed_layout, bim_iterator) {
         (Some(layout), _) => layout,
         (None, Some(iterator)) => (iterator.total_variants(), iterator.boundaries),
@@ -1651,20 +1383,11 @@ fn prepare_for_computation_with_retry(
         overall_start_time.elapsed()
     );
 
-    // After iterating, sum malformed line counts from all streams
-    let total_malformed_lines = score_iterator.malformed_lines();
-
-    if total_malformed_lines > 0 {
-        eprintln!(
-            "> Warning: Skipped {total_malformed_lines} lines from score files due to missing columns (variant_id, effect_allele, other_allele)."
-        );
-    }
-    rejected_score_rows.report();
     effect_only_matches.report();
     if let (Some(path), Some(mut report)) = (unmatched_report, report) {
-        for drop in score_iterator.take_unmatched_drops() {
-            let alleles = (drop.effect_allele.as_str(), drop.other_allele.as_str());
-            report.add(drop.score, drop.key, alleles, drop.reason, 0);
+        for (weight, reason) in &weights.left_out {
+            let (effect, other) = &weights.pairs()[weight.pair as usize];
+            report.add(weight.column as usize, weight.key, (effect, other), *reason, 0);
         }
         report
             .write(path, &score_names)
@@ -1676,10 +1399,7 @@ fn prepare_for_computation_with_retry(
     eprintln!("> Stage 4: Verifying data and building final matrices...");
 
     if required_bim_indices.is_empty() {
-        match conduct_post_mortem(&fileset_paths, sorted_score_files)? {
-            PostMortemAction::Fatal(err) => return Err(err),
-            PostMortemAction::None => return Err(PrepError::NoOverlappingVariants(diagnostics)),
-        }
+        return Err(why_nothing_matched(&fileset_paths, &scores, diagnostics)?);
     }
 
     let num_reconciled_variants = required_bim_indices.len();
@@ -1737,20 +1457,7 @@ fn prepare_for_computation_with_retry(
         )));
     }
 
-    let clean = total_malformed_lines == 0
-        && rejected_score_rows.total() == 0
-        && effect_only_matches.is_empty()
-        && seen_invalid_bim_chrs.is_empty()
-        && seen_invalid_score_chrs.is_empty()
-        && region_filters
-            .as_ref()
-            .zip(region_filter_hits.as_ref())
-            .is_none_or(|(filters, hits)| {
-                filters
-                    .iter()
-                    .zip(hits)
-                    .all(|(region, hit)| region.is_none() || *hit)
-            });
+    let clean = effect_only_matches.is_empty() && seen_invalid_bim_chrs.is_empty();
     for (sum, error) in baseline_missing_sum_by_score.iter_mut().zip(baseline_errors) {
         *sum += error;
     }
@@ -2038,25 +1745,6 @@ mod tests {
     }
 
     #[test]
-    fn score_weights_retain_f64_precision_and_require_finite_values() {
-        for (text, expected) in [
-            ("1.0000000000000002", 1.0 + f64::EPSILON),
-            ("1e-200", 1e-200f64),
-            ("1e200", 1e200f64),
-            ("-0", -0.0f64),
-        ] {
-            assert_eq!(
-                parse_weight(text).unwrap().to_bits(),
-                expected.to_bits()
-            );
-        }
-        for text in ["NaN", "inf", "-inf", "1e999", "not-a-weight"] {
-            let error = parse_weight(text).unwrap_err().to_string();
-            assert!(!error.is_empty());
-        }
-    }
-
-    #[test]
     fn a_remote_prefix_without_a_bim_names_the_bim() {
         // Nothing listens on this port once the listener is dropped, so the .bim and
         // the .pvar probes both fail at once.
@@ -2254,6 +1942,7 @@ mod tests {
             write_bim_fileset(&prefix, rows, 4);
             let weights = dir.path().join(format!("{name}.tsv"));
             std::fs::write(&weights, weights_text).unwrap();
+            let weights = Weights::read(&[weights], None, false).unwrap();
             // The retry entry point compiles without the plan cache. A block of about a
             // line parses every row on its own, so the slice join takes one run per row
             // and joins each split locus across the runs that hold it.
@@ -2262,7 +1951,7 @@ mod tests {
                 parse::TEST_MIN_BLOCK_BYTES.with(|bytes| bytes.set(block_bytes));
                 let result = prepare_for_computation_with_retry(
                     std::slice::from_ref(&prefix),
-                    std::slice::from_ref(&weights),
+                    &weights,
                     None,
                     None,
                     None,
@@ -2375,90 +2064,6 @@ mod tests {
         assert_eq!(plans[0], plans[1]);
     }
 
-    #[test]
-    fn unusable_score_rows_are_skipped_alone_or_fail_the_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let prefix = dir.path().join("panel");
-        write_bim_fileset(
-            &prefix,
-            &[
-                "1 a 0 100 A G\n",
-                "1 b 0 200 C T\n",
-                "1 c 0 300 A C\n",
-                "1 d 0 400 G T\n",
-            ],
-            3,
-        );
-        // Region filters send score files through the streaming merge; without them
-        // the files are parsed whole. Both paths must agree.
-        let whole_chromosome: HashMap<String, GenomicRegion> = [(
-            "S".to_string(),
-            GenomicRegion {
-                chromosome: 1,
-                start: 0,
-                end: u32::MAX,
-            },
-        )]
-        .into_iter()
-        .collect();
-        let weights = dir.path().join("weights.tsv");
-        std::fs::write(
-            &weights,
-            "variant_id\teffect_allele\tother_allele\tS\n\
-             1:100\tG\tA\t0.5\n\
-             chrUn_x:5\tA\tC\t1\n\
-             1:300\tC\tN\t2\n\
-             1:400\tT\tG\t0.25\n",
-        )
-        .unwrap();
-        for regions in [None, Some(&whole_chromosome)] {
-            let prep = prepare_for_computation(
-                std::slice::from_ref(&prefix),
-                std::slice::from_ref(&weights),
-                None,
-                regions,
-            )
-            .unwrap();
-            // Before, the unkeyable contig silently ended the file after 1:100.
-            assert_eq!(
-                prep.score_variant_counts,
-                vec![2],
-                "region filters {}",
-                regions.is_some()
-            );
-        }
-        for (name, row, problem) in [
-            ("NA inside", "1:200\tT\tC\tNA\n", "Invalid weight 'NA'"),
-            ("nan beyond", "2:5\tA\tG\tnan\n", "Invalid weight 'nan'"),
-            ("position inside", "1:x\tA\tG\t1\n", "Invalid position"),
-            ("position beyond", "2:bad\tA\tG\t1\n", "Invalid position"),
-        ] {
-            let bad = dir.path().join(format!("{}.tsv", name.replace(' ', "_")));
-            std::fs::write(
-                &bad,
-                format!("variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t0.5\n{row}"),
-            )
-            .unwrap();
-            for regions in [None, Some(&whole_chromosome)] {
-                let error = prepare_for_computation(
-                    std::slice::from_ref(&prefix),
-                    std::slice::from_ref(&bad),
-                    None,
-                    regions,
-                )
-                .err()
-                .unwrap()
-                .to_string();
-                assert!(
-                    error.contains("line 3") && error.contains(problem),
-                    "{name}, region filters {}: {error}",
-                    regions.is_some()
-                );
-            }
-        }
-    }
-
-    /// The site of `.bim` rows given as (allele 1, allele 2).
     fn site_of<'a>(rows: &[(&'a str, &'a str)]) -> Site<'a> {
         let rows: Vec<(usize, &str, &str)> = rows
             .iter()
@@ -3048,46 +2653,6 @@ mod tests {
     }
 
     #[test]
-    fn kway_merge_continues_after_filtered_lines() {
-        use std::io::Write;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let score_path = dir.path().join("score.tsv");
-        {
-            let mut file = std::fs::File::create(&score_path).expect("create score");
-            writeln!(file, "variant_id\teffect_allele\tother_allele\tScoreA")
-                .expect("write header");
-            writeln!(file, "1:100\tA\tG\t0.5").expect("write first line");
-            writeln!(file, "1:150\tC\tT\t0.7").expect("write second line");
-            writeln!(file, "1:180\tC\tT\t0.2").expect("write third line");
-        }
-
-        let mut score_name_to_col_index = AHashMap::new();
-        score_name_to_col_index.insert("ScoreA".to_string(), ScoreColumnIndex(0));
-
-        let region = GenomicRegion {
-            chromosome: 1,
-            start: 140,
-            end: 200,
-        };
-        let file_paths = vec![score_path];
-        let mut iter = KWayMergeIterator::new(
-            &file_paths,
-            &score_name_to_col_index,
-            Some(vec![Some(region)]),
-        )
-        .expect("iterator");
-
-        let mut keys = Vec::new();
-        while let Some(result) = iter.next() {
-            let record = result.expect("record ok");
-            keys.push(record.key);
-        }
-
-        assert_eq!(keys, vec![(1, 150), (1, 180)]);
-    }
-
-    #[test]
     fn duplicate_aggregation_same_orientation_sums_weights() {
         let mut agg = SimpleScoreAssignment {
             dosage_weight: 0.0,
@@ -3183,85 +2748,6 @@ fn map_pipeline_error(err: PipelineError, path: PathBuf) -> PrepError {
     }
 }
 
-/// Whether an error names a chromosome label gnomon cannot key. A score or .bim row
-/// on such a contig is skipped on its own, with one warning per name.
-fn is_unkeyable_contig(error: &PrepError) -> bool {
-    matches!(error, PrepError::Parse(msg) if extract_chr_from_parse_error(msg).is_some())
-}
-
-/// Parses a non-empty weight field. Only a finite decimal is usable.
-fn parse_weight(text: &str) -> Result<f64, String> {
-    match text.parse::<f64>() {
-        Ok(weight) if weight.is_finite() => Ok(weight),
-        Ok(_) => Err("not a finite number".to_string()),
-        Err(err) => Err(err.to_string()),
-    }
-}
-
-/// The error for a weight field that is not a finite number. `plink2 --score` stops
-/// on the same coefficients ("Invalid coefficient 'na' on line 11 of …"); before,
-/// gnomon silently dropped every later row of the file, or scored NaN or inf.
-fn unusable_weight_error(text: &str, line_number: u64, path: &Path, problem: &str) -> PrepError {
-    PrepError::Parse(format!(
-        "Invalid weight '{text}' on line {line_number} of score file '{}': {problem}. Weights must be finite numbers; leave the field empty for a score that does not use the variant.",
-        path.display()
-    ))
-}
-
-/// Score file rows whose other_allele is 'N'. No .bim record pairs with an unknown
-/// allele, so each such row is skipped on its own, and they are reported together
-/// after Stage 3.
-#[derive(Debug, Default)]
-struct RejectedScoreRows {
-    unknown_other_allele: u64,
-    /// The earliest rows of each file, as (file, physical line).
-    examples: Vec<(PathBuf, u64)>,
-}
-
-impl RejectedScoreRows {
-    const EXAMPLES: usize = 5;
-
-    fn record(&mut self, path: &Path, line: u64) {
-        self.unknown_other_allele += 1;
-        if self
-            .examples
-            .iter()
-            .filter(|(example_path, _)| example_path == path)
-            .count()
-            < Self::EXAMPLES
-        {
-            self.examples.push((path.to_path_buf(), line));
-        }
-    }
-
-    fn absorb(&mut self, other: RejectedScoreRows) {
-        self.unknown_other_allele += other.unknown_other_allele;
-        self.examples.extend(other.examples);
-    }
-
-    fn total(&self) -> u64 {
-        self.unknown_other_allele
-    }
-
-    fn report(&mut self) {
-        if self.total() == 0 {
-            return;
-        }
-        self.examples.sort();
-        eprintln!(
-            "> Warning: Skipped {} score file row(s) whose other_allele is 'N'. No .bim record can pair with an unknown allele, so they contribute nothing to any score.",
-            self.unknown_other_allele
-        );
-        eprintln!(
-            "> Examples (first {}):",
-            self.examples.len().min(Self::EXAMPLES)
-        );
-        for (path, line) in self.examples.iter().take(Self::EXAMPLES) {
-            eprintln!(">   - {}: line {line}", path.display());
-        }
-    }
-}
-
 /// Extracts the malformed chromosome name from a `PrepError::Parse` message.
 fn extract_chr_from_parse_error(msg: &str) -> Option<&str> {
     if let Some(rest) = msg.strip_prefix("Invalid chromosome format '")
@@ -3282,16 +2768,16 @@ fn parse_key(chr_str: &str, pos_str: &str) -> Result<(u8, u32), PrepError> {
     Ok((chr_num, pos_num))
 }
 
-fn conduct_post_mortem(
+/// Why a run matched no variant, where the chromosomes of the two sides tell.
+fn why_nothing_matched(
     fileset_paths: &[FilesetPaths],
-    score_files: &[PathBuf],
-) -> Result<PostMortemAction, PrepError> {
+    scores: &[KeyedScoreRecord],
+    diagnostics: MergeDiagnosticInfo,
+) -> Result<PrepError, PrepError> {
+    let score_chromosomes: AHashSet<u8> = scores.iter().map(|record| record.key.0).collect();
     let mut bim_chromosomes: AHashSet<u8> = AHashSet::new();
-    let mut score_chromosomes: AHashSet<u8> = AHashSet::new();
-
-    // Row order is irrelevant here: the join matches `.bim` rows in any order.
-    for next_item in BimIterator::new(fileset_paths)? {
-        match next_item {
+    for row in BimIterator::new(fileset_paths)? {
+        match row {
             Ok(record) => {
                 bim_chromosomes.insert(record.key.0);
             }
@@ -3299,86 +2785,13 @@ fn conduct_post_mortem(
             Err(err) => return Err(err),
         }
     }
-
-    for path in score_files {
-        let file = File::open(path).map_err(|e| PrepError::Io(e, path.clone()))?;
-        let reader = BufReader::new(file);
-        let mut previous_key: Option<VariantKey> = None;
-
-        // Score files are already normalized by `reformat_pgs_file`, which guarantees
-        // the tab-separated layout: variant_id, effect_allele, other_allele, weight....
-        // The quick parser below intentionally relies on that invariant to keep this
-        // post-mortem check minimal and fast to implement.
-        for (line_index, line_result) in reader.lines().enumerate() {
-            let line_number = line_index as u64 + 1;
-            let line = line_result.map_err(|e| PrepError::Io(e, path.clone()))?;
-            let trimmed = line.trim();
-
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-
-            let mut parts = trimmed.split('\t');
-            let variant_id = match parts.next() {
-                Some(id) if !id.is_empty() => id,
-                _ => continue,
-            };
-
-            if variant_id.eq_ignore_ascii_case("variant_id") {
-                continue;
-            }
-
-            let effect_allele = parts.next();
-            let other_allele = parts.next();
-
-            if effect_allele.is_none()
-                || other_allele.is_none()
-                || effect_allele.is_some_and(|a| a.is_empty())
-                || other_allele.is_some_and(|a| a.is_empty())
-            {
-                continue;
-            }
-
-            let mut key_parts = variant_id.splitn(2, ':');
-            let chr_str = key_parts.next().unwrap_or("");
-            let pos_str = key_parts.next().unwrap_or("");
-            let key = parse_key(chr_str, pos_str)?;
-
-            score_chromosomes.insert(key.0);
-
-            if let Some(prev_key) = previous_key
-                && key < prev_key
-            {
-                return Ok(PostMortemAction::Fatal(PrepError::UnsortedInput {
-                    source: "score",
-                    path: path.clone(),
-                    line_number,
-                    previous_key: prev_key,
-                    current_key: key,
-                }));
-            }
-
-            previous_key = Some(key);
-        }
-    }
-
-    let has_bim_chromosomes = !bim_chromosomes.is_empty();
-    let has_score_chromosomes = !score_chromosomes.is_empty();
-
-    if has_bim_chromosomes
-        && has_score_chromosomes
-        && bim_chromosomes
-            .iter()
-            .any(|chr| score_chromosomes.contains(chr))
-    {
-        return Ok(PostMortemAction::Fatal(PrepError::GenomeBuildMismatch));
-    }
-
-    if has_bim_chromosomes && has_score_chromosomes {
-        return Ok(PostMortemAction::Fatal(PrepError::DisjointChromosomes));
-    }
-
-    Ok(PostMortemAction::None)
+    Ok(if bim_chromosomes.is_empty() || score_chromosomes.is_empty() {
+        PrepError::NoOverlappingVariants(diagnostics)
+    } else if bim_chromosomes.is_disjoint(&score_chromosomes) {
+        PrepError::DisjointChromosomes
+    } else {
+        PrepError::GenomeBuildMismatch
+    })
 }
 
 impl<'a> BimIterator<'a> {
@@ -3644,442 +3057,6 @@ impl Iterator for BimRows<'_, '_> {
     }
 }
 
-impl KWayMergeIterator {
-    fn new(
-        file_paths: &[PathBuf],
-        score_name_to_col_index: &AHashMap<String, ScoreColumnIndex>,
-        region_filters: Option<Vec<Option<GenomicRegion>>>,
-    ) -> Result<Self, PrepError> {
-        let mut streams = Vec::with_capacity(file_paths.len());
-        let mut file_column_maps = Vec::with_capacity(file_paths.len());
-
-        for path in file_paths {
-            let file = File::open(path).map_err(|e| PrepError::Io(e, path.clone()))?;
-            let mut reader = BufReader::new(file);
-            let mut header_line = String::new();
-            let mut header_lines = 0u64;
-
-            loop {
-                header_line.clear();
-                if reader
-                    .read_line(&mut header_line)
-                    .map_err(|e| PrepError::Io(e, path.clone()))?
-                    == 0
-                {
-                    break;
-                }
-                header_lines += 1;
-                if !header_line.trim().is_empty() && !header_line.starts_with('#') {
-                    break;
-                }
-            }
-
-            let column_map: Vec<ScoreColumnIndex> = header_line
-                .trim()
-                .split('\t')
-                .skip(3)
-                .map(|name| {
-                    score_name_to_col_index.get(name).copied().ok_or_else(|| {
-                        PrepError::Header(format!(
-                            "Score '{name}' from file '{path}' not found in global score list.",
-                            name = name,
-                            path = path.display()
-                        ))
-                    })
-                })
-                .collect::<Result<_, _>>()?;
-
-            file_column_maps.push(column_map);
-
-            streams.push(FileStream {
-                reader,
-                line_buffer: std::collections::VecDeque::new(),
-                current_line_info: None,
-                line_string_buffer: String::new(),
-                file_line_number: 0,
-                malformed_lines_count: 0,
-                path: path.clone(),
-                header_lines,
-                rejected: RejectedScoreRows::default(),
-            });
-        }
-
-        let region_filter_hits = region_filters
-            .as_ref()
-            .map(|_| vec![false; score_name_to_col_index.len()]);
-
-        let mut iter = Self {
-            streams,
-            heap: BinaryHeap::new(),
-            file_column_maps,
-            pending_errors: std::collections::VecDeque::new(),
-            region_filters,
-            region_filter_hits,
-            unmatched_drops: None,
-        };
-
-        for i in 0..iter.streams.len() {
-            iter.replenish_from_stream(i)?
-        }
-
-        Ok(iter)
-    }
-
-    fn replenish_from_stream(&mut self, file_idx: usize) -> Result<(), PrepError> {
-        let column_map = &self.file_column_maps[file_idx];
-
-        if self.region_filters.is_none() {
-            loop {
-                let outcome = {
-                    let stream = &mut self.streams[file_idx];
-                    if !stream.line_buffer.is_empty() {
-                        Self::push_next_from_buffer_to_heap(stream, file_idx, &mut self.heap)?;
-                        return Ok(());
-                    }
-
-                    Self::read_line_into_buffer(
-                        stream,
-                        column_map,
-                        None,
-                        None,
-                        self.unmatched_drops.as_mut(),
-                        &mut self.pending_errors,
-                    )?
-                };
-
-                match outcome {
-                    LineReadOutcome::Pushed => {
-                        let stream = &mut self.streams[file_idx];
-                        Self::push_next_from_buffer_to_heap(stream, file_idx, &mut self.heap)?;
-                        return Ok(());
-                    }
-                    LineReadOutcome::Skipped => continue,
-                    LineReadOutcome::Eof => return Ok(()),
-                }
-            }
-        }
-
-        let region_filters = self.region_filters.as_deref();
-        let mut region_hits = self.region_filter_hits.take();
-
-        loop {
-            let outcome = {
-                let stream = &mut self.streams[file_idx];
-                if !stream.line_buffer.is_empty() {
-                    Self::push_next_from_buffer_to_heap(stream, file_idx, &mut self.heap)?;
-                    self.region_filter_hits = region_hits;
-                    return Ok(());
-                }
-
-                let region_hits_slice = region_hits.as_deref_mut();
-
-                Self::read_line_into_buffer(
-                    stream,
-                    column_map,
-                    region_filters,
-                    region_hits_slice,
-                    self.unmatched_drops.as_mut(),
-                    &mut self.pending_errors,
-                )?
-            };
-
-            match outcome {
-                LineReadOutcome::Pushed => {
-                    let stream = &mut self.streams[file_idx];
-                    Self::push_next_from_buffer_to_heap(stream, file_idx, &mut self.heap)?;
-                    self.region_filter_hits = region_hits;
-                    return Ok(());
-                }
-                LineReadOutcome::Skipped => continue,
-                LineReadOutcome::Eof => {
-                    self.region_filter_hits = region_hits;
-                    return Ok(());
-                }
-            }
-        }
-    }
-
-    fn read_line_into_buffer(
-        stream: &mut FileStream,
-        column_map: &[ScoreColumnIndex],
-        region_filters: Option<&[Option<GenomicRegion>]>,
-        mut region_hits: Option<&mut [bool]>,
-        mut unmatched_drops: Option<&mut Vec<ScoreDrop>>,
-        pending_errors: &mut std::collections::VecDeque<PrepError>,
-    ) -> Result<LineReadOutcome, PrepError> {
-        stream.line_buffer.clear();
-        stream.current_line_info = None;
-
-        loop {
-            stream.line_string_buffer.clear();
-            let bytes_read = stream
-                .reader
-                .read_line(&mut stream.line_string_buffer)
-                .map_err(|e| PrepError::Io(e, PathBuf::new()))?;
-
-            if bytes_read == 0 {
-                return Ok(LineReadOutcome::Eof);
-            }
-            stream.file_line_number += 1;
-
-            if stream.line_string_buffer.trim().is_empty()
-                || stream.line_string_buffer.starts_with('#')
-            {
-                continue;
-            }
-
-            let mut parts = stream.line_string_buffer.split('\t');
-            let (variant_id, effect_allele, other_allele) =
-                match (parts.next(), parts.next(), parts.next()) {
-                    (Some(v), Some(e), Some(o))
-                        if !v.is_empty() && !e.is_empty() && !o.is_empty() =>
-                    {
-                        (v, e, o)
-                    } // Ensure other_allele is also not empty
-                    _ => {
-                        stream.malformed_lines_count += 1;
-                        continue; // Line doesn't have the required three non-empty columns
-                    }
-                };
-            let line_number = stream.header_lines + stream.file_line_number;
-            if other_allele == "N" {
-                // No .bim record pairs with an unknown other allele. The row is
-                // skipped on its own and reported; the rest of the file still counts.
-                stream.rejected.record(&stream.path, line_number);
-                if let Some(drops) = unmatched_drops.as_deref_mut() {
-                    let mut key_parts = variant_id.splitn(2, ':');
-                    if let Ok(key) = parse_key(key_parts.next().unwrap_or(""), key_parts.next().unwrap_or("")) {
-                        for (i, weight_str) in parts.enumerate() {
-                            let Some(&score_column_index) = column_map.get(i) else {
-                                continue;
-                            };
-                            if !weight_str.trim().is_empty() {
-                                drops.push(ScoreDrop {
-                                    score: score_column_index.0,
-                                    key,
-                                    effect_allele: Allele::new(effect_allele),
-                                    other_allele: Allele::new(other_allele),
-                                    reason: Unmatched::NoOtherAllele,
-                                });
-                            }
-                        }
-                    }
-                }
-                continue;
-            }
-
-            let mut key_parts = variant_id.splitn(2, ':');
-            let chr_str = key_parts.next().unwrap_or("");
-            let pos_str = key_parts.next().unwrap_or("");
-            let key = match parse_key(chr_str, pos_str) {
-                Ok(key) => key,
-                Err(error) if is_unkeyable_contig(&error) => {
-                    pending_errors.push_back(error);
-                    continue;
-                }
-                Err(PrepError::Parse(msg)) => {
-                    return Err(PrepError::Parse(format!(
-                        "Score file '{}' line {line_number}: {msg}",
-                        stream.path.display()
-                    )));
-                }
-                Err(error) => return Err(error),
-            };
-            stream.current_line_info =
-                Some((key, Allele::new(effect_allele), Allele::new(other_allele)));
-
-            for (i, weight_str) in parts.enumerate() {
-                let weight_str = weight_str.trim();
-                if weight_str.is_empty() {
-                    continue;
-                }
-                let Some(&score_column_index) = column_map.get(i) else {
-                    continue;
-                };
-                let weight = parse_weight(weight_str).map_err(|problem| {
-                    unusable_weight_error(weight_str, line_number, &stream.path, &problem)
-                })?;
-                if let Some(filters) = region_filters {
-                    if let Some(Some(region)) = filters.get(score_column_index.0)
-                        && !region.contains(key)
-                    {
-                        if let Some(drops) = unmatched_drops.as_deref_mut() {
-                            drops.push(ScoreDrop {
-                                score: score_column_index.0,
-                                key,
-                                effect_allele: Allele::new(effect_allele),
-                                other_allele: Allele::new(other_allele),
-                                reason: Unmatched::OutsideRegion,
-                            });
-                        }
-                        continue;
-                    }
-                    if let Some(hit_flags) = region_hits.as_deref_mut() {
-                        hit_flags[score_column_index.0] = true;
-                    }
-                } else if let Some(hit_flags) = region_hits.as_deref_mut() {
-                    hit_flags[score_column_index.0] = true;
-                }
-                stream.line_buffer.push_back((weight, score_column_index));
-            }
-            if stream.line_buffer.is_empty() {
-                stream.current_line_info = None;
-                return Ok(LineReadOutcome::Skipped);
-            } else {
-                return Ok(LineReadOutcome::Pushed);
-            }
-        }
-    }
-
-    fn push_next_from_buffer_to_heap(
-        stream: &mut FileStream,
-        file_idx: usize,
-        heap: &mut BinaryHeap<HeapItem>,
-    ) -> Result<(), PrepError> {
-        if let Some((weight, score_column_index)) = stream.line_buffer.pop_front() {
-            let (key, effect_allele, other_allele) = stream.current_line_info.as_ref().ok_or_else(
-                || {
-                    PrepError::Invariant(
-                        "Score stream invariant violated: non-empty line buffer without current line info."
-                            .to_string(),
-                    )
-                },
-            )?;
-            let record = KeyedScoreRecord {
-                key: *key,
-                effect_allele: effect_allele.clone(),
-                other_allele: other_allele.clone(),
-                score_column_index,
-                weight,
-            };
-            heap.push(HeapItem { record, file_idx });
-        }
-        Ok(())
-    }
-
-    fn take_region_filter_hits(&mut self) -> Option<Vec<bool>> {
-        self.region_filter_hits.take()
-    }
-
-    /// Keeps the weights the reader drops, for `--unmatched-report`.
-    fn record_unmatched_drops(&mut self) {
-        self.unmatched_drops = Some(Vec::new());
-    }
-
-    fn take_unmatched_drops(&mut self) -> Vec<ScoreDrop> {
-        self.unmatched_drops.take().unwrap_or_default()
-    }
-}
-
-impl Iterator for KWayMergeIterator {
-    type Item = Result<KeyedScoreRecord, PrepError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(e) = self.pending_errors.pop_front() {
-            return Some(Err(e));
-        }
-
-        let top_item = self.heap.pop()?;
-        let record_to_return = top_item.record;
-        let file_idx = top_item.file_idx;
-
-        if let Err(e) = self.replenish_from_stream(file_idx) {
-            self.pending_errors.push_back(e);
-        }
-
-        Some(Ok(record_to_return))
-    }
-}
-
-/// Score records in merged order for the merge-join: parsed whole on the pool,
-/// or streamed by the k-way merge.
-enum ScoreRows {
-    Streamed(KWayMergeIterator),
-    Parsed(scores::ParsedScores),
-}
-
-impl ScoreRows {
-    /// Every record still to come, when all of them are in memory in merge order
-    /// with nothing to report between them.
-    fn plain_records(&self) -> Option<&[KeyedScoreRecord]> {
-        match self {
-            Self::Parsed(parsed) => parsed.plain_records(),
-            Self::Streamed(_) => None,
-        }
-    }
-
-    /// Lines skipped for missing columns among those read so far.
-    fn malformed_lines(&self) -> usize {
-        match self {
-            Self::Streamed(merge) => merge.streams.iter().map(|s| s.malformed_lines_count).sum(),
-            Self::Parsed(parsed) => parsed.malformed_lines(),
-        }
-    }
-
-    fn take_region_filter_hits(&mut self) -> Option<Vec<bool>> {
-        match self {
-            Self::Streamed(merge) => merge.take_region_filter_hits(),
-            // Parsed only without region filters, which record no hits.
-            Self::Parsed(_) => None,
-        }
-    }
-
-    /// Keeps the weights the reader drops, for `--unmatched-report`, which rows parsed whole do
-    /// not keep: a run with a report streams its rows.
-    fn record_unmatched_drops(&mut self) {
-        if let Self::Streamed(merge) = self {
-            merge.record_unmatched_drops();
-        }
-    }
-
-    fn take_unmatched_drops(&mut self) -> Vec<ScoreDrop> {
-        match self {
-            Self::Streamed(merge) => merge.take_unmatched_drops(),
-            Self::Parsed(_) => Vec::new(),
-        }
-    }
-
-    /// Reads whatever the merge-join left unread, so a row that fails the run fails
-    /// it wherever it sits, and returns every rejected row for the report. The
-    /// malformed-line count keeps its meaning: lines the join read.
-    fn finish(&mut self) -> Result<RejectedScoreRows, PrepError> {
-        match self {
-            Self::Streamed(merge) => {
-                let malformed: Vec<usize> = merge
-                    .streams
-                    .iter()
-                    .map(|s| s.malformed_lines_count)
-                    .collect();
-                while let Some(item) = merge.next() {
-                    if let Err(error) = item
-                        && !is_unkeyable_contig(&error)
-                    {
-                        return Err(error);
-                    }
-                }
-                let mut rejected = RejectedScoreRows::default();
-                for (stream, count) in merge.streams.iter_mut().zip(malformed) {
-                    stream.malformed_lines_count = count;
-                    rejected.absorb(std::mem::take(&mut stream.rejected));
-                }
-                Ok(rejected)
-            }
-            Self::Parsed(parsed) => parsed.finish(),
-        }
-    }
-}
-
-impl Iterator for ScoreRows {
-    type Item = Result<KeyedScoreRecord, PrepError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Streamed(merge) => merge.next(),
-            Self::Parsed(parsed) => parsed.next(),
-        }
-    }
-}
-
 /// The people to score, their IIDs, and the `.fam` row of each, all in output order.
 /// Without a keep file everyone is scored in `.fam` order: the IIDs are moved rather
 /// than copied, and no IID is hashed.
@@ -4272,77 +3249,6 @@ fn format_missing_ids_error(missing_ids: Vec<String>) -> String {
     }
 }
 
-/// Parses only the headers of multiple score files to quickly build a complete,
-/// sorted, and unique list of all score columns across all files.
-pub fn parse_score_file_headers_only(score_files: &[PathBuf]) -> Result<Vec<String>, PrepError> {
-    let per_file_score_names: Vec<(PathBuf, Vec<String>)> = score_files
-        .par_iter()
-        .map(|path| -> Result<(PathBuf, Vec<String>), PrepError> {
-            let file = File::open(path).map_err(|e| PrepError::Io(e, path.to_path_buf()))?;
-            let mut reader = BufReader::new(file);
-            let mut header_line = String::new();
-
-            loop {
-                header_line.clear();
-                if reader
-                    .read_line(&mut header_line)
-                    .map_err(|e| PrepError::Io(e, path.to_path_buf()))?
-                    == 0
-                {
-                    return Err(PrepError::Header(format!(
-                        "Score file \"{}\" is empty or contains only metadata lines.",
-                        path.display()
-                    )));
-                }
-                if !header_line.starts_with('#') {
-                    break;
-                }
-            }
-
-            let header_parts: Vec<&str> = header_line.trim().split('\t').collect();
-            let expected_prefix = &["variant_id", "effect_allele", "other_allele"];
-
-            if header_parts.len() < 3 || &header_parts[0..3] != expected_prefix {
-                return Err(PrepError::Header(format!(
-                    "Invalid header in \"{}\": Must start with 'variant_id\teffect_allele\tother_allele'.",
-                    path.display()
-                )));
-            }
-
-            let score_names = header_parts[3..]
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
-
-            Ok((path.clone(), score_names))
-        })
-        .collect::<Result<Vec<_>, PrepError>>()?;
-
-    let mut owner_by_name = HashMap::<String, PathBuf>::new();
-    let mut all_score_names = Vec::new();
-    for (path, names) in per_file_score_names {
-        for name in names {
-            if name.is_empty() {
-                return Err(PrepError::Header(format!(
-                    "Empty score name in \"{}\".",
-                    path.display()
-                )));
-            }
-            if let Some(existing_path) = owner_by_name.insert(name.clone(), path.clone()) {
-                return Err(PrepError::Header(format!(
-                    "Duplicate Score ID '{}' detected.\n  File 1: '{}'\n  File 2: '{}'\nPlease ensure each score column has a unique identifier.",
-                    name,
-                    existing_path.display(),
-                    path.display()
-                )));
-            }
-            all_score_names.push(name);
-        }
-    }
-    all_score_names.sort();
-    Ok(all_score_names.into_iter().collect())
-}
-
 // ========================================================================================
 //                                    Error handling
 // ========================================================================================
@@ -4352,33 +3258,14 @@ impl Display for PrepError {
         match self {
             PrepError::Io(e, path) => write!(f, "I/O Error for file {}: {}", path.display(), e),
             PrepError::Parse(s) => write!(f, "Parse Error: {s}"),
-            PrepError::Header(s) => write!(f, "Invalid Header: {s}"),
             PrepError::InconsistentKeepId(s) => write!(f, "Configuration Error: {s}"),
             PrepError::PipelineIo { path, message } => {
                 write!(f, "I/O Error for file {}: {}", path.display(), message)
             }
-            PrepError::UnsortedInput {
-                source,
-                path,
-                line_number,
-                previous_key,
-                current_key,
-            } => {
-                writeln!(f, "Detected unsorted {source} data in {}.", path.display())?;
-                writeln!(
-                    f,
-                    "Encountered key {}:{} at line {}, which comes after {}:{}.",
-                    current_key.0, current_key.1, line_number, previous_key.0, previous_key.1
-                )?;
-                writeln!(
-                    f,
-                    "Please sort your input by chromosome and position before running gnomon."
-                )
-            }
             PrepError::GenomeBuildMismatch => {
                 writeln!(
                     f,
-                    "No overlapping variants found even though both inputs are sorted and share chromosomes."
+                    "No overlapping variants found even though both inputs share chromosomes."
                 )?;
                 writeln!(
                     f,
@@ -4489,17 +3376,5 @@ impl Error for PrepError {
             PrepError::Io(e, _) => Some(e),
             _ => None,
         }
-    }
-}
-
-impl From<ParseFloatError> for PrepError {
-    fn from(err: ParseFloatError) -> Self {
-        PrepError::Parse(format!("Could not parse numeric value: {err}"))
-    }
-}
-
-impl From<Utf8Error> for PrepError {
-    fn from(err: Utf8Error) -> Self {
-        PrepError::Parse(format!("Invalid UTF-8 sequence in score file: {err}"))
     }
 }

@@ -1,7 +1,7 @@
 //! The per-row account of the score rows that add no variant to their score (#2383).
 //!
 //! `--unmatched-report PATH` writes a line for each weight of a score row that adds no variant to
-//! its score: the score, the row's variant and alleles as its normalized score file writes them,
+//! its score: the score, the row's variant and alleles as its score file writes them,
 //! why, and the alleles the genotypes hold at its position. So for every score, the weights its
 //! rows hold are its #SCORE_VARIANT_COUNT and its lines in the report, exactly. Both scoring
 //! paths decide a row by the one site rule of [`crate::score::site`], so the report is the same
@@ -19,8 +19,8 @@
 //!   once in its score however many rows name it, and each row's weight adds to its dose; of the
 //!   rows naming one variant, the first by effect and then other allele text is the one counted.
 //!
-//! A row the normalization drops before scoring, one without a position, on an unsupported
-//! contig or malformed, is named with its line in the normalization's warning instead.
+//! A row [`crate::score::weights`] leaves out for want of a position or an additive weight is in
+//! its warning instead.
 
 use crate::score::site::{RowMatch, names_no_single_other_allele, trimmed};
 use std::io::{self, Write};

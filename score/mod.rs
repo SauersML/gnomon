@@ -10,7 +10,7 @@ pub(crate) mod kernel_exact;
 pub mod native_vcf;
 pub mod pipeline;
 pub mod prepare;
-pub mod reformat;
 pub(crate) mod site;
 pub(crate) mod unmatched;
 pub mod types;
+pub(crate) mod weights;

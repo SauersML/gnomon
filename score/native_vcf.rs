@@ -7,9 +7,9 @@ use crate::score::prepare::EffectOnlyMatches;
 use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side};
 use crate::score::types::{GenomicRegion, parse_chromosome_label};
 use crate::score::unmatched::{Line, Unmatched, alleles_seen, same_variant, write_report};
+use crate::score::weights::Weights;
 use crate::shared::files::open_variant_source;
 use ahash::{AHashMap, AHashSet};
-use flate2::read::MultiGzDecoder;
 use libdeflater::Decompressor;
 use memchr::memchr;
 use noodles_vcf::header::record::value::map::format::{Number as FormatNumber, Type as FormatType};
@@ -24,7 +24,7 @@ use rayon::prelude::*;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
@@ -339,11 +339,11 @@ type VariantKey = (u8, u32);
 
 pub fn score_vcf_streaming(
     input_path: &Path,
-    native_score_files: &[PathBuf],
+    score_files: &[PathBuf],
     keep: Option<&Path>,
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
-    score_vcf_streaming_reporting(input_path, native_score_files, keep, score_regions, None)
+    score_vcf_streaming_reporting(input_path, score_files, keep, score_regions, None)
 }
 
 /// [`score_vcf_streaming`], writing the report of the score rows' weights it does not score to
@@ -351,13 +351,13 @@ pub fn score_vcf_streaming(
 /// variant refuses.
 pub fn score_vcf_streaming_reporting(
     input_path: &Path,
-    native_score_files: &[PathBuf],
+    score_files: &[PathBuf],
     keep: Option<&Path>,
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
     unmatched_report: Option<&Path>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
     let (score_names, rules_by_key) =
-        load_score_rules(native_score_files, score_regions, unmatched_report.is_some())?;
+        load_score_rules(score_files, score_regions, unmatched_report.is_some())?;
     let source = open_variant_source(input_path)?;
     let mut result =
         stream::score_source(source, input_path, keep, score_names, &rules_by_key, MemoryBudget::default)?;
@@ -2990,332 +2990,38 @@ fn ref_effect_error(score_name: &str, chromosome: &str, position: u32) -> String
     )
 }
 
-/// The rules of `native_score_files` within `score_regions`, and with `unmatched`, a record of the
-/// weights the regions leave out, for `--unmatched-report`.
+/// The rules of `score_files` within `score_regions`, and with `unmatched`, a record of the
+/// weights left out as they are read, for `--unmatched-report`.
 fn load_score_rules(
-    native_score_files: &[PathBuf],
+    score_files: &[PathBuf],
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
     unmatched: bool,
 ) -> Result<(Vec<String>, ScoreRules), Box<dyn Error + Send + Sync>> {
-    let headers = read_score_headers(native_score_files)?;
-    let mut score_names: Vec<String> = headers
-        .iter()
-        .flat_map(|header| header.score_names.iter().cloned())
-        .collect();
-    score_names.sort();
-    let score_name_to_index: AHashMap<String, usize> = score_names
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| (name.clone(), idx))
-        .collect();
-    let mut rules = ScoreRulesBuilder::default();
-    if unmatched {
-        rules.unmatched = Some(Vec::new());
+    let weights = Weights::read(score_files, score_regions, unmatched)?;
+    weights.report();
+    let mut rules = ScoreRulesBuilder {
+        unmatched: unmatched.then(Vec::new),
+        ..Default::default()
+    };
+    let mut places_hint = 0usize;
+    for row in weights.weights.chunk_by(|a, b| (a.key, a.pair) == (b.key, b.pair)) {
+        let applications_start = rules.applications.len();
+        for weight in row {
+            let (digits, exponent) = shortest_decimal_hinted(weight.value, &mut places_hint);
+            rules.push_application(ScoreApplication {
+                score_index: weight.column as usize,
+                digits,
+                exponent,
+            });
+        }
+        let (effect, other) = &weights.pairs()[row[0].pair as usize];
+        rules.push_row(row[0].key, effect, other, applications_start);
     }
-    let mut skipped_contigs = SkippedContigs::default();
-    let mut rejected = RejectedRows::default();
-
-    // The rules for a row are the PLINK path's (score/prepare.rs), so one score
-    // file gives one answer whatever the genotype format: a row without three
-    // non-empty key columns is malformed and skipped, an `N` other allele
-    // pairs with no record and is skipped, a blank weight means the score does
-    // not use the row, a weight that is not a finite number fails the run, and
-    // a weight is its shortest round-trip decimal, which the exact sums add as written.
-    for header in &headers {
-        let path = &header.path;
-        let mut reader = open_text_reader(path)?;
-        let mut line = String::new();
-        let mut line_number = 0u64;
-        // Each column's score index and region, resolved once per file rather than per row.
-        let score_indices: Vec<Option<usize>> = header
-            .score_names
-            .iter()
-            .map(|score_name| score_name_to_index.get(score_name).copied())
-            .collect();
-        let column_regions: Vec<Option<&GenomicRegion>> = header
-            .score_names
-            .iter()
-            .map(|score_name| score_regions.and_then(|regions| regions.get(score_name)))
-            .collect();
-
-        let mut places_hint = 0usize;
-        while reader.read_line(&mut line)? != 0 {
-            line_number += 1;
-            let trimmed = line.trim_end();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                line.clear();
-                continue;
-            }
-
-            let mut fields = trimmed.split('\t');
-            let (variant_id, effect_allele, other_allele) =
-                match (fields.next(), fields.next(), fields.next()) {
-                    (Some(v), Some(e), Some(o))
-                        if !v.is_empty() && !e.is_empty() && !o.is_empty() =>
-                    {
-                        (v, e, o)
-                    }
-                    _ => {
-                        rejected.malformed(path, line_number);
-                        line.clear();
-                        continue;
-                    }
-                };
-            if variant_id == "variant_id" {
-                line.clear();
-                continue;
-            }
-            if other_allele == "N" {
-                rejected.unknown_other_allele(path, line_number);
-                if rules.unmatched.is_some() {
-                    let mut key_parts = variant_id.splitn(2, ':');
-                    let chromosome = parse_chromosome_label(key_parts.next().unwrap_or_default());
-                    let position = key_parts.next().unwrap_or_default().trim().parse::<u32>();
-                    if let (Ok(chromosome), Ok(position)) = (chromosome, position) {
-                        for (column, weight_text) in fields.enumerate() {
-                            if let (false, Some(Some(score_index))) =
-                                (weight_text.trim().is_empty(), score_indices.get(column).copied())
-                            {
-                                rules.push_drop(
-                                    (chromosome, position),
-                                    (effect_allele, other_allele),
-                                    score_index,
-                                    Unmatched::NoOtherAllele,
-                                );
-                            }
-                        }
-                    }
-                }
-                line.clear();
-                continue;
-            }
-
-            let mut key_parts = variant_id.splitn(2, ':');
-            let chr = key_parts.next().unwrap_or_default();
-            let pos = key_parts.next().unwrap_or_default().trim();
-            // Harmonized catalog files carry a handful of alt/random contigs that no
-            // primary-assembly VCF can match. Skip those rows with a summary instead of
-            // aborting a run over hundreds of otherwise-usable score files.
-            let Ok(chr_index) = parse_chromosome_label(chr) else {
-                skipped_contigs.record(path, line_number, chr);
-                line.clear();
-                continue;
-            };
-            let key = (
-                chr_index,
-                pos.parse::<u32>().map_err(|err| {
-                    format!(
-                        "Invalid position '{pos}' in '{}' at line {}: {}",
-                        path.display(),
-                        line_number,
-                        err
-                    )
-                })?,
-            );
-            let applications_start = rules.applications.len();
-            for (column, weight_text) in fields.enumerate() {
-                let weight_text = weight_text.trim();
-                if weight_text.is_empty() {
-                    continue;
-                }
-                let Some(Some(score_index)) = score_indices.get(column).copied() else {
-                    continue;
-                };
-                let weight = match weight_text.parse::<f64>() {
-                    Ok(weight) if weight.is_finite() => weight,
-                    Ok(_) => {
-                        return Err(unusable_weight(weight_text, line_number, path, "not a finite number"));
-                    }
-                    Err(err) => {
-                        return Err(unusable_weight(weight_text, line_number, path, &err.to_string()));
-                    }
-                };
-                if let Some(Some(region)) = column_regions.get(column)
-                    && !region.contains(key)
-                {
-                    rules.push_drop(key, (effect_allele, other_allele), score_index, Unmatched::OutsideRegion);
-                    continue;
-                }
-
-                let (digits, exponent) = shortest_decimal_hinted(weight, &mut places_hint);
-                rules.push_application(ScoreApplication {
-                    score_index,
-                    digits,
-                    exponent,
-                });
-            }
-            if rules.applications.len() > applications_start {
-                rules.push_row(key, effect_allele, other_allele, applications_start);
-            }
-
-            line.clear();
-        }
+    for (weight, reason) in &weights.left_out {
+        let (effect, other) = &weights.pairs()[weight.pair as usize];
+        rules.push_drop(weight.key, (effect, other), weight.column as usize, *reason);
     }
-
-    skipped_contigs.report();
-    rejected.report();
-
-    Ok((score_names, rules.finish()))
-}
-
-/// The error for a weight field that is not a finite number: the PLINK path's
-/// (`plink2 --score` stops on the same coefficients), so neither route scores
-/// NaN or drops a row silently.
-fn unusable_weight(
-    text: &str,
-    line_number: u64,
-    path: &Path,
-    problem: &str,
-) -> Box<dyn Error + Send + Sync> {
-    format!(
-        "Invalid weight '{text}' on line {line_number} of score file '{}': {problem}. Weights must be finite numbers; leave the field empty for a score that does not use the variant.",
-        path.display()
-    )
-    .into()
-}
-
-/// Native score rows skipped on their own: malformed rows and rows whose other
-/// allele is `N`, counted and reported once, as the PLINK path reports them.
-#[derive(Debug, Default)]
-struct RejectedRows {
-    malformed: u64,
-    unknown_other_allele: u64,
-    examples: Vec<String>,
-}
-
-impl RejectedRows {
-    const MAX_EXAMPLES: usize = 5;
-
-    fn malformed(&mut self, path: &Path, line_number: u64) {
-        self.malformed += 1;
-        self.example(path, line_number, "malformed");
-    }
-
-    fn unknown_other_allele(&mut self, path: &Path, line_number: u64) {
-        self.unknown_other_allele += 1;
-        self.example(path, line_number, "other_allele N");
-    }
-
-    fn example(&mut self, path: &Path, line_number: u64, why: &str) {
-        if self.examples.len() < Self::MAX_EXAMPLES {
-            self.examples
-                .push(format!("{}:{line_number} ({why})", path.display()));
-        }
-    }
-
-    fn report(&self) {
-        if self.malformed == 0 && self.unknown_other_allele == 0 {
-            return;
-        }
-        eprintln!(
-            "> Skipped {} malformed score row(s) and {} row(s) with other_allele 'N' (e.g. {})",
-            self.malformed,
-            self.unknown_other_allele,
-            self.examples.join(", ")
-        );
-    }
-}/// Counts native score rows dropped for unsupported contigs, keeping a few examples
-/// so a pipeline can find the offending rows without re-scanning every score file.
-#[derive(Debug, Default)]
-struct SkippedContigs {
-    count: u64,
-    examples: Vec<String>,
-}
-
-impl SkippedContigs {
-    const MAX_EXAMPLES: usize = 5;
-
-    fn record(&mut self, path: &Path, line_number: u64, chromosome: &str) {
-        self.count += 1;
-        if self.examples.len() < Self::MAX_EXAMPLES {
-            self.examples.push(format!(
-                "{}:{} (chromosome '{}')",
-                path.display(),
-                line_number,
-                chromosome
-            ));
-        }
-    }
-
-    fn report(&self) {
-        if self.count == 0 {
-            return;
-        }
-        eprintln!(
-            "> Warning: Skipped {} native score row(s) on unsupported contigs (expected 1-22, X, Y, or MT).",
-            self.count
-        );
-        for example in &self.examples {
-            eprintln!(">   - {example}");
-        }
-        if self.count > self.examples.len() as u64 {
-            eprintln!(
-                ">   ... and {} more.",
-                self.count - self.examples.len() as u64
-            );
-        }
-    }
-}
-
-#[derive(Debug)]
-struct NativeScoreHeader {
-    path: PathBuf,
-    score_names: Vec<String>,
-}
-
-fn read_score_headers(
-    native_score_files: &[PathBuf],
-) -> Result<Vec<NativeScoreHeader>, Box<dyn Error + Send + Sync>> {
-    let mut headers = Vec::with_capacity(native_score_files.len());
-    let mut seen_names: AHashMap<String, PathBuf> = AHashMap::new();
-    for path in native_score_files {
-        let mut reader = open_text_reader(path)?;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if reader.read_line(&mut line)? == 0 {
-                return Err(format!("Score file '{}' is empty.", path.display()).into());
-            }
-            if !line.starts_with('#') {
-                break;
-            }
-        }
-
-        let header: Vec<&str> = line.trim_end().split('\t').collect();
-        if header.len() < 4
-            || header[0] != "variant_id"
-            || header[1] != "effect_allele"
-            || header[2] != "other_allele"
-        {
-            return Err(format!(
-                "Invalid native score header in '{}'; expected variant_id/effect_allele/other_allele/score.",
-                path.display()
-            )
-            .into());
-        }
-
-        let mut score_names = Vec::with_capacity(header.len() - 3);
-        for name in &header[3..] {
-            if name.is_empty() {
-                return Err(format!("Empty score name in '{}'.", path.display()).into());
-            }
-            if let Some(existing_path) = seen_names.insert((*name).to_string(), path.clone()) {
-                return Err(format!(
-                    "Duplicate Score ID '{}' detected!\n  File 1: '{}'\n  File 2: '{}'\nPlease ensure each score column has a unique identifier.",
-                    name,
-                    existing_path.display(),
-                    path.display()
-                )
-                .into());
-            }
-            score_names.push((*name).to_string());
-        }
-        headers.push(NativeScoreHeader {
-            path: path.clone(),
-            score_names,
-        });
-    }
-    Ok(headers)
+    Ok((weights.names, rules.finish()))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4651,18 +4357,6 @@ fn resolve_keep_indices(
     let mut indices: Vec<usize> = requested.into_iter().collect();
     indices.sort_unstable();
     Ok(indices)
-}fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error + Send + Sync>> {
-    let file = File::open(path)?;
-    if path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
-    {
-        let reader: Box<dyn Read> = Box::new(MultiGzDecoder::new(file));
-        Ok(Box::new(BufReader::new(reader)))
-    } else {
-        Ok(Box::new(BufReader::new(file)))
-    }
 }
 
 const BGZF_HEADER_LEN: usize = 18;
@@ -4744,7 +4438,8 @@ mod tests {
     use flate2::Crc;
     use noodles_bcf::io::Reader as BcfReader;
     use std::collections::HashMap;
-    use std::io::{Cursor, Write};
+    use flate2::read::MultiGzDecoder;
+    use std::io::{Cursor, Read, Write};
 
     #[test]
     fn column_extremes_match_one_dose_at_a_time() {

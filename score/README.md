@@ -42,12 +42,11 @@ awk '{print $2}' arrays.fam | head -n 256 > keep.txt
 
 By default the results land beside the genotypes as `<genotypes>_<score stem>.sscore`
 (`arrays_score.sscore` for the first run above), or in the working directory for
-`gs://` and `https://` inputs. The converted and sorted score-file caches land beside
-the score file. gnomon refuses to overwrite an existing `.sscore`.
+`gs://` and `https://` inputs. gnomon refuses to overwrite an existing `.sscore`.
 
 `--out PREFIX` writes the results to `PREFIX.sscore` instead. Everything else the run
-keeps goes under PREFIX's directory: downloaded PGS Catalog files and the score-file
-caches (`gnomon_score_cache/`).
+keeps goes into `gnomon_score_cache/` under PREFIX's directory: downloaded PGS Catalog
+files and converted genotypes.
 ```
 ./gnomon/target/release/gnomon score "PGS003725" arrays --out results/arrays_pgs003725
 ```
@@ -67,16 +66,22 @@ never reads a partial conversion or one made from something else. Once a newer
 conversion under the same parameters is published, the older one is removed. Caches
 written by earlier gnomon versions are ignored and left in place.
 
-Each score-file cache entry under `gnomon_score_cache/` is named with a key over the
-gnomon build and the score file's path, size and modification time, so an edited score
-file is converted again rather than served from a stale entry. Without `--out`, a score
-file in a directory gnomon cannot write is cached under the user cache directory
-instead: `$XDG_CACHE_HOME/gnomon/score_cache`, which defaults to
-`~/.cache/gnomon/score_cache` on Linux.
-
 Results are written to a temporary file in their destination directory
 and renamed into place once complete, so another process never reads a partial
 `.sscore`.
+
+#### Score files
+
+A score file is a PGS Catalog file as published, or a tab-separated table headed
+`variant_id`, `effect_allele`, `other_allele` and one column per score, whose ids are
+`chr:pos`. It may be gzipped, and its rows may come in any order. A directory scores
+every file in it.
+
+A row that cannot be scored is left out, and the run says how many were, why, and on
+which lines: it has no position on chromosomes 1-22, X, Y or MT, an allele is missing or
+N, or a PGS Catalog flag says that its weight is not additive (`is_dominant`,
+`is_recessive`) or not for one variant (`is_interaction`, `is_haplotype`,
+`is_diplotype`). A weight that is not a finite number stops the run.
 
 #### Reference panels
 
@@ -141,8 +146,8 @@ counts once in its score however many rows name it, every row's weight adding to
 dose, and the rows after the first by allele text are listed here. Every path decides a
 row by one site rule, so a joined or split VCF, a BCF and a PGEN of the same genotypes
 give the same file, and so does a `.bed` wherever its alleles read as the REF the others
-declare (a `.bim` declares none). Rows the score normalization drops (no position, an
-unsupported contig, a malformed line) are named with their lines in its warning instead.
+declare (a `.bim` declares none). Rows left out as the score files are read, for want of
+a position or an additive weight, are in that warning instead.
 
 #### Example:
 ```

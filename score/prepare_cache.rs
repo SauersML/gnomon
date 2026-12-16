@@ -1035,7 +1035,7 @@ mod tests {
     fn compile(dir: &Path, scores: &[PathBuf]) -> PreparationResult {
         super::super::prepare_for_computation_with_retry(
             &[dir.join("panel")],
-            scores,
+            &crate::score::weights::Weights::read(scores, None, false).unwrap(),
             None,
             None,
             None,

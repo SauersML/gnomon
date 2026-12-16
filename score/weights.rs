@@ -1,0 +1,752 @@
+//! Score files, each read once into memory.
+//!
+//! Two layouts are read, as plain text, gzip or BGZF, with rows in any order: a PGS Catalog file as
+//! published, and a table headed `variant_id`, `effect_allele`, `other_allele` and one column per
+//! score, whose ids are `chr:pos`.
+//!
+//! A row that cannot be scored is left out on its own, counted by reason. A weight that is not a
+//! finite number, or a table's position that is not a number, fails the run.
+
+use crate::score::types::{GenomicRegion, parse_chromosome_label};
+use crate::score::unmatched::Unmatched;
+use ahash::AHashMap;
+use flate2::read::MultiGzDecoder;
+use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+
+/// A score file is parsed in blocks of about this many bytes, each on its own thread.
+const BLOCK_BYTES: usize = 1 << 20;
+
+const NO_POSITION: &str = "no position on chromosomes 1-22, X, Y or MT";
+
+/// One weight of a score row.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Weight {
+    pub(crate) key: (u8, u32),
+    /// The row's alleles, by index into [`Weights::pairs`].
+    pub(crate) pair: u32,
+    /// The score, by index into [`Weights::names`].
+    pub(crate) column: u32,
+    pub(crate) value: f64,
+}
+
+/// Every weight of a run's score files.
+#[derive(Debug, Default)]
+pub(crate) struct Weights {
+    /// The scores, in the order of their names.
+    pub(crate) names: Vec<String>,
+    /// By position, and at one position in the order of the files and their rows.
+    pub(crate) weights: Vec<Weight>,
+    /// For `--unmatched-report`, the weights left out here that have a position.
+    pub(crate) left_out: Vec<(Weight, Unmatched)>,
+    /// The scores whose region holds none of their weights.
+    pub(crate) empty_regions: Vec<String>,
+    files: Vec<PathBuf>,
+    pairs: Pairs,
+    skipped: Skipped,
+}
+
+impl Weights {
+    /// Reads `files`, with only the weights inside `regions` for the scores it names. The weights
+    /// this leaves out are kept when `keep_left_out`.
+    pub(crate) fn read(
+        files: &[PathBuf],
+        regions: Option<&HashMap<String, GenomicRegion>>,
+        keep_left_out: bool,
+    ) -> Result<Self, String> {
+        let mut files = files.to_vec();
+        files.sort();
+        files.dedup();
+        let read: Vec<Result<Option<Table>, String>> = files
+            .par_iter()
+            .enumerate()
+            .map(|(file, path)| read_table(file, path, regions, keep_left_out))
+            .collect();
+        let mut tables = Vec::with_capacity(files.len());
+        for (path, table) in files.iter().zip(read) {
+            tables.extend(table?.map(|table| (path, table)));
+        }
+
+        let mut owners: Vec<(&String, &PathBuf)> = tables
+            .iter()
+            .flat_map(|(path, table)| table.names.iter().map(move |name| (name, *path)))
+            .collect();
+        owners.sort();
+        if let Some(pair) = owners.windows(2).find(|pair| pair[0].0 == pair[1].0) {
+            return Err(format!(
+                "Duplicate Score ID '{}' detected!\n  File 1: '{}'\n  File 2: '{}'\nPlease ensure each score column has a unique identifier.",
+                pair[0].0,
+                pair[0].1.display(),
+                pair[1].1.display()
+            ));
+        }
+        if owners.is_empty() {
+            return Err("No score file holds a score with additive weights.".to_string());
+        }
+        let names: Vec<String> = owners.into_iter().map(|(name, _)| name.clone()).collect();
+        let columns: AHashMap<&str, u32> = names.iter().map(String::as_str).zip(0..).collect();
+
+        let mut all = Self::default();
+        let blocks = || tables.iter().flat_map(|(_, table)| &table.blocks);
+        all.weights.reserve_exact(blocks().map(|block| block.weights.len()).sum());
+        for (_, table) in tables {
+            let columns: Vec<u32> = table.names.iter().map(|name| columns[name.as_str()]).collect();
+            for block in table.blocks {
+                let pairs: Vec<u32> =
+                    block.pairs.pairs.iter().map(|(effect, other)| all.pairs.id(effect, other)).collect();
+                let place = |weight: &Weight| Weight {
+                    pair: pairs[weight.pair as usize],
+                    column: columns[weight.column as usize],
+                    ..*weight
+                };
+                all.weights.extend(block.weights.iter().map(place));
+                all.left_out.extend(block.left_out.iter().map(|(weight, why)| (place(weight), *why)));
+                for (reason, (count, examples)) in block.skipped.0 {
+                    all.skipped.add(reason, count, &examples);
+                }
+            }
+        }
+        all.weights.par_sort_by_key(|weight| weight.key);
+        if let Some(regions) = regions {
+            let mut held = vec![false; names.len()];
+            for weight in &all.weights {
+                held[weight.column as usize] = true;
+            }
+            all.empty_regions = names
+                .iter()
+                .zip(held)
+                .filter(|(name, held)| !held && regions.contains_key(*name))
+                .map(|(name, _)| name.clone())
+                .collect();
+        }
+        all.names = names;
+        all.files = files;
+        Ok(all)
+    }
+
+    /// Every (effect, other) allele pair the rows name. The other allele is "." where a row gives
+    /// none, and `A/G` where it lists candidates.
+    pub(crate) fn pairs(&self) -> &[(Box<str>, Box<str>)] {
+        &self.pairs.pairs
+    }
+
+    /// Tells the user what was left out.
+    pub(crate) fn report(&self) {
+        for (reason, (count, examples)) in &self.skipped.0 {
+            let examples: Vec<String> = examples
+                .iter()
+                .map(|&(file, line)| format!("{} line {line}", self.files[file].display()))
+                .collect();
+            eprintln!("> Warning: left out {count} score row(s): {reason} (first: {}).", examples.join(", "));
+        }
+        for name in &self.empty_regions {
+            eprintln!("> Warning: score '{name}' has no weights within the requested region.");
+        }
+    }
+}
+
+/// Allele pairs, each held once: a file of SNVs names a dozen.
+#[derive(Debug, Default)]
+struct Pairs {
+    pairs: Vec<(Box<str>, Box<str>)>,
+    /// Each pair's index, by its two alleles with a tab between, which no field contains.
+    index: AHashMap<Box<str>, u32>,
+    text: String,
+}
+
+impl Pairs {
+    fn id(&mut self, effect: &str, other: &str) -> u32 {
+        self.text.clear();
+        self.text.extend([effect, "\t", other]);
+        if let Some(&id) = self.index.get(self.text.as_str()) {
+            return id;
+        }
+        let id = self.pairs.len() as u32;
+        self.pairs.push((effect.into(), other.into()));
+        self.index.insert(self.text.as_str().into(), id);
+        id
+    }
+}
+
+/// How many rows each reason left out, with the file and line of the first few.
+#[derive(Debug, Default)]
+struct Skipped(BTreeMap<&'static str, (u64, Vec<(usize, u64)>)>);
+
+impl Skipped {
+    const EXAMPLES: usize = 3;
+
+    fn add(&mut self, reason: &'static str, count: u64, examples: &[(usize, u64)]) {
+        let (total, shown) = self.0.entry(reason).or_default();
+        *total += count;
+        shown.extend(examples.iter().take(Self::EXAMPLES - shown.len()));
+    }
+}
+
+/// One file's scores, with its rows in blocks in file order.
+struct Table {
+    names: Vec<String>,
+    blocks: Vec<Block>,
+}
+
+/// Rows of one file. A weight's pair and column are indices into the block's pairs and the file's
+/// scores.
+#[derive(Default)]
+struct Block {
+    weights: Vec<Weight>,
+    left_out: Vec<(Weight, Unmatched)>,
+    pairs: Pairs,
+    skipped: Skipped,
+}
+
+/// A row's position, effect allele, other allele and weights, one per score of its file.
+type Row<'a> = ((u8, u32), &'a str, &'a str, &'a [&'a str]);
+
+/// How to read one file's rows.
+struct Reader<'a> {
+    file: usize,
+    path: &'a Path,
+    /// The columns of a PGS Catalog file; `None` for a table.
+    catalog: Option<Catalog>,
+    /// Each score's region.
+    regions: Vec<Option<GenomicRegion>>,
+    keep_left_out: bool,
+}
+
+/// Where a PGS Catalog file keeps what a row needs.
+struct Catalog {
+    /// The (chromosome, position) columns, in the order to try them.
+    positions: Vec<(usize, usize)>,
+    effect: usize,
+    weight: usize,
+    other: Option<usize>,
+    description: Option<usize>,
+    /// The columns that mark a row as something else than an additive weight of one variant.
+    not_additive: Vec<(usize, &'static str)>,
+}
+
+/// Opens a score file as text. Its first bytes, not its name, say whether it is compressed: renamed
+/// copies keep or lose `.gz`.
+fn open_text(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
+    let mut file = BufReader::new(File::open(path)?);
+    if file.fill_buf()?.starts_with(&[0x1F, 0x8B]) {
+        // BGZF is a series of gzip members.
+        Ok(Box::new(BufReader::new(MultiGzDecoder::new(file))))
+    } else {
+        Ok(Box::new(file))
+    }
+}
+
+/// Reads one file, or returns `None`, with a warning, when its only weights are per genotype.
+fn read_table(
+    file: usize,
+    path: &Path,
+    regions: Option<&HashMap<String, GenomicRegion>>,
+    keep_left_out: bool,
+) -> Result<Option<Table>, String> {
+    let unreadable = |error: io::Error| format!("Could not read score file '{}': {error}", path.display());
+    let mut text = open_text(path).map_err(unreadable)?;
+    let (mut original_build, mut harmonized_build, mut id) = (None, None, None);
+    let mut line = String::new();
+    let mut line_number = 0u64;
+    loop {
+        line.clear();
+        if text.read_line(&mut line).map_err(unreadable)? == 0 {
+            return Err(format!("Score file '{}' has no header line.", path.display()));
+        }
+        line_number += 1;
+        let Some(comment) = line.strip_prefix('#') else {
+            if line.trim().is_empty() {
+                continue;
+            }
+            break;
+        };
+        match comment.trim_start_matches('#').trim().split_once('=') {
+            Some(("genome_build", build)) => original_build = known_build(build),
+            Some(("HmPOS_build", build)) => harmonized_build = known_build(build),
+            Some(("pgs_id", value)) => id = Some(value.to_string()),
+            _ => {}
+        }
+    }
+
+    let header: Vec<&str> = line.trim().split('\t').collect();
+    let find = |name: &str| header.iter().position(|&column| column == name);
+    let (names, catalog) = match header.as_slice() {
+        ["variant_id", "effect_allele", "other_allele", names @ ..] if !names.is_empty() => {
+            if names.contains(&"") {
+                return Err(format!("Empty score name in '{}'.", path.display()));
+            }
+            (names.iter().map(|name| name.to_string()).collect(), None)
+        }
+        _ => {
+            if find("effect_weight").is_none() && find("dosage_1_weight").is_some() {
+                eprintln!(
+                    "> Warning: '{}' gives a weight per genotype (dosage_0_weight, dosage_1_weight, dosage_2_weight) and no additive effect_weight, so its score is left out.",
+                    path.display()
+                );
+                return Ok(None);
+            }
+            let required = |name: &str| {
+                find(name).ok_or_else(|| {
+                    format!(
+                        "Score file '{}' line {line_number}: the header has no '{name}' column, only: {}. A score file is a PGS Catalog file, or tab-separated columns variant_id, effect_allele, other_allele and one for each score.",
+                        path.display(),
+                        header.join(", ")
+                    )
+                })
+            };
+            let harmonized = find("hm_chr").zip(find("hm_pos"));
+            let original = find("chr_name").zip(find("chr_position"));
+            // The two agree only where both builds are the same, or neither is known.
+            let positions = match (original_build, harmonized_build) {
+                (Some(_), None) => vec![original],
+                (original_build, harmonized_build) if original_build == harmonized_build => {
+                    vec![harmonized, original]
+                }
+                _ => vec![harmonized],
+            };
+            let not_additive = [
+                ("is_dominant", "the weight is dominant (is_dominant), not additive"),
+                ("is_recessive", "the weight is recessive (is_recessive), not additive"),
+                ("is_interaction", "the weight is for an interaction (is_interaction)"),
+                ("is_haplotype", "the weight is for a haplotype (is_haplotype)"),
+                ("is_diplotype", "the weight is for a diplotype (is_diplotype)"),
+            ];
+            let catalog = Catalog {
+                positions: positions.into_iter().flatten().collect(),
+                effect: required("effect_allele")?,
+                weight: required("effect_weight")?,
+                other: find("other_allele").or_else(|| find("hm_inferOtherAllele")),
+                description: find("variant_description"),
+                not_additive: not_additive
+                    .into_iter()
+                    .filter_map(|(name, reason)| Some((find(name)?, reason)))
+                    .collect(),
+            };
+            (vec![score_name(id, path)], Some(catalog))
+        }
+    };
+    let reader = Reader {
+        file,
+        path,
+        catalog,
+        regions: names.iter().map(|name| regions.and_then(|regions| regions.get(name)).copied()).collect(),
+        keep_left_out,
+    };
+
+    // One thread at a time reads the next block, up to its last line end, while others parse.
+    let mut next_line = line_number + 1;
+    let mut rest = Vec::new();
+    let mut ended = false;
+    let blocks = std::iter::from_fn(move || {
+        if ended {
+            return None;
+        }
+        let mut bytes = std::mem::take(&mut rest);
+        loop {
+            match text.by_ref().take(BLOCK_BYTES as u64).read_to_end(&mut bytes) {
+                Ok(0) => ended = true,
+                Ok(_) => match memchr::memrchr(b'\n', &bytes) {
+                    Some(end) => rest = bytes.split_off(end + 1),
+                    None => continue,
+                },
+                Err(error) => {
+                    ended = true;
+                    return Some((next_line, Err(error)));
+                }
+            }
+            let first_line = next_line;
+            next_line += memchr::memchr_iter(b'\n', &bytes).count() as u64;
+            return Some((first_line, Ok(bytes)));
+        }
+    });
+    let mut parsed: Vec<(u64, Result<Block, String>)> = blocks
+        .par_bridge()
+        .map(|(first_line, bytes)| {
+            let block = bytes.map_err(unreadable).and_then(|bytes| reader.block(first_line, &bytes));
+            (first_line, block)
+        })
+        .collect();
+    parsed.sort_by_key(|(first_line, _)| *first_line);
+    let blocks = parsed.into_iter().map(|(_, block)| block).collect::<Result<_, _>>()?;
+    Ok(Some(Table { names, blocks }))
+}
+
+/// The number of a genome build a PGS Catalog header names.
+fn known_build(name: &str) -> Option<u8> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ncbi36" | "hg18" | "36" => Some(36),
+        "grch37" | "hg19" | "37" => Some(37),
+        "grch38" | "hg38" | "38" => Some(38),
+        _ => None,
+    }
+}
+
+/// A PGS Catalog score's name: its id, or its folder and file name where the header gives none.
+fn score_name(id: Option<String>, path: &Path) -> String {
+    if let Some(id) = id.filter(|id| !id.eq_ignore_ascii_case("PGS_SCORE")) {
+        return id;
+    }
+    let text = |name: Option<&OsStr>| name.map(|name| name.to_string_lossy().into_owned());
+    let stem = text(path.file_stem()).unwrap_or_default();
+    match text(path.parent().and_then(Path::file_name)) {
+        Some(folder) => format!("{folder}_{stem}"),
+        None => stem,
+    }
+}
+
+impl Reader<'_> {
+    /// The rows of `bytes`, whole lines of the file from line `first_line` on.
+    fn block(&self, first_line: u64, bytes: &[u8]) -> Result<Block, String> {
+        let text = std::str::from_utf8(bytes).map_err(|error| {
+            let before = memchr::memchr_iter(b'\n', &bytes[..error.valid_up_to()]).count() as u64;
+            format!("Score file '{}' line {}: not UTF-8 text.", self.path.display(), first_line + before)
+        })?;
+        let mut block = Block::default();
+        let mut fields = Vec::new();
+        for (line_number, line) in (first_line..).zip(text.split('\n')) {
+            if line.starts_with('#') || line.trim().is_empty() {
+                continue;
+            }
+            fields.clear();
+            fields.extend(line.split('\t').map(str::trim));
+            let row = match &self.catalog {
+                Some(catalog) => catalog.row(&fields),
+                None => self.table_row(&fields, line_number)?,
+            };
+            let here = [(self.file, line_number)];
+            let (key, effect, other, weights) = match row {
+                Ok(row) => row,
+                Err(reason) => {
+                    block.skipped.add(reason, 1, &here);
+                    continue;
+                }
+            };
+            let unknown_other = other == "N";
+            if unknown_other {
+                block.skipped.add("the other_allele is N, which no variant carries", 1, &here);
+            }
+            let pair = block.pairs.id(effect, other);
+            for ((column, region), text) in (0..).zip(&self.regions).zip(weights) {
+                if text.is_empty() {
+                    continue;
+                }
+                let value = match text.parse::<f64>() {
+                    Ok(value) if value.is_finite() => Ok(value),
+                    Ok(_) => Err("not a finite number".to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
+                let value = value.map_err(|problem| {
+                    format!(
+                        "Invalid weight '{text}' on line {line_number} of score file '{}': {problem}. Weights must be finite numbers; leave the field empty for a score that does not use the variant.",
+                        self.path.display()
+                    )
+                })?;
+                let weight = Weight { key, pair, column, value };
+                let why = if unknown_other {
+                    Unmatched::NoOtherAllele
+                } else if region.is_some_and(|region| !region.contains(key)) {
+                    Unmatched::OutsideRegion
+                } else {
+                    block.weights.push(weight);
+                    continue;
+                };
+                if self.keep_left_out {
+                    block.left_out.push((weight, why));
+                }
+            }
+        }
+        Ok(block)
+    }
+
+    /// A table's row, or why it is left out.
+    fn table_row<'a>(
+        &self,
+        fields: &'a [&'a str],
+        line_number: u64,
+    ) -> Result<Result<Row<'a>, &'static str>, String> {
+        let &[id, effect, other, ref weights @ ..] = fields else {
+            return Ok(Err("fewer than the columns variant_id, effect_allele and other_allele"));
+        };
+        if id.is_empty() || effect.is_empty() || other.is_empty() {
+            return Ok(Err("an empty variant_id, effect_allele or other_allele"));
+        }
+        let (chromosome, position) = id.split_once(':').unwrap_or((id, ""));
+        let Ok(chromosome) = parse_chromosome_label(chromosome) else {
+            return Ok(Err(NO_POSITION));
+        };
+        let position = position.trim().parse::<u32>().map_err(|error| {
+            format!(
+                "Score file '{}' line {line_number}: Invalid position '{position}': {error}",
+                self.path.display()
+            )
+        })?;
+        Ok(Ok(((chromosome, position), effect, other, weights)))
+    }
+}
+
+impl Catalog {
+    /// A PGS Catalog row, or why it is left out.
+    fn row<'a>(&self, fields: &'a [&'a str]) -> Result<Row<'a>, &'static str> {
+        let field = |column: usize| fields.get(column).copied().filter(|text| !text.is_empty());
+        for &(column, reason) in &self.not_additive {
+            if field(column).is_some_and(|text| text.eq_ignore_ascii_case("true") || text == "1") {
+                return Err(reason);
+            }
+        }
+        let key = self
+            .positions
+            .iter()
+            .find_map(|&(chromosome, position)| {
+                let chromosome = parse_chromosome_label(field(chromosome)?).ok()?;
+                Some((chromosome, field(position)?.parse::<u32>().ok()?))
+            })
+            .ok_or(NO_POSITION)?;
+        let effect = field(self.effect).ok_or("no effect_allele")?;
+        field(self.weight).ok_or("no effect_weight")?;
+        let other = self
+            .other
+            .and_then(field)
+            .or_else(|| other_allele_in_description(field(self.description?)?, effect))
+            .unwrap_or(".");
+        Ok((key, effect, other, &fields[self.weight..=self.weight]))
+    }
+}
+
+/// The allele beside `effect` in a variant description that ends in two alleles, such as
+/// `1:100:G:A`. Some rows leave the other allele empty and spell it out only there.
+fn other_allele_in_description<'a>(description: &'a str, effect: &str) -> Option<&'a str> {
+    let fields: Vec<&str> = description.split(':').map(str::trim).collect();
+    let [_, _, .., first, second] = fields[..] else {
+        return None;
+    };
+    let is_sequence = |text: &str| !text.is_empty() && text.bytes().all(|base| b"ACGTacgt".contains(&base));
+    if !is_sequence(first) || !is_sequence(second) || first.eq_ignore_ascii_case(second) {
+        None
+    } else if effect.eq_ignore_ascii_case(first) {
+        Some(second)
+    } else if effect.eq_ignore_ascii_case(second) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn read_with(
+        files: &[(&str, &[u8])],
+        regions: Option<&HashMap<String, GenomicRegion>>,
+    ) -> Result<Weights, String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths: Vec<PathBuf> = files
+            .iter()
+            .map(|(name, bytes)| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, bytes).expect("write score file");
+                path
+            })
+            .collect();
+        Weights::read(&paths, regions, true)
+    }
+
+    fn read(name: &str, text: &str) -> Result<Weights, String> {
+        read_with(&[(name, text.as_bytes())], None)
+    }
+
+    fn describe(weights: &Weights, weight: &Weight) -> String {
+        let (effect, other) = &weights.pairs()[weight.pair as usize];
+        let (chromosome, position) = weight.key;
+        let name = &weights.names[weight.column as usize];
+        format!("{chromosome}:{position} {effect} {other} {name} {}", weight.value)
+    }
+
+    fn rows(weights: &Weights) -> Vec<String> {
+        weights.weights.iter().map(|weight| describe(weights, weight)).collect()
+    }
+
+    /// Each reason rows were left out for, with their count and the lines of the first.
+    fn skipped(weights: &Weights) -> Vec<(&'static str, u64, Vec<u64>)> {
+        let lines = |examples: &[(usize, u64)]| examples.iter().map(|&(_, line)| line).collect();
+        weights.skipped.0.iter().map(|(reason, (count, shown))| (*reason, *count, lines(shown))).collect()
+    }
+
+    fn catalog(columns: &str, rows: &str) -> String {
+        format!(
+            "###PGS CATALOG SCORING FILE - test\n#pgs_id=PGS_T\n#genome_build=hg19\n#HmPOS_build=GRCh38\n{columns}\n{rows}"
+        )
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).expect("gzip");
+        encoder.finish().expect("gzip trailer")
+    }
+
+    fn bgzf(bytes: &[u8]) -> Vec<u8> {
+        let mut writer = noodles_bgzf::io::Writer::new(Vec::new());
+        writer.write_all(bytes).expect("bgzf");
+        writer.finish().expect("bgzf end marker")
+    }
+
+    #[test]
+    fn a_table_is_sorted_and_keeps_its_file_order_at_one_position() {
+        let weights = read(
+            "s.tsv",
+            "##source=test\n\nvariant_id\teffect_allele\tother_allele\tB\tA\n\
+             chr2:5\tA\tG\t0.5\t\n1:200\tT\tC\t1\t2\r\n\n1:200\tG\tC\t3\t1.0000000000000002\n#note\n1:100\tC\t.\t-1e-3\t5",
+        )
+        .unwrap();
+        assert_eq!(weights.names, ["A", "B"]);
+        assert_eq!(
+            rows(&weights),
+            [
+                "1:100 C . B -0.001",
+                "1:100 C . A 5",
+                "1:200 T C B 1",
+                "1:200 T C A 2",
+                "1:200 G C B 3",
+                "1:200 G C A 1.0000000000000002",
+                "2:5 A G B 0.5",
+            ]
+        );
+        assert!(skipped(&weights).is_empty());
+    }
+
+    #[test]
+    fn rows_a_table_cannot_place_are_left_out_alone() {
+        let weights = read(
+            "s.tsv",
+            "variant_id\teffect_allele\tother_allele\tS\n8_KI270821V1_ALT:5\tA\tG\t1\n1:7\tA\n1:8\tA\t\t1\n1:9\tA\tN\t2\n1:10\tA\tG\t3\n",
+        )
+        .unwrap();
+        assert_eq!(rows(&weights), ["1:10 A G S 3"]);
+        assert_eq!(
+            skipped(&weights),
+            [
+                ("an empty variant_id, effect_allele or other_allele", 1, vec![4]),
+                ("fewer than the columns variant_id, effect_allele and other_allele", 1, vec![3]),
+                (NO_POSITION, 1, vec![2]),
+                ("the other_allele is N, which no variant carries", 1, vec![5]),
+            ]
+        );
+        let left_out: Vec<_> = weights.left_out.iter().map(|(w, why)| (describe(&weights, w), *why)).collect();
+        assert_eq!(left_out, [("1:9 A N S 2".to_string(), Unmatched::NoOtherAllele)]);
+    }
+
+    #[test]
+    fn what_is_not_a_score_file_fails_with_its_line() {
+        let table = "variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n";
+        for (row, message) in [
+            ("1:x\tA\tG\t1\n", "line 3: Invalid position 'x'"),
+            ("1:2\tA\tG\tNA\n", "Invalid weight 'NA' on line 3"),
+            ("1:2\tA\tG\tinf\n", "Invalid weight 'inf' on line 3"),
+        ] {
+            let error = read("s.tsv", &format!("{table}{row}")).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+        let error = read_with(&[("s.tsv", &[table.as_bytes(), b"1:2\t\xFF\tG\t1\n"].concat())], None).unwrap_err();
+        assert!(error.contains("line 3: not UTF-8"), "{error}");
+        assert!(read("s.tsv", "#only\n").unwrap_err().contains("no header line"));
+        let error = read("s.tsv", "chr_name chr_position effect_allele\n").unwrap_err();
+        assert!(error.contains("no 'effect_allele' column"), "{error}");
+        let error = read_with(&[("a.tsv", table.as_bytes()), ("b.tsv", table.as_bytes())], None).unwrap_err();
+        assert!(error.contains("Duplicate Score ID 'S'"), "{error}");
+    }
+
+    #[test]
+    fn catalog_positions_come_from_the_build_that_is_known() {
+        let columns = "chr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\thm_chr\thm_pos";
+        let text = catalog(columns, "1\t100\tA\tG\t0.5\t1\t900\n1\t200\tA\tG\t0.7\t\t\n");
+        // Lifted over: the second row has no place in GRCh38, and its GRCh37 one is no substitute.
+        let lifted = read("s.txt", &text).unwrap();
+        assert_eq!(rows(&lifted), ["1:900 A G PGS_T 0.5"]);
+        assert_eq!(skipped(&lifted), [(NO_POSITION, 1, vec![7])]);
+        let same = read("s.txt", &text.replace("hg19", "GRCh38")).unwrap();
+        assert_eq!(rows(&same), ["1:200 A G PGS_T 0.7", "1:900 A G PGS_T 0.5"]);
+        let original = read("s.txt", &text.replace("#HmPOS_build=GRCh38\n", "")).unwrap();
+        assert_eq!(rows(&original), ["1:100 A G PGS_T 0.5", "1:200 A G PGS_T 0.7"]);
+    }
+
+    #[test]
+    fn catalog_rows_without_an_allele_pair_keep_what_they_have() {
+        let columns = "effect_allele\teffect_weight\tvariant_description\thm_chr\thm_pos\thm_inferOtherAllele";
+        let rows_text = "C\t-0.25\t\t1\t300\t\nA\t0.5\t\t1\t100\tG/T\nA\t0.75\t1:200:G:A\t1\t200\t\nT\t1\t1:400:G:A\t1\t400\t\n";
+        let weights = read("s.txt", &catalog(columns, rows_text)).unwrap();
+        assert_eq!(
+            rows(&weights),
+            ["1:100 A G/T PGS_T 0.5", "1:200 A G PGS_T 0.75", "1:300 C . PGS_T -0.25", "1:400 T . PGS_T 1"]
+        );
+        assert_eq!(other_allele_in_description("chr1:100:G:A", "g"), Some("A"));
+        assert_eq!(other_allele_in_description("1:100:N:A", "A"), None);
+        assert_eq!(other_allele_in_description("1:G:A", "A"), None);
+    }
+
+    #[test]
+    fn catalog_rows_that_are_not_additive_are_left_out_by_name() {
+        let columns = "effect_allele\tother_allele\teffect_weight\thm_chr\thm_pos\tis_dominant\tis_recessive\tis_interaction";
+        let weights = read(
+            "s.txt",
+            &catalog(
+                columns,
+                "A\tG\t1\t1\t1\tFALSE\tFALSE\tFALSE\nA\tG\t2\t1\t2\tTRUE\tFALSE\tFALSE\nA\tG\t3\t1\t3\tFalse\tTrue\tFalse\nA\tG\t4\t1\t4\t\t\tTRUE\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(rows(&weights), ["1:1 A G PGS_T 1"]);
+        assert_eq!(skipped(&weights).iter().map(|(_, count, _)| count).sum::<u64>(), 3);
+        assert_eq!(skipped(&weights).len(), 3);
+    }
+
+    #[test]
+    fn a_score_of_genotype_weights_is_left_out_beside_others() {
+        let text = catalog(
+            "effect_allele\tother_allele\tdosage_0_weight\tdosage_1_weight\tdosage_2_weight\thm_chr\thm_pos",
+            "A\tG\t0\t0.1\t0.3\t1\t100\n",
+        );
+        assert!(read("s.txt", &text).is_err());
+        let table = b"variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n";
+        let weights = read_with(&[("a.txt", text.as_bytes()), ("b.tsv", table)], None).unwrap();
+        assert_eq!(weights.names, ["S"]);
+    }
+
+    #[test]
+    fn a_region_keeps_its_score_s_weights_inside_it() {
+        let table = b"variant_id\teffect_allele\tother_allele\tA\tB\tC\n1:10\tA\tG\t1\t2\t3\n1:20\tA\tG\t4\t5\t6\n";
+        let region = |start, end| GenomicRegion { chromosome: 1, start, end };
+        let regions = HashMap::from([("A".to_string(), region(15, 25)), ("C".to_string(), region(30, 40))]);
+        let weights = read_with(&[("s.tsv", table)], Some(&regions)).unwrap();
+        assert_eq!(rows(&weights), ["1:10 A G B 2", "1:20 A G A 4", "1:20 A G B 5"]);
+        assert_eq!(weights.empty_regions, ["C"]);
+        assert_eq!(weights.left_out.len(), 3);
+        assert!(weights.left_out.iter().all(|(_, why)| *why == Unmatched::OutsideRegion));
+    }
+
+    #[test]
+    fn every_encoding_of_a_file_of_many_blocks_reads_alike() {
+        // Over two blocks, and many BGZF members, in descending order with one bad row near the end.
+        let mut text = String::from("variant_id\teffect_allele\tother_allele\tS\n");
+        for i in 0..120_000 {
+            text.push_str(&format!("1:{}\tA\tG\t0.{i:06}\n", 1_000_000 - i));
+        }
+        text.push_str("HLA:1\tA\tG\t1\n");
+        assert!(text.len() > 2 * BLOCK_BYTES);
+        let plain = read("s.tsv", &text).unwrap();
+        assert_eq!(plain.weights.len(), 120_000);
+        assert!(plain.weights.windows(2).all(|pair| pair[0].key < pair[1].key));
+        assert_eq!(skipped(&plain), [(NO_POSITION, 1, vec![120_002])]);
+        for (name, bytes) in [("s.tsv.gz", gzip(text.as_bytes())), ("s.tsv", bgzf(text.as_bytes()))] {
+            let read = read_with(&[(name, &bytes)], None).unwrap();
+            assert_eq!(rows(&read), rows(&plain), "{name}");
+            assert_eq!(skipped(&read), skipped(&plain), "{name}");
+        }
+        let truncated = gzip(text.as_bytes());
+        assert!(read_with(&[("s.tsv.gz", &truncated[..truncated.len() / 2])], None).is_err());
+    }
+}

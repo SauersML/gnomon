@@ -22,19 +22,17 @@ use gnomon::score::native_vcf::{self, NativeVcfScoreResult};
 use gnomon::score::pipeline::{self, MemoryBudget, PipelineContext};
 use gnomon::score::prepare;
 use gnomon::score::prepare::blocks::BlockPartition;
-use gnomon::score::reformat;
 use gnomon::score::types::{GenomicRegion, PreparationResult};
 use natord::compare;
 use rayon::prelude::*;
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::Instant;
 
 // ========================================================================================
 //                              Command-line interface definition
@@ -99,8 +97,8 @@ struct Args {
     #[clap(long)]
     emit_components: bool,
 
-    /// Output prefix: write PREFIX.sscore, and keep score-file caches under
-    /// PREFIX's directory, instead of beside the inputs.
+    /// Output prefix: write PREFIX.sscore, and keep downloaded score files and converted
+    /// genotypes under PREFIX's directory, instead of beside the inputs.
     #[clap(long, value_name = "PREFIX")]
     out: Option<PathBuf>,
 
@@ -238,16 +236,6 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         )
         .into());
     }
-    let cache_dir = score_cache_dir(args.out.as_deref(), &args.score);
-    if let Some(dir) = cache_dir.as_deref() {
-        fs::create_dir_all(dir).map_err(|e| {
-            format!(
-                "Could not create the score-file cache directory '{}': {e}",
-                dir.display()
-            )
-        })?;
-    }
-
     let input_format = detect_input_format(&args.input_path).ok_or_else(|| {
         format!(
             "Could not determine input format for '{}'. Expected PLINK (.bed/.bim/.fam), VCF (.vcf, .vcf.gz), BCF (.bcf), or DTC text (.txt).",
@@ -288,14 +276,13 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
 
         eprintln!("> Using native noodles streaming scorer for VCF/BCF input.");
         eprintln!(
-            "> Normalizing and preparing {} score file(s)...",
+            "> Preparing {} score file(s)...",
             resolved_score_files.len()
         );
         let prep_start = Instant::now();
-        let native_score_files = normalize_score_files(&resolved_score_files, cache_dir.as_deref())?;
         let native_result = native_vcf::score_vcf_streaming_reporting(
             &args.input_path,
-            &native_score_files,
+            &resolved_score_files,
             args.keep.as_deref(),
             if score_regions_map.is_empty() {
                 None
@@ -350,8 +337,10 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
             Some(&out_suffix),
         ))?;
     }
-    // Under --out the conversion cache joins the score-file caches under PREFIX's
-    // directory, so nothing is written beside the genotypes.
+    // Under --out the conversion goes under PREFIX's directory, beside downloaded score files, so
+    // nothing is written beside the genotypes.
+    let conversion_dir =
+        args.out.as_deref().map(|prefix| prefix.with_file_name("gnomon_score_cache"));
     let effective_input_path = genotype_convert::ensure_plink_format_in(
         &args.input_path,
         args.reference.as_deref(),
@@ -361,7 +350,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
             skip_sex_inference: false,
             inferred_sex: inferred_sex_override,
         },
-        args.out.as_deref().and(cache_dir.as_deref()),
+        conversion_dir.as_deref(),
     )?;
     let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
 
@@ -403,7 +392,6 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         &resolved_score_files,
         args.keep.as_deref(),
         score_regions_ref,
-        cache_dir.as_deref(),
         blocks.as_ref(),
         args.blocks_max,
         args.unmatched_report.as_deref(),
@@ -556,520 +544,44 @@ fn resolve_score_files(
         return Ok((resolved.paths, resolved.regions));
     }
 
-    let files: Vec<PathBuf> = if score_arg.is_dir() {
-        let mut source_files: Vec<(PathBuf, String)> = Vec::new();
-        let mut cache_files: Vec<(PathBuf, String, fs::Metadata)> = Vec::new();
-        let mut source_metadata: std::collections::HashMap<String, fs::Metadata> =
-            std::collections::HashMap::new();
-
-        // Each entry costs a metadata round trip, so every entry is looked up at once.
-        let entries: Vec<PathBuf> = fs::read_dir(score_arg)?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .collect();
-        let described: Vec<(PathBuf, Option<fs::Metadata>)> = entries
-            .into_par_iter()
-            .map(|path| {
-                let metadata = fs::metadata(&path).ok();
-                (path, metadata)
-            })
-            .collect();
-
-        for (path, metadata) in described {
-            let Some(metadata) = metadata.filter(fs::Metadata::is_file) else {
-                continue;
-            };
-
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-
-            if name.ends_with(".gnomon.tsv") {
-                if let Some(stem) = name.strip_suffix(".gnomon.tsv") {
-                    cache_files.push((path, stem.to_string(), metadata));
-                }
-            } else if let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_string()) {
-                source_metadata.insert(stem.clone(), metadata);
-                source_files.push((path, stem));
-            }
-        }
-
-        let mut final_files = Vec::with_capacity(source_files.len() + cache_files.len());
-        let mut covered_stems = std::collections::HashSet::new();
-
-        // A previous run left each score file's sorted copy beside it as
-        // `<stem>.sorted.gnomon.tsv`, which also ends in `.gnomon.tsv`. Only
-        // `sorted_native_score_path` writes that name, so every such entry is
-        // gnomon's own derivative, of a native `<stem>.tsv` as much as of a
-        // `<stem>.gnomon.tsv` conversion, and the scorer derives it again from
-        // the source it belongs to. Counting it as a score file made every repeat
-        // run over a directory of native files fail with a duplicate score ID.
-        cache_files.retain(|(_, stem, _)| !stem.ends_with(".sorted"));
-
-        // A copy an older gnomon converted is converted again from its source. Each
-        // stamp costs a round trip, so every copy is checked at once.
-        let cache_files: Vec<(PathBuf, String, bool)> = cache_files
-            .into_par_iter()
-            .map(|(path, stem, cache_metadata)| {
-                let keep_cache = match source_metadata.get(&stem) {
-                    Some(source) => {
-                        derived_copy_is_fresh(source, &cache_metadata)
-                            && reformat::conversion_is_current(&path)
-                    }
-                    None => true,
-                };
-                (path, stem, keep_cache)
-            })
-            .collect();
-        for (path, stem, keep_cache) in cache_files {
-            if keep_cache {
-                final_files.push(path);
-                covered_stems.insert(stem);
-            }
-        }
-
-        for (path, stem) in source_files {
-            if !covered_stems.contains(&stem) {
-                final_files.push(path);
-            }
-        }
-
-        final_files
+    let files = if score_arg.is_dir() {
+        score_files_in(score_arg)?
     } else {
         vec![score_arg.to_path_buf()]
     };
-
     Ok((files, HashMap::new()))
 }
 
-fn read_label_from_cached_file(path: &Path) -> Result<String, Box<dyn Error + Send + Sync>> {
-    use std::fs::File;
-    use std::io::{BufRead, BufReader};
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let line = line?;
-        if line.starts_with('#') || line.trim().is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 4 {
-            return Ok(cols[3].to_string());
-        }
-        return Err(format!("Invalid header in cached file '{}'", path.display()).into());
-    }
-    Err(format!("Empty cached file '{}'", path.display()).into())
-}
-
-fn read_score_names_from_cached_file(
-    path: &Path,
-) -> Result<Vec<String>, Box<dyn Error + Send + Sync>> {
-    use std::fs::File;
-    use std::io::{BufRead, BufReader};
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let line = line?;
-        if line.starts_with('#') || line.trim().is_empty() {
-            continue;
-        }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 4
-            && cols[0] == "variant_id"
-            && cols[1] == "effect_allele"
-            && cols[2] == "other_allele"
-        {
-            return Ok(cols[3..].iter().map(|s| s.to_string()).collect());
-        }
-        return Err(format!("Invalid header in cached file '{}'", path.display()).into());
-    }
-    Err(format!("Empty cached file '{}'", path.display()).into())
-}
-
-/// Where normalized and sorted score-file caches go. `None` keeps each beside its
-/// score file, as always. `--out` moves them under the prefix's directory, and a
-/// score directory this process cannot write sends them to the user's cache
-/// directory, so neither case writes beside the score files.
-fn score_cache_dir(out: Option<&Path>, score_arg: &Path) -> Option<PathBuf> {
-    if let Some(prefix) = out {
-        let out_dir = prefix
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        return Some(out_dir.join("gnomon_score_cache"));
-    }
-    // PGS Catalog IDs download into a cache directory gnomon creates itself.
-    if !score_arg.exists() {
-        return None;
-    }
-    let score_dir = if score_arg.is_dir() {
-        score_arg
-    } else {
-        score_arg
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."))
-    };
-    if directory_is_writable(score_dir) {
-        return None;
-    }
-    let cache_dir = dirs::cache_dir()?.join("gnomon").join("score_cache");
-    eprintln!(
-        "> Score directory '{}' is not writable; caching converted score files under '{}'.",
-        score_dir.display(),
-        cache_dir.display()
-    );
-    Some(cache_dir)
-}
-
-/// Whether this process can create files in `dir`, found by creating one:
-/// permission bits alone miss read-only mounts and ACLs.
-fn directory_is_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".gnomon-write-probe.{}", std::process::id()));
-    match OpenOptions::new().write(true).create_new(true).open(&probe) {
-        Ok(file) => {
-            drop(file);
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(e) => e.kind() == io::ErrorKind::AlreadyExists,
-    }
-}
-
-/// Names a cache entry for `source` inside a dedicated cache directory. Runs on
-/// different score files share that directory, so the name carries a key over
-/// this build and the source's identity (canonical path, size, modification
-/// time): an edited, replaced or re-pointed source, or another gnomon build,
-/// misses instead of reading an entry made from something else.
-fn keyed_cache_path(cache_dir: &Path, source: &Path, suffix: &str) -> PathBuf {
-    fn update_field(hasher: &mut Sha256, bytes: &[u8]) {
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(bytes);
-    }
-
-    let mut hasher = Sha256::new();
-    update_field(&mut hasher, env!("CARGO_PKG_VERSION").as_bytes());
-    update_field(&mut hasher, env!("GNOMON_BUILD_TIMESTAMP").as_bytes());
-    let canonical = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    update_field(&mut hasher, canonical.as_os_str().as_encoded_bytes());
-    if let Ok(metadata) = fs::metadata(source) {
-        hasher.update(metadata.len().to_le_bytes());
-        let modified_nanos = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |since| since.as_nanos());
-        hasher.update(modified_nanos.to_le_bytes());
-    }
-    let key = hex::encode(&hasher.finalize()[..8]);
-    let stem = source
-        .file_stem()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|| "score".into());
-    cache_dir.join(format!("{stem}.{key}.{suffix}"))
-}
-
-fn sorted_native_score_path(path: &Path, cache_dir: Option<&Path>) -> PathBuf {
-    if let Some(dir) = cache_dir {
-        return keyed_cache_path(dir, path, "sorted.gnomon.tsv");
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let stem = path
-        .file_stem()
-        .map(|s| s.to_string_lossy())
-        .unwrap_or_else(|| "score".into());
-    parent.join(format!("{stem}.sorted.gnomon.tsv"))
-}
-
-/// Whether a copy gnomon derived from `source`, a converted or a sorted score file,
-/// was written after the source last changed.
-///
-/// On Unix that is the source's change time. The kernel sets it on every write and
-/// no copy tool can restore it, so a file replaced under an older modification time,
-/// as `cp -p` and `rsync -t` leave it, still reads as changed. Timestamps advance in
-/// coarse ticks, so a copy stamped in the same tick as a change is not trusted.
-fn derived_copy_is_fresh(source: &fs::Metadata, derived: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        (derived.mtime(), derived.mtime_nsec()) > (source.ctime(), source.ctime_nsec())
-    }
-    #[cfg(not(unix))]
-    {
-        match (source.modified(), derived.modified()) {
-            (Ok(changed), Ok(written)) => written > changed,
-            _ => false,
+/// The score files of a directory. Older versions left their own copies there: a sorted one,
+/// `<stem>.sorted.gnomon.tsv`, and a converted one, `<stem>.gnomon.tsv`, beside its source.
+fn score_files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut names: Vec<String> = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with('.') && !name.ends_with(".sorted.gnomon.tsv") && entry.path().is_file() {
+            names.push(name);
         }
     }
-}
-
-/// Writes the sorted copy of each native score file that lacks a fresh one.
-///
-/// `freshly_converted` names the files this run just wrote with
-/// `reformat_pgs_file`. Those can neither warn nor fail to parse, so each
-/// maximal run of them is sorted in parallel; every other file is sorted on its
-/// own, in order, so warnings and the first error come out as they always did
-/// and no file after a failing one is touched.
-fn sort_native_score_files(
-    native_score_files: Vec<PathBuf>,
-    freshly_converted: &HashSet<PathBuf>,
-    cache_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
-    let needs_sort =
-        |path: &Path, sorted_path: &Path| match (fs::metadata(path), fs::metadata(sorted_path)) {
-            (Ok(source), Ok(sorted)) => !derived_copy_is_fresh(&source, &sorted),
-            _ => true,
-        };
-    let pairs: Vec<(PathBuf, PathBuf)> = native_score_files
-        .into_iter()
-        .map(|path| {
-            let sorted_path = sorted_native_score_path(&path, cache_dir);
-            (path, sorted_path)
-        })
+    let sources: HashSet<&str> = names
+        .iter()
+        .filter(|name| !name.ends_with(".gnomon.tsv"))
+        .filter_map(|name| Path::new(name).file_stem()?.to_str())
         .collect();
-
-    // Deciding every file up front is only the same as deciding each just before
-    // sorting it when no sort writes a path another file reads or writes.
-    let mut touched = HashSet::with_capacity(2 * pairs.len());
-    let independent = pairs.iter().all(|(_, sorted_path)| touched.insert(sorted_path))
-        && pairs.iter().all(|(path, _)| !touched.contains(path));
-    if !independent {
-        for (path, sorted_path) in &pairs {
-            if needs_sort(path, sorted_path) {
-                reformat::sort_native_file(path, sorted_path)?;
-            }
-        }
-        let mut sorted_files: Vec<PathBuf> =
-            pairs.into_iter().map(|(_, sorted_path)| sorted_path).collect();
-        sorted_files.sort();
-        sorted_files.dedup();
-        return Ok(sorted_files);
-    }
-
-    // Each decision is a few metadata round trips, made for every file at once.
-    let plan: Vec<(PathBuf, PathBuf, bool)> = pairs
-        .into_par_iter()
-        .map(|(path, sorted_path)| {
-            let should_sort = needs_sort(&path, &sorted_path);
-            (path, sorted_path, should_sort)
-        })
-        .collect();
-    let is_parallel = |(path, _, should_sort): &(PathBuf, PathBuf, bool)| {
-        !should_sort || freshly_converted.contains(path)
-    };
-
-    let mut start = 0;
-    while start < plan.len() {
-        let run = plan[start..]
-            .iter()
-            .position(|item| !is_parallel(item))
-            .unwrap_or(plan.len() - start);
-        if run == 0 {
-            let (path, sorted_path, should_sort) = &plan[start];
-            if *should_sort {
-                reformat::sort_native_file(path, sorted_path)?;
-            }
-            start += 1;
-            continue;
-        }
-        let results: Vec<Result<(), reformat::ReformatError>> = plan[start..start + run]
-            .par_iter()
-            .map(|(path, sorted_path, should_sort)| {
-                if *should_sort {
-                    reformat::sort_native_file(path, sorted_path)
-                } else {
-                    Ok(())
-                }
-            })
-            .collect();
-        for result in results {
-            result?;
-        }
-        start += run;
-    }
-
-    let mut sorted_files: Vec<PathBuf> = plan
-        .into_iter()
-        .map(|(_, sorted_path, _)| sorted_path)
-        .collect();
-    sorted_files.sort();
-    sorted_files.dedup();
-    Ok(sorted_files)
+    Ok(names
+        .iter()
+        .filter(|name| name.strip_suffix(".gnomon.tsv").is_none_or(|stem| !sources.contains(stem)))
+        .map(|name| dir.join(name))
+        .collect())
 }
 
-fn normalize_score_files(
-    score_files: &[PathBuf],
-    cache_dir: Option<&Path>,
-) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
-    type BoxError = Box<dyn Error + Send + Sync>;
-    enum Prep {
-        Resolved(PathBuf),
-        Pending(PathBuf, PathBuf),
-    }
-    enum Class {
-        Native,
-        Cached(PathBuf),
-        Pending(PathBuf),
-    }
-
-    // Every file is classified at once: a header sniff and, for a file that needs
-    // converting, a look at its cache. Each is a round trip on a network filesystem,
-    // so a directory of many small score files waits on them in parallel. Messages
-    // and the first error still come out in file order.
-    let classified: Vec<Result<(Class, Result<(), BoxError>), String>> = score_files
-        .par_iter()
-        .map(
-            |score_file_path| match reformat::is_gnomon_native_format(score_file_path) {
-                Ok(true) => Ok((
-                    Class::Native,
-                    read_label_from_cached_file(score_file_path).map(drop),
-                )),
-                Ok(false) => {
-                    let new_path = match cache_dir {
-                        Some(dir) => keyed_cache_path(dir, score_file_path, "gnomon.tsv"),
-                        None => score_file_path.with_extension("gnomon.tsv"),
-                    };
-                    let fresh = match (fs::metadata(score_file_path), fs::metadata(&new_path)) {
-                        (Ok(source), Ok(cache)) => {
-                            derived_copy_is_fresh(&source, &cache)
-                                && reformat::conversion_is_current(&new_path)
-                        }
-                        _ => false,
-                    };
-                    if fresh {
-                        let header = read_label_from_cached_file(&new_path).map(drop);
-                        Ok((Class::Cached(new_path), header))
-                    } else {
-                        Ok((Class::Pending(new_path), Ok(())))
-                    }
-                }
-                Err(e) => Err(format!(
-                    "Error reading score file '{}': {}",
-                    score_file_path.display(),
-                    e
-                )),
-            },
-        )
-        .collect();
-
-    let mut prep_items: Vec<(PathBuf, Prep)> = Vec::with_capacity(score_files.len());
-    for (score_file_path, class) in score_files.iter().zip(classified) {
-        let (class, header) = class?;
-        let item = match class {
-            Class::Native => Prep::Resolved(score_file_path.clone()),
-            Class::Cached(new_path) => {
-                eprintln!(
-                    "> Info: Using cached converted file '{}'.",
-                    new_path.display()
-                );
-                Prep::Resolved(new_path)
-            }
-            Class::Pending(new_path) => Prep::Pending(score_file_path.clone(), new_path),
-        };
-        header?;
-        prep_items.push((score_file_path.clone(), item));
-    }
-
-    type ReformatRow = Option<(PathBuf, Option<reformat::SkipSummary>)>;
-    let reformat_results: Vec<Result<ReformatRow, reformat::ReformatError>> = prep_items
-        .par_iter()
-        .map(|(_, item)| match item {
-            Prep::Resolved(path) => Ok(Some((path.clone(), None))),
-            Prep::Pending(src, dst) => {
-                eprintln!(
-                    "> Info: Score file '{}' is not in native format. Attempting conversion...",
-                    src.display()
-                );
-                let outcome = reformat::reformat_pgs_file(src, dst)?;
-                if outcome.wrote_output {
-                    eprintln!("> Success: Converted to '{}'.", dst.display());
-                    if outcome.score_label.is_none() {
-                        return Err(reformat::ReformatError::Io(io::Error::other(
-                            "Internal error: missing score label after successful conversion.",
-                        )));
-                    }
-                    Ok(Some((dst.clone(), outcome.skip_summary)))
-                } else {
-                    if let Some(warning) = outcome.warning {
-                        eprintln!("> Warning: {warning}");
-                    } else {
-                        eprintln!(
-                            "> Warning: Unsupported score format for '{}'; skipping.",
-                            src.display()
-                        );
-                    }
-                    Ok(None)
-                }
-            }
-        })
-        .collect();
-
-    // The native headers are read in parallel as well; duplicates are then checked
-    // in file order.
-    let names: Vec<Option<Result<Vec<String>, BoxError>>> = reformat_results
-        .par_iter()
-        .map(|row| match row {
-            Ok(Some((out_path, _))) => Some(read_score_names_from_cached_file(out_path)),
-            _ => None,
-        })
-        .collect();
-
-    let mut native_score_files = Vec::with_capacity(prep_items.len());
-    let mut label_to_path: HashMap<String, PathBuf> = HashMap::new();
-    let mut skip_summaries = Vec::new();
-    let mut freshly_converted = HashSet::new();
-    for (((src_path, item), row), names) in prep_items.iter().zip(reformat_results).zip(names) {
-        let (Some((out_path, skip_summary)), Some(names)) = (row.map_err(Box::new)?, names) else {
-            continue;
-        };
-        for label in names? {
-            if let Some(existing_path) = label_to_path.get(&label) {
-                return Err(format!(
-                    "Duplicate Score ID '{}' detected!\n  File 1: '{}'\n  File 2: '{}'\nPlease ensure each score column has a unique identifier.",
-                    label,
-                    existing_path.display(),
-                    src_path.display()
-                )
-                .into());
-            }
-            label_to_path.insert(label, src_path.clone());
-        }
-        if let Some(summary) = skip_summary {
-            skip_summaries.push(summary);
-        }
-        if matches!(item, Prep::Pending(..)) {
-            freshly_converted.insert(out_path.clone());
-        }
-        native_score_files.push(out_path);
-    }
-
-    reformat::emit_overall_skip_summary(&skip_summaries);
-    native_score_files.sort();
-    native_score_files.dedup();
-    if native_score_files.is_empty() {
-        return Err("No compatible score files remained after normalization. Scores that only provide dosage-specific weights ('dosage_0_weight', 'dosage_1_weight', 'dosage_2_weight') are currently unsupported.".into());
-    }
-
-    sort_native_score_files(native_score_files, &freshly_converted, cache_dir)
-}
-
-/// **Helper 1:** Encapsulates the entire preparation and file normalization phase.
-///
-/// This function is synchronous and CPU-bound. It takes a definitive list of
-/// resolved score files, normalizes them into a consistent, sorted, gnomon-native
-/// format, and then calls the main preparation logic to produce a "computation
-// blueprint" (`PreparationResult`). All user-facing console output for this phase
-// is handled here.
+/// Compiles the score files and the filesets' variants into a plan, and says what it found.
 #[allow(clippy::too_many_arguments)]
 fn run_preparation_phase(
     fileset_prefixes: &[PathBuf],
     score_files: &[PathBuf],
     keep: Option<&Path>,
     score_regions: Option<&HashMap<String, GenomicRegion>>,
-    cache_dir: Option<&Path>,
     blocks: Option<&BlockPartition>,
     blocks_max: Option<usize>,
     unmatched_report: Option<&Path>,
@@ -1084,17 +596,11 @@ fn run_preparation_phase(
         eprintln!("> Using PLINK prefix: {}", fileset_prefixes[0].display());
     }
 
-    eprintln!(
-        "> Normalizing and preparing {} score file(s)...",
-        score_files.len()
-    );
+    eprintln!("> Preparing {} score file(s)...", score_files.len());
     let prep_phase_start = Instant::now();
-    let native_score_files = normalize_score_files(score_files, cache_dir)?;
-
-    // --- Run the main preparation logic with the fully normalized and sorted files ---
     let prep = prepare::prepare_for_computation_with_blocks(
         fileset_prefixes,
-        &native_score_files,
+        score_files,
         keep,
         score_regions,
         blocks,
@@ -1889,13 +1395,9 @@ mod output_tests {
     use super::{F64Sums, write_score_rows, write_scores_to_file};
     use std::fs;
 
-    /// A directory scored once holds each file's `<stem>.sorted.gnomon.tsv`
-    /// beside it. Scoring it again must see the same score files as the first
-    /// run: the sorted copies are derivatives, whether their source is a native
-    /// `.tsv` or an earlier `.gnomon.tsv` conversion, and a fresh conversion
-    /// still stands in for its source.
+    /// The copies an older version left in a directory are not score files of their own.
     #[test]
-    fn repeat_directory_discovery_skips_sorted_copies() {
+    fn a_directory_s_score_files_leave_out_older_copies() {
         let dir = tempfile::tempdir().unwrap();
         let header = "variant_id\teffect_allele\tother_allele\tSCORE\n";
         for name in [
@@ -1904,6 +1406,8 @@ mod output_tests {
             "b.gnomon.tsv",
             "b.sorted.gnomon.tsv",
             "c.txt",
+            "c.gnomon.tsv",
+            ".hidden",
         ] {
             fs::write(dir.path().join(name), header).unwrap();
         }
@@ -1917,38 +1421,6 @@ mod output_tests {
         names.sort();
         assert_eq!(names, ["a.tsv", "b.gnomon.tsv", "c.txt"]);
         assert!(regions.is_empty());
-    }
-
-    #[test]
-    fn directory_discovery_converts_an_older_conversion_again() {
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("c.txt"), "#pgs_id=C\n").unwrap();
-        let cache = dir.path().join("c.gnomon.tsv");
-        let discover = || {
-            // Written well after its source, so only the stamp can make it stale.
-            fs::File::options()
-                .write(true)
-                .open(&cache)
-                .unwrap()
-                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
-                .unwrap();
-            let (files, _) =
-                super::resolve_score_files(dir.path(), &dir.path().to_string_lossy(), dir.path())
-                    .unwrap();
-            files
-                .iter()
-                .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-        };
-        let rows = "variant_id\teffect_allele\tother_allele\tC\n1:100\tA\tG\t0.5\n";
-        fs::write(&cache, rows).unwrap();
-        assert_eq!(discover(), ["c.txt"]);
-        fs::write(
-            &cache,
-            format!("{}\n{rows}", super::reformat::CONVERSION_STAMP),
-        )
-        .unwrap();
-        assert_eq!(discover(), ["c.gnomon.tsv"]);
     }
 
     /// The one-row-at-a-time writer that `write_score_rows` replaced, kept verbatim as
