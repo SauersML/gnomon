@@ -300,7 +300,7 @@ impl ProjectionModel {
             let chromosome = match names.iter().rposition(|known| *known == name) {
                 Some(known) => known,
                 None => {
-                    names.push(name.into_owned());
+                    names.push(name);
                     names.len() - 1
                 }
             };

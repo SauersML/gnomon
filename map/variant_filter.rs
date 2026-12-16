@@ -1,17 +1,24 @@
 use crate::calls::{Chrom, Positions};
 use crate::pipeline_error::PipelineError;
 use crate::shared::files::open_text_source;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub struct VariantKey {
+    #[serde(deserialize_with = "stored_chromosome")]
     pub chromosome: String,
     pub position: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alleles: Option<(String, String)>,
+}
+
+/// The name that [`VariantKey::new`] gives a chromosome, for a stored one: a model may hold the name
+/// of the file it was fitted on, such as `23`, and has to match files that say `chrX`.
+fn stored_chromosome<'de, D: Deserializer<'de>>(stored: D) -> Result<String, D::Error> {
+    Ok(Chrom::parse(&String::deserialize(stored)?).to_string())
 }
 
 impl VariantKey {
@@ -247,6 +254,25 @@ mod tests {
         assert_eq!(VariantKey::new(" ChR日本語 ", 1).chromosome, "日本語");
         for x in [" cHrX ", "23", "chr25", "PAR1"] {
             assert_eq!(VariantKey::new(x, 1).chromosome, "X");
+        }
+    }
+
+    /// A model stored under any name of a chromosome matches data under any other.
+    #[test]
+    fn a_stored_key_matches_whatever_its_file_called_the_chromosome() {
+        for names in [&["X", "23", "chrX", "x", "25", "XY", "PAR1"][..], &["MT", "26", "chrM", "M"], &["Y", "24"], &["7", "chr7"]] {
+            for stored in names {
+                let stored = format!(r#"[{{"chromosome":"{stored}","position":5,"alleles":["A","G"]}}]"#);
+                let stored: Vec<VariantKey> = serde_json::from_str(&stored).expect("stored keys");
+                assert_eq!(stored[0].chromosome, names[0]);
+                let filter = VariantFilter::from_keys(stored);
+                for data in names {
+                    for (first, second, kind) in [("A", "G", MatchKind::Exact), ("G", "A", MatchKind::Swap)] {
+                        let found = filter.match_key(&VariantKey::new_with_alleles(data, 5, first, second));
+                        assert_eq!(found.map(|(kind, _)| kind), Some(kind), "{data}");
+                    }
+                }
+            }
         }
     }
 
