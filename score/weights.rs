@@ -130,11 +130,14 @@ impl Weights {
         files.dedup();
         let tally = Tally::new(most);
         let mut tables = read_tables(&files, score_files, keep_left_out, 0..=u8::MAX, &tally)?;
-        for path in files.iter().filter(|path| !tables.iter().any(|(read, _)| read == path)) {
-            eprintln!(
-                "> Warning: '{}' gives a weight per genotype (dosage_0_weight, dosage_1_weight, dosage_2_weight) and no additive effect_weight, so its score is left out.",
-                path.display()
-            );
+        let mut read = tables.iter().map(|(path, _)| *path).peekable();
+        for path in &files {
+            if read.next_if_eq(&path).is_none() {
+                eprintln!(
+                    "> Warning: '{}' gives a weight per genotype (dosage_0_weight, dosage_1_weight, dosage_2_weight) and no additive effect_weight, so its score is left out.",
+                    path.display()
+                );
+            }
         }
 
         let mut owners: Vec<(&String, &PathBuf)> = tables
