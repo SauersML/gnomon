@@ -107,10 +107,14 @@ it would with both alleles named. When the score's other allele goes on from the
 file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
 row does not match. Where another row at the position names both alleles, as a second probe
 of an array does, a person's call there goes first, and the row with one allele fills in
-where that call is missing. In a VCF record that names no other allele, two calls are
-missing: one with a copy of an allele that is not named, and a reference call the file has
-no data for, with a depth (DP or MIN_DP) or a genotype quality (GQ or RGQ) of 0. The run
-says how many calls of the second kind there are, and where.
+where that call is missing. In a VCF record that names no other allele, a call with a copy
+of an allele that is not named is missing.
+
+Joint calling can write `0/0` for someone the file has no reads for. Such a call is missing:
+one of the reference allele alone with a depth (DP) of 0, in any record of a VCF or BCF, and
+in one that names no other allele also with a MIN_DP, GQ or RGQ of 0. A person with a dosage
+of their own there (DS or GP), as imputation gives, keeps their call. The run says how many
+calls are missing for this, of how many people, and where. plink2 counts them as reference.
 
 A gVCF writes a stretch without variants as one record, a block, with the reference's base
 at the first position alone. `--reference GENOME.fa`, the genome the file was called on,
