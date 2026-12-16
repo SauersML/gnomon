@@ -428,7 +428,7 @@ def insertions(root):
     """One position with 40 insertions into the same repeat. A .bim does not say which allele is REF, so C and CA may be a
     deletion too. Someone with CA twice then has two copies or none, and the row can only be left out."""
     sites = [Site("1", 5000, ["C", "C" + "A" * k], [(0, int(i == k)) for i in range(50)]) for k in range(1, 41)]
-    sites.append(Site("1", 9000, ["A", "G"], [(i % 2, i % 3 == 0) for i in range(50)]))
+    sites.append(Site("1", 9000, ["A", "G"], [(i % 2, int(i % 3 == 0)) for i in range(50)]))
     people = ["S%03d" % i for i in range(50)]
     write_bed(root + "/insertions", sites, people, [1] * 50)
     write(root + "/insertions.vcf", vcf_text(sites, ["1"], people))
