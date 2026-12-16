@@ -34,7 +34,7 @@
 //! vector. The block solver asks for it once an error of that size can no
 //! longer reach its answer.
 
-use super::fit::{HardCallPacked, even_bits};
+use super::fit::{EVEN_BITS, HardCallPacked, even_bits};
 use faer::{MatMut, MatRef};
 use rayon::prelude::*;
 use std::ops::{Add, Range};
@@ -68,7 +68,6 @@ const LEAF_GROUPS: usize = LEAF_ROWS / GROUP;
 /// Variants whose masks are gathered before they are stored: a cache line's
 /// worth for each group of rows.
 const GATHERED: usize = 32;
-const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
 
 /// Bound on the error of a single-precision product, relative to the norm of
 /// the operator, that callers may plan with. Ordinary blocks stay near 2e-7.

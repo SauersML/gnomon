@@ -1282,149 +1282,70 @@ impl<'a> HardCallPacked<'a> {
     ) -> Option<(f64, f64, usize)> {
         let bytes = self.slice(logical_variant, 1)?;
         let swapped = self.match_kind(logical_variant) == MatchKind::Swap;
-        match (self.sample_selection(), self.sample_byte_masks()) {
-            (Some(selection), Some(masks)) => {
-                packed_variant_moments_selected(bytes, masks, selection.len(), swapped)
-            }
-            (Some(_), None) => None,
-            (None, None) => Some(packed_variant_moments(bytes, n_samples, swapped)),
-            (None, Some(_)) => None,
-        }
+        let (kept, masks) = match (self.sample_selection(), self.sample_byte_masks()) {
+            (Some(selection), Some(masks)) => (selection.len(), Some(masks)),
+            (None, None) => (n_samples, None),
+            _ => return None,
+        };
+        packed_variant_moments(bytes, masks, kept, swapped)
     }
 
     /// Count missing hard calls for every logical sample across this view.
     ///
-    /// Variant selections stay packed, and an optional sample selection is
-    /// mapped from physical BED lanes back to its logical row number. Each
-    /// Rayon worker owns one `n_samples` counter vector; reduction is linear in
-    /// the cohort size rather than the genotype matrix size.
+    /// Counts are taken for the physical rows, one array a worker, and read off
+    /// for the selected ones at the end.
     pub(crate) fn sample_missing_counts<P: FitProgressObserver>(
         &self,
         n_samples: usize,
         progress: Option<&StageProgressHandle<P>>,
     ) -> Option<Vec<usize>> {
-        let logical_by_physical = match self.sample_selection() {
-            Some(selection) => {
-                if selection.len() != n_samples {
-                    return None;
-                }
-                let physical_capacity = self.bytes_per_variant.checked_mul(4)?;
-                let mut logical = vec![usize::MAX; physical_capacity];
-                for (logical_row, &physical_row) in selection.iter().enumerate() {
-                    let slot = logical.get_mut(physical_row)?;
-                    if *slot != usize::MAX {
-                        return None;
-                    }
-                    *slot = logical_row;
-                }
-                Some(logical)
-            }
-            None => {
-                if n_samples > self.bytes_per_variant.checked_mul(4)? {
-                    return None;
-                }
-                None
-            }
-        };
-        let missing_masks = hard_call_missing_mask_table();
-
+        const BATCH: usize = 1_024;
+        let physical = self.bytes_per_variant.checked_mul(4)?;
         let n_variants = self.n_variants();
         let workers = rayon::current_num_threads().min(n_variants.max(1));
-        (0..workers)
+        let mut counts = (0..workers)
             .into_par_iter()
             .map(|worker| -> Option<Vec<usize>> {
-                let mut counts = vec![0usize; n_samples];
-                let start = worker * n_variants / workers;
+                let mut counts = vec![0usize; physical];
                 let end = (worker + 1) * n_variants / workers;
-                let mut reported = 0usize;
-                for variant in start..end {
-                    let bytes = self.slice(variant, 1)?;
-                    match logical_by_physical.as_deref() {
-                        Some(logical) => {
-                            if n_samples < bytes.len() {
-                                for (logical_row, &physical_row) in self
-                                    .sample_selection()
-                                    .expect("sample selection was mapped above")
-                                    .iter()
-                                    .enumerate()
-                                {
-                                    let byte = bytes[physical_row / 4];
-                                    let code = (byte >> ((physical_row % 4) * 2)) & 0b11;
-                                    counts[logical_row] += usize::from(code == 0b01);
-                                }
-                            } else {
-                                const LOW_BITS: u64 = 0x5555_5555_5555_5555;
-                                let (chunks, remainder) = bytes.as_chunks::<8>();
-                                for (word_idx, chunk) in chunks.iter().enumerate() {
-                                    let word = u64::from_le_bytes(*chunk);
-                                    let mut missing = word & !(word >> 1) & LOW_BITS;
-                                    while missing != 0 {
-                                        let bit = missing.trailing_zeros() as usize;
-                                        missing &= missing - 1;
-                                        let physical_row = word_idx * 32 + bit / 2;
-                                        let logical_row = logical[physical_row];
-                                        if logical_row != usize::MAX {
-                                            counts[logical_row] += 1;
-                                        }
-                                    }
-                                }
-                                let byte_offset = chunks.len() * 8;
-                                for (remainder_idx, &byte) in remainder.iter().enumerate() {
-                                    let mut mask = missing_masks[byte as usize];
-                                    while mask != 0 {
-                                        let lane = mask.trailing_zeros() as usize;
-                                        mask &= mask - 1;
-                                        let physical_row = (byte_offset + remainder_idx) * 4 + lane;
-                                        let logical_row = logical[physical_row];
-                                        if logical_row != usize::MAX {
-                                            counts[logical_row] += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        None => {
-                            const LOW_BITS: u64 = 0x5555_5555_5555_5555;
-                            let full_words = n_samples / 32;
-                            let (words, remainder) = bytes[..full_words * 8].as_chunks::<8>();
-                            debug_assert!(remainder.is_empty());
-                            for (word_idx, word_bytes) in words.iter().enumerate() {
-                                let word = u64::from_le_bytes(*word_bytes);
-                                let mut missing = word & !(word >> 1) & LOW_BITS;
-                                while missing != 0 {
-                                    let bit = missing.trailing_zeros() as usize;
-                                    missing &= missing - 1;
-                                    counts[word_idx * 32 + bit / 2] += 1;
-                                }
-                            }
-                            for sample in full_words * 32..n_samples {
-                                let byte = bytes[sample / 4];
-                                let code = (byte >> ((sample % 4) * 2)) & 0b11;
-                                counts[sample] += usize::from(code == 0b01);
+                for first in (worker * n_variants / workers..end).step_by(BATCH) {
+                    let batch = first..(first + BATCH).min(end);
+                    for variant in batch.clone() {
+                        for (index, bytes) in self.slice(variant, 1)?.chunks(8).enumerate() {
+                            let word = packed_word(bytes);
+                            let mut missing = word & !(word >> 1) & EVEN_BITS;
+                            while missing != 0 {
+                                counts[index * 32 + missing.trailing_zeros() as usize / 2] += 1;
+                                missing &= missing - 1;
                             }
                         }
                     }
-                    if variant + 1 - start - reported >= 1_024 {
-                        if let Some(progress) = progress {
-                            progress.increment(variant + 1 - start - reported);
-                        }
-                        reported = variant + 1 - start;
+                    if let Some(progress) = progress {
+                        progress.increment(batch.len());
                     }
-                }
-                if let Some(progress) = progress {
-                    progress.increment(end - start - reported);
                 }
                 Some(counts)
             })
             .try_reduce(
-                || vec![0usize; n_samples],
+                || vec![0usize; physical],
                 |mut left, right| {
                     for (total, value) in left.iter_mut().zip(right) {
                         *total += value;
                     }
                     Some(left)
                 },
-            )
+            )?;
+        match self.sample_selection() {
+            Some(selection) if selection.len() == n_samples => selection
+                .iter()
+                .map(|&row| counts.get(row).copied())
+                .collect(),
+            None if n_samples <= physical => {
+                counts.truncate(n_samples);
+                Some(counts)
+            }
+            _ => None,
+        }
     }
 
     fn physical_variant(&self, logical_variant: usize) -> Option<usize> {
@@ -1438,147 +1359,60 @@ impl<'a> HardCallPacked<'a> {
     }
 }
 
-fn hard_call_moment_table() -> &'static [[u8; 3]; 256] {
-    static TABLE: OnceLock<[[u8; 3]; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [[0u8; 3]; 256];
-        for byte in 0u16..256 {
-            let mut ones = 0u8;
-            let mut twos = 0u8;
-            let mut calls = 0u8;
-            for offset in 0..4 {
-                match ((byte >> (offset * 2)) & 0b11) as u8 {
-                    0 => calls += 1,
-                    1 => {}
-                    2 => {
-                        ones += 1;
-                        calls += 1;
-                    }
-                    3 => {
-                        twos += 1;
-                        calls += 1;
-                    }
-                    _ => unreachable!(),
-                }
-            }
-            table[byte as usize] = [ones, twos, calls];
-        }
-        table
-    })
+/// The low bit of each of a word's 32 calls.
+pub(crate) const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
+
+/// Up to eight packed bytes as a word, call 0 lowest and zeros past the end.
+fn packed_word(bytes: &[u8]) -> u64 {
+    let mut word = [0u8; 8];
+    word[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(word)
 }
 
-fn hard_call_missing_mask_table() -> &'static [u8; 256] {
-    static TABLE: OnceLock<[u8; 256]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [0u8; 256];
-        for byte in 0u16..256 {
-            let mut mask = 0u8;
-            for lane in 0..4 {
-                if ((byte >> (lane * 2)) & 0b11) == 0b01 {
-                    mask |= 1 << lane;
-                }
-            }
-            table[byte as usize] = mask;
-        }
-        table
-    })
-}
-
-fn packed_variant_moments(bytes: &[u8], n_samples: usize, swap: bool) -> (f64, f64, usize) {
-    debug_assert!(bytes.len() >= n_samples.div_ceil(4));
-
-    let full_bytes = n_samples / 4;
-    let table = hard_call_moment_table();
-    let mut ones = 0usize;
-    let mut twos = 0usize;
-    let mut calls = 0usize;
-    for &byte in &bytes[..full_bytes] {
-        let [byte_ones, byte_twos, byte_calls] = table[byte as usize];
-        ones += byte_ones as usize;
-        twos += byte_twos as usize;
-        calls += byte_calls as usize;
-    }
-
-    let tail = n_samples % 4;
-    if tail > 0 {
-        let byte = bytes[full_bytes];
-        for offset in 0..tail {
-            match (byte >> (offset * 2)) & 0b11 {
-                0 => calls += 1,
-                1 => {}
-                2 => {
-                    ones += 1;
-                    calls += 1;
-                }
-                3 => {
-                    twos += 1;
-                    calls += 1;
-                }
-                _ => unreachable!(),
-            }
-        }
-    }
-
-    if swap {
-        twos = calls - ones - twos;
-    }
-    let sum = ones + 2 * twos;
-    let sum_sq = ones + 4 * twos;
-    (sum as f64, sum_sq as f64, calls)
-}
-
-fn packed_variant_moments_selected(
+/// `(sum, sum of squares, calls)` of one variant's dosages over its first
+/// `n_samples` rows, or over the `n_samples` rows whose lanes are set in `masks`,
+/// four to a byte. `swap` counts the other allele.
+fn packed_variant_moments(
     bytes: &[u8],
-    sample_byte_masks: &[u8],
+    masks: Option<&[u8]>,
     n_samples: usize,
     swap: bool,
 ) -> Option<(f64, f64, usize)> {
-    let mut ones = 0usize;
-    let mut twos = 0usize;
-    let mut calls = 0usize;
-    let mut selected = 0usize;
-    let moment_table = hard_call_moment_table();
-    if sample_byte_masks.len() < bytes.len() {
+    if masks.map_or(bytes.len() < n_samples.div_ceil(4), |masks| {
+        masks.len() < bytes.len()
+    }) {
         return None;
     }
-    for (&byte, &selection_mask) in bytes.iter().zip(sample_byte_masks) {
-        selected += selection_mask.count_ones() as usize;
-        if selection_mask == 0b1111 {
-            let [byte_ones, byte_twos, byte_calls] = moment_table[byte as usize];
-            ones += byte_ones as usize;
-            twos += byte_twos as usize;
-            calls += byte_calls as usize;
-        } else {
-            let mut retained = selection_mask;
-            while retained != 0 {
-                let lane = retained.trailing_zeros() as usize;
-                retained &= retained - 1;
-                match (byte >> (lane * 2)) & 0b11 {
-                    0 => calls += 1,
-                    1 => {}
-                    2 => {
-                        ones += 1;
-                        calls += 1;
-                    }
-                    3 => {
-                        twos += 1;
-                        calls += 1;
-                    }
-                    _ => unreachable!(),
-                }
+    let (mut rows, mut ones, mut twos, mut missing) = (0u32, 0u32, 0u32, 0u32);
+    for (index, chunk) in bytes.chunks(8).enumerate() {
+        let kept = match masks {
+            // Lanes 0 to 3 of a byte move to its bits 0, 2, 4 and 6.
+            Some(masks) => {
+                let lanes = packed_word(&masks[8 * index..][..chunk.len()]);
+                let pairs = (lanes | (lanes << 2)) & 0x3333_3333_3333_3333;
+                (pairs | (pairs << 1)) & EVEN_BITS
             }
-        }
+            None => match n_samples.saturating_sub(32 * index) {
+                calls if calls >= 32 => EVEN_BITS,
+                calls => EVEN_BITS & ((1u64 << (2 * calls)) - 1),
+            },
+        };
+        let low = packed_word(chunk);
+        let high = low >> 1;
+        rows += kept.count_ones();
+        ones += (high & !low & kept).count_ones();
+        twos += (high & low & kept).count_ones();
+        missing += (low & !high & kept).count_ones();
     }
-    if selected != n_samples {
+    if rows as usize != n_samples {
         return None;
     }
-
+    let calls = rows - missing;
     if swap {
         twos = calls - ones - twos;
     }
-    let sum = ones + 2 * twos;
-    let sum_sq = ones + 4 * twos;
-    Some((sum as f64, sum_sq as f64, calls))
+    let (ones, twos) = (f64::from(ones), f64::from(twos));
+    Some((ones + 2.0 * twos, ones + 4.0 * twos, calls as usize))
 }
 
 fn build_sample_byte_masks(bytes_per_variant: usize, selection: &[usize]) -> Option<Vec<u8>> {
@@ -4155,7 +3989,7 @@ impl LdBitplanes {
 /// Gathers bits 0, 2, 4, … 62 of `word` into bits 0 … 31.
 #[inline(always)]
 pub(crate) fn even_bits(word: u64) -> u64 {
-    let mut bits = word & 0x5555_5555_5555_5555;
+    let mut bits = word & EVEN_BITS;
     bits = (bits | (bits >> 1)) & 0x3333_3333_3333_3333;
     bits = (bits | (bits >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
     bits = (bits | (bits >> 4)) & 0x00ff_00ff_00ff_00ff;
@@ -6682,12 +6516,24 @@ mod tests {
     }
 
     #[test]
-    fn packed_hard_call_moments_match_decoded_values_for_every_tail() {
-        let values = [0.0, 1.0, 2.0, f64::NAN, 2.0, 0.0, f64::NAN, 1.0, 2.0];
+    fn packed_hard_call_counts_match_decoded_values_for_every_tail() {
+        let pattern = [0.0, 1.0, 2.0, f64::NAN, 2.0, 0.0, f64::NAN, 1.0, 2.0];
+        let values: Vec<f64> = pattern.into_iter().cycle().take(70).collect();
 
-        for n_samples in 0..=values.len() {
+        // Calls come 4 to a byte and 32 to a word.
+        for n_samples in (0..=9).chain([31, 32, 33, 63, 64, 65, 70]) {
             let mut packed = vec![0u8; n_samples.div_ceil(4)];
             assert!(pack_calls(&mut packed, &values[..n_samples]));
+            let view = HardCallPacked::new(&packed, packed.len(), 1);
+            assert_eq!(
+                view.sample_missing_counts::<NoopFitProgress>(n_samples, None),
+                Some(
+                    values[..n_samples]
+                        .iter()
+                        .map(|value| usize::from(value.is_nan()))
+                        .collect()
+                )
+            );
 
             for swap in [false, true] {
                 let expected: Vec<f64> = values[..n_samples]
@@ -6698,8 +6544,10 @@ mod tests {
                     .collect();
                 let expected_sum = expected.iter().sum::<f64>();
                 let expected_sum_sq = expected.iter().map(|value| value * value).sum::<f64>();
-                let actual = packed_variant_moments(&packed, n_samples, swap);
-                assert_eq!(actual, (expected_sum, expected_sum_sq, expected.len()));
+                assert_eq!(
+                    packed_variant_moments(&packed, None, n_samples, swap),
+                    Some((expected_sum, expected_sum_sq, expected.len()))
+                );
 
                 let selection: Vec<usize> =
                     (0..n_samples).filter(|sample| sample % 3 != 1).collect();
@@ -6713,7 +6561,7 @@ mod tests {
                 let selected_sum_sq = selected.iter().map(|value| value * value).sum::<f64>();
                 let masks = build_sample_byte_masks(packed.len(), &selection).unwrap();
                 assert_eq!(
-                    packed_variant_moments_selected(&packed, &masks, selection.len(), swap),
+                    packed_variant_moments(&packed, Some(&masks), selection.len(), swap),
                     Some((selected_sum, selected_sum_sq, selected.len()))
                 );
             }
