@@ -1,10 +1,6 @@
 """Shared utilities for the ancestry-calibration study: dataset schema
 normalization, PC/PGS helpers, the z-norm ancestry adjustment, ancestry strata,
 and the ground-truth risk metrics.
-
-Both the binary and survival evaluators import from here, so the metric
-definitions live in exactly one place. Discrimination is arm-specific (binary
-AUC vs Harrell's C) and stays in each evaluator.
 """
 from __future__ import annotations
 
