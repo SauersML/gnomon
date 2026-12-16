@@ -656,6 +656,12 @@ mod tests {
                 "X\t3000000\t.\tA\tG\t.\t.\t.\tGT\t1\t0\t0/1\nX\t3000100\t.\tA\tG\t.\t.\t.\tGT:DS\t1:1\t0:0.25\t.:.\n",
                 vec![&[2.0, 0.0, 1.0], &[2.0, 0.5, nan]],
             ),
+            // Joint calling writes 0/0 for someone without reads, who would count as having the reference.
+            (
+                "without_reads",
+                "1\t100\t.\tA\tG\t.\t.\t.\tGT:DP\t0/0:0\t0/0:3\t0/1:0\n1\t200\t.\tA\tG\t.\t.\t.\tGT:DS:DP\t0/0:0.25:0\t0/0:.:0\t1/1:.:4\n",
+                vec![&[nan, 0.0, 1.0], &[0.25, nan, 2.0]],
+            ),
             // A record without an ALT holds no variant.
             ("one_allele", "1\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\t0/0\t0/0\n1\t200\t.\tA\tG\t.\t.\t.\tGT\t./.\t0/1\t1|1\n", vec![&[nan, 1.0, 2.0]]),
         ] {

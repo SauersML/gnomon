@@ -494,6 +494,10 @@ strand. Some records need the rest of the file to be read correctly:
   that everyone called there has two copies of the allele it names. A gVCF's block
   says the same of every SNP up to its END, by the allele order of the other records.
   A call there with a depth or genotype quality of 0 (DP, MIN_DP, GQ or RGQ) is missing.
+* Joint calling can write `0/0` for someone the file has no reads for. In any record of a
+  VCF or BCF, a call of the reference alone with a depth (DP) of 0 is missing, in a fit
+  too, unless the person has a DS or GP there. The run says how many calls that were, and
+  of how many people.
 * A haploid call, as of a man's X in a VCF, counts as the homozygous call a `.bed` has
   for it, in a fit too.
 * Someone with a third allele counts as having it in place of the reference, whether

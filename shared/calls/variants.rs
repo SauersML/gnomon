@@ -30,8 +30,8 @@ use std::fmt::Display;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::simd::prelude::*;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Bytes that a row takes beside its calls, for its position, its record and its alleles.
 const SITE_BYTES: usize = 32;
@@ -85,6 +85,8 @@ pub struct VariantCalls {
     /// Whether a position inside a block is given without a base from the genome too.
     unknown_bases: bool,
     progress: Arc<Progress>,
+    /// The warnings that a pass over these files has printed, which a later pass does not repeat.
+    said: Arc<Mutex<Vec<String>>>,
     /// As in [`CallSource::in_blocks`], [`CallSource::highest`] and [`CallSource::failed_filters`].
     in_blocks: Positions,
     highest: Vec<(Chrom, u32)>,
@@ -265,14 +267,21 @@ impl LeftOut {
         self.examples.truncate(Self::EXAMPLES);
     }
 
-    fn warn(&self, why: &str) {
-        if self.calls > 0 {
-            let examples = self.examples.join(", ");
-            let people = match self.of_people() {
-                0 => String::new(),
-                people => format!(" of {people} person(s)"),
-            };
-            eprintln!("> Warning: {} call(s){people} at {} site(s) are missing because {why}. Examples: {examples}", self.calls, self.sites);
+    /// Prints how many calls are missing and `why`, unless `said` tells that a pass has.
+    fn warn(&self, why: &str, said: &Mutex<Vec<String>>) {
+        if self.calls == 0 {
+            return;
+        }
+        let examples = self.examples.join(", ");
+        let people = match self.of_people() {
+            0 => String::new(),
+            people => format!(" of {people} person(s)"),
+        };
+        let warning = format!("{} call(s){people} at {} site(s) are missing because {why}. Examples: {examples}", self.calls, self.sites);
+        let mut said = said.lock().unwrap_or_else(PoisonError::into_inner);
+        if !said.contains(&warning) {
+            eprintln!("> Warning: {warning}");
+            said.push(warning);
         }
     }
 }
@@ -1411,6 +1420,7 @@ impl VariantCalls {
             failed_missing: false,
             reference: None,
             unknown_bases: false,
+            said: Arc::default(),
             progress: Arc::new(Progress { read: AtomicU64::new(0), total }),
             in_blocks: Positions::default(),
             highest: Vec::new(),
@@ -1541,8 +1551,8 @@ impl VariantCalls {
         };
         self.read(&pass, |part| giving.take(part))?;
         giving.inside_blocks(None)?;
-        giving.beyond.warn("the dosages add up to more copies than the person has, the call has more than two alleles, or a DS on X, Y or MT has no GT beside it that tells whether it counts a man's copies to 1 or to 2 (add GT to the file)");
-        giving.without_data.warn("the file has no data for them: a DP of 0 or, where the record names no other allele, a MIN_DP, GQ or RGQ of 0");
+        giving.beyond.warn("the dosages add up to more copies than the person has, the call has more than two alleles, or a DS on X, Y or MT has no GT beside it that tells whether it counts a man's copies to 1 or to 2 (add GT to the file)", &self.said);
+        giving.without_data.warn("the file has no data for them: a DP of 0 or, where the record names no other allele, a MIN_DP, GQ or RGQ of 0", &self.said);
         giving.held.give(people.div_ceil(4), giving.visit)?;
         self.in_blocks = giving.in_blocks.into_iter().collect();
         self.failed_filters = giving.failed_filters;
@@ -2182,9 +2192,13 @@ mod tests {
             for hard in [false, true] {
                 let source = VariantCalls::open(&path).expect("open");
                 let mut source = if hard { source.hard_calls() } else { source };
+                // A second pass finds the same and does not say it again.
+                counted(&mut source.clone(), None, 1 << 20).expect("read");
                 let given: Vec<_> = counted(&mut source, None, 1 << 20).expect("read").into_iter().map(|row| row.3).collect();
                 let expected = records.iter().flat_map(|(_, dosages, calls)| calls.as_ref().filter(|_| hard).unwrap_or(dosages));
                 assert_eq!(given, expected.map(|row| row.to_vec()).collect::<Vec<_>>(), "{}, calls alone: {hard}", path.display());
+                let said = source.said.lock().expect("no pass failed").clone();
+                assert!(said.len() == 1 && said[0].starts_with("7 call(s) of 5 person(s) at 4 site(s)"), "{said:?}");
             }
         }
         // Whose calls they are is told once each, whichever part of the file has them.
