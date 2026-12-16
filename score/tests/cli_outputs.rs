@@ -661,6 +661,24 @@ fn score_names_a_missing_genotype_path_as_missing() -> TestResult {
     Ok(())
 }
 
+/// Before it looks for, or downloads, any score.
+#[test]
+fn a_pgen_without_a_build_is_refused_before_the_scores_are_read() -> TestResult {
+    let tmp = tempdir()?;
+    for name in ["cohort.chr22.pgen", "cohort.chr22.pvar", "cohort.chr22.psam"] {
+        fs::write(tmp.path().join(name), "")?;
+    }
+    let no_scores = tmp.path().join("no_scores");
+    fs::create_dir(&no_scores)?;
+    for input in ["cohort.chr22.pgen", "cohort.chr22"] {
+        let input = tmp.path().join(input);
+        let output = run(SCORE_BIN, tmp.path(), &[no_scores.as_os_str(), input.as_os_str()]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success() && stderr.contains("--build 37 or --build 38"), "{stderr}");
+    }
+    Ok(())
+}
+
 /// Library warnings reach the user: the CLI installs a logger that writes records to
 /// stderr before it does anything else. An unrecognized GNOMON_LOG_LEVEL is itself
 /// reported as a warning through that logger, even for --help.

@@ -22,8 +22,8 @@ use crate::map::project::ProjectionResult;
 use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::pipeline_error::PipelineError;
 use crate::shared::files::{
-    BedSource, ReadMetrics, TextSource, VariantCompression, VariantFormat, VariantSource,
-    list_variant_paths, open_bed_source, open_text_source, open_variant_source,
+    BedSource, PGEN_NEEDS_BUILD, ReadMetrics, TextSource, VariantCompression, VariantFormat,
+    VariantSource, list_variant_paths, open_bed_source, open_text_source, open_variant_source,
 };
 use memmap2::{MmapMut, MmapOptions};
 use noodles_bcf::Record as BcfRecord;
@@ -218,10 +218,7 @@ impl GenotypeDataset {
         let path = resolved.as_deref().unwrap_or(path);
         if is_pgen_path(path) {
             let genome_build = genome_build.ok_or_else(|| {
-                PlinkIoError::Pipeline(PipelineError::Io(
-                    "PLINK 2 PGEN input requires an explicit genome build (--build 37 or --build 38)"
-                        .to_string(),
-                ))
+                PlinkIoError::Pipeline(PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))
             })?;
             let (dataset, rows) = PgenDataset::open_reading(path, genome_build, pvar_rows)?;
             return Ok((Self::Pgen(dataset), rows));
