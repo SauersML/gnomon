@@ -310,7 +310,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cat models/sha256sums.txt
 
-          gh release create "$RELEASE_TAG" --title "PCA Models v3" \
+          gh release create "$RELEASE_TAG" --latest=false --title "PCA Models v3" \
             --notes "Pre-trained HWE-scaled PCA models (GSA v2/v3, GDA v1, intersection) trained on gnomAD 1KG+HGDP reference panel (GRCh38)" \
             models/*.json.zst models/sha256sums.txt
 

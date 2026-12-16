@@ -809,7 +809,7 @@ pub struct EnsurePlinkOptions {
     /// Pre-computed sex to use instead of running `infer_first_sample_sex` on
     /// VCF/BCF inputs. When `Some`, the VCF-scan is skipped and this value is
     /// written into the FAM file directly. Takes precedence over
-    /// `skip_sex_inference`. Intended for pipelines (e.g. pgsEngine gather)
+    /// `skip_sex_inference`. Intended for pipelines
     /// that already ran sex inference upstream on the pre-imputed VCF and
     /// would otherwise pay the ~4min full-VCF scan again.
     pub inferred_sex: Option<Sex>,
