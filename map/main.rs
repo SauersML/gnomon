@@ -151,6 +151,7 @@ impl From<BuiltinModelError> for MapDriverError {
 
 /// Execute the provided [`MapCommand`].
 pub fn run(command: MapCommand) -> Result<(), MapDriverError> {
+    crate::files::forget_remote_text();
     match command {
         MapCommand::Fit {
             genotype_path,
