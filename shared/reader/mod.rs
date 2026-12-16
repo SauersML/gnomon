@@ -86,7 +86,7 @@ impl VariantFile {
         let mut stream = InflatedStream::whole(Arc::clone(&object))?;
         let compressed = stream.is_bgzf();
         // Known at once here, and for a remote file once all of it is read.
-        if compressed && !object.is_remote() {
+        if compressed && object.is_local() {
             refuse_cut_bgzf(&mut File::open(object.path())?, object.path())?;
         }
         let mut text = Bytes::default();
