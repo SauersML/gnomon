@@ -156,7 +156,8 @@ pub enum Calls<'a> {
     /// the codes past its last person are 0.
     Hard { bytes: Cow<'a, [u8]>, stride: usize },
     /// Copies of the second allele: each person's count of the row's unit, exactly, and
-    /// `i32::MIN` for a missing dosage.
+    /// `i32::MIN` for a missing dosage. None is negative, and a `.pgen` gives none above two
+    /// copies: it is refused where it stores one.
     Dosed { digits: Vec<i32>, units: Vec<Unit> },
 }
 
