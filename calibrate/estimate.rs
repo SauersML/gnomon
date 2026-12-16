@@ -4,7 +4,7 @@
 //! score warp and link deviation on) for a binary phenotype through gam's
 //! formula route, and the Gaussian location-scale model with a link wiggle for a
 //! continuous one through a direct request, because the formula route refuses a
-//! link wiggle on a non-binomial family. `train_survival_model` fits the
+//! link wiggle on a non-binomial family. For a survival table it fits the
 //! survival marginal-slope model of the target event, and of the competing event
 //! where the training rows hold one, through the formula route. In both
 //! marginal-slope fits the score enters as given: the marginal index is anchored
@@ -14,19 +14,18 @@
 //! consumed.
 
 use crate::calibrate::construction::{
-    AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, EVENT_COLUMN, PHENOTYPE_COLUMN, SCORE_COLUMN,
-    WEIGHT_COLUMN, context_formula, gaussian_rhs, gaussian_termspec, slope_formula,
+    AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, COMPETING_EVENT_COLUMN, EVENT_COLUMN, PHENOTYPE_COLUMN,
+    SCORE_COLUMN, WEIGHT_COLUMN, context_formula, covariate_terms, gaussian_rhs, gaussian_termspec,
+    slope_formula,
 };
-use crate::calibrate::data::TrainingData;
 use crate::calibrate::model::{
-    LatentLaw, MODEL_BUNDLE_VERSION, ModelConfig, ModelFamily, TrainedModel, predictor_headers,
+    LatentLaw, MODEL_BUNDLE_VERSION, ModelConfig, ModelFamily, TrainedModel,
 };
 use crate::calibrate::runtime::on_gam_pool;
-use crate::calibrate::survival::validate_survival_training;
-use crate::calibrate::survival_data::SurvivalTrainingBundle;
+use crate::calibrate::table::{TrainingTable, column};
 
 use gam::FailureCategory;
-use gam::data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
+use gam::data::{DataSchema, EncodedDataset};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::families::gamlss::{GaussianLocationScaleFitResult, GaussianLocationScaleTermSpec};
 use gam::inference::model::{FittedModelPayload, MODEL_PAYLOAD_VERSION};
@@ -42,7 +41,7 @@ use gam::solver::fit_orchestration::{
 use gam::terms::smooth::{SpatialLengthScaleOptimizationOptions, freeze_term_collection_from_design};
 use gam::types::{LinkFunction, WigglePenaltyConfig};
 
-use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis, s};
+use ndarray::{Array1, s};
 
 /// Errors surfaced by the training adapter.
 ///
@@ -161,41 +160,6 @@ impl From<String> for EstimationError {
     }
 }
 
-fn validate_training_data(data: &TrainingData) -> Result<(), EstimationError> {
-    let n = data.y.len();
-    if n == 0
-        || data.p.len() != n
-        || data.sex.len() != n
-        || data.pcs.nrows() != n
-        || data.weights.len() != n
-    {
-        return Err(EstimationError::Domain(
-            "training arrays must have matching, nonzero row counts".into(),
-        ));
-    }
-    if data
-        .y
-        .iter()
-        .chain(data.p.iter())
-        .chain(data.sex.iter())
-        .chain(data.pcs.iter())
-        .chain(data.weights.iter())
-        .any(|value| !value.is_finite())
-    {
-        return Err(EstimationError::Domain(
-            "training arrays must contain finite values".into(),
-        ));
-    }
-    if data.weights.iter().any(|&weight| weight < 0.0)
-        || !data.weights.iter().any(|&weight| weight > 0.0)
-    {
-        return Err(EstimationError::Domain(
-            "training weights must be nonnegative with positive total weight".into(),
-        ));
-    }
-    Ok(())
-}
-
 fn validate_smooth_configs(config: &ModelConfig) -> Result<(), EstimationError> {
     if config.pgs_basis_config.num_centers < 4 {
         return Err(EstimationError::Domain(
@@ -205,41 +169,10 @@ fn validate_smooth_configs(config: &ModelConfig) -> Result<(), EstimationError> 
     config.pcs.validate().map_err(EstimationError::Domain)
 }
 
-/// Predictor columns in `predictor_headers` order: score | sex | PC1..PCk.
-fn predictor_columns<'a>(
-    score: ArrayView1<'a, f64>,
-    sex: ArrayView1<'a, f64>,
-    pcs: ArrayView2<'a, f64>,
-) -> Vec<(String, ArrayView1<'a, f64>)> {
-    let values = [score, sex]
-        .into_iter()
-        .chain((0..pcs.ncols()).map(move |index| pcs.index_axis_move(Axis(1), index)));
-    predictor_headers(pcs.ncols()).into_iter().zip(values).collect()
-}
-
-/// A training table of named continuous columns, in the given order.
-fn encoded_dataset(columns: &[(String, ArrayView1<'_, f64>)]) -> EncodedDataset {
-    let n = columns.first().map_or(0, |(_, column)| column.len());
-    let mut values = Array2::<f64>::zeros((n, columns.len()));
-    for (index, (_, column)) in columns.iter().enumerate() {
-        values.column_mut(index).assign(column);
-    }
-    let headers: Vec<String> = columns.iter().map(|(name, _)| name.clone()).collect();
-    EncodedDataset {
-        schema: DataSchema {
-            columns: headers
-                .iter()
-                .map(|name| SchemaColumn {
-                    name: name.clone(),
-                    kind: ColumnKindTag::Continuous,
-                    levels: Vec::new(),
-                })
-                .collect(),
-        },
-        column_kinds: vec![ColumnKindTag::Continuous; headers.len()],
-        headers,
-        values,
-    }
+/// How many of a training table's leading columns are predictors: the score, sex, the PCs and the
+/// covariates.
+fn predictor_count(config: &ModelConfig) -> usize {
+    2 + config.pcs.num_pcs + config.covariates.len()
 }
 
 /// gam records every table column as a training feature. The saved schema
@@ -291,70 +224,66 @@ fn fit_payload(
     Ok(payload)
 }
 
+/// Fits the model `config` describes to `table`, which must have been read for it.
 pub fn train_model(
-    data: &TrainingData,
-    config: &ModelConfig,
-) -> Result<TrainedModel, EstimationError> {
-    on_gam_pool(|| train_model_on_pool(data, config))
-}
-
-fn train_model_on_pool(
-    data: &TrainingData,
+    table: &TrainingTable,
     config: &ModelConfig,
 ) -> Result<TrainedModel, EstimationError> {
     validate_smooth_configs(config)?;
-    let link = match &config.model_family {
-        ModelFamily::Gam(link) => *link,
-        ModelFamily::Survival => {
-            return Err(EstimationError::Domain(
-                "train_model expects a GAM family; use train_survival_model".to_string(),
-            ));
-        }
-    };
-    validate_training_data(data)?;
-    if config.pcs.num_pcs != data.pcs.ncols() {
+    if (config.pcs.num_pcs, &config.covariates) != (table.num_pcs, &table.covariates) {
         return Err(EstimationError::Domain(
-            "PC configuration count must match the training matrix".into(),
+            "the configuration names other PCs or covariates than the training table".into(),
         ));
     }
-    if matches!(link, LinkFunction::Identity) {
-        return train_gaussian_location_scale(data, config);
-    }
-    let context = context_formula(&config.pcs);
-    let mut fit_config = base_fit_config();
-    let formula = match link {
-        LinkFunction::Probit => {
-            fit_config.family = Some("bernoulli-marginal-slope".to_string());
-            fit_config.z_column = Some(SCORE_COLUMN.to_string());
-            fit_config.latent_measure = Some(config.latent_law.latent_measure().to_string());
-            // The binary model carries the score warp and the link deviation
-            // (`linkwiggle()` in the slope and marginal formulas; calibrate/README.md,
-            // Binary path): without them the score enters only through `b(x)·z`. The
-            // base link is gam's marginal-slope default, probit.
-            fit_config.slope_formula =
-                Some(format!("{} + linkwiggle()", slope_formula(&config.pcs)));
-            format!("{PHENOTYPE_COLUMN} ~ {context} + linkwiggle()")
-        }
-        other => {
-            return Err(EstimationError::Domain(format!(
-                "calibrate fits a binary phenotype with the probit marginal-slope model (Probit) and a continuous one with the Gaussian location-scale model (Identity); it does not fit {other:?}"
-            )));
-        }
-    };
-
-    let mut columns = predictor_columns(data.p.view(), data.sex.view(), data.pcs.view());
-    let num_predictors = columns.len();
-    columns.push((PHENOTYPE_COLUMN.to_string(), data.y.view()));
-    columns.push((WEIGHT_COLUMN.to_string(), data.weights.view()));
-    let dataset = encoded_dataset(&columns);
-    let saved = fit_payload(formula, &dataset, fit_config, num_predictors)?;
-    Ok(TrainedModel {
-        format_version: MODEL_BUNDLE_VERSION,
-        gam_payload_version: MODEL_PAYLOAD_VERSION,
-        config: config.clone(),
-        saved,
-        competing: None,
+    on_gam_pool(|| {
+        let (saved, competing) = match (&config.model_family, &table.family) {
+            (ModelFamily::Gam(LinkFunction::Probit), ModelFamily::Gam(LinkFunction::Probit)) => {
+                (fit_binary(&table.data, config)?, None)
+            }
+            (ModelFamily::Gam(LinkFunction::Identity), ModelFamily::Gam(_)) => {
+                let result = fit_gaussian_location_scale(&table.data, config)?;
+                (assemble_gaussian_location_scale(result, config, &table.data)?, None)
+            }
+            (ModelFamily::Survival, ModelFamily::Survival) => fit_survival(&table.data, config)?,
+            (asked, given) => {
+                return Err(EstimationError::Domain(format!(
+                    "calibrate does not fit {asked:?} to a table of {given:?} outcomes"
+                )));
+            }
+        };
+        Ok(TrainedModel {
+            format_version: MODEL_BUNDLE_VERSION,
+            gam_payload_version: MODEL_PAYLOAD_VERSION,
+            config: config.clone(),
+            saved,
+            competing,
+        })
     })
+}
+
+/// The covariates' terms, by the kinds the training table found.
+fn terms_of(data: &EncodedDataset, config: &ModelConfig) -> Vec<String> {
+    covariate_terms(&data.schema.columns[2 + config.pcs.num_pcs..predictor_count(config)])
+}
+
+/// The probit marginal-slope fit, with the score warp and the link deviation (`linkwiggle()` in the
+/// slope and marginal formulas; calibrate/README.md, Binary path): without them the score enters only
+/// through `b(x)·z`. The base link is gam's marginal-slope default, probit.
+fn fit_binary(
+    data: &EncodedDataset,
+    config: &ModelConfig,
+) -> Result<FittedModelPayload, EstimationError> {
+    let terms = terms_of(data, config);
+    let fit_config = FitConfig {
+        family: Some("bernoulli-marginal-slope".to_string()),
+        z_column: Some(SCORE_COLUMN.to_string()),
+        latent_measure: Some(config.latent_law.latent_measure().to_string()),
+        slope_formula: Some(format!("{} + linkwiggle()", slope_formula(&config.pcs, &terms))),
+        ..base_fit_config()
+    };
+    let context = context_formula(&config.pcs, &terms);
+    let formula = format!("{PHENOTYPE_COLUMN} ~ {context} + linkwiggle()");
+    fit_payload(formula, data, fit_config, predictor_count(config))
 }
 
 /// Identity link: the Gaussian location-scale fit. The mean and the log scale
@@ -363,30 +292,18 @@ fn train_model_on_pool(
 /// formula route refuses a link wiggle on a non-binomial family, so the request
 /// is built directly; the saved payload is still gam's own location-scale
 /// assembly, and it records the response scale the fit standardized by.
-fn train_gaussian_location_scale(
-    data: &TrainingData,
-    config: &ModelConfig,
-) -> Result<TrainedModel, EstimationError> {
-    let columns = predictor_columns(data.p.view(), data.sex.view(), data.pcs.view());
-    let num_predictors = columns.len();
-    let dataset = encoded_dataset(&columns);
-    let result = fit_gaussian_location_scale(data, config, &dataset)?;
-    assemble_gaussian_location_scale(result, config, &dataset, num_predictors)
-}
-
 fn fit_gaussian_location_scale(
-    data: &TrainingData,
+    data: &EncodedDataset,
     config: &ModelConfig,
-    dataset: &EncodedDataset,
 ) -> Result<GaussianLocationScaleFitResult, EstimationError> {
-    let terms = gaussian_termspec(&config.pgs_basis_config, &config.pcs, dataset)
-        .map_err(EstimationError::from)?;
-    let n = data.y.len();
+    let rhs = gaussian_rhs(&config.pgs_basis_config, &config.pcs, &terms_of(data, config));
+    let terms = gaussian_termspec(&rhs, data).map_err(EstimationError::from)?;
+    let n = data.values.nrows();
     let request = GaussianLocationScaleFitRequest {
-        data: dataset.values.view(),
+        data: data.values.view(),
         spec: GaussianLocationScaleTermSpec {
-            y: data.y.clone(),
-            weights: data.weights.clone(),
+            y: column(data, PHENOTYPE_COLUMN).to_owned(),
+            weights: column(data, WEIGHT_COLUMN).to_owned(),
             meanspec: terms.clone(),
             log_sigmaspec: terms,
             mean_offset: Array1::zeros(n),
@@ -408,9 +325,8 @@ fn fit_gaussian_location_scale(
 fn assemble_gaussian_location_scale(
     result: GaussianLocationScaleFitResult,
     config: &ModelConfig,
-    dataset: &EncodedDataset,
-    num_predictors: usize,
-) -> Result<TrainedModel, EstimationError> {
+    data: &EncodedDataset,
+) -> Result<FittedModelPayload, EstimationError> {
     let wiggle = match (result.wiggle_knots, result.wiggle_degree) {
         (Some(knots), Some(degree)) => LocationScaleWiggle {
             knots: knots.to_vec(),
@@ -427,11 +343,11 @@ fn assemble_gaussian_location_scale(
         freeze_term_collection_from_design(&block.meanspec_resolved, &block.mean_design)?;
     let resolved_termspec_noise =
         freeze_term_collection_from_design(&block.noisespec_resolved, &block.noise_design)?;
-    let rhs = gaussian_rhs(&config.pgs_basis_config, &config.pcs);
+    let rhs = gaussian_rhs(&config.pgs_basis_config, &config.pcs, &terms_of(data, config));
     let mut saved = assemble_location_scale_payload(
         LocationScaleInputs {
             formula: format!("{PHENOTYPE_COLUMN} ~ {rhs} + linkwiggle()"),
-            data_schema: dataset.schema.clone(),
+            data_schema: data.schema.clone(),
             noise_formula: rhs,
             resolved_termspec,
             resolved_termspec_noise,
@@ -444,21 +360,15 @@ fn assemble_gaussian_location_scale(
             base_link: None,
         },
         SavedModelSourceMetadata {
-            training_headers: dataset.headers.clone(),
-            training_feature_ranges: Some(dataset.feature_ranges()),
+            training_headers: data.headers.clone(),
+            training_feature_ranges: Some(data.feature_ranges()),
             offset_column: None,
             noise_offset_column: None,
         },
     )
     .map_err(EstimationError::Gam)?;
-    record_training_metadata(&mut saved, dataset, num_predictors);
-    Ok(TrainedModel {
-        format_version: MODEL_BUNDLE_VERSION,
-        gam_payload_version: MODEL_PAYLOAD_VERSION,
-        config: config.clone(),
-        saved,
-        competing: None,
-    })
+    record_training_metadata(&mut saved, data, predictor_count(config));
+    Ok(saved)
 }
 
 /// gam's cubic triple-penalty link wiggle, its default for `linkwiggle()`. The
@@ -475,41 +385,14 @@ fn cubic_link_wiggle() -> LinkWiggleConfig {
     }
 }
 
-pub fn train_survival_model(
-    bundle: &SurvivalTrainingBundle,
+/// The survival marginal-slope fits of the target event and, where a weighted row has one, of the
+/// competing event. The likelihood of two causes factors by cause, so each is its own fit on the same
+/// rows with the other's events as censoring.
+fn fit_survival(
+    data: &EncodedDataset,
     config: &ModelConfig,
-) -> Result<TrainedModel, EstimationError> {
-    on_gam_pool(|| train_survival_model_on_pool(bundle, config))
-}
-
-fn train_survival_model_on_pool(
-    bundle: &SurvivalTrainingBundle,
-    config: &ModelConfig,
-) -> Result<TrainedModel, EstimationError> {
-    validate_smooth_configs(config)?;
-    match &config.model_family {
-        ModelFamily::Survival => {},
-        ModelFamily::Gam(_) => {
-            return Err(EstimationError::Domain(
-                "train_survival_model expects a Survival family".to_string(),
-            ));
-        }
-    };
-    let survival_cfg = config.survival.as_ref().ok_or_else(|| {
-        EstimationError::Domain("ModelConfig.survival missing for survival training".to_string())
-    })?;
-    let data = &bundle.data;
-    validate_survival_training(data).map_err(|error| EstimationError::Domain(error.to_string()))?;
-    if config.pcs.num_pcs != data.pcs.ncols() {
-        return Err(EstimationError::Domain(
-            "PC configuration count must match the training matrix".into(),
-        ));
-    }
-    if !data.sample_weight.iter().any(|weight| *weight > 0.0) {
-        return Err(EstimationError::Domain(
-            "survival training requires a positive sample weight".into(),
-        ));
-    }
+) -> Result<(FittedModelPayload, Option<FittedModelPayload>), EstimationError> {
+    let survival_cfg = &config.survival;
     if survival_cfg.time_wiggle.is_some() && config.latent_law == LatentLaw::Empirical {
         return Err(EstimationError::Domain(
             "a baseline time wiggle cannot be combined with the empirical latent law: gam anchors a declared law only on a rigid time baseline; drop the time wiggle or declare a standard-normal score".into(),
@@ -528,13 +411,11 @@ fn train_survival_model_on_pool(
         .collect();
         format!(" + timewiggle({})", options.join(", "))
     });
-    let formula = format!(
-        "Surv({AGE_ENTRY_COLUMN}, {AGE_EXIT_COLUMN}, {EVENT_COLUMN}) ~ {}{time_wiggle}",
-        context_formula(&config.pcs)
-    );
+    let terms = terms_of(data, config);
+    let context = context_formula(&config.pcs, &terms);
     let mut fit_config = FitConfig {
         survival_likelihood: Some("marginal-slope".to_string()),
-        slope_formula: Some(slope_formula(&config.pcs)),
+        slope_formula: Some(slope_formula(&config.pcs, &terms)),
         z_column: Some(SCORE_COLUMN.to_string()),
         latent_measure: Some(config.latent_law.latent_measure().to_string()),
         ..base_fit_config()
@@ -548,30 +429,20 @@ fn train_survival_model_on_pool(
         fit_config.time_num_internal_knots = knots;
     }
 
-    // Outcomes, times and weights are separate formula roles, never predictors. The likelihood of
-    // two causes factors by cause, so each is its own fit on the same rows with the other's events
-    // as censoring.
-    let fit_cause = |event: &Array1<u8>| {
-        let event = event.mapv(f64::from);
-        let mut columns = predictor_columns(data.pgs.view(), data.sex.view(), data.pcs.view());
-        let num_predictors = columns.len();
-        columns.push((AGE_ENTRY_COLUMN.to_string(), data.age_entry.view()));
-        columns.push((AGE_EXIT_COLUMN.to_string(), data.age_exit.view()));
-        columns.push((EVENT_COLUMN.to_string(), event.view()));
-        columns.push((WEIGHT_COLUMN.to_string(), data.sample_weight.view()));
-        let dataset = encoded_dataset(&columns);
-        fit_payload(formula.clone(), &dataset, fit_config.clone(), num_predictors)
+    let fit_cause = |event: &str| {
+        let formula =
+            format!("Surv({AGE_ENTRY_COLUMN}, {AGE_EXIT_COLUMN}, {event}) ~ {context}{time_wiggle}");
+        fit_payload(formula, data, fit_config.clone(), predictor_count(config))
     };
-    let saved = fit_cause(&data.event_target)?;
-    let has_competing_event = data
-        .event_competing
+    let saved = fit_cause(EVENT_COLUMN)?;
+    let has_competing_event = column(data, COMPETING_EVENT_COLUMN)
         .iter()
-        .zip(data.sample_weight.iter())
-        .any(|(&event, &weight)| event == 1 && weight > 0.0);
+        .zip(column(data, WEIGHT_COLUMN))
+        .any(|(&event, &weight)| event == 1.0 && weight > 0.0);
     let competing = if has_competing_event {
         // The target event's model stands on its own: without the competing one it still gives net
         // risk, and prediction writes no absolute risk.
-        fit_cause(&data.event_competing)
+        fit_cause(COMPETING_EVENT_COLUMN)
             .inspect_err(|error| {
                 log::warn!(
                     "the competing event's fit was refused, so this model will predict net risk but not absolute risk: {error}"
@@ -581,21 +452,17 @@ fn train_survival_model_on_pool(
     } else {
         None
     };
-    Ok(TrainedModel {
-        format_version: MODEL_BUNDLE_VERSION,
-        gam_payload_version: MODEL_PAYLOAD_VERSION,
-        config: config.clone(),
-        saved,
-        competing,
-    })
+    Ok((saved, competing))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::calibrate::model::SmoothConfig;
+    use crate::calibrate::model::{PcSmoothConfig, SmoothConfig, SurvivalModelConfig};
+    use crate::calibrate::table::tests::{Columns, cells, train_on, write_tsv};
+    use crate::calibrate::table::{PredictionTable, TableError, load_prediction_table};
     use gam::families::bms::LatentMeasureKind;
-    use ndarray::Array1;
+    use ndarray::ArrayView1;
 
     struct EngineTestLogger;
 
@@ -666,132 +533,112 @@ mod tests {
         }
     }
 
+    /// The table's rows as `model` reads them for prediction, with row numbers for identifiers.
+    fn to_predict(model: &TrainedModel, columns: &Columns) -> Result<PredictionTable, TableError> {
+        let mut columns = columns.clone();
+        columns.push(("sample_id", cells(columns[0].1.len(), |row| format!("{row:04}"))));
+        load_prediction_table(write_tsv(&columns).path().to_str().expect("a path"), model)
+    }
+
+    /// Row `row` alone.
+    fn only(columns: &Columns, row: usize) -> Columns {
+        columns.iter().map(|(name, cells)| (*name, vec![cells[row].clone()])).collect()
+    }
+
+    fn config_for(table: &TrainingTable) -> ModelConfig {
+        ModelConfig {
+            model_family: table.family.clone(),
+            pgs_basis_config: SmoothConfig { num_centers: 4 },
+            pcs: PcSmoothConfig::for_pcs(table.num_pcs),
+            covariates: table.covariates.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// The model written to `path` and read back.
+    fn saved_and_loaded(model: &TrainedModel, path: &std::path::Path) -> TrainedModel {
+        let path = path.to_str().expect("a path");
+        model.save(path).expect("save the model");
+        TrainedModel::load(path).expect("load the model")
+    }
+
     #[test]
     fn binary_train_anchors_on_the_training_score_law_and_replays_single_rows() {
         init_engine_test_logging();
         let n = 64;
         // A right-skewed score, on which the standard-normal closed form is biased.
-        let p = Array1::from_iter(
-            (0..n).map(|index| ((index as f64 + 0.5) / n as f64 * 2.5).exp() - 4.0),
-        );
-        let sex = Array1::from_iter((0..n).map(|index| (index % 2) as f64));
-        let signal = Array1::from_iter(
-            (0..n).map(|index| 0.6 * p[index] + 1.3 * (index as f64 * 2.3).sin()),
-        );
-        let mut sorted = signal.to_vec();
+        let score = |row: usize| ((row as f64 + 0.5) / n as f64 * 2.5).exp() - 4.0;
+        let signal = |row: usize| 0.6 * score(row) + 1.3 * (row as f64 * 2.3).sin();
+        let mut sorted: Vec<f64> = (0..n).map(signal).collect();
         sorted.sort_by(f64::total_cmp);
-        let median = sorted[n / 2];
-        let y = signal.mapv(|value| f64::from(u8::from(value > median)));
-        let data = TrainingData {
-            y,
-            p,
-            sex,
-            pcs: Array2::zeros((n, 0)),
-            weights: Array1::ones(n),
-        };
-        let config = ModelConfig {
-            model_family: ModelFamily::Gam(LinkFunction::Probit),
-            pgs_basis_config: SmoothConfig { num_centers: 4 },
-            ..Default::default()
-        };
-        let model = train_model(&data, &config).expect("train Bernoulli marginal-slope model");
-        assert_eq!(
-            model.saved.training_headers.as_ref().expect("headers"),
-            &["score", "sex"]
-        );
-        assert_empirical_training_law(&model.saved, data.p.view());
-        let predicted = model
-            .predict(data.p.view(), data.sex.view(), data.pcs.view())
-            .expect("predict training rows");
-        assert!(predicted.iter().all(|risk| risk.is_finite() && *risk > 0.0 && *risk < 1.0));
+        let columns: Columns = vec![
+            ("phenotype", cells(n, |row| u8::from(signal(row) > sorted[n / 2]))),
+            ("score", cells(n, score)),
+            ("sex", cells(n, |row| row % 2)),
+        ];
+        let table = train_on(&columns, false, 0, &[]).expect("a training table");
+        let model = train_model(&table, &config_for(&table)).expect("train Bernoulli marginal-slope model");
+        assert_eq!(model.saved.training_headers.as_ref().expect("headers"), &["score", "sex"]);
+        assert_empirical_training_law(&model.saved, column(&table.data, "score"));
+        let rows = to_predict(&model, &columns).expect("a prediction table");
+        assert_eq!(rows.sample_ids[7], "0007");
+        let predicted = model.predict(&rows).expect("predict the training rows");
+        assert!(predicted.mean.iter().all(|risk| risk.is_finite() && *risk > 0.0 && *risk < 1.0));
         // The point is gam's posterior mean, so it is not Φ of the probit index η at the fitted
         // coefficients; the index comes with its posterior SD.
-        let detailed = model
-            .predict_detailed(data.p.view(), data.sex.view(), data.pcs.view())
-            .expect("predict training rows in detail");
-        assert_eq!(detailed.mean, predicted);
-        let se_eta = detailed.se_eta.expect("a binary prediction carries the index's posterior SD");
+        let se_eta = predicted.se_eta.expect("a binary prediction carries the index's posterior SD");
         assert!(se_eta.iter().all(|se| se.is_finite() && *se > 0.0));
         let directory = tempfile::tempdir().expect("model directory");
-        let path = directory.path().join("model.json");
-        model.save(path.to_str().expect("path")).expect("save model");
-        let loaded = TrainedModel::load(path.to_str().expect("path")).expect("load model");
-        let restored = loaded
-            .predict(data.p.view(), data.sex.view(), data.pcs.view())
-            .expect("predict loaded model");
-        for (before, after) in predicted.iter().zip(restored.iter()) {
+        let loaded = saved_and_loaded(&model, &directory.path().join("model.json"));
+        let restored = loaded.predict(&rows).expect("predict with the loaded model").mean;
+        for (before, after) in predicted.mean.iter().zip(restored.iter()) {
             assert!((before - after).abs() < 1e-10);
         }
-        let one = loaded
-            .predict(
-                data.p.slice(s![41..42]),
-                data.sex.slice(s![41..42]),
-                data.pcs.slice(s![41..42, ..]),
-            )
-            .expect("predict one row");
-        assert!((one[0] - restored[41]).abs() < 1e-10);
+        let one = to_predict(&loaded, &only(&columns, 41)).expect("one row");
+        assert!((loaded.predict(&one).expect("predict one row").mean[0] - restored[41]).abs() < 1e-10);
     }
 
     /// 48 rows with two PCs, so the joint PC smooth is fitted, saved and replayed.
-    fn gaussian_fixture() -> (TrainingData, ModelConfig) {
+    fn gaussian_columns() -> Columns {
         let n = 48;
-        let p = Array1::from_iter((0..n).map(|index| (index as f64 - 24.0) / 12.0));
-        let sex = Array1::from_iter((0..n).map(|index| (index % 2) as f64));
-        let pcs = Array2::from_shape_fn((n, 2), |(index, pc)| {
-            ((index * (3 + 2 * pc)) as f64 * 0.37).sin()
-        });
-        let y = Array1::from_iter((0..n).map(|index| {
-            2.0 + 0.7 * p[index] + 0.3 * sex[index] + 0.4 * pcs[[index, 0]] * pcs[[index, 1]]
-                + 0.2 * (index as f64 * 1.7).sin()
-        }));
-        let config = ModelConfig {
-            model_family: ModelFamily::Gam(LinkFunction::Identity),
-            pgs_basis_config: crate::calibrate::model::SmoothConfig { num_centers: 4 },
-            pcs: crate::calibrate::model::PcSmoothConfig::for_pcs(2),
-            ..Default::default()
+        let score = |row: usize| (row as f64 - 24.0) / 12.0;
+        let pc = |row: usize, pc: usize| ((row * (3 + 2 * pc)) as f64 * 0.37).sin();
+        let phenotype = |row: usize| {
+            2.0 + 0.7 * score(row) + 0.3 * (row % 2) as f64 + 0.4 * pc(row, 0) * pc(row, 1)
+                + 0.2 * (row as f64 * 1.7).sin()
         };
-        (TrainingData { y, p, sex, pcs, weights: Array1::ones(n) }, config)
+        vec![
+            ("phenotype", cells(n, phenotype)),
+            ("score", cells(n, score)),
+            ("sex", cells(n, |row| row % 2)),
+            ("PC1", cells(n, |row| pc(row, 0))),
+            ("PC2", cells(n, |row| pc(row, 1))),
+        ]
     }
 
     #[test]
     fn gaussian_public_train_save_load_predict_preserves_schema_and_single_rows() {
         init_engine_test_logging();
-        let (data, config) = gaussian_fixture();
-        let model = train_model(&data, &config).expect("train Gaussian model");
+        let columns = gaussian_columns();
+        let table = train_on(&columns, false, 2, &[]).expect("a training table");
+        let model = train_model(&table, &config_for(&table)).expect("train Gaussian model");
         assert_eq!(
             model.saved.training_headers.as_ref().expect("headers"),
             &["score", "sex", "PC1", "PC2"]
         );
-        let predicted = model
-            .predict(data.p.view(), data.sex.view(), data.pcs.view())
-            .expect("predict training rows");
+        let rows = to_predict(&model, &columns).expect("a prediction table");
+        let predicted = model.predict(&rows).expect("predict the training rows").mean;
         assert!(predicted.iter().all(|value| value.is_finite()));
         let directory = tempfile::tempdir().expect("model directory");
         let path = directory.path().join("model.json");
-        model
-            .save(path.to_str().expect("path"))
-            .expect("save model");
-        assert_eq!(
-            std::fs::read_dir(directory.path())
-                .expect("artifacts")
-                .count(),
-            1
-        );
-        let loaded = TrainedModel::load(path.to_str().expect("path")).expect("load model");
-        let restored = loaded
-            .predict(data.p.view(), data.sex.view(), data.pcs.view())
-            .expect("predict loaded model");
+        let loaded = saved_and_loaded(&model, &path);
+        assert_eq!(std::fs::read_dir(directory.path()).expect("artifacts").count(), 1);
+        let restored = loaded.predict(&rows).expect("predict with the loaded model").mean;
         for (before, after) in predicted.iter().zip(restored.iter()) {
             assert!((before - after).abs() < 1e-10);
         }
-        let one = loaded
-            .predict(
-                data.p.slice(s![17..18]),
-                data.sex.slice(s![17..18]),
-                data.pcs.slice(s![17..18, ..]),
-            )
-            .expect("predict one row");
-        assert!((one[0] - restored[17]).abs() < 1e-10);
+        let one = to_predict(&loaded, &only(&columns, 17)).expect("one row");
+        assert!((loaded.predict(&one).expect("predict one row").mean[0] - restored[17]).abs() < 1e-10);
         let mut invalid = loaded;
         invalid.saved.fit_result.as_mut().expect("fit coefficients").blocks[0].beta[0] = f64::NAN;
         assert!(invalid.save(path.to_str().expect("path")).is_err());
@@ -799,70 +646,99 @@ mod tests {
         TrainedModel::load(path.to_str().expect("path")).expect("preserved valid model");
     }
 
+    /// #2394: a covariate enters by the kind it had in training, prediction asks for it by name in
+    /// any column order, and a label training never saw is refused.
     #[test]
-    fn public_train_rejects_mismatched_arrays_before_basis_construction() {
-        let data = TrainingData {
-            y: Array1::zeros(2),
-            p: Array1::zeros(1),
-            sex: Array1::zeros(2),
-            pcs: Array2::zeros((2, 0)),
-            weights: Array1::ones(2),
+    fn covariates_are_fitted_saved_and_required_at_prediction() {
+        init_engine_test_logging();
+        let n = 96;
+        let age = |row: usize| 40.0 + ((row * 37) % n) as f64 / 3.0;
+        let site = |row: usize| ["north", "south", "east"][(row / 2) % 3];
+        let score = |row: usize| ((row * 7) % n) as f64 / 24.0 - 2.0;
+        let phenotype = |row: usize| {
+            0.5 * score(row) + (age(row) / 6.0).sin() + f64::from(u8::from(site(row) == "south"))
+                + 0.1 * (row as f64 * 1.7).sin()
         };
-        assert!(matches!(
-            train_model(&data, &ModelConfig::default()),
-            Err(EstimationError::Domain(_))
-        ));
+        let mut columns: Columns = vec![
+            ("phenotype", cells(n, phenotype)),
+            ("score", cells(n, score)),
+            ("sex", cells(n, |row| row % 2)),
+            ("site", cells(n, site)),
+            ("age", cells(n, age)),
+        ];
+        let table = train_on(&columns, false, 0, &["age", "site"]).expect("a training table");
+        let model = train_model(&table, &config_for(&table)).expect("train with covariates");
+        assert_eq!(
+            model.saved.training_headers.as_ref().expect("headers"),
+            &["score", "sex", "age", "site"]
+        );
+        let directory = tempfile::tempdir().expect("model directory");
+        let model = saved_and_loaded(&model, &directory.path().join("model.json"));
+        columns.reverse();
+        let rows = to_predict(&model, &columns).expect("a prediction table");
+        let predicted = model.predict(&rows).expect("predict the training rows").mean;
+        let truth = column(&table.data, "phenotype");
+        let mean = truth.sum() / n as f64;
+        let squares = |fitted: &dyn Fn(usize) -> f64| -> f64 {
+            (0..n).map(|row| (truth[row] - fitted(row)).powi(2)).sum()
+        };
+        let unexplained = squares(&|row| predicted[row]) / squares(&|_| mean);
+        assert!(unexplained < 0.1, "the covariates leave {unexplained} of the variance");
+
+        let without: Columns = columns.iter().filter(|column| column.0 != "age").cloned().collect();
+        let error = to_predict(&model, &without).expect_err("no age").to_string();
+        assert!(error.contains("age"), "{error}");
+        let mut moved = columns;
+        moved[1].1[5] = "west".to_string();
+        assert_eq!(moved[1].0, "site");
+        let error = to_predict(&model, &moved).expect_err("a new site").to_string();
+        assert!(error.contains("west") && error.contains("site"), "{error}");
     }
 
-    fn survival_bundle(n: usize) -> SurvivalTrainingBundle {
-        use crate::calibrate::survival::SurvivalTrainingData;
-        SurvivalTrainingBundle {
-            data: SurvivalTrainingData {
-                age_entry: Array1::from_iter((0..n).map(|index| 20.0 + (index % 5) as f64)),
-                age_exit: Array1::from_iter((0..n).map(|index| 40.0 + (index % 13) as f64)),
-                event_target: Array1::from_iter((0..n).map(|index| u8::from(index % 3 != 0))),
-                // Every row the target event spares has the competing one.
-                event_competing: Array1::from_iter((0..n).map(|index| u8::from(index % 3 == 0))),
-                sample_weight: Array1::ones(n),
-                pgs: Array1::from_iter((0..n).map(|index| ((index * 7) % n) as f64 / 8.0 - 2.0)),
-                sex: Array1::from_iter((0..n).map(|index| (index % 2) as f64)),
-                pcs: Array2::zeros((n, 0)),
-            },
-        }
+    fn survival_columns(n: usize) -> Columns {
+        vec![
+            ("age_entry", cells(n, |row| 20 + row % 5)),
+            ("age_exit", cells(n, |row| 40 + row % 13)),
+            ("event_target", cells(n, |row| u8::from(row % 3 != 0))),
+            // Every row the target event spares has the competing one.
+            ("event_competing", cells(n, |row| u8::from(row % 3 == 0))),
+            ("score", cells(n, |row| ((row * 7) % n) as f64 / 8.0 - 2.0)),
+            ("sex", cells(n, |row| row % 2)),
+        ]
     }
 
-    fn survival_config(
-        time_wiggle: Option<crate::calibrate::model::SurvivalTimeWiggleConfig>,
-    ) -> ModelConfig {
-        use crate::calibrate::model::SurvivalModelConfig;
-        ModelConfig {
-            model_family: ModelFamily::Survival,
-            pgs_basis_config: SmoothConfig { num_centers: 4 },
-            survival: Some(SurvivalModelConfig {
-                baseline_knots: Some(4),
-                baseline_degree: Some(3),
-                time_wiggle,
-            }),
-            ..Default::default()
-        }
+    fn survival_config(table: &TrainingTable) -> ModelConfig {
+        let survival = SurvivalModelConfig {
+            baseline_knots: Some(4),
+            baseline_degree: Some(3),
+            time_wiggle: None,
+        };
+        ModelConfig { survival, ..config_for(table) }
     }
 
     #[test]
-    fn survival_time_wiggle_with_the_empirical_law_is_refused_before_fitting() {
+    fn a_configuration_the_table_or_gam_cannot_serve_is_refused_before_fitting() {
         use crate::calibrate::model::SurvivalTimeWiggleConfig;
-        let wiggle = SurvivalTimeWiggleConfig {
+        let table = train_on(&survival_columns(32), true, 0, &[]).expect("a training table");
+        let refusal = |config: &ModelConfig| match train_model(&table, config) {
+            Err(EstimationError::Domain(reason)) => reason,
+            Err(error) => panic!("{error}"),
+            Ok(_) => panic!("the configuration was fitted"),
+        };
+        let mut config = survival_config(&table);
+        config.survival.time_wiggle = Some(SurvivalTimeWiggleConfig {
             num_knots: Some(4),
             degree: Some(3),
             penalty_order: Some(2),
             double_penalty: Some(true),
-        };
-        let error = train_survival_model(&survival_bundle(16), &survival_config(Some(wiggle)))
-            .err()
-            .expect("time wiggle with the empirical law is refused");
-        assert!(
-            matches!(&error, EstimationError::Domain(message) if message.contains("time wiggle")),
-            "{error}"
-        );
+        });
+        assert!(refusal(&config).contains("time wiggle"));
+        let binary = ModelFamily::Gam(LinkFunction::Probit);
+        let other_family = ModelConfig { model_family: binary, ..survival_config(&table) };
+        assert!(refusal(&other_family).contains("does not fit"));
+        let other_covariates =
+            ModelConfig { covariates: vec!["age".to_string()], ..survival_config(&table) };
+        assert!(refusal(&other_covariates).contains("other PCs or covariates"));
     }
 
     #[test]
@@ -925,20 +801,15 @@ mod tests {
     fn survival_public_train_save_load_predict_preserves_time_and_latent_score() {
         init_engine_test_logging();
         let n = 32;
-        let bundle = survival_bundle(n);
-        let config = survival_config(None);
-        let mut invalid_bundle = SurvivalTrainingBundle { data: bundle.data.clone() };
-        invalid_bundle.data.sex = Array1::zeros(n - 1);
-        assert!(matches!(
-            train_survival_model(&invalid_bundle, &config),
-            Err(EstimationError::Domain(_))
-        ));
+        let mut columns = survival_columns(n);
+        let table = train_on(&columns, true, 0, &[]).expect("a training table");
+        let config = survival_config(&table);
         // gam refuses this fit by name: its outer search cannot certify a stationary optimum because the survival
         // marginal-slope criterion declares no exact outer ψψ/ρψ curvature yet (gam#2945). Since gam#2954 stage 1 that
         // refusal arrives as the terminal certificate of a dominated certified plateau: gam declines the certified
         // optimum a railed checkpoint beats, and the checkpoint cannot certify without that curvature. Any other error
         // fails the test; once gam certifies the fit, every check below runs.
-        let model = match train_survival_model(&bundle, &config) {
+        let model = match train_model(&table, &config) {
             Ok(model) => model,
             Err(error) if refused_for_missing_outer_curvature(&error) => {
                 eprintln!("survival fit refused by name (gam#2945): {error}");
@@ -946,31 +817,22 @@ mod tests {
             }
             Err(error) => panic!("train survival model: {error}"),
         };
-        let data = &bundle.data;
         assert_eq!(model.saved.survival_entry.as_deref(), Some(AGE_ENTRY_COLUMN));
         assert_eq!(model.saved.survival_exit.as_deref(), Some(AGE_EXIT_COLUMN));
-        assert_empirical_training_law(&model.saved, data.pgs.view());
-        let before = model.predict_survival(
-            data.age_entry.view(), data.age_exit.view(), data.pgs.view(), data.sex.view(),
-            data.pcs.view(),
-        ).expect("predict fitted survival model");
+        assert_empirical_training_law(&model.saved, column(&table.data, "score"));
+        let rows = to_predict(&model, &columns).expect("a prediction table");
+        let before = model.predict_survival(&rows).expect("predict fitted survival model");
         assert!(before.conditional_risk.iter().all(|risk| risk.is_finite() && *risk >= 0.0 && *risk <= 1.0));
         let directory = tempfile::tempdir().expect("model directory");
         let path = directory.path().join("survival.json");
-        model.save(path.to_str().expect("path")).expect("save survival model");
-        let loaded = TrainedModel::load(path.to_str().expect("path")).expect("load survival model");
-        let after = loaded.predict_survival(
-            data.age_entry.view(), data.age_exit.view(), data.pgs.view(), data.sex.view(),
-            data.pcs.view(),
-        ).expect("predict restored survival model");
+        let loaded = saved_and_loaded(&model, &path);
+        let after = loaded.predict_survival(&rows).expect("predict restored survival model");
         for (expected, actual) in before.cumulative_hazard_exit.iter().zip(after.cumulative_hazard_exit.iter()) {
             assert!((expected - actual).abs() < 1e-10 * (1.0 + expected.abs()));
         }
         // A single-row batch must retain the fitted time anchor and latent law.
-        let one = loaded.predict_survival(
-            data.age_entry.slice(s![17..18]), data.age_exit.slice(s![17..18]),
-            data.pgs.slice(s![17..18]), data.sex.slice(s![17..18]), data.pcs.slice(s![17..18, ..]),
-        ).expect("predict one survival row");
+        let one = to_predict(&loaded, &only(&columns, 17)).expect("one row");
+        let one = loaded.predict_survival(&one).expect("predict one survival row");
         assert!((one.cumulative_hazard_entry[0] - after.cumulative_hazard_entry[17]).abs() < 1e-10);
         assert!((one.cumulative_hazard_exit[0] - after.cumulative_hazard_exit[17]).abs() < 1e-10);
         assert!((one.conditional_risk[0] - after.conditional_risk[17]).abs() < 1e-10);
@@ -1004,14 +866,11 @@ mod tests {
         }
 
         // With no competing event to fit, there is no absolute risk to report.
-        let mut alone = survival_bundle(n);
-        alone.data.event_competing.fill(0);
-        let model = train_survival_model(&alone, &config).expect("train without competing events");
+        columns[3].1.fill("0".to_string());
+        let alone = train_on(&columns, true, 0, &[]).expect("a table without competing events");
+        let model = train_model(&alone, &config).expect("train without competing events");
         assert!(model.competing.is_none());
-        let net = model.predict_survival(
-            data.age_entry.view(), data.age_exit.view(), data.pgs.view(), data.sex.view(),
-            data.pcs.view(),
-        ).expect("predict net risk");
+        let net = model.predict_survival(&rows).expect("predict net risk");
         for (expected, actual) in before.conditional_risk.iter().zip(net.conditional_risk.iter()) {
             assert!((expected - actual).abs() < 1e-6, "{expected} vs {actual}");
         }

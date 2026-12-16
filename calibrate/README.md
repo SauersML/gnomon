@@ -25,11 +25,16 @@ saved model is gam's own location-scale assembly
 ## Statistical model
 
 The crate dispatches three model families from `estimate.rs`. They share one
-context skeleton over sex and the principal components:
+context skeleton over sex, the principal components and the covariates the user names:
 
 ```
-c(x) = β₀ + γ_sex·sex + f(PC₁, …, PC_k)
+c(x) = β₀ + γ_sex·sex + f(PC₁, …, PC_k) + g₁(covariate₁) + …
 ```
+
+`--covariates age,site` (`ModelConfig::covariates`) adds columns of the training
+table. The column decides the term: gam's default smooth `s(x)` for numbers, a
+linear effect for a 0/1 column, one effect per label for text. The same terms enter
+the slope of a marginal-slope model, so the score's effect may depend on them too.
 
 `f` is one joint Duchon smooth over the leading `k` principal components
 (`s(PC1, …, PCk, type=duchon, centers=m)`), never a smooth per component, and
@@ -61,7 +66,7 @@ P(Y=1 | x, z) = Φ(η(x, z)),   η(x, z) = α(x) + b(x)·z + b(x)·δ_h(z) + δ_
 ```
 
 where `q(x)` is the marginal index over the context formula, `b(x)` the slope
-over `1 + f(PC₁, …, PC_k)` (its own joint smooth), `δ_h` the score-warp and `δ_w` the link-deviation
+over `1 + f(PC₁, …, PC_k)` and the covariates (its own smooths), `δ_h` the score-warp and `δ_w` the link-deviation
 cubic blocks (`linkwiggle()` on the slope and marginal formulas), and `α(x)` is
 defined by the anchoring equation on the declared law `{(u_k, w_k)}` of the
 score:
@@ -107,8 +112,8 @@ records that scale and the link wiggle, so prediction reproduces both.
 
 ### Survival path — Survival marginal-slope
 
-The outcome is `Surv(age_entry, age_exit, event_target) ~ sex + f(PC₁, …, PC_k)`,
-the slope formula is `1 + f(PC₁, …, PC_k)`, and the score is the latent coordinate,
+The outcome is `Surv(age_entry, age_exit, event_target)` on the context above,
+the slope formula is that of the binary path, and the score is the latent coordinate,
 declared exactly as on the binary path. The base link is probit.
 
 gam's I-spline time basis carries the baseline at gam's default degree and knot
@@ -123,9 +128,6 @@ offsets. Under the empirical law gam anchors the index on a rigid baseline:
 there are no score-warp or link-deviation blocks, and a baseline time wiggle is
 refused before fitting. `--survival-time-wiggle*` therefore requires
 `--latent-law standard-normal`.
-
-Survival calibration accepts score, sex, and the configured PCs. Extra
-covariates are rejected because the prediction API has no corresponding inputs.
 
 #### Net and absolute risk
 
@@ -220,18 +222,14 @@ background on confidence intervals for penalized splines.
 ## What lives where
 
 Adapter/domain files in `gnomon/calibrate`:
-- [`data.rs`](data.rs) and [`survival_data.rs`](survival_data.rs): file/schema
-  policy, ingestion, domain validation, and training bundles.
+- [`table.rs`](table.rs): reads and checks the training and prediction tables.
 - [`construction.rs`](construction.rs): column names and the formula text for
   the context and slope formulas.
-- [`estimate.rs`](estimate.rs): `train_model` / `train_survival_model`. Builds
-  the named training table and gam's `FitConfig`, picks the family (Gaussian
-  location-scale / Bernoulli marginal-slope / survival marginal-slope) and the
-  declared latent law, fits through `fit_formula_to_payload`, and records the
-  predictor-only schema.
-- [`survival.rs`](survival.rs): survival data types and input validation.
-- [`model.rs`](model.rs): `ModelConfig`, `LatentLaw`, `TrainedModel`, prediction,
-  and serde composition for gnomon artifacts.
+- [`estimate.rs`](estimate.rs): `train_model` fits the model a table's outcomes
+  ask for (Gaussian location-scale, Bernoulli marginal-slope or survival
+  marginal-slope) and records the predictor-only schema.
+- [`model.rs`](model.rs): `ModelConfig`, `LatentLaw`, `TrainedModel` and prediction.
+- [`output.rs`](output.rs): the prediction tables.
 
 Engine-owned modules live in the separate `gam` workspace (`gam-models`:
 `bms`, `survival::marginal_slope`, `gamlss`, `fit_orchestration`, `inference`;
@@ -239,14 +237,11 @@ Engine-owned modules live in the separate `gam` workspace (`gam-models`:
 
 ## Training flow at a glance
 
-1. **Load and validate data** – `data::load_training_data` reads the TSV with
-   Polars, verifies column types (including the binary `sex` column), enforces
-   the minimum-row requirement, and returns `TrainingData` (phenotype, score,
-   sex, PCs, weights — defaulting to ones if the column is absent).
-2. **Build the table and formulas** – `estimate.rs` lays out the predictor
-   columns as `score | sex | PC1..PCk`, followed by the outcome, time and weight
-   columns the formulas name, and `construction.rs` writes the context and
-   slope formulas.
+1. **Read the table** – `table::load_training_table` reads the columns with gam's
+   loader, orders them as `score | sex | PC1..PCk | covariates | outcomes |
+   weights` and refuses what would be misread.
+2. **Write the formulas** – `construction.rs` writes the context and slope
+   formulas over those columns.
 3. **Fit** – `fit_formula_to_payload` resolves the formula and `FitConfig`
    (family, slope formula, `z_column = score`, the declared `latent_measure`,
    the outer-loop bounds) and fits the family. The engine alternates PIRLS
@@ -259,8 +254,8 @@ Engine-owned modules live in the separate `gam` workspace (`gam-models`:
 
 ## Prediction path
 
-Prediction builds the predictor matrix in the saved header order and asks gam's
-predictor for the saved model:
+`table::load_prediction_table` reads the model's own predictors, in their saved
+order and with their saved labels, and gam's predictor evaluates the saved model:
 
 - **Identity** — evaluates `μ(x)` and `log σ(x)` from the mean and noise
   term collections, applies the stored link wiggle, and reports the mean.
@@ -271,49 +266,24 @@ predictor for the saved model:
   each row's entry to its exit on one coefficient vector, and reports the net and
   absolute risks above.
 
-## Expected data format
+## Tables
 
-Training and inference both operate on tab-separated value (TSV) files with a
-header row and strictly named columns. The loader surfaces actionable errors if
-any of the schema requirements below are violated.
+TSV, CSV or Parquet, by extension, with columns by exact name in any order. A missing,
+non-finite or non-numeric cell in a column that is read is refused by name.
 
-### Training inputs
+| Column | Training | Prediction |
+|---|---|---|
+| `score` | the polygenic score | the same |
+| `sex` | 0 or 1; any other coding (PLINK's 1/2) is refused | the same |
+| `PC1`…`PCk` | the `--num-pcs` leading components | the same |
+| covariates | those `--covariates` names | the same, with labels seen in training |
+| `phenotype` | 0/1, or a continuous trait of three or more values | not read |
+| `age_entry`, `age_exit` | survival: the ages a person was followed between | survival: the window of the risk |
+| `event_target`, `event_competing` | survival: 0/1, at most one of them 1 | not read |
+| `weights` | optional, not negative | not read |
+| `sample_id` | not read | required, copied as written |
 
-`data::load_training_data` expects the following columns:
-
-- `phenotype` – numeric response (0/1 for probit fits, real-valued for
-  Gaussian fits). Missing values are not permitted.
-- `score` – the polygenic score: the latent coordinate of a marginal-slope fit
-  and a smooth covariate of a Gaussian fit.
-- `sex` – binary indicator encoded as 0/1. Any other value (a 1/2 PLINK
-  coding, or 0 for unknown beside 1/2) is rejected when the table is loaded,
-  for training and for prediction alike.
-- `PC1`, `PC2`, …, `PCk` – one column per requested principal component. The
-  number of PCs must match the `num_pcs` configuration supplied to the CLI or
-  library entry point. Columns are required even if they are all zeros.
-- `weights` (optional) – positive prior weights. When omitted, the loader
-  supplies a length-`n` vector of ones so unweighted fits do not require a
-  synthetic column.
-- `sample_id` (optional) – string identifiers. Training ignores the column; the
-  model stores no per-row identifiers. Prediction copies it to the output table,
-  and rows without one are labelled with deterministic `1`, `2`, … labels.
-
-All required columns must be finite, and at least 20 rows are recommended for a
-stable fit. The loader prints the resolved schema so callers can confirm the
-exact set of covariates that entered the design.
-
-### Inference inputs
-
-`data::load_prediction_data` enforces the same structure for prediction-time
-files, minus the response column:
-
-- `score`, `sex`, and the `PC*` columns must be present and numeric.
-- Optional `sample_id` values are used to label rows in the prediction outputs
-  (filling with `1`, `2`, … when absent).
-
-Weights and phenotypes are ignored during inference. Prediction data is
-validated with the same finite-value checks as training data, ensuring that
-the deployed spline bases receive well-formed covariates.
+Training needs at least 20 rows. It names the columns it did not use.
 
 ## Repo split note
 
