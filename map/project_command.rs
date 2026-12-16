@@ -16,7 +16,7 @@ use super::projection_model::{ProjectionModel, triangle};
 use super::vcf::{VcfLikeDataset, digits_per_copy, write_copies};
 use crate::adapt_plink2::GenomeBuild;
 use crate::calls::{CallSource, SiteBatch, failed_rows};
-use crate::filters::FailedFilters;
+use crate::filters::{FailedFilters, no_filter};
 use crate::memory::memory_bytes;
 use crate::output::{ensure_output_writable, write_atomically};
 use crate::pipeline_error::PipelineError;
@@ -94,6 +94,9 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
     let dataset = GenotypeDataset::open_to_project(&request.genotype_path, request.genome_build)?;
     if dataset.n_samples() == 0 {
         return Err(refused("the genotypes hold no samples"));
+    }
+    if request.set_failed_calls_missing && matches!(dataset, GenotypeDataset::Plink(_)) {
+        return Err(refused(no_filter(&request.genotype_path)));
     }
     // Refuse before projecting when the results could not be saved, typically at a
     // default location beside read-only inputs.
@@ -1321,7 +1324,8 @@ mod tests {
         // A .pgen may be a .bed, whose first allele is then the ALT.
         let turned: Vec<f64> = calls.iter().map(|call| 2.0 - call).collect();
         let pgen = fixture.dir.path().join("failed.pgen");
-        fs::copy(fixture.bed("turned.bed", &turned, &fixture.keys), &pgen).unwrap();
+        let bed = fixture.bed("turned.bed", &turned, &fixture.keys);
+        fs::copy(&bed, &pgen).unwrap();
         let mut pvar = String::from("#CHROM\tPOS\tID\tREF\tALT\tFILTER\n");
         for (at, key) in fixture.keys.iter().enumerate() {
             let (reference, alternate) = key.alleles.as_ref().unwrap();
@@ -1345,6 +1349,12 @@ mod tests {
                 assert_eq!(projected.quality, expected.quality);
             }
         }
+        let request = ProjectRequest {
+            set_failed_calls_missing: true,
+            ..fixture.request(&bed)
+        };
+        let refusal = run_project(&request).err().expect("a refusal").to_string();
+        assert!(refusal.contains("has no FILTER"), "{refusal}");
     }
 
     /// Someone may have no variant with two copies of one of its alleles. A file that has

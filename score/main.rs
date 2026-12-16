@@ -95,10 +95,7 @@ pub fn refuse_without_filter(genotypes: &Path, format: InputFormat) -> Result<()
         InputFormat::Plink => resolve_filesets(genotypes).map_or(true, |tables| gnomon::files::is_pgen_path(&tables[0])),
         InputFormat::Dtc => false,
     };
-    if has_filter {
-        return Ok(());
-    }
-    Err(format!("--set-failed-calls-missing needs a VCF, BCF or .pgen: '{}' has no FILTER.", genotypes.display()))
+    if has_filter { Ok(()) } else { Err(gnomon::filters::no_filter(genotypes)) }
 }
 
 #[derive(Args, Debug)]

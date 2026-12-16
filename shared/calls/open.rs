@@ -2,6 +2,7 @@
 
 use super::{BedCalls, CallSource, PgenCalls, VariantCalls};
 use crate::files::{has_variant_extension, list_variant_paths};
+use crate::filters::no_filter;
 use crate::pipeline_error::PipelineError;
 use std::path::{Path, PathBuf};
 
@@ -19,9 +20,10 @@ enum Named {
 /// Opens the hard calls of the genotypes at `path`, local or remote: a PLINK 1 or PLINK 2 fileset
 /// by any of its files or by its prefix, or a VCF or BCF file. A directory is one cohort, split
 /// over its VCF and BCF files or, when it holds none, over its PLINK 1 filesets. The calls of records that
-/// failed a filter are missing when `failed_missing`.
+/// failed a filter are missing when `failed_missing`, which PLINK 1 filesets cannot say.
 pub fn open_hard_calls(path: &Path, failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
     Ok(match named(path)? {
+        Named::Bed(_) if failed_missing => return Err(PipelineError::Compute(no_filter(path))),
         Named::Bed(prefixes) => Box::new(BedCalls::open(&prefixes)?),
         Named::Pgen(prefix) => Box::new(PgenCalls::open(&[prefix])?.hard_calls().failed_calls_missing(failed_missing)),
         Named::Variants(path) => Box::new(VariantCalls::open(&path)?.hard_calls().failed_calls_missing(failed_missing)),
@@ -82,6 +84,8 @@ mod tests {
         let beds = |names: &[&str]| Named::Bed(names.iter().map(|name| at(name)).collect());
 
         assert_eq!(of(at("a.chr2.bim")), beds(&["a.chr2"]));
+        let refusal = open_hard_calls(&at("a.chr2.bim"), true).err().expect("a refusal").to_string();
+        assert!(refusal.starts_with("--set-failed-calls-missing needs") && refusal.contains("a.chr2.bim"), "{refusal}");
         assert_eq!(of(at("a.chr2")), beds(&["a.chr2"]));
         assert_eq!(of(at("both")), beds(&["both"]));
         assert_eq!(of(at("b.v1")), Named::Pgen(at("b.v1")));

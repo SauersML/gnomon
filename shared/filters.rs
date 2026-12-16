@@ -1,11 +1,17 @@
 //! The FILTER of VCF, BCF and `.pvar` records: whether a record failed one, and what a run says about those.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// The filters that the text of a FILTER column says its record failed; empty for a record that
 /// passed or was not filtered.
 pub(crate) fn failed(filter: &str) -> &str {
     if matches!(filter, "." | "PASS") { "" } else { filter }
+}
+
+/// Why `--set-failed-calls-missing` is refused for `genotypes` without a FILTER.
+pub(crate) fn no_filter(genotypes: &Path) -> String {
+    format!("--set-failed-calls-missing needs a VCF, BCF or .pgen: '{}' has no FILTER.", genotypes.display())
 }
 
 /// The sites a run read whose record failed a filter, and how many of them failed each. The
