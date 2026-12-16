@@ -137,7 +137,9 @@ probability that a site is reported on the other strand. From 0.01, a call that 
 once complemented is complemented; above 0, an A/T or C/G homozygote is kept, complemented
 or left missing by the panel's allele frequency. `##pgsAbsentGenotypes=HomRef` says the
 input is a complete call set, so the panel sites it does not mention are homozygous
-reference.
+reference. Such a file, and a gVCF, cannot be moved to GRCh38 and placed on a panel in one
+run: the two builds have different bases at some of the sites it leaves out. The run stops
+and asks for `--build GRCh37`, with a panel and score files on GRCh37.
 
 #### Per-block partial scores
 
