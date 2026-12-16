@@ -6,7 +6,15 @@ pub mod download;
 pub mod genotype_convert;
 pub mod io;
 #[cfg(test)]
+mod columns;
+#[cfg(test)]
+mod doses;
+#[cfg(test)]
+mod engine;
+#[cfg(test)]
 mod join;
+#[cfg(test)]
+mod kernel;
 pub(crate) mod exact;
 pub(crate) mod kernel_exact;
 pub mod native_vcf;
