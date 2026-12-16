@@ -94,9 +94,9 @@ or N. A weight that is not a finite number stops the run.
 
 So does a PGS Catalog file with rows that weigh several variants together (`is_interaction`,
 `is_haplotype`, `is_diplotype`) or count only under a condition (a text in
-`inclusion_criteria`), since a score without them is another score. `--leave-out-joint-rows`
-scores the others, and the `.sscore` header then has a line for each such score,
-`#LEFT_OUT SCORE ROWS SHARE_OF_ABSOLUTE_WEIGHT`.
+`inclusion_criteria`), since a score without them is another score. The message names every
+such file. `--leave-out-joint-rows` scores the others, and the `.sscore` header then has a
+line for each such score, `#LEFT_OUT SCORE ROWS SHARE_OF_ABSOLUTE_WEIGHT`.
 
 Of `d` copies of the effect allele, a dominant row (`is_dominant`) counts `min(d, 1)` and a
 recessive one (`is_recessive`) `max(d - 1, 0)`, dosages too, as `plink2 --score` does with

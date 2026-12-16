@@ -67,7 +67,7 @@ impl Scored {
         if !self.joint_rows.is_empty() {
             writeln!(writer, "#LEFT_OUT\tSCORE\tROWS\tSHARE_OF_ABSOLUTE_WEIGHT")?;
         }
-        for JointRows { score, rows, share } in &self.joint_rows {
+        for JointRows { score, rows, share, .. } in &self.joint_rows {
             writeln!(writer, "#LEFT_OUT\t{score}\t{rows}\t{share:.6}")?;
         }
         let of_column = if components { ["SUM", "MISSING_CT"] } else { ["AVG", "MISSING_PCT"] };
@@ -186,7 +186,7 @@ mod tests {
             "#IID\tS_AVG\tS_MISSING_PCT\tT_AVG\tT_MISSING_PCT\n\
              P1\t2.25\t0.0\t0.0\t100.0\nP2\t1.0\t50.0\t0.0\t100.0\n"
         );
-        scored.joint_rows.push(JointRows { score: "S".to_string(), rows: 2, share: 0.125 });
+        scored.joint_rows.push(JointRows { score: "S".to_string(), rows: 2, kinds: String::new(), share: 0.125 });
         let regions = HashMap::from([("S".to_string(), GenomicRegion { chromosome: 23, start: 1, end: 9 })]);
         assert_eq!(
             text(&scored, Some(&regions), true),
