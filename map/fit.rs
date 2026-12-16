@@ -362,7 +362,7 @@ impl LdWindows {
                     "LD weighting window must be at least one variant",
                 ));
             }
-            LdWindow::Sites(sites) => LdWindow::Sites((sites.min(keys.len()).max(1) - 1) | 1),
+            LdWindow::Sites(sites) => LdWindow::Sites((sites - 1) | 1),
             LdWindow::BasePairs(span) => LdWindow::BasePairs(span),
         };
 
@@ -5315,6 +5315,12 @@ mod tests {
             );
             assert_eq!(windows[centre][half], centre);
         }
+    }
+
+    #[test]
+    fn a_site_window_wider_than_the_file_holds_every_marker() {
+        let config = ld_windows(&single_chromosome_keys(4), LdWindow::Sites(51));
+        assert_eq!(config.ranges[..], [0..4, 0..4, 0..4, 0..4]);
     }
 
     #[test]
