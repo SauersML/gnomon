@@ -153,7 +153,9 @@ predicted beside them.
 competing event: no training row had one, gam refused that fit (training warns and
 keeps the target event's model), or the bundle is version 3. The competing fit costs
 about as much as the target one; code `event_competing` as 0 to train for net risk
-only.
+only. It is also `NA` in a single row where a cumulative hazard falls over the age
+window or the integral does not settle; prediction warns with the count and the first
+such row.
 
 ## Penalties and smoothing selection
 
