@@ -1491,6 +1491,24 @@ pub(crate) const BGZF_EOF_BLOCK: [u8; 28] = [
     0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
+/// Bytes of a BGZF block ahead of its data; the last two are its length less one.
+const BGZF_HEADER_LEN: usize = 18;
+
+/// The length of the BGZF block that starts with `header`, or `None` where none starts.
+fn bgzf_block_len(header: &[u8; BGZF_HEADER_LEN]) -> Option<u64> {
+    let len = u64::from(u16::from_le_bytes([header[16], header[17]])) + 1;
+    let starts = header[..4] == BGZF_EOF_BLOCK[..4] && header[10..16] == BGZF_EOF_BLOCK[10..16];
+    // The checksum and the length of the data follow it.
+    (starts && len >= BGZF_HEADER_LEN as u64 + 8).then_some(len)
+}
+
+/// The error of a BGZF file without its end. Not `UnexpectedEof`, which noodles takes for the end
+/// of the file where it reads a block's header.
+fn cut_bgzf(name: impl std::fmt::Display) -> io::Error {
+    let message = format!("'{name}' is truncated: the empty block that ends every BGZF file is missing");
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
 /// Refuses a BGZF file that was cut off between two blocks, or inside the header of one, which a
 /// decoder may take for the end. What is left of it inflates without an error, so the records past
 /// the cut would only seem absent. A cut further inside a block, and a file that goes on as plain
@@ -1505,15 +1523,15 @@ pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
     if tail == BGZF_EOF_BLOCK {
         return Ok(());
     }
-    let mut header = [0u8; 18];
+    let mut header = [0u8; BGZF_HEADER_LEN];
     let mut offset = 0;
     while len - offset >= header.len() as u64 {
         file.seek(SeekFrom::Start(offset))?;
         file.read_exact(&mut header)?;
-        if header[..4] != BGZF_EOF_BLOCK[..4] || header[10..16] != BGZF_EOF_BLOCK[10..16] {
+        let Some(block) = bgzf_block_len(&header) else {
             return Ok(());
-        }
-        offset += u64::from(u16::from_le_bytes([header[16], header[17]])) + 1;
+        };
+        offset += block;
         if offset > len {
             return Ok(());
         }
@@ -1521,10 +1539,63 @@ pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
     if offset == 0 {
         return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::UnexpectedEof,
-        format!("'{}' is truncated: the empty block that ends every BGZF file is missing", path.display()),
-    ))
+    Err(cut_bgzf(path.display()))
+}
+
+/// A remote BGZF file, whose end is seen only once it is read: gives an error there where
+/// [`refuse_cut_bgzf`] refuses a local one.
+struct WholeBgzf {
+    reader: Box<dyn Read + Send>,
+    name: String,
+    /// Whether all that was read is BGZF.
+    bgzf: bool,
+    /// The length of the last block that began, and how much of it is still to come.
+    block: u64,
+    rest: u64,
+    /// The first `held` bytes of the next block's header.
+    header: [u8; BGZF_HEADER_LEN],
+    held: usize,
+}
+
+impl WholeBgzf {
+    fn new(reader: Box<dyn Read + Send>, name: String) -> Self {
+        Self { reader, name, bgzf: true, block: 0, rest: 0, header: [0; BGZF_HEADER_LEN], held: 0 }
+    }
+
+    fn follow(&mut self, mut bytes: &[u8]) {
+        while self.bgzf && !bytes.is_empty() {
+            let passed = self.rest.min(bytes.len() as u64);
+            self.rest -= passed;
+            bytes = &bytes[passed as usize..];
+            let (taken, later) = bytes.split_at(bytes.len().min(BGZF_HEADER_LEN - self.held));
+            self.header[self.held..][..taken.len()].copy_from_slice(taken);
+            self.held += taken.len();
+            bytes = later;
+            if self.held == BGZF_HEADER_LEN {
+                self.held = 0;
+                self.block = bgzf_block_len(&self.header).unwrap_or(0);
+                self.bgzf = self.block > 0;
+                self.rest = self.block.saturating_sub(BGZF_HEADER_LEN as u64);
+            }
+        }
+    }
+
+    /// Whether the file ends here without its last block. No block that holds data is as short.
+    fn is_cut(&self) -> bool {
+        let whole = self.held == 0 && self.block == BGZF_EOF_BLOCK.len() as u64;
+        self.bgzf && self.block > 0 && self.rest == 0 && !whole
+    }
+}
+
+impl Read for WholeBgzf {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.reader.read(buf)?;
+        if read == 0 && !buf.is_empty() && self.is_cut() {
+            return Err(cut_bgzf(&self.name));
+        }
+        self.follow(&buf[..read]);
+        Ok(read)
+    }
 }
 
 fn open_local_variant_reader(path: &Path) -> Result<PreparedVariantReader, PipelineError> {
@@ -3131,6 +3202,10 @@ fn prepare_sequential_variant_reader(
     let (reader, compression) = detect_compression_from_prefix(reader)
         .map_err(|e| PipelineError::Io(format!("Error reading {path_display}: {e}")))?;
     let format = infer_variant_format_from_path(&path_display);
+    let reader: Box<dyn Read + Send> = match compression {
+        VariantCompression::Bgzf => Box::new(WholeBgzf::new(reader, path_display)),
+        VariantCompression::Plain => reader,
+    };
     Ok(PreparedVariantReader {
         reader,
         len,
@@ -3455,6 +3530,7 @@ mod tests {
         assert!(planned.byte_source().read_at(offset, &mut row).is_err());
     }
     use super::*;
+    use noodles_bgzf::io::Writer as BgzfWriter;
     use std::io::{BufRead, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
@@ -3890,6 +3966,51 @@ mod tests {
                 .expect("length"),
             8_589_934_592
         );
+    }
+
+    /// The parts of a remote folder are read one after the other. One that was cut off is an error by
+    /// its name where it ends, whichever it is and however little is read at once.
+    #[test]
+    fn a_remote_part_cut_between_two_blocks_is_an_error() {
+        let mut whole = Vec::new();
+        let mut writer = BgzfWriter::new(&mut whole);
+        for text in ["##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n", "1\t100\t.\tA\tG\t.\t.\t.\n"] {
+            writer.write_all(text.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
+        drop(writer);
+        let last = whole.len() - BGZF_EOF_BLOCK.len();
+        let read = |parts: [&[u8]; 2], step: usize| {
+            let prepared = (1..).zip(parts).map(|(number, part)| {
+                let name = format!("gs://bucket/chr{number}.vcf.gz");
+                prepare_sequential_variant_reader(name, Box::new(io::Cursor::new(part.to_vec())), part.len() as u64).unwrap()
+            });
+            let mut source = VariantSource::from_readers(prepared.collect()).unwrap();
+            let mut buffer = vec![0; step];
+            loop {
+                match source.read(&mut buffer) {
+                    Ok(0) => return None,
+                    Ok(_) => {}
+                    Err(error) => return Some(error.to_string()),
+                }
+            }
+        };
+        let mut gzip = flate2::write::GzEncoder::new(whole[..last].to_vec(), flate2::Compression::default());
+        gzip.write_all(b"1\t200\t.\tA\tG\t.\t.\t.\n").unwrap();
+        let goes_on_as_gzip = gzip.finish().unwrap();
+        for step in [1, 7, 4096] {
+            assert_eq!(read([&whole, &whole], step), None);
+            // What a decoder refuses, or reads to its end, is left to it.
+            for first in [&whole[..last - 1], &whole[..last + 18], &goes_on_as_gzip] {
+                assert_eq!(read([first, &whole], step), None);
+            }
+            for cut in [last, last + 1, last + 17] {
+                for (parts, name) in [([&whole[..cut], &whole[..]], "chr1"), ([&whole[..], &whole[..cut]], "chr2")] {
+                    let error = read(parts, step).expect("a cut part");
+                    assert!(error.contains(&format!("gs://bucket/{name}.vcf.gz' is truncated")), "{cut}, {step}: {error}");
+                }
+            }
+        }
     }
 
     fn should_skip_remote_test(err: &PipelineError) -> bool {

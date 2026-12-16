@@ -7466,8 +7466,8 @@ mod tests {
         }
     }
 
-    /// Serves `object` to HTTP range requests, one thread per connection, and
-    /// records every requested inclusive byte range.
+    /// Serves `object` over HTTP, one thread per connection, and records every
+    /// requested inclusive byte range, the whole object's too.
     fn serve_object_ranges(object: Vec<u8>) -> (String, Arc<std::sync::Mutex<Vec<(u64, u64)>>>) {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7517,7 +7517,11 @@ mod tests {
                                 response.extend_from_slice(&object[start as usize..=end as usize]);
                                 response
                             }
-                            None => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                            None => {
+                                log.lock().unwrap().push((0, len as u64 - 1));
+                                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                                [head.as_bytes(), &object[..]].concat()
+                            }
                         };
                         if writer.write_all(&response).is_err() {
                             return;
@@ -8048,6 +8052,36 @@ mod tests {
                 assert!(dataset.contains(&expected), "{cut}: {dataset}");
             }
             std::fs::write(path, whole).unwrap();
+        }
+    }
+
+    /// Of a remote file only the reading tells that it was cut: the block that meets its end is an
+    /// error, not a shorter one.
+    #[test]
+    fn a_remote_file_cut_between_two_blocks_is_an_error() {
+        use crate::map::fit::VariantBlockSource;
+        use crate::map::io::VcfLikeDataset;
+
+        let header = "##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+        let mut whole = Vec::new();
+        let mut writer = noodles_bgzf::io::Writer::new(&mut whole);
+        for text in [header, "1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n", "1\t200\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\n"] {
+            writer.write_all(text.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
+        drop(writer);
+        let read = |object: &[u8]| {
+            let (url, _requests) = serve_object_ranges(object.to_vec());
+            let dataset = VcfLikeDataset::open(url.replace("remote.bed", "cohort.vcf.gz")).unwrap();
+            let mut source = dataset.block_source().unwrap();
+            source.next_block_into(3, &mut [0.0; 3])
+        };
+        assert_eq!(read(&whole).unwrap(), 2);
+        let last = whole.len() - crate::files::BGZF_EOF_BLOCK.len();
+        for cut in [last, last + 1, last + 17] {
+            let error = read(&whole[..cut]).unwrap_err().to_string();
+            assert!(error.contains("cohort.vcf.gz' is truncated"), "{cut}: {error}");
         }
     }
 
