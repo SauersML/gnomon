@@ -370,29 +370,30 @@ def known(root):
 
 
 def haploid(root):
-    """Two men and two women on an autosome, both parts of X, Y and MT. As in plink2, a man's one call on X is two
-    copies, and a call on Y or MT is one, however the file writes it. A DS without a GT does not say whether it
-    goes up to one or two there, so it is no dose."""
-    people = ["man_alt", "man_ref", "woman_alt", "woman_het"]
-    table = [("AUTO", "1", 5000000, "01 00 11 01", "1000 200 1900 800"), ("PAR", "X", 1000000, "01 11 01 00", "1100 1800 900 100"),
-             ("X", "X", 5000000, "1 0 11 01", "900 200 1900 800"), ("Y", "Y", 5000000, "1 0 . .", "900 200 . ."),
-             ("MT", "MT", 5000, "1 0 1 0", "900 200 700 100")]
+    """Three men and two women on an autosome, both parts of X, Y and MT. As in plink2, a man's one call on X is two
+    copies, and a call on Y or MT is one, however the file writes it, so a heterozygous one there is half a copy.
+    A DS without a GT does not say whether it goes up to one or two there, so it is no dose."""
+    people, sexes = ["man_alt", "man_ref", "man_het", "woman_alt", "woman_het"], [1, 1, 1, 2, 2]
+    table = [("AUTO", "1", 5000000, "01 00 01 11 01", "1000 200 900 1900 800"),
+             ("PAR", "X", 1000000, "01 11 01 01 00", "1100 1800 900 900 100"),
+             ("X", "X", 5000000, "1 0 01 11 01", "900 200 900 1900 800"), ("Y", "Y", 5000000, "1 0 01 . .", "900 200 900 . ."),
+             ("MT", "MT", 5000, "1 0 01 1 0", "900 200 900 700 100")]
     sites = [Site(c, pos, ["A", "G"], [None if x == "." else tuple(map(int, x)) for x in calls.split()]) for _, c, pos, calls, _ in table]
     names, chroms, rows = [t[0] for t in table], ["1", "X", "Y", "MT"], [(s.id, "G", "A") for s in sites]
     dosages = {(s.id, i): None if x == "." else int(x) for s, t in zip(sites, table) for i, x in enumerate(t[4].split())}
-    copies = {(s.id, i): 2 if s.chrom == "X" and len(call) == 1 else 1 for s in sites for i, call in enumerate(s.calls) if call}
-    write_bed(root + "/haploid", sites, people, [1, 1, 2, 2])
+    copies = lambda dose, at: dose * (1 if at[0][0] in "YM" else 2) // len(called[at])
+    write_bed(root + "/haploid", sites, people, sexes)
     write(root + "/haploid.vcf", vcf_text(sites, chroms, people))
     text = vcf_text(sites, chroms, people, dosages)
     write(root + "/haploid_ds.vcf", text)
     write(root + "/haploid_ds_only.vcf", "".join(l if l[0] == "#" else "\t".join(
         l.split("\t")[:8] + [cell.strip().split(":")[1] for cell in l.split("\t")[8:]]) + "\n"
         for l in text.splitlines(True)))
-    write(root + "/haploid_sex.txt", "#IID\tSEX\n" + "".join("%s\t%d\n" % x for x in zip(people, [1, 1, 2, 2])))
+    write(root + "/haploid_sex.txt", "#IID\tSEX\n" + "".join("%s\t%d\n" % x for x in zip(people, sexes)))
     weights = [["01"[i == k] for k in range(len(table))] for i in range(len(table))]
     native_scores(root + "/haploid.tsv", rows, names, weights)
-    called = {(s.id, i): s.calls[i] for s in sites for i in range(4) if s.calls[i]}
-    for name, dose in [("haploid", lambda at: 1000 * sum(called[at]) * copies[at]), ("haploid_ds", lambda at: dosages[at] * copies[at]),
+    called = {(s.id, i): s.calls[i] for s in sites for i in range(len(people)) if s.calls[i]}
+    for name, dose in [("haploid", lambda at: copies(1000 * sum(called[at]), at)), ("haploid_ds", lambda at: copies(dosages[at], at)),
                        ("haploid_ds_only", lambda at: dosages[at] if at[0] in (sites[0].id, sites[1].id) else None)]:
         exact_scores("%s/%s.expected" % (root, name), rows, names, weights, people,
                      lambda site, _, i: dose((site, i)) if (site, i) in called else None)
