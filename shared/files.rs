@@ -442,6 +442,10 @@ impl std::fmt::Debug for BedSource {
     }
 }
 
+/// Why a `.pgen` without a genome build is refused.
+pub const PGEN_NEEDS_BUILD: &str =
+    "PLINK 2 PGEN input requires an explicit genome build (--build 37 or --build 38)";
+
 /// Creates a `BedSource` for the provided `.bed` path. Local paths are
 /// memory-mapped, while remote locations stream data directly from their
 /// backing storage.
@@ -450,12 +454,8 @@ pub fn open_bed_source(
     genome_build: Option<GenomeBuild>,
 ) -> Result<BedSource, PipelineError> {
     if is_pgen_path(path) {
-        let genome_build = genome_build.ok_or_else(|| {
-            PipelineError::Io(
-                "PLINK 2 PGEN input requires an explicit genome build (--build 37 or --build 38)"
-                    .to_string(),
-            )
-        })?;
+        let genome_build =
+            genome_build.ok_or_else(|| PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))?;
         return open_pgen_as_bed_source(path, genome_build, REMOTE_SPARSE_BLOCK_SIZE);
     }
     if is_gcs_path(path) {
@@ -631,12 +631,8 @@ pub fn open_bed_source_for_scoring(
         let reader = planned_reader(fetch, source.len(), required_rows, bytes_per_variant)?;
         return Ok(source.with_reader(reader));
     }
-    let genome_build = genome_build.ok_or_else(|| {
-        PipelineError::Io(
-            "PLINK 2 PGEN input requires an explicit genome build (--build 37 or --build 38)"
-                .to_string(),
-        )
-    })?;
+    let genome_build =
+        genome_build.ok_or_else(|| PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))?;
     let matched_variants = required_rows.len();
     let block_size = remote_pgen_block_size(matched_variants, total_variants);
     eprintln!(

@@ -319,6 +319,7 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
             Some(&out_suffix),
         ))?;
     }
+    let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
     // Under --out the conversion cache joins the score-file caches under PREFIX's
     // directory, so nothing is written beside the genotypes.
     let effective_input_path = genotype_convert::ensure_plink_format_in(
@@ -332,9 +333,12 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         },
         args.out.as_deref().and(cache_dir.as_deref()),
     )?;
-    let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
 
     let filesets = resolve_filesets(&effective_input_path)?;
+    // Said before a score is downloaded.
+    if genome_build.is_none() && filesets.iter().any(|table| gnomon::files::is_pgen_path(table)) {
+        return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
+    }
     // A converted input's default results and downloads keep their place in its cache
     // directory, outside the generation directories that later conversions replace.
     let naming_prefix = genotype_convert::default_output_prefix(&args.input_path)

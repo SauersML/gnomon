@@ -170,7 +170,8 @@ def stream_download(url: str, destination: Path) -> None:
         debug(f"Using cached {destination.name}")
         return
 
-    for wait in (5, 20, None):
+    # The server can refuse connections for a minute or two.
+    for wait in (5, 15, 30, 60, None):
         debug(f"Downloading {url}")
         try:
             with urlopen(url, timeout=30) as response, atomic_output(destination) as handle:

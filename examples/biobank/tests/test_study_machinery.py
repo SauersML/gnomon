@@ -111,6 +111,16 @@ def pool(jobs, threads, on_finish=lambda job, outcome: None):
     return run_jobs(jobs, threads, on_finish, lambda budget: WORKER)
 
 
+def test_a_jobs_log_holds_the_engines_records(tmp_path):
+    # gamfit gives its logger a NullHandler on import, so without a handler of the worker's nothing is written.
+    code = ("import logging; engine = logging.getLogger('gamfit'); engine.addHandler(logging.NullHandler()); "
+            "engine.debug('outer cycle %s'); raise ValueError('planted')")
+    pool([python_job(tmp_path, key, code % key) for key in ("first", "second")], 1)
+    for key, other in (("first", "second"), ("second", "first")):
+        log = (tmp_path / f"{key}.log").read_text()
+        assert log.startswith(f"DEBUG gamfit: outer cycle {key}\nTraceback") and other not in log, log
+
+
 def test_pool_keeps_its_thread_budget_and_isolates_failures(tmp_path):
     # Each job records its thread budget and its [start, end] on the system-wide
     # monotonic clock, in a file nothing deletes (a listing racing an unlink
@@ -465,12 +475,19 @@ def test_an_undeclared_fit_error_fails_the_run_and_a_declared_refusal_does_not()
         raises(ValueError, study.check_declared_refusals, {**primary, "declared_refusals": [
             {"kind": "survival", "variant": variant, "phrase": "fitendedwithoutcertifiedinnermode",
              "issue": "gam#3003", "reason": "a planted primary-arm declaration"}]})
-    refused = b"gamfit._rust.GamError: dense Hessian shape mismatch 11x11 vs 10x10\n"
-    planted = b"gamfit._rust.GamError: fit_table panicked inside Rust boundary: libcublas unavailable\n"
+    trace = b"Traceback (most recent call last):\n"
+    refused = trace + b"gamfit._rust.GamError: dense Hessian shape mismatch 11x11 vs 10x10\n"
+    planted = trace + b"gamfit._rust.GamError: fit_table panicked inside Rust boundary: libcublas unavailable\n"
     assert study.declared_refusal(config, {"kind": "binary", "variant": "calpred"}, refused) == "gam#3015"
     # The same message from another variant, or another message from calpred, is not declared.
     assert study.declared_refusal(config, {"kind": "binary", "variant": "ours"}, refused) is None
     assert study.declared_refusal(config, {"kind": "binary", "variant": "calpred"}, planted) is None
+    # The engine's record of a seed it gave up is not what ended the fit, nor is it in a job killed mid-fit.
+    record = b"DEBUG gamfit: seed 2 refused\nGamError: dense Hessian shape mismatch 11x11 vs 10x10\n"
+    for log in (record + planted, record):
+        assert study.declared_refusal(config, {"kind": "binary", "variant": "calpred"}, log) is None
+    assert study.failure_category(record + planted) == "gamerror"
+    assert study.failure_category(record) == "unclassified"
     records = {"fits/a": {"status": "ok"}, "fits/b": {"status": INSUFFICIENT}, "fits/c": {
         "status": "error", "category": "gamerror", "declared_refusal": "gam#3015"}}
     assert study.unexpected_failures(records) == {}
