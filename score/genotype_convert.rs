@@ -430,16 +430,20 @@ pub fn default_output_prefix(input_path: &Path) -> Option<PathBuf> {
 /// File recording the conversion parameters a cache was produced under.
 const CACHE_PARAMS_FILE: &str = "conversion_params.txt";
 
-/// Fingerprint of what changes a conversion of the same input: the converter, the build, and the
-/// panel and reference, where one replaced under its old name is another one. Without a stated build
-/// the input's own is found and lifted to GRCh38; `GRCh38` takes the positions as they are. The
-/// version is raised whenever the converter's output changes.
+/// Fingerprint of what changes a conversion of the same input: the converter, the build, the sex,
+/// and the panel and reference, where one replaced under its old name is another one. Without a
+/// stated build the input's own is found and lifted to GRCh38; `GRCh38` takes the positions as they
+/// are. The converter leaves out a woman's Y records. The version is raised whenever the
+/// converter's output changes.
 fn cache_params_fingerprint(
     build: Option<&str>,
     panel: Option<&Path>,
     reference: Option<&Path>,
+    sex: Option<Sex>,
 ) -> String {
-    let build = build.unwrap_or("found in the input");
+    let found = "found in the input";
+    let build = build.unwrap_or(found);
+    let sex = sex.map_or(found.to_string(), |sex| format!("{sex:?}"));
     let named = |path: Option<&Path>| match path {
         Some(path) => match file_identity(path) {
             Some((len, modified)) => format!("{} {len} {modified}", path.display()),
@@ -447,7 +451,7 @@ fn cache_params_fingerprint(
         },
         None => String::new(),
     };
-    format!("v3\nbuild={build}\npanel={}\nreference={}\n", named(panel), named(reference))
+    format!("v3\nbuild={build}\nsex={sex}\npanel={}\nreference={}\n", named(panel), named(reference))
 }
 
 /// A file's size and modification time in nanoseconds, which tell it from an edited one.
@@ -874,7 +878,8 @@ pub fn ensure_plink_format_in(
             }
 
             // Check cache validity
-            let cache_fingerprint = cache_params_fingerprint(build, panel, reference);
+            let stated_sex = options.inferred_sex.or(options.skip_sex_inference.then_some(Sex::Unknown));
+            let cache_fingerprint = cache_params_fingerprint(build, panel, reference, stated_sex);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -976,7 +981,8 @@ pub fn ensure_plink_format_in(
         }
         InputFormat::Dtc => {
             // Check cache validity
-            let cache_fingerprint = cache_params_fingerprint(build, panel, reference);
+            // The converter finds the sex of a consumer file itself.
+            let cache_fingerprint = cache_params_fingerprint(build, panel, reference, None);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -1437,7 +1443,7 @@ mod tests {
         let file = dir.path().join("panel.vcf");
         fs::write(&file, b"one").expect("write");
         let fingerprints = || [(Some(&*file), None), (None, Some(&*file))]
-            .map(|(panel, reference)| cache_params_fingerprint(None, panel, reference));
+            .map(|(panel, reference)| cache_params_fingerprint(None, panel, reference, None));
         let before = fingerprints();
         assert_eq!(before, fingerprints());
         assert_ne!(before[0], before[1]);
@@ -1447,10 +1453,18 @@ mod tests {
     }
 
     #[test]
-    fn a_stated_build_is_another_conversion_than_the_one_found_in_the_input() {
-        let stated = |build| cache_params_fingerprint(build, None, None);
-        assert_ne!(stated(None), stated(Some("GRCh38")));
-        assert_ne!(stated(Some("GRCh37")), stated(Some("GRCh38")));
+    fn a_stated_build_or_sex_is_another_conversion_than_the_one_found_in_the_input() {
+        let stated = |build, sex| cache_params_fingerprint(build, None, None, sex);
+        let conversions = [
+            stated(None, None),
+            stated(Some("GRCh37"), None),
+            stated(Some("GRCh38"), None),
+            stated(None, Some(Sex::Male)),
+            stated(None, Some(Sex::Female)),
+            stated(None, Some(Sex::Unknown)),
+        ];
+        let distinct: std::collections::HashSet<&String> = conversions.iter().collect();
+        assert_eq!(distinct.len(), conversions.len());
     }
 
     #[test]
