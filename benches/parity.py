@@ -496,10 +496,14 @@ def row_ids(section, rows):
 
 def number(text):
     try:
-        value = float(text)
+        return float(text)
     except ValueError:
         return None
-    return value if math.isfinite(value) else None
+
+
+def distance(a, b):
+    """NaN is as far from everything as can be, itself included: it is larger than no limit, so it would pass each one."""
+    return abs(a - b) if math.isfinite(a) and math.isfinite(b) else float("inf")
 
 
 def is_exact(name):
@@ -546,6 +550,8 @@ def compare(kind, old, new, tolerance):
             if p is None or q is None:
                 if u != v:
                     return 1.0, "row %d (%s), %s: %s | %s" % (row, x[0], names[i] if i < len(names) else i, u, v)
+            elif distance(p, q) == float("inf"):
+                return 1.0, "row %d (%s), %s is not a number: %s | %s" % (row, x[0], names[i] if i < len(names) else i, u, v)
             elif i < len(size):
                 size[i] = max(size[i], abs(p))
                 minus[i] = max(minus[i], abs(p - q))
@@ -561,8 +567,13 @@ def compare(kind, old, new, tolerance):
     return relative[worst], None
 
 
+def only(people, lines):
+    """A table without the rows of others. The first line may be a header without a '#'."""
+    return (l for i, l in enumerate(lines) if people is None or i == 0 or l[0] == "#" or l.split("\t", 1)[0] in people)
+
+
 def self_check():
-    """The comparison must reject what it exists to catch, or a pass means nothing."""
+    """The comparisons must reject what they exist to catch, or a pass means nothing."""
     table = ["#N\tx", "#IID\tA_AVG\tA_MISSING_PCT", "p\t0.5\t1.5", "q\t-0.25\t0.0"]
     pcs = ["#IID\tPC1", "p\t1.0", "q\t-2.0"]
     good = [("scores", table, table), ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t2.0"])]
@@ -571,11 +582,31 @@ def self_check():
            ("scores", table, table[:2] + ["p\t0.5\t1.6", table[3]]), ("scores", table, table[:3]),
            ("scores", table, ["#N\ty"] + table[1:]), ("scores", table, [table[0], table[1], table[3], table[2]]),
            ("scores", table, table[:2] + ["p\tNaN\t1.5", table[3]]), ("scores", table[:2], table[:2]),
-           ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t-2.0"])]
+           ("pcs", pcs, ["#IID\tPC1", "p\t-1.0", "q\t-2.0"]), ("pcs", list(only({"p", "q"}, pcs)), pcs[:2])]
+    for nothing in ["NaN", "inf"]:
+        same = [pcs[0], "p\t" + nothing, "q\t" + nothing]
+        bad += [("pcs", same, same), ("scores", same, same)]
     for kind, a, b in good:
         assert compare(kind, a, b, TOLERANCE[kind])[1] is None, (kind, a, b)
     for kind, a, b in bad:
         assert compare(kind, a, b, TOLERANCE[kind])[1], (kind, a, b)
+    with tempfile.TemporaryDirectory() as folder:
+        def table_file(head, rows):
+            path = os.path.join(folder, str(len(os.listdir(folder))))
+            with open(path, "w") as out:
+                out.write("".join("\t".join(row) + "\n" for row in [head] + rows))
+            return path
+
+        # p has 0.5 and q -0.25, and plink2 sums over two sites with a call.
+        score, pc = ["#IID", "A_AVG"], ["#IID", "PC1"]
+        plink2 = table_file(["#IID", "ALLELE_CT", "A_SUM"], [["p", "4", "1.0"], ["q", "4", "-0.5"]])
+        vector = table_file(pc, [["p", "%r" % (0.5 / 0.3125 ** 0.5)], ["q", "%r" % (-0.25 / 0.3125 ** 0.5)]])
+        right = [["p", "0.5"], ["q", "-0.25"]]
+        for check, head, against in [(compare_truth, score, table_file(score, right)), (lambda a, b: compare_plink2(a, b, PLINK2_TOLERANCE), score, plink2),
+                                     (lambda a, b: compare_pca(a, b, PCA_TOLERANCE), pc, vector)]:
+            assert check(table_file(head, right), against)[1] is None, (head, right)
+            for rows in [right[:1], [["p", "0.6"], right[1]]] + [[["p", x], y] for x in ("NaN", "inf") for y in (right[1], ["q", x])]:
+                assert check(table_file(head, rows), against)[1], (head, rows)
 
 
 def averages(sscore):
@@ -597,7 +628,7 @@ def compare_truth(sscore, expected):
         if set(columns) != set(ours[person]):
             return 1.0, "other columns than expected: " + " ".join(ours[person])
         for name, value in columns.items():
-            gap = abs(ours[person][name] - value) / (abs(value) or 1.0)
+            gap = distance(ours[person][name], value) / (abs(value) or 1.0)
             if gap > (PERCENT_TOLERANCE if name.endswith("_PCT") else 0.0):
                 if gap >= worst:
                     worst, wrong = gap, "%s of %s is %r, not %r" % (name, person, ours[person][name], value)
@@ -654,7 +685,7 @@ def compare_plink2(sscore, plink, tolerance):
         size = max(abs(v[i]) for v in theirs.values()) or 1.0
         mine = {person: columns[name + "_AVG"] for person, columns in ours.items()}
         for person, values in theirs.items():
-            gap = abs(values[i] - mine[person]) / size
+            gap = distance(values[i], mine[person]) / size
             if gap > worst:
                 worst, where = gap, "%s of %s: gnomon %r, plink2 %r" % (name, person, mine[person], values[i])
     return worst, where if worst > tolerance else None
@@ -671,6 +702,8 @@ def compare_pca(pcs, eigenvectors, tolerance):
     people, outside = sorted(ours), []
     for c in range(len(ours[people[0]])):
         column = [ours[p][c] for p in people]
+        if not all(map(math.isfinite, column)) or not any(column):
+            return 1.0, "PC%d is zero for everybody, or not a number for somebody" % (c + 1)
         inside = sum(sum(x * theirs[p][k] for x, p in zip(column, people)) ** 2 for k in range(len(rows[1]) - first))
         outside.append(max(0.0, 1.0 - inside / sum(x * x for x in column)))
     worst = max(outside)
@@ -759,6 +792,13 @@ class Session(object):
                 break
         return result, cwd
 
+    def people_of(self, case):
+        """The people that the last step is about: those its --keep names, or its .fam. None where neither tells."""
+        _, values, flags = case.steps[-1]
+        names = [flags.split()[flags.split().index("--keep") + 1]] if "--keep" in flags.split() else [stem(values.get("geno", "")) + ".fam"]
+        path = os.path.join(self.data_for(case.size), names[0])
+        return {line.split()[-1 if "--keep" in flags.split() else 1] for line in as_text(path)} if os.path.isfile(path) else None
+
     def compare_like(self, which, program, case, place):
         """(largest difference, what is wrong) from the results of case.like for the people of this case."""
         key = (which, json.dumps(case.like))
@@ -773,8 +813,7 @@ class Session(object):
             if kind in paths and wrong is None:
                 if not os.path.exists(os.path.join(other, paths[kind])):
                     return 1.0, "the run to compare with did not write " + paths[kind]
-                people = {line.split("\t", 1)[0] for line in as_text(os.path.join(place, path))}
-                theirs = (l for l in as_text(os.path.join(other, paths[kind])) if l[0] == "#" or l.split("\t", 1)[0] in people)
+                theirs = only(self.people_of(case), as_text(os.path.join(other, paths[kind])))
                 # A PC fitted from another format may have the opposite sign. From the same file it may not: as a score.
                 how = "scores" if kind == "pcs" and case.steps[0][1] == case.like[0][1] else kind
                 gap, wrong = compare(how, theirs, as_text(os.path.join(place, path)), min(TOLERANCE[kind], ALONE_TOLERANCE))
