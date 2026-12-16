@@ -30,6 +30,7 @@ use super::fit::{EVEN_BITS, HardCallPacked, even_bits};
 use faer::{MatMut, MatRef};
 use rayon::prelude::*;
 use std::ops::Range;
+use std::simd::Simd;
 use std::sync::{Mutex, MutexGuard};
 
 /// Rows per leaf, a multiple of the 32 calls in a word.
@@ -285,23 +286,23 @@ fn build_table(rows: &[&[f64; COLUMNS]], table: &mut [[f64; COLUMNS]; SUBSETS]) 
     for (bit, row) in rows.iter().enumerate() {
         let (known, fresh) = table.split_at_mut(1 << bit);
         for (slot, prior) in fresh.iter_mut().zip(known.iter()) {
-            for column in 0..COLUMNS {
-                slot[column] = prior[column] + row[column];
-            }
+            *slot = (Simd::from_array(*prior) + Simd::from_array(**row)).to_array();
         }
     }
 }
 
 /// `sums[i] ← sums[i] + table[once_i] + table[twice_i]`, with `once` the low
 /// byte of a mask and `twice` the high one.
+///
+/// Written with vectors: from loops over the columns the compiler makes gathers
+/// and scatters across several sums when it may use AVX-512, and a processor can
+/// take many times longer for those than for the rows of the table.
 #[inline(always)]
 fn accumulate(sums: &mut [[f64; COLUMNS]], masks: &[u16], table: &[[f64; COLUMNS]; SUBSETS]) {
     for (sum, &mask) in sums.iter_mut().zip(masks) {
-        let once = &table[usize::from(mask & 0xFF)];
-        let twice = &table[usize::from(mask >> 8)];
-        for column in 0..COLUMNS {
-            sum[column] += once[column] + twice[column];
-        }
+        let once = Simd::from_array(table[usize::from(mask & 0xFF)]);
+        let twice = Simd::from_array(table[usize::from(mask >> 8)]);
+        *sum = (Simd::from_array(*sum) + (once + twice)).to_array();
     }
 }
 
