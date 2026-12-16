@@ -34,7 +34,9 @@ XXY, a Y lost in the sampled tissue, two mixed samples, or a long homozygous X.
 
 ## Cases to know
 
-- **No Y on the array, or no X.** The other chromosome decides alone.
+- **No Y on the array, or no X.** The other chromosome decides alone. A woman who has lost an X, as
+  some cell lines have, is then called male: 6 of 1,735 and 9 of 1,160 women on two 1000 Genomes
+  arrays read without their Y.
 - **Y calls that do not follow the Y.** Some files have the Y blanked or its missing calls filled in
   for everybody. When no sample misses a Y call, or at least ten samples and most of their kind
   contradict their X, the Y is ignored for the whole file.
