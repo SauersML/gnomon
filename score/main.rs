@@ -64,7 +64,8 @@ pub struct ScoreInputs {
     pub inferred_sex: Option<Sex>,
 
     /// Leave the calls of VCF and BCF records missing whose FILTER is neither PASS nor missing.
-    /// Without this they count, and the run says how many there were
+    /// Without this they count, and the run says how many there were. For the scores only:
+    /// `gnomon all` projects the samples and calls their sex from these calls all the same
     #[arg(long)]
     pub set_failed_calls_missing: bool,
 }
