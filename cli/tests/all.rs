@@ -451,6 +451,28 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
     Ok(())
 }
 
+/// Where a person stands goes into the output file alone: a log of the run holds none of
+/// their coordinates.
+#[test]
+fn a_projection_prints_no_coordinate_of_the_only_person() -> TestResult {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("inputs");
+    stage_consumer(&dir)?;
+    let args = ["project", "person.vcf", "--build", "38", "--model", "cohort.hwe.json"];
+    let output = gnomon(&dir, &args, None);
+    assert_success(&output);
+    let printed = [output.stdout, output.stderr].concat();
+    let printed = String::from_utf8_lossy(&printed);
+    for coordinate in coordinates(&dir.join("person.projection_scores.bin"))? {
+        // Times are printed to three decimals, so no time looks like one of these.
+        for decimals in 4..=9 {
+            let shown = format!("{:.decimals$}", coordinate.abs());
+            assert!(!printed.contains(&shown), "{shown} is in\n{printed}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
     let tmp = tempdir()?;
