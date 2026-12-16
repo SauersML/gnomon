@@ -3,7 +3,7 @@
 small  203 people. Every input format of the same genotypes: multi-allelic sites, indels, missing
        calls, haploid X and Y, a site nobody was called at, five populations, and linkage.
 large  50,000 people by 40,000 autosomal sites, plus X and Y, and one person with 500,000 sites.
-huge   250,000 people by 20,000 autosomal sites, the cohort of the tables in map/README.md.
+huge   500,000 people by 20,000 autosomal sites, every second one rare.
 """
 import gzip
 import os
@@ -348,9 +348,10 @@ def calibration(root, rng, n):
 # ---------------------------------------------------------------- large
 
 def bernoulli(rng, n, p):
-    """n independent bits, each 1 with probability p to eight binary digits."""
-    level, bits = int(round(p * 256)), 0
-    for _ in range(8):
+    """n independent bits, each 1 with probability p to eight binary digits, or sixteen for a rare p."""
+    digits = 8 if p == 0 or p >= 1 / 256.0 else 16
+    level, bits = int(round(p * 2 ** digits)), 0
+    for _ in range(digits):
         draw = rng.getrandbits(n)
         bits = bits | draw if level & 1 else bits & draw
         level >>= 1
@@ -370,7 +371,7 @@ def interleave(low, high, n):
     return out.to_bytes(2 * ((n + 7) // 8), "little")[:(n + 3) // 4]
 
 
-def cohort(root, rng, n, autosomal, sex_chromosomes):
+def cohort(root, rng, n, autosomal, sex_chromosomes, rare=lambda pos: False):
     """cohort.bed with POPULATIONS equal groups, and scores over all its autosomal sites."""
     each = n // POPULATIONS
     everyone = (1 << n) - 1
@@ -385,7 +386,7 @@ def cohort(root, rng, n, autosomal, sex_chromosomes):
             for pos in sorted(rng.sample(range(2800000, 2800000 + end), count)):
                 ref = rng.choice(BASES)
                 alt = rng.choice([b for b in BASES if b != ref])
-                base = rng.random() ** 2 * 0.5 + 0.004
+                base = 2.0 ** rng.randint(-15, -9) if rare(pos) else rng.random() ** 2 * 0.5 + 0.004
                 first = second = 0
                 for k in range(POPULATIONS):
                     p = min(0.99, max(0.0, base + rng.gauss(0, 0.15) * (base * (1 - base)) ** 0.5))
@@ -404,11 +405,13 @@ def cohort(root, rng, n, autosomal, sex_chromosomes):
                     rows.append(("%s:%d" % (chrom, pos),) + ((alt, ref) if rng.random() < 0.5 else (ref, alt)))
     write(root + "/cohort.fam", "".join("P%06d P%06d 0 0 %d -9\n" % (i, i, 1 if male >> i & 1 else 2) for i in range(n)))
     write(root + "/tenth.txt", "".join("P%06d\n" % i for i in range(0, n, 10)))
+    write(root + "/single.txt", "P%06d\n" % (n // 2 + 1))
 
     write(root + "/autosomes.txt", "".join(r[0].replace(":", "\t") + "\n" for r in rows))
     native_scores(root + "/one.tsv", rows, ["ONE"], weights(rng, 1, rows))
     native_scores(root + "/sparse.tsv", rows[::80], ["SPARSE"], weights(rng, 1, rows[::80]))
     native_scores(root + "/hundred.tsv", rows, ["H%d" % i for i in range(100)], weights(rng, 100, rows))
+    return rows
 
 
 def weights(rng, k, rows):
@@ -416,12 +419,20 @@ def weights(rng, k, rows):
 
 
 def huge(root):
-    cohort(root, random.Random(8), 250000, 20000, False)
+    rng = random.Random(8)
+    rows = cohort(root, rng, 500000, 20000, False, rare=lambda pos: pos % 2)
+    for name, odd in [("common", 0), ("rare", 1)]:
+        chosen = [r for r in rows if int(r[0].split(":")[1]) % 2 == odd]
+        native_scores(root + "/%s.tsv" % name, chosen, [name.upper()], weights(rng, 1, chosen))
 
 
 def large(root):
     rng = random.Random(7)
-    cohort(root, rng, 50000, 40000, True)
+    rows = cohort(root, rng, 50000, 40000, True)
+    os.mkdir(root + "/many")  # a catalog: 5,000 files of 200 sites
+    for i in range(5000):
+        chosen = [rows[j] for j in sorted(rng.sample(range(len(rows)), 200))]
+        native_scores(root + "/many/M%04d.tsv" % i, chosen, ["M%04d" % i], weights(rng, 1, chosen))
 
     # One person's imputed genome, and a genome-wide score for it.
     calls = ["0/0:0.02"] * 6 + ["0/1:1.01", "0/1:0.97", "1/1:1.99", "./.:."]

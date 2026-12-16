@@ -4,7 +4,7 @@
     python3 benches/parity.py                      everything: 26da4ccd against this checkout
     python3 benches/parity.py --size small         correctness only, a few minutes
     python3 benches/parity.py --only 'score.*bcf'  some cases
-    python3 benches/parity.py --size huge --threads 4    250,000 people, as in map/README.md
+    python3 benches/parity.py --size huge          500,000 people
     python3 benches/parity.py --new REV_OR_BINARY --old REV_OR_BINARY
     python3 benches/parity.py --list               the cases
     python3 benches/parity.py --compare A.sscore B.sscore    two outputs you already have
@@ -35,6 +35,7 @@ import sys
 import tempfile
 import time
 import zipfile
+from itertools import zip_longest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -156,12 +157,17 @@ def cases():
                 plink2=(flag, table + ".tsv", "", PLINK2_TOLERANCE))
         add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")])
     add("fit/tenth.vcf.gz", "large", [fit("tenth.vcf.gz")])
+    add("score/tenth.bed/5000-scores", "large", score("tenth.bed", "many"))
+    add("score/single.bed/one", "large", score("single.bed", "one.tsv"),
+        plink2=("--bfile single", "one.tsv", "", PLINK2_TOLERANCE))
+    add("score/cohort.bed/keep-one", "large", score("cohort.bed", "one.tsv", "--keep single.txt"),
+        plink2=("--bfile cohort", "one.tsv", "--keep single.txt", PLINK2_TOLERANCE))
     add("score/person.vcf.gz/genome", "large", score("person.vcf.gz", "genome.tsv"),
         plink2=("--vcf person.vcf.gz dosage=DS", "genome.tsv", "", DOSAGE_TOLERANCE))
     add("fit/cohort.bed", "huge", [fit("cohort.bed")], plink2=("--bfile cohort", None, "", PCA_TOLERANCE))
     add("fit/cohort.bed/keep-tenth", "huge", [fit("cohort.bed", "--keep tenth.txt")],
         plink2=("--bfile cohort", None, "--keep tenth.txt", PCA_TOLERANCE))
-    for table in ["one", "sparse"]:
+    for table in ["one", "sparse", "common", "rare"]:
         add("score/cohort.bed/" + table, "huge", score("cohort.bed", table + ".tsv"),
             plink2=("--bfile cohort", table + ".tsv", "", PLINK2_TOLERANCE))
     return out
@@ -186,19 +192,16 @@ def cache_dir():
 
 
 def build_environment():
-    """The bundled OpenSSL configures itself with perl's IPC::Cmd, which minimal hosts leave out."""
+    """The bundled OpenSSL looks for its tools with perl's IPC::Cmd, which minimal hosts leave out."""
     env = dict(os.environ)
     if platform.system() == "Linux" and subprocess.call(["perl", "-MIPC::Cmd", "-e", "1"],
                                                         stderr=subprocess.DEVNULL):
-        if os.path.exists("/usr/include/openssl/ssl.h"):
-            env["OPENSSL_NO_VENDOR"] = "1"
-        else:
-            shim = os.path.join(cache_dir(), "perl")
-            os.makedirs(os.path.join(shim, "IPC"), exist_ok=True)
-            with open(os.path.join(shim, "IPC", "Cmd.pm"), "w") as out:
-                out.write("package IPC::Cmd;\nsub can_run { my $c = shift; for (split /:/, $ENV{PATH}) "
-                          "{ return \"$_/$c\" if -x \"$_/$c\" } return }\n1;\n")
-            env["PERL5LIB"] = shim
+        shim = os.path.join(cache_dir(), "perl")
+        os.makedirs(os.path.join(shim, "IPC"), exist_ok=True)
+        with open(os.path.join(shim, "IPC", "Cmd.pm"), "w") as out:
+            out.write("package IPC::Cmd;\nsub can_run { my $c = shift; for (split /:/, $ENV{PATH}) "
+                      "{ return \"$_/$c\" if -x \"$_/$c\" } return }\n1;\n")
+        env["PERL5LIB"] = shim
     return env
 
 
@@ -314,10 +317,13 @@ def run(command, cwd, threads, timeout):
     return result
 
 
-def link_tree(source, target):
-    """Hard links, so a program that writes beside its input writes in its own directory."""
+def link_tree(source, target, words=None):
+    """Hard links, so a program that writes beside its input writes in its own directory. With words,
+    those of a command line, only the files it names."""
     os.makedirs(target, exist_ok=True)
     for name in os.listdir(source):
+        if words is not None and not any(name == w or name.startswith(stem(w) + ".") for w in words):
+            continue
         a, b = os.path.join(source, name), os.path.join(target, name)
         if os.path.isdir(a):
             link_tree(a, b)
@@ -543,7 +549,9 @@ class Session(object):
         steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --make-pgen --out joined"],
                  "large": ["--bfile cohort --make-pgen --out cohort",
                            "--bfile cohort --keep tenth.txt --export vcf bgz --out tenth",
-                           "--bfile cohort --keep tenth.txt --export bcf --out tenth"],
+                           "--bfile cohort --keep tenth.txt --export bcf --out tenth",
+                           "--bfile cohort --keep tenth.txt --make-bed --out tenth",
+                           "--bfile cohort --keep single.txt --make-bed --out single"],
                  "huge": []}[size]
         for step in steps:
             with open(os.path.join(root, "plink2.log"), "a") as log:
@@ -551,11 +559,11 @@ class Session(object):
 
     def measure(self, which, program, case, repeat):
         """Run a case once in a new directory. The steps before the last run once per program."""
-        key = (which, case.size, json.dumps(case.steps[:-1]))
+        key = (which, case.size, json.dumps(case.steps[:-1]), json.dumps(case.steps[-1][1]))
         data = self.data_for(case.size)
         if len(case.steps) > 1 and key not in self.bases:
             base = os.path.join(self.work, "setup-%d" % len(self.bases))
-            link_tree(data, base)
+            link_tree(data, base, [w for step in case.steps for w in argv(which, step)])
             for step in case.steps[:-1]:
                 result = run([program] + argv(which, step), base, self.options.threads, self.options.timeout)
                 if result["code"] != 0:
@@ -565,7 +573,7 @@ class Session(object):
         if setup["code"] != 0:
             return dict(setup, log="in the %s before it: %s" % (case.steps[0][0], setup["log"])), None
         cwd = os.path.join(self.work, "run-%s-%s-%d" % (which, re.sub(r"\W+", "_", case.name), repeat))
-        link_tree(base, cwd)
+        link_tree(base, cwd, argv(which, case.steps[0]) if base == data else None)
         for name in (".log", ".measure.json"):
             if os.path.exists(os.path.join(cwd, name)):
                 os.unlink(os.path.join(cwd, name))
@@ -578,7 +586,8 @@ class Session(object):
         key = (case.size, genotypes, table, flags)
         if key not in self.plink2_runs:
             cwd = os.path.join(self.work, "plink2-%d" % len(self.plink2_runs))
-            link_tree(self.data_for(case.size), cwd)
+            data = self.data_for(case.size)
+            link_tree(data, cwd, (genotypes + " " + flags).split() + [table or ""])
             if table is None:
                 task, output = "--pca approx allele-wts 4", "plink.eigenvec"
             else:
@@ -656,16 +665,19 @@ def one_case(session, case, programs, golden, saved):
     elif old is None:
         row.update(status="OLD FAILS", detail="old: " + (row["old"]["log"] if "old" in row else "no stored result"))
     else:
-        worst, problems, identical = 0.0, [], True
+        worst, problems, identical = 0.0, [], set(old) == set(new)
         for kind in sorted(old):
             if kind not in new:
                 problems.append(kind + " is no longer written")
                 continue
+            if all(a == b for a, b in zip_longest(old[kind](), new[kind]())):
+                continue
+            identical = False
             gap, wrong = compare(kind, old[kind](), new[kind](), TOLERANCE[kind])
             worst = max(worst, gap)
             if wrong:
                 problems.append("%s: %s" % (kind, wrong))
-        row.update(status="DIFFERENT" if problems else "same", detail="; ".join(problems), gap=worst)
+        row.update(status="DIFFERENT" if problems else "identical" if identical else "same", detail="; ".join(problems), gap=worst)
     if case.plink2 and session.plink2 and new is not None:
         result, path = session.run_plink2(case)
         row["plink2"] = {k: result[k] for k in ("code", "wall", "cpu", "mb")}
