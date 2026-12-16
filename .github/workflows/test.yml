@@ -269,7 +269,7 @@ jobs:
   # runs here on Apple silicon, which also covers the not(target_os = "linux")
   # fallbacks macOS users get. calibrate stays in its own Linux partition.
   macos_arm_tests:
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     env:
       RUSTFLAGS: '-C target-cpu=apple-m1'
