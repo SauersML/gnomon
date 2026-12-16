@@ -638,11 +638,36 @@ mod tests {
                 "1\t100\t.\tA\tG\t.\t.\t.\tGT:DP\t0/0:0\t0/0:3\t0/1:0\n1\t200\t.\tA\tG\t.\t.\t.\tGT:DS:DP\t0/0:0.25:0\t0/0:.:0\t1/1:.:4\n",
                 vec![&[nan, 0.0, 1.0], &[0.25, nan, 2.0]],
             ),
+            // A GP is not read beside a DS, so it may hold phred scores there. Zeros alone say nothing, and
+            // files made from Oxford's have 0/0 beside them for someone without data.
+            (
+                "probabilities_beside",
+                "1\t100\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/1:0.75:35,0.0014,40\t0/0:0:0,30,60\t0/1:.:0.25,0.25,0.5\n\
+                 1\t200\t.\tA\tG\t.\t.\t.\tGT:GP\t0/0:0,0,0\t0/1:0,0,0\t./.:0,0,0\n",
+                vec![&[0.75, 0.0, 1.25], &[nan, 1.0, nan]],
+            ),
             // A record without an ALT holds no variant.
             ("one_allele", "1\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\t0/0\t0/0\n1\t200\t.\tA\tG\t.\t.\t.\tGT\t./.\t0/1\t1|1\n", vec![&[nan, 1.0, 2.0]]),
         ] {
             for path in both(dir.path(), name, &vcf(3, records)) {
                 assert_copies(&read(&path, SelectionPlan::All), &expected);
+            }
+        }
+    }
+
+    /// VCF 4.2 and older define GP as phred-scaled, where 0 is the certain genotype and the others have
+    /// scores such as 40. Counted as probabilities, these would be copies.
+    #[test]
+    fn a_gp_of_phred_scores_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, calls, problem) in [
+            ("phred", "0/1:35,0.0014,40\t0/0:0,30,60", "a GP value is more than 1"),
+            ("negative", "0/0:1,0,0\t0/1:-0.5,1,0.5", "not a dosage"),
+        ] {
+            for path in both(dir.path(), name, &vcf(2, &format!("1\t100\t.\tA\tG\t.\t.\t.\tGT:GP\t{calls}\n"))) {
+                let mut source = VcfLikeDataset::open(&path).expect("open").block_source().expect("plan");
+                let refused = source.next_block_into(1, &mut [0.0; 2]).expect_err(name).to_string();
+                assert!(refused.contains("1:100") && refused.contains(problem), "{refused}");
             }
         }
     }
