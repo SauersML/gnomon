@@ -39,7 +39,7 @@ fn assert_success(output: &Output) {
 }
 
 /// Every file under `root`, keyed by its path relative to `root`. The
-/// `.hwe.project.bin` projection cache is left out: it records the modification
+/// `.hwe.projection-model` file is left out: it records the modification
 /// time of the model it was derived from, so two copies of one model never
 /// share it byte for byte.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
@@ -50,7 +50,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             let path = entry.expect("directory entry").path();
             if path.is_dir() {
                 pending.push(path);
-            } else if !path.to_string_lossy().ends_with(".hwe.project.bin") {
+            } else if !path.to_string_lossy().ends_with(".hwe.projection-model") {
                 let bytes = fs::read(&path).expect("read");
                 files.insert(
                     path.strip_prefix(root).expect("under root").to_path_buf(),
@@ -512,7 +512,7 @@ fn projection_from_a_reparsed_json_matches_the_fit_written_cache() -> TestResult
     let dir = tmp.path().join("cohort");
     stage_plink(&dir)?;
     let json = dir.join("cohort.hwe.json");
-    let cache = dir.join("cohort.hwe.project.bin");
+    let cache = dir.join("cohort.hwe.projection-model");
     let cache_written_by_fit = fs::metadata(&cache)?.modified()?;
 
     assert_success(&gnomon(&dir, &["project", "cohort"], Some(4)));

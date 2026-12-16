@@ -1,4133 +1,710 @@
-use super::fit::{
-    DEFAULT_BLOCK_WIDTH, DenseBlockSource, HardCallPacked, HwePcaError, HwePcaModel, HweScaler,
-    VariantBlockSource,
+//! Places people on the axes of a fitted PCA model.
+//!
+//! With `V` the loadings of the variants a person has calls for, and `y` their
+//! standardized calls, their coordinates are the least-squares solution
+//! `(VᵀV)⁻¹ Vᵀy`. Variants without a call drop out of both factors, so a gap makes
+//! a coordinate noisier but does not pull it towards zero. How much noisier is
+//! reported for every person, and a person whose calls leave an axis open gets no
+//! coordinates at all.
+//!
+//! A person's coordinates have the same bits whoever is projected with them, on any
+//! number of threads: terms are added in groups of four and blocks of [`BLOCK`]
+//! variants whatever the division of the work.
+
+use super::matching::Match;
+use super::projection_model::{ProjectionModel, add_outer, triangle};
+use crate::genotype_table::{
+    REGISTER_COLUMNS, SAMPLE_TILE, TABLE_BUDGET_BYTES, TABLE_ROWS, VARIANTS_PER_TABLE,
+    accumulate_rows, add_row, build_table, consecutive_keys, table_columns,
 };
-use super::progress::{
-    NoopProjectionProgress, ProjectionProgressObserver, ProjectionProgressStage,
-};
-use super::variant_filter::MatchKind;
-use crate::genotype_table;
-use faer::prelude::ReborrowMut;
-use faer::{Mat, MatMut, Par};
 use rayon::prelude::*;
-use std::error::Error;
-use std::mem::size_of;
+use std::array;
 use std::ops::Range;
-use std::simd::{Simd, StdFloat};
-use std::sync::OnceLock;
 
-pub struct HwePcaProjector<'model> {
-    model: &'model HwePcaModel,
+/// Matched variants summed on their own before they join a person's total.
+pub(crate) const BLOCK: usize = 256;
+/// People who share one set of lookup tables.
+pub(crate) const PEOPLE: usize = 4 * SAMPLE_TILE;
+/// Fewest people for whom building the tables pays.
+const TABLE_PEOPLE: usize = 128;
+/// People whose missing calls are counted together.
+const GAP_PEOPLE: usize = 256;
+/// Information about an axis, given the axes before it, below which a person's
+/// calls do not determine it, as a share of the model's mean per axis.
+const MIN_INFORMATION: f64 = 1.0e-5;
+
+/// Genotypes of consecutive matched variants, a row each, over every person of the
+/// dataset. Both count the second allele of the dataset's record.
+pub(crate) enum Rows<'a> {
+    /// PLINK 1 `.bed` codes, four people to a byte.
+    Calls(Vec<&'a [u8]>),
+    /// Copies of the allele, NaN for missing.
+    Dosages(Vec<&'a [f64]>),
 }
 
-pub(crate) struct GappedProjectionSource<S> {
-    inner: S,
-    present_mask: Vec<bool>,
-    model_variants: usize,
-    model_cursor: usize,
-    n_samples: usize,
-    inner_storage: Vec<f64>,
-    buffered_variants: usize,
-    buffered_cursor: usize,
+/// A variant as its calls enter the sums.
+struct Term<'m> {
+    loadings: &'m [f64],
+    mean: f64,
+    factor: f64,
+    swapped: bool,
 }
 
-impl<S> GappedProjectionSource<S>
-where
-    S: VariantBlockSource,
-{
-    pub(crate) fn new(inner: S, present_mask: Vec<bool>) -> Result<Self, String> {
-        let matched = present_mask.iter().filter(|&&present| present).count();
-        let inner_variants = inner.n_variants();
-        if inner_variants != matched {
-            return Err(format!(
-                "gapped projection source expected {matched} matched variants but inner source reports {inner_variants}"
-            ));
-        }
-
-        Ok(Self {
-            n_samples: inner.n_samples(),
-            inner,
-            model_variants: present_mask.len(),
-            present_mask,
-            model_cursor: 0,
-            inner_storage: Vec::new(),
-            buffered_variants: 0,
-            buffered_cursor: 0,
-        })
-    }
-
-    fn refill_inner(&mut self, max_variants: usize) -> Result<bool, S::Error> {
-        if self.buffered_cursor < self.buffered_variants {
-            return Ok(true);
-        }
-
-        let needed = self
-            .n_samples
-            .checked_mul(max_variants.max(1))
-            .unwrap_or(usize::MAX);
-        if self.inner_storage.len() < needed {
-            self.inner_storage.resize(needed, f64::NAN);
-        }
-
-        let filled = self
-            .inner
-            .next_block_into(max_variants.max(1), &mut self.inner_storage)?;
-        self.buffered_variants = filled;
-        self.buffered_cursor = 0;
-
-        Ok(filled > 0)
-    }
-}
-
-impl<S> VariantBlockSource for GappedProjectionSource<S>
-where
-    S: VariantBlockSource,
-{
-    type Error = S::Error;
-
-    fn n_samples(&self) -> usize {
-        self.n_samples
-    }
-
-    fn n_variants(&self) -> usize {
-        self.model_variants
-    }
-
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        self.inner.reset()?;
-        self.model_cursor = 0;
-        self.buffered_variants = 0;
-        self.buffered_cursor = 0;
-        Ok(())
-    }
-
-    fn next_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Self::Error> {
-        if max_variants == 0 || self.model_cursor >= self.model_variants {
-            return Ok(0);
-        }
-
-        let mut filled = 0usize;
-        while filled < max_variants && self.model_cursor < self.model_variants {
-            let remaining_output = max_variants - filled;
-            let mut missing_run = 0usize;
-            while self.model_cursor + missing_run < self.model_variants
-                && !self.present_mask[self.model_cursor + missing_run]
-                && missing_run < remaining_output
-            {
-                missing_run += 1;
-            }
-
-            if missing_run > 0 {
-                let start = filled * self.n_samples;
-                let end = start + missing_run * self.n_samples;
-                storage[start..end].fill(f64::NAN);
-                self.model_cursor += missing_run;
-                filled += missing_run;
-                continue;
-            }
-
-            if !self.refill_inner(remaining_output)? {
-                break;
-            }
-
-            let src_start = self.buffered_cursor * self.n_samples;
-            let src_end = src_start + self.n_samples;
-            let dst_start = filled * self.n_samples;
-            let dst_end = dst_start + self.n_samples;
-            storage[dst_start..dst_end].copy_from_slice(&self.inner_storage[src_start..src_end]);
-
-            self.buffered_cursor += 1;
-            self.model_cursor += 1;
-            filled += 1;
-        }
-
-        Ok(filled)
-    }
-
-    fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
-        self.inner.progress_bytes()
-    }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        Some((
-            self.model_cursor.min(self.model_variants),
-            Some(self.model_variants),
-        ))
-    }
-
-    fn is_model_gap(&self, variant: usize) -> bool {
-        !self.present_mask[variant]
-    }
-
-    fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
-        self.inner
-            .hard_call_packed()
-            .and_then(|packed| packed.with_model_gaps(&self.present_mask))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ZeroAlignmentAction {
-    #[default]
-    Zero,
-    NaN,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct ProjectionOptions {
-    pub missing_axis_renormalization: bool,
-    pub return_alignment: bool,
-    /// Return the per-sample conditioning report described by
-    /// [`PROJECTION_CONDITIONING_COLUMNS`].
-    ///
-    /// Off by default because measuring it costs one extra triangular solve per
-    /// component per incomplete sample. It is the only way to tell a score that
-    /// the retained markers determined from one the solver merely produced, so
-    /// anything that consumes projected scores downstream should ask for it.
-    pub return_conditioning: bool,
-    pub on_zero_alignment: ZeroAlignmentAction,
-}
-
-impl Default for ProjectionOptions {
-    fn default() -> Self {
+impl<'m> Term<'m> {
+    fn new(model: &'m ProjectionModel, found: &Match) -> Self {
+        let variant = model.variant(found.row);
         Self {
-            missing_axis_renormalization: true,
-            return_alignment: false,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::NaN,
+            loadings: variant.loadings,
+            mean: variant.mean,
+            factor: variant.factor,
+            swapped: found.swapped,
         }
+    }
+
+    /// The standardized value of a dosage, zero for a missing one.
+    fn value(&self, dosage: f64) -> f64 {
+        if dosage.is_nan() {
+            return 0.0;
+        }
+        let dosage = if self.swapped { 2.0 - dosage } else { dosage };
+        (dosage - self.mean) * self.factor
+    }
+
+    /// [`Self::value`] of each `.bed` code.
+    fn code_values(&self) -> [f64; 4] {
+        [0.0, f64::NAN, 1.0, 2.0].map(|dosage| self.value(dosage))
     }
 }
 
-#[derive(Debug)]
-pub struct ProjectionResult {
-    pub scores: Mat<f64>,
-    pub alignment: Option<Mat<f64>>,
-    /// `n_samples` × [`PROJECTION_CONDITIONING_COLUMNS`], present only when
-    /// [`ProjectionOptions::return_conditioning`] was set. See that constant for
-    /// the column meanings.
-    pub conditioning: Option<Mat<f64>>,
+/// The sums of a group of people over all matched variants so far.
+pub(crate) struct Projector<'m> {
+    model: &'m ProjectionModel,
+    people: Range<usize>,
+    /// `Vᵀy`, the components of each person together.
+    sums: Vec<f64>,
+    missing: Vec<u32>,
+    /// `Σ vvᵀ` over each person's missing calls, for [`GAP_PEOPLE`] people a
+    /// vector, which stays empty while they miss nothing.
+    gaps: Vec<Vec<f64>>,
+    rows: Vec<usize>,
 }
 
-/// Per-sample diagnostic surfaces a caller can have written in place alongside
-/// the scores.
-///
-/// This exists so that adding a diagnostic does not change the arity of
-/// `project_into_with_options_and_progress`: callers that want none of it keep
-/// passing `None`.
-pub struct ProjectionDiagnosticsOut<'out> {
-    /// `n_samples` × `components`. Entry `(i, k)` is `sqrt(retained mass /
-    /// total mass)` for component `k` of sample `i`: how much of the loading
-    /// weight that defines PC `k` this sample actually carried genotypes for.
-    pub alignment: Option<MatMut<'out, f64>>,
-    /// `n_samples` × [`PROJECTION_CONDITIONING_COLUMNS`].
-    pub conditioning: Option<MatMut<'out, f64>>,
-}
-
-/// Width of the per-sample conditioning report, whose columns are:
-///
-/// 0. `lambda_min_lower` — a *lower* bound on the smallest eigenvalue of the
-///    information matrix that was actually solved for this sample. In the units
-///    used here a fully observed sample scores `1.0`, so this reads directly as
-///    the effective fraction of the model's information retained along the
-///    worst-determined direction. Zero means the sample produced no score.
-/// 1. `condition_upper` — an *upper* bound on that matrix's 2-norm condition
-///    number. Large values mean the retained markers cannot separate the
-///    components from one another, however many of them there are; this is the
-///    part an overlap fraction cannot tell you.
-/// 2. `ridge_relative` — the ridge that had to be added to make the system
-///    factorable, as a multiple of the mean eigenvalue. `0.0` is the normal
-///    case: the observed data alone determined the answer. Anything positive
-///    says the number in `scores` is partly the regularizer talking.
-///
-/// Both bounds are one-sided in the safe direction: they never claim a sample
-/// is better determined than it is.
-pub const PROJECTION_CONDITIONING_COLUMNS: usize = 3;
-
-/// `SampleOutputs::write_conditioning` writes the three columns by hand; widening
-/// the report without widening that writer would leave the new column filled
-/// with the zeros the buffer was allocated with, which reads as a confident
-/// answer rather than as a missing one.
-const _: () = assert!(PROJECTION_CONDITIONING_COLUMNS == 3);
-
-/// The retention floor, as a fraction of the model's information.
-///
-/// Applied in two parallel places, because a sample can fail to determine its
-/// scores in two ways:
-///
-///   * to the *trace* of the sample's information matrix, deciding whether the
-///     sample retained enough information overall to be projected at all; and
-///   * to each *direction*, deciding whether one particular axis of the PC space
-///     is determined by the markers this sample kept. A sample can hold 20% of
-///     the markers and still have a direction below this floor, which is why an
-///     overlap fraction is not the relevant number.
-///
-/// This is also where the old `WLS_RIDGE = 1e-5` constant actually belonged. It
-/// served as an absolute floor on the retained trace (right in spirit, but
-/// comparing an absolute number against a matrix whose scale it did not know)
-/// *and* as an unconditional ridge on every solve, which is the defect: with
-/// `VᵀV = I` it shrank every fully-observed sample's scores by `1/(1+1e-5)`.
-/// Expressed as a fraction it is scale-free, and for the orthonormal loadings
-/// this code now receives it reproduces the old trace threshold exactly, since
-/// `tr(VᵀV) = k`.
-const MIN_RETAINED_INFORMATION_FRACTION: f64 = 1.0e-5;
-
-/// Multiple of the accumulation's own rounding error that the identity test
-/// allows for, so a corpus large enough to drift by summation alone is still
-/// recognised as orthonormal.
-///
-/// This is deliberately the *only* term in that tolerance. A fixed relative
-/// floor was tried alongside it — the reasoning being that skipping the solve
-/// distorts a score far less than the 1e-5 ridge it replaced — but a tolerance
-/// wide enough to be worth having is also wide enough for two encodings of the
-/// same missing data to land on opposite sides of it, one skipping the solve
-/// and one not. Whether a sample is solved cannot depend on how its gaps were
-/// spelled, so the test scales with the rounding actually incurred and nothing
-/// else.
-const PROJECTION_IDENTITY_ROUNDING_UNITS: f64 = 8.0;
-
-impl HwePcaModel {
-    pub fn projector(&self) -> HwePcaProjector<'_> {
-        HwePcaProjector { model: self }
-    }
-
-    pub fn project_dense(
-        &self,
-        data: &[f64],
-        n_samples: usize,
-        n_variants: usize,
-    ) -> Result<Mat<f64>, HwePcaError> {
-        let mut source = DenseBlockSource::new(data, n_samples, n_variants)?;
-        self.projector().project(&mut source)
-    }
-
-    pub fn project_with_options<S>(
-        &self,
-        source: &mut S,
-        opts: &ProjectionOptions,
-    ) -> Result<ProjectionResult, HwePcaError>
-    where
-        S: VariantBlockSource + ?Sized,
-        S::Error: Error + Send + Sync + 'static,
-    {
-        let progress = NoopProjectionProgress;
-        self.projector()
-            .project_with_options_and_progress(source, opts, &progress)
-    }
-}
-impl<'model> HwePcaProjector<'model> {
-    pub fn project<S>(&self, source: &mut S) -> Result<Mat<f64>, HwePcaError>
-    where
-        S: VariantBlockSource + ?Sized,
-        S::Error: Error + Send + Sync + 'static,
-    {
-        let options = ProjectionOptions::default();
-        let result = self.project_with_options(source, &options)?;
-        Ok(result.scores)
-    }
-
-    pub fn project_with_options<S>(
-        &self,
-        source: &mut S,
-        opts: &ProjectionOptions,
-    ) -> Result<ProjectionResult, HwePcaError>
-    where
-        S: VariantBlockSource + ?Sized,
-        S::Error: Error + Send + Sync + 'static,
-    {
-        let progress = NoopProjectionProgress;
-        self.project_with_options_and_progress(source, opts, &progress)
-    }
-
-    pub fn project_with_options_and_progress<S, P>(
-        &self,
-        source: &mut S,
-        opts: &ProjectionOptions,
-        progress: &P,
-    ) -> Result<ProjectionResult, HwePcaError>
-    where
-        S: VariantBlockSource + ?Sized,
-        S::Error: Error + Send + Sync + 'static,
-        P: ProjectionProgressObserver,
-    {
-        let n_samples = source.n_samples();
-        let mut scores = Mat::zeros(n_samples, self.model.components());
-        let mut alignment = if opts.return_alignment {
-            Some(Mat::zeros(n_samples, self.model.components()))
-        } else {
-            None
-        };
-        let mut conditioning = if opts.return_conditioning {
-            Some(Mat::zeros(n_samples, PROJECTION_CONDITIONING_COLUMNS))
-        } else {
-            None
-        };
-
-        let diagnostics = if alignment.is_some() || conditioning.is_some() {
-            Some(ProjectionDiagnosticsOut {
-                alignment: alignment.as_mut().map(|mat| mat.as_mut()),
-                conditioning: conditioning.as_mut().map(|mat| mat.as_mut()),
-            })
-        } else {
-            None
-        };
-
-        self.project_into_with_options_and_progress(
-            source,
-            scores.as_mut(),
-            opts,
-            diagnostics,
-            progress,
-        )?;
-
-        Ok(ProjectionResult {
-            scores,
-            alignment,
-            conditioning,
-        })
-    }
-
-    pub fn project_into<S>(
-        &self,
-        source: &mut S,
-        scores: MatMut<'_, f64>,
-    ) -> Result<(), HwePcaError>
-    where
-        S: VariantBlockSource + ?Sized,
-        S::Error: Error + Send + Sync + 'static,
-    {
-        let options = ProjectionOptions::default();
-        let progress = NoopProjectionProgress;
-        self.project_into_with_options_and_progress(source, scores, &options, None, &progress)
-    }
-
-    pub(crate) fn project_into_with_options_and_progress<S, P>(
-        &self,
-        source: &mut S,
-        mut scores: MatMut<'_, f64>,
-        opts: &ProjectionOptions,
-        diagnostics_out: Option<ProjectionDiagnosticsOut<'_>>,
-        progress: &P,
-    ) -> Result<(), HwePcaError>
-    where
-        S: VariantBlockSource + ?Sized,
-        S::Error: Error + Send + Sync + 'static,
-        P: ProjectionProgressObserver,
-    {
-        let n_samples = source.n_samples();
-        let variant_hint = source.n_variants();
-        let model_variants = self.model.n_variants();
-        let expected_variants = if variant_hint == 0 {
-            model_variants
-        } else {
-            variant_hint
-        };
-        let components = self.model.components();
-
-        if !opts.missing_axis_renormalization {
-            return Err(HwePcaError::InvalidInput(
-                "Projection requires missing axis renormalization",
-            ));
-        }
-
-        if n_samples == 0 {
-            return Err(HwePcaError::InvalidInput(
-                "Projection requires at least one sample",
-            ));
-        }
-        if variant_hint != 0 && variant_hint != model_variants {
-            return Err(HwePcaError::InvalidInput(
-                "Projection variant dimension must match fitted model",
-            ));
-        }
-        if scores.nrows() != n_samples {
-            return Err(HwePcaError::InvalidInput(
-                "Projection output row count mismatch",
-            ));
-        }
-        if scores.ncols() != components {
-            return Err(HwePcaError::InvalidInput(
-                "Projection output column count must equal number of components",
-            ));
-        }
-        let (alignment_out, conditioning_out) = match diagnostics_out {
-            Some(diagnostics) => (diagnostics.alignment, diagnostics.conditioning),
-            None => (None, None),
-        };
-        if let Some(ref alignment) = alignment_out
-            && (alignment.nrows() != n_samples || alignment.ncols() != components)
-        {
-            return Err(HwePcaError::InvalidInput(
-                "Alignment output shape must match projection output",
-            ));
-        }
-        if let Some(ref conditioning) = conditioning_out
-            && (conditioning.nrows() != n_samples
-                || conditioning.ncols() != PROJECTION_CONDITIONING_COLUMNS)
-        {
-            return Err(HwePcaError::InvalidInput(
-                "Conditioning output must be n_samples x PROJECTION_CONDITIONING_COLUMNS",
-            ));
-        }
-
-        scores.fill(0.0);
-
-        source
-            .reset()
-            .map_err(|e| HwePcaError::Source(Box::new(e)))?;
-
-        let packed_info_size = packed_tri_size(components);
-        let scaler = self.model.scaler();
-        let loadings = self.model.variant_loadings();
-        let ld_weights = self.model.ld().map(|ld| ld.weights.as_slice());
-        let normalization = self.model.component_weighted_norms_sq();
-        let projection_score_vectors = self.model.projection_packed_score_vectors();
-        let projection_global_info_packed = self.model.projection_global_info_packed();
-        // Selects serial or rayon loops and nothing else: no kernel below runs
-        // at this parallelism, so the scores do not depend on the thread count.
-        let par = Par::rayon(rayon::current_num_threads());
-
-        progress.on_stage_start(ProjectionProgressStage::Projection, variant_hint);
-        if variant_hint == 0 && expected_variants > 0 {
-            progress.on_stage_total(ProjectionProgressStage::Projection, expected_variants);
-        }
-
-        // Every sample's system is the model's global one less the information
-        // of the calls that sample is missing: its own missing calls summed in
-        // model order, then the model variants the dataset lacks, which every
-        // sample is missing alike and which are summed once. Both paths below
-        // follow that one order, so a person's scores do not depend on who else
-        // is in the batch, not even in their last bit.
-        let gaps: Vec<bool> = (0..expected_variants)
-            .map(|variant| source.is_model_gap(variant))
-            .collect();
-        let mut missing_info_storage = vec![
-            0.0f64;
-            n_samples.checked_mul(packed_info_size).ok_or_else(
-                || { HwePcaError::InvalidInput("WLS info matrix storage overflow") }
-            )?
-        ];
-
-        if let Some(packed) = source.hard_call_packed() {
-            eprintln!("> Projection backend path: packed hard-call input (2-bit PLINK detected)");
-            project_from_packed_hard_calls(
-                packed,
-                &gaps,
-                n_samples,
-                expected_variants,
-                components,
-                projection_score_vectors,
-                scaler,
-                loadings,
-                &mut scores,
-                &mut missing_info_storage,
-                progress,
-            )?;
-        } else {
-            eprintln!(
-                "> Projection backend path: dense/streaming input (no packed hard-call source)"
-            );
-            let block_capacity = projection_block_capacity(n_samples, expected_variants);
-            let elements = n_samples
-                .checked_mul(block_capacity)
-                .ok_or_else(|| HwePcaError::InvalidInput("Projection workspace size overflow"))?;
-            let mut block_storage = vec![0.0f64; elements];
-            let mut block_info_contrib = vec![0.0f64; block_capacity * packed_info_size];
-            // Window rows are padded to whole four-wide lanes; the padding stays zero.
-            let width = components.div_ceil(4) * 4;
-            let mut loadings_rows = Vec::with_capacity(block_capacity * width);
-            let mut window_sums = vec![0.0f64; n_samples * width];
-            let mut scores_row_major = vec![0.0f64; n_samples * components];
-            let mut processed = 0usize;
-
-            loop {
-                let filled = source
-                    .next_block_into(block_capacity, &mut block_storage)
-                    .map_err(|e| HwePcaError::Source(Box::new(e)))?;
-                if filled == 0 {
-                    break;
-                }
-                if processed + filled > expected_variants
-                    && (variant_hint != 0 || processed + filled > model_variants)
-                {
-                    return Err(HwePcaError::InvalidInput(
-                        "VariantBlockSource returned more variants than reported",
-                    ));
-                }
-
-                let loadings_block = loadings.submatrix(processed, 0, filled, components);
-
-                // The information a sample loses when variant j is missing:
-                // C_j = vech(L_j L_j^T). A value is observed or it is missing,
-                // and nothing else weights it. The projection is linear in the
-                // genotypes for a fixed set of observed markers, so a dosage
-                // E[g | data] projects to E[projection | data] with no weight at
-                // all; a per-variant imputation quality (INFO, R2, DR2) is a
-                // statistic of whichever samples were imputed together, and
-                // weighting by it would make one person's scores depend on the
-                // others.
-                let block_contrib_len = filled * packed_info_size;
-                if block_info_contrib.len() < block_contrib_len {
-                    block_info_contrib.resize(block_contrib_len, 0.0);
-                }
-                for j_local in 0..filled {
-                    populate_packed_info_contrib_from_model_row(
-                        loadings,
-                        components,
-                        processed + j_local,
-                        &mut block_info_contrib
-                            [j_local * packed_info_size..(j_local + 1) * packed_info_size],
-                    );
-                }
-
-                accumulate_missing_info(
-                    &block_storage[..n_samples * filled],
-                    n_samples,
-                    &gaps[processed..processed + filled],
-                    packed_info_size,
-                    &block_info_contrib[..block_contrib_len],
-                    &mut missing_info_storage,
-                );
-
-                // Standardize raw genotypes in-place for RHS matmul.
-                let mut block = MatMut::from_column_major_slice_mut(
-                    &mut block_storage[..n_samples * filled],
-                    n_samples,
-                    filled,
-                );
-                standardize_projection_block(scaler, block.as_mut(), processed, filled, par);
-
-                // The fit's LD weights, the same `x * w` the packed path's
-                // coefficient tables carry.
-                let weights_slice = ld_weights.unwrap_or(&[]);
-                for j in 0..filled {
-                    let j_global = processed + j;
-                    let w = if j_global < weights_slice.len() {
-                        weights_slice[j_global]
-                    } else {
-                        1.0
-                    };
-                    for i in 0..n_samples {
-                        block[(i, j)] *= w;
-                    }
-                }
-
-                // RHS: scores += (x × w) × V = V^T × W × x, a window of model
-                // variants at a time (see `accumulate_dense_projection_window`).
-                loadings_rows.clear();
-                for j_local in 0..filled {
-                    loadings_rows.extend((0..width).map(|k| {
-                        if k < components {
-                            loadings_block[(j_local, k)]
-                        } else {
-                            0.0
-                        }
-                    }));
-                }
-                let standardized = &block_storage[..n_samples * filled];
-                let mut start = 0usize;
-                while start < filled {
-                    let window_end = (processed + start) / DEFAULT_BLOCK_WIDTH * DEFAULT_BLOCK_WIDTH
-                        + DEFAULT_BLOCK_WIDTH;
-                    let end = (window_end - processed).min(filled);
-                    accumulate_dense_projection_window(
-                        standardized,
-                        n_samples,
-                        start..end,
-                        &loadings_rows,
-                        width,
-                        &mut window_sums,
-                    );
-                    if processed + end == window_end {
-                        add_dense_projection_window(
-                            &mut window_sums,
-                            width,
-                            &mut scores_row_major,
-                            components,
-                        );
-                    }
-                    start = end;
-                }
-
-                processed += filled;
-                progress.on_stage_advance(ProjectionProgressStage::Projection, processed);
-            }
-            add_dense_projection_window(&mut window_sums, width, &mut scores_row_major, components);
-            for (sample, row) in scores_row_major.chunks_exact(components).enumerate() {
-                for (k, &value) in row.iter().enumerate() {
-                    scores[(sample, k)] = value;
-                }
-            }
-
-            if processed != expected_variants {
-                if variant_hint != 0 {
-                    return Err(HwePcaError::InvalidInput(
-                        "VariantBlockSource terminated early during projection",
-                    ));
-                }
-                if processed != model_variants {
-                    return Err(HwePcaError::InvalidInput(
-                        "VariantBlockSource terminated early during projection",
-                    ));
-                }
-            }
-        }
-
-        if gaps.contains(&true) {
-            let mut gap_info = vec![0.0f64; packed_info_size];
-            let mut contrib = vec![0.0f64; packed_info_size];
-            for variant in (0..expected_variants).filter(|&variant| gaps[variant]) {
-                populate_packed_info_contrib_from_model_row(
-                    loadings,
-                    components,
-                    variant,
-                    &mut contrib,
-                );
-                add_score_vector(&mut gap_info, &contrib);
-            }
-            missing_info_storage
-                .par_chunks_mut(packed_info_size)
-                .for_each(|row| add_score_vector(row, &gap_info));
-        }
-
-        progress.on_stage_finish(ProjectionProgressStage::Projection);
-        // The model's cached global info matrix was accumulated over
-        // `model_variants` terms, which is what sets the rounding scale the
-        // identity test is allowed to forgive.
-        solve_projection_with_missing_info(
-            scores,
-            alignment_out,
-            conditioning_out,
-            &missing_info_storage,
-            projection_global_info_packed,
-            normalization,
-            components,
-            packed_info_size,
-            model_variants,
-            opts.on_zero_alignment,
-        );
-        Ok(())
-    }
-
-    pub fn model(&self) -> &'model HwePcaModel {
-        self.model
-    }
-}
-
-/// What the solver can certify about one sample's answer.
-///
-/// See [`PROJECTION_CONDITIONING_COLUMNS`] for the meaning of each field; this
-/// is the in-flight form of those three columns.
-#[derive(Clone, Copy, Debug)]
-struct SampleConditioning {
-    lambda_min_lower: f64,
-    condition_upper: f64,
-    ridge_relative: f64,
-}
-
-impl SampleConditioning {
-    /// A fully observed sample of a model whose loadings are orthonormal: the
-    /// system is `I`, so every bound is attained and nothing was regularized.
-    /// Written literally rather than measured, because the exact path never
-    /// forms a factor to measure.
-    const EXACT: Self = Self {
-        lambda_min_lower: 1.0,
-        condition_upper: 1.0,
-        ridge_relative: 0.0,
-    };
-
-    /// The sample produced no score. `0` and `∞` are the honest limits of the
-    /// two bounds, and the ridge is `NaN` because no system was ever solved.
-    const UNSOLVED: Self = Self {
-        lambda_min_lower: 0.0,
-        condition_upper: f64::INFINITY,
-        ridge_relative: f64::NAN,
-    };
-
-    /// The caller did not ask for conditioning, so no bound was computed. These
-    /// values are never written anywhere — the output buffer is absent in
-    /// exactly the cases that produce this — and are `NaN` so that a future
-    /// wiring mistake shows up as `NaN` rather than as a confident `0.0`.
-    const UNMEASURED: Self = Self {
-        lambda_min_lower: f64::NAN,
-        condition_upper: f64::NAN,
-        ridge_relative: f64::NAN,
-    };
-}
-
-/// When and by how much a projection solve is allowed to regularize.
-///
-/// Computed once from the model's global information matrix and applied
-/// identically to every sample, which is what makes two backends solving the
-/// same sample agree: the decision never depends on per-sample rounding.
-#[derive(Clone, Copy)]
-struct RidgePolicy {
-    /// Added to the diagonal when some direction of a sample's system falls
-    /// below the retention floor. Relative to the model's mean eigenvalue, not
-    /// an absolute constant, so it means the same thing whatever the loadings
-    /// are scaled like.
-    ridge: f64,
-    /// Mean eigenvalue of the global system — the scale the applied ridge is
-    /// reported against.
-    mean_eigenvalue: f64,
-}
-
-impl RidgePolicy {
-    fn new(global_trace: f64, components: usize) -> Self {
-        let mean_eigenvalue = if components > 0 {
-            global_trace / components as f64
-        } else {
-            0.0
-        };
-        let ridge = mean_eigenvalue * MIN_RETAINED_INFORMATION_FRACTION;
+impl<'m> Projector<'m> {
+    /// `people` are those of the dataset to project, from a multiple of [`PEOPLE`].
+    pub fn new(model: &'m ProjectionModel, people: Range<usize>) -> Self {
+        assert_eq!(people.start % PEOPLE, 0);
         Self {
-            ridge,
-            mean_eigenvalue,
+            model,
+            sums: vec![0.0; people.len() * model.components()],
+            missing: vec![0; people.len()],
+            gaps: vec![Vec::new(); people.len().div_ceil(GAP_PEOPLE)],
+            rows: Vec::new(),
+            people,
         }
     }
 
-    fn relative(self, ridge: f64) -> f64 {
-        if self.mean_eigenvalue > 0.0 {
-            ridge / self.mean_eigenvalue
-        } else {
-            0.0
-        }
-    }
-}
-
-struct ProjectionSolveBase {
-    diag_indices: Vec<usize>,
-    global_diag: Vec<f64>,
-    /// The global information matrix `VᵀV` itself — no ridge. Every per-sample
-    /// system is this matrix minus the mass the sample is missing, so a ridge
-    /// baked in here would ride into every solve whether or not it was needed.
-    base_info: Vec<f64>,
-    base_factor: Vec<f64>,
-    base_factor_ready: bool,
-    global_trace: f64,
-    base_alignment: Vec<f64>,
-    /// `VᵀV == I` to within the accumulation's own rounding error, so a fully
-    /// observed sample needs no solve at all.
-    info_is_identity: bool,
-    /// Retained-mass trace below which a sample is declared undetermined.
-    information_floor: f64,
-    policy: RidgePolicy,
-    /// Conditioning of `base_factor`, i.e. of every fully observed sample that
-    /// still has to go through the solver. Measured once here rather than per
-    /// sample, since the matrix is the same one every time.
-    base_conditioning: SampleConditioning,
-}
-
-fn build_projection_solve_base(
-    global_info_packed: &[f64],
-    normalization: &[f64],
-    components: usize,
-    accumulated_variants: usize,
-) -> ProjectionSolveBase {
-    let diag_indices: Vec<usize> = (0..components)
-        .map(|k| packed_tri_index(components, k, k))
-        .collect();
-    let global_diag: Vec<f64> = diag_indices
-        .iter()
-        .map(|&idx| global_info_packed[idx])
-        .collect();
-    let base_info = build_dense_lower_info_matrix(global_info_packed, components);
-    let global_trace: f64 = global_diag.iter().sum();
-    // The ridge and the retention floor are fractions of the model's information.
-    // `global_info_packed` is the model's own matrix on every path, and a gap is
-    // information the sample is missing, so how a caller spelled its gaps cannot
-    // move either.
-    let policy = RidgePolicy::new(global_trace, components);
-    let base_norm = symmetric_lower_one_norm(&base_info, components);
-
-    let mut base_factor = base_info.clone();
-    let base_ridge =
-        factorize_with_directional_ridge(&mut base_factor, components, policy, |restored| {
-            restored.copy_from_slice(&base_info[..components * components])
-        });
-    let base_factor_ready = base_ridge.is_some();
-    let mut inverse_column = vec![0.0f64; components];
-    let base_conditioning = match base_ridge {
-        Some(ridge) => measure_conditioning_from_factor(
-            &base_factor,
-            components,
-            base_norm + ridge,
-            policy.relative(ridge),
-            &mut inverse_column,
-        ),
-        None => SampleConditioning::UNSOLVED,
-    };
-
-    let base_alignment = global_diag
-        .iter()
-        .enumerate()
-        .map(|(k, &mass)| retained_alignment(mass, normalization.get(k).copied().unwrap_or(0.0)))
-        .collect();
-
-    ProjectionSolveBase {
-        diag_indices,
-        global_diag,
-        base_info,
-        base_factor,
-        base_factor_ready,
-        global_trace,
-        base_alignment,
-        info_is_identity: information_matrix_is_identity(
-            global_info_packed,
-            components,
-            accumulated_variants,
-        ),
-        information_floor: global_trace * MIN_RETAINED_INFORMATION_FRACTION,
-        policy,
-        base_conditioning,
-    }
-}
-
-/// Is the global information matrix the identity?
-///
-/// This is the question the projection turns on. `global_info_packed` holds
-/// `VᵀV`; when the loadings are orthonormal it is `I`, the least squares system
-/// for a fully observed sample is `I ŝ = Vᵀy`, and the projection is just
-/// `Vᵀy`. Solving it anyway is not merely
-/// wasted work: the accumulated matrix is `I` plus rounding, so the solve
-/// *injects* that rounding into the scores instead of removing anything.
-///
-/// The tolerance is therefore the accumulation's own error and nothing more.
-/// `global_info_packed` is a running sum of `accumulated_variants` products;
-/// recursive summation of `n` terms has forward error bounded by `n·ε·Σ|terms|`,
-/// and each diagonal entry sums `‖V_k‖² = 1`, so `n·ε` bounds the relative
-/// deviation. Deviations larger than that are real structure — a
-/// non-orthonormal basis — and must go to the solver.
-fn information_matrix_is_identity(
-    global_info_packed: &[f64],
-    components: usize,
-    accumulated_variants: usize,
-) -> bool {
-    if components == 0 {
-        return false;
-    }
-    // Scaled to what this accumulation could have lost to summation, and
-    // nothing wider.
-    //
-    // An absolute floor was tried here and withdrawn: admitting a fixed
-    // relative distortion (1e-10) let two encodings of the *same* missing data
-    // fall on opposite sides of the test — one skipping the solve as close
-    // enough to the identity, the other solving — so results depended on how a
-    // caller happened to express a gap rather than on the data. A tolerance
-    // that decides whether to solve at all has to be tighter than the
-    // difference between two paths that must agree.
-    let tolerance =
-        (accumulated_variants.max(1) as f64) * f64::EPSILON * PROJECTION_IDENTITY_ROUNDING_UNITS;
-    let mut idx = 0usize;
-    for row in 0..components {
-        for col in row..components {
-            let expected = if row == col { 1.0 } else { 0.0 };
-            // Negated so that a NaN entry fails the test rather than passing it.
-            if !((global_info_packed[idx] - expected).abs() <= tolerance) {
-                return false;
-            }
-            idx += 1;
-        }
-    }
-    true
-}
-
-/// Cholesky-factorize `info` in place, retrying once with the policy's ridge if
-/// any direction of the system falls below its pivot floor. Returns the ridge
-/// actually applied — `0.0` when the raw system was well determined, which is
-/// the case this is written for — or `None` when even the ridged retry fails.
-///
-/// The trigger is a factorization that fails outright, a deliberately narrow
-/// condition: Cholesky completes on systems with condition numbers around
-/// `1e15`, so this fires only where the arithmetic genuinely cannot call the
-/// matrix positive definite. A sample that factors but remains badly determined
-/// is not propped up — it is reported through [`SampleConditioning`], leaving
-/// the judgement with the caller instead of hiding it behind a constant.
-///
-/// A pivot-magnitude trigger was tried here and withdrawn. Catching a direction
-/// that carries almost no information, even though the matrix still factors, is
-/// the better idea in principle. But any threshold on a pivot is a
-/// discontinuity, and two encodings of the same missing data — a gapped source
-/// and explicit NaNs — differ by rounding, so a pivot near the threshold lands
-/// above it on one path and below it on the other. One sample was ridged and
-/// its twin was not, and the scores diverged by the ridge scale. Whether a
-/// sample is ridged cannot depend on how its gaps were spelled; outright
-/// failure is the one trigger both paths always agree on.
-///
-/// `restore` must rewrite `info` with the unridged system, since factorization
-/// is destructive and the retry needs the matrix back. Rebuilding costs nothing
-/// in the overwhelmingly common case, where the first attempt succeeds and
-/// `restore` is never called.
-///
-/// A system that factors but remains badly determined is not propped up at all;
-/// it is reported through [`SampleConditioning`], which leaves the judgement
-/// with the caller instead of burying it in a constant.
-fn factorize_with_directional_ridge<F>(
-    info: &mut [f64],
-    components: usize,
-    policy: RidgePolicy,
-    mut restore: F,
-) -> Option<f64>
-where
-    F: FnMut(&mut [f64]),
-{
-    // The retention floor holds per direction, not only for the trace. A pivot is
-    // the information along one axis that the axes before it leave unexplained,
-    // and a pivot below the floor is an axis the kept markers do not determine.
-    // Testing only its sign let rounding decide: two backends accumulating the
-    // same singular system could land on opposite signs, one dividing by a
-    // rounding-sized pivot and the other applying the ridge.
-    if factorize_spd_lower_in_place(info, components, policy.ridge) {
-        return Some(0.0);
+    /// Forgets every variant added.
+    pub fn restart(&mut self) {
+        *self = Self::new(self.model, self.people.clone());
     }
 
-    // No scale to build a ridge from means there is nothing honest left to try.
-    if !(policy.ridge > 0.0) {
-        return None;
-    }
-
-    restore(info);
-    for k in 0..components {
-        info[k * components + k] += policy.ridge;
-    }
-    if factorize_spd_lower_in_place(info, components, 0.0) {
-        Some(policy.ridge)
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn relative_ridge(ridge: f64, mean_eigenvalue: f64) -> f64 {
-    if mean_eigenvalue > 0.0 {
-        ridge / mean_eigenvalue
-    } else {
-        0.0
-    }
-}
-
-/// `‖A‖₁` for the symmetric matrix whose lower triangle is stored in `a`.
-///
-/// Used as an upper bound on `λ_max`. `‖A‖₂ ≤ sqrt(‖A‖₁‖A‖_∞)`, and the two are
-/// equal for a symmetric matrix, so `‖A‖₁` bounds the spectral norm. It is much
-/// tighter than the trace — for a well-conditioned system it is nearly exact,
-/// whereas the trace is loose by up to a factor of `k`.
-fn symmetric_lower_one_norm(a: &[f64], n: usize) -> f64 {
-    let mut norm = 0.0f64;
-    for col in 0..n {
-        let mut sum = 0.0f64;
-        for row in 0..n {
-            // Only the lower triangle is populated; read the mirror entry above
-            // the diagonal.
-            let value = if row >= col {
-                a[row * n + col]
-            } else {
-                a[col * n + row]
-            };
-            sum += value.abs();
-        }
-        if sum > norm {
-            norm = sum;
-        }
-    }
-    norm
-}
-
-/// Bound the conditioning of an already-factorized SPD system.
-///
-/// `A⁻¹` is formed one column at a time by back-solving against the unit
-/// vectors, which costs `k` triangular solve pairs. Two upper bounds on
-/// `‖A⁻¹‖₂` fall out of those columns — the Frobenius norm and the 1-norm — and
-/// the smaller is kept, because neither dominates: Frobenius is tighter for a
-/// matrix with one small eigenvalue, the 1-norm is exact for a diagonal one
-/// (and so reports `λ_min = 1` for the identity rather than `1/√k`).
-///
-/// Both results are bounds, not estimates, and both err toward reporting the
-/// sample as *less* determined than it is. A caller can act on
-/// `lambda_min_lower` being large; it cannot be misled by it.
-fn measure_conditioning_from_factor(
-    factor: &[f64],
-    components: usize,
-    spectral_norm_upper: f64,
-    ridge_relative: f64,
-    column: &mut [f64],
-) -> SampleConditioning {
-    let mut frobenius_sq = 0.0f64;
-    let mut one_norm = 0.0f64;
-    for j in 0..components {
-        column[..components].fill(0.0);
-        column[j] = 1.0;
-        if !solve_cholesky_factor_in_place(factor, &mut column[..components], components) {
-            return SampleConditioning {
-                ridge_relative,
-                ..SampleConditioning::UNSOLVED
-            };
-        }
-        let mut column_sum = 0.0f64;
-        for &value in &column[..components] {
-            frobenius_sq += value * value;
-            column_sum += value.abs();
-        }
-        if column_sum > one_norm {
-            one_norm = column_sum;
-        }
-    }
-
-    let inverse_norm_upper = frobenius_sq.sqrt().min(one_norm);
-    if !(inverse_norm_upper > 0.0) || !inverse_norm_upper.is_finite() {
-        return SampleConditioning {
-            ridge_relative,
-            ..SampleConditioning::UNSOLVED
-        };
-    }
-    SampleConditioning {
-        lambda_min_lower: inverse_norm_upper.recip(),
-        condition_upper: spectral_norm_upper * inverse_norm_upper,
-        ridge_relative,
-    }
-}
-
-/// Solve one sample's weighted least squares system in place.
-///
-/// `info` arrives holding the sample's information matrix and leaves holding its
-/// Cholesky factor; `rhs` arrives holding `VᵀΩy` and leaves holding the scores.
-/// `restore` must be able to rewrite `info` with that same information matrix,
-/// for the ridge ladder to retry from.
-///
-/// Returns `None` for a system that could not be solved at all — the caller must
-/// then write the sample out as undetermined rather than as a number.
-fn solve_sample_information_system<F>(
-    info: &mut [f64],
-    rhs: &mut [f64],
-    column: &mut [f64],
-    components: usize,
-    trace: f64,
-    policy: RidgePolicy,
-    want_conditioning: bool,
-    mut restore: F,
-) -> Option<SampleConditioning>
-where
-    F: FnMut(&mut [f64]),
-{
-    let mean_eigenvalue = if components > 0 {
-        trace / components as f64
-    } else {
-        0.0
-    };
-    // Must be read before the factorization, which overwrites the matrix.
-    let matrix_norm = if want_conditioning {
-        symmetric_lower_one_norm(info, components)
-    } else {
-        0.0
-    };
-
-    // The policy comes from the caller, computed once from the model's global
-    // system. Rebuilding it per sample from that sample's own trace would make
-    // the ridge decision depend on which markers happened to be missing, which
-    // is exactly the per-sample rounding dependence the shared policy exists to
-    // rule out.
-    let ridge = factorize_with_directional_ridge(info, components, policy, &mut restore)?;
-    if !solve_cholesky_factor_in_place(info, rhs, components) {
-        return None;
-    }
-    if !want_conditioning {
-        return Some(SampleConditioning::UNMEASURED);
-    }
-    // The ridge lifts every column sum of the (positive-diagonal) system by
-    // exactly `ridge`, so the bound carries over to the matrix actually solved.
-    Some(measure_conditioning_from_factor(
-        info,
-        components,
-        matrix_norm + ridge,
-        relative_ridge(ridge, mean_eigenvalue),
-        column,
-    ))
-}
-
-/// Addresses of the per-sample output surfaces, each with its *real* (padded)
-/// column stride.
-///
-/// faer matrices are column-major with `row_stride == 1`, but the column stride
-/// is padded for alignment and is NOT generally equal to `n_samples`. Indexing
-/// with `n_samples` would write component `k >= 1` into inter-column padding —
-/// corrupting the scores and leaving the diagnostics zero — whenever
-/// `n_samples` is not faer-aligned.
-///
-/// The addresses are held as integers so the bundle is `Send`, which is what
-/// lets the per-sample solves run across rayon chunks; `as_pointers` converts
-/// once inside each chunk. Bundling them also means a surface added here cannot
-/// be wired into one writer and forgotten in another.
-#[derive(Clone, Copy)]
-struct SampleOutputAddresses {
-    scores: usize,
-    scores_stride: usize,
-    alignment: Option<usize>,
-    alignment_stride: usize,
-    conditioning: Option<usize>,
-    conditioning_stride: usize,
-}
-
-#[derive(Clone, Copy)]
-struct SampleOutputs {
-    scores: *mut f64,
-    scores_stride: usize,
-    alignment: Option<*mut f64>,
-    alignment_stride: usize,
-    conditioning: Option<*mut f64>,
-    conditioning_stride: usize,
-}
-
-fn column_major_address(matrix: &mut MatMut<'_, f64>, message: &'static str) -> (usize, usize) {
-    let col_major = matrix.rb_mut().try_as_col_major_mut().expect(message);
-    let stride = col_major.col_stride() as usize;
-    (col_major.as_ptr_mut() as usize, stride)
-}
-
-impl SampleOutputAddresses {
-    fn new(
-        scores: &mut MatMut<'_, f64>,
-        alignment: &mut Option<MatMut<'_, f64>>,
-        conditioning: &mut Option<MatMut<'_, f64>>,
-    ) -> Self {
-        let (scores_address, scores_stride) = column_major_address(
-            scores,
-            "projection output matrix must be column-major (row_stride == 1)",
-        );
-        let alignment = alignment.as_mut().map(|matrix| {
-            column_major_address(
-                matrix,
-                "projection alignment matrix must be column-major (row_stride == 1)",
-            )
-        });
-        let conditioning = conditioning.as_mut().map(|matrix| {
-            column_major_address(
-                matrix,
-                "projection conditioning matrix must be column-major (row_stride == 1)",
-            )
-        });
-
-        Self {
-            scores: scores_address,
-            scores_stride,
-            alignment: alignment.map(|(address, _)| address),
-            alignment_stride: alignment.map(|(_, stride)| stride).unwrap_or(0),
-            conditioning: conditioning.map(|(address, _)| address),
-            conditioning_stride: conditioning.map(|(_, stride)| stride).unwrap_or(0),
-        }
-    }
-
-    fn as_pointers(self) -> SampleOutputs {
-        SampleOutputs {
-            scores: self.scores as *mut f64,
-            scores_stride: self.scores_stride,
-            alignment: self.alignment.map(|address| address as *mut f64),
-            alignment_stride: self.alignment_stride,
-            conditioning: self.conditioning.map(|address| address as *mut f64),
-            conditioning_stride: self.conditioning_stride,
-        }
-    }
-
-    fn wants_conditioning(self) -> bool {
-        self.conditioning.is_some()
-    }
-}
-
-impl SampleOutputs {
-    /// Read back the accumulated `VᵀΩy` for one sample. The scores matrix doubles
-    /// as the right-hand side buffer until the solve overwrites it.
-    fn read_rhs(self, sample: usize, components: usize, rhs: &mut [f64]) {
-        for k in 0..components {
-            rhs[k] = unsafe { *self.scores.add(k * self.scores_stride + sample) };
-        }
-    }
-
-    fn write_scores(self, sample: usize, components: usize, values: &[f64]) {
-        for k in 0..components {
-            unsafe {
-                *self.scores.add(k * self.scores_stride + sample) = values[k];
-            }
-        }
-    }
-
-    fn write_alignment(self, sample: usize, values: &[f64]) {
-        if let Some(alignment) = self.alignment {
-            for (k, &value) in values.iter().enumerate() {
-                unsafe {
-                    *alignment.add(k * self.alignment_stride + sample) = value;
-                }
-            }
-        }
-    }
-
-    fn write_conditioning(self, sample: usize, conditioning: SampleConditioning) {
-        if let Some(base) = self.conditioning {
-            unsafe {
-                *base.add(sample) = conditioning.lambda_min_lower;
-                *base.add(self.conditioning_stride + sample) = conditioning.condition_upper;
-                *base.add(2 * self.conditioning_stride + sample) = conditioning.ridge_relative;
-            }
-        }
-    }
-
-    /// Mark a sample as undetermined: no score, no retained alignment, and a
-    /// conditioning row that says as much.
-    fn write_undetermined(
-        self,
-        sample: usize,
-        components: usize,
-        zero_action: ZeroAlignmentAction,
-    ) {
-        let score_value = match zero_action {
-            ZeroAlignmentAction::Zero => 0.0,
-            ZeroAlignmentAction::NaN => f64::NAN,
-        };
-        for k in 0..components {
-            unsafe {
-                *self.scores.add(k * self.scores_stride + sample) = score_value;
-            }
-        }
-        if let Some(alignment) = self.alignment {
-            for k in 0..components {
-                unsafe {
-                    *alignment.add(k * self.alignment_stride + sample) = 0.0;
-                }
-            }
-        }
-        self.write_conditioning(sample, SampleConditioning::UNSOLVED);
-    }
-}
-
-#[inline]
-fn retained_alignment(mass: f64, normalization: f64) -> f64 {
-    if mass > 0.0 && normalization > 0.0 {
-        (mass / normalization).sqrt()
-    } else {
-        0.0
-    }
-}
-
-fn solve_projection_with_missing_info(
-    mut scores: MatMut<'_, f64>,
-    mut alignment_out: Option<MatMut<'_, f64>>,
-    mut conditioning_out: Option<MatMut<'_, f64>>,
-    missing_info_storage: &[f64],
-    global_info_packed: &[f64],
-    normalization: &[f64],
-    components: usize,
-    packed_info_size: usize,
-    accumulated_variants: usize,
-    zero_action: ZeroAlignmentAction,
-) {
-    let n_samples = scores.nrows();
-    let solve_base = build_projection_solve_base(
-        global_info_packed,
-        normalization,
-        components,
-        accumulated_variants,
-    );
-    let outputs =
-        SampleOutputAddresses::new(&mut scores, &mut alignment_out, &mut conditioning_out);
-    let want_conditioning = outputs.wants_conditioning();
-    let solve_chunk = projection_solve_sample_chunk(n_samples);
-    let solve_chunks = n_samples.div_ceil(solve_chunk);
-
-    (0..solve_chunks).into_par_iter().for_each_init(
-        || {
-            (
-                vec![0.0f64; components * components],
-                vec![0.0f64; components],
-                vec![0.0f64; components],
-                vec![0.0f64; components],
-                vec![0.0f64; components],
-            )
-        },
-        |(info_matrix, rhs, diag_mass, alignment_values, inverse_column), chunk_idx| {
-            let outputs = outputs.as_pointers();
-            let sample_start = chunk_idx * solve_chunk;
-            let sample_end = (sample_start + solve_chunk).min(n_samples);
-
-            for sample in sample_start..sample_end {
-                let info_offset = sample * packed_info_size;
-                let missing_packed =
-                    &missing_info_storage[info_offset..info_offset + packed_info_size];
-
-                // Retained mass per component, and the trace it sums to. The
-                // trace is formed as `global - missing` rather than by summing
-                // `diag_mass`, so that a fully observed sample subtracts an
-                // exact zero and lands on `missing_trace == 0.0` exactly.
-                let mut missing_trace = 0.0f64;
-                for (k, &diag_idx) in solve_base.diag_indices.iter().enumerate() {
-                    let missing_mass = missing_packed[diag_idx];
-                    missing_trace += missing_mass;
-                    diag_mass[k] = solve_base.global_diag[k] - missing_mass;
-                }
-                let trace = solve_base.global_trace - missing_trace;
-
-                if trace <= solve_base.information_floor {
-                    outputs.write_undetermined(sample, components, zero_action);
-                    continue;
-                }
-
-                // `missing_info` is a sum of positive-semidefinite rank-one
-                // terms, so a zero trace means the whole matrix is zero: this
-                // sample's system is exactly the global one.
-                let fully_observed = missing_trace == 0.0;
-
-                // The exact case. `VᵀΩV = I` and nothing is missing, so the
-                // weighted least squares system is `I ŝ = Vᵀy` and the answer is
-                // already sitting in `scores`. There is no solve to skip a ridge
-                // in — there is no solve at all, and running one would only feed
-                // the scores the accumulated matrix's rounding error.
-                if fully_observed && solve_base.info_is_identity {
-                    outputs.write_alignment(sample, &solve_base.base_alignment);
-                    outputs.write_conditioning(sample, SampleConditioning::EXACT);
-                    continue;
-                }
-
-                outputs.read_rhs(sample, components, rhs);
-
-                let conditioning = if fully_observed && solve_base.base_factor_ready {
-                    solve_cholesky_factor_in_place(
-                        &solve_base.base_factor,
-                        &mut rhs[..components],
-                        components,
-                    )
-                    .then_some(solve_base.base_conditioning)
-                } else {
-                    fill_sample_info_matrix(
-                        info_matrix,
-                        &solve_base.base_info,
-                        missing_packed,
-                        components,
-                    );
-                    solve_sample_information_system(
-                        info_matrix,
-                        &mut rhs[..components],
-                        inverse_column,
-                        components,
-                        trace,
-                        solve_base.policy,
-                        want_conditioning,
-                        |restored| {
-                            fill_sample_info_matrix(
-                                restored,
-                                &solve_base.base_info,
-                                missing_packed,
-                                components,
-                            )
-                        },
-                    )
-                };
-
-                match conditioning {
-                    Some(conditioning) => {
-                        outputs.write_scores(sample, components, rhs);
-                        if outputs.alignment.is_some() {
-                            if fully_observed {
-                                outputs.write_alignment(sample, &solve_base.base_alignment);
-                            } else {
-                                for k in 0..components {
-                                    alignment_values[k] = retained_alignment(
-                                        diag_mass[k],
-                                        normalization.get(k).copied().unwrap_or(0.0),
-                                    );
-                                }
-                                outputs.write_alignment(sample, &alignment_values[..components]);
-                            }
-                        }
-                        outputs.write_conditioning(sample, conditioning);
-                    }
-                    None => outputs.write_undetermined(sample, components, zero_action),
-                }
-            }
-        },
-    );
-}
-
-fn standardize_projection_block(
-    scaler: &HweScaler,
-    block: MatMut<'_, f64>,
-    offset: usize,
-    filled: usize,
-    par: Par,
-) {
-    scaler.standardize_block(block, offset..offset + filled, par);
-}
-
-/// Variants one streamed projection block holds: the fit's block width, or
-/// fewer when that many for every projected sample would pass the tile budget.
-/// The block sets only memory. Each score sums fixed windows of model variants
-/// whatever blocks the source delivers (see [`accumulate_dense_projection_window`]).
-fn projection_block_capacity(projected_samples: usize, n_variants: usize) -> usize {
-    if n_variants == 0 {
-        return 1;
-    }
-    let bytes_per_variant = projected_samples.saturating_mul(size_of::<f64>()).max(1);
-    DEFAULT_BLOCK_WIDTH
-        .min(n_variants)
-        .min((PROJECTION_BLOCK_BUDGET_BYTES / bytes_per_variant).max(1))
-}
-
-/// Bytes of standardized genotypes one streamed projection block holds at most.
-const PROJECTION_BLOCK_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-
-/// Adds one delivered block's variants in `variants` to each sample's open
-/// window sum, `sum = fma(x, v, sum)` per term in variant order. A window is
-/// `DEFAULT_BLOCK_WIDTH` model variants counted from the first. The caller adds
-/// a finished window to the score, and a score is therefore the same sum of the
-/// same window sums however many samples, blocks or threads computed it: a
-/// sample's row reads only that sample's calls, and the fused product rounds
-/// once, the same on every host. Rows and loadings are `width` wide, whole
-/// four-wide lanes; each lane holds four components' separate chains, so the
-/// lane width decides nothing but the speed.
-fn accumulate_dense_projection_window(
-    block: &[f64],
-    n_samples: usize,
-    variants: Range<usize>,
-    loadings_rows: &[f64],
-    width: usize,
-    window_sums: &mut [f64],
-) {
-    const ROWS: usize = 64;
-    let segment = variants.len();
-    let (loadings, _) = loadings_rows[variants.start * width..variants.end * width].as_chunks::<4>();
-    window_sums
-        .par_chunks_mut(ROWS * width)
-        .enumerate()
-        .for_each(|(chunk, sums)| {
-            let first = chunk * ROWS;
-            for (person, row) in sums.chunks_exact_mut(width).enumerate() {
-                let (row, _) = row.as_chunks_mut::<4>();
-                let lanes = row.len();
-                let first_call = variants.start * n_samples + first + person;
-                // At most eight lanes stay in registers at once; wider rows go
-                // eight lanes at a time, and every component's chain still runs
-                // through the window's variants in order.
-                let mut start = 0;
-                while start < lanes {
-                    let group = (lanes - start).min(8);
-                    let sums = &mut row[start..start + group];
-                    let loadings = &loadings[start..];
-                    macro_rules! lanes {
-                        ($($lanes:literal)*) => {
-                            match group {
-                                $($lanes => add_person_window::<$lanes>(
-                                    sums, block, first_call, n_samples, loadings, lanes, segment,
-                                ),)*
-                                _ => unreachable!("a lane group holds one to eight lanes"),
-                            }
-                        };
-                    }
-                    lanes!(1 2 3 4 5 6 7 8);
-                    start += group;
-                }
-            }
-        });
-}
-
-/// `LANES` lanes of one person's window sums held in registers across the
-/// window's variants: per variant, one broadcast call and one fused
-/// multiply-add per lane. The person's calls start at `block[first_call]`,
-/// one variant `call_stride` apart; `loadings` starts at the group's first
-/// lane, one variant `stride` lanes apart.
-#[inline(always)]
-fn add_person_window<const LANES: usize>(
-    sums: &mut [[f64; 4]],
-    block: &[f64],
-    first_call: usize,
-    call_stride: usize,
-    loadings: &[[f64; 4]],
-    stride: usize,
-    segment: usize,
-) {
-    let mut acc = [Simd::<f64, 4>::splat(0.0); LANES];
-    for lane in 0..LANES {
-        acc[lane] = Simd::from_array(sums[lane]);
-    }
-    for (variant, loadings) in loadings.chunks(stride).take(segment).enumerate() {
-        let call = Simd::splat(block[first_call + variant * call_stride]);
-        let loadings = &loadings[..LANES];
-        for lane in 0..LANES {
-            acc[lane] = call.mul_add(Simd::from_array(loadings[lane]), acc[lane]);
-        }
-    }
-    for lane in 0..LANES {
-        sums[lane] = acc[lane].to_array();
-    }
-}
-
-/// Adds every sample's finished window sum to its score and opens the next
-/// window at zero.
-fn add_dense_projection_window(
-    window_sums: &mut [f64],
-    width: usize,
-    scores: &mut [f64],
-    components: usize,
-) {
-    const ROWS: usize = 512;
-    scores
-        .par_chunks_mut(ROWS * components)
-        .zip(window_sums.par_chunks_mut(ROWS * width))
-        .for_each(|(scores, sums)| {
-            for (score, sum) in scores.chunks_exact_mut(components).zip(sums.chunks_exact_mut(width)) {
-                for (score, &value) in score.iter_mut().zip(sum.iter()) {
-                    *score += value;
-                }
-                sum.fill(0.0);
-            }
-        });
-}
-
-#[inline]
-fn packed_tri_size(components: usize) -> usize {
-    components.saturating_mul(components.saturating_add(1)) / 2
-}
-
-#[inline]
-fn packed_tri_index(components: usize, row: usize, col: usize) -> usize {
-    debug_assert!(row <= col);
-    debug_assert!(col < components);
-    row * components - (row * row.saturating_sub(1)) / 2 + (col - row)
-}
-
-fn project_from_packed_hard_calls<P>(
-    packed: HardCallPacked<'_>,
-    gaps: &[bool],
-    n_samples: usize,
-    expected_variants: usize,
-    components: usize,
-    packed_score_vectors: &[f64],
-    scaler: &HweScaler,
-    loadings: faer::MatRef<'_, f64>,
-    scores: &mut MatMut<'_, f64>,
-    missing_info_storage: &mut [f64],
-    progress: &P,
-) -> Result<(), HwePcaError>
-where
-    P: ProjectionProgressObserver,
-{
-    if packed.n_variants() < expected_variants {
-        return Err(HwePcaError::InvalidInput(
-            "VariantBlockSource terminated early during projection",
-        ));
-    }
-    if packed_score_vectors.len()
-        < expected_variants
-            .saturating_mul(components)
-            .saturating_mul(3)
-    {
-        return Err(HwePcaError::InvalidInput(
-            "Projection model cache does not match fitted model dimensions",
-        ));
-    }
-
-    let freqs = scaler.allele_frequencies();
-    let scales = scaler.variant_scales();
-    if freqs.len() < expected_variants || scales.len() < expected_variants {
-        return Err(HwePcaError::InvalidInput(
-            "Projection variant dimension must match fitted model",
-        ));
-    }
-
-    let packed_info_size = packed_tri_size(components);
-    let block_variants = packed_projection_variant_block(components, expected_variants);
-    let sample_chunk = packed_projection_sample_chunk(n_samples);
-    eprintln!(
-        "> Projection packed batch: {block_variants} variants/block; {sample_chunk} samples/chunk"
-    );
-    let mut scores_row_major = vec![0.0f64; n_samples * components];
-    // Model variants the dataset lacks leave the per-sample pass: their scores
-    // are zero, and the caller adds their information loss to every sample at
-    // once. On a sparse overlap that is almost the whole model.
-    let present_order = gaps.contains(&true).then(|| {
-        (0..expected_variants)
-            .filter(|&variant| !gaps[variant])
-            .collect::<Vec<usize>>()
-    });
-    let mut processed = 0usize;
-    let mut block_info_contrib = vec![0.0f64; block_variants * packed_info_size];
-    let mut block_variant_bytes: Vec<&[u8]> = Vec::with_capacity(block_variants);
-    let mut block_swapped = vec![false; block_variants];
-
-    // Positions in `present_order` when it is set, model variants otherwise.
-    let total_variants = present_order.as_ref().map_or(expected_variants, Vec::len);
-    let mut gathered_score_vectors = Vec::<f64>::new();
-    while processed < total_variants {
-        let filled = (total_variants - processed).min(block_variants);
-        let block_order = present_order
-            .as_deref()
-            .map(|order| &order[processed..processed + filled]);
-        block_variant_bytes.clear();
-        let score_len = filled * components * 3;
-        let block_score_vectors = match block_order {
-            None => {
-                &packed_score_vectors
-                    [processed * components * 3..processed * components * 3 + score_len]
-            }
-            Some(order) => {
-                gathered_score_vectors.clear();
-                for &variant in order {
-                    gathered_score_vectors.extend_from_slice(
-                        &packed_score_vectors
-                            [variant * components * 3..(variant + 1) * components * 3],
-                    );
-                }
-                &gathered_score_vectors[..]
-            }
-        };
-        for j_local in 0..filled {
-            let j_global = block_order.map_or(processed + j_local, |order| order[j_local]);
-            let bytes = packed.slice(j_global, 1).ok_or(HwePcaError::InvalidInput(
-                "VariantBlockSource terminated early during projection",
-            ))?;
-            block_variant_bytes.push(bytes);
-            let swapped = packed.match_kind(j_global) == MatchKind::Swap;
-            block_swapped[j_local] = swapped;
-
-            populate_packed_info_contrib_from_model_row(
-                loadings,
-                components,
-                j_global,
-                &mut block_info_contrib
-                    [j_local * packed_info_size..(j_local + 1) * packed_info_size],
-            );
-        }
-
-        accumulate_packed_cpu_block_row_major(
-            &block_variant_bytes,
-            block_score_vectors,
-            &block_swapped[..filled],
-            &block_info_contrib[..filled * packed_info_size],
-            sample_chunk,
-            components,
-            packed_info_size,
-            &mut scores_row_major,
-            missing_info_storage,
-        );
-
-        processed += filled;
-        let covered = block_order.map_or(processed, |order| order[filled - 1] + 1);
-        progress.on_stage_advance(ProjectionProgressStage::Projection, covered);
-    }
-
-    if present_order.is_some() {
-        progress.on_stage_advance(ProjectionProgressStage::Projection, expected_variants);
-    }
-
-    for sample in 0..n_samples {
-        let score_offset = sample * components;
-        for k in 0..components {
-            scores[(sample, k)] = scores_row_major[score_offset + k];
-        }
-    }
-
-    Ok(())
-}
-
-#[inline(always)]
-fn add_score_vector(dst: &mut [f64], src: &[f64]) {
-    debug_assert_eq!(dst.len(), src.len());
-    let (dst_chunks, dst_remainder) = dst.as_chunks_mut::<4>();
-    let (src_chunks, src_remainder) = src.as_chunks::<4>();
-    for (dst_chunk, src_chunk) in dst_chunks.iter_mut().zip(src_chunks.iter()) {
-        let sum = Simd::<f64, 4>::from_array(*dst_chunk) + Simd::<f64, 4>::from_array(*src_chunk);
-        *dst_chunk = sum.to_array();
-    }
-    for (dst, src) in dst_remainder.iter_mut().zip(src_remainder.iter()) {
-        *dst += *src;
-    }
-}
-
-/// Two PLINK calls select one contiguous pair of contribution vectors. Missing
-/// calls contribute zero here; their information loss is recorded separately.
-fn packed_score_pair_tables(
-    block_score_vectors: &[f64],
-    block_swapped: &[bool],
-    components: usize,
-) -> Vec<f64> {
-    let pair_width = components * 2;
-    let mut tables = vec![0.0; block_swapped.len() * 16 * pair_width];
-    for ((table, vectors), &swapped) in tables
-        .chunks_exact_mut(16 * pair_width)
-        .zip(block_score_vectors.chunks_exact(3 * components))
-        .zip(block_swapped)
-    {
-        for (pair, dst) in table.chunks_exact_mut(pair_width).enumerate() {
-            for (lane, dst) in dst.chunks_exact_mut(components).enumerate() {
-                let code = (pair >> (lane * 2)) & 3;
-                let dosage = match code {
-                    0 => 0,
-                    1 => continue,
-                    2 => 1,
-                    3 => 2,
-                    _ => unreachable!(),
-                };
-                let dosage = if swapped { 2 - dosage } else { dosage };
-                dst.copy_from_slice(&vectors[dosage * components..(dosage + 1) * components]);
-            }
-        }
-    }
-    tables
-}
-
-/// Adds one group of up to four consecutive variants to every score row. The
-/// group's contributions are summed first, in variant order, and the sum is then
-/// added to the row, which is the grouped kernel's lookup entry for the same
-/// calls, bit for bit. A missing call adds nothing here where the lookup adds
-/// +0.0; that can change only the sign of a zero sum, and adding a zero of
-/// either sign leaves a score row unchanged, since a row starts at +0.0 and a
-/// sum is -0.0 only if both of its terms are.
-#[inline(always)]
-fn accumulate_packed_group_scores(
-    bytes: &[&[u8]],
-    vectors: &[f64],
-    swapped: &[bool],
-    pair_tables: Option<&[f64]>,
-    components: usize,
-    scores: &mut [f64],
-    sum: &mut [f64],
-) {
-    if let Some(tables) = pair_tables {
-        let pair_width = components * 2;
-        let table_width = 16 * pair_width;
-        for (pair, dst) in scores.chunks_mut(pair_width).enumerate() {
-            let sum = &mut sum[..dst.len()];
-            for (variant, bytes) in bytes.iter().enumerate() {
-                let codes = ((bytes[pair / 2] >> ((pair % 2) * 4)) & 15) as usize;
-                let row = &tables[variant * table_width + codes * pair_width..][..dst.len()];
-                if variant == 0 {
-                    sum.copy_from_slice(row);
-                } else {
-                    add_score_vector(sum, row);
-                }
-            }
-            add_score_vector(dst, sum);
-        }
-    } else {
-        // A small cohort does not amortize constructing the pair table. Index
-        // the model's three vectors directly; an empty slice skips missing calls.
-        let mut calls = [[&[][..]; 4]; genotype_table::VARIANTS_PER_TABLE];
-        for ((calls, vectors), &swapped) in calls
-            .iter_mut()
-            .zip(vectors.chunks_exact(3 * components))
-            .zip(swapped)
-        {
-            let (score0, rest) = vectors.split_at(components);
-            let (score1, score2) = rest.split_at(components);
-            *calls = if swapped {
-                [score2, &[], score1, score0]
-            } else {
-                [score0, &[], score1, score2]
-            };
-        }
-        let calls = &calls[..bytes.len()];
-        for (sample, dst) in scores.chunks_exact_mut(components).enumerate() {
-            let sum = &mut sum[..components];
-            sum.fill(0.0);
-            for (bytes, calls) in bytes.iter().zip(calls) {
-                let code = ((bytes[sample / 4] >> (2 * (sample % 4))) & 3) as usize;
-                for (dst, src) in sum.iter_mut().zip(calls[code]) {
-                    *dst += src;
-                }
-            }
-            add_score_vector(dst, sum);
-        }
-    }
-}
-
-fn accumulate_packed_cpu_block_row_major(
-    block_variant_bytes: &[&[u8]],
-    block_score_vectors: &[f64],
-    block_swapped: &[bool],
-    block_info_contrib: &[f64],
-    sample_chunk: usize,
-    components: usize,
-    packed_info_size: usize,
-    scores_row_major: &mut [f64],
-    missing_info_storage: &mut [f64],
-) {
-    let samples = scores_row_major.len() / components;
-    let add_missing = |dst: &mut [f64], variant: usize| {
-        add_score_vector(
-            dst,
-            &block_info_contrib[variant * packed_info_size..(variant + 1) * packed_info_size],
-        )
-    };
-    if use_grouped_projection(samples, components, block_variant_bytes.len()) {
-        accumulate_grouped_projection(
-            block_variant_bytes,
-            block_score_vectors,
-            block_swapped,
-            sample_chunk,
-            components,
-            scores_row_major,
-            missing_info_storage,
-            packed_info_size,
-            add_missing,
-        );
-    } else {
-        accumulate_direct_projection(
-            block_variant_bytes,
-            block_score_vectors,
-            block_swapped,
-            sample_chunk,
-            components,
-            scores_row_major,
-            missing_info_storage,
-            packed_info_size,
-            add_missing,
-        );
-    }
-}
-
-/// Which kernel a block takes changes its time, never its scores: both add a
-/// score row's variants four consecutive ones at a time from the block's start.
-fn use_grouped_projection(samples: usize, components: usize, variants: usize) -> bool {
-    samples >= 1024 && components <= 64 && variants >= 16
-}
-
-/// The kernel for cohorts and panels too small or too wide to repay the
-/// lookups. Each chunk of samples walks the block group by group, with each
-/// group summed as [`accumulate_packed_group_scores`] describes, and records
-/// missing calls in variant order.
-fn accumulate_direct_projection<M: Send, F: Fn(&mut [M], usize) + Sync>(
-    bytes: &[&[u8]],
-    vectors: &[f64],
-    swapped: &[bool],
-    sample_chunk: usize,
-    components: usize,
-    scores: &mut [f64],
-    missing: &mut [M],
-    missing_stride: usize,
-    add_missing: F,
-) {
-    let samples = scores.len() / components;
-    let score_tables =
-        (samples >= 128).then(|| packed_score_pair_tables(vectors, swapped, components));
-    let table_width = 32 * components;
-    let missing_masks = plink_missing_lane_masks();
-    scores
-        .par_chunks_mut(sample_chunk * components)
-        .zip(missing.par_chunks_mut(sample_chunk * missing_stride))
-        .enumerate()
-        .for_each_init(
-            || vec![0.0f64; 2 * components],
-            |sum, (chunk, (scores, missing))| {
-                let sample_start = chunk * sample_chunk;
-                let chunk_samples = scores.len() / components;
-                let byte_start = sample_start >> 2;
-                let byte_len = packed_bytes_per_variant(chunk_samples);
-                for start in (0..bytes.len()).step_by(genotype_table::VARIANTS_PER_TABLE) {
-                    let end = (start + genotype_table::VARIANTS_PER_TABLE).min(bytes.len());
-                    let mut group = [&[][..]; genotype_table::VARIANTS_PER_TABLE];
-                    for (dst, bytes) in group.iter_mut().zip(&bytes[start..end]) {
-                        *dst = &bytes[byte_start..byte_start + byte_len];
-                    }
-                    let group = &group[..end - start];
-                    accumulate_packed_group_scores(
-                        group,
-                        &vectors[start * 3 * components..end * 3 * components],
-                        &swapped[start..end],
-                        score_tables
-                            .as_ref()
-                            .map(|tables| &tables[start * table_width..end * table_width]),
-                        components,
-                        scores,
-                        sum,
-                    );
-                    for (variant, bytes) in (start..end).zip(group) {
-                        for (byte_idx, &byte) in bytes.iter().enumerate() {
-                            let sample_base = byte_idx << 2;
-                            let lanes = (chunk_samples - sample_base).min(4);
-                            let mut mask = missing_masks[byte as usize] & ((1 << lanes) - 1);
-                            while mask != 0 {
-                                let lane = mask.trailing_zeros() as usize;
-                                mask &= mask - 1;
-                                let sample = sample_base + lane;
-                                add_missing(
-                                    &mut missing
-                                        [sample * missing_stride..(sample + 1) * missing_stride],
-                                    variant,
-                                );
-                            }
-                        }
-                    }
-                }
-            },
-        );
-}
-
-/// Compile four variants' contributions into a 256-row lookup shared by all
-/// samples. The workspace is capped at 256 KiB regardless of cohort size.
-/// Missingness is extracted from the same lookup key, preserving variant order.
-fn accumulate_grouped_projection<M: Send, F: Fn(&mut [M], usize) + Sync>(
-    bytes: &[&[u8]],
-    vectors: &[f64],
-    swapped: &[bool],
-    sample_chunk: usize,
-    components: usize,
-    scores: &mut [f64],
-    missing: &mut [M],
-    missing_stride: usize,
-    add_missing: F,
-) {
-    // Retain enough parallel sample chunks for small cohorts. A fixed 1,024
-    // samples would serialize almost all work for a 1,025-person cohort.
-    let sample_chunk = sample_chunk.min(genotype_table::SAMPLE_TILE);
-    let columns = genotype_table::table_columns(components);
-    let table_len = genotype_table::TABLE_ROWS * columns;
-    let groups_per_tile = (grouped_projection_tile_variants(components)
-        / genotype_table::VARIANTS_PER_TABLE)
-        .min(bytes.len().div_ceil(4))
-        .max(1);
-    let mut tables = vec![0.0; groups_per_tile * table_len];
-    let mut calls = vec![0.0; 16 * columns];
-    for tile_start in (0..bytes.len()).step_by(groups_per_tile * 4) {
-        let tile_end = (tile_start + groups_per_tile * 4).min(bytes.len());
-        let groups = (tile_end - tile_start).div_ceil(4);
-        for group in 0..groups {
-            calls.fill(0.0);
-            let start = tile_start + group * 4;
-            for variant in start..(start + 4).min(tile_end) {
-                for code in [0, 2, 3] {
-                    let dosage = if code == 0 { 0 } else { code - 1 };
-                    let dosage = if swapped[variant] { 2 - dosage } else { dosage };
-                    let dst = ((variant - start) * 4 + code) * columns;
-                    let src = (variant * 3 + dosage) * components;
-                    calls[dst..dst + components].copy_from_slice(&vectors[src..src + components]);
-                }
-            }
-            genotype_table::build_table(
-                &calls,
-                columns,
-                &mut tables[group * table_len..(group + 1) * table_len],
-            );
-        }
-        scores
-            .par_chunks_mut(sample_chunk * components)
-            .zip(missing.par_chunks_mut(sample_chunk * missing_stride))
+    /// Adds the next matched variants. Every call but the last must bring a multiple
+    /// of [`BLOCK`].
+    pub fn add(&mut self, matches: &[Match], rows: &Rows<'_>) {
+        assert_eq!(self.rows.len() % BLOCK, 0, "a short block must be the last");
+        self.rows.extend(matches.iter().map(|found| found.row));
+        let (model, k) = (self.model, self.model.components());
+        let first = self.people.start;
+        self.sums
+            .par_chunks_mut(PEOPLE * k)
             .enumerate()
-            .for_each_init(Vec::new, |keys, (chunk, (scores, missing))| {
-                let sample_start = chunk * sample_chunk;
-                let samples = scores.len() / components;
-                // Every group's keys first, so each sample row is visited once.
-                keys.clear();
-                keys.resize(groups * samples, 0);
-                for (group, keys) in keys.chunks_exact_mut(samples).enumerate() {
-                    let start = tile_start + group * 4;
-                    genotype_table::consecutive_keys(
-                        &bytes[start..(start + 4).min(tile_end)],
-                        sample_start,
-                        keys,
-                    );
-                }
-                if components <= genotype_table::REGISTER_COLUMNS {
-                    genotype_table::accumulate_rows(keys, groups, &tables, components, scores);
-                } else {
-                    for (group, keys) in keys.chunks_exact(samples).enumerate() {
-                        let table = &tables[group * table_len..(group + 1) * table_len];
-                        for (row, &key) in scores.chunks_exact_mut(components).zip(keys) {
-                            add_score_vector(
-                                row,
-                                &table[key as usize * components..(key as usize + 1) * components],
-                            );
+            .for_each(|(tile, totals)| {
+                let start = first + tile * PEOPLE;
+                let people = start..start + totals.len() / k;
+                let blocks: Vec<Vec<f64>> = (0..matches.len().div_ceil(BLOCK))
+                    .into_par_iter()
+                    .map(|block| {
+                        let block = block * BLOCK..((block + 1) * BLOCK).min(matches.len());
+                        let terms: Vec<Term<'_>> = matches[block.clone()]
+                            .iter()
+                            .map(|found| Term::new(model, found))
+                            .collect();
+                        let mut sums = vec![0.0; people.len() * k];
+                        match rows {
+                            Rows::Calls(rows) => {
+                                add_calls(&terms, &rows[block], people.clone(), k, &mut sums);
+                            }
+                            Rows::Dosages(rows) => {
+                                let rows = &rows[block];
+                                add_directly(&terms, people.clone(), k, &mut sums, |term, person| {
+                                    terms[term].value(rows[term][person])
+                                });
+                            }
                         }
-                    }
+                        sums
+                    })
+                    .collect();
+                for block in &blocks {
+                    add_row(totals, block);
                 }
-                for (sample, missing) in missing.chunks_exact_mut(missing_stride).enumerate() {
-                    for group in 0..groups {
-                        let mut mask = genotype_table::missing_bits(keys[group * samples + sample]);
-                        while mask != 0 {
-                            let variant = mask.trailing_zeros() as usize / 2;
-                            mask &= mask - 1;
-                            add_missing(missing, tile_start + group * 4 + variant);
+            });
+        self.add_gaps(matches, rows);
+    }
+
+    fn add_gaps(&mut self, matches: &[Match], rows: &Rows<'_>) {
+        let (model, size) = (self.model, triangle(self.model.components()));
+        let first = self.people.start;
+        self.gaps
+            .par_iter_mut()
+            .zip(self.missing.par_chunks_mut(GAP_PEOPLE))
+            .enumerate()
+            .for_each(|(tile, (gaps, missing))| {
+                let start = first + tile * GAP_PEOPLE;
+                let count = missing.len();
+                let mut add = |person: usize, row: usize| {
+                    if gaps.is_empty() {
+                        gaps.resize(count * size, 0.0);
+                    }
+                    missing[person] += 1;
+                    let gap = &mut gaps[person * size..(person + 1) * size];
+                    add_outer(gap, model.variant(row).loadings);
+                };
+                for (index, found) in matches.iter().enumerate() {
+                    match rows {
+                        Rows::Calls(rows) => {
+                            let codes = &rows[index][start / 4..(start + count).div_ceil(4)];
+                            for (at, codes) in codes.chunks(8).enumerate() {
+                                let mut word = [0; 8];
+                                word[..codes.len()].copy_from_slice(codes);
+                                let word = u64::from_le_bytes(word);
+                                let mut gaps = word & !(word >> 1) & 0x5555_5555_5555_5555;
+                                while gaps != 0 {
+                                    let person = at * 32 + gaps.trailing_zeros() as usize / 2;
+                                    if person < count {
+                                        add(person, found.row);
+                                    }
+                                    gaps &= gaps - 1;
+                                }
+                            }
+                        }
+                        Rows::Dosages(rows) => {
+                            for (person, dosage) in rows[index][start..start + count].iter().enumerate() {
+                                if dosage.is_nan() {
+                                    add(person, found.row);
+                                }
+                            }
                         }
                     }
                 }
             });
     }
-}
 
-fn plink_missing_lane_masks() -> &'static [u8; 256] {
-    static MASKS: OnceLock<[u8; 256]> = OnceLock::new();
-    MASKS.get_or_init(|| {
-        let mut masks = [0u8; 256];
-        for (byte, mask) in masks.iter_mut().enumerate() {
-            let mut value = 0u8;
-            for lane in 0..4 {
-                if ((byte as u8) >> (lane << 1)) & 0b11 == 1 {
-                    value |= 1 << lane;
-                }
+    /// Solves for everyone's coordinates. `constant` lists model variants outside the
+    /// dataset at which everyone has the dosage given.
+    pub fn finish(self, constant: &[(usize, f64)]) -> Result<Projection, String> {
+        let (model, k) = (self.model, self.model.components());
+        let mut shift = vec![0.0; k];
+        for &(row, dosage) in constant {
+            let variant = model.variant(row);
+            let value = (dosage - variant.mean) * variant.factor;
+            for (sum, loading) in shift.iter_mut().zip(variant.loadings) {
+                *sum += value * loading;
             }
-            *mask = value;
         }
-        masks
-    })
-}
+        let mut rows = self.rows;
+        rows.extend(constant.iter().map(|&(row, _)| row));
 
-fn build_dense_lower_info_matrix(global_info_packed: &[f64], components: usize) -> Vec<f64> {
-    let mut dense = vec![0.0f64; components * components];
-    let mut idx = 0usize;
-    for row in 0..components {
-        for col in row..components {
-            let value = global_info_packed[idx];
-            dense[col * components + row] = value;
-            idx += 1;
-        }
-    }
-    dense
-}
+        let whole = model.gram();
+        let mean = (0..k).map(|axis| whole[diagonal(k, axis)]).sum::<f64>() / k as f64;
+        let floor = MIN_INFORMATION * mean;
+        let information = information(model, &mut rows)?;
+        let best = Factor::new(whole.to_vec(), k, floor).map(|factor| factor.variances());
+        let noise = |factor: &Factor| {
+            best.as_ref().map_or(f64::INFINITY, |best| {
+                let ratios = factor.variances().into_iter().zip(best).map(|(own, best)| own / best);
+                ratios.fold(0.0, f64::max).sqrt()
+            })
+        };
+        let shared = Factor::new(information.clone(), k, floor);
+        let shared_noise = shared.as_ref().map_or(f64::INFINITY, noise);
+        // Solving with a matrix that is the identity up to the rounding of its own
+        // sums would only add that rounding to the scores.
+        let solved = rows.len() == model.n_variants() && is_identity(whole, k, rows.len());
 
-fn fill_sample_info_matrix(
-    dst: &mut [f64],
-    base_info: &[f64],
-    missing_info_packed: &[f64],
-    components: usize,
-) {
-    dst[..components * components].copy_from_slice(&base_info[..components * components]);
-    let mut idx = 0usize;
-    for row in 0..components {
-        for col in row..components {
-            dst[col * components + row] -= missing_info_packed[idx];
-            idx += 1;
-        }
-    }
-}
-
-/// Cholesky factorization of the lower triangle, refusing any pivot at or below
-/// `min_pivot` (and never accepting a non-positive one).
-fn factorize_spd_lower_in_place(a: &mut [f64], n: usize, min_pivot: f64) -> bool {
-    let min_pivot = min_pivot.max(0.0);
-    for j in 0..n {
-        let diag_offset = j * n + j;
-        let mut diag = a[diag_offset];
-        for k in 0..j {
-            let value = a[j * n + k];
-            diag -= value * value;
-        }
-        if !diag.is_finite() || diag <= min_pivot {
-            return false;
-        }
-        let diag = diag.sqrt();
-        a[diag_offset] = diag;
-        let inv_diag = diag.recip();
-
-        for i in (j + 1)..n {
-            let mut value = a[i * n + j];
-            for k in 0..j {
-                value -= a[i * n + k] * a[j * n + k];
-            }
-            a[i * n + j] = value * inv_diag;
-        }
-    }
-
-    true
-}
-
-fn solve_cholesky_factor_in_place(factor: &[f64], b: &mut [f64], n: usize) -> bool {
-    for i in 0..n {
-        let mut value = b[i];
-        for k in 0..i {
-            value -= factor[i * n + k] * b[k];
-        }
-        let diag = factor[i * n + i];
-        if !diag.is_finite() || diag == 0.0 {
-            return false;
-        }
-        b[i] = value / diag;
-    }
-
-    for i in (0..n).rev() {
-        let mut value = b[i];
-        for k in (i + 1)..n {
-            value -= factor[k * n + i] * b[k];
-        }
-        let diag = factor[i * n + i];
-        if !diag.is_finite() || diag == 0.0 {
-            return false;
-        }
-        b[i] = value / diag;
-    }
-
-    true
-}
-
-fn projection_solve_sample_chunk(n_samples: usize) -> usize {
-    if n_samples >= 250_000 {
-        8192
-    } else if n_samples >= 50_000 {
-        4096
-    } else if n_samples >= 10_000 {
-        2048
-    } else {
-        512
-    }
-}
-
-fn populate_packed_info_contrib_from_model_row(
-    loadings: faer::MatRef<'_, f64>,
-    components: usize,
-    variant: usize,
-    contrib: &mut [f64],
-) {
-    // One variant's loadings sit a whole column apart, so gather them once.
-    let row: Vec<f64> = (0..components).map(|k| loadings[(variant, k)]).collect();
-    let mut start = 0usize;
-    for (k, &l_jk) in row.iter().enumerate() {
-        let end = start + components - k;
-        for (dst, &l_jl) in contrib[start..end].iter_mut().zip(&row[k..]) {
-            *dst = l_jk * l_jl;
-        }
-        start = end;
-    }
-}
-
-#[inline]
-fn packed_bytes_per_variant(n_samples: usize) -> usize {
-    (n_samples + 3) >> 2
-}
-
-/// Variants the grouped kernel applies in one pass over every score row: as many
-/// four-variant lookups as its table budget holds.
-fn grouped_projection_tile_variants(components: usize) -> usize {
-    let table_bytes = genotype_table::TABLE_ROWS
-        * genotype_table::table_columns(components)
-        * size_of::<f64>();
-    (genotype_table::TABLE_BUDGET_BYTES / table_bytes).max(1) * genotype_table::VARIANTS_PER_TABLE
-}
-
-/// Variants per packed projection block: whole grouped-kernel tiles, as many as
-/// the fit's block width holds.
-///
-/// Both kernels sum a score four consecutive variants at a time from the start
-/// of a block, so a block that is a multiple of four leaves every group, and so
-/// every score's rounding, the same whatever the block size. The grouped kernel
-/// passes over every score row once per tile, and a block that ends inside a
-/// tile pays for a partial pass. Past that the block size sets only how much
-/// per-variant input one block gathers, so the cohort size has no say in it.
-fn packed_projection_variant_block(components: usize, expected_variants: usize) -> usize {
-    if expected_variants == 0 {
-        return 1;
-    }
-    let tile = grouped_projection_tile_variants(components);
-    (tile * (DEFAULT_BLOCK_WIDTH / tile).max(1)).min(expected_variants)
-}
-
-fn packed_projection_sample_chunk(n_samples: usize) -> usize {
-    if n_samples >= 250_000 {
-        4096
-    } else if n_samples >= 50_000 {
-        2048
-    } else if n_samples >= 10_000 {
-        1024
-    } else {
-        256
-    }
-}
-
-/// Adds to each sample's row of `missing_info` the information `C_j` of every
-/// variant of the block that the sample is missing, in variant order. Model
-/// variants the whole dataset lacks (`gaps`) are left to the caller, which adds
-/// them to every sample at once.
-fn accumulate_missing_info(
-    raw_block: &[f64],
-    n_samples: usize,
-    gaps: &[bool],
-    packed_info_size: usize,
-    block_info_contrib: &[f64],
-    missing_info: &mut [f64],
-) {
-    const ROWS: usize = 256;
-    missing_info
-        .par_chunks_mut(ROWS * packed_info_size)
-        .enumerate()
-        .for_each(|(chunk, rows)| {
-            let first = chunk * ROWS;
-            for ((column, contrib), &gap) in raw_block
-                .chunks_exact(n_samples)
-                .zip(block_info_contrib.chunks_exact(packed_info_size))
-                .zip(gaps)
-            {
-                if gap {
-                    continue;
+        let mut scores = self.sums;
+        let size = triangle(k);
+        let noise: Vec<f64> = scores
+            .par_chunks_exact_mut(k)
+            .enumerate()
+            .map(|(person, scores)| {
+                for (score, shift) in scores.iter_mut().zip(&shift) {
+                    *score += shift;
                 }
-                for (call, row) in column[first..]
-                    .iter()
-                    .zip(rows.chunks_exact_mut(packed_info_size))
-                {
-                    if !call.is_finite() {
-                        add_score_vector(row, contrib);
+                if self.missing[person] == 0 {
+                    match &shared {
+                        Some(factor) if !solved => factor.solve(scores),
+                        Some(_) => {}
+                        None => scores.fill(f64::NAN),
+                    }
+                    return shared_noise;
+                }
+                let gap = &self.gaps[person / GAP_PEOPLE][person % GAP_PEOPLE * size..][..size];
+                let own = information.iter().zip(gap).map(|(all, gap)| all - gap).collect();
+                match Factor::new(own, k, floor) {
+                    Some(factor) => {
+                        factor.solve(scores);
+                        noise(&factor)
+                    }
+                    None => {
+                        scores.fill(f64::NAN);
+                        f64::INFINITY
+                    }
+                }
+            })
+            .collect();
+        let used = rows.len();
+        Ok(Projection {
+            components: k,
+            scores,
+            used: self.missing.iter().map(|&missing| used - missing as usize).collect(),
+            noise,
+        })
+    }
+}
+
+/// Where people landed.
+#[derive(Debug)]
+pub struct Projection {
+    pub components: usize,
+    /// The components of each person together, NaN for a person whose calls do not
+    /// determine them.
+    pub scores: Vec<f64>,
+    /// Model variants each person has a call for.
+    pub used: Vec<usize>,
+    /// How many times larger the standard error of each person's least certain
+    /// coordinate is than with every variant of the model.
+    pub noise: Vec<f64>,
+}
+
+/// Adds four standardized calls times their loadings to a person's sums.
+#[inline(always)]
+fn add_group(sums: &mut [f64], values: [f64; 4], loadings: [&[f64]; 4]) {
+    let k = sums.len();
+    let [a, b, c, d] = loadings.map(|loadings| &loadings[..k]);
+    let [u, v, w, x] = values;
+    for axis in 0..k {
+        sums[axis] += ((u * a[axis] + v * b[axis]) + w * c[axis]) + x * d[axis];
+    }
+}
+
+/// Adds the variants person by person, with `value` of a term and a person.
+#[inline(always)]
+fn add_directly(
+    terms: &[Term<'_>],
+    people: Range<usize>,
+    k: usize,
+    sums: &mut [f64],
+    value: impl Fn(usize, usize) -> f64,
+) {
+    for (group, members) in terms.chunks(VARIANTS_PER_TABLE).enumerate() {
+        let loadings = array::from_fn(|member| members.get(member).unwrap_or(&members[0]).loadings);
+        for (person, sums) in people.clone().zip(sums.chunks_exact_mut(k)) {
+            let values = array::from_fn(|member| {
+                if member < members.len() {
+                    value(group * VARIANTS_PER_TABLE + member, person)
+                } else {
+                    0.0
+                }
+            });
+            add_group(sums, values, loadings);
+        }
+    }
+}
+
+fn add_calls(terms: &[Term<'_>], rows: &[&[u8]], people: Range<usize>, k: usize, sums: &mut [f64]) {
+    let values: Vec<[f64; 4]> = terms.iter().map(Term::code_values).collect();
+    if people.len() < TABLE_PEOPLE {
+        add_directly(terms, people, k, sums, |term, person| {
+            values[term][usize::from(rows[term][person / 4] >> (2 * (person % 4)) & 3)]
+        });
+        return;
+    }
+    // Each group of four variants has 256 combinations of calls, and a table of the
+    // sums `add_group` would form for them, in the same order of additions.
+    let width = table_columns(k);
+    let table_len = TABLE_ROWS * width;
+    let pass = VARIANTS_PER_TABLE * (TABLE_BUDGET_BYTES / (8 * table_len)).max(1);
+    let mut tables = Vec::new();
+    let mut keys = Vec::new();
+    for start in (0..terms.len()).step_by(pass) {
+        let pass = start..(start + pass).min(terms.len());
+        let groups = pass.len().div_ceil(VARIANTS_PER_TABLE);
+        tables.resize(groups * table_len, 0.0);
+        for (group, table) in tables[..groups * table_len].chunks_exact_mut(table_len).enumerate() {
+            let mut calls = vec![0.0; VARIANTS_PER_TABLE * 4 * width];
+            let group = start + group * VARIANTS_PER_TABLE;
+            for term in group..(group + VARIANTS_PER_TABLE).min(terms.len()) {
+                for (code, value) in values[term].iter().enumerate() {
+                    let at = ((term - group) * 4 + code) * width;
+                    for (call, loading) in calls[at..at + k].iter_mut().zip(terms[term].loadings) {
+                        *call = value * loading;
                     }
                 }
             }
-        });
+            build_table(&calls, width, table);
+        }
+        for (tile, sums) in sums.chunks_mut(SAMPLE_TILE * k).enumerate() {
+            let first = people.start + tile * SAMPLE_TILE;
+            let count = sums.len() / k;
+            keys.resize(groups * count, 0);
+            let keys = &mut keys[..groups * count];
+            for (rows, keys) in rows[pass.clone()]
+                .chunks(VARIANTS_PER_TABLE)
+                .zip(keys.chunks_exact_mut(count))
+            {
+                consecutive_keys(rows, first, keys);
+            }
+            if k <= REGISTER_COLUMNS {
+                accumulate_rows(keys, groups, &tables, k, sums);
+                continue;
+            }
+            for (keys, table) in keys.chunks_exact(count).zip(tables.chunks_exact(table_len)) {
+                for (&key, sums) in keys.iter().zip(sums.chunks_exact_mut(k)) {
+                    add_row(sums, &table[usize::from(key) * width..][..k]);
+                }
+            }
+        }
+    }
+}
+
+/// `Σ vvᵀ` over the model variants `rows`, which it sorts.
+fn information(model: &ProjectionModel, rows: &mut [usize]) -> Result<Vec<f64>, String> {
+    let size = triangle(model.components());
+    rows.par_sort_unstable();
+    if let Some(pair) = rows.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(format!(
+            "the genotypes list the variant at position {} twice, under two names of its chromosome",
+            model.positions()[pair[0]]
+        ));
+    }
+    let sum = |rows: &[usize]| {
+        let parts: Vec<Vec<f64>> = rows
+            .par_chunks(4096)
+            .map(|rows| {
+                let mut part = vec![0.0; size];
+                for &row in rows {
+                    add_outer(&mut part, model.variant(row).loadings);
+                }
+                part
+            })
+            .collect();
+        parts.iter().fold(vec![0.0; size], |mut sum, part| {
+            add_row(&mut sum, part);
+            sum
+        })
+    };
+    if rows.len() * 2 < model.n_variants() {
+        return Ok(sum(&*rows));
+    }
+    let mut present = rows.iter().copied().peekable();
+    let absent: Vec<usize> = (0..model.n_variants())
+        .filter(|row| present.next_if_eq(row).is_none())
+        .collect();
+    let mut information = model.gram().to_vec();
+    for (all, absent) in information.iter_mut().zip(sum(&absent)) {
+        *all -= absent;
+    }
+    Ok(information)
+}
+
+/// Where the `axis`-th diagonal entry of a `k` by `k` upper triangle is.
+fn diagonal(k: usize, axis: usize) -> usize {
+    axis * (2 * k + 1 - axis) / 2
+}
+
+/// Whether a sum of `terms` outer products is the identity up to its rounding, which
+/// `terms · ε` bounds for entries whose terms have magnitudes that sum to one.
+fn is_identity(matrix: &[f64], k: usize, terms: usize) -> bool {
+    let tolerance = 8.0 * terms as f64 * f64::EPSILON;
+    (0..k).all(|axis| {
+        let row = &matrix[diagonal(k, axis)..][..k - axis];
+        (row[0] - 1.0).abs() <= tolerance && row[1..].iter().all(|entry| entry.abs() <= tolerance)
+    })
+}
+
+/// `R` of a Cholesky factorization `RᵀR`, an upper triangle by rows.
+struct Factor {
+    k: usize,
+    r: Vec<f64>,
+}
+
+impl Factor {
+    /// `None` when a pivot does not exceed `floor`.
+    fn new(mut matrix: Vec<f64>, k: usize, floor: f64) -> Option<Self> {
+        for axis in 0..k {
+            let (done, below) = matrix.split_at_mut(diagonal(k, axis) + k - axis);
+            let row = &mut done[diagonal(k, axis)..];
+            if !(row[0] > floor) {
+                return None;
+            }
+            let root = row[0].sqrt();
+            for entry in row.iter_mut() {
+                *entry /= root;
+            }
+            let mut start = 0;
+            for column in 1..row.len() {
+                let rest = &row[column..];
+                for (entry, right) in below[start..start + rest.len()].iter_mut().zip(rest) {
+                    *entry -= rest[0] * right;
+                }
+                start += rest.len();
+            }
+        }
+        Some(Self { k, r: matrix })
+    }
+
+    fn row(&self, axis: usize) -> &[f64] {
+        &self.r[diagonal(self.k, axis)..][..self.k - axis]
+    }
+
+    /// Solves `Rᵀy = b` in place, for a `b` that is zero before `first`.
+    fn solve_transposed(&self, b: &mut [f64], first: usize) {
+        for axis in first..self.k {
+            let row = self.row(axis);
+            b[axis] /= row[0];
+            let solved = b[axis];
+            for (rest, entry) in b[axis + 1..].iter_mut().zip(&row[1..]) {
+                *rest -= solved * entry;
+            }
+        }
+    }
+
+    fn solve(&self, b: &mut [f64]) {
+        self.solve_transposed(b, 0);
+        for axis in (0..self.k).rev() {
+            let row = self.row(axis);
+            let known: f64 = row[1..].iter().zip(&b[axis + 1..]).map(|(r, x)| r * x).sum();
+            b[axis] = (b[axis] - known) / row[0];
+        }
+    }
+
+    /// The diagonal of `(RᵀR)⁻¹`: the variance of each coordinate, in units of the
+    /// variance of a standardized call around its expectation.
+    fn variances(&self) -> Vec<f64> {
+        (0..self.k)
+            .map(|axis| {
+                let mut unit = vec![0.0; self.k];
+                unit[axis] = 1.0;
+                self.solve_transposed(&mut unit, axis);
+                unit.iter().map(|entry| entry * entry).sum()
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::projection_model::testing::{cohort, model_of, snps, uniform};
     use super::*;
-    use std::convert::Infallible;
 
-    use std::sync::Arc;
+    const VARIANTS: usize = 2 * BLOCK + 3;
 
-    use super::super::fit::{FitOptions, LdConfig, LdWindow};
-    use super::super::progress::NoopFitProgress;
-    use super::super::variant_filter::VariantKey;
-    use serde_json::Value;
-
-    const N_SAMPLES: usize = 3;
-    const N_VARIANTS: usize = 4;
-    const TOLERANCE: f64 = 1e-10;
-    const TEST_COMPONENTS: usize = 2;
-
-    fn sample_data() -> Vec<f64> {
-        vec![
-            0.0, 1.0, 2.0, // variant 0
-            1.0, 2.0, 0.0, // variant 1
-            2.0, 1.0, 0.0, // variant 2
-            1.0, 0.0, 2.0, // variant 3
-        ]
+    /// The calls of `people`, a share of them missing.
+    fn gapped(people: usize, share: f64) -> Vec<f64> {
+        let mut draw = uniform(5);
+        let mut calls = cohort(people, VARIANTS, 9);
+        for call in &mut calls {
+            if draw() < share {
+                *call = f64::NAN;
+            }
+        }
+        calls
     }
 
-    fn fit_example_model() -> HwePcaModel {
-        let data = sample_data();
-        let mut source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
-        HwePcaModel::fit_k(&mut source, TEST_COMPONENTS).expect("model fit")
-    }
-
-    fn fit_example_model_with_ld() -> HwePcaModel {
-        let data = sample_data();
-        let mut source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
-        let options = FitOptions {
-            ld: Some(LdConfig {
-                window: Some(LdWindow::Sites(3)),
-                ridge: Some(1.0e-3),
-                variant_keys: Some(Arc::new(
-                    (0..N_VARIANTS)
-                        .map(|idx| VariantKey::new("1", 1_000 + idx as u64 * 100))
-                        .collect(),
-                )),
-            }),
-            ..FitOptions::default()
-        };
-        let progress = Arc::new(NoopFitProgress::default());
-        HwePcaModel::fit_k_with_options_and_progress(
-            &mut source,
-            TEST_COMPONENTS,
-            &options,
-            &progress,
-        )
-        .expect("model fit with ld")
-    }
-
-    fn model_with_zero_norm_component() -> HwePcaModel {
-        let model = fit_example_model();
-        let components = model.components();
-        assert!(
-            components >= 2,
-            "example model should expose multiple components"
-        );
-        let zero_idx = components - 1;
-        let mut value = serde_json::to_value(&model).expect("serialize model");
-
-        if let Some(loadings) = value.get_mut("loadings").and_then(Value::as_object_mut) {
-            let nrows = loadings
-                .get("nrows")
-                .and_then(Value::as_u64)
-                .expect("loadings nrows") as usize;
-            if let Some(data) = loadings.get_mut("data").and_then(Value::as_array_mut) {
-                for row in 0..nrows {
-                    let idx = zero_idx * nrows + row;
-                    data[idx] = Value::from(0.0);
-                }
-            }
-        }
-
-        if let Some(scores) = value
-            .get_mut("sample_scores")
-            .and_then(Value::as_object_mut)
-        {
-            let nrows = scores
-                .get("nrows")
-                .and_then(Value::as_u64)
-                .expect("scores nrows") as usize;
-            if let Some(data) = scores.get_mut("data").and_then(Value::as_array_mut) {
-                for row in 0..nrows {
-                    let idx = zero_idx * nrows + row;
-                    data[idx] = Value::from(0.0);
-                }
-            }
-        }
-
-        if let Some(singular_values) = value
-            .get_mut("singular_values")
-            .and_then(Value::as_array_mut)
-        {
-            singular_values[zero_idx] = Value::from(0.0);
-        }
-        if let Some(eigenvalues) = value.get_mut("eigenvalues").and_then(Value::as_array_mut) {
-            if zero_idx < eigenvalues.len() {
-                eigenvalues[zero_idx] = Value::from(0.0);
-            }
-        }
-        if let Some(norms) = value
-            .get_mut("component_weighted_norms_sq")
-            .and_then(Value::as_array_mut)
-        {
-            norms[zero_idx] = Value::from(0.0);
-        }
-
-        serde_json::from_value(value).expect("deserialize mutated model")
-    }
-
-    fn recompute_component_norms_sq(model: &HwePcaModel) -> Vec<f64> {
-        let loadings = model.variant_loadings();
-        let mut result = Vec::with_capacity(loadings.ncols());
-
-        for col in 0..loadings.ncols() {
-            let mut sum = 0.0f64;
-            let mut compensation = 0.0f64;
-            for row in 0..loadings.nrows() {
-                let weight = 1.0;
-                let value = loadings[(row, col)];
-                let weighted = weight * value;
-                let square = weighted * weighted;
-                let y = square - compensation;
-                let t = sum + y;
-                compensation = (t - sum) - y;
-                sum = t;
-            }
-
-            if !sum.is_finite() || sum < 0.0 {
-                sum = 0.0;
-            }
-            result.push(sum);
-        }
-
-        result
-    }
-
-    #[test]
-    fn cached_component_norms_match_manual_computation() {
-        let model = fit_example_model();
-        let manual = recompute_component_norms_sq(&model);
-        let cached = model.component_weighted_norms_sq();
-        assert_eq!(manual.len(), cached.len());
-        for (idx, (expected, actual)) in manual.iter().zip(cached.iter()).enumerate() {
-            assert!(
-                (expected - actual).abs() <= 1e-12,
-                "component {idx} mismatch: expected {expected}, cached {actual}",
-            );
-        }
-    }
-
-    #[test]
-    fn cached_component_norms_match_with_ld_weights() {
-        let model = fit_example_model_with_ld();
-        let manual = recompute_component_norms_sq(&model);
-        let cached = model.component_weighted_norms_sq();
-        assert_eq!(manual.len(), cached.len());
-        for (idx, (expected, actual)) in manual.iter().zip(cached.iter()).enumerate() {
-            assert!(
-                (expected - actual).abs() <= 1e-12,
-                "component {idx} mismatch: expected {expected}, cached {actual}",
-            );
-        }
-    }
-
-    #[test]
-    fn cached_component_norms_handle_zero_norm_components() {
-        let model = model_with_zero_norm_component();
-        let manual = recompute_component_norms_sq(&model);
-        let cached = model.component_weighted_norms_sq();
-        assert_eq!(manual.len(), cached.len());
-        let mut saw_zero = false;
-        for (idx, (expected, actual)) in manual.iter().zip(cached.iter()).enumerate() {
-            if expected.abs() <= 1e-12 {
-                saw_zero = true;
-            }
-            assert!(
-                (expected - actual).abs() <= 1e-12,
-                "component {idx} mismatch: expected {expected}, cached {actual}",
-            );
-        }
-        assert!(saw_zero, "expected at least one near-zero norm component");
-    }
-
-    fn assert_mats_close(a: &Mat<f64>, b: &Mat<f64>, tol: f64) {
-        assert_eq!(a.nrows(), b.nrows());
-        assert_eq!(a.ncols(), b.ncols());
-        for row in 0..a.nrows() {
-            for col in 0..a.ncols() {
-                let left = a[(row, col)];
-                let right = b[(row, col)];
-                if left.is_nan() && right.is_nan() {
-                    continue;
-                }
-                assert!(
-                    (left - right).abs() <= tol,
-                    "mismatch at ({row}, {col}): {left} vs {right}"
-                );
-            }
-        }
-    }
-
-    fn set_sample_to_nan(data: &mut [f64], sample_idx: usize) {
-        for variant in 0..N_VARIANTS {
-            data[variant * N_SAMPLES + sample_idx] = f64::NAN;
-        }
-    }
-
-    fn set_variant_to_nan(data: &mut [f64], variant_idx: usize) {
-        let start = variant_idx * N_SAMPLES;
-        let end = start + N_SAMPLES;
-        for value in &mut data[start..end] {
-            *value = f64::NAN;
-        }
-    }
-
-    fn set_sample_variant_to_nan(data: &mut [f64], sample_idx: usize, variant_idx: usize) {
-        data[variant_idx * N_SAMPLES + sample_idx] = f64::NAN;
-    }
-
-    /// The ridge solution computed from the model alone, independently of every
-    /// backend: per sample, `(Σ l·lᵀ + ρI) s = Σ l·y` over its observed variants,
-    /// with `ρ` the policy's ridge. In the fixtures that use it, every sample keeps
-    /// markers spanning one axis (variant 2 is variant 0 negated, variant 3 is
-    /// variant 1 negated), so the ridge is the defined answer for every sample.
-    fn ridge_reference_scores(model: &HwePcaModel, data: &[f64]) -> Mat<f64> {
-        let loadings = model.variant_loadings();
-        let frequencies = model.scaler().allele_frequencies();
-        let scales = model.scaler().variant_scales();
-        let components = loadings.ncols();
-        let mut trace = 0.0;
-        for variant in 0..N_VARIANTS {
-            for component in 0..components {
-                trace += loadings[(variant, component)] * loadings[(variant, component)];
-            }
-        }
-        let ridge = trace / components as f64 * MIN_RETAINED_INFORMATION_FRACTION;
-        let mut scores = Mat::<f64>::zeros(N_SAMPLES, components);
-        for sample in 0..N_SAMPLES {
-            let mut system = vec![0.0f64; components * components];
-            let mut rhs = vec![0.0f64; components];
-            for variant in 0..N_VARIANTS {
-                let dosage = data[variant * N_SAMPLES + sample];
-                if dosage.is_nan() {
-                    continue;
-                }
-                let standardized = (dosage - 2.0 * frequencies[variant]) / scales[variant];
-                for row in 0..components {
-                    rhs[row] += loadings[(variant, row)] * standardized;
-                    for col in 0..components {
-                        system[row * components + col] +=
-                            loadings[(variant, row)] * loadings[(variant, col)];
-                    }
-                }
-            }
-            for k in 0..components {
-                system[k * components + k] += ridge;
-            }
-            // Gauss-Jordan elimination with partial pivoting.
-            for col in 0..components {
-                let pivot = (col..components)
-                    .max_by(|&a, &b| {
-                        system[a * components + col]
-                            .abs()
-                            .total_cmp(&system[b * components + col].abs())
-                    })
-                    .expect("a pivot row");
-                for k in 0..components {
-                    system.swap(col * components + k, pivot * components + k);
-                }
-                rhs.swap(col, pivot);
-                let diagonal = system[col * components + col];
-                for row in 0..components {
-                    if row != col {
-                        let factor = system[row * components + col] / diagonal;
-                        for k in 0..components {
-                            system[row * components + k] -= factor * system[col * components + k];
-                        }
-                        rhs[row] -= factor * rhs[col];
-                    }
-                }
-            }
-            for component in 0..components {
-                scores[(sample, component)] =
-                    rhs[component] / system[component * components + component];
-            }
-        }
-        scores
-    }
-
-    #[test]
-    fn renormalization_matches_baseline_without_missingness() {
-        let model = fit_example_model();
-        let data = sample_data();
-
-        let mut baseline_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("baseline");
-        let baseline = model
-            .projector()
-            .project(&mut baseline_source)
-            .expect("baseline projection");
-
-        let mut renorm_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("renorm");
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let result = model
-            .projector()
-            .project_with_options(&mut renorm_source, &options)
-            .expect("renormalized projection");
-        assert_mats_close(&baseline, &result.scores, 1e-10);
-
-        let alignment = result.alignment.expect("alignment");
-        for row in 0..alignment.nrows() {
-            for col in 0..alignment.ncols() {
-                let norm = alignment[(row, col)];
-                assert!(
-                    (norm - 1.0).abs() <= 1e-12,
-                    "alignment mismatch at ({row}, {col})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn ld_weighted_renormalization_matches_default_projection_without_missingness() {
-        let model = fit_example_model_with_ld();
-        let data = sample_data();
-
-        let mut default_source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("raw");
-        let default_scores = model
-            .projector()
-            .project(&mut default_source)
-            .expect("default projection");
-
-        let mut renorm_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("renorm");
-        let renorm_options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let renorm_result = model
-            .projector()
-            .project_with_options(&mut renorm_source, &renorm_options)
-            .expect("renormalized projection");
-
-        assert_mats_close(&default_scores, &renorm_result.scores, 1e-10);
-
-        let alignment = renorm_result.alignment.expect("alignment");
-        for row in 0..alignment.nrows() {
-            for col in 0..alignment.ncols() {
-                let norm = alignment[(row, col)];
-                assert!(
-                    (norm - 1.0).abs() <= 1e-12,
-                    "alignment mismatch at ({row}, {col})"
-                );
-            }
-        }
-    }
-    #[test]
-    fn zero_alignment_behavior_respected() {
-        let model = fit_example_model();
-        let mut data = sample_data();
-        set_sample_to_nan(&mut data, 1);
-
-        let mut renorm_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("renorm");
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::NaN,
-        };
-        let result = model
-            .projector()
-            .project_with_options(&mut renorm_source, &options)
-            .expect("renormalized projection");
-        let alignment = result.alignment.expect("alignment");
-
-        // Check Sample 1 (Zero Info) - expects NaN/Zero alignment
-        for col in 0..result.scores.ncols() {
-            assert!(result.scores[(1, col)].is_nan());
-            assert_eq!(alignment[(1, col)], 0.0);
-        }
-
-        // Other samples should have finite scores (WLS might differ from Raw)
-        for row in [0usize, 2usize] {
-            for col in 0..result.scores.ncols() {
-                assert!(result.scores[(row, col)].is_finite());
-            }
-        }
-    }
-    #[test]
-    fn dropping_variant_matches_manual_renormalization() {
-        let model = fit_example_model();
-        let mut data = sample_data();
-        let dropped_variant = 1;
-        set_variant_to_nan(&mut data, dropped_variant);
-
-        let mut renorm_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("renorm");
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let result = model
-            .projector()
-            .project_with_options(&mut renorm_source, &options)
-            .expect("renormalized projection");
-        let alignment = result.alignment.expect("alignment");
-
-        // WLS test: with one variant missing, alignment should be < 1.0 for
-        // components where that variant contributes, and scores should be finite.
-        let loadings = model.variant_loadings();
-        for col in 0..result.scores.ncols() {
-            let missing_loading = loadings[(dropped_variant, col)];
-            for row in 0..result.scores.nrows() {
-                let score = result.scores[(row, col)];
-                let align = alignment[(row, col)];
-
-                // Score should be finite (WLS succeeded)
-                assert!(
-                    score.is_finite(),
-                    "score should be finite at ({row}, {col})"
-                );
-
-                // Alignment should reflect missing data
-                if missing_loading.abs() > 1e-10 {
-                    // If the dropped variant has non-zero loading, alignment < 1
-                    assert!(
-                        align < 1.0 - 1e-12,
-                        "alignment should be < 1 at ({row}, {col}) when variant is missing"
-                    );
-                }
-                assert!(
-                    align > 0.0,
-                    "alignment should be positive at ({row}, {col})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn ld_weighted_missingness_matches_manual_renormalization() {
-        let model = fit_example_model_with_ld();
-        let mut data = sample_data();
-        // Make some variants missing for specific samples
-        data[1 * N_SAMPLES + 0] = f64::NAN; // variant 1, sample 0
-        data[3 * N_SAMPLES + 2] = f64::NAN; // variant 3, sample 2
-
-        let mut renorm_source =
-            DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("renorm");
-        let renorm_options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let renorm_result = model
-            .projector()
-            .project_with_options(&mut renorm_source, &renorm_options)
-            .expect("renormalized projection");
-
-        let alignment = renorm_result.alignment.expect("alignment");
-        let renorm_scores = renorm_result.scores;
-
-        // WLS test: scores should be finite, alignment should reflect missingness
-        for row in 0..renorm_scores.nrows() {
-            for col in 0..renorm_scores.ncols() {
-                let score = renorm_scores[(row, col)];
-                let align = alignment[(row, col)];
-
-                // Score should be finite
-                assert!(
-                    score.is_finite(),
-                    "score should be finite at ({row}, {col})"
-                );
-
-                // Alignment should be positive
-                assert!(
-                    align > 0.0,
-                    "alignment should be positive at ({row}, {col})"
-                );
-
-                // Samples with missing data should have alignment < 1
-                // Sample 0 has variant 1 missing, sample 2 has variant 3 missing
-                if row == 0 || row == 2 {
-                    assert!(
-                        align < 1.0,
-                        "alignment should be < 1 for sample {row} with missing data"
-                    );
-                }
-            }
-        }
-
-        // Sample 1 has no missing data, alignment should be positive/finite
-        for col in 0..renorm_scores.ncols() {
-            let align = alignment[(1, col)];
-            assert!(
-                align > 0.0 && align.is_finite(),
-                "alignment should be finite positive"
-            );
-        }
-    }
-
-    #[test]
-    fn projection_requires_missing_axis_renormalization() {
-        let model = fit_example_model();
-        let data = sample_data();
-
-        let mut source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
-        let options = ProjectionOptions {
-            missing_axis_renormalization: false,
-            return_alignment: false,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-
-        let err = model
-            .projector()
-            .project_with_options(&mut source, &options)
-            .expect_err("projection without renormalization should fail");
-
-        assert!(matches!(
-            err,
-            HwePcaError::InvalidInput("Projection requires missing axis renormalization")
-        ));
-    }
-
-    #[test]
-    fn projection_does_not_depend_on_the_thread_count() {
-        // Enough samples that a thread-scaled tile budget would bind, with missing
-        // calls in every worker's share, over genotypes that share one latent factor.
-        let n_samples = 20_000;
-        let n_variants = 64;
-        let components = 4;
-        let mut state = 0x2545_F491_4F6C_DD1Du64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let factors: Vec<u64> = (0..n_samples).map(|_| next() % 3).collect();
-        let mut complete = Vec::with_capacity(n_samples * n_variants);
-        for _ in 0..n_variants {
-            let flipped = next() % 2 == 1;
-            for &factor in &factors {
-                let call = if next() % 3 == 0 { next() % 3 } else { factor };
-                let call = if flipped { 2 - call } else { call };
-                complete.push(call as f64);
-            }
-        }
-        let mut source = DenseBlockSource::new(&complete, n_samples, n_variants).expect("source");
-        let fit_options = FitOptions {
-            allow_unconverged: true,
-            ..FitOptions::default()
-        };
-        let progress = Arc::new(NoopFitProgress::default());
-        let model = HwePcaModel::fit_k_with_options_and_progress(
-            &mut source,
-            components,
-            &fit_options,
-            &progress,
-        )
-        .expect("model fit");
-
-        let mut observed = complete.clone();
-        for value in observed.iter_mut() {
-            if next() % 7 == 0 {
-                *value = f64::NAN;
-            }
-        }
-        let missing = observed.iter().filter(|value| value.is_nan()).count();
-        assert!(missing >= 4_096, "only {missing} missing calls");
-
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: true,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let project_with = |threads: usize| {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .expect("thread pool")
-                .install(|| {
-                    let mut source =
-                        DenseBlockSource::new(&observed, n_samples, n_variants).expect("source");
-                    model
-                        .projector()
-                        .project_with_options(&mut source, &options)
-                        .expect("projection")
-                })
-        };
-        let same_bits = |lhs: &Mat<f64>, rhs: &Mat<f64>| {
-            lhs.nrows() == rhs.nrows()
-                && lhs.ncols() == rhs.ncols()
-                && (0..lhs.ncols()).all(|col| {
-                    (0..lhs.nrows())
-                        .all(|row| lhs[(row, col)].to_bits() == rhs[(row, col)].to_bits())
-                })
-        };
-
-        let serial = project_with(1);
-        for threads in [2, 3, 8] {
-            let parallel = project_with(threads);
-            assert!(
-                same_bits(&serial.scores, &parallel.scores),
-                "scores differ at {threads} threads"
-            );
-            assert!(
-                same_bits(
-                    serial.alignment.as_ref().expect("alignment"),
-                    parallel.alignment.as_ref().expect("alignment"),
-                ),
-                "alignment differs at {threads} threads"
-            );
-            assert!(
-                same_bits(
-                    serial.conditioning.as_ref().expect("conditioning"),
-                    parallel.conditioning.as_ref().expect("conditioning"),
-                ),
-                "conditioning differs at {threads} threads"
-            );
-        }
-    }
-
-    struct PackedDenseBlockSource {
-        dense: Vec<f64>,
-        packed: Vec<u8>,
-        n_samples: usize,
-        n_variants: usize,
-        selection: Option<Vec<usize>>,
-        match_kinds: Option<Vec<MatchKind>>,
-        cursor: usize,
-    }
-
-    impl PackedDenseBlockSource {
-        fn new(dense: Vec<f64>, n_samples: usize, n_variants: usize) -> Self {
-            Self::new_with_selection(dense, n_samples, n_variants, None, None)
-        }
-
-        fn new_with_selection(
-            dense: Vec<f64>,
-            n_samples: usize,
-            n_variants: usize,
-            selection: Option<Vec<usize>>,
-            match_kinds: Option<Vec<MatchKind>>,
-        ) -> Self {
-            let bytes_per_variant = (n_samples + 3) / 4;
-            let mut packed = vec![0u8; bytes_per_variant * n_variants];
-            for variant in 0..n_variants {
-                for sample in 0..n_samples {
-                    let value = dense[variant * n_samples + sample];
-                    let code = if value.is_nan() {
-                        1u8
-                    } else if value == 0.0 {
-                        0u8
-                    } else if value == 1.0 {
-                        2u8
-                    } else if value == 2.0 {
-                        3u8
-                    } else {
-                        panic!("packed test source only supports 0/1/2/NaN");
-                    };
-                    let byte_offset = variant * bytes_per_variant + (sample / 4);
-                    let shift = (sample % 4) * 2;
-                    packed[byte_offset] |= code << shift;
-                }
-            }
-            Self {
-                dense,
-                packed,
-                n_samples,
-                n_variants,
-                selection,
-                match_kinds,
-                cursor: 0,
-            }
-        }
-    }
-
-    impl VariantBlockSource for PackedDenseBlockSource {
-        type Error = Infallible;
-
-        fn n_samples(&self) -> usize {
-            self.n_samples
-        }
-
-        fn n_variants(&self) -> usize {
-            self.selection
-                .as_ref()
-                .map(|selection| selection.len())
-                .unwrap_or(self.n_variants)
-        }
-
-        fn reset(&mut self) -> Result<(), Self::Error> {
-            self.cursor = 0;
-            Ok(())
-        }
-
-        fn next_block_into(
-            &mut self,
-            max_variants: usize,
-            storage: &mut [f64],
-        ) -> Result<usize, Self::Error> {
-            if max_variants == 0 {
-                return Ok(0);
-            }
-            let remaining = self.n_variants.saturating_sub(self.cursor);
-            if let Some(selection) = self.selection.as_ref() {
-                let remaining = selection.len().saturating_sub(self.cursor);
-                if remaining == 0 {
-                    return Ok(0);
-                }
-                let filled = remaining.min(max_variants);
-                let kinds = self.match_kinds.as_deref();
-                for local in 0..filled {
-                    let variant = selection[self.cursor + local];
-                    let start = variant * self.n_samples;
-                    let end = start + self.n_samples;
-                    let dest = &mut storage[local * self.n_samples..(local + 1) * self.n_samples];
-                    dest.copy_from_slice(&self.dense[start..end]);
-                    if let Some(kinds) = kinds
-                        && kinds[self.cursor + local] == MatchKind::Swap
-                    {
-                        for value in dest.iter_mut() {
-                            if !value.is_nan() {
-                                *value = 2.0 - *value;
-                            }
-                        }
-                    }
-                }
-                self.cursor += filled;
-                return Ok(filled);
-            }
-
-            if remaining == 0 {
-                return Ok(0);
-            }
-            let filled = remaining.min(max_variants);
-            let len = filled * self.n_samples;
-            let start = self.cursor * self.n_samples;
-            let end = start + len;
-            storage[..len].copy_from_slice(&self.dense[start..end]);
-            self.cursor += filled;
-            Ok(filled)
-        }
-
-        fn hard_call_packed(&mut self) -> Option<super::super::fit::HardCallPacked<'_>> {
-            let bytes_per_variant = (self.n_samples + 3) / 4;
-            match self.selection.as_deref() {
-                Some(selection) => Some(super::super::fit::HardCallPacked::new_selected(
-                    &self.packed,
-                    bytes_per_variant,
-                    self.n_variants,
-                    selection,
-                    self.match_kinds.as_deref(),
-                )),
-                None => Some(super::super::fit::HardCallPacked::new(
-                    &self.packed,
-                    bytes_per_variant,
-                    self.n_variants,
-                )),
-            }
-        }
-    }
-
-    #[test]
-    fn gapped_projection_source_preserves_missing_gaps_and_reset() {
-        let data = vec![
-            10.0, 11.0, //
-            20.0, 21.0, //
-            30.0, 31.0,
-        ];
-        let inner = DenseBlockSource::new(&data, 2, 3).expect("dense source");
-        let mut source =
-            GappedProjectionSource::new(inner, vec![false, true, false, true, true, false])
-                .expect("gapped source");
-
-        let mut storage = vec![0.0; 4];
-
-        let filled = source.next_block_into(2, &mut storage).expect("block 1");
-        assert_eq!(filled, 2);
-        assert!(storage[0].is_nan() && storage[1].is_nan());
-        assert_eq!(&storage[2..4], &[10.0, 11.0]);
-
-        let filled = source.next_block_into(2, &mut storage).expect("block 2");
-        assert_eq!(filled, 2);
-        assert!(storage[0].is_nan() && storage[1].is_nan());
-        assert_eq!(&storage[2..4], &[20.0, 21.0]);
-
-        let filled = source.next_block_into(2, &mut storage).expect("block 3");
-        assert_eq!(filled, 2);
-        assert_eq!(&storage[0..2], &[30.0, 31.0]);
-        assert!(storage[2].is_nan() && storage[3].is_nan());
-
-        let filled = source.next_block_into(2, &mut storage).expect("eof");
-        assert_eq!(filled, 0);
-        assert!(source.hard_call_packed().is_none());
-
-        source.reset().expect("reset");
-        let mut full_storage = vec![0.0; 12];
-        let filled = source
-            .next_block_into(6, &mut full_storage)
-            .expect("full block");
-        assert_eq!(filled, 6);
-        assert_eq!(source.progress_variants(), Some((6, Some(6))));
-
-        assert!(full_storage[0].is_nan() && full_storage[1].is_nan());
-        assert_eq!(&full_storage[2..4], &[10.0, 11.0]);
-        assert!(full_storage[4].is_nan() && full_storage[5].is_nan());
-        assert_eq!(&full_storage[6..8], &[20.0, 21.0]);
-        assert_eq!(&full_storage[8..10], &[30.0, 31.0]);
-        assert!(full_storage[10].is_nan() && full_storage[11].is_nan());
-    }
-
-    #[test]
-    fn packed_projection_kernels_match_scalar_calls_and_missingness() {
-        for components in [1usize, 3, 4, 5, 20, 65] {
-            for samples in [1usize, 2, 3, 4, 5, 31, 33, 257, 1025] {
-                let variants = 257;
-                let data: Vec<Vec<u8>> = (0..variants)
-                    .map(|variant| vec![variant as u8; samples.div_ceil(4)])
-                    .collect();
-                let bytes: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-                let vectors: Vec<f64> = (0..variants * 3 * components)
-                    .map(|i| (i * 73 % 997) as f64 / 127.0 - 3.0)
-                    .collect();
-                let swapped: Vec<bool> = (0..variants).map(|variant| variant % 3 == 0).collect();
-                let info_size = packed_tri_size(components);
-                let contrib: Vec<f64> = (0..variants * info_size)
-                    .map(|i| (i % 71) as f64 / 131.0)
-                    .collect();
-                let mut expected = vec![0.123; samples * components];
-                let mut expected_info = vec![0.0; samples * info_size];
-                for variant in 0..variants {
-                    for sample in 0..samples {
-                        let code = (data[variant][sample / 4] >> (2 * (sample % 4))) & 3;
-                        if code == 1 {
-                            for entry in 0..info_size {
-                                expected_info[sample * info_size + entry] +=
-                                    contrib[variant * info_size + entry];
-                            }
-                        } else {
-                            let dosage = if code == 0 { 0 } else { (code - 1) as usize };
-                            let dosage = if swapped[variant] { 2 - dosage } else { dosage };
-                            for component in 0..components {
-                                expected[sample * components + component] +=
-                                    vectors[(variant * 3 + dosage) * components + component];
-                            }
-                        }
-                    }
-                }
-                let mut scores = vec![0.123; samples * components];
-                let mut info = vec![0.0; samples * info_size];
-                accumulate_packed_cpu_block_row_major(
-                    &bytes,
-                    &vectors,
-                    &swapped,
-                    &contrib,
-                    256,
-                    components,
-                    info_size,
-                    &mut scores,
-                    &mut info,
-                );
-                for (actual, expected) in scores.iter().zip(&expected) {
-                    assert!((actual - expected).abs() <= 1e-11 * (1.0 + expected.abs()));
-                }
-                assert_eq!(info, expected_info);
-            }
-        }
-    }
-
-    #[test]
-    fn packed_kernels_add_each_four_variant_group_as_one_sum() {
-        let hash = |a: usize, b: usize| {
-            let mut z = ((a as u64) << 32) ^ b as u64 ^ 0x9E37_79B9_7F4A_7C15;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^ (z >> 31)
-        };
-        let variants = 203;
-        let swapped: Vec<bool> = (0..variants).map(|variant| variant % 3 == 0).collect();
-        let add_missing =
-            |dst: &mut [Vec<u32>], variant: usize| dst[0].push((17 + variant) as u32);
-        let mut groupings_differ = false;
-        for components in [1usize, 3, 4, 5, 20, 32, 33, 64, 65] {
-            // Magnitudes spread over 2^40, so a group summed before it reaches the
-            // row rounds differently from its variants added one at a time.
-            let vectors: Vec<f64> = (0..variants * 3 * components)
-                .map(|i| {
-                    let h = hash(i, components);
-                    ((h % 2001) as f64 - 1000.0) / 3.0 * 2f64.powi(((h >> 32) % 41) as i32 - 20)
-                })
-                .collect();
-            for samples in [1usize, 2, 5, 31, 127, 128, 129, 1025] {
-                let code = |variant: usize, sample: usize| {
-                    let h = hash(variant, sample + 7919 * components);
-                    if h % 8 == 0 {
-                        1u8
-                    } else {
-                        [0u8, 2, 3][(h >> 8) as usize % 3]
-                    }
-                };
-                let data: Vec<Vec<u8>> = (0..variants)
-                    .map(|variant| {
-                        let mut bytes = vec![0u8; samples.div_ceil(4)];
-                        for sample in 0..samples {
-                            bytes[sample / 4] |= code(variant, sample) << (2 * (sample % 4));
-                        }
-                        bytes
-                    })
-                    .collect();
-                let bytes: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
-                let mut grouped = vec![0.0; samples * components];
-                let mut sequential = vec![0.0; samples * components];
-                let mut expected_missing = vec![Vec::new(); samples];
-                for sample in 0..samples {
-                    for variant in 0..variants {
-                        if code(variant, sample) == 1 {
-                            expected_missing[sample].push((17 + variant) as u32);
-                        }
-                    }
-                    for component in 0..components {
-                        let slot = sample * components + component;
-                        for start in (0..variants).step_by(4) {
-                            let mut sum = 0.0;
-                            for variant in start..(start + 4).min(variants) {
-                                let call = code(variant, sample);
-                                if call == 1 {
-                                    continue;
-                                }
-                                let dosage = [0, 0, 1, 2][call as usize];
-                                let dosage = if swapped[variant] { 2 - dosage } else { dosage };
-                                let value = vectors[(variant * 3 + dosage) * components + component];
-                                sum += value;
-                                sequential[slot] += value;
-                            }
-                            grouped[slot] += sum;
-                        }
-                    }
-                }
-                let same_bits = |actual: &[f64]| {
-                    actual
-                        .iter()
-                        .zip(&grouped)
-                        .all(|(actual, expected)| actual.to_bits() == expected.to_bits())
-                };
-                groupings_differ |= !same_bits(&sequential[..]);
-
-                let mut runs = Vec::new();
-                if components <= 64 {
-                    let mut scores = vec![0.0; samples * components];
-                    let mut missing = vec![Vec::new(); samples];
-                    accumulate_grouped_projection(
-                        &bytes,
-                        &vectors,
-                        &swapped,
-                        256,
-                        components,
-                        &mut scores,
-                        &mut missing,
-                        1,
-                        add_missing,
-                    );
-                    runs.push(("grouped", scores, missing));
-                }
-                let mut scores = vec![0.0; samples * components];
-                let mut missing = vec![Vec::new(); samples];
-                accumulate_direct_projection(
-                    &bytes,
-                    &vectors,
-                    &swapped,
-                    256,
-                    components,
-                    &mut scores,
-                    &mut missing,
-                    1,
-                    add_missing,
-                );
-                runs.push(("direct", scores, missing));
-                // Blocks of 8, 92 and 103 variants, each taking the kernel its
-                // shape selects.
-                let mut scores = vec![0.0; samples * components];
-                let positions: Vec<f64> = (17..17 + variants).map(|variant| variant as f64).collect();
-                let mut missing = vec![0.0; samples];
-                for (start, end) in [(0, 8), (8, 100), (100, variants)] {
-                    accumulate_packed_cpu_block_row_major(
-                        &bytes[start..end],
-                        &vectors[start * 3 * components..end * 3 * components],
-                        &swapped[start..end],
-                        &positions[start..end],
-                        256,
-                        components,
-                        1,
-                        &mut scores,
-                        &mut missing,
-                    );
-                }
-                assert!(same_bits(&scores[..]), "blocks: {components} components, {samples} samples");
-                for (missing, expected) in missing.iter().zip(&expected_missing) {
-                    let expected: u32 = expected.iter().sum();
-                    assert_eq!(*missing, f64::from(expected), "{components} components, {samples} samples");
-                }
-                for (kernel, scores, missing) in runs {
-                    assert!(
-                        same_bits(&scores[..]),
-                        "{kernel}: {components} components, {samples} samples"
-                    );
-                    assert_eq!(
-                        missing, expected_missing,
-                        "{kernel}: {components} components, {samples} samples"
-                    );
-                }
-            }
-        }
-        assert!(groupings_differ, "the data cannot tell the groupings apart");
-    }
-
-    #[test]
-    fn packed_blocks_hold_whole_tiles() {
-        for components in 1..=80 {
-            let tile = grouped_projection_tile_variants(components);
-            let block = packed_projection_variant_block(components, usize::MAX);
-            assert_eq!(tile % genotype_table::VARIANTS_PER_TABLE, 0, "{components}");
-            assert_eq!(block % tile, 0, "{components}");
-            assert!(block <= DEFAULT_BLOCK_WIDTH && block + tile > DEFAULT_BLOCK_WIDTH);
-            assert_eq!(packed_projection_variant_block(components, 7), 7);
-        }
-    }
-
-    #[test]
-    fn a_person_projects_to_the_same_bits_alone_and_in_a_cohort() {
-        // 1,100 people take the grouped lookups, 200 the pair tables and one
-        // person the direct calls, and all three sum the same variant groups.
-        const VARIANTS: usize = 48;
-        let n_samples = 1100;
-        let genotype = |variant: usize, sample: usize| {
-            let mut z = ((variant as u64) << 32) ^ sample as u64;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            ((z ^ (z >> 31)) % 3) as f64
-        };
-        let complete: Vec<f64> = (0..VARIANTS)
-            .flat_map(|variant| (0..n_samples).map(move |sample| genotype(variant, sample)))
-            .collect();
-        let mut fit_source =
-            DenseBlockSource::new(&complete, n_samples, VARIANTS).expect("fit source");
-        let model = HwePcaModel::fit_k(&mut fit_source, TEST_COMPONENTS).expect("model fit");
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let project = |people: &[usize]| {
-            let dense: Vec<f64> = (0..VARIANTS)
-                .flat_map(|variant| people.iter().map(move |&sample| genotype(variant, sample)))
-                .collect();
-            let mut source = PackedDenseBlockSource::new(dense, people.len(), VARIANTS);
-            model
-                .projector()
-                .project_with_options(&mut source, &options)
-                .expect("projection")
-                .scores
-        };
-        let cohort: Vec<usize> = (0..n_samples).collect();
-        let everyone = project(&cohort);
-        let some = project(&cohort[..200]);
-        for person in 0..200 {
-            for component in 0..TEST_COMPONENTS {
-                assert_eq!(
-                    some[(person, component)].to_bits(),
-                    everyone[(person, component)].to_bits(),
-                    "person {person}"
-                );
-            }
-        }
-        for person in [0, 1, 199, 1099] {
-            let alone = project(&[person][..]);
-            for component in 0..TEST_COMPONENTS {
-                assert_eq!(
-                    alone[(0, component)].to_bits(),
-                    everyone[(person, component)].to_bits(),
-                    "person {person} alone"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_persons_missing_calls_round_the_same_whoever_is_in_the_batch() {
-        // Person 0 is complete, 1 lacks one call, 2 a run of forty and 3 every
-        // other call. The next 146 lack seven calls in ten, so a batch holding
-        // them is mostly missing, and the last 150 are complete, so one holding
-        // those is mostly observed. The absent model variants fill most of one
-        // streamed block and part of another.
-        let n_samples = 300;
-        let n_variants = 1_100;
-        let components = 4;
-        let mut state = 0xD1B5_4A32_D192_ED03u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let factors: Vec<u64> = (0..n_samples).map(|_| next() % 3).collect();
-        let mut calls = Vec::with_capacity(n_samples * n_variants);
-        for _ in 0..n_variants {
-            let flipped = next() % 2 == 1;
-            for &factor in &factors {
-                let call = if next() % 3 == 0 { next() % 3 } else { factor };
-                let call = if flipped { 2 - call } else { call };
-                calls.push(call as f64);
-            }
-        }
-        let mut fit_source =
-            DenseBlockSource::new(&calls, n_samples, n_variants).expect("fit source");
-        let fit_options = FitOptions {
-            allow_unconverged: true,
-            ..FitOptions::default()
-        };
-        let progress = Arc::new(NoopFitProgress::default());
-        let model = HwePcaModel::fit_k_with_options_and_progress(
-            &mut fit_source,
-            components,
-            &fit_options,
-            &progress,
-        )
-        .expect("model fit");
-        for variant in 0..n_variants {
-            for sample in 0..n_samples {
-                let missing = match sample {
-                    0 => false,
-                    1 => variant == 700,
-                    2 => variant < 40,
-                    3 => variant % 2 == 0,
-                    4..150 => next() % 10 < 7,
-                    _ => false,
-                };
-                if missing {
-                    calls[variant * n_samples + sample] = f64::NAN;
-                }
-            }
-        }
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let project = |people: &[usize], present: &[bool], packed: bool| {
-            let mut data = Vec::new();
-            for variant in (0..n_variants).filter(|&variant| present[variant]) {
-                for &person in people {
-                    data.push(calls[variant * n_samples + person]);
-                }
-            }
-            let matched = data.len() / people.len();
-            let projector = model.projector();
-            let result = if packed {
-                let inner = PackedDenseBlockSource::new(data, people.len(), matched);
-                let mut source =
-                    GappedProjectionSource::new(inner, present.to_vec()).expect("gapped");
-                projector.project_with_options(&mut source, &options)
-            } else {
-                let inner =
-                    DenseBlockSource::new(&data, people.len(), matched).expect("dense source");
-                let mut source =
-                    GappedProjectionSource::new(inner, present.to_vec()).expect("gapped");
-                projector.project_with_options(&mut source, &options)
-            }
-            .expect("projection");
-            (result.scores, result.alignment.expect("alignment"))
-        };
-        let same_row = |a: &Mat<f64>, row: usize, b: &Mat<f64>, person: usize| {
-            (0..components).all(|k| a[(row, k)].to_bits() == b[(person, k)].to_bits())
-        };
-        let whole = vec![true; n_variants];
-        let sparse: Vec<bool> = (0..n_variants)
-            .map(|variant| !(100..480).contains(&variant) && variant % 5 != 3)
-            .collect();
-        let everyone: Vec<usize> = (0..n_samples).collect();
-        let batches: [Vec<usize>; 7] = [
-            vec![0],
-            vec![1],
-            vec![2],
-            vec![3],
-            vec![0, 1, 2, 3],
-            (0..150).collect(),
-            (0..4).chain(150..300).collect(),
-        ];
-        for (panel, present) in [("whole", &whole), ("sparse", &sparse)] {
-            let mut backends = Vec::new();
-            for packed in [true, false] {
-                let (scores, alignment) = project(&everyone[..], &present[..], packed);
-                for people in &batches {
-                    let (part, part_alignment) = project(&people[..], &present[..], packed);
-                    for (row, &person) in people.iter().enumerate() {
-                        assert!(
-                            same_row(&part, row, &scores, person)
-                                && same_row(&part_alignment, row, &alignment, person),
-                            "{panel} panel, packed {packed}, person {person} among {}",
-                            people.len()
-                        );
-                    }
-                }
-                backends.push((scores, alignment));
-            }
-            assert_mats_close(&backends[0].0, &backends[1].0, 1e-10);
-            assert_mats_close(&backends[0].1, &backends[1].1, 1e-12);
-        }
-    }
-
-    #[test]
-    fn packed_hardcall_path_matches_dense_projection() {
-        let model = fit_example_model();
-        let mut data = sample_data();
-        set_variant_to_nan(&mut data, 1);
-
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-
-        let mut dense_source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense");
-        let dense = model
-            .projector()
-            .project_with_options(&mut dense_source, &options)
-            .expect("dense projection");
-
-        let mut packed_source = PackedDenseBlockSource::new(data, N_SAMPLES, N_VARIANTS);
-        let packed = model
-            .projector()
-            .project_with_options(&mut packed_source, &options)
-            .expect("packed projection");
-
-        assert_mats_close(&dense.scores, &packed.scores, 1e-10);
-        let dense_alignment = dense.alignment.expect("dense alignment");
-        let packed_alignment = packed.alignment.expect("packed alignment");
-        assert_mats_close(&dense_alignment, &packed_alignment, 1e-10);
-    }
-
-    #[test]
-    fn packed_hardcall_path_matches_dense_projection_with_multiple_missing_variants() {
-        let model = fit_example_model();
-        let mut data = sample_data();
-        set_variant_to_nan(&mut data, 0);
-        set_variant_to_nan(&mut data, 2);
-        set_sample_variant_to_nan(&mut data, 1, 1);
-        // Every sample's kept markers span one axis, so the ridge is the answer
-        // whatever sign rounding gives the undetermined pivot.
-        let reference = ridge_reference_scores(&model, &data);
-
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-
-        let mut dense_source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense");
-        let dense = model
-            .projector()
-            .project_with_options(&mut dense_source, &options)
-            .expect("dense projection");
-
-        let mut packed_source = PackedDenseBlockSource::new(data, N_SAMPLES, N_VARIANTS);
-        let packed = model
-            .projector()
-            .project_with_options(&mut packed_source, &options)
-            .expect("packed projection");
-
-        assert_mats_close(&dense.scores, &packed.scores, 1e-10);
-        let dense_alignment = dense.alignment.expect("dense alignment");
-        let packed_alignment = packed.alignment.expect("packed alignment");
-        assert_mats_close(&dense_alignment, &packed_alignment, 1e-10);
-        assert_mats_close(&reference, &dense.scores, 1e-10);
-        assert_mats_close(&reference, &packed.scores, 1e-10);
-    }
-
-    /// A sample whose kept markers span fewer axes than the model has leaves a
-    /// pivot made of rounding and nothing else. Its sign must not choose between
-    /// dividing by it and applying the ridge: two backends accumulating the same
-    /// singular system can land on either side of zero (arm64 macOS did), and both
-    /// must give the ridge's answer.
-    #[test]
-    fn rank_deficient_sample_system_takes_the_ridge_whatever_the_rounding() {
-        const COMPONENTS: usize = 2;
-        // One observed variant with loading (0.6, 0.8): information v·vᵀ, rank one.
-        let loading = [0.6f64, 0.8];
-        let policy = RidgePolicy::new(2.0, COMPONENTS);
-        let solve = |perturbation: f64| {
-            let fill = |info: &mut [f64]| {
-                for row in 0..COMPONENTS {
-                    for col in 0..COMPONENTS {
-                        info[row * COMPONENTS + col] = loading[row] * loading[col];
-                    }
-                }
-                info[COMPONENTS * COMPONENTS - 1] += perturbation;
-            };
-            let mut info = vec![0.0; COMPONENTS * COMPONENTS];
-            fill(&mut info);
-            let mut rhs: Vec<f64> = loading.iter().map(|value| 1.3 * value).collect();
-            let mut column = vec![0.0; COMPONENTS];
-            let conditioning = solve_sample_information_system(
-                &mut info,
-                &mut rhs,
-                &mut column,
-                COMPONENTS,
-                1.0,
-                policy,
-                true,
-                fill,
-            )
-            .expect("the ridge determines every axis");
-            (rhs, conditioning.ridge_relative)
-        };
-        let (reference, reference_ridge) = solve(0.0);
-        assert!(reference_ridge > 0.0, "the undetermined axis took no ridge");
-        for units in [-8.0, -1.0, 1.0, 8.0] {
-            let (scores, ridge) = solve(units * f64::EPSILON);
-            assert!(
-                ridge > 0.0,
-                "{units} ulp: the undetermined axis took no ridge"
-            );
-            for (actual, expected) in scores.iter().zip(&reference) {
-                assert!(
-                    (actual - expected).abs() <= 1e-9 * expected.abs().max(1.0),
-                    "{units} ulp: {actual} vs {expected}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn gapped_projection_source_matches_explicit_nan_variants() {
-        let model = fit_example_model();
-        let mut full_data = sample_data();
-        set_variant_to_nan(&mut full_data, 1);
-        set_variant_to_nan(&mut full_data, 3);
-
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-
-        let mut explicit_source =
-            DenseBlockSource::new(&full_data, N_SAMPLES, N_VARIANTS).expect("explicit source");
-        let explicit = model
-            .projector()
-            .project_with_options(&mut explicit_source, &options)
-            .expect("explicit projection");
-
-        let reduced_data = vec![
-            full_data[0],
-            full_data[1],
-            full_data[2],
-            full_data[2 * N_SAMPLES],
-            full_data[2 * N_SAMPLES + 1],
-            full_data[2 * N_SAMPLES + 2],
-        ];
-        let inner =
-            DenseBlockSource::new(&reduced_data, N_SAMPLES, 2).expect("reduced dense source");
-        let mut gapped =
-            GappedProjectionSource::new(inner, vec![true, false, true, false]).expect("gapped");
-        let wrapped = model
-            .projector()
-            .project_with_options(&mut gapped, &options)
-            .expect("gapped projection");
-
-        assert_mats_close(&explicit.scores, &wrapped.scores, 1e-6);
-        // Variants 0 and 2 are negatives of each other, so every sample keeps one
-        // axis: both spellings of the gaps must give the model's ridge answer.
-        let reference = ridge_reference_scores(&model, &full_data);
-        assert_mats_close(&reference, &explicit.scores, 1e-10);
-        assert_mats_close(&reference, &wrapped.scores, 1e-10);
-        let explicit_alignment = explicit.alignment.expect("explicit alignment");
-        let wrapped_alignment = wrapped.alignment.expect("wrapped alignment");
-        assert_mats_close(&explicit_alignment, &wrapped_alignment, 1e-12);
-    }
-
-    /// A model variant the dataset lacks is missing for every sample. The packed
-    /// path accounts for such gaps once for the whole panel; spelling the same
-    /// gaps as explicit all-missing rows runs them per sample. Both must agree.
-    #[test]
-    fn packed_panel_gaps_match_explicit_all_missing_rows() {
-        const VARIANTS: usize = 48;
-        let genotype = |variant: usize, sample: usize| {
-            let mut z = ((variant as u64) << 32) ^ sample as u64;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            ((z ^ (z >> 31)) % 3) as f64
-        };
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        // 40 samples take the pair-table kernel, 1,100 the grouped lookups.
-        for n_samples in [40usize, 1100] {
-            let complete: Vec<f64> = (0..VARIANTS)
-                .flat_map(|variant| (0..n_samples).map(move |sample| genotype(variant, sample)))
-                .collect();
-            let mut fit_source =
-                DenseBlockSource::new(&complete, n_samples, VARIANTS).expect("fit source");
-            let model = HwePcaModel::fit_k(&mut fit_source, TEST_COMPONENTS).expect("model fit");
-
-            // A third of the model is absent, and present variants still carry
-            // scattered missing calls of their own.
-            let present_mask: Vec<bool> = (0..VARIANTS).map(|variant| variant % 3 != 1).collect();
-            let mut observed = complete.clone();
-            for variant in 0..VARIANTS {
-                for sample in 0..n_samples {
-                    if !present_mask[variant] || (sample * 7 + variant * 13) % 97 == 0 {
-                        observed[variant * n_samples + sample] = f64::NAN;
-                    }
-                }
-            }
-            let reduced: Vec<f64> = (0..VARIANTS)
-                .filter(|&variant| present_mask[variant])
-                .flat_map(|variant| {
-                    observed[variant * n_samples..(variant + 1) * n_samples].to_vec()
-                })
-                .collect();
-            let matched = present_mask.iter().filter(|&&present| present).count();
-
-            let mut explicit_source = PackedDenseBlockSource::new(observed, n_samples, VARIANTS);
-            let explicit = model
-                .projector()
-                .project_with_options(&mut explicit_source, &options)
-                .expect("explicit projection");
-            let inner = PackedDenseBlockSource::new(reduced, n_samples, matched);
-            let mut gapped = GappedProjectionSource::new(inner, present_mask).expect("gapped");
-            let wrapped = model
-                .projector()
-                .project_with_options(&mut gapped, &options)
-                .expect("gapped projection");
-
-            assert_mats_close(&explicit.scores, &wrapped.scores, 1e-10);
-            let explicit_alignment = explicit.alignment.expect("explicit alignment");
-            let wrapped_alignment = wrapped.alignment.expect("wrapped alignment");
-            assert_mats_close(&explicit_alignment, &wrapped_alignment, 1e-12);
-        }
-    }
-
-    #[test]
-    fn gapped_projection_source_preserves_packed_hardcall_path() {
-        let model = fit_example_model();
-        let mut full_data = sample_data();
-        set_variant_to_nan(&mut full_data, 1);
-        set_variant_to_nan(&mut full_data, 3);
-
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-
-        let mut explicit_source =
-            DenseBlockSource::new(&full_data, N_SAMPLES, N_VARIANTS).expect("explicit source");
-        let explicit = model
-            .projector()
-            .project_with_options(&mut explicit_source, &options)
-            .expect("explicit projection");
-
-        let reduced_data = vec![
-            full_data[0],
-            full_data[1],
-            full_data[2],
-            full_data[2 * N_SAMPLES],
-            full_data[2 * N_SAMPLES + 1],
-            full_data[2 * N_SAMPLES + 2],
-        ];
-        let inner = PackedDenseBlockSource::new(reduced_data, N_SAMPLES, 2);
-        let mut gapped =
-            GappedProjectionSource::new(inner, vec![true, false, true, false]).expect("gapped");
-
-        let packed = gapped
-            .hard_call_packed()
-            .expect("gapped packed hard-call source");
-        assert_eq!(packed.n_variants(), N_VARIANTS);
-        assert!(
-            packed
-                .slice(1, 1)
-                .expect("gap bytes")
-                .iter()
-                .all(|&b| b == 0x55)
-        );
-        assert!(packed.slice(0, N_VARIANTS).is_none());
-
-        let wrapped = model
-            .projector()
-            .project_with_options(&mut gapped, &options)
-            .expect("gapped projection");
-
-        assert_mats_close(&explicit.scores, &wrapped.scores, 1e-6);
-        let explicit_alignment = explicit.alignment.expect("explicit alignment");
-        let wrapped_alignment = wrapped.alignment.expect("wrapped alignment");
-        assert_mats_close(&explicit_alignment, &wrapped_alignment, 1e-12);
-    }
-
-    #[test]
-    fn packed_hardcall_path_handles_ordered_selection_and_swaps() {
-        let model = fit_example_model();
-        let data = sample_data();
-        let selection = vec![2usize, 0usize, 3usize, 1usize];
-        let match_kinds = vec![
-            MatchKind::Exact,
-            MatchKind::Swap,
-            MatchKind::Exact,
-            MatchKind::Exact,
-        ];
-
-        let mut selected_dense = Vec::with_capacity(selection.len() * N_SAMPLES);
-        for (out_idx, &variant) in selection.iter().enumerate() {
-            for sample in 0..N_SAMPLES {
-                let mut value = data[variant * N_SAMPLES + sample];
-                if match_kinds[out_idx] == MatchKind::Swap && !value.is_nan() {
-                    value = 2.0 - value;
-                }
-                selected_dense.push(value);
-            }
-        }
-
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-
-        let mut dense_source =
-            DenseBlockSource::new(&selected_dense, N_SAMPLES, selection.len()).expect("dense");
-        let dense = model
-            .projector()
-            .project_with_options(&mut dense_source, &options)
-            .expect("dense projection");
-
-        let mut packed_source = PackedDenseBlockSource::new_with_selection(
-            data,
-            N_SAMPLES,
-            N_VARIANTS,
-            Some(selection),
-            Some(match_kinds),
-        );
-        let packed = model
-            .projector()
-            .project_with_options(&mut packed_source, &options)
-            .expect("packed projection");
-
-        assert_mats_close(&dense.scores, &packed.scores, 1e-10);
-        let dense_alignment = dense.alignment.expect("dense alignment");
-        let packed_alignment = packed.alignment.expect("packed alignment");
-        assert_mats_close(&dense_alignment, &packed_alignment, 1e-10);
-    }
-
-    #[test]
-    fn single_sample_projection_is_stable_with_missingness() {
-        let model = fit_example_model();
-        let mut data = sample_data();
-        set_sample_to_nan(&mut data, 0);
-
-        let one_sample_variants: Vec<f64> = (0..N_VARIANTS)
-            .map(|variant| data[variant * N_SAMPLES])
-            .collect();
-        let mut source = DenseBlockSource::new(&one_sample_variants, 1, N_VARIANTS)
-            .expect("single sample source");
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let result = model
-            .projector()
-            .project_with_options(&mut source, &options)
-            .expect("single sample projection");
-
-        assert_eq!(result.scores.nrows(), 1);
-        assert_eq!(result.scores.ncols(), model.components());
-        for col in 0..result.scores.ncols() {
-            assert!(
-                result.scores[(0, col)].is_finite(),
-                "single-sample score should be finite at component {col}"
-            );
-        }
-        let alignment = result.alignment.expect("alignment");
-        for col in 0..alignment.ncols() {
-            assert!(
-                alignment[(0, col)].is_finite(),
-                "single-sample alignment should be finite at component {col}"
-            );
-        }
-    }
-    struct ChunkedBlockSource<'a> {
-        data: &'a [f64],
-        dims: (usize, usize),
-        cursor: usize,
-        chunk: usize,
-    }
-
-    impl<'a> ChunkedBlockSource<'a> {
-        fn new(data: &'a [f64], n_samples: usize, n_variants: usize, chunk: usize) -> Self {
-            Self {
-                data,
-                dims: (n_samples, n_variants),
-                cursor: 0,
-                chunk: chunk.max(1),
-            }
-        }
-    }
-
-    impl<'a> VariantBlockSource for ChunkedBlockSource<'a> {
-        type Error = Infallible;
-
-        fn n_samples(&self) -> usize {
-            self.dims.0
-        }
-
-        fn n_variants(&self) -> usize {
-            self.dims.1
-        }
-
-        fn reset(&mut self) -> Result<(), Self::Error> {
-            self.cursor = 0;
-            Ok(())
-        }
-
-        fn next_block_into(
-            &mut self,
-            max_variants: usize,
-            storage: &mut [f64],
-        ) -> Result<usize, Self::Error> {
-            if max_variants == 0 {
-                return Ok(0);
-            }
-            let remaining = self.n_variants().saturating_sub(self.cursor);
-            if remaining == 0 {
-                return Ok(0);
-            }
-            let ncols = remaining.min(self.chunk).min(max_variants);
-            let nrows = self.n_samples();
-            let len = nrows * ncols;
-            let start = self.cursor * nrows;
-            let end = start + len;
-            storage[..len].copy_from_slice(&self.data[start..end]);
-            self.cursor += ncols;
-            Ok(ncols)
-        }
-    }
-
-    #[test]
-    fn block_boundary_missingness_is_stable() {
-        let model = fit_example_model();
-        let mut data = sample_data();
-        data[1 * N_SAMPLES + 0] = f64::NAN;
-        data[2 * N_SAMPLES + 2] = f64::NAN;
-
-        let mut dense_source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense");
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let dense_result = model
-            .projector()
-            .project_with_options(&mut dense_source, &options)
-            .expect("dense projection");
-
-        let mut chunked_source = ChunkedBlockSource::new(&data, N_SAMPLES, N_VARIANTS, 2);
-        let chunked_result = model
-            .projector()
-            .project_with_options(&mut chunked_source, &options)
-            .expect("chunked projection");
-
-        assert_mats_close(&dense_result.scores, &chunked_result.scores, TOLERANCE);
-
-        let dense_alignment = dense_result.alignment.expect("dense alignment");
-        let chunked_alignment = chunked_result.alignment.expect("chunked alignment");
-        assert_mats_close(&dense_alignment, &chunked_alignment, TOLERANCE);
-    }
-
-    #[test]
-    fn a_dense_projection_is_the_same_bits_in_any_batch_and_any_blocks() {
-        // 1,100 variants span two whole score windows and part of a third. A
-        // source may deliver them in blocks of any size, and a person may be
-        // projected alone or with others; the scores must not notice either.
-        let n_samples = 300;
-        let n_variants = 1_100;
-        let components = 4;
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let factors: Vec<u64> = (0..n_samples).map(|_| next() % 3).collect();
-        let mut complete = Vec::with_capacity(n_samples * n_variants);
-        for _ in 0..n_variants {
-            let flipped = next() % 2 == 1;
-            for &factor in &factors {
-                let call = if next() % 3 == 0 { next() % 3 } else { factor };
-                let call = if flipped { 2 - call } else { call };
-                complete.push(call as f64);
-            }
-        }
-        let mut fit_source =
-            DenseBlockSource::new(&complete, n_samples, n_variants).expect("fit source");
-        let fit_options = FitOptions {
-            allow_unconverged: true,
-            ..FitOptions::default()
-        };
-        let progress = Arc::new(NoopFitProgress::default());
-        let model = HwePcaModel::fit_k_with_options_and_progress(
-            &mut fit_source,
-            components,
-            &fit_options,
-            &progress,
-        )
-        .expect("model fit");
-        let mut observed = complete;
-        for value in observed.iter_mut() {
-            if next() % 13 == 0 {
-                *value = f64::NAN;
-            }
-        }
-        let options = ProjectionOptions {
-            missing_axis_renormalization: true,
-            return_alignment: true,
-            return_conditioning: false,
-            on_zero_alignment: ZeroAlignmentAction::Zero,
-        };
-        let project = |people: &[usize], chunk: usize| {
-            let data: Vec<f64> = (0..n_variants)
-                .flat_map(|variant| {
-                    people
-                        .iter()
-                        .map(|&sample| observed[variant * n_samples + sample])
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            let mut source = ChunkedBlockSource::new(&data, people.len(), n_variants, chunk);
-            model
-                .projector()
-                .project_with_options(&mut source, &options)
-                .expect("projection")
-                .scores
-        };
-        let everyone: Vec<usize> = (0..n_samples).collect();
-        let reference = project(&everyone[..], n_variants);
-        let same_rows = |scores: &Mat<f64>, people: &[usize]| {
-            people.iter().enumerate().all(|(row, &person)| {
-                (0..components)
-                    .all(|k| scores[(row, k)].to_bits() == reference[(person, k)].to_bits())
+    /// Every variant of the model, every third with its alleles exchanged.
+    fn all_variants() -> Vec<Match> {
+        (0..VARIANTS)
+            .map(|row| Match {
+                row,
+                source: row as u64,
+                swapped: row % 3 == 0,
             })
-        };
-        for chunk in [1, 7, 512, 513] {
-            assert!(same_rows(&project(&everyone[..], chunk), &everyone[..]), "blocks of {chunk}");
+            .collect()
+    }
+
+    fn pack(calls: &[f64], people: usize) -> Vec<Vec<u8>> {
+        calls
+            .chunks_exact(people)
+            .map(|calls| {
+                let mut bytes = vec![0u8; people.div_ceil(4)];
+                for (person, &call) in calls.iter().enumerate() {
+                    let code = if call.is_nan() { 1 } else { [0, 2, 3][call as usize] };
+                    bytes[person / 4] |= code << (2 * (person % 4));
+                }
+                bytes
+            })
+            .collect()
+    }
+
+    fn project(model: &ProjectionModel, calls: &[f64], people: usize, packed: bool) -> Projection {
+        let mut projector = Projector::new(model, 0..people);
+        let matches = all_variants();
+        let packed = packed.then(|| pack(calls, people));
+        // In two rounds, to cover sums that carry over.
+        for rows in [0..BLOCK, BLOCK..VARIANTS] {
+            let genotypes = match &packed {
+                Some(bytes) => Rows::Calls(bytes[rows.clone()].iter().map(Vec::as_slice).collect()),
+                None => Rows::Dosages(calls.chunks_exact(people).skip(rows.start).take(rows.len()).collect()),
+            };
+            projector.add(&matches[rows], &genotypes);
         }
-        for people in [vec![0], vec![299], (0..40).collect(), (150..300).rev().collect()] {
-            assert!(same_rows(&project(&people[..], 97), &people[..]), "people {people:?}");
+        projector.finish(&[]).unwrap()
+    }
+
+    fn bits(values: &[f64]) -> Vec<u64> {
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    /// At the least-squares solution the residual is orthogonal to every axis, over
+    /// the variants the person has calls for.
+    #[test]
+    fn coordinates_solve_the_least_squares_problem() {
+        let (people, k) = (5, 4);
+        let model = model_of(snps(VARIANTS), k);
+        let calls = gapped(people, 0.3);
+        let found = project(&model, &calls, people, true);
+        for person in 0..people {
+            let scores = &found.scores[person * k..][..k];
+            let mut gradient = vec![0.0; k];
+            let mut size = 0.0;
+            let mut used = 0;
+            for place in all_variants() {
+                let term = Term::new(&model, &place);
+                let call = calls[place.row * people + person];
+                if call.is_nan() {
+                    continue;
+                }
+                used += 1;
+                let fitted: f64 = scores.iter().zip(term.loadings).map(|(s, v)| s * v).sum();
+                let residual = term.value(call) - fitted;
+                size += residual * residual;
+                for (sum, loading) in gradient.iter_mut().zip(term.loadings) {
+                    *sum += residual * loading;
+                }
+            }
+            assert_eq!(found.used[person], used);
+            assert!(found.noise[person] > 1.0 && found.noise[person] < 2.0);
+            for sum in gradient {
+                assert!(sum.abs() <= 1e-12 * f64::sqrt(size) * VARIANTS as f64, "{sum:e}");
+            }
         }
     }
 
+    /// The table, direct and dosage kernels add in the same order, so company,
+    /// format and thread count do not move a bit.
     #[test]
-    fn dense_window_sums_are_scalar_fused_chains() {
-        // Whatever lanes the compiler gives the kernel, each sum must be the
-        // scalar chain sum = fma(x, v, sum) in variant order, bit for bit.
-        let mut state = 0x2545_F491_4F6C_DD1Du64;
-        let mut value = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            ((state % 2001) as f64 - 1000.0) / 7.0 * 2f64.powi(((state >> 40) % 31) as i32 - 15)
-        };
-        for components in [1usize, 3, 4, 5, 20, 33] {
-            for samples in [1usize, 63, 64, 65, 300] {
-                let variants = 37;
-                let block: Vec<f64> = (0..samples * variants).map(|_| value()).collect();
-                let loadings: Vec<f64> = (0..variants * components).map(|_| value()).collect();
-                let initial: Vec<f64> = (0..samples * components).map(|_| value()).collect();
-                let mut expected = initial.clone();
-                for sample in 0..samples {
-                    for variant in 0..variants {
-                        let call = block[variant * samples + sample];
-                        for k in 0..components {
-                            let sum = &mut expected[sample * components + k];
-                            *sum = call.mul_add(loadings[variant * components + k], *sum);
-                        }
-                    }
+    fn a_person_gets_the_same_bits_alone_and_in_a_cohort() {
+        let people = TABLE_PEOPLE + 77;
+        let calls = gapped(people, 0.05);
+        for k in [3, 8, REGISTER_COLUMNS + 3] {
+            let model = model_of(snps(VARIANTS), k);
+            let together = project(&model, &calls, people, true);
+            let dosages = project(&model, &calls, people, false);
+            assert_eq!(bits(&together.scores), bits(&dosages.scores), "{k} components");
+            let single = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let serial = single.install(|| project(&model, &calls, people, true));
+            assert_eq!(bits(&together.scores), bits(&serial.scores), "{k} components");
+            for person in [0, 1, TABLE_PEOPLE, people - 1] {
+                let own: Vec<f64> = calls.iter().skip(person).step_by(people).copied().collect();
+                let alone = project(&model, &own, 1, true);
+                let row = person * k..(person + 1) * k;
+                assert_eq!(bits(&alone.scores), bits(&together.scores[row]), "person {person}, {k} components");
+                assert_eq!(alone.noise[0].to_bits(), together.noise[person].to_bits());
+            }
+        }
+    }
+
+    /// Someone whose calls are exactly what their coordinates predict keeps those
+    /// coordinates however many of the calls are missing.
+    #[test]
+    fn missing_calls_do_not_pull_coordinates_towards_zero() {
+        let k = 3;
+        let model = model_of(snps(VARIANTS), k);
+        let truth = [4.0, -2.0, 1.0];
+        let exact: Vec<f64> = all_variants()
+            .iter()
+            .map(|place| {
+                let variant = model.variant(place.row);
+                let value: f64 = truth.iter().zip(variant.loadings).map(|(s, v)| s * v).sum();
+                let dosage = variant.mean + value / variant.factor;
+                if place.swapped { 2.0 - dosage } else { dosage }
+            })
+            .collect();
+        for keep in [1, 2, 10] {
+            let mut calls = exact.clone();
+            for (row, call) in calls.iter_mut().enumerate() {
+                if row % keep != 0 {
+                    *call = f64::NAN;
                 }
-                let width = components.div_ceil(4) * 4;
-                let pad = |rows: &[f64]| -> Vec<f64> {
-                    rows.chunks_exact(components)
-                        .flat_map(|row| row.iter().copied().chain((components..width).map(|_| 0.0)))
-                        .collect()
-                };
-                let padded_loadings = pad(&loadings);
-                let mut actual = pad(&initial);
-                for range in [0..5, 5..6, 6..37] {
-                    accumulate_dense_projection_window(
-                        &block,
-                        samples,
-                        range,
-                        &padded_loadings,
-                        width,
-                        &mut actual,
-                    );
-                }
-                assert!(
-                    actual
-                        .chunks_exact(width)
-                        .zip(expected.chunks_exact(components))
-                        .all(|(a, e)| a[..components]
-                            .iter()
-                            .zip(e)
-                            .all(|(a, e)| a.to_bits() == e.to_bits())),
-                    "{components} components, {samples} samples"
-                );
+            }
+            let found = project(&model, &calls, 1, false);
+            for (score, truth) in found.scores.iter().zip(truth) {
+                assert!((score - truth).abs() < 1e-9, "one call in {keep}: {score} for {truth}");
             }
         }
     }
 
     #[test]
-    fn dense_projection_blocks_follow_the_tile_budget_alone() {
-        for samples in [0usize, 1, 3_200, 16_384, 16_385, 102_400, 10_000_000] {
-            for variants in [1usize, 7, 511, 512, 570_709] {
-                let block = projection_block_capacity(samples, variants);
-                assert!(block >= 1 && block <= DEFAULT_BLOCK_WIDTH.min(variants));
-                assert!(
-                    block == 1 || block * samples * size_of::<f64>() <= PROJECTION_BLOCK_BUDGET_BYTES
-                );
+    fn calls_that_leave_an_axis_open_give_no_coordinates() {
+        let k = 4;
+        let model = model_of(snps(VARIANTS), k);
+        let mut calls = cohort(3, VARIANTS, 9);
+        // One call fewer than there are axes, and none at all.
+        for row in 0..VARIANTS {
+            if row >= k - 1 {
+                calls[3 * row + 1] = f64::NAN;
+            }
+            calls[3 * row + 2] = f64::NAN;
+        }
+        let found = project(&model, &calls, 3, true);
+        assert!(found.scores[..k].iter().all(|score| score.is_finite()));
+        assert_eq!(found.noise[0], 1.0);
+        assert!(found.scores[k..].iter().all(|score| score.is_nan()));
+        assert_eq!(found.noise[1..], [f64::INFINITY; 2]);
+        assert_eq!(found.used, [VARIANTS, k - 1, 0]);
+    }
+
+    /// A variant that the dataset lacks and one that nobody has a call for say the
+    /// same, and so do a variant given as a constant and one read from calls.
+    #[test]
+    fn absent_variants_count_as_missing_and_constants_as_calls() {
+        let (people, k) = (3, 4);
+        let model = model_of(snps(VARIANTS), k);
+        for lacking in [5, VARIANTS / 5 * 4] {
+            let mut calls = gapped(people, 0.1);
+            let mut absent = all_variants();
+            let present = absent.split_off(lacking);
+            let rows: Vec<&[f64]> = calls.chunks_exact(people).skip(lacking).collect();
+            let mut projector = Projector::new(&model, 0..people);
+            projector.add(&present, &Rows::Dosages(rows.clone()));
+            let without = projector.finish(&[]).unwrap();
+            let mut projector = Projector::new(&model, 0..people);
+            projector.add(&present, &Rows::Dosages(rows));
+            let constant: Vec<_> = absent.iter().map(|place| (place.row, 2.0)).collect();
+            let reference = projector.finish(&constant).unwrap();
+
+            calls[..lacking * people].fill(f64::NAN);
+            let missing = project(&model, &calls, people, true);
+            for place in &absent {
+                let call = if place.swapped { 0.0 } else { 2.0 };
+                calls[place.row * people..][..people].fill(call);
+            }
+            let called = project(&model, &calls, people, true);
+            for (found, expected) in [(without, missing), (reference, called)] {
+                assert_eq!(found.used, expected.used);
+                for (score, expected) in found.scores.iter().zip(&expected.scores) {
+                    assert!((score - expected).abs() < 1e-9 * (1.0 + expected.abs()));
+                }
             }
         }
     }

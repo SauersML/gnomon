@@ -22,6 +22,7 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use gnomon::adapt_plink2::GenomeBuild;
+use gnomon::map::ProjectRequest;
 use gnomon::map::main as map_cli;
 use gnomon::score_main;
 use gnomon::terms::{infer_first_sample_sex, infer_sex_to_tsv};
@@ -121,12 +122,13 @@ fn project(
     let manifest_buf = output_manifest.clone().map(PathBuf::from);
 
     py.detach(|| {
-        map_cli::run(map_cli::MapCommand::Project {
+        map_cli::run(map_cli::MapCommand::Project(ProjectRequest {
             genotype_path: genotype_buf,
             genome_build,
             model,
             output_manifest: manifest_buf,
-        })
+            ..ProjectRequest::default()
+        }))
     })
     .map_err(|err| PyRuntimeError::new_err(format!("gnomon project failed: {err}")))?;
 
@@ -187,7 +189,7 @@ fn infer_sex_first(py: Python<'_>, genotype_path: String) -> PyResult<Option<&'s
 #[pyfunction]
 #[pyo3(signature = (model))]
 fn model(py: Python<'_>, model: String) -> PyResult<String> {
-    py.detach(|| map_cli::model_variant_keys_json(&model))
+    py.detach(|| gnomon::map::project_command::model_variant_keys_json(&model))
         .map_err(|err| PyRuntimeError::new_err(format!("gnomon model-keys failed: {err}")))
 }
 

@@ -18,7 +18,7 @@ use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
 use gnomon::calibrate::survival_data::{
     has_survival_columns, load_survival_prediction_data, load_survival_training_data,
 };
-use gnomon::map::LdWindow;
+use gnomon::map::{LdWindow, ProjectRequest};
 use gnomon::map::main as map_cli;
 use gnomon::terms::{infer_sex_to_tsv, infer_sex_to_tsv_at};
 use infer_sex::GenomeBuild as SexGenomeBuild;
@@ -205,9 +205,15 @@ struct ProjectArgs {
     #[arg(long)]
     build: Option<String>,
 
-    /// Use a built-in pre-trained model (downloads from GitHub if needed)
-    #[arg(long, value_name = "MODEL_NAME")]
+    /// Use a built-in pre-trained model (downloads from GitHub if needed), or the fitted
+    /// model at a path ending in .json, instead of the hwe.json beside the genotypes
+    #[arg(long, value_name = "MODEL_NAME|PATH")]
     model: Option<String>,
+
+    /// Take everyone to have two copies of the reference allele at the model variants
+    /// that the genotypes do not list, as for a VCF of variant sites only
+    #[arg(long)]
+    absent_is_reference: bool,
 
     /// Write a JSON manifest describing the exact projection outputs that were created
     #[arg(long, value_name = "PATH")]
@@ -787,19 +793,21 @@ fn run_map_fit(args: FitArgs) -> Result<(), Box<dyn std::error::Error>> {
 
 fn run_map_project(args: ProjectArgs) -> Result<(), Box<dyn std::error::Error>> {
     let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
-    map_cli::run(map_cli::MapCommand::Project {
+    map_cli::run(map_cli::MapCommand::Project(ProjectRequest {
         genotype_path: args.genotype_path,
         genome_build,
         model: args.model,
+        scores_path: None,
         output_manifest: args.output_manifest,
-    })
+        absent_is_reference: args.absent_is_reference,
+    }))
     .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
 }
 
 fn run_model_keys(args: ModelKeysArgs) -> Result<(), Box<dyn std::error::Error>> {
     // Emit only the JSON document on stdout (model loading / download chatter
     // goes to stderr inside the loader), so callers can parse stdout directly.
-    let json = map_cli::model_variant_keys_json(&args.model)
+    let json = gnomon::map::project_command::model_variant_keys_json(&args.model)
         .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
     println!("{json}");
     Ok(())

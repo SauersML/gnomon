@@ -18,8 +18,8 @@ use std::thread::{self, ScopedJoinHandle};
 use std::time::{Duration, Instant};
 
 use gnomon::adapt_plink2::GenomeBuild;
-use gnomon::map::main::run_project_with_output;
-use gnomon::map::prefit;
+use gnomon::map::projection_model::projection_file_path;
+use gnomon::map::{ProjectRequest, prefit, run_project};
 use gnomon::output::{prefixed_path, validate_out_prefix};
 
 /// Fully-expanded arguments for the `gnomon all` subcommand. Kept as a plain
@@ -126,28 +126,23 @@ pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
         })
     };
 
-    // --- project: `gnomon project GENOTYPE`, which has no --out of its own ---
+    // --- project: `gnomon project GENOTYPE` ---
     let project_phase = || {
-        run_phase("project", || match opts.out.as_deref() {
-            None => super::run_map_project(super::ProjectArgs {
+        run_phase("project", || {
+            run_project(&ProjectRequest {
                 genotype_path: opts.input_path.clone(),
-                build: opts.build.clone(),
+                genome_build: opts.build.as_deref().map(GenomeBuild::parse).transpose()?,
                 model: opts.model.clone(),
+                // Under a prefix the scores take the name score and terms give their
+                // outputs.
+                scores_path: opts
+                    .out
+                    .as_deref()
+                    .map(|prefix| prefixed_path(prefix, "projection_scores.bin")),
                 output_manifest: opts.output_manifest.clone(),
-            }),
-            // Under a prefix the scores take the name score and terms give their
-            // outputs.
-            Some(prefix) => {
-                let genome_build = opts.build.as_deref().map(GenomeBuild::parse).transpose()?;
-                run_project_with_output(
-                    &opts.input_path,
-                    genome_build,
-                    opts.model.as_deref(),
-                    opts.output_manifest.as_deref(),
-                    &prefixed_path(prefix, "projection_scores.bin"),
-                )
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
-            }
+                absent_is_reference: false,
+            })?;
+            Ok(())
         })
     };
 
@@ -235,18 +230,17 @@ fn phase_overlap(genotypes: &Path, model: Option<&str>) -> Result<usize, String>
     let genotype_bytes = std::fs::metadata(prefixed_path(&prefix, "bed"))
         .map_err(|_| format!("{} is not a local PLINK fileset", genotypes.display()))?
         .len();
-    let model_json = match model {
+    let model_path = match model {
         Some(name) => {
             let info =
                 prefit::lookup_model(name).ok_or_else(|| format!("unknown model '{name}'"))?;
             prefit::cached_model_path(info).map_err(|err| err.to_string())?
         }
-        None => prefixed_path(&prefix, "hwe.json"),
+        None => projection_file_path(&prefixed_path(&prefix, "hwe.json")),
     };
-    let model_bytes = std::fs::metadata(&model_json)
-        .map_err(|_| format!("{} is not on disk yet", model_json.display()))?
-        .len()
-        + std::fs::metadata(model_json.with_extension("project.bin")).map_or(0, |meta| meta.len());
+    let model_bytes = std::fs::metadata(&model_path)
+        .map_err(|_| format!("{} is not on disk yet", model_path.display()))?
+        .len();
     let needed = genotype_bytes.saturating_add(model_bytes).saturating_mul(2);
     let (_, available) = gnomon::memory::memory_bytes();
     if available < needed {

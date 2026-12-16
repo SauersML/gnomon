@@ -1149,12 +1149,6 @@ pub trait VariantBlockSource {
         None
     }
 
-    /// Whether the dataset lacks this variant of the model it is read for, so
-    /// that every sample is missing it. Blocks still deliver it, as missing calls.
-    fn is_model_gap(&self, _variant: usize) -> bool {
-        false
-    }
-
     /// Provides a packed 2-bit hard-call view of the data when available.
     /// The default implementation returns None.
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
@@ -1170,12 +1164,9 @@ pub struct HardCallPacked<'a> {
     match_kinds: Option<Vec<MatchKind>>,
     sample_selection: Option<Vec<usize>>,
     sample_byte_masks: Option<Vec<u8>>,
-    missing_variant: Option<Vec<u8>>,
 }
 
 impl<'a> HardCallPacked<'a> {
-    const MISSING_VARIANT: usize = usize::MAX;
-
     pub(crate) fn new(data: &'a [u8], bytes_per_variant: usize, n_variants: usize) -> Self {
         Self {
             data,
@@ -1185,7 +1176,6 @@ impl<'a> HardCallPacked<'a> {
             match_kinds: None,
             sample_selection: None,
             sample_byte_masks: None,
-            missing_variant: None,
         }
     }
 
@@ -1204,7 +1194,6 @@ impl<'a> HardCallPacked<'a> {
             match_kinds: match_kinds.map(<[MatchKind]>::to_vec),
             sample_selection: None,
             sample_byte_masks: None,
-            missing_variant: None,
         }
     }
 
@@ -1224,32 +1213,6 @@ impl<'a> HardCallPacked<'a> {
         self
     }
 
-    pub(crate) fn with_model_gaps(mut self, present_mask: &[bool]) -> Option<Self> {
-        let matched = present_mask.iter().filter(|&&present| present).count();
-        if matched != self.n_variants() {
-            return None;
-        }
-
-        let mut selection = Vec::with_capacity(present_mask.len());
-        let mut match_kinds = Vec::with_capacity(present_mask.len());
-        let mut inner_variant = 0usize;
-        for &present in present_mask {
-            if present {
-                selection.push(self.physical_variant(inner_variant)?);
-                match_kinds.push(self.match_kind(inner_variant));
-                inner_variant += 1;
-            } else {
-                selection.push(Self::MISSING_VARIANT);
-                match_kinds.push(MatchKind::Exact);
-            }
-        }
-
-        self.selection = Some(selection);
-        self.match_kinds = Some(match_kinds);
-        self.missing_variant = Some(vec![0x55; self.bytes_per_variant]);
-        Some(self)
-    }
-
     pub(crate) fn slice(&self, start: usize, count: usize) -> Option<&[u8]> {
         if count == 0 {
             return Some(&self.data[..0]);
@@ -1260,16 +1223,9 @@ impl<'a> HardCallPacked<'a> {
                 return None;
             }
             let base = *selection.get(start)?;
-            if base == Self::MISSING_VARIANT {
-                return if count == 1 {
-                    self.missing_variant.as_deref()
-                } else {
-                    None
-                };
-            }
             for offset in 1..count {
                 let physical = selection[start + offset];
-                if physical == Self::MISSING_VARIANT || physical != base + offset {
+                if physical != base + offset {
                     return None;
                 }
             }
@@ -1843,7 +1799,6 @@ where
                 match_kinds: None,
                 sample_selection: None,
                 sample_byte_masks: None,
-                missing_variant: None,
             }),
             CacheState::Disabled => self.source.hard_call_packed(),
             CacheState::BuildingHardCall { .. } | CacheState::BuildingDense { .. } => None,
@@ -2950,65 +2905,6 @@ unsafe fn sum_sum_sq_and_count_finite_avx(values: &[f64]) -> (f64, f64, usize) {
     sum_sum_sq_and_count_finite_impl_lanes4(values)
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct ProjectionModelCache {
-    packed_score_vectors: Vec<f64>,
-    global_info_packed: Vec<f64>,
-}
-
-fn projection_packed_tri_size(components: usize) -> usize {
-    components.saturating_mul(components.saturating_add(1)) / 2
-}
-
-fn build_projection_model_cache(
-    scaler: &HweScaler,
-    loadings: MatRef<'_, f64>,
-    ld: Option<&LdWeights>,
-) -> ProjectionModelCache {
-    let n_variants = loadings.nrows();
-    let components = loadings.ncols();
-    let packed_info_size = projection_packed_tri_size(components);
-    let mut packed_score_vectors = vec![0.0; n_variants * components * 3];
-    let mut global_info_packed = vec![0.0; packed_info_size];
-    let freqs = scaler.allele_frequencies();
-    let scales = scaler.variant_scales();
-    let weights = ld.map(|weights| weights.weights.as_slice()).unwrap_or(&[]);
-
-    for variant in 0..n_variants {
-        let mean = 2.0 * freqs[variant];
-        let denom = scales[variant];
-        let inv = if denom > 0.0 { denom.recip() } else { 0.0 };
-        let weight = weights.get(variant).copied().unwrap_or(1.0);
-        let coeffs = [
-            (0.0 - mean) * inv * weight,
-            (1.0 - mean) * inv * weight,
-            (2.0 - mean) * inv * weight,
-        ];
-        let score_offset = variant * components * 3;
-
-        for component in 0..components {
-            let loading = loadings[(variant, component)];
-            packed_score_vectors[score_offset + component] = coeffs[0] * loading;
-            packed_score_vectors[score_offset + components + component] = coeffs[1] * loading;
-            packed_score_vectors[score_offset + components * 2 + component] = coeffs[2] * loading;
-        }
-
-        let mut packed_idx = 0usize;
-        for row in 0..components {
-            let row_loading = loadings[(variant, row)];
-            for col in row..components {
-                global_info_packed[packed_idx] += row_loading * loadings[(variant, col)];
-                packed_idx += 1;
-            }
-        }
-    }
-
-    ProjectionModelCache {
-        packed_score_vectors,
-        global_info_packed,
-    }
-}
-
 /// Which route produced the eigenpairs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -3149,7 +3045,6 @@ pub struct HwePcaModel {
     /// models deserialized from files written before this was recorded, which
     /// is exactly the population whose convergence is genuinely unknown.
     diagnostics: Option<FitDiagnostics>,
-    projection_cache: Arc<ProjectionModelCache>,
 }
 
 impl HwePcaModel {
@@ -3585,17 +3480,9 @@ impl HwePcaModel {
         // hand back a component negated. Let the data pick instead.
         canonicalize_component_signs(&mut loadings, &mut refined.vectors, &mut sample_scores);
 
-        // Euclidean, deliberately: this is the denominator the projector divides
-        // the per-axis mass in `global_info_packed` by, and that matrix is
-        // `Σ_j L_j·L_jᵀ` with no LD weight anywhere in it. Orthonormal columns
-        // put every entry at 1 to rounding; measuring it rather than asserting it
-        // keeps the pair consistent for any component the σ guard zeroed out.
+        // Euclidean, with no LD weight: 1 to rounding for orthonormal columns, and
+        // zero for a component the σ guard zeroed out.
         let component_weighted_norms_sq = compute_component_norms_sq(loadings.as_ref());
-        let projection_cache = Arc::new(build_projection_model_cache(
-            &scaler,
-            loadings.as_ref(),
-            ld_weights.as_ref(),
-        ));
 
         Ok(Self {
             n_samples,
@@ -3612,7 +3499,6 @@ impl HwePcaModel {
             ld: ld_weights,
             genome_build: None,
             diagnostics: refined.diagnostics,
-            projection_cache,
         })
     }
 
@@ -3722,83 +3608,6 @@ impl HwePcaModel {
         self.genome_build = build;
     }
 
-    pub(crate) fn projection_packed_score_vectors(&self) -> &[f64] {
-        &self.projection_cache.packed_score_vectors
-    }
-
-    pub(crate) fn projection_global_info_packed(&self) -> &[f64] {
-        &self.projection_cache.global_info_packed
-    }
-
-    pub(crate) fn from_projection_binary_parts(
-        n_samples: usize,
-        n_variants: usize,
-        frequencies: Vec<f64>,
-        scales: Vec<f64>,
-        loadings_col_major: Vec<f64>,
-        components: usize,
-        component_weighted_norms_sq: Vec<f64>,
-        projection_packed_score_vectors: Vec<f64>,
-        projection_global_info_packed: Vec<f64>,
-        variant_keys: Option<Vec<VariantKey>>,
-        ld: Option<LdWeights>,
-        genome_build: Option<String>,
-    ) -> Result<Self, String> {
-        let scaler = HweScaler::new(frequencies, scales);
-        let loadings = MatrixData {
-            nrows: n_variants,
-            ncols: components,
-            data: loadings_col_major,
-        };
-        validate_projection_model_parts(
-            n_variants,
-            components,
-            &scaler,
-            &loadings,
-            &component_weighted_norms_sq,
-            variant_keys.as_deref(),
-            ld.as_ref(),
-        )?;
-        if projection_packed_score_vectors.len() != loadings.data.len() * 3
-            || projection_global_info_packed.len() != projection_packed_tri_size(components)
-            || !projection_packed_score_vectors
-                .iter()
-                .all(|value| value.is_finite())
-            || !projection_global_info_packed
-                .iter()
-                .all(|value| value.is_finite())
-        {
-            return Err(
-                "projection cache arrays have invalid dimensions or nonfinite values".into(),
-            );
-        }
-        let loadings = loadings.into_mat()?;
-        let projection_cache = Arc::new(ProjectionModelCache {
-            packed_score_vectors: projection_packed_score_vectors,
-            global_info_packed: projection_global_info_packed,
-        });
-
-        Ok(Self {
-            n_samples,
-            n_variants,
-            scaler,
-            eigenvalues: vec![0.0; components],
-            total_variance: 0.0,
-            singular_values: vec![0.0; components],
-            sample_basis: Mat::zeros(0, components),
-            sample_scores: Mat::zeros(0, components),
-            loadings,
-            component_weighted_norms_sq,
-            variant_keys,
-            ld,
-            genome_build,
-            // A projection-only stub carries loadings and nothing about the fit
-            // that produced them; inventing a convergence record here would be
-            // asserting something this constructor cannot know.
-            diagnostics: None,
-            projection_cache,
-        })
-    }
 }
 
 struct StandardizedCovarianceOp<'a, S, P>
@@ -7589,11 +7398,6 @@ impl<'de> Deserialize<'de> for HwePcaModel {
         let loadings = raw.loadings.into_mat().map_err(DeError::custom)?;
         let ld = raw.ld;
         let component_weighted_norms_sq = raw.component_weighted_norms_sq;
-        let projection_cache = Arc::new(build_projection_model_cache(
-            &raw.scaler,
-            loadings.as_ref(),
-            ld.as_ref(),
-        ));
 
         Ok(HwePcaModel {
             n_samples: raw.n_samples,
@@ -7613,7 +7417,6 @@ impl<'de> Deserialize<'de> for HwePcaModel {
             ld,
             genome_build: raw.genome_build,
             diagnostics: raw.fit_diagnostics,
-            projection_cache,
         })
     }
 }
@@ -9472,7 +9275,6 @@ mod tests {
                 sample_byte_masks: self.sample_selection.as_deref().and_then(|selection| {
                     build_sample_byte_masks(self.bytes_per_variant, selection)
                 }),
-                missing_variant: None,
             })
         }
     }
