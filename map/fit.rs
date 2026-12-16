@@ -7599,6 +7599,57 @@ mod tests {
         }
     }
 
+    /// PLINK 2's exact components of the same fileset are the answer both solvers must give:
+    /// three components of these people come from passes over the genotypes, six from the
+    /// dense solve. PLINK divides its matrix by the variants, a fit by the people less one,
+    /// and PLINK prints six digits. A residual of 1e-6 of the eigenvalue, where a fit may
+    /// stop, allows these axes a cosine of 1 - 4e-10.
+    #[test]
+    fn components_are_those_of_plink2() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata/pca.bed");
+        let numbers = |extension: &str, skipped: usize| -> Vec<Vec<f64>> {
+            std::fs::read_to_string(fixture.with_extension(extension))
+                .expect("PLINK's output")
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .map(|line| {
+                    let fields = line.split_whitespace().skip(skipped);
+                    fields
+                        .map(|field| field.parse().expect("a number"))
+                        .collect()
+                })
+                .collect()
+        };
+        let vectors = numbers("eigenvec", 2);
+        let values = numbers("eigenval", 0);
+        assert_eq!((vectors.len(), values.len()), (240, 3));
+
+        let dataset = GenotypeDataset::open(&fixture, None).expect("the fileset");
+        for (components, solver) in [(3, FitSolver::BlockKrylov), (6, FitSolver::Dense)] {
+            let mut source = dataset.block_source().expect("its genotypes");
+            let model = HwePcaModel::fit_k(&mut source, components).expect("a fit");
+            assert_eq!(model.fit_diagnostics().expect("diagnostics").solver, solver);
+            let rescale = model.n_variants() as f64 / (model.n_samples() - 1) as f64;
+            for axis in 0..3 {
+                let (mut product, mut length) = (0.0, 0.0);
+                for (person, plink) in vectors.iter().enumerate() {
+                    product += plink[axis] * model.sample_basis()[(person, axis)];
+                    length += plink[axis] * plink[axis];
+                }
+                let cosine = product.abs() / length.sqrt();
+                assert!(
+                    cosine > 1.0 - 1.0e-9,
+                    "{solver:?}, axis {axis}: cosine {cosine} with PLINK's"
+                );
+                let (ours, plink) = (model.explained_variance()[axis], values[axis][0] * rescale);
+                assert!(
+                    (ours / plink - 1.0).abs() < 1.0e-5,
+                    "{solver:?}, axis {axis}: eigenvalue {ours}, PLINK's {plink}"
+                );
+            }
+        }
+    }
+
     /// Streams a bgzipped VCF over HTTP from a local server. It used to fetch
     /// raw.githubusercontent.com, and failed whenever a runner could not resolve it.
     #[test]
