@@ -8,6 +8,7 @@
     python3 benches/parity.py --only 'score.*bcf'  some cases
     python3 benches/parity.py --size huge          500,000 people
     python3 benches/parity.py --list               the cases
+    python3 benches/parity.py --compare A.sscore B.sscore    two outputs you already have
 
 Scores must equal the exact answers that parity_data.py works out, and agree with plink2. Other
 results are held to plink2, to what the data was made from, or to another run that must give the same:
@@ -884,8 +885,13 @@ def main():
     parser.add_argument("--keep", action="store_true", help="keep every run's directory")
     parser.add_argument("--json", help="also write every measurement here")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--compare", nargs=2, metavar=("A", "B"), help="compare two score files, and nothing else")
     options = parser.parse_args()
     self_check()
+    if options.compare:
+        gap, wrong = compare("scores", *map(as_text, options.compare), tolerance=1e-10)
+        print(wrong or "the same people, counts and scores; largest relative difference %.1e" % gap)
+        return int(wrong is not None)
     chosen = [c for c in cases() if (c.size == options.size or options.size == "all" and c.size != "huge") and re.search(options.only, c.name)]
     if options.list:
         print("\n".join("%-6s %s" % (c.size, c.name) for c in chosen))
