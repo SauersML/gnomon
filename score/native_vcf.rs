@@ -5,7 +5,9 @@ use crate::score::cells::{
 use crate::score::exact::{FixedPoint, shortest_decimal_hinted};
 use crate::score::pipeline::MemoryBudget;
 use crate::score::prepare::EffectOnlyMatches;
-use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side};
+use crate::score::site::{
+    RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
+};
 use crate::score::types::{GenomicRegion, parse_chromosome_label};
 use crate::score::unmatched::{Line, Unmatched, alleles_seen, same_variant, write_report};
 use ahash::{AHashMap, AHashSet};
@@ -178,7 +180,7 @@ impl ScoreRules {
     }
 
     /// The first rule of each run among `start..end`, a position's rules.
-    fn runs(&self, start: usize, end: usize) -> impl Iterator<Item = usize> + '_ {
+    fn runs(&self, start: usize, end: usize) -> impl Iterator<Item = usize> + Clone + '_ {
         std::iter::successors((start < end).then_some(start), move |&run| {
             let next = self.rules[run].run_end;
             (next < end).then_some(next)
@@ -893,6 +895,25 @@ fn position_needs(rules_by_key: &ScoreRules, people: usize) -> (usize, usize) {
 /// The ALT alleles of a record's ALT field, none for a missing ALT.
 fn alt_alleles_of(bases: &str) -> impl Iterator<Item = &str> {
     (!bases.is_empty()).then_some(bases).into_iter().flat_map(|bases| bases.split(','))
+}
+
+/// The ALT alleles a record is scored by: the ones it has `listed`, or, when it lists none, the
+/// alleles the rules at its position, `rules_start..rules_end`, put beside its REF.
+fn scored_alternates<'r>(
+    rules_by_key: &'r ScoreRules,
+    (rules_start, rules_end): (usize, usize),
+    ref_allele: &'r str,
+    listed: impl Iterator<Item = &'r str>,
+) -> impl Iterator<Item = &'r str> {
+    let mut listed = listed.peekable();
+    let unlisted = listed.peek().is_none().then(|| {
+        let rows = rules_by_key.runs(rules_start, rules_end).map(move |run| {
+            let rule = &rules_by_key.rules[run];
+            (rules_by_key.allele(rule.effect_allele), rules_by_key.allele(rule.other_allele))
+        });
+        unseen_alleles(ref_allele, rows)
+    });
+    listed.chain(unlisted.into_iter().flatten())
 }
 
 #[derive(Default)]
@@ -2783,6 +2804,8 @@ fn decode_scored_fields(
         return Ok(Fit::Decoded);
     };
     let score_rules = &rules_by_key.rules[rules_start..rules_end];
+    let listed = || alt_alleles_of(fields.alternate_bases);
+    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), fields.reference_bases, listed());
     let need = scored_record_need(
         rules_by_key,
         rules_start,
@@ -2790,7 +2813,7 @@ fn decode_scored_fields(
         context.kept_indices.len(),
         fields.chromosome,
         fields.reference_bases,
-        || alt_alleles_of(fields.alternate_bases),
+        scored,
     );
     if !share.take(need) {
         return Ok(Fit::Beyond {
@@ -2804,7 +2827,8 @@ fn decode_scored_fields(
     decoded.chromosome.clear();
     decoded.chromosome.push_str(fields.chromosome);
 
-    let alt_alleles: Vec<&str> = alt_alleles_of(fields.alternate_bases).collect();
+    let alt_alleles: Vec<&str> = scored().collect();
+    let alt_count = listed().count();
     decode_rows(fields.reference_bases, &alt_alleles, decoded);
     let every_alt = may_name_reference(rules_by_key, score_rules, fields.reference_bases);
     for (alt_offset, alt_allele) in alt_alleles.iter().enumerate() {
@@ -2821,8 +2845,8 @@ fn decode_scored_fields(
         let allele = decoded.next_allele(alt_offset);
         decode_vcf_column(
             fields.samples,
-            alt_offset + 1,
-            alt_alleles.len(),
+            alt_index(alt_offset, alt_count),
+            alt_count,
             context.kept_indices,
             &mut allele.column,
             || {
@@ -2835,6 +2859,12 @@ fn decode_scored_fields(
         decoded.allele_count += 1;
     }
     Ok(Fit::Decoded)
+}
+
+/// The index genotypes give the ALT scored at `alt_offset` in a record listing `alt_count` ALTs.
+/// Every ALT a record without one is scored by is its first, of which no call has a copy.
+fn alt_index(alt_offset: usize, alt_count: usize) -> usize {
+    if alt_count == 0 { 1 } else { alt_offset + 1 }
 }
 
 /// Keeps the record's REF and ALT alleles, its (REF, ALT) rows, for `PendingPosition`.
@@ -2930,6 +2960,8 @@ fn decode_scored_bcf_record(
     for alt_allele in alternate_bases.iter() {
         alt_allele?;
     }
+    let listed = || alternate_bases.iter().filter_map(Result::ok);
+    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), ref_allele, listed());
     let need = scored_record_need(
         rules_by_key,
         rules_start,
@@ -2937,7 +2969,7 @@ fn decode_scored_bcf_record(
         context.kept_indices.len(),
         chromosome,
         ref_allele,
-        || alternate_bases.iter().filter_map(Result::ok),
+        scored,
     );
     if !share.take(need) {
         return Ok(Fit::Beyond {
@@ -2951,7 +2983,8 @@ fn decode_scored_bcf_record(
     decoded.chromosome.clear();
     decoded.chromosome.push_str(chromosome);
 
-    let alt_alleles = alternate_bases.iter().collect::<Result<Vec<_>, _>>()?;
+    let alt_alleles: Vec<&str> = scored().collect();
+    let alt_count = listed().count();
     decode_rows(ref_allele, &alt_alleles, decoded);
     let every_alt = may_name_reference(rules_by_key, score_rules, ref_allele);
     for (alt_offset, alt_allele) in alt_alleles.iter().enumerate() {
@@ -2964,8 +2997,8 @@ fn decode_scored_bcf_record(
         decode_bcf_column(
             record,
             header,
-            alt_offset + 1,
-            alt_alleles.len(),
+            alt_index(alt_offset, alt_count),
+            alt_count,
             context.kept_indices,
             &mut allele.column,
             || {
@@ -4943,6 +4976,53 @@ mod tests {
         );
         assert_eq!(skipped.sums(), [3.0, 2.0]);
         assert_eq!(skipped.score_variant_counts, [2]);
+    }
+
+    /// Records that list no ALT score as the same records naming the allele nobody carries, in VCF
+    /// and BCF, from GT, from a DS or GP written beside it and from DS alone, for a score naming
+    /// either allele and one naming its effect allele only.
+    #[test]
+    fn a_record_without_an_alt_scores_as_one_naming_the_allele_nobody_carries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let header = "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DS,Number=.,Type=Float,Description=\"Dosage\">\n\
+             ##FORMAT=<ID=GP,Number=.,Type=Float,Description=\"Probabilities\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\n";
+        let named = [
+            "A\tG\t.\tPASS\t.\tGT\t0/0\t0|0\t./.\n",
+            "C\tT\t.\tPASS\t.\tGT:DS\t0/0:0\t0/0:.\t./.:.\n",
+            "G\tA\t.\tPASS\t.\tGT:GP\t0/0:1,0,0\t0/0:.\t./.:.\n",
+            "T\tC\t.\tPASS\t.\tDS\t0\t0\t.\n",
+            "A\tG,C\t.\tPASS\t.\tGT\t0/0\t0/0\t./.\n",
+        ];
+        let unnamed = [
+            "A\t.\t.\tPASS\t.\tGT\t0/0\t0|0\t./.\n",
+            "C\t.\t.\tPASS\t.\tGT:DS\t0/0:0\t0/0:.\t./.:.\n",
+            "G\t.\t.\tPASS\t.\tGT:GP\t0/0:1\t0/0:.\t./.:.\n",
+            "T\t.\t.\tPASS\t.\tDS\t0\t0\t.\n",
+            "A\t.\t.\tPASS\t.\tGT\t0/0\t0/0\t./.\n",
+        ];
+        let score_path = dir.path().join("score.tsv");
+        std::fs::write(
+            &score_path,
+            "variant_id\teffect_allele\tother_allele\tS\n\
+             1:100\tA\tG\t1\n1:200\tC\tT\t10\n1:300\tG\t.\t100\n1:400\tC\tT\t1000\n\
+             1:500\tG\tA\t0.5\n1:500\tA\tC\t10000\n",
+        )
+        .expect("write score");
+        for (stem, records) in [("named", named), ("unnamed", unnamed)] {
+            let rows: String = (1..).zip(records).map(|(site, row)| format!("1\t{site}00\t.\t{row}")).collect();
+            let (vcf, bcf) = write_vcf_and_bcf(dir.path(), stem, &format!("{header}{rows}"));
+            for path in [vcf, bcf] {
+                let result = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
+                    .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+                assert_eq!(result.sums(), [20222.0, 20222.0, 0.0], "{}", path.display());
+                assert_eq!(result.score_variant_counts, [6], "{}", path.display());
+                assert_eq!(result.missing_counts, [0, 0, 6], "{}", path.display());
+            }
+        }
     }
 
     #[test]

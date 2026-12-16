@@ -17,9 +17,8 @@
 //!   then becomes the nearest whole allele count within ±0.10, else missing.
 //!   A dosage-valued (imputed) fileset therefore reaches consumers as hard
 //!   calls, which is a different analysis from the one it looks like. What
-//!   that costs is counted as the `.pgen` is read and reported: see
-//!   `VirtualPlink19::dosage_coercion_report`, and the stderr warning the
-//!   adapter raises on its own once the counts are decisive.
+//!   that costs is counted as the `.pgen` is read, and the adapter warns on
+//!   stderr once the counts are decisive.
 //! - Ploidy: no call depends on the `.psam` SEX column. Stored hard calls pass
 //!   through as they are, heterozygous haploid ones included, as plink2
 //!   `--make-bed` writes them without `--set-invalid-haploid-missing`, and a
@@ -831,8 +830,16 @@ fn trim_text(text: &str) -> (&str, bool) {
 
 /// The ALT alleles of a `.pvar` ALT field, in order: its comma-separated parts but
 /// the empty ones and `.`. A field holds no whitespace, so no part needs trimming.
-pub(crate) fn alt_alleles(alt: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn alt_alleles(alt: &str) -> impl Iterator<Item = &str> + Clone {
     alt.split(',').filter(|a| !a.is_empty() && *a != ".")
+}
+
+/// The second allele of each row a `.pvar` record makes: its ALT alleles, or one `.` when it
+/// names none, so that the calls of people who all carry the REF still make a row.
+pub(crate) fn row_alleles(alt: &str) -> impl Iterator<Item = &str> {
+    let named = alt_alleles(alt);
+    let unnamed = named.clone().next().is_none().then_some(".");
+    named.chain(unnamed)
 }
 
 /// The columns of one `.pvar` data line that a plan or a virtual `.bim` row
@@ -1173,7 +1180,7 @@ impl VirtualBimLines {
             .alt
             .ok_or_else(|| ioerr(".pvar missing ALT column"))?;
 
-        let alts = || alt_alleles(alt_raw);
+        let alts = || row_alleles(alt_raw);
         let split = alts().nth(1).is_some();
         // Rows in ALT order, matching the variant order the plan assigned
         // during the indexing pass.
@@ -1323,7 +1330,7 @@ fn plan_record<'l>(
     // ordinary allele codes, as plink2's own .bim export and the VCF
     // readers keep them: dropping or rejecting them would make a PGEN
     // disagree with the same data read as BED or VCF.
-    let alt_count = alt_alleles(alt_raw).count();
+    let alt_count = row_alleles(alt_raw).count();
     Ok(Some((chrom_raw, pos, alt_count as u16)))
 }
 
@@ -4522,7 +4529,8 @@ mod tests {
                 .split(',')
                 .map(|a| a.trim())
                 .filter(|a| !a.is_empty() && *a != ".")
-                .count();
+                .count()
+                .max(1);
             for alt_ord in 1..=alt_count as u16 {
                 out_to_in.push((in_idx, alt_ord));
             }

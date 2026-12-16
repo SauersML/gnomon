@@ -1,7 +1,7 @@
 //! The variants of filesets, from their `.bim` or `.pvar` files, in genome order.
 
 use super::{Alleles, Calls, Chrom, Locus, Positions, Sample, SiteBatch};
-use crate::adapt_plink2::{PvarFields, PvarLayout, PvarLine, alt_alleles};
+use crate::adapt_plink2::{PvarFields, PvarLayout, PvarLine, alt_alleles, row_alleles};
 use crate::pipeline_error::PipelineError;
 use crate::reader::BLOCKS_PER_WORKER;
 use crate::reader::object::Object;
@@ -264,8 +264,7 @@ impl Part {
                 Keep::All | Keep::At(_) => {}
             }
             if of_pvar {
-                let none = (part.alts.last() == Some(&0)).then_some(".");
-                for (index, alt) in alt_alleles(listed.second).chain(none).enumerate() {
+                for (index, alt) in row_alleles(listed.second).enumerate() {
                     part.push(number, pos, record, index as u16 + 1, listed.first, alt);
                 }
             } else {
