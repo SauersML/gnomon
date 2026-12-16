@@ -16,7 +16,7 @@ use crate::score::site::{
 };
 use crate::score::types::{
     BimRowIndex, FilesetBoundary, GenomicRegion, GroupedComplexRule, PersonSubset, PipelineKind,
-    PreparationResult, ScoreColumnIndex, ScoreInfo, parse_chromosome_label,
+    PreparationResult, ScoreColumnIndex, ScoreInfo, chromosome_label, parse_chromosome_label,
 };
 use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
 use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
@@ -1131,17 +1131,6 @@ fn bim_site(bim_group: &[KeyedBimRecord]) -> Site<'_> {
 /// Whether every row at a locus declares its REF.
 fn reference_declared(bim_group: &[KeyedBimRecord]) -> bool {
     bim_group.iter().all(|bim| bim.reference_declared)
-}
-
-/// A chromosome code as gnomon writes it in messages.
-fn chromosome_label(code: u8) -> String {
-    match code {
-        23 => "X".to_string(),
-        24 => "Y".to_string(),
-        25 => "XY".to_string(),
-        26 => "MT".to_string(),
-        n => n.to_string(),
-    }
 }
 
 /// Weights from score rows that name no single other allele, by how they matched the
@@ -2403,6 +2392,32 @@ mod tests {
             plans.push((baseline, plan_by_row_text(&prep, rows)));
         }
         assert_eq!(plans[0], plans[1]);
+    }
+
+    /// PLINK gives the pseudoautosomal rows of X a chromosome of their own, after Y.
+    #[test]
+    fn pseudoautosomal_rows_match_score_rows_on_x() {
+        let dir = tempfile::tempdir().unwrap();
+        let weights = dir.path().join("weights.tsv");
+        std::fs::write(
+            &weights,
+            "variant_id\teffect_allele\tother_allele\tS\n\
+             X:1000000\tA\tG\t1\nX:5000000\tA\tG\t2\nXY:155000000\tA\tG\t4\nY:9000000\tA\tG\t8\n",
+        )
+        .unwrap();
+        for [first, last] in [["25", "25"], ["XY", "chrXY"], ["PAR1", "PAR2"], ["X", "X"]] {
+            let prefix = dir.path().join(first);
+            let rows = [
+                "23 body 0 5000000 A G\n".to_string(),
+                "24 y 0 9000000 A G\n".to_string(),
+                format!("{first} start 0 1000000 A G\n"),
+                format!("{last} end 0 155000000 A G\n"),
+            ];
+            write_bim_fileset(&prefix, &rows.each_ref().map(String::as_str), 5);
+            let prep = prepare_for_computation(std::slice::from_ref(&prefix), std::slice::from_ref(&weights), None, None)
+                .unwrap();
+            assert_eq!(prep.score_variant_counts, [4], "{first}");
+        }
     }
 
     #[test]

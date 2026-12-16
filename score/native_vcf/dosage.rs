@@ -1,8 +1,8 @@
 //! Dosages as exact decimals. A VCF DS or GP value is its written digits when it is a plain
 //! decimal of at most fifteen digits, and otherwise the shortest decimal that reads back as the
 //! same double, the rule weights follow too; a BCF float is the shortest decimal that reads back
-//! as the same f32. The DS and GP rules are evaluated on integers, so a dosage enters a score as
-//! the number it is.
+//! as the same f32. Each is read to [`PLACES`] decimal places, so the DS and GP rules are sums of
+//! whole numbers.
 
 use super::DecodedAltDosage;
 use crate::score::exact::{shortest_decimal, shortest_decimal_f32};
@@ -10,11 +10,28 @@ use std::error::Error;
 
 type DecodeError = Box<dyn Error + Send + Sync>;
 
-/// `digits × 10^-places`, or the missing dosage.
+/// The decimal places a dosage is read to: it is the nearest such number, and of two the even one.
+const PLACES: u8 = 9;
+
+/// The most copies of its alleles a person is scored for.
+const MOST_COPIES: u8 = 2;
+
+/// 10^0 through 10^[`PLACES`].
+const POW10: [i64; PLACES as usize + 1] = {
+    let mut powers = [1; PLACES as usize + 1];
+    let mut index = 1;
+    while index < powers.len() {
+        powers[index] = powers[index - 1] * 10;
+        index += 1;
+    }
+    powers
+};
+
+/// `digits × 10^-places`, with at most [`PLACES`] places, or the missing dosage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Dose {
-    pub(super) digits: i64,
-    pub(super) places: u8,
+pub(crate) struct Dose {
+    pub(crate) digits: i64,
+    pub(crate) places: u8,
 }
 
 impl Dose {
@@ -24,54 +41,70 @@ impl Dose {
     };
 
     /// Whole allele copies.
-    pub(super) const fn copies(count: u8) -> Self {
+    pub(crate) const fn copies(count: u8) -> Self {
         Self {
             digits: count as i64,
             places: 0,
         }
     }
 
-    /// `digits × 10^exponent` with trailing zeros folded in, as a dose.
-    fn from_parts(digits: i64, exponent: i32) -> Result<Self, DecodeError> {
-        if exponent >= 0 {
-            let digits = 10i64
-                .checked_pow(exponent as u32)
-                .and_then(|power| digits.checked_mul(power))
-                .ok_or("Dosage is too large")?;
-            return Ok(Self { digits, places: 0 });
+    /// The dose nearest `digits × 10^exponent`. One that i64 cannot hold is the largest it can,
+    /// which passes every ploidy as well.
+    #[inline(always)]
+    fn read(digits: i64, exponent: i32) -> Self {
+        let places = exponent.min(0).unsigned_abs();
+        let extra = places.saturating_sub(u32::from(PLACES));
+        if extra == 0 {
+            let power = 10i64.saturating_pow(exponent.max(0).unsigned_abs());
+            return Self {
+                digits: digits.saturating_mul(power),
+                places: places as u8,
+            };
         }
-        let places = u8::try_from(-exponent)
-            .ok()
-            .filter(|&places| places < u8::MAX)
-            .ok_or("Dosage has too many decimal places")?;
-        Ok(Self { digits, places })
+        let unit = 10i64.saturating_pow(extra);
+        let (whole, rest) = (digits / unit, (digits % unit).abs());
+        let away = rest > unit / 2 || (rest == unit / 2 && whole % 2 != 0);
+        Self {
+            digits: whole + i64::from(away) * digits.signum(),
+            places: PLACES,
+        }
     }
 
     /// A finite double by its shortest round-trip decimal.
-    pub(super) fn from_f64(value: f64) -> Result<Self, DecodeError> {
+    fn from_f64(value: f64) -> Result<Self, DecodeError> {
         if !value.is_finite() {
             return Err("Dosage must be finite".into());
         }
         let (digits, exponent) = shortest_decimal(value);
-        Self::from_parts(digits, exponent)
+        Ok(Self::read(digits, exponent))
     }
 
     /// A BCF float by the shortest decimal that reads back as the same f32. `value` is that f32
     /// widened to f64, which is exact.
-    pub(super) fn from_f32(value: f64) -> Result<Self, DecodeError> {
+    pub(crate) fn from_f32(value: f64) -> Result<Self, DecodeError> {
         if !value.is_finite() {
             return Err("Dosage must be finite".into());
         }
         let (digits, exponent) = shortest_decimal_f32(value as f32);
-        Self::from_parts(digits, exponent)
+        Ok(Self::read(digits, exponent))
     }
 
-    /// The dose at `places` decimal places (at least its own), as an integer.
-    #[inline(always)]
-    pub(super) fn at(self, places: u8) -> Option<i128> {
-        10i128
-            .checked_pow(u32::from(places.checked_sub(self.places)?))
-            .and_then(|power| i128::from(self.digits).checked_mul(power))
+    /// The dose in units of 10^-[`PLACES`] copies.
+    fn units(self) -> i128 {
+        i128::from(self.digits) * i128::from(POW10[usize::from(PLACES - self.places)])
+    }
+
+    /// The dose of `units` that `places` places hold exactly, or `copies` whole copies when it is
+    /// more.
+    fn at_most(copies: u8, units: i128, places: u8) -> Self {
+        let whole = Self::copies(copies);
+        if units > whole.units() {
+            return whole;
+        }
+        Self {
+            digits: units as i64 / POW10[usize::from(PLACES - places)],
+            places,
+        }
     }
 
     fn is_negative(self) -> bool {
@@ -79,7 +112,7 @@ impl Dose {
     }
 }
 
-/// A plain decimal of at most fifteen digits, without sign, exponent or space, as written.
+/// A plain decimal of at most fifteen digits, without sign, exponent or space.
 #[inline]
 pub(super) fn plain_decimal(bytes: &[u8]) -> Option<Dose> {
     let mut mantissa = 0i64;
@@ -101,15 +134,12 @@ pub(super) fn plain_decimal(bytes: &[u8]) -> Option<Dose> {
             return None;
         }
     }
-    (digits > 0).then_some(Dose {
-        digits: mantissa,
-        places: fraction_digits.unwrap_or(0),
-    })
+    (digits > 0).then(|| Dose::read(mantissa, -i32::from(fraction_digits.unwrap_or(0))))
 }
 
 /// A DS or GP field value: `None` for an empty or `.` field, an error for text that is not a
 /// finite number.
-pub(super) fn parse_dose(text: &str) -> Result<Option<Dose>, DecodeError> {
+pub(crate) fn parse_dose(text: &str) -> Result<Option<Dose>, DecodeError> {
     if let Some(dose) = plain_decimal(text.as_bytes()) {
         return Ok(Some(dose));
     }
@@ -123,58 +153,55 @@ pub(super) fn parse_dose(text: &str) -> Result<Option<Dose>, DecodeError> {
     Dose::from_f64(trimmed.parse::<f64>()?).map(Some)
 }
 
-/// 10^0 through 10^18.
-const POW10: [i64; 19] = {
-    let mut powers = [1i64; 19];
-    let mut index = 1;
-    while index < powers.len() {
-        powers[index] = powers[index - 1] * 10;
-        index += 1;
-    }
-    powers
-};
-
-/// The REF dosage a diploid call with ALT dosage `alt` leaves, when `alt` is at most 2 + 1e-6:
-/// `max(2 - alt, 0)`. The same tolerance as [`dosage_from_values`], for a plain decimal of at
-/// most fifteen digits.
+/// The REF dosage that a diploid call with ALT dosage `alt` leaves, when `alt` is at most two copies:
+/// [`reference_dosage`] of one value.
 #[inline(always)]
 pub(super) fn diploid_reference(alt: Dose) -> Option<Dose> {
-    let places = usize::from(alt.places);
-    if places > 15 {
-        return None;
-    }
-    // Both fit i64: 2 × 10^15 and a fifteen-digit ALT.
-    let remainder = 2 * POW10[places] - alt.digits;
-    let tolerance = if places < 6 { 0 } else { POW10[places - 6] };
-    (remainder >= -tolerance).then_some(Dose {
-        digits: remainder.max(0),
+    let digits = (2 * POW10[usize::from(alt.places)]).checked_sub(alt.digits)?;
+    (digits >= 0).then_some(Dose {
+        digits,
         places: alt.places,
     })
 }
 
-/// `remainder × 10^-places` clamped at zero, at the same places, when it is at least -1e-6.
-#[inline(always)]
-fn reference_within_ploidy(remainder: i128, places: u8) -> Option<Dose> {
-    // remainder × 10^6 ≥ -10^places: below six places that is remainder ≥ 0, and from six on it
-    // is remainder ≥ -10^(places - 6).
-    let tolerance = match places.checked_sub(6) {
-        None => 0,
-        Some(extra) => match POW10.get(usize::from(extra)) {
-            Some(&power) => i128::from(power),
-            None => 10i128.checked_pow(u32::from(extra))?,
-        },
-    };
-    if remainder < -tolerance {
-        return None;
+/// The REF dosage that the ALT dosages `values` leave of `ploidy` copies. It is zero when they pass
+/// the ploidy by no more than their rounding: half a unit of the last written place of each, and
+/// nothing for a value of zero, which was not rounded up. The last place is the last nonzero one,
+/// and at least the second, because writers drop trailing zeros: `2` and `1` are not a rounding of
+/// two copies. A total of 1e-6 is always allowed, for values that were single-precision floats.
+/// `None` when they pass the ploidy by more: something is wrong with the values, so none of them is
+/// a dose.
+pub(crate) fn reference_dosage(values: &[Dose], ploidy: Dose) -> Option<Dose> {
+    let places = values.iter().fold(ploidy.places, |most, value| most.max(value.places));
+    let left = ploidy.units() - values.iter().map(|value| value.units()).sum::<i128>();
+    if left < 0 {
+        let written_units = values.iter().filter(|value| value.digits != 0).map(|value| {
+            let Dose { mut digits, mut places } = *value;
+            while places > 2 && digits % 10 == 0 {
+                (digits, places) = (digits / 10, places - 1);
+            }
+            i128::from(POW10[usize::from(PLACES - places.max(2))])
+        });
+        let least = i128::from(2 * POW10[usize::from(PLACES - 6)]);
+        if -2 * left > written_units.sum::<i128>().max(least) {
+            return None;
+        }
     }
     Some(Dose {
-        digits: i64::try_from(remainder.max(0)).ok()?,
+        digits: left.max(0) as i64 / POW10[usize::from(PLACES - places)],
         places,
     })
 }
 
-/// The DS rules for one sample's values, in field order, each already read as an exact dose or
-/// `None` for a missing value.
+/// Whether `value` is more than one, by more than its rounding.
+fn passes_one(value: Dose) -> bool {
+    reference_dosage(&[value], Dose::copies(1)).is_none()
+}
+
+/// The DS rules for one sample's values, in field order, each already read as a dose or `None` for a
+/// missing value. Without a stated ploidy the values may add up to two copies, and leave no REF
+/// dosage. A person of more than two copies has no dose. One value above one copy for a person of one
+/// says that the whole file counts such people twice, so it is an error.
 pub(super) fn dosage_from_values<I>(
     values: I,
     alt_index: usize,
@@ -190,20 +217,20 @@ where
         return Err("ALT allele index is out of range".into());
     }
     let mut alt_dosage = None;
-    let mut all = Some(Vec::with_capacity(alt_count));
+    let mut present = Vec::with_capacity(alt_count);
     let mut count = 0;
     for (offset, value) in values.enumerate() {
         let dosage = value?;
         if dosage.is_some_and(Dose::is_negative) {
             return Err("DS dosage must be nonnegative".into());
         }
+        if ploidy == Some(1) && dosage.is_some_and(passes_one) {
+            return Err("A genotype of one allele has a DS of more than one copy, so the file seems to write men's dosages on X from 0 to 2. Halve them, or write those genotypes with two alleles.".into());
+        }
         if offset + 1 == alt_index {
             alt_dosage = dosage;
         }
-        all = all.zip(dosage).map(|(mut values, value)| {
-            values.push(value);
-            values
-        });
+        present.extend(dosage);
         count += 1;
     }
     if count != alt_count {
@@ -212,35 +239,29 @@ where
         )
         .into());
     }
-    let ref_dosage = match (ploidy, all) {
-        (Some(ploidy), Some(values)) => {
-            let places = values.iter().map(|value| value.places).max().unwrap_or(0);
-            let total = values
-                .iter()
-                .try_fold(0i128, |sum, value| sum.checked_add(value.at(places)?))
-                .ok_or("DS dosages are too long to add exactly")?;
-            let whole = Dose::copies(ploidy)
-                .at(places)
-                .ok_or("DS dosages are too long to add exactly")?;
-            // Permit decimal rounding at the dosage boundary without a negative count.
-            Some(
-                reference_within_ploidy(whole - total, places)
-                    .ok_or("DS alternate dosages exceed genotype ploidy")?,
-            )
-        }
-        _ => None,
+    if present.is_empty() {
+        return Ok(None);
+    }
+    let copies = ploidy.unwrap_or(MOST_COPIES);
+    let reference = (copies <= MOST_COPIES)
+        .then(|| reference_dosage(&present, Dose::copies(copies)))
+        .flatten();
+    let Some(reference) = reference else {
+        return Ok(Some(DecodedAltDosage::BEYOND_PLOIDY));
     };
-    Ok(alt_dosage.map(|alt_dosage| DecodedAltDosage {
-        alt_dosage,
-        ref_dosage,
+    Ok(alt_dosage.map(|alt| DecodedAltDosage {
+        alt_dosage: Dose::at_most(copies, alt.units(), alt.places),
+        ref_dosage: (ploidy.is_some() && present.len() == alt_count).then_some(reference),
     }))
 }
 
-/// The GP rules for one sample's `actual_len` probabilities, in field order, each already read
-/// as an exact dose or `None` for a missing value.
+/// The GP rules for one sample's `actual_len` probabilities, in field order, each already read as a
+/// dose or `None` for a missing value. They may pass one in all as ALT dosages may pass the ploidy
+/// ([`reference_dosage`]); a single one that does is no probability, so it is an error. A person of
+/// more than two copies has no dose.
 pub(super) fn gp_from_values<I>(
     actual_len: usize,
-    mut parts: I,
+    parts: I,
     alt_index: usize,
     alt_count: usize,
     ploidy: Option<u8>,
@@ -270,49 +291,48 @@ where
         None if actual_len == diploid_len => 2,
         None => return Err(format!("GP field has {actual_len} values; cannot determine haploid or diploid ploidy for {alt_count} alternate alleles").into()),
     };
-    let expected_len = match ploidy {
-        1 => allele_count,
-        2 => diploid_len,
-        _ => {
-            return Err(format!(
-                "GP dosage decoding requires haploid or diploid genotypes, got ploidy {ploidy}"
-            )
-            .into());
+    if ploidy > MOST_COPIES {
+        for part in parts {
+            if part?.is_some() {
+                return Ok(Some(DecodedAltDosage::BEYOND_PLOIDY));
+            }
         }
-    };
+        return Ok(None);
+    }
+    let expected_len = if ploidy == 1 { allele_count } else { diploid_len };
     if actual_len != expected_len {
         return Err(format!("GP field has {actual_len} values, expected {expected_len} for ploidy {ploidy} and {alt_count} alternate alleles").into());
     }
-    let mut terms = Vec::with_capacity(expected_len);
-    for second in 0..allele_count {
-        let first_count = if ploidy == 1 { 1 } else { second + 1 };
-        for first in 0..first_count {
-            let Some(probability) = parts.next().expect("GP cardinality was validated")? else {
-                return Ok(None);
-            };
-            let one = Dose::copies(1).at(probability.places);
-            if probability.is_negative() || one.is_none_or(|one| i128::from(probability.digits) > one)
-            {
-                return Err("GP probabilities must be finite and between zero and one".into());
-            }
-            let copies =
-                i128::from(u8::from(ploidy == 2 && first == alt_index) + u8::from(second == alt_index));
-            let ref_copies = i128::from(u8::from(ploidy == 2 && first == 0) + u8::from(second == 0));
-            terms.push((probability, copies, ref_copies));
+    let mut probabilities = Vec::with_capacity(expected_len);
+    for part in parts {
+        let Some(probability) = part? else {
+            return Ok(None);
+        };
+        if probability.is_negative() {
+            return Err("GP probabilities must be nonnegative".into());
         }
+        if passes_one(probability) {
+            return Err("A GP value is more than 1, so GP does not hold probabilities. VCF 4.2 and older define it as phred-scaled. Remove GP from the file to score its GT.".into());
+        }
+        probabilities.push(probability);
     }
-    let places = terms.iter().map(|(p, _, _)| p.places).max().unwrap_or(0);
-    let expected = |select: fn(&(Dose, i128, i128)) -> i128| -> Result<Dose, DecodeError> {
-        let digits = terms
-            .iter()
-            .try_fold(0i128, |sum, term| sum.checked_add(term.0.at(places)?.checked_mul(select(term))?))
-            .and_then(|digits| i64::try_from(digits).ok())
-            .ok_or("GP probabilities are too long to add exactly")?;
-        Ok(Dose { digits, places })
-    };
+    if reference_dosage(&probabilities, Dose::copies(1)).is_none() {
+        return Ok(Some(DecodedAltDosage::BEYOND_PLOIDY));
+    }
+    let (mut alternate, mut reference, mut places) = (0, 0, 0);
+    let genotypes = (0..allele_count).flat_map(|second| {
+        let first = if ploidy == 1 { second } else { 0 };
+        (first..=second).map(move |first| (first, second))
+    });
+    for (probability, (first, second)) in probabilities.iter().zip(genotypes) {
+        let copies = |allele: usize| i128::from(ploidy == 2 && first == allele) + i128::from(second == allele);
+        alternate += probability.units() * copies(alt_index);
+        reference += probability.units() * copies(0);
+        places = probability.places.max(places);
+    }
     Ok(Some(DecodedAltDosage {
-        alt_dosage: expected(|term| term.1)?,
-        ref_dosage: Some(expected(|term| term.2)?),
+        alt_dosage: Dose::at_most(ploidy, alternate, places),
+        ref_dosage: Some(Dose::at_most(ploidy, reference, places)),
     }))
 }
 
@@ -335,6 +355,15 @@ mod tests {
             (" 0.25 ", Some(d(25, 2))),
             (".", None),
             ("", None),
+            // Nine places, the nearest, and of two the even one.
+            ("0.0000000005", Some(d(0, 9))),
+            ("0.0000000015", Some(d(2, 9))),
+            ("0.0000000025", Some(d(2, 9))),
+            ("0.00000000251", Some(d(3, 9))),
+            ("0.33333333333333331", Some(d(333333333, 9))),
+            ("1e-40", Some(d(0, 9))),
+            ("-1e-12", Some(d(0, 9))),
+            ("1e300", Some(d(i64::MAX, 0))),
         ] {
             assert_eq!(parse_dose(text).unwrap(), want, "{text}");
         }
@@ -343,6 +372,7 @@ mod tests {
         assert!(parse_dose("x1").is_err());
         assert_eq!(Dose::from_f32(f64::from(0.123f32)).unwrap(), d(123, 3));
         assert_eq!(Dose::from_f32(2.0).unwrap(), d(2, 0));
+        assert_eq!(Dose::from_f32(f64::from(0.0012345678f32)).unwrap(), d(1234568, 9));
     }
 
     #[test]
@@ -352,10 +382,11 @@ mod tests {
         };
         let got = dosage_from_values(values(&["0.3"]).into_iter(), 1, 1, Some(2)).unwrap().unwrap();
         assert_eq!((got.alt_dosage, got.ref_dosage), (d(3, 1), Some(d(17, 1))));
-        // 2 - 2.000001 = -1e-6 is accepted and clamps to zero; -1.1e-6 is refused.
+        // 2 - 2.000001 = -1e-6 is accepted and gives two copies and zero; at -1.1e-6 there is no dose.
         let got = dosage_from_values(values(&["2.000001"]).into_iter(), 1, 1, Some(2)).unwrap().unwrap();
-        assert_eq!(got.ref_dosage, Some(d(0, 6)));
-        assert!(dosage_from_values(values(&["2.0000011"]).into_iter(), 1, 1, Some(2)).is_err());
+        assert_eq!((got.alt_dosage, got.ref_dosage), (d(2, 0), Some(d(0, 6))));
+        let got = dosage_from_values(values(&["2.0000011"]).into_iter(), 1, 1, Some(2)).unwrap().unwrap();
+        assert_eq!((got.alt_dosage, got.ref_dosage), (Dose::MISSING, None));
         // The boundary is the decimal 1e-6: 1 - 1.000001 is on it, though as doubles it is
         // -1.00000000000008e-6.
         let got = dosage_from_values(values(&["1.000001"]).into_iter(), 1, 1, Some(1)).unwrap().unwrap();
@@ -368,9 +399,73 @@ mod tests {
         assert!(dosage_from_values(values(&["."]).into_iter(), 1, 1, Some(2)).unwrap().is_none());
         let got = dosage_from_values(values(&["0.3"]).into_iter(), 1, 1, None).unwrap().unwrap();
         assert_eq!(got.ref_dosage, None);
-        assert_eq!(diploid_reference(d(2000001, 6)), Some(d(0, 6)));
-        assert_eq!(diploid_reference(d(20000011, 7)), None);
+        assert_eq!(diploid_reference(d(2000001, 6)), None);
         assert_eq!(diploid_reference(d(5, 1)), Some(d(15, 1)));
+    }
+
+    #[test]
+    fn rounded_alt_dosages_may_pass_the_ploidy_by_their_rounding() {
+        let reference = |texts: &[&str], ploidy| {
+            let values = texts.iter().map(|text| parse_dose(text));
+            dosage_from_values(values, 1, texts.len(), Some(ploidy)).unwrap().unwrap().ref_dosage
+        };
+        // 1.505 and 0.495 add up to 2; written with two places they add up to 2.01.
+        assert_eq!(reference(&["1.51", "0.50"], 2), Some(d(0, 2)));
+        // A BCF float has no trailing zeros, and the same record in a VCF may have more of them.
+        assert_eq!(reference(&["1.51", "0.5"], 2), Some(d(0, 2)));
+        assert_eq!(reference(&["1.510", "0.500"], 2), Some(d(0, 3)));
+        // Three significant digits: half of 0.01 and half of 0.001.
+        assert_eq!(reference(&["1.51", "0.495"], 2), Some(d(0, 3)));
+        assert_eq!(reference(&["0.67", "0.67", "0.67"], 2), Some(d(0, 2)));
+        assert_eq!(reference(&["0.505", "0.496"], 1), Some(d(0, 3)));
+        assert_eq!(reference(&["1.51", "0.48"], 2), Some(d(1, 2)));
+        assert_eq!(reference(&["1.51", "0.50", "0.00"], 2), Some(d(0, 2)));
+        let beyond: [(&[&str], u8); 9] = [
+            // An ALT of zero copies explains no excess.
+            (&["2.01", "0", "0"], 2),
+            (&["1.52", "0.50", "0", "0"], 2),
+            (&["1.51", "0.496"], 2),
+            (&["1.52", "0.50"], 2),
+            (&["1.505", "0.497"], 2),
+            (&["1.5", "0.6"], 2),
+            (&["2", "1"], 2),
+            (&["2.01"], 2),
+            (&["0.68", "0.34"], 1),
+        ];
+        for (texts, ploidy) in beyond {
+            assert_eq!(reference(texts, ploidy), None, "{texts:?}");
+        }
+    }
+
+    #[test]
+    fn more_copies_than_a_person_has_are_no_dose() {
+        let read = |texts: &[&str], ploidy| {
+            dosage_from_values(texts.iter().map(|text| parse_dose(text)), 1, texts.len(), ploidy).unwrap()
+        };
+        let beyond = Some(DecodedAltDosage::BEYOND_PLOIDY);
+        let dosage = |alt_dosage, ref_dosage| Some(DecodedAltDosage { alt_dosage, ref_dosage });
+        // Without a stated ploidy the limit is two copies, and the REF's are unknown.
+        for texts in [&["50"][..], &["2.01"], &["1.5", "0.6"], &["1e300"]] {
+            assert_eq!(read(texts, None), beyond, "{texts:?}");
+        }
+        assert_eq!(read(&["2.000001"], None), dosage(d(2, 0), None));
+        assert_eq!(read(&["1.51", "0.50"], None), dosage(d(151, 2), None));
+        // A missing ALT leaves the REF unknown, and the others still have a limit.
+        assert_eq!(read(&["1.5", "."], Some(2)), dosage(d(15, 1), None));
+        assert_eq!(read(&["2.5", "."], Some(2)), beyond);
+        assert_eq!(read(&[".", "2.5"], Some(2)), beyond);
+        // Scores are defined for one or two copies.
+        assert_eq!(read(&["0.5"], Some(3)), beyond);
+        assert_eq!(read(&["."], Some(3)), None);
+        // One value above one copy tells the scale of a file; two that add up to more tell nothing.
+        let haploid = |texts: &[&str]| dosage_from_values(texts.iter().map(|text| parse_dose(text)), 1, texts.len(), Some(1));
+        assert!(haploid(&["1.4"]).is_err());
+        assert!(haploid(&["0.2", "1.4"]).is_err());
+        assert_eq!(haploid(&["1.000001"]).unwrap(), dosage(d(1, 0), Some(d(0, 6))));
+        assert_eq!(haploid(&["0.8", "0.6"]).unwrap(), beyond);
+        let triploid = |texts: [&str; 4]| gp_from_values(4, texts.map(parse_dose).into_iter(), 1, 1, Some(3)).unwrap();
+        assert_eq!(triploid(["0", "1", "0", "0"]), beyond);
+        assert_eq!(triploid(["."; 4]), None);
     }
 
     #[test]
@@ -379,8 +474,20 @@ mod tests {
         let got = gp_from_values(3, parts.into_iter(), 1, 1, Some(2)).unwrap().unwrap();
         // ALT: 0.2 + 2 x 0.7 = 1.6; REF: 2 x 0.1 + 0.2 = 0.4.
         assert_eq!((got.alt_dosage, got.ref_dosage), (d(16, 1), Some(d(4, 1))));
-        let parts = ["0.1", "1.2", "0.0"].map(parse_dose);
-        assert!(gp_from_values(3, parts.into_iter(), 1, 1, Some(2)).is_err());
+        for (texts, alternate, reference) in [
+            // Probabilities may pass one in all by their rounding; no dose passes two copies.
+            (["0.335", "0.335", "0.331"], d(997, 3), Some(d(1005, 3))),
+            (["0", "0.001", "1"], d(2, 0), Some(d(1, 3))),
+            (["1", "1e-40", "0"], d(0, 9), Some(d(2_000_000_000, 9))),
+            (["0", "0.1", "1"], Dose::MISSING, None),
+            (["0", "1.0000001", "0"], d(10_000_001, 7), Some(d(10_000_001, 7))),
+        ] {
+            let got = gp_from_values(3, texts.map(parse_dose).into_iter(), 1, 1, Some(2)).unwrap().unwrap();
+            assert_eq!((got.alt_dosage, got.ref_dosage), (alternate, reference), "{texts:?}");
+        }
+        for texts in [["-0.1", "0.2", "0.9"], ["0.1", "1.2", "0.0"], ["30", "0", "40"]] {
+            assert!(gp_from_values(3, texts.map(parse_dose).into_iter(), 1, 1, Some(2)).is_err(), "{texts:?}");
+        }
         let parts = ["0.1", ".", "0.9"].map(parse_dose);
         assert!(gp_from_values(3, parts.into_iter(), 1, 1, Some(2)).unwrap().is_none());
     }

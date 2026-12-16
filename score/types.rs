@@ -24,46 +24,40 @@ impl GenomicRegion {
 
 impl fmt::Display for GenomicRegion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let chr_label = match self.chromosome {
-            23 => "X".to_string(),
-            24 => "Y".to_string(),
-            25 => "XY".to_string(),
-            26 => "MT".to_string(),
-            n => format!("{n}"),
-        };
-        write!(f, "chr{chr_label}:{}-{}", self.start, self.end)
+        write!(f, "chr{}:{}-{}", chromosome_label(self.chromosome), self.start, self.end)
     }
 }
 
-pub fn parse_chromosome_label(chr_str: &str) -> Result<u8, String> {
-    let mut trimmed = chr_str.trim();
+/// A chromosome's number, by any of its usual names. The pseudoautosomal regions have names of
+/// their own in PLINK files (`25`, `XY`, `PAR1`, `PAR2`) and X positions, so they are X.
+pub fn parse_chromosome_label(label: &str) -> Result<u8, String> {
+    let label = label.trim();
+    let name = match label.get(..3) {
+        Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &label[3..],
+        _ => label,
+    };
+    if let Ok(number) = name.parse::<u8>() {
+        return Ok(if number == 25 { 23 } else { number });
+    }
+    [("X", 23), ("Y", 24), ("MT", 26), ("M", 26), ("XY", 23), ("PAR1", 23), ("PAR2", 23)]
+        .into_iter()
+        .find(|(known, _)| name.eq_ignore_ascii_case(known))
+        .map(|(_, number)| number)
+        .ok_or_else(|| {
+            format!(
+                "Invalid chromosome format '{label}'. Expected a number, 'X', 'Y', 'XY', 'MT', or a 'chr' prefix."
+            )
+        })
+}
 
-    if trimmed
-        .get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("chr"))
-    {
-        trimmed = &trimmed[3..];
+/// The name of chromosome `number` in messages and reports.
+pub fn chromosome_label(number: u8) -> String {
+    match number {
+        23 => "X".to_string(),
+        24 => "Y".to_string(),
+        26 => "MT".to_string(),
+        n => n.to_string(),
     }
-
-    if trimmed.eq_ignore_ascii_case("X") {
-        return Ok(23);
-    }
-    if trimmed.eq_ignore_ascii_case("Y") {
-        return Ok(24);
-    }
-    if trimmed.eq_ignore_ascii_case("XY") {
-        return Ok(25);
-    }
-    if trimmed.eq_ignore_ascii_case("MT") || trimmed.eq_ignore_ascii_case("M") {
-        return Ok(26);
-    }
-
-    trimmed.parse::<u8>().map_err(|_| {
-        format!(
-            "Invalid chromosome format '{}'. Expected a number, 'X', 'Y', 'XY', 'MT', or a 'chr' prefix.",
-            chr_str.trim()
-        )
-    })
 }
 
 #[cfg(test)]
@@ -75,7 +69,9 @@ mod tests {
         assert_eq!(parse_chromosome_label("1").unwrap(), 1);
         assert_eq!(parse_chromosome_label("chr2").unwrap(), 2);
         assert_eq!(parse_chromosome_label("chrX").unwrap(), 23);
-        assert_eq!(parse_chromosome_label("XY").unwrap(), 25);
+        for name in ["25", "XY", "chrxy", "PAR1", "par2"] {
+            assert_eq!(parse_chromosome_label(name).unwrap(), 23);
+        }
         assert_eq!(parse_chromosome_label("MT").unwrap(), 26);
         assert_eq!(parse_chromosome_label("chrM").unwrap(), 26);
     }
