@@ -36,6 +36,9 @@ every file and column. More on each step:
 - **`--absent-is-reference`**, for `project` and `all`, says that everyone has the reference allele
   at the model's variants that the genotypes lack. A file that lists only variant sites is not
   projected without it.
+- **`--set-failed-calls-missing`**, for `score`, `project`, `sex` and `all`, leaves the calls of VCF,
+  BCF and `.pvar` records missing [that failed a filter](../score/README.md#records-that-failed-a-filter).
+  Without it they count, and the run says how many there were.
 - **Exit status** is 0 for success, 1 when the run failed, and 2 when the command line is
   wrong. A failed `all` still finishes the other phases, and names those that failed.
 - **`gnomon --version`** prints the version and the release the binary came from.

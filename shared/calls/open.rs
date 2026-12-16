@@ -18,12 +18,13 @@ enum Named {
 
 /// Opens the hard calls of the genotypes at `path`, local or remote: a PLINK 1 or PLINK 2 fileset
 /// by any of its files or by its prefix, or a VCF or BCF file. A directory is one cohort, split
-/// over its VCF and BCF files or, when it holds none, over its PLINK 1 filesets.
-pub fn open_hard_calls(path: &Path) -> Result<Box<dyn CallSource>, PipelineError> {
+/// over its VCF and BCF files or, when it holds none, over its PLINK 1 filesets. The calls of records that
+/// failed a filter are missing when `failed_missing`.
+pub fn open_hard_calls(path: &Path, failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
     Ok(match named(path)? {
         Named::Bed(prefixes) => Box::new(BedCalls::open(&prefixes)?),
-        Named::Pgen(prefix) => Box::new(PgenCalls::open(&[prefix])?.hard_calls()),
-        Named::Variants(path) => Box::new(VariantCalls::open(&path)?.hard_calls()),
+        Named::Pgen(prefix) => Box::new(PgenCalls::open(&[prefix])?.hard_calls().failed_calls_missing(failed_missing)),
+        Named::Variants(path) => Box::new(VariantCalls::open(&path)?.hard_calls().failed_calls_missing(failed_missing)),
     })
 }
 

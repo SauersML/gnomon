@@ -147,8 +147,7 @@ imputed cohorts often use the column for something else than wrong calls. The ru
 how many of the scored sites failed a filter, and which. `--set-failed-calls-missing`
 leaves their calls missing, dosages too, also with `--panel`. Use it for a single genome
 from a sequencing lab, where a failed record is a call the lab does not stand behind.
-The option is for the scores only: `gnomon all` projects the samples and calls their sex
-from these calls all the same.
+`gnomon project`, `gnomon sex` and all three phases of `gnomon all` treat them alike.
 
 #### Reference panels
 

@@ -20,7 +20,7 @@ recomputing cohort-specific statistics.
 | Command | Purpose | Required input | Primary outputs |
 | --- | --- | --- | --- |
 | `gnomon fit --components <N> [--threads N] [--allow-unconverged] [--maf MAF] [--geno RATE] [--mind RATE] [--list PATH] [--keep PATH] [--ld] [--out PREFIX] <GENOTYPE_PATH>` | Train a Hardy–Weinberg PCA model | Genotype source (PLINK trio or VCF/BCF files, local or remote) | `hwe.json`, `samples.tsv`, `hwe_summary.tsv`, `hwe_scores.bin` plus `hwe_scores.metadata.json` |
-| `gnomon project [--model NAME\|PATH] [--absent-is-reference] [--out PREFIX] <GENOTYPE_PATH>` | Place samples on the axes of a fitted model | Genotypes on the model's genome build | `projection_scores.bin` plus `projection_scores.metadata.json`, `projection_scores.quality.tsv` |
+| `gnomon project [--model NAME\|PATH] [--absent-is-reference] [--set-failed-calls-missing] [--out PREFIX] <GENOTYPE_PATH>` | Place samples on the axes of a fitted model | Genotypes on the model's genome build | `projection_scores.bin` plus `projection_scores.metadata.json`, `projection_scores.quality.tsv` |
 
 Both commands print sample and variant counts, resolved source paths, and
 stage-aware progress while running.

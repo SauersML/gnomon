@@ -4,7 +4,7 @@
 //! it. The fixture's samples are 1000 Genomes males and females, so each table is
 //! also held to their recorded sex.
 
-use super::sex::infer_sex_to_tsv_at;
+use super::sex::infer_sex_to_tsv;
 use crate::adapt_plink2::GenomeBuild;
 use noodles_vcf::variant::RecordBuf;
 use noodles_vcf::variant::io::Write as _;
@@ -75,7 +75,7 @@ fn infer(stage: &Path, extension: &str) -> String {
 /// [`infer`] with `build` forced, or inferred when `None`.
 fn infer_as(stage: &Path, extension: &str, build: Option<GenomeBuild>) -> String {
     let output = stage.join(format!("sex.{extension}.{build:?}.tsv"));
-    infer_sex_to_tsv_at(&stage.join(format!("in.{extension}")), build, &output)
+    infer_sex_to_tsv(&stage.join(format!("in.{extension}")), build, false, Some(&output))
         .unwrap_or_else(|err| panic!("{}: {err}", stage.display()));
     fs::read_to_string(output).unwrap()
 }
@@ -623,10 +623,11 @@ fn a_dosage_without_a_call_imports_as_the_nearest_call() {
     let stage = dir.path().join("x_dosages");
     stage_vcf(&stage, &only_dosages("X"));
     for extension in ["vcf", "bcf"] {
-        let err = infer_sex_to_tsv_at(
+        let err = infer_sex_to_tsv(
             &stage.join(format!("in.{extension}")),
             Some(GenomeBuild::Grch38),
-            &stage.join(format!("sex.{extension}.tsv")),
+            false,
+            Some(&stage.join(format!("sex.{extension}.tsv"))),
         )
         .expect_err("X dosages without GT");
         assert!(err.to_string().contains("without GT"), "{extension}: {err}");
