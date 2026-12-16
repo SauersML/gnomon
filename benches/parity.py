@@ -14,8 +14,8 @@ as before, equal the exact answers that parity_data.py works out, and agree with
 have the tolerances below. The exit code is 1 if anything fails.
 
 When you change the command line or an output file, change COMMANDS["new"] or OUTPUTS["new"] in the
-same commit. When a result changes on purpose, add it to INTENDED. An input that must be refused is a
-case with refuses=True. Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux
+same commit. When a result changes on purpose, add it to INTENDED; if that mends a fault, take the
+fault out of KNOWN. An input that must be refused is a case with refuses=True. Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux
 when it is not on PATH.
 """
 import argparse
@@ -74,6 +74,17 @@ OUTPUTS["new"] = {k: dict(v) for k, v in OUTPUTS["old"].items()}
 INTENDED = [
 ]
 
+# Faults of the old program that are still there: (case name pattern, reason). An entry excuses a case
+# only while its result is the old one, and fails once the fault is gone.
+KNOWN = [
+    ("score/.*/dominance", "dominant and recessive weights are scored as additive ones"),
+    ("score/.*/compound", "interaction, haplotype and diplotype weights are scored as those of one variant"),
+    ("score/.*/other-build", "a GRCh37 score file is scored on GRCh38 genotypes"),
+    ("score/joined.vcf/x", "a haploid call counts one copy in a VCF and two in a .bed"),
+    ("score/insertions.bed", "it lists 2^40 readings of the site"),
+    ("score/people256.pgen", "sample numbers are read in one byte where plink2 writes two"),
+]
+
 # Largest difference allowed, relative to the largest magnitude in the column. Zero means the same bytes.
 TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
              "predictions": 1e-4}
@@ -87,7 +98,7 @@ PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's P
 
 class Case(object):
     def __init__(self, name, size, steps, then=(), extra=None, plink2=None, refuses=False, like=None, threads=None,
-                 truth=None, says=None):
+                 truth=None, says=(), limits=(None, 0)):
         self.name, self.size, self.steps = name, size, steps  # steps: (command, values, flags); the last is timed
         self.then = list(then)        # steps after the timed one, to turn what it wrote into something to compare
         self.like = like              # steps that must give the same people the same result
@@ -95,7 +106,8 @@ class Case(object):
         self.extra = extra or {}      # further outputs: kind -> path
         self.plink2 = plink2          # (genotype flags, score file or None for a PCA, further flags, tolerance)
         self.truth = truth            # file with the exact scores
-        self.says = says              # what the program must tell the user
+        self.says = says              # phrases the program must tell the user
+        self.limits = limits          # seconds and GB, for a case that is known to run away
         self.refuses = refuses        # the input is contradictory: a score for it would be made up
 
 
@@ -122,7 +134,7 @@ def cases():
         add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")])
     add("score/dosage.vcf/clean", "small", score("dosage.vcf", "clean.tsv"),
         plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
-    add("score/known.bed", "small", score("known.bed", "known"), truth="known.expected", says="calls they need disagree")
+    add("score/known.bed", "small", score("known.bed", "known"), truth="known.expected", says=["calls they need disagree"])
     add("score/consumer.txt/clean", "small", score("consumer.txt", "clean.tsv", "--reference reference.fa"))
     add("score/split.bed/keep", "small", score("split.bed", "clean.tsv", "--keep half.txt"),
         plink2=(joined, "clean.tsv", "--keep half.txt", PLINK2_TOLERANCE), like=score("split.bed", "clean.tsv"))
@@ -132,6 +144,14 @@ def cases():
     add("score/twice.bed/clean", "small", score("twice.bed", "clean.tsv"),
         plink2=(joined, "clean.tsv", "", PLINK2_TOLERANCE))
     add("score/conflict.bed/clean", "small", score("conflict.bed", "clean.tsv"), refuses=True)
+    for geno in ["split.bed", "joined.vcf"]:
+        for table in ["dominance", "compound"]:
+            add("score/%s/%s" % (geno, table), "small", score(geno, table + ".txt"), truth=table + ".expected")
+        add("score/%s/other-build" % geno, "small", score(geno, "other_build.txt"), refuses=True)
+        add("score/%s/x" % geno, "small", score(geno, "x.tsv"), plink2=(joined, "x.tsv", "", PLINK2_TOLERANCE))
+    for geno in ["people256.bed", "people256.pgen"]:
+        add("score/" + geno, "small", score(geno, "people256.tsv"), truth="people256.expected")
+    add("score/insertions.bed", "small", score("insertions.bed", "insertions.tsv"), limits=(30, 8))
     for blocks in ["chrom", "blocks.bed"]:
         add("score/split.bed/blocks-" + blocks, "small", score("split.bed", "catalog", "--blocks " + blocks),
             extra={"blocks": "out.sscore.blocks.tsv"})
@@ -294,11 +314,13 @@ def find_plink2(given):
 
 # A tiny parent, so that ru_maxrss is the program's and not inherited from this script's own heap.
 MEASURE = """
-import json, os, sys, time
+import json, os, resource, sys, time
 start = time.time()
 pid = os.fork()
 if pid == 0:
-    try: os.execv(sys.argv[2], sys.argv[2:])
+    try:
+        if int(sys.argv[2]): resource.setrlimit(resource.RLIMIT_AS, (int(sys.argv[2]) << 30,) * 2)
+        os.execv(sys.argv[3], sys.argv[3:])
     finally: os._exit(127)
 _, status, use = os.wait4(pid, 0)
 unit = 1048576.0 if sys.platform == "darwin" else 1024.0
@@ -308,13 +330,13 @@ json.dump({"code": code, "wall": time.time() - start, "cpu": use.ru_utime + use.
 """
 
 
-def run(command, cwd, threads, timeout):
+def run(command, cwd, threads, timeout, gigabytes=0):
     env = dict(os.environ, RAYON_NUM_THREADS=str(threads), OMP_NUM_THREADS=str(threads), NO_COLOR="1")
     # An empty home: no model or reference left by an earlier run can be found in it.
     env.update(HOME=cwd, XDG_CACHE_HOME=os.path.join(cwd, ".cache"))
     note, log = os.path.join(cwd, ".measure.json"), os.path.join(cwd, ".log")
     with open(log, "wb") as out:
-        process = subprocess.Popen([sys.executable, "-S", "-c", MEASURE, note] + command, cwd=cwd, env=env,
+        process = subprocess.Popen([sys.executable, "-S", "-c", MEASURE, note, str(gigabytes)] + command, cwd=cwd, env=env,
                                    stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                                    start_new_session=True)
         try:
@@ -527,6 +549,8 @@ def compare_truth(sscore, expected):
         return 1.0, "other people than expected: %d against %d" % (len(ours), len(truth))
     worst, wrong = 0.0, None
     for person, columns in truth.items():
+        if set(columns) != set(ours[person]):
+            return 1.0, "other columns than expected: " + " ".join(ours[person])
         for name, value in columns.items():
             if ours[person][name] != value:
                 gap = abs(ours[person][name] - value) / (abs(value) or 1.0)
@@ -576,6 +600,18 @@ def compare_pca(pcs, eigenvectors, tolerance):
 
 # ------------------------------------------------------------------ the whole comparison
 
+def data_digest(root):
+    """Of the files parity_data.py wrote, unpacked, because compressors differ."""
+    total = hashlib.sha256()
+    for base, folders, names in os.walk(root):
+        folders.sort()
+        for name in sorted(names):
+            path = os.path.join(base, name)
+            with (gzip.open if name.endswith((".gz", ".bcf")) else open)(path, "rb") as data:
+                total.update(os.path.relpath(path, root).encode() + b"\0" + data.read())
+    return total.hexdigest()
+
+
 class Session(object):
     def __init__(self, options, work):
         self.options, self.work = options, work
@@ -592,12 +628,14 @@ class Session(object):
                 os.makedirs(root)
                 start = time.time()
                 sh([sys.executable, os.path.join(HERE, "parity_data.py"), size, root])
+                made = data_digest(root) if size == "small" else ""
                 self.convert(size, root)
                 for base, _, names in os.walk(root):
                     for name in names:
                         os.chmod(os.path.join(base, name), 0o444)
                 print("data: %s in %.0f s" % (root, time.time() - start))
-                open(root + ".done", "w").close()
+                with open(root + ".done", "w") as done:
+                    done.write(made)
             self.data[size] = root
         return self.data[size]
 
@@ -605,7 +643,8 @@ class Session(object):
         """Only plink2 can write a PGEN; without it those cases are reported as not run."""
         if self.plink2 is None:
             return
-        steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --make-pgen --out joined"],
+        steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --make-pgen --out joined",
+                           "--bfile people256 --make-pgen --out people256"],
                  "large": ["--bfile cohort --make-pgen --out cohort",
                            "--bfile cohort --keep tenth.txt --export vcf bgz --out tenth",
                            "--bfile cohort --keep tenth.txt --export bcf --out tenth",
@@ -638,7 +677,8 @@ class Session(object):
                 os.unlink(os.path.join(cwd, name))
         if self.options.cold:
             drop_cache(cwd)
-        result = run([program] + argv(which, case.steps[-1]), cwd, case.threads or self.options.threads, self.options.timeout)
+        result = run([program] + argv(which, case.steps[-1]), cwd, case.threads or self.options.threads,
+                     case.limits[0] or self.options.timeout, case.limits[1])
         for step in case.then if result["code"] == 0 else []:
             after = run([program] + argv(which, step), cwd, self.options.threads, self.options.timeout)
             if after["code"] != 0:
@@ -692,12 +732,31 @@ def median(values):
     return values[len(values) // 2] if len(values) % 2 else sum(values[len(values) // 2 - 1:len(values) // 2 + 1]) / 2
 
 
+def unsaid(case, place):
+    """The phrases of case.says that the program did not print."""
+    with open(os.path.join(place, ".log"), errors="replace") as log:
+        text = log.read()
+    return [phrase for phrase in case.says if phrase not in text]
+
+
+def settle(row):
+    """Apply KNOWN to a finished case."""
+    reason = next((why for pattern, why in KNOWN if re.match("(?:%s)$" % pattern, row["case"])), None)
+    if reason and not row["failed"]:
+        row.update(failed=True, detail="KNOWN lists a fault that is gone: " + reason)
+    elif reason and row["status"] in ("identical", "NOT REFUSED", "BOTH FAIL"):
+        row.update(failed=False, status="known fault", detail=reason)
+    return row
+
+
 def one_case(session, case, programs, golden, saved):
     options, row = session.options, {"case": case.name, "size": case.size}
     genotype = case.steps[-1][1].get("geno", "")
     data = session.data_for(case.size)
     if genotype and not os.path.exists(os.path.join(data, genotype)):
         return dict(row, status="NOT RUN", failed=False, detail="no plink2 to write " + genotype)
+    if case.limits[1] and platform.system() != "Linux":
+        return dict(row, status="NOT RUN", failed=False, detail="it can take all memory, and only Linux lets us cap it")
     results, places, checks = {}, {}, {}
     repeats = 1 if case.size == "small" else options.repeat
     labels = [w for w in ("old", "new") if w in programs]
@@ -725,15 +784,17 @@ def one_case(session, case, programs, golden, saved):
 
     if case.refuses:  # an error message and exit code 1; not a crash, and not a result
         refused = row["new"]["code"] in (1, 2)
-        return dict(row, status="refused" if refused else "NOT REFUSED", failed=not refused, detail=row["new"]["log"])
+        silent = unsaid(case, places["new"]) if refused else []
+        return settle(dict(row, status="refused" if refused else "NOT REFUSED", failed=not refused or bool(silent),
+                           detail="; ".join(["it does not say '%s'" % phrase for phrase in silent] + [row["new"]["log"]])))
+    if golden is not None and case.name not in golden["cases"]:
+        return dict(row, status="NOT STORED", failed=True, detail="store the old results again, with --save")
 
     def texts(which):
         """kind -> function giving the lines of that output."""
         if which == "old" and golden is not None:
-            entry = golden["cases"].get(case.name)
-            if entry is None:
-                return None
-            return {k: (lambda s=golden["texts"][v]: s.split("\n")) for k, v in entry.items()}
+            entry = golden["cases"][case.name]
+            return entry and {k: (lambda s=golden["texts"][v]: s.split("\n")) for k, v in entry.items()}
         if which not in row or row[which]["code"] != 0:
             return None
         paths = {k: os.path.join(places[which], v) for k, v in expected_outputs(which, case).items()}
@@ -744,9 +805,9 @@ def one_case(session, case, programs, golden, saved):
         return {k: (lambda p=v: as_text(p)) for k, v in paths.items()}
 
     old, new = texts("old"), texts("new")
-    if saved is not None and old is not None:
-        entry = saved["cases"].setdefault(case.name, {})
-        for kind, lines in old.items():
+    if saved is not None:
+        entry = saved["cases"][case.name] = {}
+        for kind, lines in (old or {}).items():
             text = "\n".join(lines())
             digest = hashlib.sha256(text.encode()).hexdigest()[:16]
             saved["texts"][digest] = text
@@ -756,7 +817,7 @@ def one_case(session, case, programs, golden, saved):
         row.update(status="BOTH FAIL" if both else "NEW FAILS",
                    detail="new: " + row.get("new", {}).get("log", "") if "new" in row else "")
     elif old is None:
-        row.update(status="OLD FAILS", detail="old: " + (row["old"]["log"] if "old" in row else "no stored result"))
+        row.update(status="OLD FAILS", detail="old: " + (row["old"]["log"] if "old" in row else "it failed when it was stored"))
     else:
         entries = {e[1]: e for e in INTENDED if re.match("(?:%s)$" % e[0], case.name)}
         problems = ["%s: %s" % (k, "no longer written" if k in old else "INTENDED names it, but it is not an output")
@@ -771,11 +832,9 @@ def one_case(session, case, programs, golden, saved):
     path_of = lambda which, kind: os.path.join(places[which], expected_outputs(which, case)[kind])
     if case.truth:
         checks["the exact answer"] = {w: compare_truth(path_of(w, "scores"), os.path.join(data, case.truth)) for w in worked}
-    if case.says:
-        for which in worked:
-            with open(os.path.join(places[which], ".log"), errors="replace") as log:
-                if case.says not in log.read():
-                    checks.setdefault("the message", {})[which] = (1.0, "it does not say '%s'" % case.says)
+    for which in worked:
+        for phrase in unsaid(case, places[which]):
+            checks.setdefault("the message", {})[which] = (1.0, "it does not say '%s'" % phrase)
     if case.like:
         checks["the run it must agree with"] = {w: session.compare_like(w, programs[w], case, places[w]) for w in worked}
     if case.plink2 and session.plink2 and new is not None:
@@ -790,8 +849,8 @@ def one_case(session, case, programs, golden, saved):
         if place and not options.keep:
             shutil.rmtree(place)
     row["checks"] = checks
-    row["failed"] = row["status"] in ("NEW FAILS", "DIFFERENT") or any(c.get("new", (0, None))[1] for c in checks.values())
-    return row
+    row["failed"] = row["status"] in ("NEW FAILS", "BOTH FAIL", "DIFFERENT") or any(c.get("new", (0, None))[1] for c in checks.values())
+    return settle(row)
 
 
 def report(rows, header):
@@ -861,9 +920,9 @@ def main():
         return 0
     if not chosen:
         sys.exit("no case matches")
-    for entry in INTENDED:
+    for entry in INTENDED + KNOWN:
         if not any(re.match("(?:%s)$" % entry[0], c.name) for c in cases()):
-            sys.exit("INTENDED names no case: " + entry[0])
+            sys.exit("INTENDED or KNOWN names no case: " + entry[0])
     work = options.work and os.path.abspath(options.work) or tempfile.mkdtemp(prefix="gnomon-parity-")
     os.makedirs(work, exist_ok=True)
     golden = saved = None
@@ -871,11 +930,20 @@ def main():
         with gzip.open(options.stored, "rt") as stored:
             golden = json.load(stored)
     if options.save:
-        saved = {"commit": options.old, "cases": {}, "texts": {}}
+        if options.old != OLD or options.size != "small" or options.only:
+            sys.exit("--save stores every small result of %.8s and nothing else; a changed result goes in INTENDED" % OLD)
+        saved = {"commit": OLD, "command": " ".join(sys.argv), "cases": {}, "texts": {}}
     try:
         programs = {} if golden else {"old": binary("old", options.old, options.profile, work)}
         programs["new"] = binary("new", options.new, options.profile, work)
         session = Session(options, work)
+        if golden or saved:
+            with open(session.data_for("small") + ".done") as done:
+                made = done.read()
+            if golden and golden["data"] != made:
+                sys.exit("the generated data is not what the stored results were made from: store them again, with --save")
+            if saved:
+                saved["data"] = made
         rows = []
         for case in chosen:
             row = one_case(session, case, programs, golden, saved)

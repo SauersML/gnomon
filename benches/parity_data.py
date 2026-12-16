@@ -179,6 +179,11 @@ def native_scores(path, rows, names, weights):
             out.write("\t".join([site, effect, other] + row) + "\n")
 
 
+# What a dose in thousandths is worth under a flag of a PGS Catalog row. None: the row is left out.
+FLAGGED = {None: lambda dose: dose, "is_dominant": lambda dose: min(dose, 1000), "is_recessive": lambda dose: max(dose - 1000, 0),
+           "is_interaction": None, "is_haplotype": None, "is_diplotype": None}
+
+
 def exact_scores(path, rows, names, weights, people, dose):
     """The scores with exact arithmetic. dose(site id, allele, person) is in thousandths, or None if missing."""
     unit = 10 ** 24
@@ -226,6 +231,29 @@ def small_scores(root, rng, sites, people, dosages):
     exact_scores(root + "/wide.expected", rows, names, weights, people, copies)
     held = [i for i, row in enumerate(rows) if (row[0], 0) in dosages]
     exact_scores(root + "/dosage.expected", [rows[i] for i in held], ["CLEAN"], [one[i] for i in held], people, imputed)
+
+    # Rows that a PGS Catalog flag says are not additive, or not about one variant.
+    plain = [s for s in sites if len(s.alleles) == 2 and s.chrom not in "XY"]
+    for name, flags in [("dominance", ["is_dominant", "is_recessive"]),
+                        ("compound", ["is_interaction", "is_haplotype", "is_diplotype"])]:
+        chosen = [(s, rng.choice(flags + [None]), "%.6g" % rng.gauss(0, 0.05)) for s in rng.sample(plain, 400)]
+        write(root + "/%s.txt" % name, "#pgs_id=%s\n#genome_build=GRCh38\n" % name.upper() + "\t".join(
+            ["chr_name", "chr_position", "effect_allele", "other_allele", "effect_weight"] + flags) + "\n" + "".join(
+            "\t".join([s.chrom, str(s.pos), s.alleles[1], s.alleles[0], w] + [str(f == flag) for f in flags]) + "\n"
+            for s, flag, w in chosen))
+        flag_of = {s.id: flag for s, flag, _ in chosen}
+
+        def flagged(site, allele, i):
+            dose = copies(site, allele, i)
+            return dose if dose is None else FLAGGED[flag_of[site]](dose)
+
+        scored = [(s, w) for s, flag, w in chosen if FLAGGED[flag] is not None]
+        exact_scores("%s/%s.expected" % (root, name), [(s.id, s.alleles[1], s.alleles[0]) for s, _ in scored], [name.upper()],
+                     [[w] for _, w in scored], people, flagged)
+    write(root + "/other_build.txt", "#pgs_id=OTHER\n#genome_build=GRCh37\nchr_name\tchr_position\teffect_allele\tother_allele\t"
+          "effect_weight\n" + "".join("%s\t%d\t%s\t%s\t0.1\n" % (s.chrom, s.pos, s.alleles[1], s.alleles[0]) for s in plain[::9]))
+    haploid = [(s.id, s.alleles[1], s.alleles[0]) for s in sites if s.chrom == "X" and s.pos > PAR1_END]
+    native_scores(root + "/x.tsv", haploid, ["X"], [["%.6g" % rng.gauss(0, 0.1)] for _ in haploid])
 
     # catalog: PGS Catalog files, with the faults real ones have.
     os.mkdir(root + "/catalog")
@@ -300,6 +328,31 @@ def known(root):
           "none\t0\t100\t0\t100\nhalf\t5.5\t50\t0\t75\nbad\t3.75\t0\t-2\t25\n")
 
 
+def insertions(root):
+    """One position with 40 insertions into the same repeat, in a .bim, which does not say which allele is REF."""
+    sites = [Site("1", 5000, ["C", "C" + "A" * k], [(0, int(i == k)) for i in range(50)]) for k in range(1, 41)]
+    sites.append(Site("1", 9000, ["A", "G"], [(i % 2, i % 3 == 0) for i in range(50)]))
+    write_bed(root + "/insertions", sites, ["S%03d" % i for i in range(50)], [1] * 50)
+    native_scores(root + "/insertions.tsv", [("1:5000", "CA", "C"), ("1:9000", "G", "A")], ["INS"], [["0.3"], ["0.7"]])
+
+
+def people256(root):
+    """Sites with few carriers, which a PGEN stores as lists of sample numbers. From 256 people on plink2 writes
+    each number in two bytes."""
+    rng, people, sites = random.Random(256), ["S%03d" % i for i in range(256)], []
+    for k in range(400):
+        calls = [(0, 0)] * 256
+        for i in rng.sample(range(256), rng.randint(1, 12)):
+            calls[i] = rng.choice([(0, 1), (0, 1), (1, 1), None])
+        sites.append(Site("1", 1000 + 10 * k, ["A", "G"], calls))
+    calls_of = {s.id: s.calls for s in sites}
+    rows, weights = [(s.id, "G", "A") for s in sites], [["%.6g" % rng.gauss(0, 0.1)] for _ in sites]
+    write_bed(root + "/people256", sites, people, [1 + i % 2 for i in range(256)])
+    native_scores(root + "/people256.tsv", rows, ["RARE"], weights)
+    exact_scores(root + "/people256.expected", rows, ["RARE"], weights, people,
+                 lambda site, _, i: None if calls_of[site][i] is None else 1000 * sum(calls_of[site][i]))
+
+
 def small(root):
     rng = random.Random(20261215)
     n = 203
@@ -350,6 +403,8 @@ def small(root):
     write(root + "/dosage.vcf", vcf_text(biallelic, chroms[:3], people, dosages))
     small_scores(root, rng, sites, people, dosages)
     known(root)
+    insertions(root)
+    people256(root)
 
     # One consumer genotype file, with the reference it needs.
     snps = [s for s in biallelic if len(s.alleles[0]) == len(s.alleles[1]) == 1]
