@@ -6,7 +6,7 @@ observation period, primary death, PIIState, the modal pre-baseline EHR site,
 the zip3 nearest baseline and its SES vintage, qualifying records net of
 excluded branches, and the descendant log. This checks the queries' semantics;
 BigQuery syntax and bytes are checked by `AouSource.plan()`'s dry runs in AoU.
-Needs duckdb and sqlglot (MSI: the study-cohort pylib).
+Needs duckdb and sqlglot (cluster: the study-cohort pylib).
 """
 from __future__ import annotations
 

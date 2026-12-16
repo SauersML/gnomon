@@ -714,9 +714,17 @@ pub fn load_projection_model_from_path(
     Ok(model)
 }
 
+/// The model beside `dataset`.
 pub fn load_hwe_model(dataset: &GenotypeDataset) -> Result<HwePcaModel, DatasetOutputError> {
-    let model_path = dataset.output_path("hwe.json");
-    let model = load_projection_model_from_path(&model_path)?;
+    load_hwe_model_at(&dataset.output_path("hwe.json"), dataset)
+}
+
+/// The model at `model_path`, to project `dataset` with.
+pub fn load_hwe_model_at(
+    model_path: &Path,
+    dataset: &GenotypeDataset,
+) -> Result<HwePcaModel, DatasetOutputError> {
+    let model = load_projection_model_from_path(model_path)?;
 
     if let Some(keys) = model.variant_keys() {
         if keys.len() != model.n_variants() {
@@ -7331,8 +7339,8 @@ mod tests {
         }
     }
 
-    /// Serves `object` to HTTP range requests, one thread per connection, and
-    /// records every requested inclusive byte range.
+    /// Serves `object` over HTTP, one thread per connection, and records every
+    /// requested inclusive byte range, the whole object's too.
     fn serve_object_ranges(object: Vec<u8>) -> (String, Arc<std::sync::Mutex<Vec<(u64, u64)>>>) {
         use std::io::{BufRead, BufReader};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7382,7 +7390,11 @@ mod tests {
                                 response.extend_from_slice(&object[start as usize..=end as usize]);
                                 response
                             }
-                            None => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                            None => {
+                                log.lock().unwrap().push((0, len as u64 - 1));
+                                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+                                [head.as_bytes(), &object[..]].concat()
+                            }
                         };
                         if writer.write_all(&response).is_err() {
                             return;
@@ -7852,30 +7864,71 @@ mod tests {
         assert_eq!(bytes, expected);
     }
 
+    /// A folder with a part that is cut between two blocks is refused by that part's name,
+    /// wherever it stands, by the dataset that a fit, a projection and the sex check open.
     #[test]
-    fn variant_source_skips_headers_when_concatenating_directory() {
+    fn a_folder_with_a_part_cut_between_two_blocks_is_refused() {
+        use crate::map::io::VcfLikeDataset;
+
         let dir = tempdir().unwrap();
-        let files = [
-            ("chr2.bcf", vec![0x20]),
-            ("chr10.bcf", vec![0x10]),
-            ("chr1.bcf", vec![0x01]),
-        ];
-
-        for (name, payload) in &files {
+        let names = ["chr1.vcf.gz", "chr2.vcf.gz", "chr3.vcf.gz"];
+        let mut parts = Vec::new();
+        for (chromosome, name) in (1..).zip(names) {
+            let text = format!(
+                "##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n\
+                 {chromosome}\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
+            );
+            let mut whole = Vec::new();
+            noodles_bgzf::io::Writer::new(&mut whole).write_all(text.as_bytes()).unwrap();
             let path = dir.path().join(name);
-            write_fake_bcf(&path, payload).unwrap();
+            std::fs::write(&path, &whole).unwrap();
+            parts.push((path, whole));
         }
-
-        let mut expected = fake_bcf_header();
-        expected.extend_from_slice(&[0x01]);
-        expected.extend_from_slice(&[0x20]);
-        expected.extend_from_slice(&[0x10]);
-
-        let source = open_variant_source(dir.path()).unwrap();
-        let bytes = read_all(source);
-
-        assert_eq!(bytes, expected);
+        VcfLikeDataset::open(dir.path()).unwrap();
+        for ((path, whole), name) in parts.iter().zip(names) {
+            let last = whole.len() - crate::reader::bgzf::EOF_BLOCK.len();
+            // Between two blocks, and where the header of the next one is not whole.
+            for cut in [last, last + 1, last + 17] {
+                std::fs::write(path, &whole[..cut]).unwrap();
+                let expected = format!("{name}' is truncated");
+                let dataset = VcfLikeDataset::open(dir.path()).err().unwrap().to_string();
+                assert!(dataset.contains(&expected), "{cut}: {dataset}");
+            }
+            std::fs::write(path, whole).unwrap();
+        }
     }
+
+    /// Of a remote file only the reading tells that it was cut: the block that meets its end is an
+    /// error, not a shorter one.
+    #[test]
+    fn a_remote_file_cut_between_two_blocks_is_an_error() {
+        use crate::map::fit::VariantBlockSource;
+        use crate::map::io::VcfLikeDataset;
+
+        let header = "##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                      #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\n";
+        let mut whole = Vec::new();
+        let mut writer = noodles_bgzf::io::Writer::new(&mut whole);
+        for text in [header, "1\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n", "1\t200\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\n"] {
+            writer.write_all(text.as_bytes()).unwrap();
+            writer.flush().unwrap();
+        }
+        drop(writer);
+        let read = |object: &[u8]| {
+            let (url, _requests) = serve_object_ranges(object.to_vec());
+            let dataset = VcfLikeDataset::open(url.replace("remote.bed", "cohort.vcf.gz")).unwrap();
+            let mut source = dataset.block_source().unwrap();
+            source.next_block_into(3, &mut [0.0; 3])
+        };
+        assert_eq!(read(&whole).unwrap(), 2);
+        let last = whole.len() - crate::reader::bgzf::EOF_BLOCK.len();
+        for cut in [last, last + 1, last + 17] {
+            let error = read(&whole[..cut]).unwrap_err().to_string();
+            assert!(error.contains("cohort.vcf.gz' is truncated"), "{cut}: {error}");
+        }
+    }
+
     #[test]
     fn test_allele_aware_projection_logic() {
         use crate::map::fit::VariantBlockSource;

@@ -13,7 +13,6 @@ pub(crate) const TRAILER_LEN: usize = 8;
 pub(crate) const MAX_DATA_LEN: usize = 1 << 16;
 
 /// The empty block that ends a whole BGZF file, as bgzip and htslib write it.
-#[cfg(test)]
 pub(crate) const EOF_BLOCK: [u8; 28] = [
     0x1f, 0x8b, 0x08, 0x04, 0, 0, 0, 0, 0, 0xff, 0x06, 0, b'B', b'C', 0x02, 0, 0x1b, 0, 0x03, 0, 0, 0, 0, 0, 0,
     0, 0, 0,

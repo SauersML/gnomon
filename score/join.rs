@@ -14,7 +14,9 @@
 use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
-use crate::score::site::{RowMatch, Site, SiteAllele, UNSEEN, names_no_single_other_allele, unseen_alleles};
+use crate::score::site::{
+    RowMatch, Site, SiteAllele, UNSEEN, names_no_alternate, names_no_single_other_allele, unseen_alleles,
+};
 use crate::score::unmatched::{EffectOnlyMatches, Rows, Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::{Factor, Weight};
 use rayon::prelude::*;
@@ -301,12 +303,22 @@ impl<'w> Join<'w> {
             }
         }
         let mut measured: Vec<Vec<Measure>> = vec![Vec::new(); site.variants().len()];
-        for (((row, one_allele), &variant), first_is_reference) in
-            sources.into_iter().zip(site.row_variants()).zip(site.first_is_reference())
+        // The rows of one allele, once each, as they measure an ALT that nobody with a call there has.
+        let mut without: Vec<Measure> = Vec::new();
+        for ((&(row, one_allele), &variant), first_is_reference) in
+            sources.iter().zip(site.row_variants()).zip(site.first_is_reference())
         {
-            measured[variant].push(Measure { row, first: !first_is_reference, one_allele });
+            let measure = Measure { row, first: !first_is_reference, one_allele };
+            measured[variant].push(measure);
+            if one_allele && without.last().is_none_or(|last| last.row != row) {
+                without.push(measure);
+            }
         }
-        for rows in &mut measured {
+        for (variant, rows) in site.variants().iter().zip(&mut measured) {
+            // Beside other ALTs, a gVCF's placeholder is every allele that its record does not name.
+            if variant.alternate != UNSEEN && names_no_alternate(variant.alternate) {
+                rows.extend(&without);
+            }
             rows.sort_by_key(|measure| measure.one_allele);
         }
         let text = |variant: usize| {

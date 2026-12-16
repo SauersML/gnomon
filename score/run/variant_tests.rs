@@ -199,7 +199,7 @@ fn people_score_the_copies_that_their_records_give() {
         if table.is_empty() {
             let site: Vec<&str> = records[0].split(' ').take(2).collect();
             let site = site.join(":");
-            table = format!("OfG OfA; {site} G A 1 ; {site} A G  1");
+            table = format!("OfG OfREF; {site} G A 1 ; {site} A G  1");
         }
         for path in cohort_files(dir.path(), &vcf(records)) {
             let scored = scores_of(&path, &table).unwrap_or_else(|error| panic!("{records:?}, {path:?}: {error}"));

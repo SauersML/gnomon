@@ -664,7 +664,7 @@ fn lanes_flush_exactly_at_their_bound() -> TestResult {
     const WEIGHT: i128 = 1 << 52;
     let dir = tempfile::tempdir()?;
     for ds in [false, true] {
-        for names in [&["UP"][..], &["UP", "DOWN"][..]] {
+        for names in [&["RISES"][..], &["RISES", "SINKS"][..]] {
             for sites in [1023usize, 1024, 2046, 2047] {
                 let scenario = dir.path().join(format!("lanes-{ds}-{}-{sites}", names.len()));
                 fs::create_dir_all(&scenario)?;
@@ -1072,8 +1072,9 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
     // Both builds have these positions. A header could tell the build, and a .bim never does.
     fs::write(cohort.with_extension("bim"), "1 a 0 100 G A\n1 b 0 200 G A\n")?;
     fs::write(&vcf, fs::read_to_string(&vcf)?.replace(",length=249250621", ""))?;
-    for (input, warned) in [(&vcf, true), (&cohort, false)] {
-        let output = Command::new(SCORE_BIN).args([&score, input]).output()?;
+    for (input, warned) in [(&*vcf, true), (&*cohort, false)] {
+        let out = dir.path().join(format!("warned_{warned}"));
+        let output = Command::new(SCORE_BIN).args([&*score, input, Path::new("--out"), &out]).output()?;
         assert_success(&output);
         let said = String::from_utf8_lossy(&output.stderr);
         assert_eq!(said.contains("no contig lengths") && said.contains("is on GRCh38"), warned, "{said}");

@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::files::refuse_cut_bgzf;
 use crate::filters::FailedFilters;
 use crate::reader::{BLOCKS_PER_WORKER, VariantFile};
 use crate::reader::object::Object;
@@ -795,6 +796,11 @@ pub struct ConvertOptions<'a> {
     pub cache_root: Option<&'a Path>,
 }
 
+/// Where a run with `--out` keeps its conversions, and the scores it downloads: beside its results.
+pub fn cache_beside(out: &Path) -> PathBuf {
+    out.with_file_name("gnomon_score_cache")
+}
+
 /// The number of samples a VCF or BCF header lists.
 fn variant_file_sample_count(path: &Path) -> Result<usize, Box<dyn Error + Send + Sync>> {
     Ok(VariantFile::open(path)?.sample_names().len())
@@ -824,6 +830,8 @@ pub fn ensure_plink_format(
     match format {
         InputFormat::Plink => Ok(input_path.to_path_buf()),
         InputFormat::Vcf | InputFormat::Bcf => {
+            refuse_cut_bgzf(&mut File::open(input_path)?, input_path)?;
+
             // Conversion writes one genome, so a cohort would be merged into a single
             // sample. Refuse before anything else, a cached conversion included.
             let sample_count = variant_file_sample_count(input_path)?;
@@ -1026,6 +1034,21 @@ mod tests {
     use super::*;
     use crate::reader::bgzf::{EOF_BLOCK, compress};
     use std::path::Path;
+
+    /// Without its last, empty block every record left in the file still reads well, so the
+    /// converter would write a genome that ends early.
+    #[test]
+    fn a_vcf_cut_between_two_blocks_is_not_converted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.vcf.gz");
+        let text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tperson\n\
+                    1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n";
+        let mut compressed = Vec::new();
+        noodles_bgzf::io::Writer::new(&mut compressed).write_all(text.as_bytes()).unwrap();
+        fs::write(&path, &compressed[..compressed.len() - EOF_BLOCK.len()]).unwrap();
+        let refused = ensure_plink_format(&path, &ConvertOptions::default()).unwrap_err().to_string();
+        assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
+    }
 
     /// Converting writes one genome, so a two-sample VCF or BCF must fail loudly
     /// with its sample count instead of being merged into one sample.
