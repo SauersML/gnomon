@@ -65,8 +65,7 @@ gnomon infer test_data.tsv --model model.json         # calibrated predictions
 
 Every command that writes files takes `--out PREFIX`, which leaves the input directory
 untouched and lets concurrent runs share inputs. [`cli/README.md`](cli/README.md) lists the
-commands, [`cli/OUTPUTS.md`](cli/OUTPUTS.md) describes every file and column, and
-[`cli/MIGRATION.md`](cli/MIGRATION.md) says what changed for existing scripts.
+commands, and [`cli/OUTPUTS.md`](cli/OUTPUTS.md) describes every file and column.
 
 ## Why gnomon?
 

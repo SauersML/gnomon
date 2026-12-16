@@ -16,9 +16,8 @@ gnomon <command> [options]
 | `model-keys MODEL` | The variants of a built-in PCA model | JSON on standard output |
 | `correctability DESIGN_JSON` | How far PCs can correct a study design | JSON on standard output |
 
-`gnomon <command> --help` lists every option. [`OUTPUTS.md`](OUTPUTS.md) describes
-every file and column, and [`MIGRATION.md`](MIGRATION.md) what changed for scripts
-written before December 2026. More on each step:
+`gnomon <command> --help` lists every option, and [`OUTPUTS.md`](OUTPUTS.md) describes
+every file and column. More on each step:
 [score](../score/README.md), [fit and project](../map/README.md),
 [sex](../terms/README.md), [train and infer](../calibrate/README.md).
 
@@ -38,8 +37,6 @@ written before December 2026. More on each step:
 - **Exit status** is 0 for success, 1 when the run failed, and 2 when the command line is
   wrong. A failed `all` still finishes the other phases, and names those that failed.
 - **`gnomon --version`** prints the version and the release the binary came from.
-
-A copy of the program named `gnomon-score` or `gnomon-terms` runs `score` or `sex` directly.
 
 ## Training options
 

@@ -28,10 +28,9 @@ use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
 use gnomon::score::genotype_convert::{InputFormat, detect_input_format, ensure_plink_format};
 use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
-use gnomon::terms::{infer_sex_to_tsv, infer_sex_to_tsv_at};
+use gnomon::terms::{Sex, infer_sex_to_tsv, infer_sex_to_tsv_at};
 use ndarray::ArrayView1;
 use std::error::Error;
-use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -109,7 +108,11 @@ struct GenotypeArgs {
 impl GenotypeArgs {
     /// Replaces a consumer text file by the fileset that `gnomon score` makes of it and keeps,
     /// and says whether it did. The results keep the names they have for any other input.
-    fn convert_consumer_file(&mut self, panel: Option<&Path>) -> Result<bool, Box<dyn Error>> {
+    fn convert_consumer_file(
+        &mut self,
+        panel: Option<&Path>,
+        inferred_sex: Option<Sex>,
+    ) -> Result<bool, Box<dyn Error>> {
         if !self.genotypes.is_file()
             || detect_input_format(&self.genotypes) != Some(InputFormat::Dtc)
         {
@@ -121,7 +124,7 @@ impl GenotypeArgs {
             self.reference.as_deref(),
             self.build,
             panel,
-            None,
+            inferred_sex,
             cache_root.as_deref(),
         )
         .map_err(|err| err as Box<dyn Error>)?;
@@ -149,9 +152,13 @@ struct ProjectArgs {
 
 impl ProjectArgs {
     /// [`GenotypeArgs::convert_consumer_file`], with the model still sought beside the file.
-    fn convert_consumer_file(&mut self, panel: Option<&Path>) -> CliResult {
+    fn convert_consumer_file(
+        &mut self,
+        panel: Option<&Path>,
+        inferred_sex: Option<Sex>,
+    ) -> CliResult {
         let model = self.input.genotypes.with_extension("hwe.json");
-        if self.input.convert_consumer_file(panel)? {
+        if self.input.convert_consumer_file(panel, inferred_sex)? {
             self.model
                 .get_or_insert_with(|| model.to_string_lossy().into_owned());
         }
@@ -408,7 +415,7 @@ fn exit(code: i32) -> ! {
 fn main() {
     // First, so no library warning is ever dropped.
     gnomon::logging::install_stderr_logger();
-    let cli = Cli::parse_from(expand_program_name(std::env::args_os().collect()));
+    let cli = Cli::parse();
     match run(cli.command) {
         Ok(()) => exit(0),
         Err(err) => {
@@ -416,23 +423,6 @@ fn main() {
             exit(1);
         }
     }
-}
-
-/// Releases publish this program under more names than `gnomon`. One called
-/// `gnomon-score` or `gnomon-terms` (with any platform suffix) is that one command,
-/// so its arguments start after the command's name.
-fn expand_program_name(mut args: Vec<OsString>) -> Vec<OsString> {
-    let name = args
-        .first()
-        .and_then(|program| Path::new(program).file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    for (prefix, command) in [("gnomon-score", "score"), ("gnomon-terms", "sex")] {
-        if name.starts_with(prefix) {
-            args.insert(1, command.into());
-        }
-    }
-    args
 }
 
 fn run(command: Command) -> CliResult {
@@ -463,7 +453,7 @@ fn run_score(args: ScoreArgs) -> CliResult {
 }
 
 fn run_project(mut args: ProjectArgs) -> CliResult {
-    args.convert_consumer_file(None)?;
+    args.convert_consumer_file(None, None)?;
     let scores = map_cli::run(map_cli::MapCommand::Project {
         genotype_path: args.input.genotypes,
         genome_build: args.input.build,
@@ -476,7 +466,7 @@ fn run_project(mut args: ProjectArgs) -> CliResult {
 }
 
 fn run_sex(mut args: GenotypeArgs) -> CliResult {
-    args.convert_consumer_file(None)?;
+    args.convert_consumer_file(None, None)?;
     let table = match args.out {
         Some(prefix) => infer_sex_to_tsv_at(
             &args.genotypes,
@@ -677,27 +667,6 @@ mod tests {
     #[test]
     fn the_command_line_is_well_formed() {
         Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn a_program_name_that_names_a_command_runs_that_command() {
-        let expand = |name: &str| {
-            expand_program_name(vec![name.into(), "input".into()])
-                .into_iter()
-                .skip(1)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(expand("/opt/gnomon-score"), ["score", "input"]);
-        assert_eq!(expand("gnomon-terms-linux-x64"), ["sex", "input"]);
-        for name in [
-            "gnomon",
-            "gnomon.exe",
-            "gnomon-map",
-            "gnomon-main-0123",
-            "renamed",
-        ] {
-            assert_eq!(expand(name), ["input"], "{name}");
-        }
     }
 
     #[test]

@@ -16,13 +16,11 @@ API="https://api.github.com/repos/${REPO}/releases"
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [--release TAG] [--dir DIR] [--binary NAME] [--no-modify-path]
+Usage: install.sh [--release TAG] [--dir DIR] [--no-modify-path]
 
   --release TAG       Install exactly this release, for example main-<40-digit commit>.
                       Default: the latest release that passed the full checks.
   --dir DIR           Install into DIR. Default: ~/.local/bin (~/bin on Windows).
-  --binary NAME       Install under another published name: gnomon (default), gnomon-score,
-                      gnomon-map, gnomon-terms or gnomon-calibrate.
   --no-modify-path    Never edit a shell startup file; print the line to add instead.
   -h, --help          Show this help.
 
@@ -77,7 +75,7 @@ select_asset() {
 
 # Release assets for this machine, best first.
 platform_assets() {
-    local name="$1" os arch flags flag
+    local os arch flags flag
     os="$(uname -s | tr '[:upper:]' '[:lower:]')"
     arch="$(uname -m | tr '[:upper:]' '[:lower:]')"
     case "$os" in
@@ -95,13 +93,13 @@ platform_assets() {
             for flag in avx avx2 fma bmi1 bmi2 movbe xsave lzcnt; do
                 case "$flags" in *" $flag "*) ;; *) flags="" ;; esac
             done
-            [ -z "$flags" ] || echo "${name}-linux-x64-v3.tar.gz"
-            echo "${name}-linux-x64.tar.gz" ;;
-        linux/aarch64|linux/arm64) echo "${name}-linux-arm64.tar.gz" ;;
-        darwin/x86_64) echo "${name}-macos-intel.tar.gz" ;;
-        darwin/arm64) echo "${name}-macos-arm64.tar.gz" ;;
-        windows/x86_64) echo "${name}-windows-x64.zip" ;;
-        windows/arm64|windows/aarch64) echo "${name}-windows-arm64.zip" ;;
+            [ -z "$flags" ] || echo gnomon-linux-x64-v3.tar.gz
+            echo gnomon-linux-x64.tar.gz ;;
+        linux/aarch64|linux/arm64) echo gnomon-linux-arm64.tar.gz ;;
+        darwin/x86_64) echo gnomon-macos-intel.tar.gz ;;
+        darwin/arm64) echo gnomon-macos-arm64.tar.gz ;;
+        windows/x86_64) echo gnomon-windows-x64.zip ;;
+        windows/arm64|windows/aarch64) echo gnomon-windows-arm64.zip ;;
         *) die "no binary is published for ${os}/${arch}. Build from source: https://github.com/${REPO}#build-from-source" ;;
     esac
 }
@@ -127,29 +125,24 @@ offer_path() {
 }
 
 main() {
-    local release="" dir="" name=gnomon modify_path=yes
+    local release="" dir="" modify_path=yes
     [ -z "${GNOMON_INSTALL_MAIN_SHA:-}" ] || release="main-${GNOMON_INSTALL_MAIN_SHA}"
     while [ $# -gt 0 ]; do
         case "$1" in
-            --release|--dir|--binary)
+            --release|--dir)
                 [ $# -ge 2 ] && [ -n "$2" ] || bad_usage "$1 needs a value."
-                case "$1" in --release) release="$2" ;; --dir) dir="$2" ;; --binary) name="gnomon-${2#gnomon-}" ;; esac
+                case "$1" in --release) release="$2" ;; --dir) dir="$2" ;; esac
                 shift 2 ;;
             --no-modify-path) modify_path=no; shift ;;
             -h|--help) usage; exit 0 ;;
             *) bad_usage "unknown argument '$1'." ;;
         esac
     done
-    case "$name" in
-        gnomon|gnomon-score|gnomon-map|gnomon-terms|gnomon-calibrate) ;;
-        gnomon-gnomon) name=gnomon ;;
-        *) bad_usage "no binary named '${name#gnomon-}' is published." ;;
-    esac
     case "$release" in *[!A-Za-z0-9._-]*) bad_usage "'$release' is not a release tag." ;; esac
 
     need curl; need awk; need tr; need mktemp
     local assets wanted=()
-    assets="$(platform_assets "$name")"
+    assets="$(platform_assets)"
     while IFS= read -r asset; do wanted+=("$asset"); done <<< "$assets"
     case "$assets" in *.zip) need unzip ;; *) need tar ;; esac
 
@@ -204,9 +197,9 @@ main() {
     fi
     mkdir -p "$dir" || die "could not create ${dir}; choose another with --dir."
     dir="$(cd "$dir" && pwd)"
-    local target="${dir}/${name}${exe}"
+    local target="${dir}/gnomon${exe}"
     # Staged beside the target, so the final step is one rename.
-    STAGED="${dir}/.${name}.install.$$"
+    STAGED="${dir}/.gnomon.install.$$"
     cp "${WORK}/${member}" "$STAGED" || die "could not write to ${dir}; choose another with --dir."
     chmod 755 "$STAGED"
     mv -f "$STAGED" "$target" || die "could not replace ${target}; is it running?"
@@ -215,9 +208,9 @@ main() {
 
     offer_path "$dir" "$modify_path"
     local found
-    found="$(command -v "$name" || true)"
+    found="$(command -v gnomon || true)"
     if [ -n "$found" ] && ! [ "$found" -ef "$target" ] && ! [ "${found}${exe}" -ef "$target" ]; then
-        say "Warning: '${name}' currently runs ${found}, not the new ${target}. Remove it, or put ${dir} first in PATH."
+        say "Warning: 'gnomon' currently runs ${found}, not the new ${target}. Remove it, or put ${dir} first in PATH."
     fi
 }
 

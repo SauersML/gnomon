@@ -142,7 +142,7 @@ def check_refusals(bash):
         untouched = got.binary == OLD_BINARY and got.files == [INSTALLED] and not got.leftovers
         check(label, got, got.code == 1 and untouched and "install.sh: " in got.stderr)
 
-    for args in (["--bogus"], ["--release"], ["--binary", "nope"], ["--release", "a/../b"]):
+    for args in (["--bogus"], ["--release"], ["--release", "a/../b"]):
         got = install(bash, newest, data, *args, installed=OLD_BINARY)
         check(f"usage {args}", got, got.code == 2 and got.binary == OLD_BINARY and not got.urls)
 

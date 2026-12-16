@@ -713,7 +713,7 @@ class Study:
         raw = self.work / "scoring" / pgs
         shutil.rmtree(raw, ignore_errors=True)
         raw.mkdir(parents=True)
-        command = [str(self.inputs["scorer"]), str(self.inputs[f"weights_{pgs}"]),
+        command = [str(self.inputs["scorer"]), "score", str(self.inputs[f"weights_{pgs}"]),
                    self.config["data"]["genotype_prefix"] + ".bed", "--out", str(raw / pgs)]
         with (directory / "score.log").open("wb") as log:
             started = time.monotonic()

@@ -885,7 +885,7 @@ fn report_calls(records: &[SexInferenceRecord]) {
     );
     if unknown == records.len() && !records.is_empty() {
         eprintln!(
-            "Warning: no sample's sex could be read. X and Y variants outside the pseudoautosomal regions are needed: about ten Y or a hundred X variants spread along the chromosome."
+            "Warning: no sample's sex could be read. That takes about a hundred X variants spread along the chromosome, or about ten Y variants, outside the pseudoautosomal regions. The Y is not used when no sample misses a call on it, because its missing calls may have been filled in."
         );
     }
 }
