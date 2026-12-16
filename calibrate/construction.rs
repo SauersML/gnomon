@@ -26,17 +26,16 @@ pub(crate) const EVENT_COLUMN: &str = "event_target";
 pub(crate) const COMPETING_EVENT_COLUMN: &str = "event_competing";
 
 /// A Duchon smooth over `columns` with an explicit center count and gam's
-/// default kernel, unless `power` names one.
-fn duchon_smooth(columns: &[String], centers: usize, power: Option<f64>) -> String {
-    let power = power.map_or_else(String::new, |power| format!(", power={power}"));
-    format!("s({}, bs=duchon, centers={centers}{power})", columns.join(", "))
+/// default kernel.
+fn duchon_smooth(columns: &[String], centers: usize) -> String {
+    format!("s({}, bs=duchon, centers={centers})", columns.join(", "))
 }
 
 /// The Gaussian model's smooth of the score. Its center count is explicit
 /// because the direct location-scale request takes term specifications, which
 /// carry one; it is the user's `--pgs-centers`.
 pub(crate) fn score_smooth(score_basis: &SmoothConfig) -> String {
-    duchon_smooth(&[SCORE_COLUMN.to_string()], score_basis.num_centers, None)
+    duchon_smooth(&[SCORE_COLUMN.to_string()], score_basis.num_centers)
 }
 
 pub(crate) fn pc_columns(num_pcs: usize) -> Vec<String> {
@@ -46,7 +45,7 @@ pub(crate) fn pc_columns(num_pcs: usize) -> Vec<String> {
 /// The joint Duchon smooth over `PC1..PCk` with `centers` centers; `None`
 /// without PCs.
 fn joint_pc_smooth(pcs: &PcSmoothConfig, centers: usize) -> Option<String> {
-    (pcs.num_pcs > 0).then(|| duchon_smooth(&pc_columns(pcs.num_pcs), centers, pcs.power))
+    (pcs.num_pcs > 0).then(|| duchon_smooth(&pc_columns(pcs.num_pcs), centers))
 }
 
 /// Each covariate's term: gam's default smooth of a continuous one, and the bare
@@ -169,12 +168,6 @@ mod tests {
         assert_eq!((sixteen.context_centers, sixteen.slope_centers), (24, 20));
         assert_eq!(context_formula(&PcSmoothConfig::for_pcs(0), &[]), "sex");
         assert_eq!(slope_formula(&PcSmoothConfig::for_pcs(0), &[]), "1");
-        let powered = PcSmoothConfig { power: Some(1.0), ..pcs };
-        powered.validate().expect("power 1 is admissible at 3 PCs");
-        assert_eq!(
-            slope_formula(&powered, &[]),
-            "1 + s(PC1, PC2, PC3, bs=duchon, centers=5, power=1)"
-        );
         assert_eq!(score_smooth(&SmoothConfig { num_centers: 10 }), "s(score, bs=duchon, centers=10)");
         assert!(!context_formula(&pcs, &[]).contains(SCORE_COLUMN));
         let kinds = [ColumnKindTag::Continuous, ColumnKindTag::Binary, ColumnKindTag::Categorical];
@@ -237,14 +230,5 @@ mod tests {
         let too_few = PcSmoothConfig { slope_centers: 17, ..pcs };
         let error = too_few.validate().expect_err("17 centers for 16 PCs");
         assert!(error.contains("slope has 17 centers for 16 PCs"), "{error}");
-        let too_rough = PcSmoothConfig { power: Some(1.0), ..pcs };
-        let error = too_rough.validate().expect_err("power 1 in 16 dimensions");
-        assert!(error.contains("power 1 leaves 2(p + s) = 6"), "{error}");
-        // gam's default at 16 PCs is s = 7.5: 2(p + s) = 19 clears the D2 margin 18.
-        assert!(PcSmoothConfig { power: Some(7.5), ..pcs }.validate().is_ok());
-        let at_the_margin = PcSmoothConfig { power: Some(7.0), ..pcs }.validate().expect_err("s = 7");
-        assert!(at_the_margin.contains("2(p + s) = 18 at or below"), "{at_the_margin}");
-        let not_cpd = PcSmoothConfig { power: Some(8.0), ..pcs }.validate().expect_err("s = 8");
-        assert!(not_cpd.contains("not below half its dimension 16"), "{not_cpd}");
     }
 }

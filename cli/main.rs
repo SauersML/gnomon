@@ -49,7 +49,8 @@ struct ScoreArgs {
     #[arg(long, value_name = "PREFIX")]
     out: Option<PathBuf>,
 
-    /// Reference genome FASTA for DTC and --panel inputs (auto-downloaded if not provided)
+    /// Reference genome FASTA, for DTC and --panel inputs (auto-downloaded if not provided) and for
+    /// the positions inside a gVCF's reference blocks (not scored without it)
     #[arg(long)]
     reference: Option<PathBuf>,
 
@@ -200,7 +201,8 @@ struct ProjectArgs {
     #[arg(long)]
     build: Option<String>,
 
-    /// Use a built-in pre-trained model (downloads from GitHub if needed)
+    /// Use a built-in pre-trained model (downloads from GitHub if needed), or the .json
+    /// model at a path. Defaults to the <GENOTYPE>.hwe.json beside the genotype data
     #[arg(long, value_name = "MODEL_NAME")]
     model: Option<String>,
 
@@ -249,12 +251,13 @@ struct AllArgs {
     #[arg(value_name = "SCORE_PATH")]
     score: PathBuf,
 
-    /// Path to genotype data (PLINK .bed/.bim/.fam prefix, VCF, BCF, or DTC text file),
-    /// given unchanged to score, project and terms.
+    /// Path to genotype data (PLINK .bed/.bim/.fam prefix, VCF, BCF, or DTC text file)
+    /// for score, project and terms.
     #[arg(value_name = "GENOTYPE_PATH")]
     input_path: PathBuf,
 
-    /// Built-in HWE-PCA model name used for projection (e.g. hwe_1kg_hgdp_gsa_v3).
+    /// HWE-PCA model used for projection: a built-in name (e.g. hwe_1kg_hgdp_gsa_v3) or
+    /// the path of a .json model.
     /// Defaults to the <GENOTYPE>.hwe.json beside the genotype data, as in gnomon project.
     #[arg(long, value_name = "MODEL_NAME")]
     model: Option<String>,
@@ -910,10 +913,10 @@ fn infer(args: InferArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let output_path = "predictions.tsv";
     match &model.config.model_family {
-        ModelFamily::Gam(link_function) => {
+        ModelFamily::Gam(_) => {
             let prediction = model.predict(&table)?;
             let mut out = std::fs::File::create(output_path)?;
-            write_predictions(&mut out, &table.sample_ids, &prediction, *link_function)?;
+            write_predictions(&mut out, &table.sample_ids, &prediction)?;
         }
         ModelFamily::Survival => {
             let prediction = model.predict_survival(&table)?;

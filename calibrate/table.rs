@@ -213,6 +213,15 @@ pub fn load_prediction_table(path: &str, model: &TrainedModel) -> Result<Predict
     for (name, values) in measurements(&data, &model.config.covariates) {
         warn_of_plink_missing(name, values);
     }
+    let beyond = beyond_training(&data, model.saved.training_feature_ranges.as_deref().unwrap_or_default());
+    if !beyond.is_empty() {
+        log::warn!(
+            "some of the {} rows lie outside the training range, where the model only continues its \
+             trend: {}",
+            data.values.nrows(),
+            beyond.join(", ")
+        );
+    }
     // Predictions are joined back to people by identifier, and a row number is none.
     let mut named = (0..present.len()).filter(|&index| present[index] == SAMPLE_ID_COLUMN);
     let (Some(index), None) = (named.next(), named.next()) else {
@@ -387,9 +396,8 @@ fn refuse_row(rows: usize, wrong: impl Fn(usize) -> bool, reason: &str) -> Resul
         .map_or(Ok(()), |row| Err(TableError::Refused(format!("row {}: {reason}", row + 1))))
 }
 
-/// `sex` enters every fit linearly, and gam clips a predictor to its training range. So a 1/2 coding
-/// would shift a fit, or be predicted as all one sex, and a 0 for unknown beside 1/2 would be a third
-/// dose.
+/// `sex` enters every fit linearly. So a 1/2 coding would be predicted as one dose more than a 0/1 fit
+/// gave it, and a 0 for unknown beside 1/2 would be a third dose.
 fn check_sex(data: &EncodedDataset) -> Result<(), TableError> {
     let sex = column(data, SEX_COLUMN);
     refuse_row(
@@ -416,6 +424,18 @@ fn measurements<'a>(
             column.kind == ColumnKindTag::Continuous && covariates.contains(&column.name)
         })
         .map(|found| (found.name.as_str(), column(data, &found.name)))
+}
+
+/// The columns with numbers outside their training range, and how many rows hold one.
+fn beyond_training(data: &EncodedDataset, ranges: &[(f64, f64)]) -> Vec<String> {
+    let columns = data.schema.columns.iter().zip(data.values.columns()).zip(ranges);
+    columns
+        .filter(|((column, _), _)| column.kind == ColumnKindTag::Continuous)
+        .filter_map(|((column, values), (low, high))| {
+            let rows = values.iter().filter(|&value| value < low || value > high).count();
+            (rows > 0).then(|| format!("'{}' in {rows} rows (trained on {low} to {high})", column.name))
+        })
+        .collect()
 }
 
 fn warn_of_plink_missing(name: &str, values: ArrayView1<f64>) {
@@ -552,6 +572,19 @@ pub(super) mod tests {
         let weighted = with(binary(), "weights", cells(24, |row| row));
         let table = train_on(&weighted, false, 0, &[]).expect("a weighted table");
         assert_eq!(column(&table.data, "weights")[5], 5.0);
+    }
+
+    #[test]
+    fn numbers_outside_their_training_range_are_counted_by_column() {
+        let table = train_on(&binary(), false, 1, &["site", "age"]).expect("a table");
+        let mut ranges = table.data.feature_ranges();
+        assert!(beyond_training(&table.data, &ranges).is_empty());
+        // A model of one sex, and one of ages 42 to 60. A label has no range.
+        (ranges[1], ranges[3], ranges[4]) = ((0.0, 0.0), (5.0, 5.0), (42.0, 60.0));
+        assert_eq!(
+            beyond_training(&table.data, &ranges),
+            ["'sex' in 12 rows (trained on 0 to 0)", "'age' in 5 rows (trained on 42 to 60)"]
+        );
     }
 
     #[test]

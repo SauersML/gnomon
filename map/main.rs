@@ -6,7 +6,7 @@ use super::fit::{
 use super::io::{
     DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
     ProjectionOutputPaths, SampleRecord, SelectionPlan, create_projection_matrix_sink,
-    create_projection_matrix_sink_at, fit_artifact_path, load_hwe_model,
+    create_projection_matrix_sink_at, fit_artifact_path, load_hwe_model, load_hwe_model_at,
     load_projection_model_from_path, save_fit_scores, save_fit_scores_at, save_fit_summary,
     save_fit_summary_at, save_hwe_model, save_hwe_model_at, save_projection_output_manifest,
     save_sample_manifest, save_sample_manifest_at,
@@ -151,6 +151,7 @@ impl From<BuiltinModelError> for MapDriverError {
 
 /// Execute the provided [`MapCommand`].
 pub fn run(command: MapCommand) -> Result<(), MapDriverError> {
+    crate::files::forget_remote_text();
     match command {
         MapCommand::Fit {
             genotype_path,
@@ -1822,11 +1823,10 @@ fn run_project_inner(
     );
 
     let model_start = Instant::now();
-    // Load model: either from --model flag (built-in) or from adjacent hwe.json
-    let model = if let Some(name) = model_name {
-        load_builtin_model(name)?
-    } else {
-        load_hwe_model(&dataset)?
+    let model = match model_name {
+        Some(path) if path.ends_with(".json") => load_hwe_model_at(Path::new(path), &dataset)?,
+        Some(name) => load_builtin_model(name)?,
+        None => load_hwe_model(&dataset)?,
     };
     println!(
         "Model load time: {:.3}s",
@@ -1884,7 +1884,7 @@ fn run_project_inner(
             // Warn (never fail) on a very low overlap: it can renormalize into an
             // unstable, non-ancestry-like projection. Likely causes are a genome
             // build / allele-strand mismatch or a stale PLINK/projection cache.
-            const LOW_OVERLAP_WARN_FRACTION: f64 = 0.10;
+            const LOW_OVERLAP_WARN_FRACTION: f64 = 0.50;
             let overlap_fraction = matched as f64 / model.n_variants().max(1) as f64;
             if overlap_fraction < LOW_OVERLAP_WARN_FRACTION {
                 eprintln!(
@@ -1924,10 +1924,8 @@ fn run_project_inner(
                     "Using stored variant subset with {} matched variants for projection",
                     matched
                 );
-                let ordered_plan = SelectionPlan::Ordered(OrderedSelectionPlan::new(
-                    selection.indices,
-                    selection.match_kinds,
-                ));
+                let ordered_plan =
+                    SelectionPlan::Ordered(OrderedSelectionPlan::of_model_variants(selection));
                 let inner = dataset.block_source_with_plan(ordered_plan)?;
                 if let Some(present_mask) = present_mask {
                     Box::new(
