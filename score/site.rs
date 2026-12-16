@@ -156,6 +156,17 @@ fn row_side(
     }
 }
 
+/// How a score row meets a site of one row that holds both of its alleles, `first` and `second`. This is
+/// [`Site::match_row`] there: a lone variant's rows give the doses of both under every reading.
+pub(crate) fn match_lone_row(effect_allele: &str, other_allele: &str, (first, second): (&str, &str)) -> RowMatch {
+    let (reference, alternate) = trimmed(first, second);
+    match row_side(effect_allele, other_allele, reference, alternate) {
+        Some(false) => RowMatch::Scores(SiteAllele::Alternate(0)),
+        Some(true) => RowMatch::Scores(SiteAllele::Reference(0)),
+        None => RowMatch::NoVariant,
+    }
+}
+
 /// What separates the candidates for an other allele that harmonized PGS Catalog files infer: "G/T",
 /// or in some files "GTT,AT".
 const BETWEEN_CANDIDATES: [char; 2] = ['/', ','];
