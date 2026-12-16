@@ -501,7 +501,7 @@ strand. Some records need the rest of the file to be read correctly:
 * A haploid call, as of a man's X in a VCF, counts as the homozygous call a `.bed` has
   for it, in a fit too.
 * Someone with a third allele counts as having it in place of the reference, whether
-  the file gives the site's alleles in one record or in one each.
+  the file gives the site's alleles in one record or in one each, in a fit too.
 * A model fitted on a file that lists a variant twice holds it twice, and its rows
   take the records of that variant in turn.
 

@@ -521,43 +521,23 @@ pub(super) fn digits_per_copy(unit: Unit) -> f64 {
     }
 }
 
-/// Writes everyone's copies of the second allele of `row`, or of its first when `swapped`: what the
-/// second alleles of all rows of its record leave of two. `unit` digits of a dosage are one copy.
+/// Writes everyone's copies of the second allele of `row`, or what they leave of two when `swapped`: a
+/// third allele then counts as the first, as it does where each ALT has a record of its own. `unit`
+/// digits of a dosage are one copy.
 pub(super) fn write_copies(batch: &SiteBatch<'_>, row: usize, swapped: bool, unit: f64, copies: &mut [f64]) {
     let people = copies.len();
-    let record = batch.record[row];
-    let of_record = if swapped {
-        batch.record.partition_point(|&other| other < record)..batch.record.partition_point(|&other| other <= record)
-    } else {
-        row..row + 1
-    };
     match &batch.calls {
         Calls::Hard { bytes, stride } => {
-            let decode = |row: usize, copies: &mut [f64]| {
-                decode_plink_variant(&bytes[row * stride..][..*stride], copies, people, decode_table());
-            };
-            if !swapped {
-                return decode(row, copies);
-            }
-            copies.fill(2.0);
-            let mut second = vec![0.0; people];
-            for row in of_record {
-                decode(row, &mut second);
-                copies.iter_mut().zip(&second).for_each(|(left, second)| *left -= second);
-            }
+            decode_plink_variant(&bytes[row * stride..][..*stride], copies, people, decode_table());
         }
         Calls::Dosed { digits } => {
-            for (person, copies) in copies.iter_mut().enumerate() {
-                let mut of_person = of_record.clone().map(|row| digits[row * people + person]);
-                let second: Option<i64> = of_person.try_fold(0, |sum, digits| (digits != i32::MIN).then(|| sum + i64::from(digits)));
-                *copies = match second {
-                    None => f64::NAN,
-                    // Rounding may put what the second alleles add up to a digit above two copies.
-                    Some(second) if swapped => (2.0 * unit - second as f64).max(0.0) / unit,
-                    Some(second) => second as f64 / unit,
-                };
+            for (copies, &digits) in copies.iter_mut().zip(&digits[row * people..]) {
+                *copies = if digits == i32::MIN { f64::NAN } else { f64::from(digits) / unit };
             }
         }
+    }
+    if swapped {
+        copies.iter_mut().for_each(|copies| *copies = 2.0 - *copies);
     }
 }
 
@@ -688,7 +668,7 @@ mod tests {
             (SelectionPlan::All, vec![(key(100, "A", "G"), 1.0), (key(100, "A", "T"), 1.0), (key(200, "A", "C"), 1.0), (key(300, "A", "G"), 2.0)]),
             (SelectionPlan::ByIndices(vec![1, 2]), vec![(key(100, "A", "T"), 1.0), (key(200, "A", "C"), 1.0)]),
             (SelectionPlan::Ordered(ordered), vec![(key(100, "A", "G"), 1.0), (key(200, "C", "A"), 1.0)]),
-            (by_keys([key(100, "T", "A"), VariantKey::new("1", 300)]), vec![(key(100, "T", "A"), 0.0), (key(300, "A", "G"), 2.0)]),
+            (by_keys([key(100, "T", "A"), VariantKey::new("1", 300)]), vec![(key(100, "T", "A"), 1.0), (key(300, "A", "G"), 2.0)]),
         ] {
             let expected: Vec<_> = expected.into_iter().map(|(key, copies)| (key, vec![copies])).collect();
             for dataset in [&annotated, &bare] {
@@ -704,22 +684,24 @@ mod tests {
         }
     }
 
-    /// A variant matched with its alleles the other way round counts the REF, which a record of
-    /// several ALTs does not hold in place of just one of them.
+    /// A variant matched with its alleles the other way round counts all but its own ALT, whether a
+    /// record holds several, as at 100, or each has its own, as at 500.
     #[test]
-    fn a_swapped_variant_counts_the_reference() {
+    fn a_swapped_variant_counts_all_but_its_alt() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = write(dir.path(), "reference.vcf", &vcf(2, "\
-1\t100\t.\tA\tG,T\t.\t.\t.\tGT\t1/2\t1
+1\t100\t.\tA\tG,T\t.\t.\t.\tGT\t1/2\t2/2
 1\t200\t.\tA\tG,T\t.\t.\t.\tGT:DS\t1/2:0.8,1.1\t1:0.2,0.6
 1\t300\t.\tA\tG,T\t.\t.\t.\tGP\t0,0,0,0,1,0\t0.25,0.25,0.5
 1\t400\t.\tA\tG\t.\t.\t.\tGT\t0/0\t./.
+1\t500\t.\tA\tG\t.\t.\t.\tGT\t1/0\t0/0
+1\t500\t.\tA\tT\t.\t.\t.\tGT\t0/1\t1/1
 "));
         // The GP of three values are of one allele, which counts twice.
-        let expected: [&[f64]; 4] = [&[0.0, 0.0], &[0.1, 0.4], &[0.0, 0.5], &[2.0, f64::NAN]];
-        let keys = [100, 200, 300, 400].map(|position| key(position, "G", "A"));
+        let expected: [&[f64]; 5] = [&[1.0, 2.0], &[1.2, 1.6], &[1.0, 1.5], &[2.0, f64::NAN], &[1.0, 2.0]];
+        let keys = [100, 200, 300, 400, 500].map(|position| key(position, "G", "A"));
         for path in [as_bcf(&path), path] {
-            let ordered = OrderedSelectionPlan::new(vec![0, 2, 4, 6], vec![MatchKind::Swap; 4]);
+            let ordered = OrderedSelectionPlan::new(vec![0, 2, 4, 6, 7], vec![MatchKind::Swap; 5]);
             for plan in [SelectionPlan::Ordered(ordered), by_keys(keys.clone())] {
                 let given = read(&path, plan);
                 assert!(given.iter().map(|(key, _)| key).eq(&keys));
