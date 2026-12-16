@@ -81,6 +81,49 @@ fn parse_shortest(text: &str) -> (i64, i32) {
     (digits, exponent)
 }
 
+/// The weights of one score that share an exponent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ExponentGroup {
+    pub(crate) exponent: i16,
+    pub(crate) weights: u64,
+    /// The sum of their digits' magnitudes, and the largest of those.
+    pub(crate) sum: u128,
+    pub(crate) largest: u64,
+}
+
+/// What the choice of a score's lanes needs of its weights, gathered while they are parsed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WeightSpan {
+    /// One group for each exponent, in no order. Scores have few.
+    pub(crate) groups: Vec<ExponentGroup>,
+}
+
+impl WeightSpan {
+    /// Counts the weight `digits * 10^exponent`.
+    pub(crate) fn add(&mut self, digits: i64, exponent: i16) {
+        let largest = digits.unsigned_abs();
+        self.take(ExponentGroup { exponent, weights: 1, sum: u128::from(largest), largest });
+    }
+
+    /// Counts the weights of `other`, another part of the same score.
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for &group in &other.groups {
+            self.take(group);
+        }
+    }
+
+    fn take(&mut self, group: ExponentGroup) {
+        match self.groups.iter_mut().find(|held| held.exponent == group.exponent) {
+            Some(held) => {
+                held.weights += group.weights;
+                held.sum += group.sum;
+                held.largest = held.largest.max(group.largest);
+            }
+            None => self.groups.push(group),
+        }
+    }
+}
+
 /// Two carry-free i64 limbs for one score: `v = hi * 2^bits + lo`, with `lo` in `[0, 2^bits)`.
 /// A cell receives at most one term per entry, so for `terms` entries whose integers need
 /// `term_bits` bits (sign included) neither limb's running sum can overflow.
@@ -291,6 +334,22 @@ mod tests {
             self.0 ^= self.0 << 17;
             self.0
         }
+    }
+
+    #[test]
+    fn a_weight_span_in_parts_is_the_span_of_the_whole() {
+        let weights = [(5, -1), (-125, -3), (7, -1), (i64::MIN, -3), (0, 0)];
+        let span = |weights: &[(i64, i16)]| {
+            let mut span = WeightSpan::default();
+            weights.iter().for_each(|&(digits, exponent)| span.add(digits, exponent));
+            span
+        };
+        let mut parts = span(&weights[..2]);
+        parts.merge(&span(&weights[2..]));
+        assert_eq!(parts, span(&weights));
+        let thousandths = ExponentGroup { exponent: -3, weights: 2, sum: (1 << 63) + 125, largest: 1 << 63 };
+        assert_eq!(parts.groups[1], thousandths);
+        assert_eq!(parts.groups.len(), 3);
     }
 
     /// Sign of `x * 2^shift * q - v` for a nonnegative dyadic `x = m * 2^e`, exactly,
