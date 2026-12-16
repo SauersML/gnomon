@@ -4,6 +4,7 @@ import gzip
 import io
 import subprocess
 from pathlib import Path
+from urllib.error import HTTPError
 
 import pytest
 
@@ -144,6 +145,7 @@ def test_failed_download_does_not_publish_partial_cache(tmp_path: Path, monkeypa
             return super().read(3)
 
     monkeypatch.setattr(convert_score, "urlopen", lambda *args, **kwargs: BrokenResponse(b"payload"))
+    monkeypatch.setattr(convert_score.time, "sleep", lambda seconds: None)
     destination = tmp_path / "genome.txt"
     with pytest.raises(RuntimeError, match="connection lost"):
         convert_score.stream_download("https://example.test/genome", destination)
@@ -155,9 +157,38 @@ def test_truncated_response_does_not_publish_cache(tmp_path: Path, monkeypatch: 
         headers = {"Content-Length": "100"}
 
     monkeypatch.setattr(convert_score, "urlopen", lambda *args, **kwargs: TruncatedResponse(b"short"))
+    monkeypatch.setattr(convert_score.time, "sleep", lambda seconds: None)
     with pytest.raises(RuntimeError, match="Incomplete download"):
         convert_score.stream_download("https://example.test/genome", tmp_path / "genome.txt")
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("code, attempts", [(503, 2), (404, 1)])
+def test_download_retries_a_server_error_but_not_a_missing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, attempts: int
+) -> None:
+    class Response(io.BytesIO):
+        headers = {"Content-Length": "7"}
+
+    calls = []
+
+    def fake_urlopen(url, timeout):
+        calls.append(url)
+        if len(calls) == 1:
+            raise HTTPError(url, code, "refused", {}, None)
+        return Response(b"payload")
+
+    monkeypatch.setattr(convert_score, "urlopen", fake_urlopen)
+    monkeypatch.setattr(convert_score.time, "sleep", lambda seconds: None)
+    destination = tmp_path / "score.txt"
+    if code == 404:
+        with pytest.raises(RuntimeError, match="404"):
+            convert_score.stream_download("https://example.test/score", destination)
+        assert not destination.exists()
+    else:
+        convert_score.stream_download("https://example.test/score", destination)
+        assert destination.read_bytes() == b"payload"
+    assert len(calls) == attempts
 
 
 def test_corrupt_gzip_does_not_poison_decompressed_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

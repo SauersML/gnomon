@@ -717,7 +717,7 @@ def read_ancestry(ancestry_path, prune_path):
 
 
 def read_pcs(projection_path, num_pcs=None):
-    """pgsEngine's projection_pcs.parquet: IID plus contiguous PC1..PCk."""
+    """Read projection_pcs.parquet: IID plus contiguous PC1..PCk."""
     table = pq.read_table(projection_path)
     available = 0
     while f"PC{available + 1}" in table.column_names:

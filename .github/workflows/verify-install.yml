@@ -2,6 +2,8 @@ name: Verify Install Script
 
 on:
   workflow_dispatch:
+  pull_request:
+    paths: ['install.sh', 'cli/tests/install.py', '.github/workflows/verify-install.yml']
   workflow_run:
     workflows: ["Build and Release All"]
     types:
@@ -10,7 +12,7 @@ on:
 jobs:
   verify:
     name: Verify on ${{ matrix.os }}
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -22,15 +24,21 @@ jobs:
           - ubuntu-latest        # Linux x64
           - ubuntu-24.04-arm     # Linux ARM64 (Native)
           - macos-15-intel       # macOS Intel
-          - macos-14             # macOS ARM (M1)
+          - macos-15             # macOS ARM (M1)
           - windows-latest       # Windows x64
           - windows-11-arm       # Windows ARM64 (Native)
 
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test the installer against bad downloads
+        if: runner.os != 'Windows'
+        run: python3 cli/tests/install.py install.sh
+
       - name: Run Install Script
         env:
+          # After a release build, the release it made; otherwise the latest one.
+          GNOMON_INSTALL_MAIN_SHA: ${{ github.event.workflow_run.head_sha }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./install.sh
 

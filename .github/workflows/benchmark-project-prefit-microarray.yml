@@ -2,10 +2,9 @@ name: Benchmark Project Prefit Microarray
 
 on:
   workflow_dispatch:
-  # A run takes about 1.5 h and main gets a push every few minutes, so on push
-  # nearly every run was cancelled by the next one. Scheduled runs use main.
+  # A run takes about 1.5 h, so main is measured weekly and not on every push.
   schedule:
-    - cron: '17 7 * * *'
+    - cron: '17 7 * * 1'
   pull_request:
     paths:
       - "Cargo.toml"

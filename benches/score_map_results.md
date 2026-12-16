@@ -565,7 +565,7 @@ Coverage includes padded bytes, partial variant groups, allele swaps,
 both missingness representations, and SIMD boundaries. The production score
 and map executables were rebuilt from the warm cache.
 
-`packed_projection_probe.py` also compares kernels on one pinned core.
+A kernel-only probe, since removed, ran on one pinned core.
 At 50,000 people and 257 variants, four-PC accumulation improved from
 42.26 to 27.01 ms and 64-PC accumulation from 176.38 to 90.74 ms against
 the preceding optimized pair kernel. These exclude CLI and solve overhead.

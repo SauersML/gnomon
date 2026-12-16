@@ -482,6 +482,8 @@ When projections encounter missing loci, gnomon keeps track of how much loading 
 * Projections reuse the block streaming interface, so missing loci are handled
   via the renormalization described above and the resulting scores share the
   training scale.
+* A sample's scores depend on its own calls, the model, and which model variants
+  the dataset has. They are the same bits whoever else is in the dataset.
 * The CLI writes `projection_scores.bin` with a JSON sidecar describing matrix
   shape and layout. The score binary embeds the projected sample IDs so the row
   labels travel with the matrix. Callers that enable alignment diagnostics

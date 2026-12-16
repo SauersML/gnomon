@@ -13,7 +13,7 @@ import re
 import subprocess
 import tempfile
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 from scipy.stats import norm
@@ -89,10 +89,10 @@ def case(binary, work, limit, n, effect, draw):
     leave = np.minimum(np.minimum(*ages), entry + rng.uniform(3, 20, n))
     events = [(age == leave).astype(int) for age in ages]
     write(f"{folder}/train.tsv", age_entry=entry, age_exit=leave, event_target=events[0], event_competing=events[1],
-          pgs=score, sex=sex, PC1=pcs[:, 0], PC2=pcs[:, 1])
+          score=score, sex=sex, PC1=pcs[:, 0], PC2=pcs[:, 1])
     pcs, sex, u, score = people(NEW_PEOPLE, rng)
     entry = rng.uniform(40, 65, NEW_PEOPLE)
-    write(f"{folder}/new.tsv", sample_id=range(NEW_PEOPLE), age_entry=entry, age_exit=entry + YEARS, pgs=score, sex=sex,
+    write(f"{folder}/new.tsv", sample_id=range(NEW_PEOPLE), age_entry=entry, age_exit=entry + YEARS, score=score, sex=sex,
           PC1=pcs[:, 0], PC2=pcs[:, 1])
 
     text, trained, seconds = run(binary, folder, limit, "train", "train.tsv", "--num-pcs", "2")
@@ -131,7 +131,8 @@ def main():
     cases = [(n, effect, draw) for n in SIZES for effect in SLOPES for draw in range(1, args.draws + 1)]
     results = []
     with ThreadPoolExecutor(args.jobs) as pool:
-        for result, line in pool.map(lambda c: case(args.binary, os.path.abspath(work), args.limit, *c), cases):
+        for done in as_completed([pool.submit(case, args.binary, os.path.abspath(work), args.limit, *c) for c in cases]):
+            result, line = done.result()
             results.append(result)
             print(line, flush=True)
     for n in SIZES:

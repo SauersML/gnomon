@@ -44,7 +44,7 @@ use std::time::{Instant, UNIX_EPOCH};
 /// command line via `--inferred-sex`, `gnomon score` skips its own full-VCF
 /// sex-inference scan during the VCF→PLINK conversion (a ~4min pass on a
 /// whole-genome imputed VCF) and writes the supplied value into the FAM file
-/// directly. Intended for callers (e.g. pgsEngine's `gather` stage) that
+/// directly. Intended for callers that
 /// already ran sex inference on a smaller upstream VCF and would otherwise
 /// pay the cost twice.
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -75,7 +75,7 @@ struct Args {
     #[clap(value_name = "GENOTYPE_PATH")]
     input_path: PathBuf,
 
-    /// Reference genome FASTA (optional; auto-downloaded if not provided for DTC files)
+    /// Reference genome FASTA for DTC and --panel inputs (auto-downloaded if not provided)
     #[clap(long)]
     reference: Option<PathBuf>,
 
@@ -83,7 +83,7 @@ struct Args {
     #[clap(long)]
     build: Option<String>,
 
-    /// Reference panel VCF for strand harmonization
+    /// Reference panel VCF whose alleles the converted SNV calls are placed on
     #[clap(long)]
     panel: Option<PathBuf>,
 

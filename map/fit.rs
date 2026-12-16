@@ -1149,6 +1149,12 @@ pub trait VariantBlockSource {
         None
     }
 
+    /// Whether the dataset lacks this variant of the model it is read for, so
+    /// that every sample is missing it. Blocks still deliver it, as missing calls.
+    fn is_model_gap(&self, _variant: usize) -> bool {
+        false
+    }
+
     /// Provides a packed 2-bit hard-call view of the data when available.
     /// The default implementation returns None.
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
@@ -1288,17 +1294,6 @@ impl<'a> HardCallPacked<'a> {
         self.selection
             .as_deref()
             .map_or(self.physical_n_variants, <[usize]>::len)
-    }
-
-    /// Whether `logical_variant` is a model variant the dataset lacks, served by
-    /// `with_model_gaps` as an all-missing row.
-    pub(crate) fn is_model_gap(&self, logical_variant: usize) -> bool {
-        self.missing_variant.is_some()
-            && self
-                .selection
-                .as_deref()
-                .and_then(|selection| selection.get(logical_variant))
-                == Some(&Self::MISSING_VARIANT)
     }
 
     pub(crate) fn match_kind(&self, logical_variant: usize) -> MatchKind {

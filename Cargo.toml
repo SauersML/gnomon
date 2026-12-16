@@ -52,7 +52,7 @@ name = "gnomon-calibrate"
 path = "cli/main.rs"
 
 [dependencies]
-gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "bd87a37169a6ec1fede876cb0404cadd0c3c5782" }
+gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "f4d2950fc307f8d7911c24fe872b7c11ee3f5f16" }
 ahash = "0.8.12"
 clap = { version = "4.5.48", features = ["derive"] }
 memmap2 = "0.9.8"
@@ -70,11 +70,12 @@ indicatif = "0.18"
 google-cloud-storage = "1.1.0"
 google-cloud-auth = "1.0.1"
 flate2 = "1.1.5"
+csv = "1.4.0"
+parquet = { version = "59.3.0", default-features = false }
 ndarray = { version = "0.17.1", features = ["serde", "rayon"] }
 serde = { version = "1.0.228", features = ["derive"] }
 thiserror = "2.0.17"
 toml = "0.9.7"
-polars = { version = "0.51.0", features = ["csv", "ndarray", "parquet"] }
 wolfe_bfgs = "0.2.2"
 log = "0.4.28"
 faer = "0.23.2"
@@ -105,9 +106,7 @@ blake3 = "1.8.4"
 fs4 = "0.13.1"
 
 infer_sex = "0.1.0"
-convert_genome = { version = "0.3.4", git = "https://github.com/SauersML/convert_genome", rev = "b3c504336cb2377f053f387dcf166d544799def7" }
-
-planus = "=1.1.1" # cf. https://github.com/pola-rs/polars/issues/24208
+convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "f7d0c0323e6e3ad71fe68523930b64a0d8329ae7" }
 
 [profile.release]
 opt-level = 3
@@ -135,12 +134,11 @@ unused_imports = "deny"
 
 [dev-dependencies]
 # Only to build a dominated-plateau refusal in calibrate's error-mapping test; same rev as gam.
-gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "bd87a37169a6ec1fede876cb0404cadd0c3c5782" }
+gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "f4d2950fc307f8d7911c24fe872b7c11ee3f5f16" }
 criterion = { version = "0.5", features = ["html_reports"] }
 rand = "0.10.0"
 rand_distr = "0.6.0"
 tempfile = "3.21"
-approx = "0.5"
 reqwest = { version = "0.12.8", default-features = false, features = ["blocking", "rustls-tls"] }
 zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 logtest = "2"
