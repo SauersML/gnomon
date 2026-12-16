@@ -212,6 +212,13 @@ pub trait CallSource {
         budget: usize,
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError>;
+
+    /// The positions the last [`for_each_batch`](Self::for_each_batch) wanted that have no row though
+    /// a gVCF's block covers them, since no genome gives the base there. `None` for a source of files
+    /// that have no blocks.
+    fn in_blocks(&self) -> Option<&Positions> {
+        None
+    }
 }
 
 #[cfg(test)]

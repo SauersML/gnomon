@@ -4848,7 +4848,7 @@ fn scan_record(line: &[u8], ascii: bool, rules_by_key: &ScoreRules) -> (bool, Op
 }
 
 /// The END that INFO, which `fields` starts with, gives its record.
-fn info_end(fields: &[u8]) -> Option<u32> {
+pub(crate) fn info_end(fields: &[u8]) -> Option<u32> {
     let info = fields.split(|&byte| byte == b'\t').next()?;
     let end = info.split(|&byte| byte == b';').find_map(|field| field.strip_prefix(b"END="))?;
     std::str::from_utf8(end).ok()?.parse().ok()
