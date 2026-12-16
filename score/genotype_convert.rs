@@ -794,8 +794,10 @@ fn unpack_consumer_file(archive: &Path, unpacked: &Path) -> Result<(), String> {
     let refused = |why: String| {
         format!("'{}' {why}. Unpack it and give gnomon the text file with the genotypes.", archive.display())
     };
-    let damaged = |err: ZipError| {
-        format!("'{}' could not be unpacked ({err}). Copy it again from its source.", archive.display())
+    let damaged = |err: ZipError| match err {
+        // A password, or a compression that is not known here.
+        ZipError::UnsupportedArchive(why) => refused(format!("cannot be read ({why})")),
+        _ => format!("'{}' could not be unpacked ({err}). Copy it again from its source.", archive.display()),
     };
     let mut files = File::open(archive).map_err(ZipError::from).and_then(ZipArchive::new).map_err(damaged)?;
     // macOS adds a folder of its own.
@@ -1352,6 +1354,15 @@ mod tests {
             let message = unpack(names, kept).expect_err(expected);
             assert!(message.contains(expected), "{message}");
         }
+
+        // Another copy of an archive with a password would not help.
+        unpack(&["genome.txt"], 1).expect("one file");
+        let mut bytes = fs::read(&archive).expect("read");
+        let entry = bytes.windows(4).position(|at| at == b"PK\x01\x02").expect("entry");
+        bytes[entry + 8] |= 1;
+        fs::write(&archive, bytes).expect("write");
+        let message = unpack_consumer_file(&archive, &unpacked).expect_err("password");
+        assert!(message.contains("Password") && message.contains("Unpack it"), "{message}");
     }
 
     fn fake_conversion(staging: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
