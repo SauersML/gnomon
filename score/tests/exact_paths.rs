@@ -10,14 +10,13 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 
 use gnomon::pipeline::{Dispatch, PipelineContext, run};
 use gnomon::prepare::prepare_for_computation;
 use gnomon::score::native_vcf::{NativeVcfScoreResult, score_vcf_streaming};
 
-use super::cli_outputs::{SCORE_BIN, assert_success};
+use super::cli_outputs::{assert_success, command};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -783,7 +782,7 @@ fn a_banded_score_of_one_band_prints_its_exact_scores() -> TestResult {
     let weights = [(3i128, 50i128), (5, -25)];
     let dose = |call: u8| [Some(0i128), None, Some(1), Some(2)][usize::from(call)];
     for (components, out) in [(true, "sums"), (false, "averages")] {
-        let mut command = Command::new(SCORE_BIN);
+        let mut command = command("score");
         command
             .current_dir(dir.path())
             .env("GNOMON_CACHE_DIR", dir.path().join("cache"))
@@ -871,7 +870,7 @@ fn a_repeated_variant_scores_the_dose_its_records_agree_on_from_vcf_and_plink() 
         "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t0.5\n1:200\tT\tC\t1\n",
     )?;
     let score_input = |input: &str| {
-        Command::new(SCORE_BIN)
+        command("score")
             .current_dir(dir.path())
             .env("GNOMON_CACHE_DIR", dir.path().join("cache"))
             .arg("--out")
@@ -963,7 +962,7 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
                     S2\t1:200\tT\tC\tsame_variant\tC/T\n";
     for input in ["cohort", "cohort.vcf"] {
         let report = dir.path().join(format!("{}.unmatched.tsv", input.replace('.', "_")));
-        let output = Command::new(SCORE_BIN)
+        let output = command("score")
             .current_dir(dir.path())
             .env("GNOMON_CACHE_DIR", dir.path().join("cache"))
             .arg("--out")

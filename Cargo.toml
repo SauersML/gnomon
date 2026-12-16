@@ -35,22 +35,6 @@ path = "cli/main.rs"
 name = "convert_genome"
 path = "cli/convert_genome.rs"
 
-[[bin]]
-name = "gnomon-score"
-path = "cli/main.rs"
-
-[[bin]]
-name = "gnomon-map"
-path = "cli/main.rs"
-
-[[bin]]
-name = "gnomon-terms"
-path = "cli/main.rs"
-
-[[bin]]
-name = "gnomon-calibrate"
-path = "cli/main.rs"
-
 [dependencies]
 gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "5a2cbcaebba1a1c8dd0bb7ce849db04cbc604c3b" }
 ahash = "0.8.12"
@@ -104,7 +88,6 @@ dirs = "6.0"
 blake3 = "1.8.4"
 fs4 = "0.13.1"
 
-infer_sex = "0.1.0"
 convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "d56a7700d36795404896e64173ef19cd84dc4962" }
 
 planus = "=1.1.1" # cf. https://github.com/pola-rs/polars/issues/24208

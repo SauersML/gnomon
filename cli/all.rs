@@ -1,123 +1,56 @@
-//! `gnomon all` unified driver.
+//! `gnomon all`: score, project and sex on one genotype input.
 //!
-//! Runs `score`, `project`, and `terms --sex` against one genotype input. Every
-//! phase calls its subcommand's own entry point on the original input, so each
-//! output is the file that subcommand writes, at the path it uses by default or
-//! under `--out PREFIX`. Nothing is converted first: an input a phase cannot read
-//! fails that phase, as it fails the subcommand, while the other phases still run
-//! and write their outputs.
-//!
-//! Included from `cli/main.rs` via `#[path = "all.rs"] mod all_cmd;` so that
-//! it shares the CLI's argument types and subcommand entry points.
-//!
-//! Only compiled when all four of `map`, `score`, `calibrate`, and `terms`
-//! are active (the same cfg as the full `gnomon` binary entry point).
+//! Every phase is its own command, run on the original input, so each output is the
+//! file that command writes, at the path it uses by default or under `--out PREFIX`.
+//! Nothing is converted first: an input a phase cannot read fails that phase, as it
+//! fails the command, while the other phases still run and write their outputs.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::thread::{self, ScopedJoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use gnomon::adapt_plink2::GenomeBuild;
-use gnomon::map::main::run_project_with_output;
 use gnomon::map::prefit;
-use gnomon::output::{prefixed_path, validate_out_prefix};
+use gnomon::output::prefixed_path;
+use gnomon::score_main::ScoreArgs;
 
-/// Fully-expanded arguments for the `gnomon all` subcommand. Kept as a plain
-/// struct (rather than a `clap::Args`) so the CLI layer owns parsing and the
-/// `all` driver owns orchestration.
-#[derive(Debug, Clone)]
-pub struct AllOptions {
-    /// `SCORE_PATH` positional: path to one score file, a directory of score
-    /// files, or a comma-separated `PGS...` identifier list.
-    pub score: PathBuf,
-    /// `GENOTYPE_PATH` positional, given unchanged to every phase.
-    pub input_path: PathBuf,
-    /// Built-in HWE-PCA model name used for projection (e.g.
-    /// `hwe_1kg_hgdp_gsa_v3`). Without one, projection reads the
-    /// `<GENOTYPE>.hwe.json` beside the genotype data, as `gnomon project` does.
-    pub model: Option<String>,
-    /// Optional PLINK `--keep` sample list forwarded to score.
-    pub keep: Option<PathBuf>,
-    /// Optional reference genome FASTA forwarded to score (DTC only).
-    pub reference: Option<PathBuf>,
-    /// Optional genome build override ("37" / "38" / "GRCh38" / ...), forwarded
-    /// to every phase.
-    pub build: Option<String>,
-    /// Optional strand-harmonization panel VCF forwarded to score.
-    pub panel: Option<PathBuf>,
-    /// Optional output manifest path for project's JSON summary.
-    pub output_manifest: Option<PathBuf>,
-    /// Optional output prefix shared by every phase: `<PREFIX>.sscore`,
-    /// `<PREFIX>.projection_scores.bin` and `<PREFIX>.sex.tsv`.
-    pub out: Option<PathBuf>,
-}
+use super::{AllArgs, CliResult, ProjectArgs, SexArgs};
 
-/// How one phase ended, and how long it ran.
+/// How one phase ended, and how many seconds it ran.
 struct PhaseOutcome {
     name: &'static str,
-    elapsed: Duration,
+    seconds: f64,
     result: Result<(), String>,
 }
 
 /// Runs a phase to completion and records how it ended. The error becomes text
 /// here because a phase on its own thread must hand back something `Send`.
-fn run_phase(
-    name: &'static str,
-    phase: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
-) -> PhaseOutcome {
+fn run_phase(name: &'static str, phase: impl FnOnce() -> CliResult) -> PhaseOutcome {
     let start = Instant::now();
     let result = phase().map_err(|err| err.to_string());
     PhaseOutcome {
         name,
-        elapsed: start.elapsed(),
+        seconds: start.elapsed().as_secs_f64(),
         result,
     }
 }
 
-/// Run the unified `gnomon all` pipeline.
-///
-/// `score`, `project` and `terms --sex` each run on the original input through
-/// the subcommand's own entry point, concurrently when [`phase_overlap`] allows
-/// it and in that order otherwise. Every phase runs to completion even when
-/// another fails; the status of each is printed at the end, and the run fails
+/// Runs the three phases, concurrently when [`phase_overlap`] allows it and in order
+/// otherwise. Each runs to completion even when another fails, and the run fails
 /// naming every phase that failed.
-pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
-    let overall = Instant::now();
-
-    println!("=== gnomon all: unified score + project + terms ===");
-    println!("Input genotype path: {}", opts.input_path.display());
-    println!("Score path: {}", opts.score.display());
-    match opts.model.as_deref() {
-        Some(model) => println!("Projection model: {model}"),
-        None => println!("Projection model: the .hwe.json beside the genotype data"),
-    }
-
-    // Bring up Rayon's global thread pool ONCE, up front, before any phase
-    // touches a parallel primitive, so that no phase's explicit `build_global()`
-    // races another phase's lazy initialization (the historical `gnomon all`
-    // SIGABRT). This idempotent helper makes every later init a no-op.
+pub(super) fn run(args: AllArgs) -> CliResult {
+    let start = Instant::now();
+    // One pool, brought up before any phase, so that no phase configures it while
+    // another is already using it.
     gnomon::parallel::init_global_thread_pool();
 
-    // A prefix that cannot name local files fails every phase the same way, so
-    // reject it before any of them starts.
-    if let Some(prefix) = opts.out.as_deref() {
-        validate_out_prefix(prefix)?;
-    }
-
-    // --- score: `gnomon score SCORE GENOTYPE [--out PREFIX]` ---
-    let score_phase = || {
+    let score = || {
         run_phase("score", || {
-            super::run_score(super::ScoreArgs {
-                score: opts.score.clone(),
-                keep: opts.keep.clone(),
-                input_path: opts.input_path.clone(),
-                out: opts.out.clone(),
-                reference: opts.reference.clone(),
-                build: opts.build.clone(),
-                panel: opts.panel.clone(),
-                // `gnomon all` carries no caller-provided sex; the terms phase
-                // infers it.
-                inferred_sex: None,
+            super::run_score(ScoreArgs {
+                score: args.score.clone(),
+                genotypes: args.genotypes.clone(),
+                out: args.out.clone(),
+                build: args.build,
+                inputs: args.inputs.clone(),
                 emit_components: false,
                 blocks: None,
                 blocks_max: None,
@@ -125,92 +58,72 @@ pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
             })
         })
     };
-
-    // --- project: `gnomon project GENOTYPE`, which has no --out of its own ---
-    let project_phase = || {
-        run_phase("project", || match opts.out.as_deref() {
-            None => super::run_map_project(super::ProjectArgs {
-                genotype_path: opts.input_path.clone(),
-                build: opts.build.clone(),
-                model: opts.model.clone(),
-                output_manifest: opts.output_manifest.clone(),
-            }),
-            // Under a prefix the scores take the name score and terms give their
-            // outputs.
-            Some(prefix) => {
-                let genome_build = opts.build.as_deref().map(GenomeBuild::parse).transpose()?;
-                run_project_with_output(
-                    &opts.input_path,
-                    genome_build,
-                    opts.model.as_deref(),
-                    opts.output_manifest.as_deref(),
-                    &prefixed_path(prefix, "projection_scores.bin"),
-                )
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)
-            }
+    let project = || {
+        run_phase("project", || {
+            super::run_project(ProjectArgs {
+                genotypes: args.genotypes.clone(),
+                out: args.out.clone(),
+                build: args.build,
+                model: args.model.clone(),
+                output_manifest: args.output_manifest.clone(),
+            })
         })
     };
-
-    // --- terms: `gnomon terms GENOTYPE --sex [--out PREFIX]` ---
-    let terms_phase = || {
-        run_phase("terms", || {
-            super::run_terms(super::TermsArgs {
-                genotype_path: opts.input_path.clone(),
-                build: opts.build.clone(),
-                sex: true,
-                out: opts.out.clone(),
+    let sex = || {
+        run_phase("sex", || {
+            super::run_sex(SexArgs {
+                genotypes: args.genotypes.clone(),
+                out: args.out.clone(),
+                build: args.build,
             })
         })
     };
 
-    let outcomes = match phase_overlap(&opts.input_path, opts.model.as_deref()) {
+    let outcomes = match phase_overlap(&args.genotypes, args.model.as_deref()) {
         Ok(threads) => {
-            println!("[all] running score, project and terms concurrently on {threads} threads");
+            eprintln!("[all] running score, project and sex concurrently on {threads} threads");
             thread::scope(|scope| {
-                let project = scope.spawn(&project_phase);
-                let terms = scope.spawn(&terms_phase);
-                let score = score_phase();
-                [score, join_phase(project), join_phase(terms)]
+                let project = scope.spawn(&project);
+                let sex = scope.spawn(&sex);
+                let score = score();
+                [score, join_phase(project), join_phase(sex)]
             })
         }
         Err(reason) => {
-            println!("[all] running score, project and terms in order: {reason}");
-            [score_phase(), project_phase(), terms_phase()]
+            eprintln!("[all] running score, project and sex in order: {reason}");
+            [score(), project(), sex()]
         }
     };
 
     let mut failures = Vec::new();
-    for outcome in &outcomes {
-        let seconds = outcome.elapsed.as_secs_f64();
-        match &outcome.result {
-            Ok(()) => println!("[all] {} phase: {seconds:.2}s", outcome.name),
+    for PhaseOutcome {
+        name,
+        seconds,
+        result,
+    } in &outcomes
+    {
+        match result {
+            Ok(()) => eprintln!("[all] {name}: done in {seconds:.2}s"),
             Err(error) => {
-                println!(
-                    "[all] {} phase: FAILED after {seconds:.2}s: {error}",
-                    outcome.name
-                );
-                failures.push(format!("{}: {error}", outcome.name));
+                eprintln!("[all] {name}: FAILED after {seconds:.2}s: {error}");
+                failures.push(format!("{name}: {error}"));
             }
         }
     }
-    println!(
-        "[all] total wall time: {:.2}s",
-        overall.elapsed().as_secs_f64()
-    );
+    eprintln!("[all] total: {:.2}s", start.elapsed().as_secs_f64());
 
     if failures.is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "{} of 3 gnomon all phases failed ({})",
-            failures.len(),
-            failures.join("; ")
-        )
-        .into())
+        return Ok(());
     }
+    Err(format!(
+        "{} of 3 phases failed ({})",
+        failures.len(),
+        failures.join("; ")
+    )
+    .into())
 }
 
-/// Whether score, project and terms may run at the same time: the number of
+/// Whether score, project and sex may run at the same time: the number of
 /// threads they would share, or why they run in order.
 ///
 /// None of the three fills the pool by itself on small inputs (score file

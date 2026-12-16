@@ -4726,7 +4726,6 @@ dependencies = [
  "grep 0.3.2",
  "hex",
  "indicatif 0.18.4",
- "infer_sex",
  "libdeflater",
  "log",
  "logtest",
@@ -4770,7 +4769,6 @@ name = "gnomon-python"
 version = "0.2.0"
 dependencies = [
  "gnomon-pgs",
- "infer_sex",
  "pyo3",
 ]
 

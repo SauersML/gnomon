@@ -1,7 +1,7 @@
 //! `gnomon all` against the three subcommands it runs, through the real binary.
 //!
 //! Each test stages its inputs and a projection model fitted on them, runs
-//! `gnomon score`, `gnomon project` and `gnomon terms --sex` over one copy and
+//! `gnomon score`, `gnomon project` and `gnomon sex` over one copy and
 //! `gnomon all` over another, and compares what the two wrote byte for byte.
 
 use std::collections::BTreeMap;
@@ -167,7 +167,7 @@ fn stage_vcf(dir: &Path, n_samples: usize) -> TestResult {
     let mut rows: Vec<(String, u64)> = (0..2_600u64)
         .map(|i| ((1 + i * 22 / 2_600).to_string(), 1_000 + i * 10))
         .collect();
-    let mut x_positions: Vec<u64> = (0..700u64).map(|i| 5_000 + i * 224_000).collect();
+    let mut x_positions: Vec<u64> = (0..700u64).map(|i| 5_000 + i * 223_000).collect();
     x_positions.extend([
         10_000,
         10_001,
@@ -224,12 +224,12 @@ fn stage_vcf(dir: &Path, n_samples: usize) -> TestResult {
     Ok(())
 }
 
-/// Runs `gnomon score`, `gnomon project` and `gnomon terms --sex` over
+/// Runs `gnomon score`, `gnomon project` and `gnomon sex` over
 /// `genotypes` in `dir`, one after another, as a user would.
 fn run_separately(dir: &Path, genotypes: &str) {
     assert_success(&gnomon(dir, &["score", "w.tsv", genotypes], None));
     assert_success(&gnomon(dir, &["project", genotypes], None));
-    assert_success(&gnomon(dir, &["terms", genotypes, "--sex"], None));
+    assert_success(&gnomon(dir, &["sex", genotypes], None));
 }
 
 #[test]
@@ -249,8 +249,8 @@ fn all_writes_what_the_three_subcommands_write_on_plink() -> TestResult {
         copy_dir(&inputs, &all)?;
         let output = gnomon(&all, &["all", "w.tsv", "cohort"], Some(threads));
         assert_success(&output);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains(shape), "expected {shape:?}:\n{stdout}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(shape), "expected {shape:?}:\n{stderr}");
         assert_same_files(&all, &separate);
     }
     Ok(())
@@ -329,7 +329,7 @@ fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
             .status
             .success()
     );
-    assert_success(&gnomon(&separate, &["terms", "cohort", "--sex"], None));
+    assert_success(&gnomon(&separate, &["sex", "cohort"], None));
 
     for threads in [1, 4] {
         let all = tmp.path().join(format!("all-t{threads}"));
@@ -339,21 +339,14 @@ fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
             !output.status.success(),
             "gnomon all exited 0 with a failed phase"
         );
-        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stdout.contains("[all] project phase: FAILED"), "{stdout}");
-        for phase in ["score", "terms"] {
-            assert!(
-                stdout.contains(&format!("[all] {phase} phase: ")),
-                "{stdout}"
-            );
-            assert!(
-                !stdout.contains(&format!("[all] {phase} phase: FAILED")),
-                "{stdout}"
-            );
+        assert!(stderr.contains("[all] project: FAILED"), "{stderr}");
+        for phase in ["score", "sex"] {
+            assert!(stderr.contains(&format!("[all] {phase}: done")), "{stderr}");
         }
         assert!(
-            stderr.contains("1 of 3 gnomon all phases failed (project: "),
+            stderr.contains("1 of 3 phases failed (project: "),
             "{stderr}"
         );
         assert_same_files(&all, &separate);

@@ -1,84 +1,48 @@
-# Gnomon CLI Overview
+# The gnomon command line
 
-The `gnomon` binary exposes several subcommands. Each subcommand wraps a
-specific workflow for computing or calibrating polygenic scores. Run `gnomon --help`
-to see global usage information.
+```
+gnomon <command> [options]
+```
 
-## Subcommands
+| Command | What it does | Writes |
+| --- | --- | --- |
+| `score SCORES GENOTYPES` | Polygenic scores | `PREFIX.sscore` |
+| `project GENOTYPES` | Coordinates on a fitted or built-in PCA model | `PREFIX.projection_scores.bin` |
+| `sex GENOTYPES` | Each sample's sex, from its X and Y genotypes | `PREFIX.sex.tsv` |
+| `all SCORES GENOTYPES` | `score`, `project` and `sex` on one input | all of the above |
+| `fit GENOTYPES --components N` | A PCA model | `PREFIX.hwe.json` and its tables |
+| `train TABLE --num-pcs N` | A calibration model | `PREFIX.model.json` |
+| `infer TABLE --model JSON` | Calibrated predictions | `PREFIX.predictions.tsv` |
+| `model-keys MODEL` | The variants of a built-in PCA model | JSON on standard output |
+| `correctability DESIGN_JSON` | How far PCs can correct a study design | JSON on standard output |
 
-### `score`
-Calculate raw polygenic scores from genotype data.
+`gnomon <command> --help` lists every option. [`OUTPUTS.md`](OUTPUTS.md) describes
+every file and column, and [`MIGRATION.md`](MIGRATION.md) what changed for scripts
+written before December 2026. More on each step:
+[score](../score/README.md), [fit and project](../map/README.md),
+[sex](../terms/README.md), [train and infer](../calibrate/README.md).
 
-Required arguments:
-- `score_path`: path to a single score file or to a directory of score files.
-- `input_path`: path to a PLINK `.bed` file or to a directory that contains `.bed`
-  files.
+## Rules every command follows
 
-Optional arguments:
-- `--keep <path>`: optional file that lists individual IDs to include in the
-  calculation.
-- `--out <PREFIX>`: write the scores to `PREFIX.sscore`. The score-file caches
-  (`gnomon_score_cache/`) go under PREFIX's directory instead of beside the inputs. Without it, `<GENOTYPE>_<SCORE>.sscore` lands
-  beside the genotype data. See [`score/README.md`](../score/README.md).
+- **`--out PREFIX`** names the outputs `PREFIX.<name>`, creates missing directories and
+  leaves the input's directory alone. Without it, outputs go beside the genotypes, or to
+  the working directory for remote genotypes and for `train` and `infer`.
+- **`--build 37|38`** names the genome build. PLINK 2 (`.pgen`) input needs it.
+- **Standard output** carries results only: the path of the command's main file (one line for
+  each phase of `all`), or the JSON of `model-keys` and `correctability`. Progress and errors go to
+  standard error. One exception: converting a GRCh37 consumer file to GRCh38 can print two `DEBUG:`
+  lines first, so read the path from the last line.
+- **Exit status** is 0 for success, 1 when the run failed, and 2 when the command line is
+  wrong. A failed `all` still finishes the other phases, and names those that failed.
+- **`gnomon --version`** prints the version and the release the binary came from.
 
-### `terms`
-Infer per-sample metadata terms (currently sex) from genotype data.
+A copy of the program named `gnomon-score` or `gnomon-terms` runs `score` or `sex` directly.
 
-Usage: `gnomon terms --sex [--build <37|38>] [--out <PREFIX>] <GENOTYPE_PATH>`
+## Training options
 
-Writes `<GENOTYPE>.sex.tsv` beside the genotype data, or `PREFIX.sex.tsv` with
-`--out`. See [`terms/README.md`](../terms/README.md).
-
-### `fit`
-Fit an HWE PCA model from genotype data.
-
-Usage: `gnomon fit <GENOTYPE_PATH> --components <N> [--out <PREFIX>] [--maf <MAF>] [--list <PATH>] [--ld [--sites_window <SITES> | --bp_window <BP>]]`
-
-With `--ld` alone, gnomon uses a 500 kbp window and a 100,000-marker safety
-budget. `--out` isolates all fit artifacts from the genotype directory.
-
-### `project`
-Project samples into an existing HWE PCA space.
-
-Usage: `gnomon project <GENOTYPE_PATH> [--model <MODEL_NAME>]`
-
-### `train`
-Train a generalized additive model used for calibration and save its complete inference bundle to `model.json`.
-
-Required arguments:
-- `training_data`: path to a TSV file with phenotype, score, and PC columns.
-- `--num-pcs <N>`: number of leading principal components to include (6 in the
-  examples, which fit much faster than 16; any count works).
-
-Optional arguments:
-- `--pgs-centers`: centers of the Gaussian model's score smooth (at least 4).
-- The PCs enter as one joint Duchon smooth in the context and one in the slope,
-  with center counts derived from `--num-pcs` (9 and 8 at 6 PCs, 24 and 20 at
-  16); there is no per-PC setting.
-- `--latent-law empirical|standard-normal`: the law of the score that a
-  marginal-slope model anchors on. `empirical` (the default) declares the
-  weighted empirical law of the training scores; `standard-normal` declares a
-  score that is already standard normal given the context. The score is never
-  transformed to reach either law.
-- `--survival-time-wiggle*` requires `--latent-law standard-normal`: gam anchors a
-  declared empirical law only on a rigid time baseline, so the combination is
-  refused before fitting.
-
-Removed: `--max-iterations`, `--convergence-tolerance`, `--reml-max-iterations` and
-`--reml-convergence-tolerance`. gam derives every stop of the inner and outer
-solvers from its own convergence certificates, and calibrate sets no iteration
-cap or tolerance; passing any of these flags is an error.
-
-### `infer`
-Apply a previously trained calibration model to new samples and saves predictions
-as `predictions.tsv`.
-For a binary model the table holds `probit_index` (the model's mean is
-`Φ(probit_index)`) and `prediction`; for a survival model it holds each row's
-`sample_id`, the cumulative hazards, `net_risk_entry`/`net_risk_exit` (net risk
-under independent censoring by the competing event, not cumulative incidence) and
-`conditional_risk`.
-
-Required arguments:
-- `test_data`: path to a TSV file with `sample_id`, score and PC columns; a table
-  without `sample_id` is refused, since predictions are joined back to samples by it.
-- `--model <path>`: path to the trained calibration model JSON bundle.
+`train` fits a survival model when the table has survival columns, and otherwise a model of
+`phenotype`; `--model-family gam|survival` decides it yourself. The PCs enter as one joint
+smooth whose size follows `--num-pcs`. `--latent-law` says which law of the score a
+marginal-slope model is anchored on: `empirical`, the law of the training scores, or
+`standard-normal`, a declaration that the score is standard normal given the PCs.
+`--survival-time-wiggle` needs `--latent-law standard-normal`.

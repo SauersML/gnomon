@@ -774,14 +774,25 @@ pub enum GenomeBuild {
 }
 
 impl GenomeBuild {
-    pub fn parse(value: &str) -> Result<Self, PipelineError> {
+    pub fn parse(value: &str) -> Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "37" | "grch37" | "hg19" => Ok(Self::Grch37),
             "38" | "grch38" | "hg38" => Ok(Self::Grch38),
-            _ => Err(PipelineError::Io(format!(
-                "Unsupported genome build '{value}'; expected 37 or 38"
-            ))),
+            _ => Err(format!("unsupported genome build '{value}'; expected 37 or 38")),
         }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grch37 => "GRCh37",
+            Self::Grch38 => "GRCh38",
+        }
+    }
+}
+
+impl std::fmt::Display for GenomeBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
     }
 }
 
