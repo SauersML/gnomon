@@ -5312,18 +5312,20 @@ mod tests {
              ##contig=<ID=2>\n\
              ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP\n\
              1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=199\tGT\t0/0\n\
              1\t150\t.\tC\tT,<NON_REF>\t.\t.\t.\tGT\t0/1\n\
              1\t200\t.\tG\tA,<NON_REF>\t.\t.\t.\tGT\t1/1\n\
              1\t201\t.\tT\t<*>\t.\t.\tEND=300\tGT\t0/0\n\
-             2\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\n",
+             2\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\n\
+             2\t200\t.\tT\t<NON_REF>\t.\t.\tEND=210\tGT:DP\t0/0:0\n",
         );
         let score = dir.path().join("score.gnomon.tsv");
         std::fs::write(
             &score,
             "variant_id\teffect_allele\tother_allele\tS\n1:100\tA\tG\t1\n1:120\tC\tT\t2\n1:150\tT\tC\t4\n\
-             1:199\tG\tA\t8\n1:200\tG\tA\t16\n1:300\tG\tA\t32\n1:301\tG\tA\t64\n2:100\tA\tC\t128\n2:120\tA\tC\t256\n",
+             1:199\tG\tA\t8\n1:200\tG\tA\t16\n1:300\tG\tA\t32\n1:301\tG\tA\t64\n2:100\tA\tC\t128\n2:120\tA\tC\t256\n2:205\tT\tA\t512\n",
         )
         .expect("write score");
         let bases = |known: &[(usize, u8)]| {
@@ -5340,19 +5342,24 @@ mod tests {
                       S\t1:199\tG\tA\tin_reference_block\t.\n\
                       S\t1:300\tG\tA\tin_reference_block\t.\n";
         for (path, format) in [(&vcf, "vcf"), (&bcf, "bcf")] {
-            for (reference, sum, count, hidden) in [(None, 262.0, 4, hidden), (Some(genome.as_path()), 346.0, 7, "")] {
+            // Nobody has reads at 2:205.
+            let unread = "S\t2:205\tT\tA\tin_reference_block\t.\n";
+            for (reference, sum, count, missing, hidden, unread) in
+                [(None, 262.0, 4, 0, hidden, unread), (Some(genome.as_path()), 346.0, 8, 1, "", "")]
+            {
                 let context = format!("{format}, genome {}", reference.is_some());
                 let report = dir.path().join(format!("{context}.tsv"));
                 let files = std::slice::from_ref(&score);
                 let result = score_vcf_streaming_reporting(path, files, None, None, reference, Some(&report)).expect("score");
                 assert_eq!(result.sums(), [sum], "{context}");
                 assert_eq!(result.score_variant_counts, [count], "{context}");
+                assert_eq!(result.missing_counts, [missing], "{context}");
                 assert_eq!(
                     std::fs::read_to_string(&report).expect("report"),
                     format!(
                         "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n{hidden}\
                          S\t1:301\tG\tA\tno_variant_at_position\t.\n\
-                         S\t2:120\tA\tC\tno_variant_at_position\t.\n"
+                         S\t2:120\tA\tC\tno_variant_at_position\t.\n{unread}"
                     ),
                     "{context}"
                 );
