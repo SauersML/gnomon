@@ -8,6 +8,7 @@
 // blueprint." It now uses a low-memory, high-throughput streaming merge-join
 // algorithm to handle genome-scale data.
 
+use crate::files::is_pgen_path;
 use crate::pipeline_error::PipelineError;
 use crate::score::cells::{ExactPlan, PlanError};
 use crate::score::io::{TextSource, open_plink_text_source, open_text_source};
@@ -1957,42 +1958,38 @@ fn build_fileset_paths(prefixes: &[PathBuf]) -> Result<Vec<FilesetPaths>, PrepEr
     prefixes
         .iter()
         .map(|prefix| {
-            // A prefix may name either a PLINK 1.9 triple (.bed/.bim/.fam) or a
-            // PLINK 2 one (.pgen/.pvar/.psam). Everything downstream consumes
-            // the PLINK 1.9 shape; the PLINK 2 files are adapted on read.
-            let bed = apply_extension(prefix, "bed")?;
-            if uses_pgen_fileset(prefix, &bed)? {
-                return Ok(FilesetPaths {
-                    bed: apply_extension(prefix, "pgen")?,
-                    bim: apply_extension(prefix, "pvar")?,
-                    fam: apply_extension(prefix, "psam")?,
-                });
-            }
-            let bim = apply_extension(prefix, "bim")?;
-            let fam = apply_extension(prefix, "fam")?;
-            Ok(FilesetPaths { bed, bim, fam })
+            // Everything downstream consumes the PLINK 1.9 shape; the PLINK 2 files are
+            // adapted on read.
+            let bed = genotype_table(prefix)?;
+            let (bim, fam) = if is_pgen_path(&bed) { ("pvar", "psam") } else { ("bim", "fam") };
+            Ok(FilesetPaths { bim: apply_extension(prefix, bim)?, fam: apply_extension(prefix, fam)?, bed })
         })
         .collect()
 }
 
-/// Whether `prefix` should be read as a PLINK 2 fileset.
+/// The genotype table, `.bed` or `.pgen`, of the fileset that `path` means.
 ///
-/// PLINK 1.9 always wins when present, so existing filesets behave exactly as
-/// before and PLINK 2 is selected only when there is no `.bed` to read.
+/// A named member decides, since PLINK 1.9 and PLINK 2 may each have a fileset of one
+/// prefix, with other genotypes. A bare prefix means the `.bed` when there is one.
 /// Remote prefixes are probed by opening the `.bim`, which is metadata-only for
 /// the object stores we support — one request per fileset, not a download.
-fn uses_pgen_fileset(prefix: &Path, bed: &Path) -> Result<bool, PrepError> {
-    if is_remote_path(prefix) {
-        let bim = apply_extension(prefix, "bim")?;
-        let Err(bim_error) = open_text_source(&bim) else {
-            return Ok(false);
-        };
-        if open_text_source(&apply_extension(prefix, "pvar")?).is_ok() {
-            return Ok(true);
+pub fn genotype_table(path: &Path) -> Result<PathBuf, PrepError> {
+    let bed = apply_extension(path, "bed")?;
+    let pgen = apply_extension(path, "pgen")?;
+    let is_pgen = match path.extension().and_then(|extension| extension.to_str()) {
+        Some("bed" | "bim" | "fam") => false,
+        Some("pgen" | "pvar" | "psam") => true,
+        _ if is_remote_path(path) => {
+            let bim = apply_extension(path, "bim")?;
+            match open_text_source(&bim) {
+                Ok(_) => false,
+                Err(_) if open_text_source(&apply_extension(path, "pvar")?).is_ok() => true,
+                Err(error) => return Err(map_pipeline_error(error, bim)),
+            }
         }
-        return Err(map_pipeline_error(bim_error, bim));
-    }
-    Ok(!bed.is_file() && apply_extension(prefix, "pgen").is_ok_and(|p| p.is_file()))
+        _ => !bed.is_file() && pgen.is_file(),
+    };
+    Ok(if is_pgen { pgen } else { bed })
 }
 
 fn is_remote_path(path: &Path) -> bool {
@@ -2104,6 +2101,15 @@ mod tests {
         assert!(!error.contains("psam"), "{error}");
     }
 
+    /// The member alone decides: these remote files are not there to be asked for.
+    #[test]
+    fn a_named_member_decides_the_table_of_a_remote_fileset() {
+        for (member, table) in [("bed", "bed"), ("bim", "bed"), ("fam", "bed"), ("pgen", "pgen"), ("pvar", "pgen"), ("psam", "pgen")] {
+            let prefix = "http://127.0.0.1:1/cohort.chr22";
+            let named = genotype_table(Path::new(&format!("{prefix}.{member}"))).expect("a table");
+            assert_eq!(named, Path::new(&format!("{prefix}.{table}")));
+        }
+    }
 
     #[test]
     fn csr_reordering_preserves_empty_rows_and_weight_bits() {
