@@ -67,6 +67,11 @@ impl Chrom {
             Self::Named(_) => None,
         }
     }
+
+    /// Whether this is one of the chromosomes 1 to 22.
+    pub(crate) fn is_autosome(&self) -> bool {
+        matches!(self, Self::Number(1..=22))
+    }
 }
 
 impl fmt::Display for Chrom {

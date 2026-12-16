@@ -3,9 +3,8 @@ The `map` crate implements gnomon's Hardy–Weinberg–standardized PCA pipeline
 It powers the `gnomon fit` and `gnomon project` subcommands and also offers
 library APIs for model fitting, serialization, and projection. The
 implementation streams genotype data in fixed-width blocks so it can operate on
-everything from small cohorts to biobank-scale datasets, automatically choosing
-between dense and iterative eigensolvers based on the requested number of
-principal components.
+everything from small cohorts to biobank-scale datasets, forming the covariance
+only where that is less work than multiplying by the genotypes.
 
 ## Why Hardy–Weinberg scaling?
 Principal component analysis expects comparable per-locus variance. Genotype
@@ -19,7 +18,7 @@ recomputing cohort-specific statistics.
 ## CLI entry points
 | Command | Purpose | Required input | Primary outputs |
 | --- | --- | --- | --- |
-| `gnomon fit --components <N> [--threads N] [--allow-unconverged] [--maf MAF] [--geno RATE] [--mind RATE] [--list PATH] [--keep PATH] [--ld] [--out PREFIX] <GENOTYPE_PATH>` | Train a Hardy–Weinberg PCA model | Genotype source (PLINK trio or VCF/BCF files, local or remote) | `hwe.json`, `samples.tsv`, `hwe_summary.tsv`, `hwe_scores.bin` plus `hwe_scores.metadata.json` |
+| `gnomon fit --components <N> [--threads N] [--allow-unconverged] [--maf MAF] [--geno RATE] [--mind RATE] [--list PATH] [--all-chromosomes] [--keep PATH] [--ld] [--out PREFIX] <GENOTYPE_PATH>` | Train a Hardy–Weinberg PCA model | Genotype source (PLINK trio or VCF/BCF files, local or remote) | `hwe.json`, `samples.tsv`, `hwe_summary.tsv`, `hwe_scores.bin` plus `hwe_scores.metadata.json` |
 | `gnomon project [--model NAME\|PATH] [--absent-is-reference] [--set-failed-calls-missing] [--out PREFIX] <GENOTYPE_PATH>` | Place samples on the axes of a fitted model | Genotypes on the model's genome build | `projection_scores.bin` plus `projection_scores.metadata.json`, `projection_scores.quality.tsv` |
 
 Both commands print sample and variant counts, resolved source paths, and
@@ -56,6 +55,15 @@ Optional arguments:
   remote) should contain two whitespace-separated columns—chromosome and
   1-based position—with an optional header. Any variants that cannot be found
   are reported before the command exits.
+* `--all-chromosomes` – Fit on the variants on X, Y, MT and unplaced contigs as
+  well. Without it a fit uses chromosomes 1 to 22 only, also where `--list` names
+  others, and says how many variants it left out. On X and Y people differ by sex,
+  and on MT by maternal line, and those differences would take up components.
+  Projection has no such rule: it uses the variants its model holds. Three of the
+  published models were fitted with variants on X, and a new fit on their sites leaves
+  those out: 22,699 of 583,240 in `hwe_1kg_hgdp_gsa_v2`, 21,522 of 570,709 in
+  `hwe_1kg_hgdp_gsa_v3` and 47,346 of 1,461,734 in `hwe_1kg_hgdp_gda_v1`.
+  `hwe_1kg_hgdp_intersection` has none.
 * `--keep <PATH>` – Restrict fitting to a sample subset. The file holds one
   individual ID (`IID`) per line, the same format `gnomon score --keep` takes;
   blank lines are ignored and an ID that is not in the dataset is an error, not
@@ -110,11 +118,11 @@ Optional arguments:
   `--markers`, a PLINK or PGEN fit also keeps at most 100,000 evenly spaced
   markers. A streamed VCF/BCF cannot be thinned before it is read, so it keeps
   every variant it streams, or every `--list` variant it matches. Every window
-  is clipped to its chromosome; site-count windows
-  never borrow markers from the next chromosome. Base-pair windows additionally
-  require nondecreasing positions within each chromosome run. The resulting
-  weights are stored inside `hwe.json` so projections can apply the same
-  normalization.
+  is clipped to its chromosome, and to the stretch of it over which positions
+  rise: a PLINK file has the pseudoautosomal part of X after the rest. A marker
+  that is independent of its neighbours has weight 1, and none has more; one that
+  they cover without it takes the smallest weight, 1e-6. The resulting weights are
+  stored inside `hwe.json` so projections can apply the same normalization.
 
 ### `gnomon project`
 Places new samples on the axes of a fitted model: the `hwe.json` beside the
@@ -128,35 +136,26 @@ sample has a call for and how much noisier that makes it. See
 [Projection](#projection).
 
 ## Fitting workflow
-1. `gnomon fit` standardizes loci with the Hardy–Weinberg scaler (mean
-   centering and division by √(2p(1−p))).  Missing data stay `NaN` until
-   standardization, so they do not bias allele statistics.
-2. A dense covariance build is attempted when the implied Gram matrix fits in
-   memory; otherwise the partial self-adjoint eigensolver incrementally updates
-   covariance from streamed blocks.
-3. `--ld` enables LD weighting with either the default 500 kbp window, a
-   user-provided odd-sized site window, or a base-pair span that adapts to
-   variant density. Windows are truncated at dataset and chromosome edges and
-   validated against the exact post-filter marker stream before use. The
-   resulting per-variant weights are saved inside the serialized model.
-4. `--maf` and `--geno` can remove rare, monomorphic, or poorly called variants
-   before LD weighting and PCA; saved model keys, scalers, loadings, and
-   optional LD weights all use the jointly filtered variant set.
-5. `--keep` narrows the sample rows the stream yields, so every statistic above
-   is estimated within the subset. The packed hard-call fast path cannot express
-   a row subset. PLINK hard calls retain their physical row indices through the
-   packed statistics and covariance kernels, avoiding a decoded full-cohort
-   gather; streamed VCF/BCF sources use the generic row-gather path.
-6. Requested components beyond the intrinsic rank are clamped, and the driver
-   reports the retained dimensionality.
+1. `--keep`, `--list` and `--markers` select samples and variants, then `--mind`
+   removes samples and `--geno` and `--maf` remove variants. Everything after
+   this step sees the remaining samples and variants only. Variants outside
+   chromosomes 1 to 22 are left out before `--markers`, unless
+   `--all-chromosomes` is given.
+2. Each variant is centered on its mean and divided by √(2p(1−p)). A missing call
+   does not count towards the mean and is 0 afterwards.
+3. `--ld` multiplies each variant by its weight, estimated within its window.
+4. The leading axes are found. With up to 64 people, and up to 4,096 where it is
+   less work, the fit forms the covariance and decomposes it. Every other fit only
+   multiplies by the genotypes (see the eigensolver section).
+5. Components beyond the rank of the data are dropped, and the driver reports how
+   many are left.
 
 ### Outputs written next to the genotype source
 * **`hwe.json`** – Serialized `HwePcaModel` capturing the scaler, eigenvalues,
   sample/variant counts, component loadings, optional LD weights, and the
-  `(chromosome, position)` keys that identify the variant subset when filtering
-  was enabled. It deliberately excludes cohort-sized sample coordinates; those
-  are stored once, with row IDs, in `hwe_scores.bin` rather than duplicated as
-  much larger decimal JSON matrices.
+  chromosome, position and alleles of every fitted variant. It deliberately
+  excludes cohort-sized sample coordinates; those are stored once, with row IDs,
+  in `hwe_scores.bin` rather than duplicated as much larger decimal JSON matrices.
 * **`samples.tsv`** – Tab-delimited manifest built from `.fam` content or the
   VCF/BCF sample list (`FID`, `IID`, `PAT`, `MAT`, `SEX`, `PHENOTYPE`), listing
   the samples the fit actually used — the whole cohort unless `--keep` narrowed
@@ -180,6 +179,14 @@ variant index wins a tie in magnitude), and the component's sample basis and
 scores are negated with it. Models fitted before this convention may state some
 components in the opposite sign, so comparing PCs across versions can show
 one-time flips; `gnomon project` keeps whatever signs a stored model carries.
+
+## What stays in memory
+
+PLINK and PGEN hard calls are multiplied where they lie, at 2 bits a genotype. A
+VCF or BCF is read once, and its genotypes are kept the same way: 2 bits each
+while all of them are hard calls, 8 bytes from the first dosage on. If they do
+not fit in 31% of the available memory, the fit says so and reads the file again
+for every solver pass.
 
 ## The eigensolver, and why it is block-structured
 
@@ -239,6 +246,19 @@ Lanczos: every pass advances every requested component at once.
   message, sooner. A cluster that is resolving shows it in its rate, so a fit
   that converges runs exactly as before.
 
+### Axes past the structure
+
+A cohort of five populations has four axes of structure. Ask for twenty, and the
+other sixteen lie in a bulk of noise whose eigenvalues are almost equal, so the
+gap at the boundary is a tenth of a percent and no number of passes tells those
+axes apart. That is a property of the question. The fit is refused unless
+`--allow-unconverged` is given, and the model and the summary then record
+`converged=false`, the residual, the subspace change and the boundary gap. The
+four axes above the bulk are exact to roundoff either way.
+
+`benches/parity.py` fits made-up cohorts and holds their axes to PLINK2's, and those of
+small ones, with `--ld` and `--markers` too, to exact ones worked out from the definition.
+
 ### The starting vector is not the all-ones vector
 
 Every variant column is centered on its own observed allele frequency, with
@@ -254,12 +274,11 @@ fixed so that a fit reproduces bit-for-bit across runs and machines.
 
 ### Memory follows the same logic
 
-A tile is `n_samples × tile_width` f64s and the operator holds two of them, so a
-fixed tile width that is reasonable at a thousand samples reserves gigabytes at
-half a million. Tile width is therefore derived from the sample count and the
-machine's memory, and deliberately *not* from measured throughput — two machines
-with the same memory must tile identically, or the same data would produce
-different arithmetic.
+Genotypes with dosages are decoded into tiles of `n_samples × tile_width` f64s, two
+at a time, so a tile width that is reasonable at a thousand samples would take
+gigabytes at half a million. It is therefore derived from the sample count and the
+machine's memory, and not from measured speed. The products do not depend on it.
+The iterative solver never decodes 2-bit hard calls into such tiles.
 
 ## High-dimensionality projection
 Because the biobank and the single individual are standardized on the same reference, the input feature scaling is consistent. However, projecting onto the fitted biobank principal components inherently subjects new data to spectral shrinkage, placing them in a compressed variance space relative to the training set. Attempting to reverse this requires estimating the genome's effective independent dimensionality, which is obscured by linkage disequilibrium. Consequently, gnomon avoids de-shrinkage or OADP/AP rotations, preferring a stable projection over the risk of inaccurate coordinate re-inflation and needless perturbation.
