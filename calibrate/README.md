@@ -39,7 +39,7 @@ how each covariate enters, and refuses a column that mixes numbers and text. The
 the slope of a marginal-slope model, so the score's effect may depend on them too.
 
 `f` is one joint Duchon smooth over the leading `k` principal components
-(`s(PC1, …, PCk, type=duchon, centers=m)`), never a smooth per component, and
+(`s(PC1, …, PCk, bs=duchon, centers=m)`), never a smooth per component, and
 `γ_sex` is a penalized linear term. The kernel is gam's scale-free structural
 default: no length scale, an affine null space (`k + 1` columns) and spectral
 power `s = (k − 1)/2`, the kernel `r³` in every dimension, which meets both of
