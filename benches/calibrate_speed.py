@@ -23,10 +23,11 @@ NORMAL = statistics.NormalDist()
 
 
 def write_table(path, header, rows):
+    """`rows` with the `sample_id` column that `infer` needs in front."""
     with open(path, "w") as out:
-        out.write("\t".join(header) + "\n")
-        for row in rows:
-            out.write("\t".join(map(repr, row)) + "\n")
+        out.write("\t".join(["sample_id", *header]) + "\n")
+        for person, row in enumerate(rows):
+            out.write("\t".join([f"p{person}", *map(repr, row)]) + "\n")
 
 
 def ancestry(rng, pcs, scales):
@@ -77,7 +78,7 @@ def survival(n, pcs, target_median, competing_median):
     def make(path):
         rng = random.Random(f"survival {n} {pcs}")
         rows = []
-        for person in range(n):
+        for _ in range(n):
             pc, z = ancestry(rng, pcs, [1.0] * 16), rng.gauss(0, 1)
             sex, entry = float(rng.random() < 0.45), rng.uniform(35, 70)
             shift = pc[0] if pcs else 0.0
@@ -98,14 +99,9 @@ def survival(n, pcs, target_median, competing_median):
                 ages.append(max(entry + 0.01, median * math.exp(log_ratio)))
             leave = entry + rng.uniform(2, 12)
             leave = min(leave, *ages)
-            rows.append(
-                [str(person), entry, leave, int(ages[0] == leave), int(ages[1] == leave), z, sex, *pc]
-            )
-        header = ["sample_id", "age_entry", "age_exit", "event_target", "event_competing", "pgs", "sex"]
-        with open(path, "w") as out:
-            out.write("\t".join(header + [f"PC{j + 1}" for j in range(pcs)]) + "\n")
-            for row in rows:
-                out.write("\t".join(value if isinstance(value, str) else repr(value) for value in row) + "\n")
+            rows.append([entry, leave, int(ages[0] == leave), int(ages[1] == leave), z, sex, *pc])
+        header = ["age_entry", "age_exit", "event_target", "event_competing", "pgs", "sex"]
+        write_table(path, header + [f"PC{j + 1}" for j in range(pcs)], rows)
 
     return make
 
@@ -183,12 +179,13 @@ def main():
                 infer_wall = float("nan")
                 if ended == 0:
                     infer = [os.path.abspath(binary_path), "infer", table, "--model", "model.json"]
-                    infer_wall, _, _, ended = timed(
-                        infer, directory, os.path.join(directory, "infer.log"), args.timeout
-                    )
+                    log = os.path.join(directory, "infer.log")
+                    infer_wall, _, _, ended = timed(infer, directory, log, args.timeout)
                     if ended == 0:
                         ended = "ok"
                         results[name] = predictions(os.path.join(directory, "predictions.tsv"))
+                    else:
+                        ended = f"infer: {ended}"
                 print(
                     f"{case}\t{turn}\t{name}\t{wall:.2f}\t{cpu:.1f}\t{peak:.2f}\t{ended}\t{infer_wall:.2f}",
                     flush=True,
