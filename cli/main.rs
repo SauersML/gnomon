@@ -11,7 +11,6 @@ use gnomon::calibrate::data::{detect_link_function, load_prediction_data, load_t
 use gnomon::calibrate::estimate::{train_model, train_survival_model};
 use gnomon::calibrate::model::{PcSmoothConfig, SmoothConfig};
 use gnomon::calibrate::model::SurvivalModelConfig;
-use gnomon::calibrate::model::SurvivalRiskType;
 use gnomon::calibrate::model::SurvivalTimeWiggleConfig;
 use gnomon::calibrate::model::{LatentLaw, ModelConfig, ModelFamily, TrainedModel};
 use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
@@ -194,12 +193,13 @@ struct AllArgs {
     #[arg(value_name = "SCORE_PATH")]
     score: PathBuf,
 
-    /// Path to genotype data (PLINK .bed/.bim/.fam prefix, VCF, BCF, or DTC text file),
-    /// given unchanged to score, project and terms.
+    /// Path to genotype data (PLINK .bed/.bim/.fam prefix, VCF, BCF, or DTC text file)
+    /// for score, project and terms.
     #[arg(value_name = "GENOTYPE_PATH")]
     input_path: PathBuf,
 
-    /// Built-in HWE-PCA model name used for projection (e.g. hwe_1kg_hgdp_gsa_v3).
+    /// HWE-PCA model used for projection: a built-in name (e.g. hwe_1kg_hgdp_gsa_v3) or
+    /// the path of a .json model.
     /// Defaults to the <GENOTYPE>.hwe.json beside the genotype data, as in gnomon project.
     #[arg(long, value_name = "MODEL_NAME")]
     model: Option<String>,
@@ -339,9 +339,10 @@ struct TrainArgs {
 
 #[derive(Args)]
 struct InferArgs {
-    /// Path to test TSV file with sample_id,score,PC1,PC2,... columns (no phenotype needed). A
-    /// survival model writes net risk (net_risk_entry, net_risk_exit): the competing
-    /// event is treated as independent censoring, so it is not cumulative incidence
+    /// Path to test TSV file with sample_id,score,PC1,PC2,... columns (no phenotype needed). For a
+    /// survival model the columns are sample_id, age_entry, age_exit, pgs, sex, PC1, PC2, ..., and
+    /// absolute_risk is the risk over (age_entry, age_exit] when the competing event may come first;
+    /// conditional_risk, net_risk_entry and net_risk_exit are risks were it unable to occur
     test_data: String,
 
     /// Path to the complete trained calibration model (.json)
@@ -906,6 +907,9 @@ fn train_survival_from_args(args: &TrainArgs) -> Result<(), Box<dyn std::error::
 
     println!("Training survival model...");
     let trained_model = train_survival_model(&bundle, &config)?;
+    if let Some(obstacle) = trained_model.absolute_risk_obstacle() {
+        eprintln!("Warning: this model predicts net risk only, not absolute risk: {obstacle}");
+    }
     trained_model.save("model.json")?;
     println!("Model saved to: model.json");
     Ok(())
@@ -954,8 +958,13 @@ fn infer(args: InferArgs) -> Result<(), Box<dyn std::error::Error>> {
                 data.pgs.view(),
                 data.sex.view(),
                 data.pcs.view(),
-                SurvivalRiskType::Net,
             )?;
+            if let Some(obstacle) = model.absolute_risk_obstacle() {
+                eprintln!(
+                    "Warning: absolute_risk is NA, and the other risks are net of the competing event: \
+                     {obstacle}"
+                );
+            }
 
             let output_path = "predictions.tsv";
             write_survival_predictions(

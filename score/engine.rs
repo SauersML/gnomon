@@ -1032,9 +1032,11 @@ impl Sizes {
             piece_bytes: bytes.min(self.rows),
         };
         let mut shapes = Vec::new();
+        // Copies are for workers that would wait for each other, which one alone does not.
         if split == Split::Rows
             || split == Split::Decide
-                && (self.threads == 1 || self.cells.saturating_mul(self.threads) <= OWN_CELL_BYTES)
+                && self.threads > 1
+                && self.cells.saturating_mul(self.threads) <= OWN_CELL_BYTES
         {
             shapes.push(own(self.threads));
         }
@@ -1394,6 +1396,8 @@ mod tests {
         };
         let few = sizes.shape(Split::Decide, usize::MAX).unwrap();
         assert_eq!((few.own, few.planners), (16, 0));
+        let alone = Sizes { threads: 1, ..sizes }.shape(Split::Decide, usize::MAX).unwrap();
+        assert_eq!((alone.own, alone.planners), (0, 1));
         let many = Sizes { cells: 1 << 30, ..sizes };
         let shared = many.shape(Split::Decide, usize::MAX).unwrap();
         assert_eq!((shared.own, shared.planners), (0, 8));
@@ -1566,8 +1570,9 @@ mod tests {
                                 continue;
                             }
                         };
+                        // Half of a weight in hundredths may have thousandths.
                         want[at * scores as usize + term.column as usize].0 +=
-                            term.digits * if term.first { 2 - copies } else { copies };
+                            term.digits * 10i64.pow((term.exponent + 3) as u32) * if term.first { 2 - copies } else { copies };
                     }
                 }
                 let dosed = [Unit::Decimal(9), Unit::Binary(14)].map(|unit| (unit, Split::Decide, Dispatch::Decide));
@@ -1583,12 +1588,12 @@ mod tests {
                     let settings = Settings { budget: MemoryBudget::of(usize::MAX, 0), dispatch, split, passed: &passed };
                     let (counts, _) = sums.add(&mut given, &join, &settings).expect("scored");
                     assert_eq!(counts.variants, matched.variants, "{split:?}");
-                    for (cell, &(hundredths, missing)) in want.iter().enumerate() {
+                    for (cell, &(thousandths, missing)) in want.iter().enumerate() {
                         let (person, score) = (cell / scores as usize, cell % scores as usize);
                         let lanes = &sums.cells[person * columns.lanes()..][..columns.lanes()];
                         assert_eq!(
                             (columns.quotient(score, lanes, 1), sums.missing[cell]),
-                            (hundredths as f64 / 100.0, missing),
+                            (thousandths as f64 / 1000.0, missing),
                             "{people} people, {scores} scores, person {person}, {unit:?}, {split:?}, {dispatch:?}"
                         );
                     }

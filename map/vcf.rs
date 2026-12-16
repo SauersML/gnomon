@@ -545,6 +545,7 @@ pub(super) fn write_copies(batch: &SiteBatch<'_>, row: usize, swapped: bool, uni
 mod tests {
     use super::*;
     use crate::map::io::{GenotypeDataset, GenotypeIoError, OrderedSelectionPlan};
+    use crate::reader::bgzf::{EOF_BLOCK, compress};
     use std::fs;
 
     const FORMATS: &str = "##contig=<ID=1>\n##contig=<ID=2>\n##contig=<ID=X>\n\
@@ -783,6 +784,46 @@ mod tests {
             }
             assert_eq!(dataset.variant_count_hint(), Some(keys.len()));
             assert_eq!(dataset.variant_keys_all().expect("keys"), keys);
+        }
+    }
+
+    /// A folder with a part that is cut between two blocks, or inside the header of one, is refused
+    /// by that part's name, wherever it stands, whether its variants or their calls are read.
+    #[test]
+    fn a_folder_with_a_part_cut_between_two_blocks_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parts = ["1", "2", "X"].map(|chrom| {
+            let text = vcf(1, &format!("{chrom}\t100\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"));
+            (format!("chr{chrom}.vcf.gz"), compress(text.as_bytes(), 1 << 15))
+        });
+        for (name, whole) in &parts {
+            fs::write(dir.path().join(name), whole).expect("write a part");
+        }
+        let count = |calls: bool| -> Result<usize, VariantIoError> {
+            let dataset = VcfLikeDataset::open(dir.path())?;
+            if !calls {
+                return Ok(dataset.variant_keys_all()?.len());
+            }
+            let mut source = dataset.block_source()?;
+            let mut read = 0;
+            loop {
+                match source.next_block_into(8, &mut [0.0; 8])? {
+                    0 => return Ok(read),
+                    filled => read += filled,
+                }
+            }
+        };
+        for calls in [false, true] {
+            assert_eq!(count(calls).expect("whole parts"), parts.len());
+            for (name, whole) in &parts {
+                let last = whole.len() - EOF_BLOCK.len();
+                for cut in [last, last + 1, last + 17] {
+                    fs::write(dir.path().join(name), &whole[..cut]).expect("write a cut part");
+                    let refused = count(calls).expect_err("a cut part").to_string();
+                    assert!(refused.contains(name.as_str()), "{cut}: {refused}");
+                }
+                fs::write(dir.path().join(name), whole).expect("write a part");
+            }
         }
     }
 

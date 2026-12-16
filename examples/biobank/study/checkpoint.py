@@ -32,7 +32,7 @@ RESTORE_BUDGET = 16 * 1024**3
 
 
 class LocalStore:
-    """A directory standing in for the workspace bucket (MSI runs and tests)."""
+    """A directory standing in for the workspace bucket (cluster runs and tests)."""
     def __init__(self, directory):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)

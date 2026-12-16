@@ -11,7 +11,7 @@
 
 The file has truth.parquet's rows, keys and order, with the cif and death columns null outside each rule's survival
 frame. A 1-y horizon from the same run must match truth.parquet's cif_1y to 1e-8 (the grids differ) before anything
-is written. Prints one JSON line per file, with its sha256, and exits non-zero if any set was refused. MSI only; one
+is written. Prints one JSON line per file, with its sha256, and exits non-zero if any set was refused. Cluster only; one
 core.
 """
 from __future__ import annotations
@@ -28,7 +28,6 @@ import pandas as pd
 import pyarrow.parquet as pq
 
 HORIZONS = (0.25, 0.5, 1.0)     # the 1-y value is only the consistency check against truth.parquet
-DEFAULT_REFERENCE = "/scratch.global/sauer354/aou-study/study-sim/reference_pcs.parquet"
 
 
 def _sha(path) -> str:
@@ -74,7 +73,9 @@ def main(argv=None):
     sys.path.insert(0, str(Path(src) / "examples" / "biobank"))
     from study import simulate as sim
     sim.parallel_truth = lambda *a, **k: None       # the draws only; the short-horizon truth is computed below
-    reference = os.environ.get("STUDY_SIM_REFERENCE", DEFAULT_REFERENCE)
+    reference = os.environ.get("STUDY_SIM_REFERENCE")
+    if reference is None:
+        sys.exit("set STUDY_SIM_REFERENCE to the reference PCs the sets were made with (empty: the synthetic mixture)")
     groups, world_seed = _groups(sim, root, scenario, sizes)
     _refuse_foreign(sim, root, groups, reference)
     ref, ref_src = sim.load_reference(reference, 20260918)

@@ -66,7 +66,7 @@ pub struct ScoreArgs {
     #[arg(long)]
     pub reference: Option<PathBuf>,
 
-    /// Genome build (37 or 38); required for PLINK 2 PGEN input
+    /// Genome build of the genotypes (37 or 38); required for PLINK 2 PGEN input
     #[arg(long)]
     pub build: Option<String>,
 
@@ -332,8 +332,7 @@ fn convert_if_needed(args: &ScoreArgs, out_suffix: &str) -> Result<PathBuf, Box<
     }
     // Under --out the conversion goes under PREFIX's directory, beside downloaded score files, so
     // nothing is written beside the genotypes.
-    let conversion_dir =
-        args.out.as_deref().map(|prefix| prefix.with_file_name("gnomon_score_cache"));
+    let conversion_dir = args.out.as_deref().map(genotype_convert::cache_beside);
     genotype_convert::ensure_plink_format(
         &args.input_path,
         &ConvertOptions {

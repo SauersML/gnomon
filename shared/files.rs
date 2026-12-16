@@ -1,4 +1,5 @@
 use crate::pipeline_error::PipelineError;
+use crate::reader::bgzf::{EOF_BLOCK, HEADER_LEN, block_len};
 use crate::range_fetch::{
     BedReadPlan, PlannedReader, SegmentFetch, fetch_cache_block, fetch_whole_object,
 };
@@ -18,7 +19,7 @@ use rustls::crypto::ring;
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -960,6 +961,40 @@ fn gather_local_variant_files(dir: &Path) -> Result<Vec<PathBuf>, PipelineError>
     }
 
     Ok(files)
+}
+
+/// Refuses a BGZF file that was cut off between two blocks, or inside the header of one, which a
+/// decoder may take for the end. What is left of it inflates without an error, so the records past
+/// the cut would only seem absent. A cut further inside a block, and a file that goes on as plain
+/// gzip, are left to the decoder. Leaves `file` at no particular place.
+pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    let mut tail = [0u8; EOF_BLOCK.len()];
+    if len >= tail.len() as u64 {
+        file.seek(SeekFrom::Start(len - tail.len() as u64))?;
+        file.read_exact(&mut tail)?;
+    }
+    if tail == EOF_BLOCK {
+        return Ok(());
+    }
+    let mut header = [0u8; HEADER_LEN];
+    let mut offset = 0;
+    while len - offset >= header.len() as u64 {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut header)?;
+        let Some(block) = block_len(&header) else {
+            return Ok(());
+        };
+        offset += block as u64;
+        if offset > len {
+            return Ok(());
+        }
+    }
+    if offset == 0 {
+        return Ok(());
+    }
+    let message = format!("'{}' is truncated: the empty block that ends every BGZF file is missing", path.display());
+    Err(io::Error::new(io::ErrorKind::InvalidData, message))
 }
 
 fn parse_gcs_uri(uri: &str) -> Result<(String, String), PipelineError> {
