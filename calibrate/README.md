@@ -52,7 +52,7 @@ the Gaussian model's terms are gam's own term builder applied to that text.
 `k`: `⌈3k/2⌉` in the context and `⌈5k/4⌉` in the slope (9 and 8 at `k = 6`,
 24 and 20 at `k = 16`), never fewer than `k + 2`, since gam needs more centers
 than the null space has columns. The smooth works for any `k`; the examples use
-6 PCs, which fit much faster than 16. A configuration with too few centers is refused before any fit.
+6 PCs. A configuration with too few centers is refused before any fit.
 `--pgs-centers` (at least four) sizes the score smooth of the Gaussian model;
 the marginal-slope models do not smooth the score as a covariate, because the
 score is their latent coordinate.
