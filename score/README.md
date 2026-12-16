@@ -89,8 +89,9 @@ it would with both alleles named. When the score's other allele goes on from the
 file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
 row does not match. Where another row at the position names both alleles, as a second probe
 of an array does, a person's call there goes first, and the row with one allele fills in
-where that call is missing. A call with a copy of an allele its record does not name is
-missing.
+where that call is missing. In a VCF record that names no other allele, two calls are
+missing: one with a copy of an allele that is not named, and a reference call that nothing
+supports, with a genotype quality (GQ or RGQ) of 0 or, without one, a depth (DP) of 0.
 
 A gVCF writes a stretch without variants as one record, a block, with the reference's base
 at the first position alone. The score rows further inside a block cannot be scored, since
