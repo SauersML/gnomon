@@ -1,0 +1,418 @@
+//! The one reader of VCF and BCF files, local or remote, for scoring, PCA and sex inference.
+//!
+//! [`VariantFile::open`] reads a file's header and stops at its first record. What follows is a
+//! stream of inflated bytes ([`InflatedStream`]), filled a batch at a time with BGZF blocks
+//! inflated in parallel, from which [`records`] cuts whole records. A caller that knows the
+//! positions it needs calls [`VariantFile::seek`] first: with a `.tbi` or `.csi` index beside the
+//! file, only the stretches that can hold records starting there are read, fetched and inflated,
+//! and the caller sees a stream of whole records as before, with fewer of them.
+//!
+//! A damaged file is an error wherever it is met: a block whose checksum or length is wrong, a
+//! file cut inside a block, and a BGZF file without the end-of-file block that every whole one
+//! ends with, which is all that shows a cut between two blocks.
+
+pub(crate) mod bgzf;
+mod crc;
+pub(crate) mod index;
+pub(crate) mod object;
+pub(crate) mod records;
+pub(crate) mod stream;
+
+use crate::files::{VariantFormat, has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths};
+use crate::variant_header::{HeaderRead, read_bcf_header, read_vcf_header};
+use index::{Index, Place};
+use object::Object;
+use records::{Layout, bcf_header_len, vcf_header_len};
+use std::error::Error;
+use std::io;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use stream::{Bytes, InflatedStream};
+
+type BoxError = Box<dyn Error + Send + Sync>;
+
+/// Blocks inflated per rayon worker in one batch; a batch of plain text or gzip members reads as
+/// many blocks' worth of bytes.
+pub(crate) const BLOCKS_PER_WORKER: usize = 64;
+
+/// A VCF or BCF file open at its first record.
+pub(crate) struct VariantFile {
+    object: Arc<Object>,
+    format: VariantFormat,
+    header: noodles_vcf::Header,
+    /// The file from where `text` ends.
+    stream: InflatedStream,
+    /// Inflated bytes read and not yet taken: at first, what the header's last block holds past
+    /// the header.
+    text: Bytes,
+    /// Whether the stream is exhausted.
+    at_end: bool,
+}
+
+impl VariantFile {
+    /// Opens the file or remote object at `path` and reads its header, whatever its name says of
+    /// its format and compression.
+    pub(crate) fn open(path: &Path) -> Result<Self, BoxError> {
+        Self::read(Object::open(path)?)
+    }
+
+    /// Opens the file at `path`, or, when that is a directory or a prefix of Cloud Storage
+    /// objects, the first of the VCF and BCF files it holds, with the paths of the others in the
+    /// order they are read.
+    pub(crate) fn open_parts(path: &Path) -> Result<(Self, Vec<PathBuf>), BoxError> {
+        if !path.is_dir() && (!is_gcs_path(path) || has_variant_extension(path)) {
+            let object = Object::open(path);
+            // Cloud Storage holds no object of a name that is a prefix of others.
+            if !(is_gcs_path(path) && object.as_ref().is_err_and(is_not_found_error)) {
+                return Ok((Self::read(object?)?, Vec::new()));
+            }
+        }
+        let mut parts = list_variant_paths(path)?.into_iter();
+        let first = parts
+            .next()
+            .ok_or_else(|| format!("No VCF or BCF files found under '{}'", path.display()))?;
+        Ok((Self::open(&first)?, parts.collect()))
+    }
+
+    fn read(object: Object) -> Result<Self, BoxError> {
+        let object = Arc::new(object);
+        let mut stream = InflatedStream::whole(Arc::clone(&object))?;
+        let mut text = Bytes::default();
+        let mut at_end = false;
+        // The header is read a block at first and twice as many each time after, so past its end
+        // it reads less than its own length and a block, and its scans total less than twice what
+        // it reads.
+        let mut blocks = 1usize;
+        let most = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER;
+        let (format, len) = loop {
+            if let Some(found) = header_len(text.filled(), at_end) {
+                break found;
+            }
+            at_end = !stream.fill(&mut text, blocks)?;
+            blocks = (2 * blocks).min(most);
+        };
+        let bytes = &text.filled()[..len];
+        let header: HeaderRead = match format {
+            VariantFormat::Vcf => read_vcf_header(&mut noodles_vcf::io::Reader::new(bytes))?,
+            VariantFormat::Bcf => read_bcf_header(&mut noodles_bcf::io::Reader::from(bytes))?,
+        };
+        let header = header.warned(object.path());
+        text.consume(len);
+        Ok(Self {
+            object,
+            format,
+            header,
+            stream,
+            text,
+            at_end,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.object.path()
+    }
+
+    pub(crate) fn format(&self) -> VariantFormat {
+        self.format
+    }
+
+    pub(crate) fn sample_names(&self) -> impl ExactSizeIterator<Item = &String> {
+        self.header.sample_names().iter()
+    }
+
+    /// The sequences the header lists, each with its length if that is given.
+    pub(crate) fn contigs(&self) -> impl Iterator<Item = (&str, Option<usize>)> {
+        self.header.contigs().iter().map(|(name, contig)| (name.as_str(), contig.length()))
+    }
+
+    /// The file's header and the rest of it, which are borrowed apart: the records of a BCF are
+    /// read under its header while its bytes are filled in.
+    pub(crate) fn split(&mut self) -> (Layout<'_>, &mut InflatedStream, &mut Bytes, &mut bool) {
+        (
+            layout_of(self.format, &self.header),
+            &mut self.stream,
+            &mut self.text,
+            &mut self.at_end,
+        )
+    }
+
+    /// Reads on from here to the end of the file, a remote one ahead of the reader.
+    pub(crate) fn scan(&mut self) {
+        self.stream.read_ahead();
+    }
+
+    /// Reads on from here only what can hold a record starting at a wanted position, when an
+    /// index beside the file says where that is, and otherwise the whole file. `positions` gives
+    /// the 1-based positions wanted of the sequence it is given the name of, ascending.
+    pub(crate) fn seek<'p>(&mut self, positions: impl Fn(&str) -> &'p [u32]) {
+        match self.sought(positions) {
+            Some((index, stretches)) => {
+                let blocks: u64 = stretches.iter().map(compressed_len).sum();
+                eprintln!(
+                    "> Reading {:.1} of {:.1} MiB of '{}', in {} stretches its index '{}' gives.",
+                    blocks as f64 / (1 << 20) as f64,
+                    self.object.len().unwrap_or(0) as f64 / (1 << 20) as f64,
+                    self.path().display(),
+                    stretches.len(),
+                    index.display(),
+                );
+                self.stream = InflatedStream::stretches(Arc::clone(&self.object), stretches);
+                self.text.clear();
+                self.at_end = false;
+            }
+            None => self.scan(),
+        }
+    }
+
+    /// The index to read the file through and the stretches it gives, unless reading the whole
+    /// file is as good: it is not indexed, it is at hand already, or most of it is wanted. An
+    /// index that cannot be used is reported, since the run is then slower than its user expects.
+    fn sought<'p>(&self, positions: impl Fn(&str) -> &'p [u32]) -> Option<(PathBuf, Vec<Range<Place>>)> {
+        let len = self.object.len()?;
+        if !self.stream.is_bgzf() || !self.object.serves_ranges() || self.object.is_held() {
+            return None;
+        }
+        let (path, index) = Index::beside(self.path(), self.format)?;
+        let index = match index.and_then(|index| Ok((index.covers(&self.object)?, index))) {
+            Ok((true, index)) => index,
+            Ok((false, _)) => {
+                eprintln!(
+                    "> WARNING: the index '{}' is not of '{}' as it is now, so the whole file is read. Index it again to read only what is needed.",
+                    path.display(),
+                    self.path().display()
+                );
+                return None;
+            }
+            Err(err) => {
+                eprintln!(
+                    "> WARNING: the index '{}' cannot be read ({err}), so the whole of '{}' is.",
+                    path.display(),
+                    self.path().display()
+                );
+                return None;
+            }
+        };
+        let contigs = self.header.string_maps().contigs();
+        let stretches = index.stretches(|number| contigs.get_index(number), positions);
+        let needed: u64 = stretches.iter().map(compressed_len).sum();
+        // Reading all of a file checks all of it, which is worth a twentieth of the work.
+        (needed < len / 20 * 19).then_some((path, stretches))
+    }
+}
+
+/// About how many compressed bytes a stretch takes.
+fn compressed_len(stretch: &Range<Place>) -> u64 {
+    stretch.end.block - stretch.start.block + if stretch.end.within > 0 { bgzf::MAX_DATA_LEN as u64 / 4 } else { 0 }
+}
+
+fn layout_of(format: VariantFormat, header: &noodles_vcf::Header) -> Layout<'_> {
+    match format {
+        VariantFormat::Vcf => Layout::Vcf,
+        VariantFormat::Bcf => Layout::Bcf(header),
+    }
+}
+
+/// The format and length of the header that `bytes` start with, or `None` while more input could
+/// still complete it.
+fn header_len(bytes: &[u8], at_end: bool) -> Option<(VariantFormat, usize)> {
+    if bytes.len() < 3 && !at_end {
+        return None;
+    }
+    if bytes.starts_with(b"BCF") {
+        return bcf_header_len(bytes, at_end).map(|len| (VariantFormat::Bcf, len));
+    }
+    vcf_header_len(bytes, at_end).map(|len| (VariantFormat::Vcf, len))
+}
+
+/// An error unless every file of a set lists the samples of its first, in the same order: the
+/// values of one column are taken as one person's in all of them.
+pub(crate) fn check_same_samples(first: &[String], file: &VariantFile) -> io::Result<()> {
+    let names = file.sample_names();
+    if names.len() == first.len() && names.zip(first).all(|(name, expected)| name == expected) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "'{}' does not list the samples of the first file, in its order",
+            file.path().display()
+        ),
+    ))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use index::tests::index_vcf;
+    use std::io::{BufRead, BufReader, Write};
+    use std::sync::Mutex;
+
+    /// A request's path, and the first and last byte of the range it asks for.
+    pub(crate) type Request = (String, Option<(usize, usize)>);
+
+    /// A web server of `files` by path, which logs each request. Without `ranges` it sends every
+    /// file whole.
+    pub(crate) fn serve(files: Vec<(&'static str, Vec<u8>)>, ranges: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = format!("http://{}", listener.local_addr().expect("address"));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&requests);
+        let files = Arc::new(files);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (files, log) = (Arc::clone(&files), Arc::clone(&log));
+                std::thread::spawn(move || {
+                    let mut writer = stream.try_clone().expect("clone");
+                    let mut lines = BufReader::new(stream).lines();
+                    while let Some(Ok(request)) = lines.next() {
+                        let path = request.split(' ').nth(1).unwrap_or_default().to_string();
+                        let asks_length = request.starts_with("HEAD ");
+                        let mut range = None;
+                        while let Some(Ok(line)) = lines.next()
+                            && !line.is_empty()
+                        {
+                            if let Some(asked) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                                range = asked.split_once('-').map(|(start, end)| {
+                                    (start.parse::<usize>().expect("start"), end.parse::<usize>().expect("end"))
+                                });
+                            }
+                        }
+                        log.lock().expect("log").push((path.clone(), range));
+                        let file = files.iter().find(|(name, _)| *name == path).map(|(_, bytes)| bytes);
+                        let (head, body) = match (file, range) {
+                            (None, _) => ("404 Not Found".to_string(), &[][..]),
+                            (Some(file), Some((start, end))) if ranges => {
+                                let end = end.min(file.len() - 1);
+                                (
+                                    format!("206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}", file.len()),
+                                    &file[start..=end],
+                                )
+                            }
+                            (Some(file), _) => ("200 OK".to_string(), &file[..]),
+                        };
+                        let head = format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\n\r\n", body.len());
+                        let body = if asks_length { &[][..] } else { body };
+                        if writer.write_all(head.as_bytes()).and_then(|()| writer.write_all(body)).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (address, requests)
+    }
+
+    /// A VCF of `records` records, one every 1,000 bases, whose lines do not compress to nothing.
+    fn vcf(records: u32) -> String {
+        let mut text = String::from(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr7>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n",
+        );
+        let mut noise = 1u64;
+        for record in 0..records {
+            text.push_str(&format!("chr7\t{}\t.\tA\tG\t.\t.\t", 1_000 * (record + 1)));
+            for _ in 0..8 {
+                noise = noise.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+                text.push_str(&format!("{noise:016x}"));
+            }
+            text.push('\n');
+        }
+        text
+    }
+
+    /// The rest of `file` as text.
+    fn rest(file: &mut VariantFile) -> String {
+        let (_, stream, text, at_end) = file.split();
+        while !*at_end {
+            *at_end = !stream.fill(text, 7).expect("fill");
+        }
+        String::from_utf8(text.filled().to_vec()).expect("text")
+    }
+
+    fn records(text: &str) -> &str {
+        &text[text.find("chr7\t").expect("a record")..]
+    }
+
+    /// Reading three of 40,000 records of a remote file takes a request for its header, one for
+    /// its index, one to see that the index is of this file, and one for each stretch.
+    #[test]
+    fn a_remote_file_is_read_through_its_index_in_few_requests() {
+        let text = vcf(40_000);
+        let block_len = 60_000;
+        let file = bgzf::compress(text.as_bytes(), block_len);
+        let index = index_vcf(&text, &file, block_len, None);
+        let len = file.len();
+        let (address, requests) = serve(vec![("/calls.vcf.gz", file), ("/calls.vcf.gz.tbi", index)], true);
+        let path = PathBuf::from(format!("{address}/calls.vcf.gz"));
+        let mut remote = VariantFile::open(&path).expect("open");
+        assert_eq!(requests.lock().expect("log").len(), 1, "the header takes one request");
+        let wanted = [9_000_000, 21_000_000, 33_000_000];
+        remote.seek(|name| if name == "chr7" { &wanted } else { &[] });
+        let read = rest(&mut remote);
+        for position in wanted {
+            assert_eq!(read.matches(&format!("chr7\t{position}\t")).count(), 1, "{position}");
+        }
+        let log = requests.lock().expect("log").clone();
+        assert_eq!(log.len(), 6, "{log:?}");
+        let asked: usize = log.iter().filter_map(|(_, range)| *range).skip(2).map(|(start, end)| end + 1 - start).sum();
+        assert!(asked * 10 < len, "{asked} of {len} bytes: {log:?}");
+        // Every line read is a whole line of the file.
+        let lines: std::collections::HashSet<&str> = records(&text).lines().collect();
+        assert!(read.ends_with('\n') && read.lines().all(|line| lines.contains(line)));
+    }
+
+    /// A file the opening request gives whole is not asked for again, nor its index; one without
+    /// an index, or on a server that sends only whole files, is read whole.
+    #[test]
+    fn a_remote_file_without_a_usable_index_is_read_whole() {
+        let small = vcf(100);
+        let large = vcf(20_000);
+        let files = || {
+            vec![
+                ("/small.vcf.gz", bgzf::compress(small.as_bytes(), 60_000)),
+                ("/large.vcf.gz", bgzf::compress(large.as_bytes(), 60_000)),
+                ("/large.vcf", large.clone().into_bytes()),
+            ]
+        };
+        for ranges in [true, false] {
+            let (address, requests) = serve(files(), ranges);
+            for (name, text) in [("small.vcf.gz", &small), ("large.vcf.gz", &large), ("large.vcf", &large)] {
+                requests.lock().expect("log").clear();
+                let mut file = VariantFile::open(&PathBuf::from(format!("{address}/{name}"))).expect("open");
+                file.seek(|_| &[5_000]);
+                assert_eq!(rest(&mut file), records(text), "{name}, ranges: {ranges}");
+                let log = requests.lock().expect("log").clone();
+                match (name, ranges) {
+                    ("small.vcf.gz", true) => assert_eq!(log.len(), 1, "{log:?}"),
+                    // One asks for a range and is refused it, one streams.
+                    (_, false) => assert_eq!(log.len(), 2, "{log:?}"),
+                    _ => assert!(log.iter().all(|(_, range)| range.is_some()), "{log:?}"),
+                }
+            }
+        }
+        let (address, _) = serve(files(), true);
+        assert!(VariantFile::open(&PathBuf::from(format!("{address}/absent.vcf.gz"))).is_err());
+    }
+
+    /// What a file holds says what it is, not its name.
+    #[test]
+    fn a_file_is_read_by_what_it_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = vcf(50);
+        for (name, bytes) in [
+            ("text.vcf.gz", text.clone().into_bytes()),
+            ("blocks.vcf", bgzf::compress(text.as_bytes(), 500)),
+            ("blocks.bcf", bgzf::compress(text.as_bytes(), 1)),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("write");
+            let mut file = VariantFile::open(&path).expect("open");
+            assert_eq!(file.format(), VariantFormat::Vcf, "{name}");
+            file.scan();
+            assert_eq!(rest(&mut file), records(&text), "{name}");
+        }
+        let empty = dir.path().join("empty.vcf");
+        std::fs::write(&empty, b"").expect("write");
+        assert!(VariantFile::open(&empty).is_err());
+    }
+}

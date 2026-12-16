@@ -198,6 +198,7 @@ fn fnv1a64_hex8(bytes: &[u8]) -> String {
 
 /// Core implementation that takes args as parameter
 fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
+    gnomon::files::forget_remote_text();
     // Initialize the Rayon global thread pool to use all available cores.
     // Routed through the shared, idempotent helper so that the multi-phase
     // `gnomon all` driver (where the VCF→PLINK conversion may have already

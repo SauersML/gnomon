@@ -19,15 +19,18 @@ use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 // construct `EnsurePlinkOptions { inferred_sex: Some(...) }` without a
 // direct dependency on `convert_genome`.
 pub use convert_genome::cli::Sex as ConvertSex;
-use flate2::read::MultiGzDecoder;
 use infer_sex::{GenomeBuild, InferredSex};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::reader::{BLOCKS_PER_WORKER, VariantFile};
+use crate::reader::object::Object;
+use crate::reader::stream::{Bytes, InflatedStream};
 use crate::terms::infer_first_sample_sex;
 
 /// Where each reference genome can be downloaded, the most reliable first.
@@ -101,8 +104,8 @@ pub fn detect_input_format(path: &Path) -> Option<InputFormat> {
     }
 
     // Check if it's a prefix pointing to a PLINK fileset, of either version.
-    if !path_str.ends_with(".vcf") && !path_str.ends_with(".vcf.gz") && !path_str.ends_with(".bcf")
-    {
+    let is_vcf = [".vcf", ".vcf.gz", ".vcf.bgz"].iter().any(|extension| path_str.ends_with(extension));
+    if !is_vcf && !path_str.ends_with(".bcf") {
         // Not `with_extension`: a prefix may carry dots of its own
         // (`acaf_threshold.chr22`), which that would truncate.
         let stem =
@@ -116,7 +119,7 @@ pub fn detect_input_format(path: &Path) -> Option<InputFormat> {
     }
 
     // Check for VCF format
-    if path_str.ends_with(".vcf") || path_str.ends_with(".vcf.gz") {
+    if is_vcf {
         return Some(InputFormat::Vcf);
     }
 
@@ -125,9 +128,17 @@ pub fn detect_input_format(path: &Path) -> Option<InputFormat> {
         return Some(InputFormat::Bcf);
     }
 
-    // Directory (could contain PLINK files)
+    // A directory holds PLINK filesets, or the VCF and BCF parts of one cohort.
     if path.is_dir() {
-        return Some(InputFormat::Plink);
+        let holds_filesets = fs::read_dir(path).ok()?.flatten().any(|entry| {
+            let entry = entry.path();
+            entry.extension().is_some_and(|extension| extension == "bed" || extension == "pgen")
+        });
+        return Some(if !holds_filesets && crate::files::list_variant_paths(path).is_ok() {
+            InputFormat::Vcf
+        } else {
+            InputFormat::Plink
+        });
     }
 
     None
@@ -231,45 +242,30 @@ fn download_reference(
     .into())
 }
 
-/// The empty block that ends every complete BGZF file (SAM/BAM specification).
-const BGZF_EOF_BLOCK: [u8; 28] = [
-    0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, 0x42, 0x43, 0x02, 0x00,
-    0x1b, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
 
 /// Decompresses a gzipped file into `dest`, which appears only once complete.
 ///
 /// Every gzip member is read. Ensembl's indexed references are BGZF, a series of
-/// members, and a single-member decoder kept only the first 64 KiB of chr1. A BGZF
-/// file must also end in its end-of-file block, so one cut at a member boundary,
-/// which still decodes cleanly, is refused instead of published as a shorter genome.
+/// members, which are inflated in parallel, and a single-member decoder kept only the
+/// first 64 KiB of chr1. A BGZF file cut at a member boundary, which still decodes
+/// cleanly, is refused by its missing end-of-file block instead of published as a
+/// shorter genome.
 fn decompress_gz(src: &Path, dest: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut input = File::open(src)?;
-    let mut header = Vec::with_capacity(16);
-    (&mut input).take(16).read_to_end(&mut header)?;
-    let is_bgzf =
-        header.len() >= 14 && header[..4] == [0x1f, 0x8b, 0x08, 0x04] && &header[12..14] == b"BC";
-    if is_bgzf {
-        let len = input.metadata()?.len();
-        let mut tail = [0u8; BGZF_EOF_BLOCK.len()];
-        if len >= tail.len() as u64 {
-            input.seek(SeekFrom::Start(len - tail.len() as u64))?;
-            input.read_exact(&mut tail)?;
-        }
-        if tail != BGZF_EOF_BLOCK {
-            return Err(format!(
-                "'{}' is BGZF but lacks its end-of-file block; the download is incomplete",
-                src.display()
-            )
-            .into());
-        }
+    let failed = |err: io::Error| format!("Decompressing '{}': {err}", src.display());
+    let mut stream = InflatedStream::whole(Arc::new(Object::open(src)?)).map_err(failed)?;
+    if !stream.is_bgzf() {
+        return Err(format!("'{}' is not a gzip file", src.display()).into());
     }
-    input.seek(SeekFrom::Start(0))?;
-    let mut decoder = MultiGzDecoder::new(BufReader::with_capacity(1 << 20, input));
+    let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER;
     crate::output::write_atomically(dest, |writer| {
-        io::copy(&mut decoder, writer)?;
+        let mut text = Bytes::default();
+        while stream.fill(&mut text, blocks)? {
+            writer.write_all(text.filled())?;
+            text.clear();
+        }
         Ok(())
-    })?;
+    })
+    .map_err(failed)?;
     Ok(())
 }
 
@@ -811,24 +807,8 @@ pub fn ensure_plink_format_with_options(
 }
 
 /// The number of samples a VCF or BCF header lists.
-fn variant_file_sample_count(
-    path: &Path,
-    format: InputFormat,
-) -> Result<usize, Box<dyn Error + Send + Sync>> {
-    use std::io::BufRead;
-
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
-    let gzipped = reader.fill_buf()?.starts_with(&[0x1f, 0x8b]);
-    let header = match (format, gzipped) {
-        (InputFormat::Bcf, true) => noodles_bcf::io::Reader::new(reader).read_header()?,
-        (InputFormat::Bcf, false) => noodles_bcf::io::Reader::from(reader).read_header()?,
-        (_, true) => noodles_vcf::io::Reader::new(std::io::BufReader::new(
-            flate2::read::MultiGzDecoder::new(reader),
-        ))
-        .read_header()?,
-        (_, false) => noodles_vcf::io::Reader::new(reader).read_header()?,
-    };
-    Ok(header.sample_names().len())
+fn variant_file_sample_count(path: &Path) -> Result<usize, Box<dyn Error + Send + Sync>> {
+    Ok(VariantFile::open(path)?.sample_names().len())
 }
 
 /// Variant of [`ensure_plink_format_with_options`] that keeps the conversion cache
@@ -868,7 +848,7 @@ pub fn ensure_plink_format_in(
         InputFormat::Vcf | InputFormat::Bcf => {
             // Conversion writes one genome, so a cohort would be merged into a single
             // sample. Refuse before anything else, a cached conversion included.
-            let sample_count = variant_file_sample_count(input_path, format)?;
+            let sample_count = variant_file_sample_count(input_path)?;
             if sample_count > 1 {
                 return Err(format!(
                     "'{}' has {sample_count} samples, but converting a VCF or BCF writes a single-sample genome and would merge them. Score a multi-sample VCF without --panel to read it natively, or convert a multi-sample BCF to VCF.gz or PLINK first.",
@@ -1066,6 +1046,7 @@ pub fn ensure_plink_format_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::bgzf::{EOF_BLOCK, compress};
     use std::path::Path;
 
     /// Converting writes one genome, so a two-sample VCF or BCF must fail loudly
@@ -1098,7 +1079,15 @@ mod tests {
         }
         writer.try_finish().unwrap();
 
-        for path in [&vcf_path, &bcf_path] {
+        // Imputation servers declare GP with a count other than the one VCF 4.3 reserves.
+        let imputed_path = dir.path().join("imputed.vcf.gz");
+        let imputed = std::fs::read_to_string(&vcf_path).unwrap().replace(
+            "##fileformat=VCFv4.2\n",
+            "##fileformat=VCFv4.3\n##FORMAT=<ID=GP,Number=.,Type=Float,Description=\"Probabilities\">\n",
+        );
+        std::fs::write(&imputed_path, compress(imputed.as_bytes(), 100)).unwrap();
+
+        for path in [&vcf_path, &bcf_path, &imputed_path] {
             let error = ensure_plink_format(path, None, Some("GRCh38"), None)
                 .expect_err("a two-sample input must be refused")
                 .to_string();
@@ -1193,8 +1182,8 @@ mod tests {
             // Dropping the writer flushes the last block and the end-of-file block.
         }
         assert_eq!(
-            &compressed[compressed.len() - BGZF_EOF_BLOCK.len()..],
-            &BGZF_EOF_BLOCK[..]
+            &compressed[compressed.len() - EOF_BLOCK.len()..],
+            &EOF_BLOCK[..]
         );
         let src = dir.path().join("reference.fa.gz");
         fs::write(&src, &compressed).unwrap();
@@ -1203,7 +1192,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&whole).unwrap(), text);
 
         // Without its end-of-file block, every remaining member still decodes cleanly.
-        fs::write(&src, &compressed[..compressed.len() - BGZF_EOF_BLOCK.len()]).unwrap();
+        fs::write(&src, &compressed[..compressed.len() - EOF_BLOCK.len()]).unwrap();
         let cut = dir.path().join("cut.fa");
         assert!(decompress_gz(&src, &cut).is_err());
         assert!(!cut.exists(), "an incomplete reference is never published");

@@ -45,6 +45,33 @@ impl BedReadPlan {
     /// are wider than the gap, so their plans stay exact.
     pub(crate) const MAX_GAP: u64 = 64 * 1024;
 
+    /// A plan over byte `ranges`, which ascend and are disjoint, each read whole. A long scan
+    /// asks for more bytes a request, so that it makes fewer of them.
+    pub(crate) fn over(ranges: impl IntoIterator<Item = std::ops::Range<u64>>) -> Self {
+        let ranges: Vec<std::ops::Range<u64>> = ranges.into_iter().collect();
+        let total: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        let longest = (total / 256).clamp(Self::MAX_RANGE as u64, 4 * Self::MAX_RANGE as u64);
+        // The header's place is an empty range, which no byte lies in.
+        let mut planned = vec![(0, 0usize)];
+        for range in ranges {
+            let mut start = range.start;
+            while start < range.end {
+                let length = (range.end - start).min(longest);
+                planned.push((start, length as usize));
+                start += length;
+            }
+        }
+        Self {
+            ranges: planned,
+            by_start: None,
+        }
+    }
+
+    /// Whether the plan holds nothing but its header.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ranges.len() == 1
+    }
+
     /// Local shared filesystems benefit from large positional reads instead of
     /// one blocking page fault per marker. Coalesce nearby requests, retaining
     /// the same 2 MiB range bound and never reading beyond the file.
@@ -146,7 +173,7 @@ impl BedReadPlan {
 
     /// Index of the range containing `offset`; reads outside the plan are errors.
     fn index_of(&self, offset: u64) -> Result<usize, PipelineError> {
-        let outside = || PipelineError::Io("Read outside required BED rows".into());
+        let outside = || PipelineError::Io("Read outside the planned ranges".into());
         let index = match &self.by_start {
             None => self
                 .ranges
@@ -456,7 +483,7 @@ fn fetch_exact(fetch: &SegmentFetch, start: u64, length: usize) -> Result<Vec<u8
     let data = fetch(start, length)?;
     if data.len() != length {
         return Err(PipelineError::Io(
-            "BED range returned an incorrect length".into(),
+            "A planned range returned an incorrect length".into(),
         ));
     }
     Ok(data)
@@ -588,6 +615,30 @@ mod tests {
             large.ranges[1..].iter().map(|&(_, n)| n).sum::<usize>(),
             BedReadPlan::MAX_RANGE * 3 + 1
         );
+    }
+
+    /// A plan over ranges serves every byte of them, the object's first included, and no other.
+    #[test]
+    fn a_plan_over_ranges_covers_them_and_nothing_else() {
+        let long = 3 * BedReadPlan::MAX_RANGE as u64;
+        let plan = BedReadPlan::over([0..10, 50..50 + long]);
+        assert_eq!(plan.ranges[..2], [(0, 0), (0, 10)]);
+        assert_eq!(plan.ranges.len(), 5);
+        assert_eq!(plan.index_of(0).unwrap(), 1);
+        assert!(plan.index_of(10).is_err());
+        assert_eq!(plan.index_of(50 + long - 1).unwrap(), 4);
+        assert!(plan.index_of(50 + long).is_err());
+        assert!(BedReadPlan::over([]).is_empty());
+        let reader = PlannedReader::new(plan, fetcher(|start, n| Ok(pattern(start, n))));
+        let mut read = vec![0; 10];
+        reader.read_at(0, &mut read).unwrap();
+        assert_eq!(read, pattern(0, 10));
+        let mut read = vec![0; long as usize];
+        reader.read_at(50, &mut read).unwrap();
+        assert!(read == pattern(50, long as usize));
+        // Eight MiB is the most one request of a long scan asks for.
+        let scan = BedReadPlan::over([0..1 << 34]);
+        assert_eq!(scan.ranges[1], (0, 4 * BedReadPlan::MAX_RANGE));
     }
 
     #[test]

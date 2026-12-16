@@ -38,6 +38,12 @@ pub mod cpu;
 
 mod range_fetch;
 
+/// VCF and BCF files, local or remote, as batches of whole records.
+pub(crate) mod reader;
+
+/// Genotypes of every format as one stream of batches of whole sites.
+pub mod calls;
+
 pub mod shared {
     pub use super::files;
 }
