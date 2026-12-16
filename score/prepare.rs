@@ -2715,6 +2715,16 @@ mod tests {
     }
 
     #[test]
+    fn a_keep_file_line_that_is_not_utf8_is_an_error_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let keep = dir.path().join("keep.txt");
+        std::fs::write(&keep, b"I0\nJos\xe9\nI1\n").unwrap();
+        let people = vec!["I0".to_string(), "I1".to_string()];
+        let error = resolve_person_subset(Some(&keep), people).unwrap_err().to_string();
+        assert!(error.contains("Line 2 of the keep file"), "{error}");
+    }
+
+    #[test]
     fn keep_files_name_people_by_iid_or_by_plink_fid_iid_rows() {
         let dir = tempfile::tempdir().unwrap();
         let iids: Vec<String> = ["I0", "I1", "I2", "I3"].map(String::from).to_vec();
@@ -4092,14 +4102,13 @@ fn resolve_person_subset(
             "> Subsetting individuals based on keep file: {}",
             path.display()
         );
-        let file = File::open(path).map_err(|e| PrepError::Io(e, path.to_path_buf()))?;
-        let reader = BufReader::new(file);
-        let lines_to_keep: AHashSet<String> = reader
-            .lines()
-            .filter_map(Result::ok)
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !is_keep_header(s))
-            .collect();
+        let bytes = std::fs::read(path).map_err(|e| PrepError::Io(e, path.to_path_buf()))?;
+        let text = std::str::from_utf8(&bytes).map_err(|e| {
+            let line = 1 + bytes[..e.valid_up_to()].iter().filter(|&&byte| byte == b'\n').count();
+            PrepError::Parse(format!("Line {line} of the keep file {} is not UTF-8.", path.display()))
+        })?;
+        let lines_to_keep: AHashSet<&str> =
+            text.lines().map(str::trim).filter(|line| !line.is_empty() && !is_keep_header(line)).collect();
         // index_people has checked that every row index fits u32.
         let iid_to_original_idx: AHashMap<&str, u32> = all_person_iids
             .iter()
@@ -4111,9 +4120,9 @@ fn resolve_person_subset(
         let mut missing_ids = Vec::new();
 
         for line in lines_to_keep {
-            match resolve_keep_line(&line, &iid_to_original_idx) {
+            match resolve_keep_line(line, &iid_to_original_idx) {
                 Some((original_idx, iid)) => found_people.push((original_idx, iid.to_string())),
-                None => missing_ids.push(line),
+                None => missing_ids.push(line.to_string()),
             }
         }
 
