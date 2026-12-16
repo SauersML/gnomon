@@ -4,6 +4,8 @@
 //! `gnomon score`, `gnomon project` and `gnomon terms --sex` over one copy and
 //! `gnomon all` over another, and compares what the two wrote byte for byte.
 
+mod calibrate;
+
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsStr;
