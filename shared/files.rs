@@ -4096,7 +4096,8 @@ mod tests {
             ]);
             let source = HttpByteRangeSource::with_block_size(&url, 4).expect("source");
             let mut bytes = [0u8; 4];
-            source.read_at(0, &mut bytes).expect("the first range");
+            // One byte short of the block, whose end would fetch the next one ahead.
+            source.read_at(0, &mut bytes[..3]).expect("the first range");
             let read = source.read_at(4, &mut bytes);
             server.join().expect("HTTP server");
             match read {
