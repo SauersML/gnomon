@@ -148,14 +148,13 @@ impl VariantFile {
     pub(crate) fn seek<'p>(&mut self, positions: impl Fn(&str) -> &'p [u32]) {
         match self.sought(positions) {
             Some((index, stretches)) => {
-                let blocks: u64 = stretches.iter().map(compressed_len).sum();
                 eprintln!(
-                    "> Reading {:.1} of {:.1} MiB of '{}', in {} stretches its index '{}' gives.",
-                    blocks as f64 / (1 << 20) as f64,
-                    self.object.len().unwrap_or(0) as f64 / (1 << 20) as f64,
-                    self.path().display(),
+                    "> Reading {} stretches of '{}' by its index '{}': {:.1} of {:.1} MiB, besides the block each ends in.",
                     stretches.len(),
+                    self.path().display(),
                     index.display(),
+                    len_before_last_blocks(&stretches) as f64 / (1 << 20) as f64,
+                    self.object.len().unwrap_or(0) as f64 / (1 << 20) as f64,
                 );
                 self.read_only(stretches);
             }
@@ -250,15 +249,15 @@ impl VariantFile {
         };
         let contigs = self.header.string_maps().contigs();
         let stretches = index.stretches(|number| contigs.get_index(number), positions);
-        let needed: u64 = stretches.iter().map(compressed_len).sum();
         // Reading all of a file checks all of it, which is worth a twentieth of the work.
-        (needed < len / 20 * 19).then_some((path, stretches))
+        (len_before_last_blocks(&stretches) < len / 20 * 19).then_some((path, stretches))
     }
 }
 
-/// About how many compressed bytes a stretch takes.
-fn compressed_len(stretch: &Range<Place>) -> u64 {
-    stretch.end.block - stretch.start.block + if stretch.end.within > 0 { bgzf::MAX_DATA_LEN as u64 / 4 } else { 0 }
+/// The compressed bytes that `stretches` take ahead of the block each ends in, whose length is
+/// known only once it is read.
+fn len_before_last_blocks(stretches: &[Range<Place>]) -> u64 {
+    stretches.iter().map(|stretch| stretch.end.block - stretch.start.block).sum()
 }
 
 fn layout_of(format: VariantFormat, header: &noodles_vcf::Header) -> Layout<'_> {
