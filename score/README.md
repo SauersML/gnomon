@@ -78,6 +78,21 @@ Results are written to a temporary file in their destination directory
 and renamed into place once complete, so another process never reads a partial
 `.sscore`.
 
+#### Reference panels
+
+`--panel PANEL.vcf` places each SNV call of a DTC file or a single-sample VCF or BCF on
+the panel's alleles at its site before scoring. A call that fits none of them, or fits
+only once complemented, is left missing, so an A/C call at a site the panel knows as A>G
+is never scored as A/G. Indels and sites the panel lacks pass through as called. The
+conversion reads a reference genome: `--reference PATH`, or a download without it.
+
+Two header lines of an input VCF or BCF change this. `##pgsStrandFlipPrior=<p>` gives the
+probability that a site is reported on the other strand. From 0.01, a call that fits only
+once complemented is complemented; above 0, an A/T or C/G homozygote is kept, complemented
+or left missing by the panel's allele frequency. `##pgsAbsentGenotypes=HomRef` says the
+input is a complete call set, so the panel sites it does not mention are homozygous
+reference.
+
 #### Per-block partial scores
 
 `--blocks` adds, beside each score, the same weighted sum restricted to each block

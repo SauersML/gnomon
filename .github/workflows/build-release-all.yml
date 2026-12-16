@@ -115,14 +115,10 @@ jobs:
         if: matrix.use_zig == true
         shell: bash
         run: |
-          python3 -m pip install --user ziglang
+          # Pinned: zig 0.17's clang rejects the -mevex512 that 0.16 needs below.
+          python3 -m pip install --user ziglang==0.16.0
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          cargo +nightly install cargo-zigbuild --locked
-
-      - name: Enable vendored OpenSSL for old-glibc Linux builds
-        if: matrix.use_zig == true
-        shell: bash
-        run: cargo +nightly add openssl@0.10.79 --features vendored
+          cargo +nightly install cargo-zigbuild --version 0.23.4 --locked
 
       - name: Build and package binaries
         shell: bash
@@ -191,9 +187,8 @@ jobs:
             build_cmd+=(zigbuild)
           else
             build_cmd+=(build)
-            build_cmd+=(--locked)
           fi
-          build_cmd+=(--release --target "$TARGET" --bin gnomon)
+          build_cmd+=(--locked --release --target "$TARGET" --bin gnomon)
 
           echo "::group::Build release binaries"
           "${build_cmd[@]}"

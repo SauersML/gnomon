@@ -105,7 +105,7 @@ blake3 = "1.8.4"
 fs4 = "0.13.1"
 
 infer_sex = "0.1.0"
-convert_genome = { version = "0.3.4", git = "https://github.com/SauersML/convert_genome", rev = "b3c504336cb2377f053f387dcf166d544799def7" }
+convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "d56a7700d36795404896e64173ef19cd84dc4962" }
 
 planus = "=1.1.1" # cf. https://github.com/pola-rs/polars/issues/24208
 
