@@ -588,8 +588,8 @@ fn bases(mut state: u64, len: usize) -> String {
 
 /// A man's consumer file, which writes what he carries and never an allele he lacks, scores and
 /// stands on a model's components as his PLINK and VCF files do: on the score's build, lifted to it,
-/// with calls placed on a panel, and written on the opposite strand. A file too short to show its
-/// build is refused.
+/// with calls placed on a panel, and written on the opposite strand. Each run says how many of its
+/// lines cannot be read. A file too short to show its build is refused.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
@@ -711,6 +711,8 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             let position = row.position as usize - shift;
             calls.push_str(&format!("rs{index}\t{}\t{position}\t{genotype}\n", row.chromosome));
         }
+        let broken = if name == "same_build" { 300 } else { 0 };
+        (0..broken).for_each(|index| calls.push_str(&format!("broken{index}\t1\t{}\n", 1001 + index)));
         let file = dir.path().join(format!("{name}.txt"));
         fs::write(&file, calls).unwrap();
         let out = dir.path().join("out").join(name);
@@ -735,6 +737,12 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             continue;
         }
         assert_success(&output);
+        // The second run takes the stored conversion.
+        for output in [&output, &command.output().unwrap()] {
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(said.contains("> Warning: 300 of 2707 record(s) of the input could not be read"), broken > 0, "{name}: {said}");
+            assert_eq!(said.contains("could not be read"), broken > 0, "{name}: {said}");
+        }
         // The converter names the person after the file.
         let want = want.replace("P1\t", &format!("{name}\t"));
         assert_eq!(fs::read_to_string(with_suffix(&out, "sscore")).unwrap(), want);

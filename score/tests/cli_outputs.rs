@@ -774,8 +774,8 @@ fn score_says_how_many_gps_add_up_to_too_little() -> TestResult {
 }
 
 /// A genome scores alike read directly, converted for a panel, and from the stored conversion, with
-/// the calls of its failed records and without, and each run says how many those are. None says
-/// what the person's sex is, or where they lack an allele.
+/// the calls of its failed records and without, and each run says how many those are, and that a
+/// call without a read is missing. None says what the person's sex is, or where they lack an allele.
 #[test]
 fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     let dir = tempdir()?;
@@ -784,6 +784,7 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
         ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Allele number\">\n\
         ##FILTER=<ID=q10,Description=\"Quality below 10\">\n\
         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n";
     let (mut sample, mut panel) = (header.to_string(), header.to_string());
     // The first row names an allele that no variant there has.
@@ -796,6 +797,9 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
         panel.push_str(&format!("1\t{position}\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n"));
         score.push_str(&format!("1:{position}\tG\tA\t1\n"));
     }
+    sample.push_str("1\t15100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/0:0\n");
+    panel.push_str("1\t15100\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n");
+    score.push_str("1:15100\tG\tA\t1\n");
     // No heterozygous call on X tells a man.
     for index in 0..200 {
         sample.push_str(&format!("X\t{}\t.\tA\tG\t50\tPASS\t.\tGT\t1/1\n", 3_000_000 + 10 * index));
@@ -806,8 +810,8 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     }
     let option = "--set-failed-calls-missing";
     for (missing, said, row) in [
-        (false, "Their calls count all the same", "sample\t2250.0\t0\n"),
-        (true, "Their calls are missing", "sample\t1500.0\t500\n"),
+        (false, "Their calls count all the same", "sample\t2250.0\t1\n"),
+        (true, "Their calls are missing", "sample\t1500.0\t501\n"),
     ] {
         for (name, panel) in [("direct", false), ("converted", true), ("stored", true)] {
             let out = format!("{name}_{missing}");
@@ -833,6 +837,8 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             assert!(!messages.to_lowercase().contains("male") && !messages.contains("1:100"), "{messages}");
             let line = messages.lines().find(|line| line.contains("failed a filter")).ok_or(messages.clone())?;
             assert!(line.contains("> 500 ") && line.contains("(q10 500)") && line.contains(said), "{out}: {line}");
+            let line = messages.lines().find(|line| line.contains("has no data for them")).ok_or(messages.clone())?;
+            assert!(line.starts_with("> Warning: 1 call(s) "), "{out}: {line}");
             let scores = fs::read_to_string(dir.path().join(format!("{out}.sscore")))?;
             assert!(scores.ends_with(row), "{out}: {scores}");
         }

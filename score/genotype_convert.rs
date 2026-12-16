@@ -509,11 +509,33 @@ fn conversion_report(conversion: &Path) -> Result<serde_json::Value, Box<dyn Err
         .map_err(|reason| format!("The conversion report '{}' cannot be read: {reason}", path.display()).into())
 }
 
-/// Says how many records of a VCF or BCF failed a filter, from the report of its conversion.
-fn report_failed_filters(conversion: &Path, missing: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
+/// What the converter's report counts of a file's records.
+#[derive(serde::Deserialize)]
+struct ConvertedRecords {
+    /// Those that could be read.
+    total_records: u64,
+    parse_errors: u64,
+    calls_without_reads: u64,
+    #[serde(flatten)]
+    failed: FailedFilters,
+}
+
+/// Says what a conversion left out, from its report: the records that it could not read, the calls
+/// that the file has no data for and, of a VCF or BCF, how many records failed a filter.
+fn report_losses(conversion: &Path, missing: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut report = conversion_report(conversion)?;
-    let failed: FailedFilters = serde_json::from_value(report["statistics"].take())?;
-    failed.report("converted", missing);
+    let records: ConvertedRecords = serde_json::from_value(report["statistics"].take())?;
+    if records.parse_errors > 0 {
+        let all = records.total_records + records.parse_errors;
+        eprintln!("> Warning: {} of {all} record(s) of the input could not be read and are left out.", records.parse_errors);
+    }
+    if records.calls_without_reads > 0 {
+        eprintln!(
+            "> Warning: {} call(s) are missing because the file has no data for them: a DP of 0, or a GP of zeros alone.",
+            records.calls_without_reads
+        );
+    }
+    records.failed.report("converted", missing);
     Ok(())
 }
 
@@ -827,7 +849,7 @@ pub fn ensure_plink_format(
                     "> Using cached PLINK conversion from '{}'",
                     generation.display()
                 );
-                report_failed_filters(&generation, set_failed_calls_missing)?;
+                report_losses(&generation, set_failed_calls_missing)?;
                 return Ok(cache_prefix);
             }
 
@@ -899,7 +921,7 @@ pub fn ensure_plink_format(
                 "> Conversion complete. Cache stored at '{}'",
                 generation.display()
             );
-            report_failed_filters(&generation, set_failed_calls_missing)?;
+            report_losses(&generation, set_failed_calls_missing)?;
 
             Ok(cache_prefix)
         }
@@ -916,6 +938,7 @@ pub fn ensure_plink_format(
                     "> Using cached PLINK conversion from '{}'",
                     generation.display()
                 );
+                report_losses(&generation, false)?;
                 return Ok(cache_prefix);
             }
 
@@ -985,6 +1008,7 @@ pub fn ensure_plink_format(
                 "> Conversion complete. Cache stored at '{}'",
                 generation.display()
             );
+            report_losses(&generation, false)?;
             Ok(cache_prefix)
         }
     }
