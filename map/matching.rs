@@ -590,28 +590,34 @@ pub(crate) struct Match {
 
 /// Picks one record for each model variant, in model order. Of several records that
 /// name one variant, the one in the dataset's own allele order wins, then the first.
-pub(crate) fn resolve(mut candidates: Vec<Candidate>, conventions: Conventions) -> Vec<Match> {
+/// Rows that repeat a variant take its records in turn, as they came in the fit.
+pub(crate) fn resolve(
+    mut candidates: Vec<Candidate>,
+    conventions: Conventions,
+    model: &ProjectionModel,
+) -> Vec<Match> {
     let odd = |fit: Fit| {
         conventions
             .swapped
             .is_some_and(|swapped| fit.swapped != swapped)
     };
     candidates.sort_unstable_by_key(|found| (found.row, odd(found.fit), found.source));
-    let mut matches: Vec<Match> = Vec::with_capacity(candidates.len());
-    for found in candidates {
-        let row = found.row as usize;
-        if matches.last().is_some_and(|last| last.row == row) {
-            continue;
-        }
-        if let Some(swapped) = conventions.read(found.fit) {
-            matches.push(Match {
-                row,
-                source: found.source,
-                swapped,
-            });
-        }
-    }
-    matches
+    candidates
+        .chunk_by(|a, b| a.row == b.row)
+        .filter_map(|claims| {
+            let row = claims[0].row as usize;
+            claims
+                .iter()
+                .filter_map(|found| {
+                    Some(Match {
+                        row,
+                        source: found.source,
+                        swapped: conventions.read(found.fit)?,
+                    })
+                })
+                .nth(model.repeats_before(row))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -639,7 +645,7 @@ mod tests {
         let listing = match_bim_text(bim(dataset).as_bytes(), &model).unwrap();
         assert_eq!(listing.records, dataset.len() as u64);
         let conventions = listing.evidence.conventions();
-        resolve(listing.candidates, conventions)
+        resolve(listing.candidates, conventions, &model)
             .into_iter()
             .map(|found| (found.row, found.source, found.swapped))
             .collect()
@@ -762,6 +768,33 @@ mod tests {
         assert_eq!(matches[100..], [(100, 100, true)]);
     }
 
+    /// Files list some variants twice, with different calls.
+    #[test]
+    fn a_variant_listed_twice_keeps_its_two_records_apart() {
+        let twice = [key("1", 9_000, "C", "T"), key("1", 9_000, "C", "T")];
+        // The next chromosome starts where this one ends.
+        let next = [key("2", 9_000, "C", "T")];
+        let model = with(with(snps(100), &twice), &next);
+        let matches = found(&model, &model);
+        assert_eq!(
+            matches[100..],
+            [(100, 100, false), (101, 101, false), (102, 102, false)]
+        );
+        // One record is one of the two.
+        let once = with(with(snps(100), &twice[..1]), &next);
+        let matches = found(&model, &once);
+        assert_eq!(matches[100..], [(100, 100, false), (102, 101, false)]);
+    }
+
+    /// Where everyone has the reference allele, nobody has any of the others.
+    #[test]
+    fn a_row_of_the_reference_alone_speaks_for_every_alternate() {
+        let alternates = [key("1", 9_000, "C", "T"), key("1", 9_000, "C", "A")];
+        let model = with(snps(100), &alternates);
+        let matches = found(&model, &with(snps(100), &[key("1", 9_000, "0", "C")]));
+        assert_eq!(matches[100..], [(100, 100, true), (101, 100, true)]);
+    }
+
     #[test]
     fn chromosomes_match_under_all_their_names_and_rows_in_any_order() {
         let model = [
@@ -837,7 +870,7 @@ mod tests {
         assert_eq!(pieces.records, whole.records);
         let rows = |listing: Listing| {
             let conventions = listing.evidence.conventions();
-            resolve(listing.candidates, conventions)
+            resolve(listing.candidates, conventions, &model)
         };
         assert_eq!(rows(pieces), rows(whole));
 

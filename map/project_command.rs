@@ -294,7 +294,7 @@ impl<'a> Genotypes<'a> {
                 .check_build(model.genome_build(), stated_build)
                 .map_err(refused)?;
             let conventions = evidence.conventions();
-            *matches = resolve(candidates, conventions);
+            *matches = resolve(candidates, conventions, model);
             genotypes.visited = visited;
             genotypes.evidence = evidence;
             genotypes.conventions = Some(conventions);
@@ -603,7 +603,7 @@ impl<'a> RecordRounds<'a> {
             .check_build(self.model.genome_build(), self.stated_build)
             .map_err(refused)?;
         let conventions = *self.conventions.get_or_insert(evidence.conventions());
-        for found in resolve(std::mem::take(&mut self.candidates), conventions) {
+        for found in resolve(std::mem::take(&mut self.candidates), conventions, self.model) {
             let start = found.source as usize * self.people;
             self.dosages
                 .extend_from_slice(&self.held[start..start + self.people]);

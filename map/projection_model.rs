@@ -474,6 +474,21 @@ impl ProjectionModel {
         (&text[..tab], text.get(tab + 1..).unwrap_or(&[]))
     }
 
+    /// How many rows before this one hold the same variant.
+    pub(crate) fn repeats_before(&self, row: usize) -> usize {
+        let positions = self.positions();
+        if row == 0 || positions[row - 1] != positions[row] {
+            return 0;
+        }
+        let starts = self.meta.chromosomes.iter().map(|chromosome| chromosome.start);
+        let first = starts.filter(|&start| start <= row).max().unwrap_or(0);
+        (first..row)
+            .rev()
+            .take_while(|&other| positions[other] == positions[row])
+            .filter(|&other| self.alleles(other) == self.alleles(row))
+            .count()
+    }
+
     /// The variants the model holds, in row order.
     pub fn variant_keys(&self) -> Vec<VariantKey> {
         let text = |allele: &[u8]| String::from_utf8_lossy(allele).into_owned();

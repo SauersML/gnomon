@@ -492,6 +492,8 @@ strand. Some records need the rest of the file to be read correctly:
   told apart by the allele order that 99% of the other records follow.
 * A `.bim` row with allele `0`, or a VCF record with ALT `.` or `<NON_REF>`, says
   that everyone called there has two copies of the allele it names.
+* A model fitted on a file that lists a variant twice holds it twice, and its rows
+  take the records of that variant in turn.
 
 **What is refused.** Genotypes on another genome build than the model, by the
 contig lengths, the positions, `--build`, or alleles that do not fit. And files
