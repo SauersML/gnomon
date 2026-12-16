@@ -1,11 +1,13 @@
 //! Sites where a file holds one allele alone, because nobody in it carries another: `0` in a
-//! `.bim`, an ALT of `.` in a VCF or `.pvar`. The same people must score the same whether or not the file
-//! names the allele they lack.
+//! `.bim`, an ALT of `.` in a VCF or `.pvar`. The same people must score the same whether or not
+//! the file names the allele they lack.
 
 use super::cli_outputs::{SCORE_BIN, assert_success, run, with_suffix};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::process::Command;
 use tempfile::tempdir;
 
 /// Everyone's calls at one site, as copies of ALT (`None` is a missing call), with the alleles
@@ -212,6 +214,22 @@ fn people_score_alike_where_some_sites_hold_one_allele() {
     assert_every_format_scores(&rows, 0, weights, &want);
 }
 
+/// Two records of one variant, where the first names one allele: a call beside a missing one counts,
+/// calls that agree count once, and calls that disagree leave the person missing.
+#[test]
+fn records_repeating_a_variant_score_alike_whether_or_not_each_names_both_alleles() {
+    let rows = [
+        row(1010, "A", &["G"], &[Some(0)]),
+        row(1010, "A", &["G"], &[Some(1)]),
+        row(1040, "C", &["T"], &[None]),
+        row(1040, "C", &["T"], &[Some(1)]),
+        row(1070, "G", &["A"], &[Some(0)]),
+        row(1070, "G", &["A"], &[Some(0)]),
+    ];
+    let weights = "1:1010\tG\tA\t1\n1:1040\tT\tC\t10\n1:1070\tG\tA\t100\n";
+    assert_every_format_scores(&rows, 0, weights, &expected(3, &[("210.0", 1)]));
+}
+
 /// A man's X, called as one allele or as two copies of it.
 #[test]
 fn a_mans_x_scores_alike_whether_or_not_the_allele_he_lacks_is_named() {
@@ -227,9 +245,145 @@ fn a_mans_x_scores_alike_whether_or_not_the_allele_he_lacks_is_named() {
     let weights = "X:5000000\tA\tG\t1\nX:5000100\tT\tC\t10\nX:5000200\tA\tG\t100\n";
     assert_every_format_scores(&rows, 1, weights, &expected(3, &[("202.0", 0)]));
     // A VCF counts a haploid call as the one copy it writes, named ALT or not.
-    let dir = tempdir().unwrap();
     for unseen in [Unseen::Named, Unseen::Unnamed] {
+        let dir = tempdir().unwrap();
         write_vcf(dir.path(), &rows, ["0", "?", "1"], unseen);
         assert_eq!(score(dir.path(), "P.vcf", weights), expected(3, &[("101.0", 0)]));
+    }
+}
+
+/// `len` made-up bases, the same on every run.
+#[cfg(target_os = "linux")]
+fn bases(mut state: u64, len: usize) -> String {
+    let next = |_| {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ["A", "C", "G", "T"][(state >> 62) as usize]
+    };
+    (0..len).map(next).collect()
+}
+
+/// A man's consumer file, which writes what he carries and never an allele he lacks, scores as his
+/// PLINK and VCF files do: on the score's build, lifted to it, and with calls placed on a panel.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
+    /// How far GRCh38 positions lie past GRCh37 ones here.
+    const SHIFT: usize = 500;
+    let old: Vec<(&str, String)> = vec![("1", bases(1, 52_000)), ("X", bases(2, 9_000))];
+    let new: Vec<(&str, String)> = old
+        .iter()
+        .zip(3..)
+        .map(|((name, sequence), seed)| (*name, bases(seed, SHIFT) + sequence))
+        .collect();
+    let base = |chromosome: &str, position: u32| {
+        let sequence = &new.iter().find(|(name, _)| *name == chromosome).unwrap().1;
+        &sequence[position as usize - 1..position as usize]
+    };
+    let site = |chromosome: &'static str, position: u32, palindrome: bool, copies: &'static [Option<u8>]| {
+        let (reference, alternates): (_, &[&str]) = match (base(chromosome, position), palindrome) {
+            ("A", false) => ("A", &["G"]),
+            ("C", false) => ("C", &["T"]),
+            ("G", false) => ("G", &["A"]),
+            ("T", false) => ("T", &["C"]),
+            ("A", true) => ("A", &["T"]),
+            ("C", true) => ("C", &["G"]),
+            ("G", true) => ("G", &["C"]),
+            _ => ("T", &["A"]),
+        };
+        Row { chromosome, position, reference, alternates, copies }
+    };
+    let rows = [
+        site("1", 1000, false, &[Some(0)]),
+        site("1", 1040, false, &[Some(1)]),
+        site("1", 1080, false, &[Some(2)]),
+        site("1", 1120, true, &[Some(0)]),
+        site("1", 1160, false, &[None]),
+        site("X", 1000, false, &[Some(0)]),
+        site("X", 1040, false, &[Some(2)]),
+    ];
+    // The score counts REF where `true`, and ALT elsewhere.
+    let effects = [(true, 1), (true, 10), (false, 100), (true, 1000), (false, 10000), (true, 100000), (false, 1000000)];
+    let weights: String = rows
+        .iter()
+        .zip(effects)
+        .map(|(row, (counts_reference, weight))| {
+            let (reference, alternate) = (row.reference, row.alternates[0]);
+            let (effect, other) = if counts_reference { (reference, alternate) } else { (alternate, reference) };
+            format!("{}:{}\t{effect}\t{other}\t{weight}\n", row.chromosome, row.position)
+        })
+        .collect();
+    let want = expected(7, &[("2202212.0", 1)]);
+    assert_every_format_scores(&rows, 1, &weights, &want);
+
+    // Unscored calls enough for the converter to tell the file's build and strand.
+    let filler: Vec<Row> = (0..2400u32)
+        .map(|index| site("1", 2000 + 20 * index, false, if index % 2 == 0 { &[Some(0)] } else { &[Some(1)] }))
+        .collect();
+    let dir = tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let references = cache.join("convert_genome/refs");
+    let chains = cache.join("convert_genome/chains");
+    fs::create_dir_all(&references).unwrap();
+    fs::create_dir_all(&chains).unwrap();
+    for (file, genome) in [("hg19.fa", &old), ("hg38.fa", &new)] {
+        let text: String = genome.iter().map(|(name, sequence)| format!(">chr{name}\n{sequence}\n")).collect();
+        fs::write(references.join(file), text).unwrap();
+    }
+    let chain: String = old
+        .iter()
+        .zip(1..)
+        .map(|((name, sequence), id)| {
+            let (from, to) = (sequence.len(), sequence.len() + SHIFT);
+            format!("chain 1000 chr{name} {from} + 0 {from} chr{name} {to} + {SHIFT} {to} {id}\n{from}\n\n")
+        })
+        .collect();
+    fs::write(chains.join("hg19ToHg38.over.chain"), chain).unwrap();
+    let panel = dir.path().join("sites.vcf");
+    let sites: String = rows[..2]
+        .iter()
+        .map(|row| format!("chr1\t{}\t.\t{}\t{}\t.\tPASS\t.\n", row.position, row.reference, row.alternates[0]))
+        .collect();
+    fs::write(
+        &panel,
+        format!("##fileformat=VCFv4.2\n##contig=<ID=chr1>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n{sites}"),
+    )
+    .unwrap();
+
+    fs::write(dir.path().join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
+    for (name, shift, panel) in [("same_build", 0, None), ("lifted", SHIFT, None), ("on_a_panel", 0, Some(&panel))] {
+        let mut calls = String::from("# rsid\tchromosome\tposition\tgenotype\n");
+        for (index, row) in filler.iter().chain(&rows).enumerate() {
+            let (reference, alternate) = (row.reference, row.alternates[0]);
+            let genotype = match row.copies[0] {
+                None => "--".to_string(),
+                Some(0) if row.chromosome == "X" => reference.to_string(),
+                Some(_) if row.chromosome == "X" => alternate.to_string(),
+                Some(0) => reference.repeat(2),
+                Some(1) => format!("{reference}{alternate}"),
+                Some(_) => alternate.repeat(2),
+            };
+            let position = row.position as usize - shift;
+            calls.push_str(&format!("rs{index}\t{}\t{position}\t{genotype}\n", row.chromosome));
+        }
+        let file = dir.path().join(format!("{name}.txt"));
+        fs::write(&file, calls).unwrap();
+        let out = dir.path().join("out").join(name);
+        let mut command = Command::new(SCORE_BIN);
+        command
+            .current_dir(dir.path())
+            .env("XDG_CACHE_HOME", &cache)
+            .args([dir.path().join("w.tsv"), file])
+            .arg("--reference")
+            .arg(references.join("hg38.fa"))
+            .arg("--emit-components")
+            .arg("--out")
+            .arg(&out);
+        if let Some(panel) = panel {
+            command.arg("--panel").arg(panel);
+        }
+        assert_success(&command.output().unwrap());
+        // The converter names the person after the file.
+        let want = want.replace("P1\t", &format!("{name}\t"));
+        assert_eq!(fs::read_to_string(with_suffix(&out, "sscore")).unwrap(), want);
     }
 }

@@ -994,7 +994,7 @@ pub fn ensure_plink_format_in(
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: "sample".to_string(),
                     assembly,
@@ -1072,7 +1072,7 @@ pub fn ensure_plink_format_in(
                     reference_fai: None,
                     reference_fai_origin: None,
                     output: staging.join("genotypes"),
-                    output_dir: Some(staging.to_path_buf()),
+                    output_dir: None,
                     output_format: OutputFormat::Plink,
                     sample_id: input_path
                         .file_stem()
