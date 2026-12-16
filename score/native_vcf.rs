@@ -4,11 +4,12 @@ use crate::score::cells::{
 use crate::score::exact::{FixedPoint, shortest_decimal_hinted};
 use crate::score::pipeline::MemoryBudget;
 use crate::score::prepare::EffectOnlyMatches;
+use crate::score::reference::Reference;
 use crate::score::site::{
-    RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
+    DATA_FIELDS, RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
-use crate::score::types::{GenomicRegion, parse_chromosome_label};
-use crate::score::unmatched::{Line, Unmatched, alleles_seen, same_variant, write_report};
+use crate::score::types::{GenomicRegion, chromosome_label, parse_chromosome_label, weight_per_copy};
+use crate::score::unmatched::{Coverage, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
 use crate::shared::files::open_variant_source;
 use ahash::{AHashMap, AHashSet};
 use flate2::read::MultiGzDecoder;
@@ -23,21 +24,26 @@ use noodles_vcf::variant::record::samples::series::{
     Value as SeriesValue, value::Array as SeriesArray,
 };
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::simd::cmp::{SimdOrd, SimdPartialEq, SimdPartialOrd};
 use std::simd::num::{SimdInt, SimdUint};
 use std::simd::{Mask, Select, i64x8, simd_swizzle, u8x8, u8x16, u8x32, u8x64, u32x8, u64x8};
 
 mod crc;
-mod dosage;
+pub(crate) mod dosage;
 mod stream;
 
-use dosage::{Dose, diploid_reference, dosage_from_values, gp_from_values, parse_dose, plain_decimal};
+use dosage::{
+    Dose, diploid_reference, dosage_from_values, gp_from_values, parse_dose, plain_decimal, reference_dosage,
+};
 
 #[derive(Debug)]
 pub struct NativeVcfScoreResult {
@@ -46,6 +52,8 @@ pub struct NativeVcfScoreResult {
     pub score_variant_counts: Vec<u32>,
     pub missing_counts: Vec<u32>,
     pub matched_variants: usize,
+    /// How many rows of each score the genotypes hold.
+    pub coverage: Coverage,
     /// Each person's exact sum of each score, at `10^places` of that score.
     cells: Vec<i128>,
     places: Vec<u32>,
@@ -142,6 +150,8 @@ struct ScoreRules {
     rules: Vec<ScoreRule>,
     /// Each position's range of `rules`.
     ranges: AHashMap<VariantKey, (usize, usize)>,
+    /// The positions, in order.
+    positions: Vec<VariantKey>,
     alleles: String,
     /// Each run's weights, by score, once: a record's allele refers to its run by its first rule.
     merged: Vec<MergedApplication>,
@@ -150,6 +160,8 @@ struct ScoreRules {
     most_runs: usize,
     most_per_score: usize,
     most_weights: usize,
+    /// All the rows of each score within its region.
+    score_rows: Vec<Rows>,
     /// With `--unmatched-report`, the weights the rules leave out as they load; `None` without it.
     unmatched: Option<Vec<LoadDrop>>,
 }
@@ -171,6 +183,16 @@ impl ScoreRules {
         self.ranges.contains_key(key)
     }
 
+    /// The positions `block` covers, by index into `positions`.
+    fn covered(&self, block: ReferenceBlock) -> Range<usize> {
+        let first = self.positions.partition_point(|&key| key < (block.chromosome, block.first));
+        let covered = self.positions[first..]
+            .iter()
+            .take_while(|&&key| key <= (block.chromosome, block.last))
+            .count();
+        first..first + covered
+    }
+
     fn allele(&self, span: (usize, usize)) -> &str {
         &self.alleles[span.0..span.1]
     }
@@ -190,6 +212,18 @@ impl ScoreRules {
     }
 }
 
+/// The positions after its REF, `first` to `last`, that a gVCF's record gives its calls for too,
+/// without the bases the reference holds there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ReferenceBlock {
+    chromosome: u8,
+    /// The record's own position, and the first base of its REF.
+    start: u32,
+    base: u8,
+    first: u32,
+    last: u32,
+}
+
 /// `ScoreRules` under construction: rows in file order, not yet grouped, each with its range of
 /// `applications`.
 #[derive(Debug, Default)]
@@ -197,6 +231,7 @@ struct ScoreRulesBuilder {
     rows: Vec<(VariantKey, ScoreRule, (usize, usize))>,
     alleles: String,
     applications: Vec<ScoreApplication>,
+    score_rows: Vec<Rows>,
     unmatched: Option<Vec<LoadDrop>>,
 }
 
@@ -272,6 +307,7 @@ impl ScoreRulesBuilder {
         let mut rules = Vec::with_capacity(self.rows.len());
         let mut ranges: AHashMap<VariantKey, (usize, usize)> =
             AHashMap::with_capacity(self.rows.len());
+        let mut positions = Vec::new();
         let mut merged = Vec::with_capacity(applications.len());
         let (mut most_runs, mut most_per_score, mut most_weights) = (0usize, 0usize, 0usize);
         for position in self.rows.chunk_by(|a, b| a.0 == b.0) {
@@ -314,15 +350,18 @@ impl ScoreRulesBuilder {
             }
             most_weights = most_weights.max(merged.len() - rules[start].merged.0);
             ranges.insert(position[0].0, (start, rules.len()));
+            positions.push(position[0].0);
         }
         ScoreRules {
             rules,
             ranges,
+            positions,
             alleles,
             merged,
             most_runs,
             most_per_score,
             most_weights,
+            score_rows: self.score_rows,
             unmatched,
         }
     }
@@ -345,24 +384,34 @@ pub fn score_vcf_streaming(
     keep: Option<&Path>,
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
-    score_vcf_streaming_reporting(input_path, native_score_files, keep, score_regions, None)
+    score_vcf_streaming_reporting(input_path, native_score_files, keep, score_regions, None, None)
 }
 
-/// [`score_vcf_streaming`], writing the report of the score rows' weights it does not score to
-/// `unmatched_report` when one is given (`--unmatched-report`), before a run that matched no
-/// variant refuses.
+/// [`score_vcf_streaming`], reading the bases inside a gVCF's blocks from the genome at `reference`
+/// when one is given (`--reference`), and writing the report of the score rows' weights it does not
+/// score to `unmatched_report` when one is given (`--unmatched-report`), before a run that matched
+/// no variant refuses.
 pub fn score_vcf_streaming_reporting(
     input_path: &Path,
     native_score_files: &[PathBuf],
     keep: Option<&Path>,
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
+    reference: Option<&Path>,
     unmatched_report: Option<&Path>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
+    let reference = reference.map(Reference::open).transpose()?;
     let (score_names, rules_by_key) =
         load_score_rules(native_score_files, score_regions, unmatched_report.is_some())?;
     let source = open_variant_source(input_path)?;
-    let mut result =
-        stream::score_source(source, input_path, keep, score_names, &rules_by_key, MemoryBudget::default)?;
+    let mut result = stream::score_source(
+        source,
+        input_path,
+        keep,
+        score_names,
+        &rules_by_key,
+        reference.as_ref(),
+        MemoryBudget::default,
+    )?;
     if let (Some(path), Some(report)) = (unmatched_report, result.report.take()) {
         report
             .write(path, &rules_by_key, &result.score_names)
@@ -377,6 +426,39 @@ struct DecodeContext<'a> {
     rules_by_key: &'a ScoreRules,
     kept_indices: &'a [usize],
     score_names: &'a [String],
+    /// The genome the input was called on, when it is given.
+    reference: Option<&'a Reference>,
+    /// Whether a block read so far covers each of the rules' positions, where no reference gives
+    /// the base.
+    in_block: &'a [AtomicBool],
+}
+
+impl DecodeContext<'_> {
+    /// The rules' positions inside `block`, each with the reference's base there. Those without one
+    /// are kept in `in_block`.
+    fn inside(&self, block: ReferenceBlock) -> Result<Vec<Inside>, String> {
+        let covered = self.rules_by_key.covered(block);
+        if let Some(reference) = self.reference.filter(|_| !covered.is_empty()) {
+            reference.check(block.chromosome, block.start, block.base)?;
+        }
+        let mut inside = Vec::new();
+        for index in covered {
+            let (chromosome, position) = self.rules_by_key.positions[index];
+            match self.reference.and_then(|reference| reference.base(chromosome, position)) {
+                Some(base) => inside.push(Inside { position, base, start: block.start }),
+                None => self.in_block[index].store(true, Relaxed),
+            }
+        }
+        Ok(inside)
+    }
+}
+
+/// A position inside a block, the reference's base there, and the position the block starts at.
+#[derive(Clone, Copy)]
+struct Inside {
+    position: u32,
+    base: &'static str,
+    start: u32,
 }
 
 /// Accumulates decoded records taken in input order.
@@ -388,8 +470,13 @@ struct RecordAccumulator<'a> {
     score_names: &'a [String],
     totals: ScoreTotals,
     pending: PendingPosition,
+    /// The calls inside blocks at positions the input may still have records of its own for, and
+    /// what they were counted to need.
+    inside: BTreeMap<VariantKey, Vec<DecodedRecord>>,
+    inside_need: usize,
     effect_only_matches: EffectOnlyMatches,
     conflicts: MeasurementConflicts,
+    without_data: CallsWithoutData,
     /// With `--unmatched-report`, the weights not scored so far.
     report: Option<NativeReport>,
 }
@@ -401,13 +488,18 @@ impl<'a> RecordAccumulator<'a> {
             score_names,
             totals: ScoreTotals::new(num_people, score_names.len(), rules_by_key),
             pending: PendingPosition::default(),
+            inside: BTreeMap::new(),
+            inside_need: 0,
             effect_only_matches: EffectOnlyMatches::default(),
             conflicts: MeasurementConflicts::default(),
+            without_data: CallsWithoutData::default(),
             report: rules_by_key.unmatched.as_ref().map(|_| NativeReport::new()),
         }
     }
 
-    /// Takes the next record in input order, returning the error scoring it raises.
+    /// Takes the next record in input order, returning the error scoring it raises. The calls inside
+    /// a block wait for the records of their own that its positions may have, which the input holds
+    /// after the block.
     fn take(&mut self, decoded: &mut DecodedRecord) -> Result<(), Box<dyn Error + Send + Sync>> {
         if let Some(err) = decoded.error.take() {
             return Err(err);
@@ -415,6 +507,31 @@ impl<'a> RecordAccumulator<'a> {
         let Some(key) = decoded.key else {
             return Ok(());
         };
+        let Some(start) = decoded.block_start else {
+            self.take_inside(Some(key))?;
+            return self.take_at(key, decoded);
+        };
+        self.take_inside(Some((key.0, start.saturating_sub(1))))?;
+        self.inside_need = self.inside_need.saturating_add(decoded.need);
+        self.inside.entry(key).or_default().push(std::mem::take(decoded));
+        Ok(())
+    }
+
+    /// Takes the calls inside blocks up to `last` and on other chromosomes, or without it all of them.
+    fn take_inside(&mut self, last: Option<VariantKey>) -> Result<(), Box<dyn Error + Send + Sync>> {
+        while let Some(first) = self.inside.first_entry()
+            && last.is_none_or(|last| first.key().0 != last.0 || *first.key() <= last)
+        {
+            let (key, records) = first.remove_entry();
+            for mut record in records {
+                self.inside_need = self.inside_need.saturating_sub(record.need);
+                self.take_at(key, &mut record)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_at(&mut self, key: VariantKey, decoded: &mut DecodedRecord) -> Result<(), Box<dyn Error + Send + Sync>> {
         if self.pending.key.is_some_and(|open| open != key) {
             self.resolve_pending()?;
         }
@@ -422,6 +539,7 @@ impl<'a> RecordAccumulator<'a> {
             self.pending
                 .open(key, std::mem::take(&mut decoded.chromosome), self.rules_by_key)?;
         }
+        self.without_data.record(key, decoded.without_data);
         self.pending.push(decoded);
         Ok(())
     }
@@ -450,8 +568,8 @@ impl<'a> RecordAccumulator<'a> {
     }
 
     /// What the accumulator holds between batches besides [`RecordAccumulator::bytes`]: the
-    /// records taken at a position not yet decided, the buffers of its queues, which keep their
-    /// size once emptied, and with `--unmatched-report`, the alleles seen kept so far.
+    /// records taken at a position not yet decided and those waiting inside blocks, the buffers of
+    /// its queues, which keep their size once emptied, and with `--unmatched-report`, the alleles seen kept so far.
     fn held_bytes(&self) -> usize {
         let pending = &self.pending;
         let totals = &self.totals;
@@ -469,7 +587,7 @@ impl<'a> RecordAccumulator<'a> {
             totals.groups.capacity() * std::mem::size_of::<(usize, u128)>(),
         ]
         .into_iter()
-        .fold(pending.held, usize::saturating_add)
+        .fold(pending.held.saturating_add(self.inside_need), usize::saturating_add)
         .saturating_add(self.report.as_ref().map_or(0, |report| {
             report
                 .seen_bytes
@@ -480,7 +598,7 @@ impl<'a> RecordAccumulator<'a> {
     /// What an accumulator for `people` and `scores` over `rules_by_key` allocates besides the
     /// records it takes: each person-score's i128 cell, i64 lane and u32 missing count (the lanes
     /// are freed before [`ScoreTotals::finish`] puts the missing counts in person order); each
-    /// score's headroom, matched count, weight and dosage places and output places, and the scores
+    /// score's headroom, rows, matched count, weight and dosage places and output places, and the scores
     /// an allele grows or flushes; each rule's decision; each range of people's wide cell parts
     /// and, as it adds, a cursor a run and one score's weights of an allele; the same once more to
     /// take alleles; the smallest buffers of its queues; and the one column a position builds at a
@@ -501,6 +619,8 @@ impl<'a> RecordAccumulator<'a> {
             cells.saturating_mul(std::mem::size_of::<i64>()),
             cells.saturating_mul(std::mem::size_of::<u32>()),
             scores * std::mem::size_of::<u128>(),
+            scores * std::mem::size_of::<Rows>(),
+            scores * std::mem::size_of::<Rows>(),
             scores * std::mem::size_of::<u32>(),
             scores * std::mem::size_of::<i32>(),
             scores * std::mem::size_of::<u8>(),
@@ -534,14 +654,44 @@ impl<'a> RecordAccumulator<'a> {
     }
 
     /// Accumulates the records at the last open position and returns the totals, with the report
-    /// of the weights not scored when it was asked for.
-    fn finish(mut self) -> Result<(ScoreTotals, Option<NativeReport>), Box<dyn Error + Send + Sync>> {
+    /// of the weights not scored when it was asked for. `in_block` holds whether a block of the
+    /// input covers each of the rules' positions.
+    fn finish(
+        mut self,
+        in_block: &[AtomicBool],
+    ) -> Result<(ScoreTotals, Option<NativeReport>), Box<dyn Error + Send + Sync>> {
+        self.take_inside(None)?;
         self.resolve_pending()?;
         self.totals.finish(self.rules_by_key);
         self.effect_only_matches.report();
         self.conflicts.report();
-        if let Some(report) = self.report.as_mut() {
-            report.add_unreached(self.rules_by_key, &self.pending.resolved);
+        self.without_data.report();
+        let rules_by_key = self.rules_by_key;
+        let mut rows_in_blocks = 0usize;
+        for (&key, in_block) in rules_by_key.positions.iter().zip(in_block) {
+            let in_block = in_block.load(Relaxed);
+            if !in_block && self.report.is_none() {
+                continue;
+            }
+            let (start, end) = rules_by_key.ranges[&key];
+            if self.pending.resolved.get(start).copied().unwrap_or(false) {
+                continue;
+            }
+            let reason = if in_block { Unmatched::InReferenceBlock } else { Unmatched::NoVariant };
+            if in_block {
+                rows_in_blocks += end - start;
+            }
+            if let Some(report) = self.report.as_mut() {
+                for run in rules_by_key.runs(start, end) {
+                    report.add_run(rules_by_key, run, key, reason, 0);
+                }
+            }
+        }
+        if rows_in_blocks > 0 {
+            eprintln!(
+                "> Warning: {rows_in_blocks} of {} score rows are not scored: they lie inside reference blocks of this gVCF, which give the calls there but not the base the reference holds. To score them, give the genome the file was called on: --reference GENOME.fa",
+                rules_by_key.rules.len()
+            );
         }
         Ok((self.totals, self.report))
     }
@@ -558,6 +708,7 @@ fn native_result(
         cells,
         missing_counts,
         score_variant_counts,
+        coverage,
         weight_places,
         dosage_places,
         spills,
@@ -578,6 +729,7 @@ fn native_result(
         score_variant_counts,
         missing_counts,
         matched_variants,
+        coverage,
         cells,
         places: weight_places
             .iter()
@@ -615,6 +767,8 @@ struct DecodedRecord {
     position: u32,
     /// The record's position, when score rules sit there.
     key: Option<VariantKey>,
+    /// Where the block starts that these calls lie inside of, if they do.
+    block_start: Option<u32>,
     /// The record's chromosome as written, for messages about a scored record.
     chromosome: String,
     /// The record's REF, and its ALT alleles in order: its (REF, ALT) rows. Which alleles the
@@ -625,6 +779,8 @@ struct DecodedRecord {
     /// `allele_count` belong to this record; the rest keep their buffers.
     alleles: Vec<DecodedAllele>,
     allele_count: usize,
+    /// How many people's calls were left missing because the record has no data for them.
+    without_data: usize,
     /// The first error scoring this record raises.
     error: Option<Box<dyn Error + Send + Sync>>,
     /// The bytes counted for decoding and adding this record, before any of it was allocated.
@@ -907,23 +1063,30 @@ fn alt_alleles_of(bases: &str) -> impl Iterator<Item = &str> {
     (!bases.is_empty()).then_some(bases).into_iter().flat_map(|bases| bases.split(','))
 }
 
-/// The ALT alleles a record is scored by: the ones it has `listed`, or, when it lists none, the
-/// alleles the rules at its position, `rules_start..rules_end`, put beside its REF.
+/// Whether an ALT field names no allele: it is missing, or holds alone what a gVCF writes for
+/// whatever other allele there may be.
+pub(crate) fn names_no_alternate(alternate_bases: &str) -> bool {
+    matches!(alternate_bases, "" | "." | "<NON_REF>" | "<*>")
+}
+
+/// The ALT alleles a record is scored by: the ones it has `listed`, or, with `one_allele`, when
+/// none of them is named, the alleles the rules at its position, `rules_start..rules_end`, put
+/// beside its REF.
 fn scored_alternates<'r>(
     rules_by_key: &'r ScoreRules,
     (rules_start, rules_end): (usize, usize),
     ref_allele: &'r str,
     listed: impl Iterator<Item = &'r str>,
+    one_allele: bool,
 ) -> impl Iterator<Item = &'r str> {
-    let mut listed = listed.peekable();
-    let unlisted = listed.peek().is_none().then(|| {
+    let unlisted = one_allele.then(|| {
         let rows = rules_by_key.runs(rules_start, rules_end).map(move |run| {
             let rule = &rules_by_key.rules[run];
             (rules_by_key.allele(rule.effect_allele), rules_by_key.allele(rule.other_allele))
         });
         unseen_alleles(ref_allele, rows)
     });
-    listed.chain(unlisted.into_iter().flatten())
+    listed.filter(move |_| !one_allele).chain(unlisted.into_iter().flatten())
 }
 
 #[derive(Default)]
@@ -934,7 +1097,7 @@ struct DecodedAllele {
     column: DosageColumn,
     /// The column's scale, once it has been normalized where it was decoded.
     scale: Option<ColumnScale>,
-    /// Whether the record lists no ALT, and the allele is one it stands for.
+    /// Whether the record names no ALT, and the allele is one it stands for.
     one_allele: bool,
 }
 
@@ -951,7 +1114,7 @@ struct ColumnScale {
 }
 
 /// The code of a person without a hard call in `DosageColumn::Calls`. No real
-/// code reaches it: a code holds at most fourteen copies of each allele.
+/// code reaches it: a code holds at most two copies of each allele.
 const MISSING_CALL: u8 = 0xff;
 
 /// Every kept person's dosage of one ALT allele, in output order.
@@ -976,12 +1139,16 @@ struct Doses {
     digits: Vec<[i64; 2]>,
     /// Each dose's decimal places; u8::MAX, with zero digits, for a missing dose.
     places: Vec<[u8; 2]>,
+    /// The people without a dose because their record's dosages pass their ploidy by more than
+    /// rounding, or their ploidy is more than two, in order.
+    beyond_ploidy: Vec<usize>,
 }
 
 impl Doses {
     fn clear(&mut self) {
         self.digits.clear();
         self.places.clear();
+        self.beyond_ploidy.clear();
     }
 
     fn reserve(&mut self, additional: usize) {
@@ -993,6 +1160,32 @@ impl Doses {
     fn push(&mut self, [alt, reference]: [Dose; 2]) {
         self.digits.push([alt.digits, reference.digits]);
         self.places.push([alt.places, reference.places]);
+    }
+
+    /// Takes the next person's visited dosage, or gives the REF-effect error for a dosage without a
+    /// REF dosage when a rule needs one.
+    fn push_visited(
+        &mut self,
+        dosage: Option<DecodedAltDosage>,
+        ref_effect_error: &impl Fn() -> Option<String>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let pair = match dosage {
+            None => [Dose::MISSING; 2],
+            Some(DecodedAltDosage::BEYOND_PLOIDY) => {
+                self.beyond_ploidy.push(self.digits.len());
+                [Dose::MISSING; 2]
+            }
+            Some(DecodedAltDosage { alt_dosage, ref_dosage }) => {
+                if ref_dosage.is_none()
+                    && let Some(message) = ref_effect_error()
+                {
+                    return Err(message.into());
+                }
+                [alt_dosage, ref_dosage.unwrap_or(Dose::MISSING)]
+            }
+        };
+        self.push(pair);
+        Ok(())
     }
 
     /// The fewest and most decimal places of any present dose, the largest ALT and REF digits, and
@@ -1080,6 +1273,14 @@ impl DosageColumn {
         }
     }
 
+    /// The people without a dose because they have too many copies, as [`Doses`] holds them.
+    fn beyond_ploidy(&self) -> &[usize] {
+        match self {
+            Self::Calls(_) => &[],
+            Self::Dosages(doses) => &doses.beyond_ploidy,
+        }
+    }
+
     /// The most decimal places any dose of the column has.
     fn most_places(&self) -> u8 {
         match self {
@@ -1140,6 +1341,36 @@ impl DosageColumn {
         dosages
     }
 
+    /// Leaves missing everyone with a copy of the ALT, which their record does not name: it may be
+    /// any allele.
+    fn drop_unnamed_copies(&mut self) {
+        match self {
+            Self::Calls(codes) => {
+                for code in codes.iter_mut().filter(|code| **code & 0x0f != 0) {
+                    *code = MISSING_CALL;
+                }
+            }
+            Self::Dosages(doses) => {
+                for (digits, places) in doses.digits.iter_mut().zip(&mut doses.places) {
+                    if digits[0] != 0 {
+                        (*digits, *places) = ([0; 2], [u8::MAX; 2]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Leaves person `person` without a call, returning whether they had one.
+    fn drop_call(&mut self, person: usize) -> bool {
+        match self {
+            Self::Calls(codes) => std::mem::replace(&mut codes[person], MISSING_CALL) != MISSING_CALL,
+            Self::Dosages(doses) => {
+                doses.digits[person] = [0; 2];
+                std::mem::replace(&mut doses.places[person], [u8::MAX; 2])[0] != u8::MAX
+            }
+        }
+    }
+
     /// Brings every dose to the column's most decimal places and gives its scale. Runs where the
     /// column was decoded, so the accumulating thread only reads the result.
     fn normalize(&mut self) -> ColumnScale {
@@ -1194,6 +1425,7 @@ struct ScoreTotals {
     headroom: Vec<u128>,
     missing_counts: Vec<u32>,
     score_variant_counts: Vec<u32>,
+    coverage: Coverage,
     weight_places: Vec<i32>,
     dosage_places: Vec<u8>,
     /// People per range when the cells are split across the rayon pool.
@@ -1538,6 +1770,10 @@ impl ScoreTotals {
             headroom: vec![0u128; num_scores],
             missing_counts: vec![0u32; num_people * num_scores],
             score_variant_counts: vec![0u32; num_scores],
+            coverage: Coverage {
+                all: rules_by_key.score_rows.clone(),
+                matched: vec![Rows::default(); num_scores],
+            },
             weight_places,
             dosage_places: vec![0u8; num_scores],
             range_people,
@@ -2133,47 +2369,34 @@ impl PendingPosition {
             let rule = &rules_by_key.rules[run];
             let effect_allele = rules_by_key.allele(rule.effect_allele);
             let other_allele = rules_by_key.allele(rule.other_allele);
-            let decision = site.match_row(effect_allele, other_allele);
+            let mut decision = site.match_row(effect_allele, other_allele);
+            // A record that lists an ALT twice leaves its copies unknown, and so the REF's.
+            if let (RowMatch::Scores(allele), Some(twice)) = (decision, site.listed_twice())
+                && (twice == allele.variant()
+                    || run_names_reference(rules_by_key, (run, matches!(allele, SiteAllele::Reference(_)))))
+            {
+                decision = RowMatch::Several;
+            }
             if let Some(report) = report.as_deref_mut()
-                && let Some(reason) = Unmatched::of(decision, other_allele)
+                && let Some(reason) = Unmatched::of(decision)
             {
                 let seen = *seen.get_or_insert_with(|| {
                     report.add_seen(alleles_seen(site_rows.iter().map(|&(_, reference, alternate)| (reference, alternate))))
                 });
                 report.add_run(rules_by_key, run, key, reason, seen);
             }
-            let effect_only = names_no_single_other_allele(other_allele);
-            if effect_only {
+            if decision == RowMatch::Several || names_no_single_other_allele(other_allele) {
                 for _ in rules_by_key.merged(run) {
                     effect_only_matches.record(decision, key);
                 }
             }
-            let allele = match decision {
-                RowMatch::NoVariant => continue,
-                RowMatch::Several(..) if effect_only => continue,
-                RowMatch::Several(first, second) => {
-                    // Unsplit, a filter on REF and ALT drops a whole multiallelic record with every
-                    // ALT it carries, so the example splits first.
-                    let second_variant = site.variants()[second];
-                    let (reference, alternate) = (second_variant.reference, second_variant.alternate);
-                    return Err(format!(
-                        "{}, for example splitting multiallelic records and dropping the one with REF {reference} and ALT {alternate}: bcftools norm -m -any INPUT | bcftools view -e 'CHROM==\"{chromosome}\" && POS=={position} && REF==\"{reference}\" && ALT==\"{alternate}\"'.",
-                        site.several_error(chromosome, position, effect_allele, other_allele, (first, second), "record")
-                    ));
-                }
-                RowMatch::Unread(_) => {
-                    return Err(site.unread_error(chromosome, position, effect_allele, other_allele, "records"));
-                }
-                RowMatch::Scores(allele) => allele,
+            let RowMatch::Scores(allele) = decision else {
+                continue;
             };
             let run = (run, matches!(allele, SiteAllele::Reference(_)));
-            if let Some(twice) = site.listed_twice()
-                && (twice == allele.variant() || run_names_reference(rules_by_key, run))
-            {
-                let (reference, alternate) = site.variants()[twice].written;
-                return Err(format!(
-                    "A record at {chromosome}:{position} lists the ALT {alternate} of REF {reference} twice, so the copies of {alternate} that a score row there needs are unknown. List each ALT of a record once."
-                ));
+            for weight in rules_by_key.merged(run.0) {
+                let per_copy = weight.digits as f64 * 10f64.powi(weight.exponent);
+                totals.coverage.matched[weight.score_index].add(per_copy / weight_per_copy(key.0, 1.0));
             }
             named.push((allele.variant(), run));
         }
@@ -2217,7 +2440,7 @@ impl PendingPosition {
                 Some((group[0].0, range))
             })
         };
-        let error = |score_index: usize| ref_effect_error(&score_names[score_index], chromosome, position);
+        let error = |score_index: usize| at_site(chromosome, position, ref_effect_error(&score_names[score_index]));
         let row_variants = site.row_variants();
         let mut site_conflicts = vec![0u64; site.variants().len()];
         // A single record listing each ALT once holds the site as a joined record does: its REF
@@ -2257,6 +2480,9 @@ impl PendingPosition {
                     let index = decoded(row).ok_or_else(|| undecoded_error(chromosome, position))?;
                     let allele = &mut alleles[index].1;
                     let column = std::mem::take(&mut allele.column);
+                    if !column.beyond_ploidy().is_empty() && totals.reads(rules_by_key, runs, own).0 != Reads::NONE {
+                        site_conflicts[variant] += column.beyond_ploidy().len() as u64;
+                    }
                     totals.add_allele(rules_by_key, runs, own, column, allele.scale.take(), error)?;
                 }
                 _ => {
@@ -2310,12 +2536,13 @@ fn run_names_reference(rules_by_key: &ScoreRules, (first_rule, first_is_ref): (u
 /// The column of `variant` beside the site's REF, over a position's `records` and its `rows`
 /// (each ALT with its record) with their decoded `alleles`: each person's copies of the variant's
 /// ALT, the one value its rows agree on, and of the REF, the ploidy the records agree on less the
-/// copies of every variant at the site. A person whose measurements disagree, or whose ALTs'
-/// copies pass the ploidy, has no dose, and is counted in the conflicts returned. A record with an
-/// ALT dose and no REF dose gives `ref_error`. A record without an ALT, which may come of a probe
-/// for another allele than the variant's, is read where no other has a dose. Every dose is a whole number at the most decimal
-/// places any row's dose has, so each sum and comparison is one integer operation, and the
-/// people are built a range at a time on the pool.
+/// copies of every variant at the site, by the rule of [`reference_dosage`]. A person whose
+/// measurements disagree, or whose ALTs' copies pass the ploidy by more than rounding, has no dose,
+/// and is counted in the conflicts returned. A record with an ALT dose and no REF dose gives
+/// `ref_error`. A record without an ALT, which may come of a probe for another allele than the
+/// variant's, is read where no other has a dose. Every dose is a whole number at the most decimal
+/// places any row's dose has, so each sum and comparison is one integer operation, and the people
+/// are built a range at a time on the pool.
 fn site_column(
     site: &Site<'_>,
     variant: usize,
@@ -2352,8 +2579,27 @@ fn site_column(
             Some(range)
         })
         .collect();
+    let one = at_places(1, 0, places).ok_or_else(inexact)?;
+    // Whether ALT `copies` leave a REF dose of `ploidy`, zero when they pass it by their rounding.
+    let leaves_reference = |copies: Vec<i64>, ploidy: i64| {
+        let exact = |digits: i64| Dose { digits, places };
+        let copies: Vec<Dose> = copies.into_iter().map(exact).collect();
+        reference_dosage(&copies, exact(ploidy)).is_some()
+    };
     let dose = |person: usize| -> Result<Measure<(i64, Option<i64>)>, String> {
+        if columns.iter().any(|column| column.beyond_ploidy().binary_search(&person).is_ok()) {
+            return Ok(Measure::Disagreeing);
+        }
         let at = |row: usize| columns[row].dose_at(person, places).ok_or_else(inexact);
+        // The copies that a variant's rows agree on.
+        let copies_of = |rows: &[(usize, bool, usize)]| -> Result<i64, String> {
+            for &(.., row) in rows {
+                if let Some(copies) = at(row)?[0] {
+                    return Ok(copies);
+                }
+            }
+            Ok(0)
+        };
         // Every variant's copies, the one value its rows agree on.
         let (mut alternates, mut target, mut uncalled, mut disagreeing) = (0i64, None, false, false);
         for rows in by_variant.chunk_by(|a, b| a.0 == b.0) {
@@ -2377,13 +2623,14 @@ fn site_column(
         // Each record's ploidy: its REF's copies, which each of its rows carries, and its ALTs'.
         let mut ploidy = Measure::Uncalled;
         for &(first, end) in &by_record {
-            let mut sum = Some(0i64);
+            let (mut sum, mut own_reference) = (Some(0i64), None);
             for row in first..end {
                 let [alternate, reference] = at(row)?;
                 let reference = if row == first {
                     if alternate.is_some() && reference.is_none() {
                         return Err(ref_error());
                     }
+                    own_reference = reference;
                     reference
                 } else {
                     Some(0)
@@ -2397,6 +2644,16 @@ fn site_column(
                     _ => None,
                 };
             }
+            // A REF dose of zero may stand for ALTs that pass the ploidy by their rounding.
+            if let (Some(copies), Some(0)) = (sum, own_reference)
+                && copies % one != 0
+            {
+                let whole = copies - copies % one;
+                let alternates = (first..end).map(|row| Ok(at(row)?[0].unwrap_or(0))).collect::<Result<Vec<i64>, String>>()?;
+                if leaves_reference(alternates, whole) {
+                    sum = Some(whole);
+                }
+            }
             ploidy.measure(sum);
         }
         if disagreeing || ploidy == Measure::Disagreeing {
@@ -2406,11 +2663,14 @@ fn site_column(
             return Ok(Measure::Uncalled);
         };
         let reference = ploidy.checked_sub(alternates).ok_or_else(inexact)?;
-        Ok(if reference < 0 {
-            Measure::Disagreeing
-        } else {
-            Measure::Copies((alternate, Some(reference)))
-        })
+        if reference < 0 {
+            let rows_of_variants = by_variant.chunk_by(|a, b| a.0 == b.0);
+            let alternates = rows_of_variants.map(copies_of).collect::<Result<Vec<i64>, String>>()?;
+            if !leaves_reference(alternates, ploidy) {
+                return Ok(Measure::Disagreeing);
+            }
+        }
+        Ok(Measure::Copies((alternate, Some(reference.max(0)))))
     };
     build_column(calls, people, places, dose, inexact)
 }
@@ -2428,6 +2688,9 @@ fn consensus_column(measurements: &[&DecodedAllele], sides: [bool; 2]) -> Option
     let places = measurements.iter().map(|allele| allele.column.most_places()).max().unwrap_or(0);
     let calls = measurements.iter().all(|allele| matches!(allele.column, DosageColumn::Calls(_)));
     let dose = |person: usize| -> Result<Measure<(i64, Option<i64>)>, ()> {
+        if measurements.iter().any(|allele| allele.column.beyond_ploidy().binary_search(&person).is_ok()) {
+            return Ok(Measure::Disagreeing);
+        }
         let mut copies = [Measure::Uncalled; 2];
         for allele in measurements {
             if allele.one_allele && copies != [Measure::Uncalled; 2] {
@@ -2521,6 +2784,7 @@ fn build_column<E: Send>(
         DosageColumn::Dosages(Doses {
             digits,
             places: dose_places,
+            beyond_ploidy: Vec::new(),
         }),
         conflicting,
     ))
@@ -2599,10 +2863,48 @@ impl MeasurementConflicts {
             return;
         }
         eprintln!(
-            "> Warning: {} dose(s) at {} variant(s) are missing because the records measuring them disagree, or the ALTs' copies at their position pass the ploidy. Examples: {}",
+            "> Warning: {} dose(s) at {} variant(s) are missing because the records measuring them disagree, the dosages add up to more copies than the person has, the call has more than two alleles (scores are defined for at most two copies), or a DS on X, Y or MT has no GT beside it that tells whether it counts a man's copies to 1 or to 2 (add GT to the file). Examples: {}",
             self.doses,
             self.variants,
             self.examples.join(", ")
+        );
+    }
+}
+
+/// The reference calls left missing because the file says that there was no data for them.
+#[derive(Debug, Default)]
+struct CallsWithoutData {
+    calls: usize,
+    sites: usize,
+    examples: Vec<VariantKey>,
+}
+
+impl CallsWithoutData {
+    fn record(&mut self, site: VariantKey, calls: usize) {
+        if calls == 0 {
+            return;
+        }
+        self.calls += calls;
+        self.sites += 1;
+        if self.examples.len() < MeasurementConflicts::EXAMPLES {
+            self.examples.push(site);
+        }
+    }
+
+    fn report(&self) {
+        if self.calls == 0 {
+            return;
+        }
+        let examples: Vec<String> = self
+            .examples
+            .iter()
+            .map(|&(chromosome, position)| format!("{}:{position}", chromosome_label(chromosome)))
+            .collect();
+        eprintln!(
+            "> Warning: {} reference call(s) at {} scored site(s) are missing because the file has no data for them: a DP, MIN_DP, GQ or RGQ of 0. Examples: {}",
+            self.calls,
+            self.sites,
+            examples.join(", ")
         );
     }
 }
@@ -2657,18 +2959,6 @@ impl NativeReport {
         (self.seen.len() - 1) as u32
     }
 
-    /// Records every weight at each position no record reached.
-    fn add_unreached(&mut self, rules_by_key: &ScoreRules, resolved: &[bool]) {
-        for (&key, &(start, end)) in &rules_by_key.ranges {
-            if resolved.get(start).copied().unwrap_or(false) {
-                continue;
-            }
-            for run in rules_by_key.runs(start, end) {
-                self.add_run(rules_by_key, run, key, Unmatched::NoVariant, 0);
-            }
-        }
-    }
-
     /// Writes the report of these weights and of the weights the regions of `rules_by_key` leave
     /// out to `path`.
     fn write(mut self, path: &Path, rules_by_key: &ScoreRules, score_names: &[String]) -> io::Result<()> {
@@ -2719,17 +3009,18 @@ struct VcfFields<'r> {
 }
 
 /// Decodes one VCF record line, with its newline when it has one, into
-/// `decoded`, when it fits `share`. A line `split_vcf_line` cannot split is read
+/// `decoded`, when it fits `share`: its calls at its own position, or at `inside`. A line `split_vcf_line` cannot split is read
 /// by noodles, into a record of the line's length, so a line noodles cannot read
 /// fails as noodles fails.
 fn decode_vcf_line(
     line: &[u8],
+    inside: Option<Inside>,
     context: &DecodeContext<'_>,
     decoded: &mut DecodedRecord,
     share: &mut Share,
 ) -> Result<Fit, Box<dyn Error + Send + Sync>> {
     if let Some(fields) = split_vcf_line(line.strip_suffix(b"\n").unwrap_or(line)) {
-        return decode_scored_fields(fields, context, decoded, share);
+        return decode_scored_fields(fields, inside, context, decoded, share);
     }
     let read = grown_bytes(line.len(), 1);
     if !share.take(read) {
@@ -2741,11 +3032,14 @@ fn decode_vcf_line(
         });
     }
     let mut record = noodles_vcf::Record::default();
-    let fit = VcfReader::new(line)
+    let mut fit = VcfReader::new(line)
         .read_record(&mut record)
         .map_err(Into::into)
-        .and_then(|_| decode_scored_record(&record, context, decoded, share));
+        .and_then(|_| decode_scored_record(&record, inside, context, decoded, share));
     share.give(read);
+    if let Ok(Fit::Beyond { need, .. }) = &mut fit {
+        *need = need.saturating_add(read);
+    }
     fit
 }
 
@@ -2790,6 +3084,7 @@ fn split_vcf_line(line: &[u8]) -> Option<VcfFields<'_>> {
 /// `decoded`, as [`decode_scored_fields`] decodes them.
 fn decode_scored_record(
     record: &noodles_vcf::Record,
+    inside: Option<Inside>,
     context: &DecodeContext<'_>,
     decoded: &mut DecodedRecord,
     share: &mut Share,
@@ -2805,16 +3100,17 @@ fn decode_scored_record(
         alternate_bases: alternate_bases.as_ref(),
         samples: samples.as_ref(),
     };
-    decode_scored_fields(fields, context, decoded, share)
+    decode_scored_fields(fields, inside, context, decoded, share)
 }
 
-/// Decodes the dosages a VCF record contributes to its matched rules into
-/// `decoded`, stopping at the first error a sequential scan raises for this
+/// Decodes the dosages a VCF record contributes to its matched rules, at its own
+/// position or at `inside`, into `decoded`, stopping at the first error a sequential scan raises for this
 /// record: a malformed position, a missing dosage FORMAT field, an undecodable
 /// sample, or a REF-effect rule without a complete REF dosage. A scored record
 /// whose need does not fit `share` is left undecoded, with nothing allocated.
 fn decode_scored_fields(
-    fields: VcfFields<'_>,
+    mut fields: VcfFields<'_>,
+    inside: Option<Inside>,
     context: &DecodeContext<'_>,
     decoded: &mut DecodedRecord,
     share: &mut Share,
@@ -2823,16 +3119,24 @@ fn decode_scored_fields(
     let Ok(chr) = parse_chromosome_label(fields.chromosome) else {
         return Ok(Fit::Decoded);
     };
-    let Some(start) = fields.variant_start else {
+    let Some(start) = fields.variant_start.take() else {
         return Ok(Fit::Decoded);
     };
-    let pos = start? as u32;
+    let pos = match inside {
+        Some(inside) => {
+            fields.reference_bases = inside.base;
+            inside.position
+        }
+        None => start? as u32,
+    };
     let Some(&(rules_start, rules_end)) = rules_by_key.ranges.get(&(chr, pos)) else {
         return Ok(Fit::Decoded);
     };
     let score_rules = &rules_by_key.rules[rules_start..rules_end];
     let listed = || alt_alleles_of(fields.alternate_bases);
-    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), fields.reference_bases, listed());
+    let one_allele = names_no_alternate(fields.alternate_bases);
+    let scored =
+        || scored_alternates(rules_by_key, (rules_start, rules_end), fields.reference_bases, listed(), one_allele);
     let need = scored_record_need(
         rules_by_key,
         rules_start,
@@ -2858,6 +3162,7 @@ fn decode_scored_fields(
     let alt_count = listed().count();
     decode_rows(fields.reference_bases, &alt_alleles, decoded);
     let every_alt = may_name_reference(rules_by_key, score_rules, fields.reference_bases);
+    let mut without_data = 0;
     for (alt_offset, alt_allele) in alt_alleles.iter().enumerate() {
         let Some(reading) = allele_reading(
             rules_by_key,
@@ -2872,27 +3177,112 @@ fn decode_scored_fields(
         let allele = decoded.next_allele(alt_offset);
         decode_vcf_column(
             fields.samples,
-            alt_index(alt_offset, alt_count),
-            alt_count,
+            ScoredAlt::new(alt_offset, alt_count, one_allele, (chr, pos)),
             context.kept_indices,
             &mut allele.column,
             || {
                 reading.ref_effect.map(|score_index| {
-                    ref_effect_error(&context.score_names[score_index], fields.chromosome, pos)
+                    ref_effect_error(&context.score_names[score_index])
                 })
             },
-        )?;
+        )
+        .map_err(|err| at_site(fields.chromosome, pos, err))?;
+        if one_allele {
+            allele.column.drop_unnamed_copies();
+            without_data = drop_vcf_calls_without_data(fields.samples, context.kept_indices, &mut allele.column);
+        }
         allele.scale = Some(allele.column.normalize());
-        allele.one_allele = alt_count == 0;
+        allele.one_allele = one_allele;
         decoded.allele_count += 1;
     }
+    decoded.without_data = without_data;
     Ok(Fit::Decoded)
 }
 
-/// The index genotypes give the ALT scored at `alt_offset` in a record listing `alt_count` ALTs.
-/// Every ALT a record without one is scored by is its first, of which no call has a copy.
-fn alt_index(alt_offset: usize, alt_count: usize) -> usize {
-    if alt_count == 0 { 1 } else { alt_offset + 1 }
+/// Leaves missing everyone whose call in a record that names no ALT has no data, returning how many
+/// had a call.
+fn drop_vcf_calls_without_data(samples: &str, kept_indices: &[usize], column: &mut DosageColumn) -> usize {
+    let fields = DATA_FIELDS.map(|name| vcf_format_keys(samples).position(|key| key == name));
+    if fields.iter().all(Option::is_none) {
+        return 0;
+    }
+    let mut dropped = 0;
+    let mut kept = kept_indices.iter().enumerate().peekable();
+    for (index, sample) in vcf_sample_columns(samples).enumerate() {
+        let Some(&(person, &wanted)) = kept.peek() else {
+            break;
+        };
+        if index != wanted {
+            continue;
+        }
+        kept.next();
+        let number = |field: usize| sample.split(':').nth(field)?.parse::<f64>().ok();
+        if fields.iter().flatten().any(|&field| number(field) == Some(0.0)) {
+            dropped += usize::from(column.drop_call(person));
+        }
+    }
+    dropped
+}
+
+/// [`drop_vcf_calls_without_data`] for a BCF record.
+fn drop_bcf_calls_without_data(
+    record: &noodles_bcf::Record,
+    header: &noodles_vcf::Header,
+    kept_indices: &[usize],
+    column: &mut DosageColumn,
+) -> io::Result<usize> {
+    let samples = record.samples()?;
+    let mut fields = [None; DATA_FIELDS.len()];
+    for_each_bcf_series(samples.as_ref(), samples.format_count(), samples.len(), header, |name, series| {
+        if series.width > 0
+            && series.ty != BcfType::Character
+            && let Some(field) = DATA_FIELDS.iter().position(|&field| field == name)
+        {
+            fields[field].get_or_insert(series);
+        }
+    })?;
+    let mut dropped = 0;
+    for (person, &sample) in kept_indices.iter().enumerate().filter(|(_, sample)| **sample < samples.len()) {
+        let is_zero = |series: &BcfSeries<'_>| matches!(series.value(sample, 0), BcfValue::Value(number) if number == 0.0);
+        if fields.iter().flatten().any(is_zero) {
+            dropped += usize::from(column.drop_call(person));
+        }
+    }
+    Ok(dropped)
+}
+
+/// The ALT of a record whose dosages a column holds.
+#[derive(Clone, Copy)]
+struct ScoredAlt {
+    /// Its index in genotypes.
+    index: usize,
+    /// How many ALTs the record lists.
+    count: usize,
+    /// The copies of a person whose genotype beside a DS is one missing allele: files write a
+    /// missing call of two copies like that too, but on X, Y and MT it is a man's, as plink2
+    /// writes it.
+    missing_copies: u8,
+}
+
+impl ScoredAlt {
+    /// The ALT scored at `offset` in a record on `chromosome` listing `count` ALTs. With
+    /// `one_allele`, every ALT the record is scored by is its first, the one it does not name.
+    fn new(offset: usize, count: usize, one_allele: bool, (chromosome, position): VariantKey) -> Self {
+        // The pseudoautosomal region at the start of X, as far as GRCh37 and GRCh38 share it. The one
+        // at its end lies elsewhere in each.
+        let everybody_has_two = chromosome <= 22 || (chromosome == 23 && position <= 2_699_520);
+        Self {
+            index: if one_allele { 1 } else { offset + 1 },
+            count,
+            missing_copies: if everybody_has_two { 2 } else { 1 },
+        }
+    }
+
+    /// The dosage that a DS gives a person whose GT has `ploidy` alleles. Without a GT there is none
+    /// where not everybody has two copies: it may run from 0 to 1 or to 2.
+    fn of_ds(self, dosage: DecodedAltDosage, ploidy: Option<u8>) -> DecodedAltDosage {
+        if ploidy.is_none() && self.missing_copies == 1 { DecodedAltDosage::BEYOND_PLOIDY } else { dosage }
+    }
 }
 
 /// Keeps the record's REF and ALT alleles, its (REF, ALT) rows, for `PendingPosition`.
@@ -2965,6 +3355,7 @@ fn allele_reading(
 fn decode_scored_bcf_record(
     record: &noodles_bcf::Record,
     header: &noodles_vcf::Header,
+    inside: Option<Inside>,
     context: &DecodeContext<'_>,
     decoded: &mut DecodedRecord,
     share: &mut Share,
@@ -2977,19 +3368,25 @@ fn decode_scored_bcf_record(
     let Some(start) = record.variant_start() else {
         return Ok(Fit::Decoded);
     };
-    let pos = start?.get() as u32;
+    let reference_bases = record.reference_bases();
+    let (pos, ref_allele) = match inside {
+        Some(inside) => (inside.position, inside.base),
+        None => (start?.get() as u32, std::str::from_utf8(reference_bases.as_ref())?),
+    };
     let Some(&(rules_start, rules_end)) = rules_by_key.ranges.get(&(chr, pos)) else {
         return Ok(Fit::Decoded);
     };
     let score_rules = &rules_by_key.rules[rules_start..rules_end];
-    let reference_bases = record.reference_bases();
-    let ref_allele = std::str::from_utf8(reference_bases.as_ref())?;
     let alternate_bases = record.alternate_bases();
     for alt_allele in alternate_bases.iter() {
         alt_allele?;
     }
     let listed = || alternate_bases.iter().filter_map(Result::ok);
-    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), ref_allele, listed());
+    let one_allele = match (listed().next(), listed().nth(1)) {
+        (first, None) => names_no_alternate(first.unwrap_or_default()),
+        _ => false,
+    };
+    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), ref_allele, listed(), one_allele);
     let need = scored_record_need(
         rules_by_key,
         rules_start,
@@ -3015,6 +3412,7 @@ fn decode_scored_bcf_record(
     let alt_count = listed().count();
     decode_rows(ref_allele, &alt_alleles, decoded);
     let every_alt = may_name_reference(rules_by_key, score_rules, ref_allele);
+    let mut without_data = 0;
     for (alt_offset, alt_allele) in alt_alleles.iter().enumerate() {
         let Some(reading) =
             allele_reading(rules_by_key, rules_start, score_rules, ref_allele, alt_allele, every_alt)
@@ -3025,28 +3423,37 @@ fn decode_scored_bcf_record(
         decode_bcf_column(
             record,
             header,
-            alt_index(alt_offset, alt_count),
-            alt_count,
+            ScoredAlt::new(alt_offset, alt_count, one_allele, (chr, pos)),
             context.kept_indices,
             &mut allele.column,
             || {
                 reading.ref_effect.map(|score_index| {
-                    ref_effect_error(&context.score_names[score_index], chromosome, pos)
+                    ref_effect_error(&context.score_names[score_index])
                 })
             },
-        )?;
+        )
+        .map_err(|err| at_site(chromosome, pos, err))?;
+        if one_allele {
+            allele.column.drop_unnamed_copies();
+            without_data = drop_bcf_calls_without_data(record, header, context.kept_indices, &mut allele.column)?;
+        }
         allele.scale = Some(allele.column.normalize());
-        allele.one_allele = alt_count == 0;
+        allele.one_allele = one_allele;
         decoded.allele_count += 1;
     }
+    decoded.without_data = without_data;
     Ok(Fit::Decoded)
 }
 
-fn ref_effect_error(score_name: &str, chromosome: &str, position: u32) -> String {
+fn ref_effect_error(score_name: &str) -> String {
     format!(
-        "Cannot score REF-effect rule for score '{}' at {}:{} without a complete REF dosage (DS requires genotype ploidy and all ALT dosages).",
-        score_name, chromosome, position,
+        "Cannot score a REF-effect rule of score '{score_name}' without a complete REF dosage: a DS needs a value for every ALT, and a GT beside it."
     )
+}
+
+/// `error` with the site it is about.
+fn at_site(chromosome: &str, position: u32, error: impl std::fmt::Display) -> String {
+    format!("At {chromosome}:{position}: {error}")
 }
 
 /// The rules of `native_score_files` within `score_regions`, and with `unmatched`, a record of the
@@ -3067,10 +3474,11 @@ fn load_score_rules(
         .enumerate()
         .map(|(idx, name)| (name.clone(), idx))
         .collect();
-    let mut rules = ScoreRulesBuilder::default();
-    if unmatched {
-        rules.unmatched = Some(Vec::new());
-    }
+    let mut rules = ScoreRulesBuilder {
+        score_rows: vec![Rows::default(); score_names.len()],
+        unmatched: unmatched.then(Vec::new),
+        ..ScoreRulesBuilder::default()
+    };
     let mut skipped_contigs = SkippedContigs::default();
     let mut rejected = RejectedRows::default();
 
@@ -3126,23 +3534,21 @@ fn load_score_rules(
             }
             if other_allele == "N" {
                 rejected.unknown_other_allele(path, line_number);
-                if rules.unmatched.is_some() {
-                    let mut key_parts = variant_id.splitn(2, ':');
-                    let chromosome = parse_chromosome_label(key_parts.next().unwrap_or_default());
-                    let position = key_parts.next().unwrap_or_default().trim().parse::<u32>();
-                    if let (Ok(chromosome), Ok(position)) = (chromosome, position) {
-                        for (column, weight_text) in fields.enumerate() {
-                            if let (false, Some(Some(score_index))) =
-                                (weight_text.trim().is_empty(), score_indices.get(column).copied())
-                            {
-                                rules.push_drop(
-                                    (chromosome, position),
-                                    (effect_allele, other_allele),
-                                    score_index,
-                                    Unmatched::NoOtherAllele,
-                                );
-                            }
-                        }
+                let mut key_parts = variant_id.splitn(2, ':');
+                let chromosome = parse_chromosome_label(key_parts.next().unwrap_or_default());
+                let position = key_parts.next().unwrap_or_default().trim().parse::<u32>();
+                let key = chromosome.ok().zip(position.ok());
+                for (weight_text, score_index) in fields.zip(&score_indices) {
+                    let (weight_text, Some(score_index)) = (weight_text.trim(), *score_index) else {
+                        continue;
+                    };
+                    if weight_text.is_empty() {
+                        continue;
+                    }
+                    let weight = weight_text.parse().ok().filter(|weight: &f64| weight.is_finite());
+                    rules.score_rows[score_index].add(weight.unwrap_or(0.0));
+                    if let Some(key) = key {
+                        rules.push_drop(key, (effect_allele, other_allele), score_index, Unmatched::NoOtherAllele);
                     }
                 }
                 line.clear();
@@ -3196,7 +3602,8 @@ fn load_score_rules(
                     continue;
                 }
 
-                let (digits, exponent) = shortest_decimal_hinted(weight, &mut places_hint);
+                rules.score_rows[score_index].add(weight);
+                let (digits, exponent) = shortest_decimal_hinted(weight_per_copy(chr_index, weight), &mut places_hint);
                 rules.push_application(ScoreApplication {
                     score_index,
                     digits,
@@ -3377,19 +3784,52 @@ fn read_score_headers(
     Ok(headers)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct DecodedAltDosage {
-    alt_dosage: Dose,
-    ref_dosage: Option<Dose>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodedAltDosage {
+    pub(crate) alt_dosage: Dose,
+    pub(crate) ref_dosage: Option<Dose>,
 }
 
-/// Visits each kept person's dosage for ALT `alt_index` in a record's samples
+impl DecodedAltDosage {
+    /// Dosages that pass the ploidy by more than rounding or have an unknown scale, or a ploidy of
+    /// more than two. No GP or GT stands in for them.
+    pub(crate) const BEYOND_PLOIDY: Self = Self {
+        alt_dosage: Dose::MISSING,
+        ref_dosage: None,
+    };
+
+    /// The dosage of a call with `ploidy` alleles: its `[alt, ref]` copies.
+    fn of_call([alt, reference]: [usize; 2], ploidy: usize) -> Option<Self> {
+        match ploidy {
+            0 => None,
+            1 | 2 => Some(
+                Self {
+                    alt_dosage: Dose::copies(alt as u8),
+                    ref_dosage: Some(Dose::copies(reference as u8)),
+                }
+                .as_two_copies(ploidy as u8),
+            ),
+            _ => Some(Self::BEYOND_PLOIDY),
+        }
+    }
+
+    /// The dosage of a person of `ploidy` copies as one of two: a call of one allele, as on a man's
+    /// X, counts as two copies of it.
+    fn as_two_copies(self, ploidy: u8) -> Self {
+        if ploidy != 1 {
+            return self;
+        }
+        let double = |dose: Dose| Dose { digits: 2 * dose.digits, ..dose };
+        Self { alt_dosage: double(self.alt_dosage), ref_dosage: self.ref_dosage.map(double) }
+    }
+}
+
+/// Visits each kept person's dosage of `alt` in a record's samples
 /// field (FORMAT, then the sample columns, as noodles' `Record::samples`
 /// returns them).
 fn for_each_vcf_dosage_best<F>(
     samples: &str,
-    alt_index: usize,
-    alt_count: usize,
+    alt: ScoredAlt,
     kept_indices: &[usize],
     mut visit: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
@@ -3450,8 +3890,7 @@ where
             gp_index,
             gt_idx,
             last_format_index,
-            alt_index,
-            alt_count,
+            alt,
         )?;
         visit(kept_cursor, decoded)?;
         kept_cursor += 1;
@@ -3480,25 +3919,23 @@ fn vcf_format_keys(samples: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Decodes every kept person's dosage of ALT `alt_index` from a record's samples
+/// Decodes every kept person's dosage of `alt` from a record's samples
 /// field into `column`, as [`for_each_vcf_dosage_best`] visits them. For a
 /// person whose dosage has no REF dosage, `ref_effect_error` gives the error of
 /// the REF-effect rule that needs one, if a rule does.
 fn decode_vcf_column(
     samples: &str,
-    alt_index: usize,
-    alt_count: usize,
+    alt: ScoredAlt,
     kept_indices: &[usize],
     column: &mut DosageColumn,
     ref_effect_error: impl Fn() -> Option<String>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if vcf_gt_calls(samples, alt_index, alt_count, kept_indices, column.calls())? {
+    if vcf_gt_calls(samples, alt, kept_indices, column.calls())? {
         return Ok(());
     }
     if vcf_gt_ds_dosages(
         samples,
-        alt_index,
-        alt_count,
+        alt,
         kept_indices,
         &ref_effect_error,
         column.dosages(),
@@ -3507,9 +3944,8 @@ fn decode_vcf_column(
     }
     let dosages = column.dosages();
     dosages.reserve(kept_indices.len());
-    for_each_vcf_dosage_best(samples, alt_index, alt_count, kept_indices, |_, dosage| {
-        dosages.push(dosage_pair(dosage, &ref_effect_error)?);
-        Ok(())
+    for_each_vcf_dosage_best(samples, alt, kept_indices, |_, dosage| {
+        dosages.push_visited(dosage, &ref_effect_error)
     })
 }
 
@@ -3520,8 +3956,7 @@ fn decode_vcf_column(
 /// read by `decode_vcf_sample`. Gives `Ok(false)` for any other layout.
 fn vcf_gt_ds_dosages(
     samples: &str,
-    alt_index: usize,
-    alt_count: usize,
+    alt: ScoredAlt,
     kept_indices: &[usize],
     ref_effect_error: &impl Fn() -> Option<String>,
     dosages: &mut Doses,
@@ -3532,7 +3967,7 @@ fn vcf_gt_ds_dosages(
     else {
         return Ok(false);
     };
-    if alt_count != 1 {
+    if alt.count != 1 {
         return Ok(false);
     }
     dosages.reserve(kept_indices.len());
@@ -3569,46 +4004,23 @@ fn vcf_gt_ds_dosages(
         let column = &columns[pos..end];
         pos = (end + 1).min(bytes.len());
         let column = if column == "." { "" } else { column };
-        dosages.push(dosage_pair(
-            decode_vcf_sample(column, Some(1), None, Some(0), 1, alt_index, alt_count)?,
+        dosages.push_visited(
+            decode_vcf_sample(column, Some(1), None, Some(0), 1, alt)?,
             ref_effect_error,
-        )?);
+        )?;
         sample_idx += 1;
     }
     dosages.resize_missing(kept_indices.len());
     Ok(true)
 }
 
-/// A visited dosage as `[alt, ref]`, or the REF-effect error for a dosage
-/// without a REF dosage when a rule needs one.
-fn dosage_pair(
-    dosage: Option<DecodedAltDosage>,
-    ref_effect_error: &impl Fn() -> Option<String>,
-) -> Result<[Dose; 2], Box<dyn Error + Send + Sync>> {
-    match dosage {
-        None => Ok([Dose::MISSING; 2]),
-        Some(DecodedAltDosage {
-            alt_dosage,
-            ref_dosage: Some(ref_dosage),
-        }) => Ok([alt_dosage, ref_dosage]),
-        Some(DecodedAltDosage {
-            alt_dosage,
-            ref_dosage: None,
-        }) => match ref_effect_error() {
-            Some(message) => Err(message.into()),
-            None => Ok([alt_dosage, Dose::MISSING]),
-        },
-    }
-}
-
 /// Decodes the hard calls of a record whose only dosage FORMAT field is a
 /// leading GT into `codes`, one per kept person, as
 /// [`for_each_vcf_dosage_best`] decodes them. Gives `Ok(false)` for any other
-/// layout, or for a call holding more copies of an allele than a code holds.
+/// layout, or for a call of more than two alleles.
 fn vcf_gt_calls(
     samples: &str,
-    alt_index: usize,
-    alt_count: usize,
+    alt: ScoredAlt,
     kept_indices: &[usize],
     codes: &mut Vec<u8>,
 ) -> Result<bool, Box<dyn Error + Send + Sync>> {
@@ -3637,7 +4049,7 @@ fn vcf_gt_calls(
         // column holds a diploid call of single-digit alleles.
         if kept_indices.get(kept + 15) == Some(&(sample_idx + 15))
             && let Some(block) = bytes.get(pos..pos + 64)
-            && let Some(block_codes) = diploid_call_codes(block, alt_index)
+            && let Some(block_codes) = diploid_call_codes(block, alt.index)
         {
             codes.extend_from_slice(&block_codes);
             pos += 64;
@@ -3651,7 +4063,7 @@ fn vcf_gt_calls(
             // A diploid call of single-digit alleles: the column `parse_vcf_genotype` reads most.
             pos += 4;
             let (first, second) = (usize::from(first - b'0'), usize::from(second - b'0'));
-            let alt = u8::from(first == alt_index) + u8::from(second == alt_index);
+            let alt = u8::from(first == alt.index) + u8::from(second == alt.index);
             let reference = u8::from(first == 0) + u8::from(second == 0);
             alt | reference << 4
         } else {
@@ -3659,18 +4071,12 @@ fn vcf_gt_calls(
             let column = &columns[pos..end];
             pos = (end + 1).min(bytes.len());
             let column = if column == "." { "" } else { column };
-            match decode_vcf_sample(column, None, None, Some(0), 0, alt_index, alt_count)? {
+            match decode_vcf_sample(column, None, None, Some(0), 0, alt)? {
                 None => MISSING_CALL,
                 Some(DecodedAltDosage {
                     alt_dosage,
                     ref_dosage: Some(ref_dosage),
-                }) if alt_dosage.places == 0
-                    && ref_dosage.places == 0
-                    && alt_dosage.digits <= 14
-                    && ref_dosage.digits <= 14 =>
-                {
-                    alt_dosage.digits as u8 | (ref_dosage.digits as u8) << 4
-                }
+                }) => alt_dosage.digits as u8 | (ref_dosage.digits as u8) << 4,
                 Some(_) => return Ok(false),
             }
         };
@@ -3712,7 +4118,7 @@ fn diploid_call_codes(block: &[u8], alt_index: usize) -> Option<[u8; 16]> {
     Some((alt | copies(0) << u8x16::splat(4)).to_array())
 }
 
-/// Decodes every kept person's dosage of ALT `alt_index` from a BCF `record` into
+/// Decodes every kept person's dosage of `alt` from a BCF `record` into
 /// `column`, as [`for_each_bcf_dosage_best`] visits them, with `ref_effect_error`
 /// as in [`decode_vcf_column`].
 // Kept out of line: inlined into the decode workers, its sixteen-person block copies left as
@@ -3721,13 +4127,12 @@ fn diploid_call_codes(block: &[u8], alt_index: usize) -> Option<[u8; 16]> {
 fn decode_bcf_column(
     record: &noodles_bcf::Record,
     header: &noodles_vcf::Header,
-    alt_index: usize,
-    alt_count: usize,
+    alt: ScoredAlt,
     kept_indices: &[usize],
     column: &mut DosageColumn,
     ref_effect_error: impl Fn() -> Option<String>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if bcf_gt_calls(record, header, alt_index, kept_indices, column.calls())? {
+    if bcf_gt_calls(record, header, alt.index, kept_indices, column.calls())? {
         return Ok(());
     }
     let dosages = column.dosages();
@@ -3735,18 +4140,14 @@ fn decode_bcf_column(
     for_each_bcf_dosage_best(
         record,
         header,
-        alt_index,
-        alt_count,
+        alt,
         kept_indices,
-        |_, dosage| {
-            dosages.push(dosage_pair(dosage, &ref_effect_error)?);
-            Ok(())
-        },
+        |_, dosage| dosages.push_visited(dosage, &ref_effect_error),
     )
 }
 
 /// Decodes the hard calls of a BCF record whose only dosage FORMAT field is an
-/// Int8 GT of at most fourteen values into `codes`, one per kept person, as
+/// Int8 GT of at most two alleles a person into `codes`, one per kept person, as
 /// [`for_each_bcf_dosage_best`] decodes them. Gives `Ok(false)` for any other record.
 fn bcf_gt_calls(
     record: &noodles_bcf::Record,
@@ -3770,7 +4171,7 @@ fn bcf_gt_calls(
     let (Some(gt), None, None) = (fields.gt, fields.ds, fields.gp) else {
         return Ok(false);
     };
-    if gt.ty != BcfType::Int8 || gt.width > 14 {
+    if gt.ty != BcfType::Int8 {
         return Ok(false);
     }
     codes.reserve(kept_indices.len());
@@ -3807,11 +4208,14 @@ fn bcf_gt_calls(
             alt += u8::from(allele == alt_index);
             reference += u8::from(allele == 0);
             ploidy += 1;
+            if ploidy > 2 {
+                return Ok(false);
+            }
         }
         codes.push(if missing || ploidy == 0 {
             MISSING_CALL
         } else {
-            alt | reference << 4
+            (alt | reference << 4) * (2 / ploidy)
         });
     }
     Ok(true)
@@ -3841,7 +4245,7 @@ fn diploid_bcf_call_codes(values: &[u8], alt_index: usize) -> Option<[u8; 16]> {
     Some((alt | copies(1) << u8x16::splat(4)).to_array())
 }
 
-/// Visits each kept person's dosage for ALT `alt_index` of a BCF `record`, as
+/// Visits each kept person's dosage of `alt` in a BCF `record`, as
 /// `for_each_vcf_dosage_best` does for a VCF record. GT, DS and GP are decoded
 /// from the record's typed values under the rules `decode_vcf_sample` applies to
 /// the VCF text of the same record, so both formats give the same dosages and
@@ -3852,8 +4256,7 @@ fn diploid_bcf_call_codes(values: &[u8], alt_index: usize) -> Option<[u8; 16]> {
 fn for_each_bcf_dosage_best<F>(
     record: &noodles_bcf::Record,
     header: &noodles_vcf::Header,
-    alt_index: usize,
-    alt_count: usize,
+    alt: ScoredAlt,
     kept_indices: &[usize],
     mut visit: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
@@ -3884,8 +4287,7 @@ where
             return for_each_bcf_dosage_via_text(
                 record,
                 header,
-                alt_index,
-                alt_count,
+                alt,
                 kept_indices,
                 visit,
             );
@@ -3899,7 +4301,7 @@ where
 
     for (out_idx, &sample_idx) in kept_indices.iter().enumerate() {
         let decoded = if sample_idx < sample_count {
-            fields.decode_sample(sample_idx, alt_index, alt_count)?
+            fields.decode_sample(sample_idx, alt)?
         } else {
             None
         };
@@ -4023,17 +4425,6 @@ struct BcfSeries<'r> {
     scalar: bool,
 }
 
-/// What one sample's VCF text would hold for a DS or GP field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BcfFieldText {
-    /// A lone '.'.
-    Missing,
-    /// Nothing, which reads as one missing value.
-    Empty,
-    /// This many comma-separated values.
-    Values(usize),
-}
-
 impl BcfSeries<'_> {
     /// Value `offset` of sample `sample`'s vector.
     #[inline]
@@ -4054,15 +4445,15 @@ impl BcfSeries<'_> {
             .filter(|value| !matches!(value, BcfValue::EndOfVector))
     }
 
-    /// What sample `sample`'s VCF text would hold for this DS or GP field. A reserved
-    /// value has no text, so writing it fails, as reading a scalar field's
-    /// end-of-vector value does.
+    /// How many values sample `sample`'s VCF text would list for this DS or GP field, and
+    /// `None` when it would hold a lone '.' or nothing. A reserved value has no text, so
+    /// writing it fails, as reading a scalar field's end-of-vector value does.
     #[inline]
-    fn sample_field(&self, sample: usize) -> io::Result<BcfFieldText> {
+    fn sample_len(&self, sample: usize) -> io::Result<Option<usize>> {
         if self.scalar {
             return match self.value(sample, 0) {
-                BcfValue::Value(_) => Ok(BcfFieldText::Values(1)),
-                BcfValue::Missing => Ok(BcfFieldText::Missing),
+                BcfValue::Value(_) => Ok(Some(1)),
+                BcfValue::Missing => Ok(None),
                 BcfValue::EndOfVector | BcfValue::Reserved => {
                     Err(io::Error::from(io::ErrorKind::InvalidData))
                 }
@@ -4078,11 +4469,7 @@ impl BcfSeries<'_> {
             }
             len += 1;
         }
-        Ok(match len {
-            0 => BcfFieldText::Empty,
-            1 if only_missing => BcfFieldText::Missing,
-            len => BcfFieldText::Values(len),
-        })
+        Ok((len > 1 || !only_missing).then_some(len))
     }
 
     /// Sample `sample`'s GT alleles, as noodles' genotype iterator yields them: every
@@ -4123,53 +4510,61 @@ struct BcfDosageFields<'r> {
     gp: Option<BcfSeries<'r>>,
 }
 
+/// Visits the name and values of each of the `format_count` FORMAT fields in `src`, the samples
+/// section of a record holding `sample_count` samples.
+#[inline]
+fn for_each_bcf_series<'r>(
+    mut src: &'r [u8],
+    format_count: usize,
+    sample_count: usize,
+    header: &noodles_vcf::Header,
+    mut visit: impl FnMut(&str, BcfSeries<'r>),
+) -> io::Result<()> {
+    for _ in 0..format_count {
+        let id = usize::try_from(read_bcf_int(&mut src)?).map_err(|_| invalid_bcf_samples())?;
+        let (Some(ty), width) = read_bcf_type(&mut src)? else {
+            return Err(invalid_bcf_samples());
+        };
+        let len = ty
+            .size()
+            .checked_mul(width)
+            .and_then(|len| len.checked_mul(sample_count))
+            .filter(|&len| len <= src.len())
+            .ok_or_else(invalid_bcf_samples)?;
+        let (values, rest) = src.split_at(len);
+        src = rest;
+        let name = header
+            .string_maps()
+            .strings()
+            .get_index(id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid string map ID"))?;
+        let scalar = header
+            .formats()
+            .get(name)
+            .is_some_and(|format| format.number() == FormatNumber::Count(1));
+        visit(name, BcfSeries { ty, width, src: values, scalar });
+    }
+    Ok(())
+}
+
 impl<'r> BcfDosageFields<'r> {
-    /// Reads the `format_count` FORMAT fields in `src`, the samples section of a
-    /// record holding `sample_count` samples, keeping the first GT, DS and GP.
+    /// Reads the FORMAT fields that [`for_each_bcf_series`] visits, keeping the first GT, DS and GP.
     fn read(
-        mut src: &'r [u8],
+        src: &'r [u8],
         format_count: usize,
         sample_count: usize,
         header: &noodles_vcf::Header,
     ) -> io::Result<Self> {
         let mut fields = Self::default();
-        for _ in 0..format_count {
-            let id = usize::try_from(read_bcf_int(&mut src)?).map_err(|_| invalid_bcf_samples())?;
-            let (Some(ty), width) = read_bcf_type(&mut src)? else {
-                return Err(invalid_bcf_samples());
-            };
-            let len = ty
-                .size()
-                .checked_mul(width)
-                .and_then(|len| len.checked_mul(sample_count))
-                .filter(|&len| len <= src.len())
-                .ok_or_else(invalid_bcf_samples)?;
-            let (values, rest) = src.split_at(len);
-            src = rest;
-            let name = header
-                .string_maps()
-                .strings()
-                .get_index(id)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid string map ID")
-                })?;
-            let series = Some(BcfSeries {
-                ty,
-                width,
-                src: values,
-                scalar: header
-                    .formats()
-                    .get(name)
-                    .is_some_and(|format| format.number() == FormatNumber::Count(1)),
-            });
+        for_each_bcf_series(src, format_count, sample_count, header, |name, series| {
             if fields.ds.is_none() && name == "DS" {
-                fields.ds = series;
+                fields.ds = Some(series);
             } else if fields.gp.is_none() && name == "GP" {
-                fields.gp = series;
+                fields.gp = Some(series);
             } else if fields.gt.is_none() && name == key::GENOTYPE {
-                fields.gt = series;
+                fields.gt = Some(series);
             }
-        }
+        })?;
         Ok(fields)
     }
 
@@ -4207,90 +4602,56 @@ impl<'r> BcfDosageFields<'r> {
         route
     }
 
-    /// Sample `sample`'s dosage for ALT `alt_index`, as `decode_vcf_sample` reads the
+    /// Sample `sample`'s dosage of `alt`, as `decode_vcf_sample` reads the
     /// sample column of the same record.
     #[inline]
     fn decode_sample(
         &self,
         sample: usize,
-        alt_index: usize,
-        alt_count: usize,
+        alt: ScoredAlt,
     ) -> Result<Option<DecodedAltDosage>, Box<dyn Error + Send + Sync>> {
         // The text holds GT, then DS, then GP, and a reserved value fails its
         // writing before anything is decoded.
-        let ds_text = self.ds.map(|ds| ds.sample_field(sample)).transpose()?;
-        let gp_text = self.gp.map(|gp| gp.sample_field(sample)).transpose()?;
+        let ds_len = self.ds.map_or(Ok(None), |ds| ds.sample_len(sample))?;
+        let gp_len = self.gp.map_or(Ok(None), |gp| gp.sample_len(sample))?;
 
-        let ploidy = if ds_text.is_some() || gp_text.is_some() {
-            self.gt.and_then(|gt| {
-                u8::try_from(gt.genotype_alleles(sample).count())
-                    .ok()
-                    .filter(|&ploidy| ploidy > 0)
-            })
-        } else {
-            None
+        let stated = self.gt.filter(|_| ds_len.is_some() || gp_len.is_some()).map(|gt| {
+            let mut alleles = gt.genotype_alleles(sample).peekable();
+            let missing = alleles.peek() == Some(&None);
+            stated_ploidy(alleles.count(), missing, alt)
+        });
+        let [ds_ploidy, gp_ploidy] = stated.unwrap_or_default();
+        let dose = |value| match value {
+            BcfValue::Value(value) => Dose::from_f32(value).map(Some),
+            _ => Ok(None),
         };
-        if let (Some(ds), Some(text)) = (self.ds, ds_text) {
-            let parsed = match text {
-                BcfFieldText::Missing => None,
-                BcfFieldText::Empty => {
-                    dosage_from_values(std::iter::once(Ok(None)), alt_index, alt_count, ploidy)?
-                }
-                BcfFieldText::Values(_) => {
-                    let values = ds.sample_values(sample).map(|value| match value {
-                        BcfValue::Value(dosage) => Dose::from_f32(dosage).map(Some),
-                        _ => Ok(None),
-                    });
-                    dosage_from_values(values, alt_index, alt_count, ploidy)?
-                }
-            };
-            if parsed.is_some() {
-                return Ok(parsed);
+        if let (Some(ds), Some(_)) = (self.ds, ds_len) {
+            let values = ds.sample_values(sample).map(dose);
+            let parsed = dosage_from_values(values, alt.index, alt.count, ds_ploidy)?;
+            if let Some(dosage) = parsed {
+                return Ok(Some(alt.of_ds(dosage, ds_ploidy)));
             }
         }
-        if let (Some(gp), Some(text)) = (self.gp, gp_text) {
-            let actual_len = match text {
-                BcfFieldText::Missing => None,
-                // An empty field is one value, too few for any GP layout.
-                BcfFieldText::Empty => Some(1),
-                BcfFieldText::Values(len) => Some(len),
-            };
-            if let Some(actual_len) = actual_len {
-                let parts = gp.sample_values(sample).map(|value| match value {
-                    BcfValue::Value(probability) if !probability.is_finite() => {
-                        Err("GP probabilities must be finite and between zero and one".into())
-                    }
-                    BcfValue::Value(probability) => Dose::from_f32(probability).map(Some),
-                    _ => Ok(None),
-                });
-                let parsed = gp_from_values(actual_len, parts, alt_index, alt_count, ploidy)?;
-                if parsed.is_some() {
-                    return Ok(parsed);
-                }
+        if let (Some(gp), Some(actual_len)) = (self.gp, gp_len) {
+            let parts = gp.sample_values(sample).map(dose);
+            let parsed = gp_from_values(actual_len, parts, alt.index, alt.count, gp_ploidy)?;
+            if parsed.is_some() {
+                return Ok(parsed);
             }
         }
         let Some(gt) = self.gt else {
             return Ok(None);
         };
-        let mut dosage = 0u8;
-        let mut ref_dosage = 0u8;
-        let mut ploidy = 0u8;
+        let (mut copies, mut ploidy) = ([0; 2], 0);
         for allele in gt.genotype_alleles(sample) {
             let Some(allele) = allele else {
                 return Ok(None);
             };
-            if allele == alt_index {
-                dosage += 1;
-            }
-            if allele == 0 {
-                ref_dosage += 1;
-            }
-            ploidy = ploidy.checked_add(1).ok_or("genotype ploidy overflow")?;
+            copies[0] += usize::from(allele == alt.index);
+            copies[1] += usize::from(allele == 0);
+            ploidy += 1;
         }
-        Ok((ploidy > 0).then_some(DecodedAltDosage {
-            alt_dosage: Dose::copies(dosage),
-            ref_dosage: Some(Dose::copies(ref_dosage)),
-        }))
+        Ok(DecodedAltDosage::of_call(copies, ploidy))
     }
 }
 
@@ -4301,8 +4662,7 @@ impl<'r> BcfDosageFields<'r> {
 fn for_each_bcf_dosage_via_text<F>(
     record: &noodles_bcf::Record,
     header: &noodles_vcf::Header,
-    alt_index: usize,
-    alt_count: usize,
+    alt: ScoredAlt,
     kept_indices: &[usize],
     mut visit: F,
 ) -> Result<(), Box<dyn Error + Send + Sync>>
@@ -4369,8 +4729,7 @@ where
                 gp_index,
                 gt_index,
                 last_format_index,
-                alt_index,
-                alt_count,
+                alt,
             )?
         } else {
             None
@@ -4479,8 +4838,7 @@ fn decode_vcf_sample(
     gp_index: Option<usize>,
     gt_index: Option<usize>,
     last_format_index: usize,
-    alt_index: usize,
-    alt_count: usize,
+    alt: ScoredAlt,
 ) -> Result<Option<DecodedAltDosage>, Box<dyn Error + Send + Sync>> {
     let mut ds_field = None;
     let mut gp_field = None;
@@ -4514,23 +4872,22 @@ fn decode_vcf_sample(
 
     // REF dosage complements the sum of ALL alternate allele dosages. Taking
     // ploidy minus just the matched ALT incorrectly treats every other ALT as REF.
-    let ploidy = if ds_field.is_some() || gp_field.is_some() {
-        gt_field.and_then(parse_vcf_genotype_ploidy)
-    } else {
-        None
-    };
+    let stated = gt_field
+        .filter(|_| ds_field.is_some() || gp_field.is_some())
+        .map(|field| parse_vcf_genotype_ploidy(field, alt));
+    let [ds_ploidy, gp_ploidy] = stated.unwrap_or_default();
     if let Some(value) = ds_field
-        && let Some(parsed) = parse_vcf_dosage_field(value, alt_index, alt_count, ploidy)?
+        && let Some(parsed) = parse_vcf_dosage_field(value, alt.index, alt.count, ds_ploidy)?
     {
-        return Ok(Some(parsed));
+        return Ok(Some(alt.of_ds(parsed, ds_ploidy)));
     }
     if let Some(value) = gp_field
-        && let Some(parsed) = parse_vcf_gp(value, alt_index, alt_count, ploidy)?
+        && let Some(parsed) = parse_vcf_gp(value, alt.index, alt.count, gp_ploidy)?
     {
         return Ok(Some(parsed));
     }
     if let Some(value) = gt_field
-        && let Some(parsed) = parse_vcf_genotype(value, alt_index)?
+        && let Some(parsed) = parse_vcf_genotype(value, alt.index)?
     {
         return Ok(Some(parsed));
     }
@@ -4563,23 +4920,9 @@ fn parse_vcf_gp(
     if field.is_empty() || field == "." {
         return Ok(None);
     }
-    let parts = field
-        .split(',')
-        .map(|part| -> Result<Option<Dose>, Box<dyn Error + Send + Sync>> {
-            if part == "." {
-                return Ok(None);
-            }
-            let probability = part.parse::<f64>()?;
-            if !probability.is_finite() {
-                return Err("GP probabilities must be finite and between zero and one".into());
-            }
-            plain_decimal(part.as_bytes())
-                .map_or_else(|| Dose::from_f64(probability), Ok)
-                .map(Some)
-        });
     gp_from_values(
         field.split(',').count(),
-        parts,
+        field.split(',').map(parse_dose),
         alt_index,
         alt_count,
         ploidy,
@@ -4594,9 +4937,7 @@ fn parse_vcf_genotype(
         return Ok(None);
     }
 
-    let mut dosage = 0u8;
-    let mut ref_dosage = 0u8;
-    let mut ploidy = 0u8;
+    let (mut copies, mut ploidy) = ([0; 2], 0);
     let bytes = field.as_bytes();
     let mut idx = 0;
     while idx < bytes.len() {
@@ -4610,41 +4951,30 @@ fn parse_vcf_genotype(
                     idx += 1;
                 }
                 let allele = field[start..idx].parse::<usize>()?;
-                if allele == alt_index {
-                    dosage += 1;
-                }
-                if allele == 0 {
-                    ref_dosage += 1;
-                }
-                ploidy = ploidy.checked_add(1).ok_or("genotype ploidy overflow")?;
+                copies[0] += usize::from(allele == alt_index);
+                copies[1] += usize::from(allele == 0);
+                ploidy += 1;
             }
             other => return Err(format!("unexpected byte {other} in genotype field").into()),
         }
     }
 
-    if ploidy == 0 {
-        Ok(None)
-    } else {
-        Ok(Some(DecodedAltDosage {
-            alt_dosage: Dose::copies(dosage),
-            ref_dosage: Some(Dose::copies(ref_dosage)),
-        }))
-    }
+    Ok(DecodedAltDosage::of_call(copies, ploidy))
 }
 
 /// Counts the allele slots in a `GT` field, including missing (`.`) slots.
 ///
 /// Used only to recover ploidy for dosages decoded from `DS`/`GP`; a sample can be
 /// missing its genotype call and still carry a usable imputed dosage.
-fn parse_vcf_genotype_ploidy(field: &str) -> Option<u8> {
+fn parse_vcf_genotype_ploidy(field: &str, alt: ScoredAlt) -> [Option<u8>; 2] {
     let bytes = field.as_bytes();
-    let mut ploidy = 0u8;
+    let mut ploidy = 0;
     let mut idx = 0;
     while idx < bytes.len() {
         match bytes[idx] {
             b'/' | b'|' => idx += 1,
             b'.' => {
-                ploidy = ploidy.checked_add(1)?;
+                ploidy += 1;
                 idx += 1;
             }
             b'0'..=b'9' => {
@@ -4652,13 +4982,24 @@ fn parse_vcf_genotype_ploidy(field: &str) -> Option<u8> {
                 while idx < bytes.len() && bytes[idx].is_ascii_digit() {
                     idx += 1;
                 }
-                ploidy = ploidy.checked_add(1)?;
+                ploidy += 1;
             }
-            _ => return None,
+            _ => return [None; 2],
         }
     }
 
-    (ploidy > 0).then_some(ploidy)
+    stated_ploidy(ploidy, field == ".", alt)
+}
+
+/// The ploidy that a genotype of `alleles` alleles states for a DS and for a GP. One missing allele
+/// has the copies of [`ScoredAlt::missing_copies`] beside a DS and states none for a GP, whose number
+/// of values tells it.
+fn stated_ploidy(alleles: usize, missing: bool, alt: ScoredAlt) -> [Option<u8>; 2] {
+    match alleles {
+        0 => [None; 2],
+        1 if missing => [Some(alt.missing_copies), None],
+        _ => [Some(alleles.min(usize::from(u8::MAX)) as u8); 2],
+    }
 }
 
 fn resolve_keep_indices(
@@ -4710,7 +5051,9 @@ fn resolve_keep_indices(
     let mut indices: Vec<usize> = requested.into_iter().collect();
     indices.sort_unstable();
     Ok(indices)
-}fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error + Send + Sync>> {
+}
+
+fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error + Send + Sync>> {
     let file = File::open(path)?;
     if path
         .extension()
@@ -4759,7 +5102,8 @@ fn inflate_bgzf_block(
 }
 
 /// Whether `score_vcf_streaming` would read this record line without error and
-/// then skip it, so dropping it unread cannot change a score or an error.
+/// then skip it, so dropping it unread cannot change a score or an error; and
+/// the positions after its own it gives its calls for, when it is a gVCF's block.
 /// `ascii` says the line is already known to hold only ASCII bytes.
 ///
 /// `line` excludes its newline. The checks mirror noodles' `read_record` (valid
@@ -4767,34 +5111,55 @@ fn inflate_bgzf_block(
 /// lookup: an unsupported contig, a telomeric position `0`, or a position no
 /// score mentions. Anything less certain, including a carriage return in the
 /// first two fields, which noodles may strip, is kept.
-fn is_skippable_record(line: &[u8], ascii: bool, rules_by_key: &ScoreRules) -> bool {
+fn scan_record(line: &[u8], ascii: bool, rules_by_key: &ScoreRules) -> (bool, Option<ReferenceBlock>) {
     if !ascii && std::str::from_utf8(line).is_err() {
-        return false;
+        return (false, None);
     }
     let mut fields = line.splitn(8, |&byte| byte == b'\t');
-    let (Some(chromosome), Some(position), Some(_)) = (fields.next(), fields.next(), fields.nth(5))
-    else {
-        return false;
+    let (Some(chromosome), Some(position)) = (fields.next(), fields.next()) else {
+        return (false, None);
+    };
+    let (Some(reference), Some(alternates), Some(info)) = (fields.nth(1), fields.next(), fields.nth(2)) else {
+        return (false, None);
     };
     if chromosome.contains(&b'\r') || position.contains(&b'\r') {
-        return false;
+        return (false, None);
     }
     // Fields split at tabs from valid UTF-8 are valid UTF-8.
     let (Ok(chromosome), Ok(position)) =
         (std::str::from_utf8(chromosome), std::str::from_utf8(position))
     else {
-        return false;
+        return (false, None);
     };
     let Ok(chr) = parse_chromosome_label(chromosome) else {
-        return true;
+        return (true, None);
     };
     if position == "0" {
-        return true;
+        return (true, None);
     }
-    match position.parse::<usize>() {
-        Ok(start) if start > 0 => !rules_by_key.contains_key(&(chr, start as u32)),
-        _ => false,
-    }
+    let Some(start) = position.parse::<usize>().ok().filter(|&start| start > 0) else {
+        return (false, None);
+    };
+    let start = start as u32;
+    let block = std::str::from_utf8(alternates)
+        .is_ok_and(names_no_alternate)
+        .then(|| info_end(info))
+        .flatten()
+        .map(|last| ReferenceBlock {
+            chromosome: chr,
+            start,
+            base: reference.first().copied().unwrap_or(b'N'),
+            first: start.saturating_add(reference.len() as u32),
+            last,
+        });
+    (!rules_by_key.contains_key(&(chr, start)), block)
+}
+
+/// The END that INFO, which `fields` starts with, gives its record.
+fn info_end(fields: &[u8]) -> Option<u32> {
+    let info = fields.split(|&byte| byte == b'\t').next()?;
+    let end = info.split(|&byte| byte == b';').find_map(|field| field.strip_prefix(b"END="))?;
+    std::str::from_utf8(end).ok()?.parse().ok()
 }
 
 #[cfg(test)]
@@ -4877,13 +5242,14 @@ mod tests {
                 "0,1,0,0,0,0\t0,0,0,1,0,0\t0,0,0,0,1,0",
                 [1.0, 1.0, 0.0, 1.0, 1.0, 0.0],
             ),
-            ("GT", "0\t1\t2", [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
+            // A call of one allele is two copies of it.
+            ("GT", "0\t1\t2", [0.0, 2.0, 2.0, 0.0, 0.0, 0.0]),
             (
                 "GT:GP",
                 "0:1,0,0\t1:0,1,0\t2:0,0,1",
-                [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 2.0, 2.0, 0.0, 0.0, 0.0],
             ),
-            ("GP", "1,0,0\t0,1,0\t0,0,1", [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
+            ("GP", "1,0,0\t0,1,0\t0,0,1", [0.0, 2.0, 2.0, 0.0, 0.0, 0.0]),
         ] {
             std::fs::write(
                 &vcf_path,
@@ -4908,7 +5274,7 @@ mod tests {
 
     #[test]
     fn dosage_decoding_rejects_invalid_cardinality_and_nonfinite_values() {
-        for value in ["1", "0.5,0.5,0", "NaN,0", "inf,0", "-0.1,0", "1.5,1"] {
+        for value in ["1", "0.5,0.5,0", "NaN,0", "inf,0", "-0.1,0"] {
             assert!(
                 parse_vcf_dosage_field(value, 1, 2, Some(2)).is_err(),
                 "{value}"
@@ -4922,6 +5288,8 @@ mod tests {
         ] {
             assert!(parse_vcf_gp(value, 1, 1, ploidy).is_err(), "{value}");
         }
+        let beyond = parse_vcf_dosage_field("1.5,1", 1, 2, Some(2)).expect("a person without a dose");
+        assert_eq!(beyond, Some(DecodedAltDosage::BEYOND_PLOIDY));
         let partial = parse_vcf_dosage_field("0.5,.", 1, 2, Some(2))
             .expect("parse partial dosage")
             .expect("selected ALT dosage");
@@ -4951,27 +5319,199 @@ mod tests {
 
     /// Writes `vcf_text` to `<stem>.vcf` and the same records as BGZF BCF to `<stem>.bcf`.
     fn write_vcf_and_bcf(dir: &Path, stem: &str, vcf_text: &str) -> (PathBuf, PathBuf) {
-        use noodles_vcf::variant::io::Write as _;
+        let [vcf, bcf] = ["vcf", "bcf"].map(|kind| dir.join(format!("{stem}.{kind}")));
+        std::fs::write(&vcf, vcf_text).expect("write vcf");
+        std::fs::write(&bcf, bgzf_bytes(&bcf_bytes(vcf_text), 1 << 15)).expect("write bcf");
+        (vcf, bcf)
+    }
 
-        let vcf_path = dir.join(format!("{stem}.vcf"));
-        let bcf_path = dir.join(format!("{stem}.bcf"));
-        std::fs::write(&vcf_path, vcf_text).expect("write vcf");
-        let mut reader = VcfReader::new(BufReader::new(File::open(&vcf_path).expect("open vcf")));
-        let header = reader.read_header().expect("vcf header");
-        let mut writer = noodles_bcf::io::Writer::new(File::create(&bcf_path).expect("create bcf"));
-        writer.write_header(&header).expect("bcf header");
-        let mut record = noodles_vcf::variant::RecordBuf::default();
-        while reader
-            .read_record_buf(&header, &mut record)
-            .expect("vcf record")
-            != 0
-        {
-            writer
-                .write_variant_record(&header, &record)
-                .expect("bcf record");
+    /// The rows inside a gVCF's blocks are scored with the genome it was called on, and reported
+    /// without it, alike from VCF and BCF. A position with a record of its own is scored by that.
+    #[test]
+    fn rows_inside_a_block_are_scored_with_the_genome_and_reported_without_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (vcf, bcf) = write_vcf_and_bcf(
+            dir.path(),
+            "person",
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1>\n\
+             ##contig=<ID=2>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP\n\
+             1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=199\tGT\t0/0\n\
+             1\t150\t.\tC\tT,<NON_REF>\t.\t.\t.\tGT\t0/1\n\
+             1\t200\t.\tG\tA,<NON_REF>\t.\t.\t.\tGT\t1/1\n\
+             1\t201\t.\tT\t<*>\t.\t.\tEND=300\tGT\t0/0\n\
+             2\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\n\
+             2\t200\t.\tT\t<NON_REF>\t.\t.\tEND=210\tGT:DP\t0/0:0\n",
+        );
+        let score = dir.path().join("score.gnomon.tsv");
+        std::fs::write(
+            &score,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tA\tG\t1\n1:120\tC\tT\t2\n1:150\tT\tC\t4\n\
+             1:199\tG\tA\t8\n1:200\tG\tA\t16\n1:300\tG\tA\t32\n1:301\tG\tA\t64\n2:100\tA\tC\t128\n2:120\tA\tC\t256\n2:205\tT\tA\t512\n",
+        )
+        .expect("write score");
+        let bases = |known: &[(usize, u8)]| {
+            let mut sequence = vec![b'T'; 400];
+            for &(position, base) in known {
+                sequence[position - 1] = base;
+            }
+            String::from_utf8(sequence).expect("bases")
+        };
+        let genome = dir.path().join("genome.fa");
+        let known = [(100, b'A'), (120, b'C'), (150, b'C'), (199, b'G'), (200, b'G'), (300, b'G'), (301, b'G')];
+        std::fs::write(&genome, format!(">chr1\n{}\n>chr2\n{}\n", bases(&known), bases(&[]))).expect("write genome");
+        let hidden = "S\t1:120\tC\tT\tin_reference_block\t.\n\
+                      S\t1:199\tG\tA\tin_reference_block\t.\n\
+                      S\t1:300\tG\tA\tin_reference_block\t.\n";
+        for (path, format) in [(&vcf, "vcf"), (&bcf, "bcf")] {
+            // Nobody has reads at 2:205.
+            let unread = "S\t2:205\tT\tA\tin_reference_block\t.\n";
+            for (reference, sum, count, missing, hidden, unread) in
+                [(None, 262.0, 4, 0, hidden, unread), (Some(genome.as_path()), 346.0, 8, 1, "", "")]
+            {
+                let context = format!("{format}, genome {}", reference.is_some());
+                let report = dir.path().join(format!("{context}.tsv"));
+                let files = std::slice::from_ref(&score);
+                let result = score_vcf_streaming_reporting(path, files, None, None, reference, Some(&report)).expect("score");
+                assert_eq!(result.sums(), [sum], "{context}");
+                assert_eq!(result.score_variant_counts, [count], "{context}");
+                assert_eq!(result.missing_counts, [missing], "{context}");
+                assert_eq!(
+                    std::fs::read_to_string(&report).expect("report"),
+                    format!(
+                        "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n{hidden}\
+                         S\t1:301\tG\tA\tno_variant_at_position\t.\n\
+                         S\t2:120\tA\tC\tno_variant_at_position\t.\n{unread}"
+                    ),
+                    "{context}"
+                );
+            }
         }
-        writer.try_finish().expect("finish bcf");
-        (vcf_path, bcf_path)
+    }
+
+    /// Three people whose calls differ inside the same blocks: with reads, without any, and not
+    /// called. Each scores alike alone and among the others, at any number of threads, and wherever
+    /// the compressed file is cut. A block says nothing of an insertion or a deletion inside it, so
+    /// such rows are reported.
+    #[test]
+    fn people_with_different_calls_in_a_block_score_as_they_do_alone() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">\n\
+             ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Fewest reads\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\tP3\n\
+             1\t90\t.\tT\t<NON_REF>\t.\t.\tEND=199\tGT:DP:GQ:MIN_DP\t0/0:30:81:27\t0/0:0:0:0\t./.:.:.:.\n\
+             1\t200\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT\t0/1\t0/0\t1/1\n\
+             1\t201\t.\tT\t<NON_REF>\t.\t.\tEND=400\tGT:DP\t0/0:9\t0/0:9\t0/0:0\n";
+        let (vcf, bcf) = write_vcf_and_bcf(dir.path(), "people", text);
+        let mut paths = vec![vcf, bcf];
+        let binary = bcf_bytes(text);
+        for block_len in [1, 7, 100] {
+            for (kind, bytes) in [("vcf.gz", text.as_bytes()), ("bcf", &binary[..])] {
+                let path = dir.path().join(format!("cut{block_len}.{kind}"));
+                std::fs::write(&path, bgzf_bytes(bytes, block_len)).expect("write cut file");
+                paths.push(path);
+            }
+        }
+        let score = dir.path().join("score.gnomon.tsv");
+        std::fs::write(
+            &score,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tC\tCAT\t1\n1:100\tCA\tC\t2\n1:101\tA\tG\t4\n\
+             1:150\tC\tT\t8\n1:199\tT\tG\t16\n1:200\tC\tT\t32\n1:201\tT\tA\t64\n1:300\tG\tT\t128\n",
+        )
+        .expect("write score");
+        let mut bases = [b'T'; 400];
+        bases[99..102].copy_from_slice(b"CAG");
+        bases[149] = b'C';
+        let genome = dir.path().join("genome.fa");
+        std::fs::write(&genome, format!(">1\n{}\n", String::from_utf8_lossy(&bases))).expect("write genome");
+        // P1 has every reference call, P2 none in the first block, P3 none in either.
+        let expected = [("P1", 216.0, 0), ("P2", 128.0, 3), ("P3", 64.0, 5)];
+        for path in &paths {
+            for threads in [1, 8] {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("pool");
+                let score_of = |keep: Option<&Path>| {
+                    let report = dir.path().join("unmatched.tsv");
+                    let files = std::slice::from_ref(&score);
+                    let result = pool
+                        .install(|| score_vcf_streaming_reporting(path, files, keep, None, Some(&genome), Some(&report)))
+                        .expect("score");
+                    assert_eq!(result.score_variant_counts, [6]);
+                    assert_eq!(
+                        std::fs::read_to_string(&report).expect("report"),
+                        "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n\
+                         S\t1:100\tC\tCAT\tno_allele_pair\t./C\n\
+                         S\t1:100\tCA\tC\tno_allele_pair\t./C\n"
+                    );
+                    (result.sums(), result.missing_counts)
+                };
+                let context = format!("{} with {threads} threads", path.display());
+                let together = (expected.map(|(_, sum, _)| sum).to_vec(), expected.map(|(.., missing)| missing).to_vec());
+                assert_eq!(score_of(None), together, "{context}");
+                for (person, sum, missing) in expected {
+                    let keep = dir.path().join("keep.txt");
+                    std::fs::write(&keep, format!("{person}\n")).expect("write keep");
+                    assert_eq!(score_of(Some(keep.as_path())), (vec![sum], vec![missing]), "{person} in {context}");
+                }
+            }
+        }
+    }
+
+    /// In a record that names no ALT, a reference call says nothing where the file gives no data for
+    /// it: 0 for the depth, the fewest reads or the genotype quality. A field that is not there
+    /// decides nothing, and where an ALT is named the call counts as written.
+    #[test]
+    fn reference_calls_without_data_are_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (vcf, bcf) = write_vcf_and_bcf(
+            dir.path(),
+            "people",
+            "##fileformat=VCFv4.2\n\
+             ##contig=<ID=1>\n\
+             ##contig=<ID=X>\n\
+             ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End of the block\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=AD,Number=R,Type=Integer,Description=\"Reads by allele\">\n\
+             ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
+             ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Genotype quality\">\n\
+             ##FORMAT=<ID=RGQ,Number=1,Type=Integer,Description=\"Reference genotype quality\">\n\
+             ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Fewest reads\">\n\
+             ##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Likelihoods\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\tP3\n\
+             1\t100\t.\tA\t<NON_REF>\t.\t.\tEND=199\tGT:DP:GQ:MIN_DP:PL\t0/0:0:0:0:0,0,0\t0/0:30:81:27:0,81,1215\t0/0:7:0:5:0,0,200\n\
+             1\t200\t.\tC\t.\t.\t.\t.\tGT:AD:DP:RGQ\t0/0:0:0:0\t0/0:9:9:27\t0/0:7:7:0\n\
+             1\t300\t.\tG\t<*>\t.\t.\t.\tGT:DP\t./.:5\t0/0:4\t0/0:.\n\
+             1\t400\t.\tT\tC,<NON_REF>\t.\t.\t.\tGT:DP:GQ\t0/0:0:0\t0/0:12:30\t0/0:0:0\n\
+             1\t500\t.\tA\t<NON_REF>\t.\t.\t.\tGT:GQ:MIN_DP\t0/0:12:0\t0/0:.:.\t0/0:12:3\n\
+             1\t600\t.\tA\t<NON_REF>\t.\t.\tEND=650\tGT\t0/0\t0/0\t0/0\n\
+             X\t5000000\t.\tC\t<NON_REF>\t.\t.\tEND=5000100\tGT:DP:GQ\t0:0:0\t0/0:9:30\t0:9:0\n\
+             X\t6000000\t.\tC\t<NON_REF>\t.\t.\tEND=6000100\tGT:DP:GQ\t0:9:40\t0/0:9:40\t0:8:30\n",
+        );
+        let score = dir.path().join("score.gnomon.tsv");
+        std::fs::write(
+            &score,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tA\tG\t1\n1:200\tC\tT\t10\n1:300\tG\tA\t100\n\
+             1:400\tT\tC\t1000\n1:500\tA\tG\t10000\n1:600\tA\tG\t100000\nX:5000000\tC\tT\t1000000\nX:6000000\tC\tT\t10000000\n",
+        )
+        .expect("write score");
+        let keep = dir.path().join("keep.txt");
+        std::fs::write(&keep, "P3\n").expect("write keep");
+        for path in [vcf, bcf] {
+            let score_of = |keep| score_vcf_streaming(&path, std::slice::from_ref(&score), keep, None).expect("score");
+            let everyone = score_of(None);
+            assert_eq!(everyone.sums(), [20_202_000.0, 22_222_222.0, 20_222_200.0], "{}", path.display());
+            assert_eq!(everyone.missing_counts, [5, 0, 3], "{}", path.display());
+            let one = score_of(Some(keep.as_path()));
+            assert_eq!((one.sums(), one.missing_counts), (vec![20_222_200.0], vec![3]), "{}", path.display());
+        }
     }
 
     #[test]
@@ -5155,28 +5695,9 @@ mod tests {
 
     /// `text` as a plain VCF, a BGZF VCF in small blocks and a BCF, in `dir`.
     pub(super) fn cohort_files(dir: &Path, text: &str) -> [PathBuf; 3] {
-        use noodles_vcf::variant::io::Write as _;
-
-        let vcf = dir.join("cohort.vcf");
+        let (vcf, bcf) = write_vcf_and_bcf(dir, "cohort", text);
         let bgzf = dir.join("cohort.vcf.gz");
-        let bcf = dir.join("cohort.bcf");
-        std::fs::write(&vcf, text).expect("write vcf");
         std::fs::write(&bgzf, bgzf_bytes(text.as_bytes(), 64)).expect("write bgzf vcf");
-        let mut reader = VcfReader::new(BufReader::new(File::open(&vcf).expect("open vcf")));
-        let header = reader.read_header().expect("vcf header");
-        let mut writer = noodles_bcf::io::Writer::new(File::create(&bcf).expect("create bcf"));
-        writer.write_header(&header).expect("bcf header");
-        let mut record = noodles_vcf::variant::RecordBuf::default();
-        while reader
-            .read_record_buf(&header, &mut record)
-            .expect("vcf record")
-            != 0
-        {
-            writer
-                .write_variant_record(&header, &record)
-                .expect("bcf record");
-        }
-        writer.try_finish().expect("finish bcf");
         [vcf, bgzf, bcf]
     }
 
@@ -5232,11 +5753,11 @@ mod tests {
         }
     }
 
-    /// Two variants whose alleles a score row names, a pair written with REF and ALT swapped
-    /// between records, are refused by name from plain VCF, BGZF VCF and BCF: which one the row
-    /// means is unknown. So is a record listing one ALT twice.
+    /// A score row whose alleles are those of two variants, a pair written with REF and ALT swapped
+    /// between records, is left out and reported from plain VCF, BGZF VCF and BCF, and the rest of
+    /// the score counts. So is a row whose ALT one record lists twice.
     #[test]
-    fn records_swapping_a_scored_allele_pair_are_refused() {
+    fn a_row_naming_alleles_that_records_swap_is_left_out() {
         let dir = tempfile::tempdir().expect("tempdir");
         let header = "##fileformat=VCFv4.2\n##contig=<ID=1>\n\
              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
@@ -5247,29 +5768,25 @@ mod tests {
         let swapped_multiallelic = "1\t100\tb\tG\tA,T\t.\tPASS\t.\tGT:DS\t1|2:1,1\t0|1:1,0\n";
         let repeated_alt = "1\t100\ta\tA\tG,G\t.\tPASS\t.\tGT:DS\t0|1:0.9,0\t0|0:0.1,0\n";
         let other = "1\t200\tc\tC\tT\t.\tPASS\t.\tGT:DS\t0|1:1\t1|1:2\n";
-        let pairs = "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t0.5\n1:200\tT\tC\t1\n";
-        let with_effect_only = "variant_id\teffect_allele\tother_allele\tS\n\
-             1:100\tG\tA\t0.5\n1:100\tT\t.\t2\n1:200\tT\tC\t1\n";
         let score_path = dir.path().join("score.gnomon.tsv");
-        let different = "More than one record at 1:100 carries the alleles A and G, which a score row names, so which \
-             record the row scores is unknown. One has REF A and ALT G, another REF G and ALT A, so they are different \
-             variants: keep the one the row means, for example splitting multiallelic records and dropping the one with \
-             REF G and ALT A: bcftools norm -m -any INPUT | bcftools view -e 'CHROM==\"1\" && POS==100 && REF==\"G\" && \
-             ALT==\"A\"'.";
-        let twice = "A record at 1:100 lists the ALT G of REF A twice, so the copies of G that a score row there \
-             needs are unknown. List each ALT of a record once.";
-        for (case, body, scores, message) in [
-            ("swapped", [first, swapped, other].concat(), pairs, different),
-            ("swapped, the second multiallelic", [first, swapped_multiallelic, other].concat(), pairs, different),
-            ("swapped at an effect-only position", [first, swapped, other].concat(), with_effect_only, different),
-            ("one record repeating an ALT", [repeated_alt, other].concat(), pairs, twice),
+        let report_path = dir.path().join("report.tsv");
+        let columns = "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n";
+        for (records, effect_only, seen) in [
+            ([first, swapped, other].concat(), "", "A/G,A/G"),
+            ([first, swapped_multiallelic, other].concat(), "", "A/G,A/G,G/T"),
+            ([first, swapped, other].concat(), "1:100\tT\t.\t2\n", "A/G,A/G"),
+            ([repeated_alt, other].concat(), "", "A/G,A/G"),
         ] {
-            std::fs::write(&score_path, scores).expect("write score");
-            for path in cohort_files(dir.path(), &format!("{header}{body}")) {
-                let error = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
-                    .expect_err(case)
-                    .to_string();
-                assert_eq!(error, message, "{case}, {path:?}");
+            let rows = format!("1:100\tG\tA\t0.5\n{effect_only}1:200\tT\tC\t1\n");
+            std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\n{rows}")).expect("write score");
+            let absent = if effect_only.is_empty() { "" } else { "S\t1:100\tT\t.\tno_allele_pair\tA/G,A/G\n" };
+            let report = format!("{columns}S\t1:100\tG\tA\tseveral_alleles\t{seen}\n{absent}");
+            for path in cohort_files(dir.path(), &format!("{header}{records}")) {
+                let files = std::slice::from_ref(&score_path);
+                let result = score_vcf_streaming_reporting(&path, files, None, None, None, Some(&report_path)).expect("score");
+                assert_eq!(result.sums(), [1.0, 2.0], "{records}, {path:?}");
+                assert_eq!(result.score_variant_counts, [1], "{records}, {path:?}");
+                assert_eq!(std::fs::read_to_string(&report_path).expect("report"), report, "{path:?}");
             }
         }
     }
@@ -5337,6 +5854,163 @@ mod tests {
         }
     }
 
+    /// ALT dosages that pass two copies by their rounding leave no REF copy, and ones that pass it
+    /// by more leave the person without a dose, however the ALTs are spread over records.
+    #[test]
+    fn alts_past_the_ploidy_give_one_ref_dose_from_joined_and_split_records() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let header = "##fileformat=VCFv4.2\n##contig=<ID=1>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"ALT dosage\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\ts4\ts5\n";
+        // Each person's DS of G, T and C: 2.01 in all, 2.02, 1.7, 3, and 2.01 of one ALT.
+        let people = [["1.51", "0.50", "0"], ["1.52", "0.50", "0"], ["1.2", "0.5", "0"], ["2", "1", "0"], ["2.01", "0", "0"]];
+        let record = |alts: &[usize]| {
+            let bases: Vec<&str> = alts.iter().map(|&alt| ["G", "T", "C"][alt]).collect();
+            let calls = people.map(|doses| {
+                let doses: Vec<&str> = alts.iter().map(|&alt| doses[alt]).collect();
+                format!("0/1:{}", doses.join(","))
+            });
+            format!("1\t100\t.\tA\t{}\t.\tPASS\t.\tGT:DS\t{}\n", bases.join(","), calls.join("\t"))
+        };
+        let score_path = dir.path().join("score.gnomon.tsv");
+        std::fs::write(&score_path, "variant_id\teffect_allele\tother_allele\tRefA\n1:100\tA\tG\t1\n").expect("write score");
+        let layouts: [&[&[usize]]; 4] = [&[&[0, 1, 2]], &[&[0], &[1], &[2]], &[&[0, 1], &[2]], &[&[2], &[0, 1]]];
+        for records in layouts {
+            let body: String = records.iter().map(|alts| record(alts)).collect();
+            for path in cohort_files(dir.path(), &format!("{header}{body}")) {
+                let result = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
+                    .unwrap_or_else(|err| panic!("{records:?}, {path:?}: {err}"));
+                for (sum, expected) in result.sums().iter().zip([0.0, 0.0, 0.3, 0.0, 0.0]) {
+                    assert!((sum - expected).abs() < 1e-12, "{records:?}, {path:?}: {:?}", result.sums());
+                }
+                assert_eq!(result.missing_counts, [0, 1, 0, 1, 1], "{records:?}, {path:?}");
+            }
+        }
+    }
+
+    /// A person whose dosage is more than two copies, or whose call has three alleles, is missing
+    /// for both alleles of the site; one past two copies by rounding has two.
+    #[test]
+    fn people_of_more_than_two_copies_are_missing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let header = "##fileformat=VCFv4.2\n##contig=<ID=1>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"ALT dosage\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\ts4\n";
+        let score_path = dir.path().join("score.gnomon.tsv");
+        for (alleles, samples, sums, missing) in [
+            ("G\tA", "GT\t0/1\t0/1/1\t1\t0/0/.", [1.0, 0.0, 2.0, 0.0], [0, 1, 0, 1]),
+            ("A\tG", "GT\t0/1\t0/1/1\t1\t0/0/.", [1.0, 0.0, 0.0, 0.0], [0, 1, 0, 1]),
+            ("G\tA", "GT:DS\t0/1:0.9\t0/1/1:0.9\t0/1:2.5\t0/1:2.000001", [0.9, 0.0, 0.0, 2.0], [0, 1, 1, 0]),
+            ("A\tG", "GT:DS\t0/1:0.9\t0/1/1:0.9\t0/1:2.5\t0/1:2.000001", [1.1, 0.0, 0.0, 0.0], [0, 1, 1, 0]),
+            ("G\tA", "DS\t1\t2.01\t50\t2.000001", [1.0, 0.0, 0.0, 2.0], [0, 1, 1, 0]),
+            // A GT of "." is a missing call of two copies here.
+            ("G\tA", "GT:DS\t.:1.4\t.:2.4\t1:0.7\t./.:1.4", [1.4, 0.0, 1.4, 1.4], [0, 1, 0, 0]),
+            ("A\tG", "GT:DS\t.:1.4\t.:2.4\t1:0.7\t./.:1.4", [0.6, 0.0, 0.6, 0.6], [0, 1, 0, 0]),
+        ] {
+            std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\n1:100\t{alleles}\t1\n"))
+                .expect("write score");
+            for path in cohort_files(dir.path(), &format!("{header}1\t100\t.\tA\tG\t.\tPASS\t.\t{samples}\n")) {
+                let result = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
+                    .unwrap_or_else(|err| panic!("{samples:?}, {path:?}: {err}"));
+                for (sum, expected) in result.sums().iter().zip(sums) {
+                    assert!((sum - expected).abs() < 1e-12, "{samples:?}, {path:?}: {:?}", result.sums());
+                }
+                assert_eq!(result.missing_counts, missing, "{samples:?}, {path:?}");
+            }
+        }
+    }
+
+    /// Values that tell another scale than copies or probabilities stop the run at their record.
+    #[test]
+    fn a_file_on_another_scale_is_refused_with_its_first_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let header = "##fileformat=VCFv4.2\n##contig=<ID=X>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"ALT dosage\">\n\
+             ##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype probabilities\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n";
+        let score_path = dir.path().join("score.gnomon.tsv");
+        for (allele, samples, reason) in [
+            ("G\tA", "GT:DS\t0/1:1\t1:1.9", "At X:5000100: A genotype of one allele has a DS of more than one copy"),
+            ("G\tA", "GT:GP\t0/1:0,1,0\t0/1:30,0,40", "At X:5000100: A GP value is more than 1"),
+            ("A\tG", "GT:DS\t0/1:1\t.:1.4", "At X:5000100: A genotype of one allele has a DS of more than one copy"),
+        ] {
+            std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\nX:5000100\t{allele}\t1\n"))
+                .expect("write score");
+            for path in cohort_files(dir.path(), &format!("{header}X\t5000100\t.\tA\tG\t.\tPASS\t.\t{samples}\n")) {
+                let error = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
+                    .expect_err("a file on another scale")
+                    .to_string();
+                assert!(error.contains(reason), "{samples:?}, {path:?}: {error}");
+            }
+        }
+    }
+
+    /// A call of one allele counts as two copies of it, and the two copies of Y or MT as one. plink2
+    /// writes a man's dosage on X that is near no call as `.:0.8`, so a GT of "." has one allele
+    /// there. Beside a GP the number of values tells the alleles.
+    #[test]
+    fn copies_on_x_y_and_mt_count_as_plink2_counts_them() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let header = "##fileformat=VCFv4.2\n##contig=<ID=X>\n##contig=<ID=Y>\n##contig=<ID=MT>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"ALT dosage\">\n\
+             ##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype probabilities\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\n";
+        let score_path = dir.path().join("score.gnomon.tsv");
+        const X: &str = "X:5000100";
+        for (site, alleles, samples, sums) in [
+            (X, "G\tA", "GT\t1\t0\t0/1", [2.0, 0.0, 1.0]),
+            (X, "A\tG", "GT\t1\t0\t0/1", [0.0, 2.0, 1.0]),
+            (X, "G\tA", "GT:DS\t.:0.8\t1:1\t./.:0.8", [1.6, 2.0, 0.8]),
+            (X, "A\tG", "GT:DS\t.:0.8\t1:1\t./.:0.8", [0.4, 0.0, 1.2]),
+            // A missing call in the pseudoautosomal region has two alleles.
+            ("X:1000100", "A\tG", "GT:DS\t.:0.8\t0/1:1\t./.:0.8", [1.2, 1.0, 1.2]),
+            (X, "A\tG", "GT:GP\t.:0.2,0.8\t1:0,1\t.:0.25,0.5,0.25", [0.4, 0.0, 1.0]),
+            ("Y:15000000", "G\tA", "GT\t1\t0\t1/1", [1.0, 0.0, 1.0]),
+            ("Y:15000000", "A\tG", "GT:DS\t1:0.9\t0:0\t1/1:1.5", [0.1, 1.0, 0.25]),
+            ("MT:100", "G\tA", "GT\t1\t0/1\t0", [1.0, 0.5, 0.0]),
+            ("MT:100", "A\tG", "GT\t1\t0/1\t0", [0.0, 0.5, 1.0]),
+        ] {
+            std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\n{site}\t{alleles}\t1\n"))
+                .expect("write score");
+            for path in cohort_files(dir.path(), &format!("{header}{}\t.\tA\tG\t.\tPASS\t.\t{samples}\n", site.replace(':', "\t"))) {
+                let result = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
+                    .unwrap_or_else(|err| panic!("{samples:?}, {path:?}: {err}"));
+                for (sum, expected) in result.sums().iter().zip(sums) {
+                    assert!((sum - expected).abs() < 1e-12, "{samples:?}, {path:?}: {:?}", result.sums());
+                }
+                assert_eq!(result.missing_counts, [0, 0, 0], "{samples:?}, {path:?}");
+            }
+        }
+    }
+
+    /// Without a GT, a DS may count a man's copies on X, Y or MT to one or to two.
+    #[test]
+    fn a_ds_without_a_gt_is_missing_where_not_everybody_has_two_copies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let header = "##fileformat=VCFv4.2\n##contig=<ID=1>\n##contig=<ID=X>\n##contig=<ID=Y>\n\
+             ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"ALT dosage\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\n";
+        let score_path = dir.path().join("score.gnomon.tsv");
+        std::fs::write(
+            &score_path,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t1\nX:1000100\tG\tA\t10\n\
+             X:5000100\tG\tA\t100\nX:5000200\tA\tG\t100\nY:15000000\tG\tA\t100\n",
+        )
+        .expect("write score");
+        let record = |site: &str| format!("{site}\t.\tA\tG\t.\tPASS\t.\tDS\t1.5\t0.5\n");
+        let sites = ["1\t100", "X\t1000100", "X\t5000100", "X\t5000200", "Y\t15000000"].map(record);
+        for path in cohort_files(dir.path(), &format!("{header}{}", sites.concat())) {
+            let result = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
+                .unwrap_or_else(|err| panic!("{path:?}: {err}"));
+            assert_eq!(result.sums(), [16.5, 5.5], "{path:?}");
+            assert_eq!(result.missing_counts, [3, 3], "{path:?}");
+        }
+    }
+
     #[test]
     fn ref_effect_rules_use_gt_ploidy_alongside_ds_dosage() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -5398,11 +6072,17 @@ mod tests {
 
     #[test]
     fn genotype_ploidy_counts_missing_and_multi_digit_alleles() {
-        assert_eq!(parse_vcf_genotype_ploidy("0|1"), Some(2));
-        assert_eq!(parse_vcf_genotype_ploidy("./."), Some(2));
-        assert_eq!(parse_vcf_genotype_ploidy("1"), Some(1));
-        assert_eq!(parse_vcf_genotype_ploidy("10/11"), Some(2));
-        assert_eq!(parse_vcf_genotype_ploidy(""), None);
+        for (field, x, autosome) in [
+            ("0|1", [Some(2); 2], [Some(2); 2]),
+            ("./.", [Some(2); 2], [Some(2); 2]),
+            ("1", [Some(1); 2], [Some(1); 2]),
+            ("10/11", [Some(2); 2], [Some(2); 2]),
+            ("", [None; 2], [None; 2]),
+            (".", [Some(1), None], [Some(2), None]),
+        ] {
+            assert_eq!(parse_vcf_genotype_ploidy(field, ScoredAlt::new(0, 1, false, (23, 5_000_100))), x, "{field}");
+            assert_eq!(parse_vcf_genotype_ploidy(field, ScoredAlt::new(0, 1, false, (22, 100))), autosome, "{field}");
+        }
     }
 
     #[test]
@@ -5656,7 +6336,7 @@ mod tests {
     }
 
     #[test]
-    fn native_vcf_ref_effect_haploid_gt_uses_observed_ploidy() {
+    fn a_ref_effect_counts_a_call_of_one_allele_as_two_copies() {
         let dir = tempfile::tempdir().expect("tempdir");
         let vcf_path = dir.path().join("cohort.vcf");
         let score_path = dir.path().join("score.gnomon.tsv");
@@ -5681,7 +6361,7 @@ mod tests {
         let result = score_vcf_streaming(&vcf_path, &[score_path], None, None).expect("score");
         assert_eq!(result.score_variant_counts, [1]);
         assert_eq!(result.missing_counts, [0, 0]);
-        assert_eq!(result.sums(), [2.0, 0.0]);
+        assert_eq!(result.sums(), [4.0, 0.0]);
     }
 
     fn bgzf_block(data: &[u8]) -> Vec<u8> {
@@ -6073,6 +6753,11 @@ mod tests {
             site.extend_from_slice(&[0x17, *allele]);
         }
         site.push(0x00);
+        bcf_record(&site, fields)
+    }
+
+    /// A BCF record of `site`, CHROM through INFO, and the FORMAT `fields` of [`raw_bcf_record`].
+    fn bcf_record(site: &[u8], fields: &[(u8, u8, usize, Vec<u8>)]) -> Vec<u8> {
         let mut samples = Vec::new();
         for (id, ty, width, values) in fields {
             samples.extend_from_slice(&[0x11, *id, (u8::try_from(*width).unwrap() << 4) | ty]);
@@ -6081,7 +6766,7 @@ mod tests {
         let mut record = Vec::new();
         record.extend_from_slice(&u32::try_from(site.len()).unwrap().to_le_bytes());
         record.extend_from_slice(&u32::try_from(samples.len()).unwrap().to_le_bytes());
-        record.extend_from_slice(&site);
+        record.extend_from_slice(site);
         record.extend_from_slice(&samples);
         record
     }
@@ -6096,6 +6781,111 @@ mod tests {
             out.extend_from_slice(record);
         }
         out
+    }
+
+    /// `text`, a VCF with no INFO but END, as uncompressed BCF. noodles writes neither a genotype
+    /// of `.` nor, beside one of three alleles, a genotype of two.
+    fn bcf_bytes(text: &str) -> Vec<u8> {
+        let names = text.find("\n#CHROM").expect("column names") + 1;
+        let (header, rows) = text.split_at(names + text[names..].find('\n').expect("a whole line") + 1);
+        let (mut contigs, mut strings, mut floats) = (Vec::new(), vec!["PASS"], Vec::new());
+        for line in header.lines() {
+            let Some((kind, definition)) = line.split_once("=<ID=") else {
+                continue;
+            };
+            let id = definition.split([',', '>']).next().expect("an ID");
+            let ids = match kind {
+                "##contig" => &mut contigs,
+                "##FILTER" | "##INFO" | "##FORMAT" => &mut strings,
+                _ => continue,
+            };
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            if definition.contains("Type=Float") {
+                floats.push(id);
+            }
+        }
+        let index = |ids: &[&str], id: &str| {
+            let place = ids.iter().position(|&known| known == id);
+            u8::try_from(place.unwrap_or_else(|| panic!("{id} is not in the header"))).expect("a small header")
+        };
+        let characters = |value: &str| {
+            let mut typed = if value.len() < 15 { vec![(value.len() as u8) << 4 | 7] } else { vec![0xf7, 0x13] };
+            if value.len() >= 15 {
+                typed.extend_from_slice(&(value.len() as i32).to_le_bytes());
+            }
+            typed.extend_from_slice(value.as_bytes());
+            typed
+        };
+        let record = |row: &str| {
+            let columns: Vec<&str> = row.split('\t').collect();
+            let [chromosome, position, id, reference, alternates, quality, filter, info, format, samples @ ..] = &columns[..]
+            else {
+                panic!("a record without samples: {row}")
+            };
+            let position: i32 = position.parse().expect("a position");
+            let end: Option<i32> = info.strip_prefix("END=").map(|end| end.parse().expect("a position"));
+            assert!(end.is_some() || *info == ".", "{row}");
+            let alleles: Vec<&str> =
+                std::iter::once(*reference).chain(alternates.split(',').filter(|&allele| allele != ".")).collect();
+            let keys: Vec<&str> = format.split(':').collect();
+            let mut site = Vec::new();
+            let length = end.map_or(reference.len() as i32, |end| end - position + 1);
+            for number in [i32::from(index(&contigs, chromosome)), position - 1, length] {
+                site.extend_from_slice(&number.to_le_bytes());
+            }
+            site.extend_from_slice(&quality.parse().map_or(0x7f80_0001, f32::to_bits).to_le_bytes());
+            site.extend_from_slice(&u16::from(end.is_some()).to_le_bytes());
+            site.extend_from_slice(&(alleles.len() as u16).to_le_bytes());
+            site.extend_from_slice(&(samples.len() as u32 | (keys.len() as u32) << 24).to_le_bytes());
+            for value in std::iter::once(*id).chain(alleles) {
+                site.extend_from_slice(&characters(value));
+            }
+            match *filter {
+                "." => site.push(0x00),
+                filter => site.extend_from_slice(&[0x11, index(&strings, filter)]),
+            }
+            if let Some(end) = end {
+                site.extend_from_slice(&[0x11, index(&strings, "END"), 0x13]);
+                site.extend_from_slice(&end.to_le_bytes());
+            }
+            let field = |(place, &name): (usize, &&str)| {
+                let values = |sample: &&str| -> Vec<BcfSlot> {
+                    let value = sample.split(':').nth(place).unwrap_or(".");
+                    if name != "GT" {
+                        return value.split(',').map(|value| value.parse().map_or(BcfSlot::Missing, BcfSlot::Value)).collect();
+                    }
+                    // An allele is stored as twice its number plus two, and one more after a `|`.
+                    let mut phased = 0.0;
+                    let alleles = value.split_inclusive(['/', '|']).map(|allele| {
+                        let number = allele.trim_end_matches(['/', '|']).parse::<f64>();
+                        let stored = number.map_or(0.0, |number| 2.0 * number + 2.0) + phased;
+                        phased = if allele.ends_with('|') { 1.0 } else { 0.0 };
+                        BcfSlot::Value(stored)
+                    });
+                    alleles.collect()
+                };
+                let people: Vec<Vec<BcfSlot>> = samples.iter().map(values).collect();
+                let width = people.iter().map(Vec::len).max().unwrap_or(0);
+                let mut slots = Vec::new();
+                for mut person in people {
+                    person.resize(width, BcfSlot::EndOfVector);
+                    slots.extend(person);
+                }
+                let most = slots.iter().fold(0.0, |most: f64, slot| if let BcfSlot::Value(value) = slot { most.max(*value) } else { most });
+                let ty = match most {
+                    _ if floats.contains(&name) => 5,
+                    ..128.0 => 1,
+                    ..32768.0 => 2,
+                    _ => 3,
+                };
+                (index(&strings, name), ty, width, bcf_slot_bytes(ty, &slots))
+            };
+            let fields: Vec<_> = keys.iter().enumerate().map(field).collect();
+            bcf_record(&site, &fields)
+        };
+        raw_bcf(header, &rows.lines().map(record).collect::<Vec<_>>())
     }
 
     /// A header whose string map numbers GT 1, DS 2 and GP 3.
@@ -6186,12 +6976,12 @@ mod tests {
                             _ => BcfSlot::Value(values[draws.below(values.len())]),
                         })
                         .collect();
-                    if scalar {
-                        // noodles panics on a scalar's end-of-vector or reserved value.
-                        for sample in slots.chunks_mut(width) {
-                            if !matches!(sample[0], BcfSlot::Value(_)) {
-                                sample[0] = BcfSlot::Missing;
-                            }
+                    for sample in slots.chunks_mut(width) {
+                        if !scalar && draws.below(12) == 0 {
+                            sample.fill(BcfSlot::EndOfVector);
+                        } else if scalar && !matches!(sample[0], BcfSlot::Value(_)) {
+                            // noodles panics on a scalar's end-of-vector or reserved value.
+                            sample[0] = BcfSlot::Missing;
                         }
                     }
                     slots
@@ -6273,19 +7063,18 @@ mod tests {
                         })
                         .collect();
                     records.push(raw_bcf_record(alt_count, sample_count, &encoded));
-                    alt.push((alt_index, alt_count));
+                    alt.push(ScoredAlt { index: alt_index, count: alt_count, missing_copies: 1 + (alt_count % 2) as u8 });
                 }
             }
             let (header, records) = read_raw_bcf(&header, &records);
             let (mut with_dosage, mut failed) = (0, 0);
             for (index, same_record) in records.chunks(3).enumerate() {
-                let (alt_index, alt_count) = alt[3 * index];
+                let alt = alt[3 * index];
                 let text = bcf_dosage_visits(|visit| {
                     for_each_bcf_dosage_via_text(
                         &same_record[0],
                         &header,
-                        alt_index,
-                        alt_count,
+                        alt,
                         &kept,
                         visit,
                     )
@@ -6293,7 +7082,7 @@ mod tests {
                 for (gt_type, record) in same_record.iter().enumerate() {
                     let typed = bcf_dosage_visits(|visit| {
                         for_each_bcf_dosage_best(
-                            record, &header, alt_index, alt_count, &kept, visit,
+                            record, &header, alt, &kept, visit,
                         )
                     });
                     assert_eq!(
@@ -6347,17 +7136,17 @@ mod tests {
                 })
                 .collect();
             records.push(raw_bcf_record(alt_count, samples, &[(1, 1, 2, gt)]));
-            alts.push((1 + draws.below(alt_count), alt_count));
+            alts.push(ScoredAlt::new(draws.below(alt_count), alt_count, false, (1, 1)));
         }
         let (header, records) = read_raw_bcf(&header, &records);
-        for (index, (record, &(alt_index, alt_count))) in records.iter().zip(&alts).enumerate() {
+        for (index, (record, &alt)) in records.iter().zip(&alts).enumerate() {
             let kept = kept_sets[draws.below(kept_sets.len())];
             let mut codes = Vec::new();
-            let fast = bcf_gt_calls(record, &header, alt_index, kept, &mut codes)
+            let fast = bcf_gt_calls(record, &header, alt.index, kept, &mut codes)
                 .unwrap_or_else(|err| panic!("record {index}: {err}"));
             assert!(fast, "record {index} decodes as hard calls");
             let visits = bcf_dosage_visits(|visit| {
-                for_each_bcf_dosage_best(record, &header, alt_index, alt_count, kept, visit)
+                for_each_bcf_dosage_best(record, &header, alt, kept, visit)
             })
             .unwrap_or_else(|| panic!("record {index}: the typed route fails"));
             let decoded: Vec<Option<(Dose, Option<Dose>)>> = codes
@@ -6367,7 +7156,7 @@ mod tests {
                         .then(|| (Dose::copies(code & 0x0f), Some(Dose::copies(code >> 4))))
                 })
                 .collect();
-            assert_eq!(decoded, visits, "record {index}, kept {kept:?}, ALT {alt_index}");
+            assert_eq!(decoded, visits, "record {index}, kept {kept:?}, ALT {}", alt.index);
         }
     }
 
@@ -6433,7 +7222,7 @@ mod tests {
                 &[raw_bcf_record(1, 1, &fields)],
             );
             let typed = bcf_dosage_visits(|visit| {
-                for_each_bcf_dosage_best(&records[0], &header, 1, 1, &kept, visit)
+                for_each_bcf_dosage_best(&records[0], &header, ScoredAlt::new(0, 1, false, (1, 1)), &kept, visit)
             });
             assert_eq!(typed, expected, "{ds}: {fields:?}");
         }
@@ -6455,6 +7244,7 @@ mod tests {
             expected.matched_variants, actual.matched_variants,
             "{context}"
         );
+        assert_eq!(expected.coverage, actual.coverage, "{context}");
         let bits = |values: &[f64]| {
             values
                 .iter()
@@ -6644,6 +7434,30 @@ mod tests {
     }
 
     #[test]
+    fn a_record_without_a_named_alt_covers_the_positions_up_to_its_end() {
+        let mut builder = ScoreRulesBuilder::default();
+        for key in [(21, 105), (22, 100), (22, 101), (22, 105), (22, 110), (22, 111), (23, 105)] {
+            builder.push_row(key, "G", "A", 0);
+        }
+        let rules_by_key = builder.finish();
+        let covered = |line: &str| -> Vec<u32> {
+            let (_, block) = scan_record(line.as_bytes(), true, &rules_by_key);
+            let positions = block.map_or(0..0, |block| rules_by_key.covered(block));
+            rules_by_key.positions[positions].iter().map(|key| key.1).collect()
+        };
+        for alternate in [".", "<NON_REF>", "<*>"] {
+            let line = |rest: &str| format!("chr22\t100\t.\tA\t{alternate}\t.\t.\t{rest}");
+            assert_eq!(covered(&line("END=110\tGT\t0/0")), [101, 105, 110]);
+            assert_eq!(covered(&line("MIN_DP=3;END=109")), [101, 105]);
+            assert_eq!(covered(&line("END=100\tGT\t0/0")), [0u32; 0]);
+            assert_eq!(covered(&line("CIEND=110\tGT:END=110\t0/0")), [0u32; 0]);
+        }
+        assert_eq!(covered("22\t100\t.\tAC\t.\t.\t.\tEND=110\tGT\t0/0"), [105, 110]);
+        assert_eq!(covered("22\t100\t.\tA\t<DEL>\t.\t.\tEND=110\tGT\t0/0"), [0u32; 0]);
+        assert_eq!(covered("22\t100\t.\tA\tG,<NON_REF>\t.\t.\tEND=110\tGT\t0/0"), [0u32; 0]);
+    }
+
+    #[test]
     fn skippable_records_are_read_cleanly_and_skipped_by_the_scorer() {
         let mut builder = ScoreRulesBuilder::default();
         builder.push_application(ScoreApplication {
@@ -6673,7 +7487,7 @@ mod tests {
         for (line, expected) in cases {
             let context = String::from_utf8_lossy(line).into_owned();
             assert_eq!(
-                is_skippable_record(line, false, &rules_by_key),
+                scan_record(line, false, &rules_by_key).0,
                 expected,
                 "{context:?}"
             );
@@ -6720,7 +7534,7 @@ mod tests {
             // The REF-effect rule has no ploidy at s1, before s2's DS is decoded.
             (
                 "1\t100\t.\tA\tG\t.\tPASS\t.\tDS\t0.5\tbad\n",
-                "Cannot score REF-effect rule",
+                "Cannot score a REF-effect rule",
             ),
             // With the order reversed, the undecodable DS comes first.
             (

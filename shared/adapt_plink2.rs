@@ -2160,6 +2160,11 @@ impl PgenHeader {
             src.read_at(11, &mut b)?;
             b[0]
         };
+        if fmt & 0x08 != 0 {
+            return Err(ioerr(
+                "It joins record types and lengths in one field, which gnomon does not read; re-encode it with `plink2 --pgen ... --make-pgen`",
+            ));
+        }
         let type_bits = if (fmt & 0x0f) <= 3 { 4 } else { 8 };
         let len_bytes = match fmt & 0x07 {
             0 | 4 => 1,
@@ -2391,16 +2396,15 @@ fn read_packed_fixed_width(
     Ok(out)
 }
 
+/// The bytes a difference list writes a sample number in: as many as the sample count takes, so
+/// two for 256 people, although the last of them is number 255.
 #[inline]
 fn sample_id_bytes(n_samples: usize) -> usize {
-    if n_samples <= (1 << 8) {
-        1
-    } else if n_samples <= (1 << 16) {
-        2
-    } else if n_samples <= (1 << 24) {
-        3
-    } else {
-        4
+    match n_samples {
+        0..=0xff => 1,
+        0x100..=0xffff => 2,
+        0x1_0000..=0xff_ffff => 3,
+        _ => 4,
     }
 }
 
@@ -2412,6 +2416,9 @@ fn difflist_ids(
     let l = read_base128_varint(buf, cursor)? as usize;
     if l == 0 {
         return Ok(vec![]);
+    }
+    if l > n_samples {
+        return Err(ioerr("Difflist names more people than the file holds"));
     }
     let g = l.div_ceil(64);
     let sid_bytes = sample_id_bytes(n_samples);
@@ -2497,6 +2504,9 @@ fn difflist_ids(
     if ids.len() != l {
         return Err(ioerr("Difflist decode count mismatch"));
     }
+    if ids.iter().any(|&id| id as usize >= n_samples) {
+        return Err(ioerr("Difflist names a person past the last"));
+    }
     Ok(ids)
 }
 
@@ -2508,6 +2518,9 @@ fn difflist_pairs(
     let l = read_base128_varint(buf, cursor)? as usize;
     if l == 0 {
         return Ok(vec![]);
+    }
+    if l > n_samples {
+        return Err(ioerr("Difflist names more people than the file holds"));
     }
     let g = l.div_ceil(64);
     let sid_bytes = sample_id_bytes(n_samples);
@@ -2615,6 +2628,9 @@ fn difflist_pairs(
     *cursor = delta_cur;
     if ids.len() != l || vals.len() != l {
         return Err(ioerr("Difflist decode count mismatch"));
+    }
+    if ids.iter().any(|&id| id as usize >= n_samples) {
+        return Err(ioerr("Difflist names a person past the last"));
     }
     Ok(ids.into_iter().zip(vals.into_iter()).collect())
 }
@@ -2966,8 +2982,10 @@ impl PgenDecoder {
 
         let has_multiallelic = (rec_ty & 0b0000_1000) != 0;
         let mut a1dosage = vec![255u8; n];
+        // The phase track covers every heterozygous call, those of two ALTs among them.
+        let mut hets_of_alts = 0usize;
         if has_multiallelic {
-            apply_multiallelic_and_project(
+            hets_of_alts = apply_multiallelic_and_project(
                 buf,
                 &mut cursor,
                 n,
@@ -2997,7 +3015,7 @@ impl PgenDecoder {
             let mut bit_cursor = 0usize;
             let phasepresent = (buf[start] & 1) == 1;
             bit_cursor += 1;
-            let h = cats.iter().filter(|&&c| c == 1).count();
+            let h = cats.iter().filter(|&&c| c == 1).count() + hets_of_alts;
             let mut phased_count = h;
             if phasepresent {
                 let mut present_count = 0usize;
@@ -3402,6 +3420,8 @@ fn decode_main_track_packed(
             cats.fill(repeated_category(category));
             patch_packed_categories(buf, cursor, n, cats)?;
         }
+        // Everyone is called and carries the REF twice: the track is empty.
+        5 => cats.fill(repeated_category(0)),
         _ => {
             return Err(PipelineError::Io(format!(
                 "Unsupported main-track type {main_kind}"
@@ -3629,6 +3649,7 @@ fn decode_main_track_into(
                 }
             }
         }
+        5 => cats.fill(0),
         _ => {
             return Err(PipelineError::Io(format!(
                 "Unsupported main-track type {main_kind}"
@@ -3674,6 +3695,8 @@ fn collect_cat_ids(cats: &[u8], cat: u8) -> Vec<u32> {
     out
 }
 
+/// Counts each person's copies of ALT `alt_ord_1b` into `out`, and returns how many people
+/// carry two ALTs that differ.
 fn apply_multiallelic_and_project(
     record: &[u8],
     cursor: &mut usize,
@@ -3682,10 +3705,10 @@ fn apply_multiallelic_and_project(
     alt_count: u16,
     alt_ord_1b: u16,
     out: &mut [u8],
-) -> Result<(), PipelineError> {
+) -> Result<usize, PipelineError> {
     if alt_count <= 1 {
         cats_to_a1dosage(out, cats);
-        return Ok(());
+        return Ok(0);
     }
 
     if *cursor >= record.len() {
@@ -3850,7 +3873,7 @@ fn apply_multiallelic_and_project(
         };
     }
 
-    Ok(())
+    Ok(cat2_override.iter().filter(|(_, (a, b))| a != b).count())
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -5089,6 +5112,124 @@ mod tests {
             ..DosageCoercionReport::default()
         };
         assert_eq!(meter.report(), expected);
+    }
+
+    /// Seven people carry REF and ALT1, the eighth ALT1 and ALT2: eight phase bits and the flag
+    /// before them take two bytes, not the one that seven would.
+    #[test]
+    fn a_phase_track_covers_calls_of_two_alts() {
+        let n = 9usize;
+        let mut record = pack_twobit_values(&[1, 1, 1, 1, 1, 1, 1, 2, 0]);
+        // No REF/ALT2 calls, and the one call of two ALTs is not ALT2 twice.
+        record.extend([0x0f, 0b1, 0b0]);
+        record.extend([0b1010_1010, 0b1]);
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: 1,
+            n_samples: n as u32,
+            fmt_byte: 0,
+            block_offsets: vec![0],
+            rec_types: vec![0x18],
+            rec_lens: vec![record.len() as u32],
+        };
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(record));
+        let mut decoder = PgenDecoder::new(src, hdr, n, 1, vec![2]).unwrap();
+        for (alt, expected) in [(1, [1, 1, 1, 1, 1, 1, 1, 1, 0]), (2, [0, 0, 0, 0, 0, 0, 0, 1, 0])] {
+            let mut calls = vec![0u8; n];
+            decoder
+                .decode_variant_hardcalls(0, alt, &mut calls, None)
+                .unwrap();
+            assert_eq!(calls, expected, "ALT{alt}");
+        }
+    }
+
+    /// Records of nine people: all REF without a byte of track, one written against it in which
+    /// person 4 carries a copy, and lists that name a person or a number of people past the last.
+    #[test]
+    fn an_empty_track_is_all_reference_and_lists_stay_within_the_people() {
+        let n = 9usize;
+        let records = [
+            (5u8, vec![]),
+            (2, vec![1u8, 4, 1]),
+            (4, vec![1, 9, 1]),
+            (4, vec![10, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]),
+        ];
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: records.len() as u32,
+            n_samples: n as u32,
+            fmt_byte: 4,
+            block_offsets: vec![0],
+            rec_types: records.iter().map(|(kind, _)| *kind).collect(),
+            rec_lens: records.iter().map(|(_, record)| record.len() as u32).collect(),
+        };
+        let bytes: Vec<u8> = records.iter().flat_map(|(_, record)| record.clone()).collect();
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(bytes));
+        let mut decoder = PgenDecoder::new(src, hdr, n, records.len(), vec![1; records.len()]).unwrap();
+        let mut calls = vec![0u8; n];
+        let mut block = vec![0u8; n.div_ceil(4)];
+        for (record, expected) in [(0, [0; 9]), (1, [0, 0, 0, 0, 1, 0, 0, 0, 0])] {
+            decoder
+                .decode_variant_hardcalls(record, 1, &mut calls, None)
+                .unwrap();
+            assert_eq!(calls, expected, "record {record}");
+            assert!(decoder.try_decode_packed_block(record, &mut block));
+            let mut unpacked = vec![0u8; n];
+            unpack_plink1_block(&block, &mut unpacked, n);
+            assert_eq!(unpacked, expected, "packed record {record}");
+        }
+        for record in [2, 3] {
+            let error = decoder
+                .decode_variant_hardcalls(record, 1, &mut calls, None)
+                .expect_err("a list past the last person");
+            assert!(error.to_string().contains("Difflist names"), "{error}");
+        }
+    }
+
+    /// Control bytes 8 and above join a record's type and length in one field.
+    #[test]
+    fn a_header_of_joined_types_and_lengths_is_refused() {
+        let mut file = vec![0x6c, 0x1b, 0x10, 1, 0, 0, 0, 1, 0, 0, 0, 8];
+        file.extend(21u64.to_le_bytes());
+        file.extend([1, 0]);
+        let error = PgenHeader::parse(&VecSource::new(file)).expect_err("a joined field");
+        assert!(error.to_string().contains("re-encode it"), "{error}");
+    }
+
+    #[test]
+    fn difflist_ids_are_as_wide_as_the_sample_count() {
+        for (people, width) in [
+            (255, 1),
+            (256, 2),
+            (65_535, 2),
+            (65_536, 3),
+            ((1 << 24) - 1, 3),
+            (1 << 24, 4),
+        ] {
+            assert_eq!(sample_id_bytes(people), width, "{people} people");
+        }
+
+        // A variant that people 10, 15, 115 and 235 of 256 carry once and nobody else does.
+        let n = 256usize;
+        let record = vec![4u8, 10, 0, 0b01_01_01_01, 5, 100, 120];
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: 1,
+            n_samples: n as u32,
+            fmt_byte: 0,
+            block_offsets: vec![0],
+            rec_types: vec![4],
+            rec_lens: vec![record.len() as u32],
+        };
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(record));
+        let mut decoder = PgenDecoder::new(src, hdr, n, 1, vec![1]).unwrap();
+        let mut calls = vec![0u8; n];
+        decoder
+            .decode_variant_hardcalls(0, 1, &mut calls, None)
+            .unwrap();
+        let carriers: Vec<usize> = (0..n).filter(|&person| calls[person] != 0).collect();
+        assert_eq!(carriers, [10, 15, 115, 235]);
+        assert!(carriers.iter().all(|&person| calls[person] == 1));
     }
 
     #[test]

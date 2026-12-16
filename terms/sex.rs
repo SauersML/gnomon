@@ -392,6 +392,7 @@ pub fn infer_sex_to_tsv(
     genotype_path: &Path,
     force_build: Option<GenomeBuild>,
 ) -> Result<PathBuf, SexInferenceError> {
+    crate::files::forget_remote_text();
     let input = open_inference_input(genotype_path, force_build)?;
     // Refuse before inference when the table could not be saved, typically a
     // default location beside read-only inputs.
@@ -425,6 +426,7 @@ pub fn infer_first_sample_sex(
     genotype_path: &Path,
     force_build: Option<GenomeBuild>,
 ) -> Result<Option<InferredSex>, SexInferenceError> {
+    crate::files::forget_remote_text();
     let (_, _, records) = infer_records(genotype_path, force_build, false)?;
     Ok(records.first().map(|record| record.inference.final_call))
 }
@@ -705,12 +707,10 @@ fn collect_inference(
 
     let mut block_source =
         dataset.block_source_with_plan(SelectionPlan::ByIndices(selection.indices.clone()))?;
-    // A haploid call is hemizygous, never heterozygous. Read it as the homozygous
-    // call a PLINK import makes of it, so a call of 1 below means two alleles.
-    // Where a record has calls, read them, not the dosage beside them, as
-    // plink2's VCF import does.
+    // A haploid call is hemizygous, never heterozygous, and reads as homozygous, so a
+    // call of 1 below means two alleles. Where a record has calls, read them, not the
+    // dosage beside them, as plink2's VCF import does.
     if let DatasetBlockSource::Variants(source) = &mut block_source {
-        source.count_haploid_calls_as_homozygous();
         source.read_calls_over_dosages();
     }
     let total_variants = selection.keys.len();
