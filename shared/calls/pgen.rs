@@ -338,7 +338,7 @@ impl CallSource for PgenCalls {
                 self.decode(rows, &records, &mut digits, people, |decoding, row, digits| {
                     self.dosages(decoding, row, digits)
                 })?;
-                let largest = |row: &[i32]| row.iter().fold(0, |most, &digits| most.max(digits));
+                let largest = |row: &[i32]| row.iter().fold(0i32, |most, &digits| most.max(digits));
                 Calls::Dosed {
                     largest: digits.par_chunks(people).map(largest).collect(),
                     digits,
