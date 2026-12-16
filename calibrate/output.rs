@@ -23,7 +23,7 @@ pub const CONTINUOUS_PREDICTION_HEADER: &str =
 /// event's cause-specific hazard and `conditional_risk` the same over the window:
 /// the risk were the competing event unable to occur. `absolute_risk` is the
 /// window's risk with the competing event in play, `NA` from a model without a
-/// competing-event fit.
+/// competing-event fit and in a row whose integral did not settle.
 pub const SURVIVAL_PREDICTION_HEADER: &str = "sample_id\tage_entry\tage_exit\tcumulative_hazard_entry\tcumulative_hazard_exit\tnet_risk_entry\tnet_risk_exit\tconditional_risk\tlogit_risk\tlogit_risk_standard_error\tabsolute_risk";
 
 const Z_975: f64 = 1.959964;
@@ -111,7 +111,8 @@ pub fn write_survival_predictions(
     writeln!(out, "{SURVIVAL_PREDICTION_HEADER}")?;
     for index in 0..prediction.conditional_risk.len() {
         let or_na = |values: &Option<Array1<f64>>| {
-            values.as_ref().map_or_else(|| "NA".to_string(), |values| values[index].to_string())
+            let value = values.as_ref().map_or(f64::NAN, |values| values[index]);
+            if value.is_nan() { "NA".to_string() } else { value.to_string() }
         };
         let se = or_na(&prediction.logit_risk_se);
         let absolute_risk = or_na(&prediction.absolute_risk);

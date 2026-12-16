@@ -232,7 +232,7 @@ pub struct SurvivalPrediction {
     pub logit_risk_se: Option<Array1<f64>>,
     /// The probability that a person event-free at entry has the target event by
     /// exit, given that the competing event may come first; `None` from a model
-    /// without the competing event's fit.
+    /// without the competing event's fit, NaN in a row whose integral did not settle.
     pub absolute_risk: Option<Array1<f64>>,
 }
 
@@ -616,9 +616,12 @@ impl TrainedModel {
         )?;
         if let Some(saved) = &self.competing {
             let competing = CauseHazard::new(saved, age_entry, p_new, sex_new, pcs_new)?;
-            prediction.absolute_risk = Some(absolute_risks(age_entry, age_exit, |rows, ages| {
+            let mut absolute = absolute_risks(age_entry, age_exit, |rows, ages| {
                 Ok([target.cumulative(rows, ages)?, competing.cumulative(rows, ages)?])
-            })?);
+            })?;
+            // Extrapolation can leave [0, net risk] by as much as its tolerance.
+            absolute.zip_mut_with(&prediction.conditional_risk, |risk, &net| *risk = risk.clamp(0.0, net));
+            prediction.absolute_risk = Some(absolute);
         }
         Ok(prediction)
     }
@@ -689,6 +692,10 @@ impl CauseHazard {
 const ABSOLUTE_RISK_TOLERANCE: f64 = 1e-6;
 /// The fewest and the most cells of an age window.
 const WINDOW_CELLS: std::ops::RangeInclusive<usize> = 16..=4096;
+/// The people integrated together. On the finest mesh their hazards take 67 MB.
+const PEOPLE_TOGETHER: usize = 1024;
+/// The most ages whose hazards are asked for in one call.
+const AGES_PER_CALL: usize = 1 << 16;
 
 /// Each row's probability of the target event in `(age_entry, age_exit]` given no event of either
 /// kind by `age_entry`:
@@ -696,86 +703,95 @@ const WINDOW_CELLS: std::ops::RangeInclusive<usize> = 16..=4096;
 /// `∫ exp(−ΔH_target(u) − ΔH_competing(u)) dH_target(u)`, with `ΔH` the hazard accumulated since entry.
 ///
 /// `cumulative_hazards` returns both causes' cumulative hazards, target first, of the listed rows at
-/// the given ages. Only cumulative hazards enter: over a cell of the window the fall in event-free
-/// survival is exact, and `share_rule` splits it between the causes. Its error is quadratic in the
-/// cell width, so a mesh and its halves extrapolate to a quartic one. Every row halves its own cells
-/// until it settles, so its risk does not depend on the rows predicted beside it.
+/// the given ages; a row may be listed at many ages. Only cumulative hazards enter: over a cell of the
+/// window the fall in event-free survival is exact, and `share_rule` splits it between the causes. Its
+/// error is quadratic in the cell width, so a mesh and its halves extrapolate to a quartic one. Every
+/// row halves its own cells until it settles, so its risk does not depend on the rows predicted beside
+/// it. A row whose hazards fall, or that the finest mesh does not settle, gets NaN and a warning.
 fn absolute_risks(
     age_entry: ArrayView1<f64>,
     age_exit: ArrayView1<f64>,
     cumulative_hazards: impl Fn(&[usize], ArrayView1<f64>) -> Result<[Array1<f64>; 2], ModelError>,
 ) -> Result<Array1<f64>, ModelError> {
-    let mut risks = Array1::zeros(age_entry.len());
-    // The rows still being refined, each with both hazards at its cell boundaries in age order.
-    let mut rows: Vec<usize> = (0..age_entry.len()).collect();
-    let mut curves: Vec<Vec<[f64; 2]>> = vec![Vec::new(); rows.len()];
-    let hazards_at = |rows: &[usize], numerator: usize, cells: usize| {
-        let fraction = numerator as f64 / cells as f64;
-        let ages: Array1<f64> = rows
-            .iter()
-            .map(|&row| age_entry[row] + fraction * (age_exit[row] - age_entry[row]))
-            .collect();
-        cumulative_hazards(rows, ages.view())
+    // Each row's two hazards at the listed boundaries of its window cut into `cells`.
+    let hazards_at = |rows: &[usize],
+                      boundaries: &[usize],
+                      cells: usize|
+     -> Result<Vec<Vec<[f64; 2]>>, ModelError> {
+        let mut curves = vec![Vec::with_capacity(boundaries.len()); rows.len()];
+        for batch in boundaries.chunks(AGES_PER_CALL / rows.len()) {
+            let mut ages = Vec::with_capacity(batch.len() * rows.len());
+            for &boundary in batch {
+                let fraction = boundary as f64 / cells as f64;
+                ages.extend(
+                    rows.iter().map(|&row| age_entry[row] + fraction * (age_exit[row] - age_entry[row])),
+                );
+            }
+            let [target, competing] =
+                cumulative_hazards(&rows.repeat(batch.len()), Array1::from(ages).view())?;
+            for (index, (&target, &competing)) in target.iter().zip(&competing).enumerate() {
+                curves[index % rows.len()].push([target, competing]);
+            }
+        }
+        Ok(curves)
     };
-    let mut cells = *WINDOW_CELLS.start();
-    for boundary in 0..=cells {
-        let [target, competing] = hazards_at(&rows, boundary, cells)?;
-        for (index, curve) in curves.iter_mut().enumerate() {
-            curve.push([target[index], competing[index]]);
+    let mut risks = Array1::from_elem(age_entry.len(), f64::NAN);
+    let everyone: Vec<usize> = (0..age_entry.len()).collect();
+    for people in everyone.chunks(PEOPLE_TOGETHER) {
+        let mut cells = *WINDOW_CELLS.start();
+        let boundaries: Vec<usize> = (0..=cells).collect();
+        let mut open: Vec<(usize, Vec<[f64; 2]>)> =
+            people.iter().copied().zip(hazards_at(people, &boundaries, cells)?).collect();
+        loop {
+            open.retain(|(row, curve)| match settled_risk(curve) {
+                Some(risk) => {
+                    risks[*row] = risk;
+                    false
+                }
+                None => true,
+            });
+            if open.is_empty() || cells == *WINDOW_CELLS.end() {
+                break;
+            }
+            // Halving keeps every boundary and adds the odd ones of the finer mesh.
+            cells *= 2;
+            let rows: Vec<usize> = open.iter().map(|person| person.0).collect();
+            let boundaries: Vec<usize> = (1..cells).step_by(2).collect();
+            for (person, middles) in open.iter_mut().zip(hazards_at(&rows, &boundaries, cells)?) {
+                let mut refined: Vec<[f64; 2]> = Vec::with_capacity(cells + 1);
+                for (&boundary, middle) in person.1.iter().zip(middles) {
+                    refined.extend([boundary, middle]);
+                }
+                refined.extend(person.1.last());
+                person.1 = refined;
+            }
         }
     }
-    loop {
-        let mut open_rows = Vec::new();
-        let mut open_curves = Vec::new();
-        for (row, curve) in rows.into_iter().zip(curves) {
-            if let Some(cell) = curve.windows(2).position(|ends| !hazards_accumulate(&ends[0], &ends[1])) {
-                return Err(ModelError::Predict(format!(
-                    "a cumulative hazard at row {} is not finite or falls between ages {} and {}",
-                    row + 1,
-                    age_entry[row],
-                    age_entry[row]
-                        + (cell + 1) as f64 / cells as f64 * (age_exit[row] - age_entry[row]),
-                )));
-            }
-            let [quarter, half, full] = [4, 2, 1].map(|stride| share_rule(&curve, stride));
-            let extrapolated = full + (full - half) / 3.0;
-            if (extrapolated - (half + (half - quarter) / 3.0)).abs() <= ABSOLUTE_RISK_TOLERANCE {
-                risks[row] = extrapolated;
-            } else {
-                open_rows.push(row);
-                open_curves.push(curve);
-            }
-        }
-        rows = open_rows;
-        if rows.is_empty() {
-            return Ok(risks);
-        }
-        cells *= 2;
-        if !WINDOW_CELLS.contains(&cells) {
-            return Err(ModelError::Predict(format!(
-                "the absolute risk at row {} did not settle to {ABSOLUTE_RISK_TOLERANCE} over {} cells of its age window",
-                rows[0] + 1,
-                WINDOW_CELLS.end()
-            )));
-        }
-        // Halving keeps every boundary and adds the odd ones of the finer mesh.
-        curves = open_curves;
-        let mut middles: Vec<Vec<[f64; 2]>> = vec![Vec::with_capacity(cells / 2); rows.len()];
-        for boundary in (1..cells).step_by(2) {
-            let [target, competing] = hazards_at(&rows, boundary, cells)?;
-            for (index, middle) in middles.iter_mut().enumerate() {
-                middle.push([target[index], competing[index]]);
-            }
-        }
-        for (curve, middle) in curves.iter_mut().zip(middles) {
-            let mut refined: Vec<[f64; 2]> = Vec::with_capacity(cells + 1);
-            for (boundary, middle) in curve.iter().zip(middle) {
-                refined.extend([*boundary, middle]);
-            }
-            refined.extend(curve.last());
-            *curve = refined;
-        }
+    let missing: Vec<usize> = everyone.into_iter().filter(|&row| risks[row].is_nan()).collect();
+    if let Some(first) = missing.first() {
+        log::warn!(
+            "absolute risk is NA for {} of {} rows, first for row {}: over the age window a \
+             cumulative hazard falls or is not finite, or {} cells do not settle the risk",
+            missing.len(),
+            risks.len(),
+            first + 1,
+            WINDOW_CELLS.end()
+        );
     }
+    Ok(risks)
+}
+
+/// One person's absolute risk from both hazards at the boundaries of their window's cells: `None`
+/// while halving the cells still moves it, NaN when a hazard falls or is not finite.
+fn settled_risk(curve: &[[f64; 2]]) -> Option<f64> {
+    if !curve.windows(2).all(|ends| hazards_accumulate(&ends[0], &ends[1])) {
+        return Some(f64::NAN);
+    }
+    let [quarter, half, full] = [4, 2, 1].map(|stride| share_rule(curve, stride));
+    let extrapolated = full + (full - half) / 3.0;
+    let settled =
+        (extrapolated - (half + (half - quarter) / 3.0)).abs() <= ABSOLUTE_RISK_TOLERANCE;
+    settled.then_some(extrapolated)
 }
 
 /// Whether both cumulative hazards are finite at the later age and no lower there than at the earlier
@@ -1008,7 +1024,7 @@ mod tests {
         // Two causes of different shapes, against Simpson's rule on the density in closed form.
         let hazards = |age: f64| [(age / 90.0).powi(3), (age / 80.0).powi(7)];
         let crude = absolute_risks(array![0.0].view(), array![80.0].view(), |rows, ages| {
-            assert_eq!(rows, [0]);
+            assert!(rows.iter().all(|&row| row == 0));
             Ok([0, 1].map(|cause| ages.mapv(|age| hazards(age)[cause])))
         })
         .expect("absolute risk");
@@ -1028,14 +1044,17 @@ mod tests {
     }
 
     #[test]
-    fn absolute_risk_refuses_a_falling_cumulative_hazard_by_row_and_age() {
-        let error = absolute_risks(array![50.0, 60.0].view(), array![58.0, 68.0].view(), |rows, ages| {
+    fn a_falling_cumulative_hazard_costs_only_its_own_row_the_absolute_risk() {
+        let (entries, exits) = (array![50.0, 60.0, 50.0], array![58.0, 68.0, 58.0]);
+        let risks = absolute_risks(entries.view(), exits.view(), |rows, ages| {
             let falling = |(&row, &age): (&usize, &f64)| if row == 1 { -age } else { age };
             Ok([ages.to_owned(), rows.iter().zip(ages.iter()).map(falling).collect()])
         })
-        .expect_err("a falling hazard")
-        .to_string();
-        assert!(error.contains("row 2 ") && error.contains("ages 60 and 60.5"), "{error}");
+        .expect("absolute risks");
+        // Eight years at one event of each kind a year.
+        let shared = -(-16.0f64).exp_m1() / 2.0;
+        assert!((risks[0] - shared).abs() < 1e-12 && risks[2] == risks[0], "{risks}");
+        assert!(risks[1].is_nan(), "{risks}");
     }
 
     #[test]
