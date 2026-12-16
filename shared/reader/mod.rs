@@ -117,10 +117,6 @@ impl VariantFile {
         self.format
     }
 
-    pub(crate) fn header(&self) -> &noodles_vcf::Header {
-        &self.header
-    }
-
     pub(crate) fn sample_names(&self) -> impl ExactSizeIterator<Item = &String> {
         self.header.sample_names().iter()
     }
