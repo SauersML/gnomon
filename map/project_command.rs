@@ -76,6 +76,9 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
     println!("=== Sample projection into PCA space ===");
     crate::parallel::init_global_thread_pool();
     let dataset = GenotypeDataset::open_to_project(&request.genotype_path, request.genome_build)?;
+    if dataset.n_samples() == 0 {
+        return Err(refused("the genotypes hold no samples"));
+    }
     // Refuse before projecting when the results could not be saved, typically at a
     // default location beside read-only inputs.
     let scores_path = request

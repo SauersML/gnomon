@@ -23,7 +23,6 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
 
 /// High-level commands that can be executed within the `map` module.
 #[derive(Debug)]

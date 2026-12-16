@@ -1241,15 +1241,6 @@ fn write_f64_slice<W: Write>(writer: &mut W, values: &[f64]) -> Result<(), io::E
     Ok(())
 }
 
-fn write_u64<W: Write>(writer: &mut W, value: u64) -> Result<(), io::Error> {
-    writer.write_all(&value.to_le_bytes())
-}
-
-fn write_string<W: Write>(writer: &mut W, value: &str) -> Result<(), io::Error> {
-    write_u64(writer, value.len() as u64)?;
-    writer.write_all(value.as_bytes())
-}
-
 /// Writes the manifest of the samples a fit actually used.
 ///
 /// `samples` is the retained sample set in dataset order — every sample unless
@@ -1992,13 +1983,6 @@ impl fmt::Debug for PgenDataset {
             .finish()
     }
 }
-
-/// Share of unambiguous allele matches, in percent, that must agree for their
-/// allele order to count as the dataset's convention. A plink2 .bim against a
-/// model fit on a VCF, or a dataset against a model fit on the same format,
-/// agrees on essentially every site; a .bim ordering alleles by frequency does
-/// not, and there the convention would decide ambiguous loci by chance.
-const ALLELE_ORDER_CONVENTION_PERCENT: usize = 99;
 
 pub struct PlinkVariantRecordIter {
     path: PathBuf,

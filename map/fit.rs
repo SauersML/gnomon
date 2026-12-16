@@ -1419,16 +1419,6 @@ impl<'a> HardCallPacked<'a> {
                 },
             )
     }
-
-    fn physical_variant(&self, logical_variant: usize) -> Option<usize> {
-        if let Some(selection) = self.selection.as_deref() {
-            selection.get(logical_variant).copied()
-        } else if logical_variant < self.physical_n_variants {
-            Some(logical_variant)
-        } else {
-            None
-        }
-    }
 }
 
 #[derive(Debug)]
