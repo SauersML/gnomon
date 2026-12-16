@@ -562,25 +562,33 @@ fn train_survival_model_on_pool(
         let dataset = encoded_dataset(&columns);
         fit_payload(formula.clone(), &dataset, fit_config.clone(), num_predictors)
     };
-    let saved = fit_cause(&data.event_target)?;
     let has_competing_event = data
         .event_competing
         .iter()
         .zip(data.sample_weight.iter())
         .any(|(&event, &weight)| event == 1 && weight > 0.0);
-    let competing = if has_competing_event {
-        // The target event's model stands on its own: without the competing one it still gives net
-        // risk, and prediction writes no absolute risk.
-        fit_cause(&data.event_competing)
-            .inspect_err(|error| {
-                log::warn!(
-                    "the competing event's fit was refused, so this model will predict net risk but not absolute risk: {error}"
-                );
-            })
-            .ok()
-    } else {
-        None
-    };
+    // One fit leaves most of a machine's cores idle, so the causes are fitted side by side on gam's
+    // pool, each a root computation as in gam's own multistart. Neither sees the other's results.
+    let (saved, competing) = gam::parallel::fan_out(|| {
+        rayon::join(
+            || gam::parallel::as_root(|| fit_cause(&data.event_target)),
+            || {
+                has_competing_event
+                    .then(|| gam::parallel::as_root(|| fit_cause(&data.event_competing)))
+            },
+        )
+    });
+    let saved = saved?;
+    // The target event's model stands on its own: without the competing one it still gives net
+    // risk, and prediction writes no absolute risk.
+    let competing = competing.and_then(|fit| {
+        fit.inspect_err(|error| {
+            log::warn!(
+                "the competing event's fit was refused, so this model will predict net risk but not absolute risk: {error}"
+            );
+        })
+        .ok()
+    });
     Ok(TrainedModel {
         format_version: MODEL_BUNDLE_VERSION,
         gam_payload_version: MODEL_PAYLOAD_VERSION,
