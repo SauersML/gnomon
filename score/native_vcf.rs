@@ -12,7 +12,7 @@ use crate::score::types::{GenomicRegion, chromosome_label, parse_chromosome_labe
 use crate::score::unmatched::{Coverage, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
 use crate::filters::{self, FailedFilters};
 use crate::shared::files::open_variant_source;
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 use flate2::read::MultiGzDecoder;
 use libdeflater::Decompressor;
 use memchr::memchr;
@@ -5038,57 +5038,6 @@ fn stated_ploidy(alleles: usize, missing: bool, alt: ScoredAlt) -> [Option<u8>; 
         1 if missing => [Some(alt.missing_copies), None],
         _ => [Some(alleles.min(usize::from(u8::MAX)) as u8); 2],
     }
-}
-
-fn resolve_keep_indices(
-    keep: Option<&Path>,
-    sample_names: &[String],
-) -> Result<Vec<usize>, Box<dyn Error + Send + Sync>> {
-    let Some(path) = keep else {
-        return Ok((0..sample_names.len()).collect());
-    };
-
-    // The PLINK path's keep layouts: one IID per line, or plink2's `FID IID`
-    // columns, under an optional `#FID IID` / `#IID` header.
-    let by_name: AHashMap<&str, usize> = sample_names
-        .iter()
-        .enumerate()
-        .map(|(idx, name)| (name.as_str(), idx))
-        .collect();
-    let mut requested = AHashSet::new();
-    let mut missing = Vec::new();
-    for line in BufReader::new(File::open(path)?).lines() {
-        let line = line?;
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("#FID") || line.starts_with("#IID") {
-            continue;
-        }
-        let resolved = by_name.get(line).copied().or_else(|| {
-            let mut fields = line.split_whitespace();
-            fields.next()?;
-            by_name.get(fields.next()?).copied()
-        });
-        match resolved {
-            Some(idx) => {
-                requested.insert(idx);
-            }
-            None => missing.push(line.to_string()),
-        }
-    }
-
-    if !missing.is_empty() {
-        missing.sort();
-        missing.dedup();
-        return Err(format!(
-            "Keep file contains sample IDs not present in VCF: {}",
-            missing.join(", ")
-        )
-        .into());
-    }
-
-    let mut indices: Vec<usize> = requested.into_iter().collect();
-    indices.sort_unstable();
-    Ok(indices)
 }
 
 fn open_text_reader(path: &Path) -> Result<Box<dyn BufRead>, Box<dyn Error + Send + Sync>> {

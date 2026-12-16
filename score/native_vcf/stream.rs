@@ -10,8 +10,9 @@ use super::{
     BGZF_HEADER_LEN, BGZF_MAX_DATA_LEN, BGZF_TRAILER_LEN, DecodeContext, DecodedRecord, Fit, Inside,
     NativeVcfScoreResult, RecordAccumulator, ReferenceBlock, ScoreRules, Share, decode_scored_bcf_record,
     decode_vcf_line, grown_bytes, inflate_bgzf_block, is_bgzf_header, names_no_alternate,
-    native_result, resolve_keep_indices, scan_record,
+    native_result, scan_record,
 };
+use crate::keep::kept_people;
 use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::reference::Reference;
 use crate::score::types::parse_chromosome_label;
@@ -315,7 +316,7 @@ pub(super) fn score_source(
     if all_samples.is_empty() {
         return Err(format!("{format_name} contains no samples.").into());
     }
-    let kept_indices = resolve_keep_indices(keep, &all_samples)?;
+    let kept_indices = kept_people(keep, all_samples.iter().map(String::as_str))?;
     let person_iids: Vec<String> = kept_indices
         .iter()
         .map(|&idx| all_samples[idx].clone())
@@ -2193,7 +2194,7 @@ mod tests {
         let mut reader = VcfReader::new(BufReader::new(File::open(vcf_path)?));
         let header = crate::variant_header::read_vcf_header(&mut reader)?.header;
         let all_samples: Vec<String> = header.sample_names().iter().cloned().collect();
-        let kept_indices = resolve_keep_indices(keep, &all_samples)?;
+        let kept_indices = kept_people(keep, all_samples.iter().map(String::as_str))?;
         let person_iids = kept_indices
             .iter()
             .map(|&idx| all_samples[idx].clone())
