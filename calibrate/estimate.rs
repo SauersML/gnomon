@@ -19,7 +19,8 @@ use crate::calibrate::construction::{
 };
 use crate::calibrate::data::TrainingData;
 use crate::calibrate::model::{
-    LatentLaw, MODEL_BUNDLE_VERSION, ModelConfig, ModelFamily, TrainedModel, predictor_headers,
+    CompetingFit, LatentLaw, MODEL_BUNDLE_VERSION, ModelConfig, ModelFamily, TrainedModel,
+    predictor_headers,
 };
 use crate::calibrate::runtime::on_gam_pool;
 use crate::calibrate::survival::validate_survival_training;
@@ -352,7 +353,7 @@ fn train_model_on_pool(
         format_version: MODEL_BUNDLE_VERSION,
         config: config.clone(),
         saved,
-        competing: None,
+        competing: CompetingFit::None,
     })
 }
 
@@ -460,7 +461,7 @@ fn assemble_gaussian_location_scale(
         format_version: MODEL_BUNDLE_VERSION,
         config: config.clone(),
         saved,
-        competing: None,
+        competing: CompetingFit::None,
     })
 }
 
@@ -571,18 +572,15 @@ fn train_survival_model_on_pool(
         .iter()
         .zip(data.sample_weight.iter())
         .any(|(&event, &weight)| event == 1 && weight > 0.0);
-    let competing = if has_competing_event {
-        // The target event's model stands on its own: without the competing one it still gives net
-        // risk, and prediction writes no absolute risk.
-        fit_cause(&data.event_competing)
-            .inspect_err(|error| {
-                log::warn!(
-                    "the competing event's fit was refused, so this model will predict net risk but not absolute risk: {error}"
-                );
-            })
-            .ok()
+    // The target event's model stands on its own: without the competing one it still gives net risk,
+    // and it keeps the reason why there is no absolute risk.
+    let competing = if !has_competing_event {
+        CompetingFit::None
     } else {
-        None
+        match fit_cause(&data.event_competing) {
+            Ok(payload) => CompetingFit::Fitted(payload),
+            Err(error) => CompetingFit::Refused(error.to_string()),
+        }
     };
     Ok(TrainedModel {
         format_version: MODEL_BUNDLE_VERSION,
@@ -948,6 +946,7 @@ mod tests {
             }
             Err(error) => panic!("train survival model: {error}"),
         };
+        assert_eq!(model.absolute_risk_obstacle(), None);
         let data = &bundle.data;
         assert_eq!(model.saved.survival_entry.as_deref(), Some(AGE_ENTRY_COLUMN));
         assert_eq!(model.saved.survival_exit.as_deref(), Some(AGE_EXIT_COLUMN));
@@ -995,13 +994,14 @@ mod tests {
         json.as_object_mut().expect("a JSON object").remove("competing").expect("a competing fit");
         std::fs::write(&path, json.to_string()).expect("write a version 3 bundle");
         let version_3 = TrainedModel::load(path.to_str().expect("path")).expect("load version 3");
-        assert!(version_3.competing.is_none());
+        assert!(matches!(version_3.competing, CompetingFit::None));
 
         // With no competing event to fit, there is no absolute risk to report.
         let mut alone = survival_bundle(n);
         alone.data.event_competing.fill(0);
         let model = train_survival_model(&alone, &config).expect("train without competing events");
-        assert!(model.competing.is_none());
+        let obstacle = model.absolute_risk_obstacle().expect("no absolute risk");
+        assert!(obstacle.contains("without a competing event"), "{obstacle}");
         let net = model.predict_survival(
             data.age_entry.view(), data.age_exit.view(), data.pgs.view(), data.sex.view(),
             data.pcs.view(),
@@ -1010,5 +1010,12 @@ mod tests {
             assert!((expected - actual).abs() < 1e-6, "{expected} vs {actual}");
         }
         assert!(net.absolute_risk.is_none());
+
+        // A refused fit keeps its reason in the bundle, for whoever predicts with it.
+        let refused = TrainedModel { competing: CompetingFit::Refused("no optimum".into()), ..model };
+        refused.save(path.to_str().expect("path")).expect("save a model with a refused fit");
+        let refused = TrainedModel::load(path.to_str().expect("path")).expect("load it");
+        let obstacle = refused.absolute_risk_obstacle().expect("no absolute risk");
+        assert!(obstacle.ends_with("could not be fitted in training: no optimum"), "{obstacle}");
     }
 }

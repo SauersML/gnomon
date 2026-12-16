@@ -196,11 +196,21 @@ pub struct TrainedModel {
     pub(super) format_version: u32,
     pub config: ModelConfig,
     pub saved: FittedModelPayload,
-    /// A survival model's fit of the competing event, which absolute risk needs beside `saved`, the
-    /// target event's. `None` when the training rows hold no competing event, when gam refused the
-    /// fit, and in every other model family.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub competing: Option<FittedModelPayload>,
+    /// The competing event's fit, which absolute risk needs beside `saved`, the target event's.
+    #[serde(default)]
+    pub competing: CompetingFit,
+}
+
+/// What a survival model knows of the competing event.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub enum CompetingFit {
+    /// Training had no such event to fit. So in every other model family, and in a bundle of
+    /// version 3, whose training did not look for one.
+    #[default]
+    None,
+    Fitted(FittedModelPayload),
+    /// The fit failed, for this reason.
+    Refused(String),
 }
 
 /// Version 4 may carry the competing event's fit; version 3, the first with one joint smooth of the
@@ -453,7 +463,11 @@ impl TrainedModel {
                 self.format_version
             )));
         }
-        for payload in std::iter::once(&self.saved).chain(&self.competing) {
+        let competing = match &self.competing {
+            CompetingFit::Fitted(payload) => Some(payload),
+            CompetingFit::None | CompetingFit::Refused(_) => None,
+        };
+        for payload in std::iter::once(&self.saved).chain(competing) {
             let saved = FittedModel::from_payload(payload.clone());
             saved
                 .validate_for_persistence()
@@ -497,6 +511,17 @@ impl TrainedModel {
             let _ = std::fs::remove_file(&pending);
         }
         result
+    }
+
+    /// Why this survival model gives no absolute risk; `None` if it gives one.
+    pub fn absolute_risk_obstacle(&self) -> Option<String> {
+        match &self.competing {
+            CompetingFit::Fitted(_) => None,
+            CompetingFit::None => Some("the model was trained without a competing event".into()),
+            CompetingFit::Refused(reason) => {
+                Some(format!("the competing event could not be fitted in training: {reason}"))
+            }
+        }
     }
 
     pub fn load(path: &str) -> Result<Self, ModelError> {
@@ -614,7 +639,7 @@ impl TrainedModel {
             target.cumulative(&rows, age_entry)?,
             target.cumulative(&rows, age_exit)?,
         )?;
-        if let Some(saved) = &self.competing {
+        if let CompetingFit::Fitted(saved) = &self.competing {
             let competing = CauseHazard::new(saved, age_entry, p_new, sex_new, pcs_new)?;
             let mut absolute = absolute_risks(age_entry, age_exit, |rows, ages| {
                 Ok([target.cumulative(rows, ages)?, competing.cumulative(rows, ages)?])
