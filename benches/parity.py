@@ -7,6 +7,7 @@
     python3 benches/parity.py --size huge --threads 4    250,000 people, as in map/README.md
     python3 benches/parity.py --new REV_OR_BINARY --old REV_OR_BINARY
     python3 benches/parity.py --list               the cases
+    python3 benches/parity.py --compare A.sscore B.sscore    two outputs you already have
 
 It reports differences in results, wall time, CPU time and peak memory, and checks scores against
 plink2. The exit code is 1 if the new program fails where the old one worked, gives another result,
@@ -80,11 +81,11 @@ PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's P
 
 
 class Case(object):
-    def __init__(self, name, size, steps, extra=None, plink2=None, tolerance=None):
+    def __init__(self, name, size, steps, extra=None, plink2=None, refuses=False):
         self.name, self.size, self.steps = name, size, steps  # steps: (command, values, flags); the last is timed
         self.extra = extra or {}      # further outputs: kind -> path
         self.plink2 = plink2          # (genotype flags, score file or None for a PCA, further flags, tolerance)
-        self.tolerance = tolerance or {}
+        self.refuses = refuses        # the input is contradictory: a score for it would be made up
 
 
 def cases():
@@ -113,6 +114,9 @@ def cases():
     add("score/consumer.txt/clean", "small", score("consumer.txt", "clean.tsv", "--reference reference.fa"))
     add("score/split.bed/keep", "small", score("split.bed", "clean.tsv", "--keep half.txt"),
         plink2=(joined, "clean.tsv", "--keep half.txt", PLINK2_TOLERANCE))
+    add("score/twice.bed/clean", "small", score("twice.bed", "clean.tsv"),
+        plink2=(joined, "clean.tsv", "", PLINK2_TOLERANCE))
+    add("score/conflict.bed/clean", "small", score("conflict.bed", "clean.tsv"), refuses=True)
     for blocks in ["chrom", "blocks.bed"]:
         add("score/split.bed/blocks-" + blocks, "small", score("split.bed", "catalog", "--blocks " + blocks),
             extra={"blocks": "out.sscore.blocks.tsv"})
@@ -598,7 +602,7 @@ def one_case(session, case, programs, golden, saved):
     genotype = case.steps[-1][1].get("geno", "")
     data = session.data_for(case.size)
     if genotype and not os.path.exists(os.path.join(data, genotype)):
-        return dict(row, status="NOT RUN", detail="no plink2 to write " + genotype)
+        return dict(row, status="NOT RUN", failed=False, detail="no plink2 to write " + genotype)
     results, places = {}, {}
     repeats = 1 if case.size == "small" else options.repeat
     labels = [w for w in ("old", "new") if w in programs]
@@ -616,6 +620,10 @@ def one_case(session, case, programs, golden, saved):
         row[which] = {"code": runs[-1]["code"], "wall": median([x["wall"] for x in runs]),
                       "cpu": median([x["cpu"] for x in runs]), "mb": max(x["mb"] for x in runs),
                       "walls": [round(x["wall"], 3) for x in runs], "log": runs[-1]["log"] if runs[-1]["code"] else ""}
+
+    if case.refuses:  # an error message and exit code 1; not a crash, and not a result
+        refused = row["new"]["code"] in (1, 2)
+        return dict(row, status="refused" if refused else "NOT REFUSED", failed=not refused, detail=row["new"]["log"])
 
     def texts(which):
         """kind -> function giving the lines of that output."""
@@ -653,7 +661,7 @@ def one_case(session, case, programs, golden, saved):
             if kind not in new:
                 problems.append(kind + " is no longer written")
                 continue
-            gap, wrong = compare(kind, old[kind](), new[kind](), case.tolerance.get(kind, TOLERANCE[kind]))
+            gap, wrong = compare(kind, old[kind](), new[kind](), TOLERANCE[kind])
             worst = max(worst, gap)
             if wrong:
                 problems.append("%s: %s" % (kind, wrong))
@@ -737,8 +745,13 @@ def main():
     parser.add_argument("--save", help="store the old program's small results in this file")
     parser.add_argument("--stored", help="compare with the results in this file instead of running an old program")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--compare", nargs=2, metavar=("OLD", "NEW"), help="compare two score files, and nothing else")
     options = parser.parse_args()
     self_check()
+    if options.compare:
+        gap, wrong = compare("scores", *map(as_text, options.compare), tolerance=TOLERANCE["scores"])
+        print(wrong or "the same people, counts and scores; largest relative difference %.1e" % gap)
+        return int(wrong is not None)
     chosen = [c for c in cases() if (c.size == options.size or options.size == "all" and c.size != "huge") and re.search(options.only, c.name)]
     if options.list:
         print("\n".join("%-6s %s" % (c.size, c.name) for c in chosen))

@@ -136,7 +136,7 @@ jobs:
             echo "::error::Reader parity broke: one-thread .sscore bytes differ between local and remote reads."
             broken=1
           fi
-          if ! python3 scripts/compare_sscore.py "$local_out" "$remote_out"; then
+          if ! python3 benches/parity.py --compare "$local_out" "$remote_out"; then
             echo "::error::Default-thread scores broke: local and remote differ in an id or count, or beyond 1e-10 relative."
             broken=1
           fi

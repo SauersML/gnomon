@@ -264,6 +264,17 @@ def small(root):
     shuffled = rows[:]
     rng.shuffle(shuffled)
     write_bed(root + "/shuffled", shuffled, people, sexes)
+    # Every variant on two rows with each person called on one of them, so nothing changes; and the
+    # same with one person called differently on both, which must be refused.
+    for name, conflict in [("twice", False), ("conflict", True)]:
+        doubled = []
+        for s in rows:
+            for half in (0, 1):
+                calls = [c if i % 2 == half else None for i, c in enumerate(s.calls)]
+                if conflict:
+                    calls[5] = (half, half)
+                doubled.append(Site(s.chrom, s.pos, s.alleles, calls))
+        write_bed(root + "/" + name, doubled, people, sexes)
     os.mkdir(root + "/beds")
     os.mkdir(root + "/vcfs")
     for c in chroms:
