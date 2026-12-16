@@ -3,7 +3,7 @@ use gam::families::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_survival,
 };
-use gam::inference::model::{FittedModel, FittedModelPayload};
+use gam::inference::model::{FittedModel, FittedModelPayload, MODEL_PAYLOAD_VERSION};
 use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 use gam::predict::{FittedModelPredictExt, PosteriorMeanOptions};
 
@@ -194,6 +194,8 @@ impl Default for ModelConfig {
 #[serde(deny_unknown_fields)]
 pub struct TrainedModel {
     pub(super) format_version: u32,
+    /// gam's schema version for `saved` and `competing`, which do not carry it themselves.
+    pub(super) gam_payload_version: u32,
     pub config: ModelConfig,
     pub saved: FittedModelPayload,
     /// A survival model's fit of the competing event, which absolute risk needs beside `saved`, the
@@ -203,11 +205,11 @@ pub struct TrainedModel {
     pub competing: Option<FittedModelPayload>,
 }
 
-/// Version 4 may carry the competing event's fit; version 3, the first with one joint smooth of the
-/// PCs, is read as a version 4 bundle without it. Version 2 fitted one smooth per PC; such a
-/// bundle is refused by name at load, never read.
-pub(super) const MODEL_BUNDLE_VERSION: u32 = 4;
-const JOINT_PC_BUNDLE_VERSION: u32 = 3;
+/// Version 5 records the schema version of the gam models it holds. A bundle of another version, or
+/// holding gam models of another schema version, is refused at load: gam's fields have defaults, so
+/// it could otherwise be read with some of them silently absent. Version 2 fitted one smooth per PC
+/// and is refused by name.
+pub(super) const MODEL_BUNDLE_VERSION: u32 = 5;
 const PER_PC_BUNDLE_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,7 +358,7 @@ fn predict_from_data(
     data: &Array2<f64>,
     col_map: &HashMap<String, usize>,
 ) -> Result<PointPrediction, ModelError> {
-    on_gam_pool(|| predict_from_data_on_pool(payload, data, col_map)).map_err(ModelError::Predict)?
+    on_gam_pool(|| predict_from_data_on_pool(payload, data, col_map))
 }
 
 /// gam's point prediction: the linear predictor at the fitted coefficients, the
@@ -411,7 +413,6 @@ fn noise_scale_from_data(
                 .map_err(|e| ModelError::Predict(format!("predict_noise_scale failed: {e}")))
         })
     })
-    .map_err(ModelError::Predict)?
 }
 
 /// Runs `work` on the saved model, its predictor and its prediction input for `data`.
@@ -441,13 +442,13 @@ fn with_predictor<R>(
     .map_err(ModelError::Predict)?;
     let predictor = model
         .predictor()
-        .ok_or_else(|| ModelError::Predict("saved model could not construct a predictor".into()))?;
+        .map_err(|error| ModelError::Predict(format!("could not build a predictor: {error}")))?;
     work(&model, predictor.as_ref(), &pred_input)
 }
 
 impl TrainedModel {
     fn validate(&self) -> Result<(), ModelError> {
-        if !(JOINT_PC_BUNDLE_VERSION..=MODEL_BUNDLE_VERSION).contains(&self.format_version) {
+        if self.format_version != MODEL_BUNDLE_VERSION {
             return Err(ModelError::Serde(format!(
                 "unsupported calibration model version {}; expected {MODEL_BUNDLE_VERSION}",
                 self.format_version
@@ -513,12 +514,22 @@ impl TrainedModel {
                  this gnomon smooths the PCs jointly."
             )));
         }
-        let readable = u64::from(JOINT_PC_BUNDLE_VERSION)..=u64::from(MODEL_BUNDLE_VERSION);
-        if !version.is_some_and(|version| readable.contains(&version)) {
+        let named = |version: Option<u64>| {
+            version.map_or_else(|| "(none)".to_string(), |version| version.to_string())
+        };
+        if version != Some(u64::from(MODEL_BUNDLE_VERSION)) {
             return Err(ModelError::Serde(format!(
-                "{path} is calibration bundle version {}; this gnomon reads versions \
-                 {JOINT_PC_BUNDLE_VERSION} to {MODEL_BUNDLE_VERSION}",
-                version.map_or_else(|| "(none)".to_string(), |version| version.to_string())
+                "{path} is calibration bundle version {}; this gnomon reads version \
+                 {MODEL_BUNDLE_VERSION}. Retrain it.",
+                named(version)
+            )));
+        }
+        let gam_version = bundle.get("gam_payload_version").and_then(serde_json::Value::as_u64);
+        if gam_version != Some(u64::from(MODEL_PAYLOAD_VERSION)) {
+            return Err(ModelError::Serde(format!(
+                "{path} holds gam models of version {}; this gnomon reads version \
+                 {MODEL_PAYLOAD_VERSION}. Retrain it.",
+                named(gam_version)
             )));
         }
         let model: Self =
@@ -678,7 +689,6 @@ impl CauseHazard {
         };
         let prediction =
             on_gam_pool(|| predict_survival(request, SurvivalPredictionCovarianceMode::Conditional))
-                .map_err(ModelError::Predict)?
                 .map_err(|error| ModelError::Predict(error.to_string()))?;
         Ok(prediction.cumulative_hazard.column(0).to_owned())
     }

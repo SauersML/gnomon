@@ -8,9 +8,9 @@ Training writes `model.json`, an atomic, versioned bundle containing the model
 configuration and gam's saved model: the fitted predictor, the feature schema
 and ranges, and, for a marginal-slope model, the latent law the fit anchored
 on; a survival bundle also holds the competing event's saved model. Phenotype and
-sample weights are never prediction features. A version 3 bundle, written before the
-competing event was fitted, still loads and predicts net risk; older ones require
-refitting.
+sample weights are never prediction features. A bundle loads only in a gnomon with the
+same bundle version and the same gam model version; any other is refused by name and
+has to be trained again.
 
 Core numerical engine modules (basis construction, PIRLS/REML, the
 marginal-slope kernels, persistence, prediction, and shared math types) live in
@@ -150,10 +150,9 @@ window until its risk settles to 1e-6, so a person's risk does not depend on who
 predicted beside them.
 
 `absolute_risk` is `NA`, never the net risk, when the model has no fit of the
-competing event: no training row had one, gam refused that fit (training warns and
-keeps the target event's model), or the bundle is version 3. The competing fit costs
-about as much as the target one; code `event_competing` as 0 to train for net risk
-only.
+competing event: no training row had one, or gam refused that fit (training warns
+and keeps the target event's model). The competing fit costs about as much as the
+target one; code `event_competing` as 0 to train for net risk only.
 
 ## Penalties and smoothing selection
 
