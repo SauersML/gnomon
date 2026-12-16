@@ -18,9 +18,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-/// A `.pgen` counts dosages in 16,384ths of a copy.
-const DOSAGE_UNIT: Unit = Unit::Binary(14);
-
 /// One cohort in one or more PLINK 2 filesets.
 pub struct PgenCalls {
     samples: Vec<Sample>,
@@ -311,9 +308,12 @@ impl CallSource for PgenCalls {
         None
     }
 
-    fn unit(&self) -> Option<Unit> {
-        let dosages = self.filesets.iter().any(|fileset| fileset.header.holds_any_dosages());
-        dosages.then_some(DOSAGE_UNIT)
+    fn unit(&self) -> Unit {
+        if self.filesets.iter().any(|fileset| fileset.header.holds_any_dosages()) {
+            Unit::Binary(14)
+        } else {
+            Unit::Decimal(0)
+        }
     }
 
     fn for_each_batch(
@@ -338,10 +338,7 @@ impl CallSource for PgenCalls {
                 self.decode(rows, &records, &mut digits, people, |decoding, row, digits| {
                     self.dosages(decoding, row, digits)
                 })?;
-                Calls::Dosed {
-                    digits,
-                    units: vec![DOSAGE_UNIT; taken],
-                }
+                Calls::Dosed { digits }
             } else {
                 codes.resize(taken * self.stride, 0);
                 self.decode(rows, &records, &mut codes, self.stride, |decoding, row, codes| {
@@ -412,8 +409,7 @@ mod tests {
                             assert!((people..4 * stride).all(|padding| code(padding) == 0));
                             (0..people).map(|person| [Some(0), None, Some(1 << 14), Some(2 << 14)][code(person)]).collect()
                         }
-                        Calls::Dosed { digits, units } => {
-                            assert_eq!(units[row], Unit::Binary(14));
+                        Calls::Dosed { digits } => {
                             let digits = &digits[row * people..][..people];
                             digits.iter().map(|&digits| (digits != i32::MIN).then_some(digits)).collect()
                         }
@@ -435,7 +431,7 @@ mod tests {
         write_fileset(&prefix);
         let mut source = PgenCalls::open(&[prefix]).expect("open");
         assert_eq!(source.samples()[2], Sample { fid: "p2".into(), iid: "p2".into(), sex: 2 });
-        assert_eq!(source.unit(), Some(Unit::Binary(14)));
+        assert_eq!(source.unit(), Unit::Binary(14));
         let whole = |copies: [i32; 6]| copies.map(|copies| (copies >= 0).then_some(copies << 14)).to_vec();
         let row = |chrom: &str, pos, first: &str, second: &str, copies| (chrom.to_string(), pos, first.to_string(), second.to_string(), copies);
         let mut dosages = whole([0, 1, -1, 2, 0, 0]);

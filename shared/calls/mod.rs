@@ -155,15 +155,16 @@ pub enum Calls<'a> {
     /// 0 for none, 2 for one, 3 for two and 1 for a missing call. A row takes `stride` bytes, and
     /// the codes past its last person are 0.
     Hard { bytes: Cow<'a, [u8]>, stride: usize },
-    /// Copies of the second allele: each person's count of the row's unit, from 0 to two copies, or
-    /// `i32::MIN` for a missing dosage. Every source keeps to that bound.
-    Dosed { digits: Vec<i32>, units: Vec<Unit> },
+    /// Copies of the second allele: each person's count of the source's unit, or `i32::MIN` for a
+    /// missing dosage. None is negative or over two copies by more than a millionth of one, which
+    /// is what the rounding of a VCF may add.
+    Dosed { digits: Vec<i32> },
 }
 
-/// The part of a copy that a row of dosages counts.
+/// The part of a copy that the dosages of a source count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unit {
-    /// 10 to the power of minus this, as a VCF writes a dosage: at most 9, so that two copies fit.
+    /// 10 to the power of minus this: 9 for a VCF or BCF, and 0 where there are hard calls alone.
     Decimal(u8),
     /// 2 to the power of minus this: a `.pgen` stores 16,384ths, `Binary(14)`.
     Binary(u8),
@@ -187,11 +188,8 @@ pub trait CallSource {
     /// The genome build the files name, if they do.
     fn build(&self) -> Option<Build>;
 
-    /// The unit of every row of dosages, where that is known before a pass. `None` also where the
-    /// files hold hard calls alone.
-    fn unit(&self) -> Option<Unit> {
-        None
-    }
+    /// The unit of every dosage, or whole copies where the files hold hard calls alone.
+    fn unit(&self) -> Unit;
 
     /// Gives `visit` every row at a wanted position, or every row for `None`, in genome order:
     /// chromosomes by number and then by name, positions ascending, and the rows of one position

@@ -6,7 +6,7 @@
 //! positional reads on the pool, from a remote one ahead of the caller.
 
 use super::rows::{Row, Rows, Table, agree, failed, for_each_text, next_batch};
-use super::{Build, CallSource, Calls, Positions, Sample, SiteBatch};
+use super::{Build, CallSource, Calls, Positions, Sample, SiteBatch, Unit};
 use crate::pipeline_error::PipelineError;
 use crate::range_fetch::PlannedReader;
 use crate::reader::object::{Object, join_near};
@@ -177,6 +177,10 @@ impl CallSource for BedCalls {
 
     fn build(&self) -> Option<Build> {
         None
+    }
+
+    fn unit(&self) -> Unit {
+        Unit::Decimal(0)
     }
 
     fn for_each_batch(
