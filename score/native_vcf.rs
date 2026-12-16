@@ -4931,13 +4931,14 @@ mod tests {
                 "0,1,0,0,0,0\t0,0,0,1,0,0\t0,0,0,0,1,0",
                 [1.0, 1.0, 0.0, 1.0, 1.0, 0.0],
             ),
-            ("GT", "0\t1\t2", [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
+            // A call of one allele is two copies of it.
+            ("GT", "0\t1\t2", [0.0, 2.0, 2.0, 0.0, 0.0, 0.0]),
             (
                 "GT:GP",
                 "0:1,0,0\t1:0,1,0\t2:0,0,1",
-                [0.0, 1.0, 1.0, 0.0, 0.0, 0.0],
+                [0.0, 2.0, 2.0, 0.0, 0.0, 0.0],
             ),
-            ("GP", "1,0,0\t0,1,0\t0,0,1", [0.0, 1.0, 1.0, 0.0, 0.0, 0.0]),
+            ("GP", "1,0,0\t0,1,0\t0,0,1", [0.0, 2.0, 2.0, 0.0, 0.0, 0.0]),
         ] {
             std::fs::write(
                 &vcf_path,
@@ -5007,27 +5008,10 @@ mod tests {
 
     /// Writes `vcf_text` to `<stem>.vcf` and the same records as BGZF BCF to `<stem>.bcf`.
     fn write_vcf_and_bcf(dir: &Path, stem: &str, vcf_text: &str) -> (PathBuf, PathBuf) {
-        use noodles_vcf::variant::io::Write as _;
-
-        let vcf_path = dir.join(format!("{stem}.vcf"));
-        let bcf_path = dir.join(format!("{stem}.bcf"));
-        std::fs::write(&vcf_path, vcf_text).expect("write vcf");
-        let mut reader = VcfReader::new(BufReader::new(File::open(&vcf_path).expect("open vcf")));
-        let header = reader.read_header().expect("vcf header");
-        let mut writer = noodles_bcf::io::Writer::new(File::create(&bcf_path).expect("create bcf"));
-        writer.write_header(&header).expect("bcf header");
-        let mut record = noodles_vcf::variant::RecordBuf::default();
-        while reader
-            .read_record_buf(&header, &mut record)
-            .expect("vcf record")
-            != 0
-        {
-            writer
-                .write_variant_record(&header, &record)
-                .expect("bcf record");
-        }
-        writer.try_finish().expect("finish bcf");
-        (vcf_path, bcf_path)
+        let [vcf, bcf] = ["vcf", "bcf"].map(|kind| dir.join(format!("{stem}.{kind}")));
+        std::fs::write(&vcf, vcf_text).expect("write vcf");
+        std::fs::write(&bcf, bgzf_bytes(&bcf_bytes(vcf_text), 1 << 15)).expect("write bcf");
+        (vcf, bcf)
     }
 
     /// The rows inside a gVCF's blocks are scored with the genome it was called on, and reported
@@ -5328,28 +5312,9 @@ mod tests {
 
     /// `text` as a plain VCF, a BGZF VCF in small blocks and a BCF, in `dir`.
     pub(super) fn cohort_files(dir: &Path, text: &str) -> [PathBuf; 3] {
-        use noodles_vcf::variant::io::Write as _;
-
-        let vcf = dir.join("cohort.vcf");
+        let (vcf, bcf) = write_vcf_and_bcf(dir, "cohort", text);
         let bgzf = dir.join("cohort.vcf.gz");
-        let bcf = dir.join("cohort.bcf");
-        std::fs::write(&vcf, text).expect("write vcf");
         std::fs::write(&bgzf, bgzf_bytes(text.as_bytes(), 64)).expect("write bgzf vcf");
-        let mut reader = VcfReader::new(BufReader::new(File::open(&vcf).expect("open vcf")));
-        let header = reader.read_header().expect("vcf header");
-        let mut writer = noodles_bcf::io::Writer::new(File::create(&bcf).expect("create bcf"));
-        writer.write_header(&header).expect("bcf header");
-        let mut record = noodles_vcf::variant::RecordBuf::default();
-        while reader
-            .read_record_buf(&header, &mut record)
-            .expect("vcf record")
-            != 0
-        {
-            writer
-                .write_variant_record(&header, &record)
-                .expect("bcf record");
-        }
-        writer.try_finish().expect("finish bcf");
         [vcf, bgzf, bcf]
     }
 
@@ -5556,14 +5521,14 @@ mod tests {
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\ts4\n";
         let score_path = dir.path().join("score.gnomon.tsv");
         for (alleles, samples, sums, missing) in [
-            ("G\tA", "GT\t0/1\t0/1/1\t1\t0/0/.", [1.0, 0.0, 1.0, 0.0], [0, 1, 0, 1]),
+            ("G\tA", "GT\t0/1\t0/1/1\t1\t0/0/.", [1.0, 0.0, 2.0, 0.0], [0, 1, 0, 1]),
             ("A\tG", "GT\t0/1\t0/1/1\t1\t0/0/.", [1.0, 0.0, 0.0, 0.0], [0, 1, 0, 1]),
             ("G\tA", "GT:DS\t0/1:0.9\t0/1/1:0.9\t0/1:2.5\t0/1:2.000001", [0.9, 0.0, 0.0, 2.0], [0, 1, 1, 0]),
             ("A\tG", "GT:DS\t0/1:0.9\t0/1/1:0.9\t0/1:2.5\t0/1:2.000001", [1.1, 0.0, 0.0, 0.0], [0, 1, 1, 0]),
             ("G\tA", "DS\t1\t2.01\t50\t2.000001", [1.0, 0.0, 0.0, 2.0], [0, 1, 1, 0]),
             // A GT of "." is a missing call of two copies here.
-            ("G\tA", "GT:DS\t.:1.4\t.:2.4\t1:0.7\t./.:1.4", [1.4, 0.0, 0.7, 1.4], [0, 1, 0, 0]),
-            ("A\tG", "GT:DS\t.:1.4\t.:2.4\t1:0.7\t./.:1.4", [0.6, 0.0, 0.3, 0.6], [0, 1, 0, 0]),
+            ("G\tA", "GT:DS\t.:1.4\t.:2.4\t1:0.7\t./.:1.4", [1.4, 0.0, 1.4, 1.4], [0, 1, 0, 0]),
+            ("A\tG", "GT:DS\t.:1.4\t.:2.4\t1:0.7\t./.:1.4", [0.6, 0.0, 0.6, 0.6], [0, 1, 0, 0]),
         ] {
             std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\n1:100\t{alleles}\t1\n"))
                 .expect("write score");
@@ -6409,6 +6374,11 @@ mod tests {
             site.extend_from_slice(&[0x17, *allele]);
         }
         site.push(0x00);
+        bcf_record(&site, fields)
+    }
+
+    /// A BCF record of `site`, CHROM through INFO, and the FORMAT `fields` of [`raw_bcf_record`].
+    fn bcf_record(site: &[u8], fields: &[(u8, u8, usize, Vec<u8>)]) -> Vec<u8> {
         let mut samples = Vec::new();
         for (id, ty, width, values) in fields {
             samples.extend_from_slice(&[0x11, *id, (u8::try_from(*width).unwrap() << 4) | ty]);
@@ -6417,7 +6387,7 @@ mod tests {
         let mut record = Vec::new();
         record.extend_from_slice(&u32::try_from(site.len()).unwrap().to_le_bytes());
         record.extend_from_slice(&u32::try_from(samples.len()).unwrap().to_le_bytes());
-        record.extend_from_slice(&site);
+        record.extend_from_slice(site);
         record.extend_from_slice(&samples);
         record
     }
@@ -6432,6 +6402,111 @@ mod tests {
             out.extend_from_slice(record);
         }
         out
+    }
+
+    /// `text`, a VCF with no INFO but END, as uncompressed BCF. noodles writes neither a genotype
+    /// of `.` nor, beside one of three alleles, a genotype of two.
+    fn bcf_bytes(text: &str) -> Vec<u8> {
+        let names = text.find("\n#CHROM").expect("column names") + 1;
+        let (header, rows) = text.split_at(names + text[names..].find('\n').expect("a whole line") + 1);
+        let (mut contigs, mut strings, mut floats) = (Vec::new(), vec!["PASS"], Vec::new());
+        for line in header.lines() {
+            let Some((kind, definition)) = line.split_once("=<ID=") else {
+                continue;
+            };
+            let id = definition.split([',', '>']).next().expect("an ID");
+            let ids = match kind {
+                "##contig" => &mut contigs,
+                "##FILTER" | "##INFO" | "##FORMAT" => &mut strings,
+                _ => continue,
+            };
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            if definition.contains("Type=Float") {
+                floats.push(id);
+            }
+        }
+        let index = |ids: &[&str], id: &str| {
+            let place = ids.iter().position(|&known| known == id);
+            u8::try_from(place.unwrap_or_else(|| panic!("{id} is not in the header"))).expect("a small header")
+        };
+        let characters = |value: &str| {
+            let mut typed = if value.len() < 15 { vec![(value.len() as u8) << 4 | 7] } else { vec![0xf7, 0x13] };
+            if value.len() >= 15 {
+                typed.extend_from_slice(&(value.len() as i32).to_le_bytes());
+            }
+            typed.extend_from_slice(value.as_bytes());
+            typed
+        };
+        let record = |row: &str| {
+            let columns: Vec<&str> = row.split('\t').collect();
+            let [chromosome, position, id, reference, alternates, quality, filter, info, format, samples @ ..] = &columns[..]
+            else {
+                panic!("a record without samples: {row}")
+            };
+            let position: i32 = position.parse().expect("a position");
+            let end: Option<i32> = info.strip_prefix("END=").map(|end| end.parse().expect("a position"));
+            assert!(end.is_some() || *info == ".", "{row}");
+            let alleles: Vec<&str> =
+                std::iter::once(*reference).chain(alternates.split(',').filter(|&allele| allele != ".")).collect();
+            let keys: Vec<&str> = format.split(':').collect();
+            let mut site = Vec::new();
+            let length = end.map_or(reference.len() as i32, |end| end - position + 1);
+            for number in [i32::from(index(&contigs, chromosome)), position - 1, length] {
+                site.extend_from_slice(&number.to_le_bytes());
+            }
+            site.extend_from_slice(&quality.parse().map_or(0x7f80_0001, f32::to_bits).to_le_bytes());
+            site.extend_from_slice(&u16::from(end.is_some()).to_le_bytes());
+            site.extend_from_slice(&(alleles.len() as u16).to_le_bytes());
+            site.extend_from_slice(&(samples.len() as u32 | (keys.len() as u32) << 24).to_le_bytes());
+            for value in std::iter::once(*id).chain(alleles) {
+                site.extend_from_slice(&characters(value));
+            }
+            match *filter {
+                "." => site.push(0x00),
+                filter => site.extend_from_slice(&[0x11, index(&strings, filter)]),
+            }
+            if let Some(end) = end {
+                site.extend_from_slice(&[0x11, index(&strings, "END"), 0x13]);
+                site.extend_from_slice(&end.to_le_bytes());
+            }
+            let field = |(place, &name): (usize, &&str)| {
+                let values = |sample: &&str| -> Vec<BcfSlot> {
+                    let value = sample.split(':').nth(place).unwrap_or(".");
+                    if name != "GT" {
+                        return value.split(',').map(|value| value.parse().map_or(BcfSlot::Missing, BcfSlot::Value)).collect();
+                    }
+                    // An allele is stored as twice its number plus two, and one more after a `|`.
+                    let mut phased = 0.0;
+                    let alleles = value.split_inclusive(['/', '|']).map(|allele| {
+                        let number = allele.trim_end_matches(['/', '|']).parse::<f64>();
+                        let stored = number.map_or(0.0, |number| 2.0 * number + 2.0) + phased;
+                        phased = if allele.ends_with('|') { 1.0 } else { 0.0 };
+                        BcfSlot::Value(stored)
+                    });
+                    alleles.collect()
+                };
+                let people: Vec<Vec<BcfSlot>> = samples.iter().map(values).collect();
+                let width = people.iter().map(Vec::len).max().unwrap_or(0);
+                let mut slots = Vec::new();
+                for mut person in people {
+                    person.resize(width, BcfSlot::EndOfVector);
+                    slots.extend(person);
+                }
+                let most = slots.iter().fold(0.0, |most: f64, slot| if let BcfSlot::Value(value) = slot { most.max(*value) } else { most });
+                let ty = match most {
+                    _ if floats.contains(&name) => 5,
+                    ..128.0 => 1,
+                    ..32768.0 => 2,
+                    _ => 3,
+                };
+                (index(&strings, name), ty, width, bcf_slot_bytes(ty, &slots))
+            };
+            let fields: Vec<_> = keys.iter().enumerate().map(field).collect();
+            bcf_record(&site, &fields)
+        };
+        raw_bcf(header, &rows.lines().map(record).collect::<Vec<_>>())
     }
 
     /// A header whose string map numbers GT 1, DS 2 and GP 3.
