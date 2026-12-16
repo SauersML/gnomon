@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -244,7 +245,7 @@ fn terms_out_rejects_a_directory_or_remote_prefix() -> TestResult {
             "sex",
             tmp.path(),
             &[
-                    OsStr::new("--out"),
+                OsStr::new("--out"),
                 OsStr::new(prefix),
                 genotypes.as_os_str(),
             ],
@@ -331,11 +332,10 @@ fn score_out_succeeds_on_a_read_only_input_directory() -> TestResult {
     Ok(())
 }
 
-/// Without `--out`, a score file in a directory gnomon cannot write still gets
-/// its sorted cache, under the user cache directory instead of beside it.
+/// A score file needs nothing written beside it.
 #[cfg(target_os = "linux")]
 #[test]
-fn a_read_only_score_directory_caches_under_the_user_cache_directory() -> TestResult {
+fn a_read_only_score_directory_is_scored() -> TestResult {
     let tmp = tempdir()?;
     let (genotypes, _) = stage_inputs(&tmp.path().join("genotypes"))?;
     let scores = tmp.path().join("scores");
@@ -354,14 +354,6 @@ fn a_read_only_score_directory_caches_under_the_user_cache_directory() -> TestRe
 
     assert!(tmp.path().join("genotypes").join("cohort_w.sscore").is_file());
     assert_eq!(snapshot(&scores), scores_before);
-    let cached = snapshot(&cache_home.join("gnomon").join("score_cache"));
-    assert!(
-        cached
-            .keys()
-            .any(|path| path.to_string_lossy().ends_with(".sorted.gnomon.tsv")),
-        "no sorted cache under the user cache directory: {:?}",
-        cached.keys().collect::<Vec<_>>()
-    );
     Ok(())
 }
 
@@ -369,7 +361,7 @@ fn a_read_only_score_directory_caches_under_the_user_cache_directory() -> TestRe
 fn concurrent_score_runs_with_different_out_prefixes_agree() -> TestResult {
     let tmp = tempdir()?;
     let (genotypes, score) = stage_inputs(&tmp.path().join("inputs"))?;
-    // The last two prefixes share a directory, and therefore one score-file cache.
+    // The last two prefixes share a directory.
     let prefixes = [
         "results/a/eur",
         "results/b/eur",
@@ -422,38 +414,6 @@ fn catalog_text(native: &str) -> String {
         text.push('\n');
     }
     text
-}
-
-/// Rows that are not additive weights of one variant stop a run before it scores, with every
-/// file that has some in one message.
-#[test]
-fn all_score_files_that_are_not_additive_are_named_at_once() -> TestResult {
-    let dir = tempdir()?;
-    let (genotypes, native) = stage_inputs(dir.path())?;
-    let additive = catalog_text(&fs::read_to_string(native)?);
-    let scores = dir.path().join("scores");
-    fs::create_dir(&scores)?;
-    fs::write(scores.join("additive.txt"), &additive)?;
-    for (name, column) in [("one.txt", "is_dominant"), ("two.txt", "is_interaction")] {
-        let marked: String = additive
-            .lines()
-            .enumerate()
-            .map(|(row, line)| match row {
-                0 => format!("{line}\t{column}\n"),
-                _ => format!("{line}\t{}\n", if row <= 2 { "True" } else { "False" }),
-            })
-            .collect();
-        fs::write(scores.join(name), marked)?;
-    }
-    let output = run("score", dir.path(), &[scores.as_os_str(), genotypes.as_os_str()]);
-    let messages = String::from_utf8(output.stderr)?;
-    assert!(!output.status.success(), "{messages}");
-    for said in ["one.txt (2 is_dominant)", "two.txt (2 is_interaction)", "2 score file(s)"] {
-        assert!(messages.contains(said), "{said}: {messages}");
-    }
-    assert!(!messages.contains("additive.txt ("), "{messages}");
-    assert!(!dir.path().join("cohort_scores.sscore").exists(), "nothing is scored");
-    Ok(())
 }
 
 /// Swaps each row's effect and other allele: the same size, other scores.
@@ -538,70 +498,6 @@ fn a_score_file_updated_under_an_older_timestamp_is_scored_as_updated() -> TestR
     Ok(())
 }
 
-/// The same through a directory of score files, where a previous run's converted
-/// copy beside the replaced source must not be scored in its place.
-#[test]
-fn a_score_directory_updated_under_an_older_timestamp_is_scored_as_updated() -> TestResult {
-    let tmp = tempdir()?;
-    let score_run = |scores: &Path, genotypes: &Path, cache_home: &Path| {
-        command("score")
-            .current_dir(tmp.path())
-            .env("XDG_CACHE_HOME", cache_home)
-            .arg(scores)
-            .arg(genotypes)
-            .output()
-    };
-    let inputs = tmp.path().join("inputs");
-    let (genotypes, native) = stage_inputs(&inputs)?;
-    let original = catalog_text(&fs::read_to_string(&native)?);
-    let updated = swap_alleles(&original, 2);
-    assert_eq!(updated.len(), original.len());
-    let scores = inputs.join("scores");
-    fs::create_dir(&scores)?;
-    let catalog = scores.join("catalog.txt");
-    fs::write(&catalog, &original)?;
-    let sscore = inputs.join("cohort_scores.sscore");
-    let cache_home = tmp.path().join("xdg");
-
-    assert_success(&score_run(&scores, &genotypes, &cache_home)?);
-    let before = fs::read(&sscore)?;
-    assert!(
-        scores.join("catalog.gnomon.tsv").is_file(),
-        "no converted copy was left beside the source"
-    );
-
-    let modified = fs::metadata(&catalog)?.modified()?;
-    fs::write(&catalog, &updated)?;
-    fs::File::options()
-        .write(true)
-        .open(&catalog)?
-        .set_times(fs::FileTimes::new().set_modified(modified))?;
-    assert_eq!(fs::metadata(&catalog)?.modified()?, modified);
-
-    fs::remove_file(&sscore)?;
-    assert_success(&score_run(&scores, &genotypes, &cache_home)?);
-    let repeat = fs::read(&sscore)?;
-    assert!(repeat != before, "the old version was scored");
-
-    // The catalog file is labelled by its directory's name, so the fresh copy sits in
-    // a directory of the same name.
-    let fresh = tmp.path().join("fresh").join("inputs");
-    let (fresh_genotypes, _) = stage_inputs(&fresh)?;
-    let fresh_scores = fresh.join("scores");
-    fs::create_dir(&fresh_scores)?;
-    fs::write(fresh_scores.join("catalog.txt"), &updated)?;
-    assert_success(&score_run(
-        &fresh_scores,
-        &fresh_genotypes,
-        &tmp.path().join("xdg-fresh"),
-    )?);
-    assert!(
-        repeat == fs::read(fresh.join("cohort_scores.sscore"))?,
-        "a repeat run differs from a cold run"
-    );
-    Ok(())
-}
-
 #[test]
 fn score_out_rejects_a_directory_or_remote_prefix() -> TestResult {
     let tmp = tempdir()?;
@@ -681,6 +577,40 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
 }
 
 /// `cohort.bed` is scored as named, although a directory `cohort` holds a fileset of other calls.
+/// Each part is shorter than what a reader takes from the disk at once.
+#[test]
+fn a_directory_named_like_a_file_is_scored_to_the_end_of_every_part() -> TestResult {
+    let tmp = tempdir()?;
+    let parts = tmp.path().join("cohort.vcf.gz");
+    fs::create_dir(&parts)?;
+    let mut table = String::from("variant_id\teffect_allele\tother_allele\tS\n");
+    for chromosome in [1, 2] {
+        let mut text = format!(
+            "##fileformat=VCFv4.2\n##contig=<ID={chromosome}>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n"
+        );
+        for site in 1..=20 {
+            text += &format!("{chromosome}\t{site}000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n");
+            table += &format!("{chromosome}:{site}000\tG\tA\t1\n");
+        }
+        let mut writer = noodles_bgzf::io::Writer::new(Vec::new());
+        writer.write_all(text.as_bytes())?;
+        fs::write(parts.join(format!("chr{chromosome}.vcf.gz")), writer.finish()?)?;
+    }
+    let weights = tmp.path().join("w.tsv");
+    fs::write(&weights, table)?;
+    let out = tmp.path().join("scored");
+    let options = ["--build", "38", "--emit-components", "--out"].map(OsStr::new);
+    let mut args = vec![weights.as_os_str(), parts.as_os_str()];
+    args.extend(options);
+    args.push(out.as_os_str());
+    assert_success(&run("score", tmp.path(), &args));
+    let scores = fs::read_to_string(with_suffix(&out, "sscore"))?;
+    assert_eq!(scores.lines().last(), Some("P1\t40.0\t0"), "{scores}");
+    Ok(())
+}
+
 #[test]
 fn a_named_bed_is_scored_beside_a_directory_of_its_name() -> TestResult {
     let tmp = tempdir()?;
@@ -773,38 +703,92 @@ fn score_says_which_filters_its_sites_failed() -> TestResult {
     ] {
         let vcf = dir.path().join(format!("{name}.vcf"));
         let mut text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n".to_string();
+        let mut pvar = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\n".to_string();
         for (index, filter) in filters.iter().enumerate() {
-            text.push_str(&format!("1\t{}00\t.\tA\tG\t.\t{filter}\t.\tGT\t0/1\n", index + 1));
+            let record = format!("1\t{}00\t.\tA\tG\t.\t{filter}", index + 1);
+            text.push_str(&format!("{record}\t.\tGT\t0/1\n"));
+            pvar.push_str(&format!("{record}\n"));
         }
         fs::write(&vcf, text)?;
-        let out = dir.path().join(name);
-        let mut arguments = vec![score.as_os_str(), vcf.as_os_str(), OsStr::new("--emit-components"), OsStr::new("--out"), out.as_os_str()];
-        if set_missing {
-            arguments.push(OsStr::new(option));
+        // One heterozygote a record, laid out as in a .bed.
+        let pgen = dir.path().join(format!("{name}.pgen"));
+        fs::write(&pgen, [0x6c, 0x1b, 0x01, 0b10, 0b10, 0b10])?;
+        fs::write(pgen.with_extension("pvar"), pvar)?;
+        fs::write(pgen.with_extension("psam"), "#IID\tSEX\nP1\t1\n")?;
+        for (format, input) in [("vcf", vcf), ("pgen", pgen)] {
+            let out = dir.path().join(format!("{name}_{format}"));
+            let mut arguments = vec![score.as_os_str(), input.as_os_str(), OsStr::new("--out"), out.as_os_str()];
+            arguments.extend(["--build", "38", "--emit-components"].map(OsStr::new));
+            if set_missing {
+                arguments.push(OsStr::new(option));
+            }
+            let output = run("score", dir.path(), &arguments);
+            assert_success(&output);
+            let messages = String::from_utf8(output.stderr)?;
+            let line = messages.lines().find(|line| line.contains("failed a filter"));
+            assert_eq!(line, said, "{name} {format}");
+            assert!(fs::read_to_string(with_suffix(&out, "sscore"))?.ends_with(row), "{name} {format}");
         }
+    }
+    Ok(())
+}
+
+/// A run says once how many calls have a GP that adds up to much less than 1, a record of two ALTs as
+/// one, and nothing of rounded ones, of zeros alone or of a GP beside a DS.
+#[test]
+fn score_says_how_many_gps_add_up_to_too_little() -> TestResult {
+    let dir = tempdir()?;
+    let score = dir.path().join("S.tsv");
+    let weights = "1:100\tG\tA\t1\n1:200\tG\tA\t10\n1:300\tG\tA\t100\n1:300\tT\tA\t1000\n1:400\tG\tA\t10000\n";
+    fs::write(&score, format!("variant_id\teffect_allele\tother_allele\tS\n{weights}"))?;
+    let header = "##fileformat=VCFv4.3\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"Dosage\">\n\
+        ##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Probabilities\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\n";
+    let sound = "1\t200\t.\tA\tG\t.\t.\t.\tGT:GP\t0/1:0,0.9,0\t0/0:1,0,0\n\
+        1\t400\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/0:0:0.4,0.2,0.2\t0/1:1:0,0.5,0\n";
+    let short = "1\t100\t.\tA\tG\t.\t.\t.\tGT:GP\t0/1:0.4,0.2,0.2\t0/1:0,0,0\n\
+        1\t300\t.\tA\tG,T\t.\t.\t.\tGT:GP\t0/1:0.2,0.2,0,0,0,0\t1/2:.\n";
+    let warning = "> Warning: 2 call(s) at 2 site(s) have a GP that adds up to less than 0.9, and count by their shares of that sum. Examples: 1:100, 1:300";
+    let mut records: Vec<&str> = sound.lines().chain(short.lines()).collect();
+    records.sort_unstable();
+    let all = records.join("\n") + "\n";
+    for (name, records, said, rows) in [
+        ("sound", sound, None, "P1\t10.0\t0\nP2\t10000.0\t0\n"),
+        ("short", all.as_str(), Some(warning), "P1\t60.75\t0\nP2\t11101.0\t0\n"),
+    ] {
+        let vcf = dir.path().join(format!("{name}.vcf"));
+        fs::write(&vcf, format!("{header}{records}"))?;
+        let out = dir.path().join(name);
+        let mut arguments = vec![score.as_os_str(), vcf.as_os_str(), OsStr::new("--out"), out.as_os_str()];
+        arguments.extend(["--build", "38", "--emit-components"].map(OsStr::new));
         let output = run("score", dir.path(), &arguments);
         assert_success(&output);
         let messages = String::from_utf8(output.stderr)?;
-        let line = messages.lines().find(|line| line.contains("failed a filter"));
-        assert_eq!(line, said, "{name}");
-        assert!(fs::read_to_string(with_suffix(&out, "sscore"))?.ends_with(row), "{name}");
+        let lines: Vec<&str> = messages.lines().filter(|line| line.contains("have a GP")).collect();
+        assert_eq!(lines, Vec::from_iter(said), "{name}");
+        let scores = fs::read_to_string(with_suffix(&out, "sscore"))?;
+        assert!(scores.ends_with(rows), "{name}: {scores}");
     }
     Ok(())
 }
 
 /// A genome scores alike read directly, converted for a panel, and from the stored conversion, with
-/// the calls of its failed records and without, and each run says how many those are.
+/// the calls of its failed records and without, and each run says how many those are, and that a
+/// call without a read is missing. None says what the person's sex is, or where they lack an allele.
 #[test]
 fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     let dir = tempdir()?;
-    let header = "##fileformat=VCFv4.2\n##contig=<ID=1,length=248956422>\n\
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=1,length=248956422>\n##contig=<ID=X,length=156040895>\n\
         ##INFO=<ID=AC,Number=A,Type=Integer,Description=\"ALT count\">\n\
         ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Allele number\">\n\
         ##FILTER=<ID=q10,Description=\"Quality below 10\">\n\
         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n";
     let (mut sample, mut panel) = (header.to_string(), header.to_string());
-    let mut score = "variant_id\teffect_allele\tother_allele\tS\n".to_string();
+    // The first row names an allele that no variant there has.
+    let mut score = "variant_id\teffect_allele\tother_allele\tS\n1:100\tC\t.\t1\n".to_string();
     // A conversion of fewer than a thousand variants is refused.
     for index in 0..1500 {
         let position = 100 + 10 * index;
@@ -813,30 +797,48 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
         panel.push_str(&format!("1\t{position}\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n"));
         score.push_str(&format!("1:{position}\tG\tA\t1\n"));
     }
-    let reference = format!(">1\n{}\n", "A".repeat(20_000));
+    sample.push_str("1\t15100\t.\tA\tG\t50\tPASS\t.\tGT:DP\t0/0:0\n");
+    panel.push_str("1\t15100\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n");
+    score.push_str("1:15100\tG\tA\t1\n");
+    // No heterozygous call on X tells a man.
+    for index in 0..200 {
+        sample.push_str(&format!("X\t{}\t.\tA\tG\t50\tPASS\t.\tGT\t1/1\n", 3_000_000 + 10 * index));
+    }
+    let reference = format!(">1\n{}\n>X\n{}\n", "A".repeat(20_000), "A".repeat(3_010_000));
     for (name, text) in [("sample.vcf", sample), ("panel.vcf", panel), ("S.tsv", score), ("genome.fa", reference)] {
         fs::write(dir.path().join(name), text)?;
     }
     let option = "--set-failed-calls-missing";
     for (missing, said, row) in [
-        (false, "Their calls count all the same", "sample\t2250.0\t0\n"),
-        (true, "Their calls are missing", "sample\t1500.0\t500\n"),
+        (false, "Their calls count all the same", "sample\t2250.0\t1\n"),
+        (true, "Their calls are missing", "sample\t1500.0\t501\n"),
     ] {
         for (name, panel) in [("direct", false), ("converted", true), ("stored", true)] {
             let out = format!("{name}_{missing}");
             let mut arguments = vec!["S.tsv", "sample.vcf", "--build", "GRCh38", "--emit-components", "--out", &out];
             if panel {
-                arguments.extend(["--panel", "panel.vcf", "--reference", "genome.fa", "--inferred-sex", "female"]);
+                arguments.extend(["--panel", "panel.vcf", "--reference", "genome.fa"]);
             }
             if missing {
                 arguments.push(option);
             }
             let output = run("score", dir.path(), &arguments.iter().map(OsStr::new).collect::<Vec<_>>());
             assert_success(&output);
-            let messages = String::from_utf8(output.stderr)?;
+            let messages = String::from_utf8([output.stdout, output.stderr].concat())?;
             assert_eq!(messages.contains("Using cached PLINK conversion"), name == "stored", "{messages}");
+            assert_eq!(messages.contains("Inferred the sample's sex"), name == "converted", "{messages}");
+            if name == "converted" {
+                let after = messages.split("Cache stored at '").nth(1).ok_or("no conversion")?;
+                let conversion = after.split('\'').next().unwrap_or_default();
+                let fam = fs::read_to_string(dir.path().join(conversion).join("genotypes.fam"))?;
+                assert_eq!(fam.split_whitespace().nth(4), Some("1"), "a man's {fam}");
+            }
+            assert!(messages.contains("Left out 1 weight(s)") && messages.contains("--unmatched-report"), "{messages}");
+            assert!(!messages.to_lowercase().contains("male") && !messages.contains("1:100"), "{messages}");
             let line = messages.lines().find(|line| line.contains("failed a filter")).ok_or(messages.clone())?;
             assert!(line.contains("> 500 ") && line.contains("(q10 500)") && line.contains(said), "{out}: {line}");
+            let line = messages.lines().find(|line| line.contains("has no data for them")).ok_or(messages.clone())?;
+            assert!(line.starts_with("> Warning: 1 call(s) "), "{out}: {line}");
             let scores = fs::read_to_string(dir.path().join(format!("{out}.sscore")))?;
             assert!(scores.ends_with(row), "{out}: {scores}");
         }
@@ -859,8 +861,8 @@ fn an_option_that_does_nothing_for_the_genotypes_is_refused() -> TestResult {
         ("cohort", &["--inferred-sex", "male"], "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel"),
         ("person.vcf", &["--inferred-sex", "male"], "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel"),
         // A file without a FILTER cannot say which of its calls failed one.
-        ("cohort", &["--set-failed-calls-missing"], "needs a VCF or BCF"),
-        ("genome.txt", &["--set-failed-calls-missing"], "needs a VCF or BCF"),
+        ("cohort", &["--set-failed-calls-missing"], "needs a VCF, BCF or .pgen"),
+        ("genome.txt", &["--set-failed-calls-missing"], "needs a VCF, BCF or .pgen"),
     ] {
         let arguments = [&["w.tsv", genotypes][..], options].concat();
         let output = run("score", dir.path(), &arguments.iter().map(OsStr::new).collect::<Vec<_>>());

@@ -19,6 +19,10 @@ can be added up. A score limited to a region has a `#REGION <SCORE> <INTERVAL>` 
 lines of each kind stands one with their column names: `#SCORE_VARIANT_COUNT SCORE COUNT` or
 `#REGION SCORE INTERVAL`.
 
+With `--leave-out-joint-rows`, a score that lost rows for an interaction, a haplotype or a
+diplotype has a line `#LEFT_OUT <SCORE> <ROWS> <SHARE_OF_ABSOLUTE_WEIGHT>`, below one with
+these column names.
+
 `--blocks` adds the same two columns per block, named `<SCORE>_b<ID>_...`, and
 `PREFIX.blocks.tsv` with `#BLOCK_ID`, `CHROM`, `START`, `END` (0-based, half-open) and `NAME`.
 
@@ -51,14 +55,26 @@ absolute weight in the unmatched rows.
 `PREFIX.projection_scores.bin` holds a header of 32 bytes, the samples × components matrix as
 little-endian `f64` in column-major order, and the sample IDs.
 `PREFIX.projection_scores.metadata.json` gives the byte offset and meaning of every part, and
-is written last, so its presence means that the matrix is complete. `--output-manifest FILE`
-writes a JSON object with the paths of the two files, `scores` and `scores_metadata`.
+is written last, so its presence means that the matrix is complete.
+
+`PREFIX.projection_scores.quality.tsv` says how well each person is placed.
+
+| Column | Meaning |
+| --- | --- |
+| `IID` | Individual ID |
+| `variants_used` | Variants of the model at which the person has a call |
+| `model_variants` | Variants of the model |
+| `noise_factor` | How many times larger a coordinate's standard error is than with a call at every variant, for the coordinate where that is most; `inf` for too few calls to place the person, whose coordinates are NaN |
+
+`--output-manifest FILE` writes a JSON object with the paths of the three files: `scores`,
+`scores_metadata` and `quality`.
 
 ## `fit`
 
 | File | Content |
 | --- | --- |
 | `PREFIX.hwe.json` | The model |
+| `PREFIX.hwe.projection-model` | The model in the form that `project` maps; made again when it is missing |
 | `PREFIX.hwe_scores.bin`, `PREFIX.hwe_scores.metadata.json` | The fitted samples' coordinates, in the format of `project` |
 | `PREFIX.samples.tsv` | The samples used: `FID`, `IID`, `PAT`, `MAT`, `SEX`, `PHENOTYPE` |
 | `PREFIX.hwe_summary.tsv` | `metric` and `value`: counts, variance explained, and whether the solver converged |

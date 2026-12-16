@@ -33,6 +33,9 @@ every file and column. More on each step:
 - **Standard output** carries results only: the path of the command's main file (one line for
   each phase of `all`), or the JSON of `model-keys` and `correctability`. Progress and errors go to
   standard error.
+- **`--absent-is-reference`**, for `project` and `all`, says that everyone has the reference allele
+  at the model's variants that the genotypes lack. A file that lists only variant sites is not
+  projected without it.
 - **Exit status** is 0 for success, 1 when the run failed, and 2 when the command line is
   wrong. A failed `all` still finishes the other phases, and names those that failed.
 - **`gnomon --version`** prints the version and the release the binary came from.

@@ -54,11 +54,20 @@ XXY, a lost Y, two mixed samples, or a long homozygous X.
 - **Genome build.** Positions that exist in only one of GRCh37 and GRCh38 settle it. Otherwise GRCh38
   or GRCh37 is assumed from the last X position, with a warning when that could change a call. A
   position that exists in neither is refused; `--build` overrides.
+- **Codes of the pseudoautosomal regions.** A row on `25`, `XY`, `PAR1` or `PAR2` is read at its
+  position on X. One that lies outside those regions in this build is left out, with any X row there.
 - **No autosomes.** Refused, because both answers are relative to them. An even sample of
   autosomal variants is read, as many as the X has, but at least 2,000 and at most 20,000.
 - **Dosages.** Genotype calls are read where a record has them. Otherwise a dosage within 0.1 of a
   whole number is a call and any other is missing. A dosage on X, Y or MT without a genotype call is
-  refused, since a man's could be on either of two scales. A haploid call counts as homozygous.
+  refused, since a man's could be on either of two scales. A haploid call counts as homozygous, and
+  a call of three or more alleles as missing.
+- **Calls without a read.** Joint calling may write `0/0` for a person without a single read. A call
+  of the reference allele alone with a depth (DP) of 0 is missing, by the same rule as
+  [in a score](../score/README.md), and the run says how many there are.
+- **Damaged files.** Refused: a file that ends early, a VCF or BCF record without one call for each
+  sample or with a call of an allele that it does not list, and a `.bed` or `.pgen` that does not fit
+  its other files.
 
 ## Library
 

@@ -26,6 +26,7 @@ gnomon.score(
     build="38",
     emit_components=False,
     out="/data/cohort/results",
+    leave_out_joint_rows=False,
 )
 
 # Place one person's calls on the alleles of a reference panel before scoring.
