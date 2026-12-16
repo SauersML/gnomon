@@ -146,17 +146,6 @@ impl VariantFile {
         }))
     }
 
-    /// The file's header and the rest of it, which are borrowed apart: the records of a BCF are
-    /// read under its header while its bytes are filled in.
-    pub(crate) fn split(&mut self) -> (Layout<'_>, &mut InflatedStream, &mut Bytes, &mut bool) {
-        (
-            layout_of(self.format, &self.header),
-            &mut self.stream,
-            &mut self.text,
-            &mut self.at_end,
-        )
-    }
-
     /// Reads on from here to the end of the file, a remote one ahead of the reader.
     pub(crate) fn scan(&mut self) {
         self.stream.read_ahead();
@@ -209,7 +198,8 @@ impl VariantFile {
         let samples = self.sample_names().len();
         let (compressed, seekable) = (self.compressed, self.object.serves_ranges());
         let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER;
-        let (layout, stream, text, at_end) = self.split();
+        let Self { format, header, stream, text, at_end, .. } = self;
+        let layout = layout_of(*format, header);
         loop {
             let (whole, broken) = complete_records(layout, text.filled(), *at_end);
             let ends = *at_end || broken;
@@ -396,7 +386,7 @@ pub(crate) mod tests {
 
     /// The rest of `file` as text.
     fn rest(file: &mut VariantFile) -> String {
-        let (_, stream, text, at_end) = file.split();
+        let VariantFile { stream, text, at_end, .. } = file;
         while !*at_end {
             *at_end = !stream.fill(text, 7).expect("fill");
         }

@@ -26,7 +26,12 @@ CHROMOSOMES = {"23": "X", "24": "Y", "25": "X", "26": "MT"}
 KINDS = {"23": "X", "24": "Y", "25": "PAR", "26": "MT"}
 
 # What each file still loses or gets wrong. A fix has to take its line out.
-LOSSES: dict[str, dict[str, int]] = {}
+# Two sites: SNP8-2289865, which GRCh38 has on an alternate contig alone, and one of the
+# pseudoautosomal region.
+MAN = {"autosome: het call missing": 1, "PAR: hom REF call missing": 1}
+WOMAN = {"autosome: hom REF call missing": 1, "PAR: het call missing": 1}
+LOSSES = {"man_ancestry": MAN, "man_23andme": MAN, "man_other_strand": MAN,
+          "woman_ancestry": WOMAN, "woman_23andme": WOMAN}
 
 
 def read_sites() -> list[list[str]]:
@@ -150,7 +155,7 @@ def main() -> None:
                 got, want = score(gnomon, score_file, genotypes), expected_score(score_file, sites, calls)
                 if got[1] != want[1] or abs(got[0] - want[0]) > Decimal("1e-9"):
                     wrong.append(f"{name} {score_file.stem}: sum and variants {got}, expected {want}")
-            prefix = next(work.glob(f"{name}.gnomon_cache/g-*/genotypes.bim")).with_suffix("")
+            prefix = next(work.glob(f"gnomon_score_cache/{name}.*.gnomon_cache/g-*/genotypes.bim")).with_suffix("")
             lost = losses(prefix, sites, calls)
             print(name, "losses:", lost or "none")
             if lost != LOSSES.get(name, {}):

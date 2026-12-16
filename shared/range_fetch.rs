@@ -72,36 +72,6 @@ impl BedReadPlan {
         self.ranges.len() == 1
     }
 
-    /// Local shared filesystems benefit from large positional reads instead of
-    /// one blocking page fault per marker. Coalesce nearby requests, retaining
-    /// the same 2 MiB range bound and never reading beyond the file.
-    #[cfg(unix)]
-    pub(crate) fn local(
-        rows: &[u64],
-        row_bytes: u64,
-        file_len: u64,
-    ) -> Result<Self, PipelineError> {
-        let exact = Self::new(rows, row_bytes, file_len)?;
-        let mut ranges = vec![(0, 3usize)];
-        for (start, length) in exact.ranges.into_iter().skip(1) {
-            let last = ranges.last_mut().expect("header range");
-            let end = start + length as u64;
-            if last.0 != 0
-                && start - (last.0 + last.1 as u64) <= 256 * 1024
-                && end - last.0 <= Self::MAX_RANGE as u64
-            {
-                last.1 = (end - last.0) as usize;
-            } else {
-                ranges.push((start, length));
-            }
-        }
-        // Scoring rows arrive in file order, so the merged ranges are too.
-        Ok(Self {
-            ranges,
-            by_start: None,
-        })
-    }
-
     /// A row repeated in `rows` is planned once, at its first position; reading
     /// it again later is a read behind the consumer.
     pub(crate) fn new(rows: &[u64], row_bytes: u64, file_len: u64) -> Result<Self, PipelineError> {
@@ -202,15 +172,13 @@ pub(crate) struct Limits {
     pub in_flight_bytes: usize,
     pub min_workers: usize,
     pub max_workers: usize,
-    /// Each worker thread's stack, which bounds the memory the thread can hold on it.
-    pub stack_bytes: usize,
 }
 
 /// A remote worker's stack: std's default. A Cloud Storage fetch polls its request's future on
 /// the worker, TLS handshake and token refresh included, which cannot be measured on a cluster
 /// without a bucket to read, and a thread that outgrows its stack crashes the run; so the remote
 /// stack stays as it was and is charged in full.
-pub(crate) const REMOTE_WORKER_STACK_BYTES: usize = 2 << 20;
+const REMOTE_WORKER_STACK_BYTES: usize = 2 << 20;
 
 /// Sized for a cohort whose rows are ~100 KB: a full window of such rows
 /// keeps a 10-30 Gbps VM busy while request latency stays the bottleneck.
@@ -219,7 +187,6 @@ pub(crate) const LIMITS: Limits = Limits {
     in_flight_bytes: 128 * 1024 * 1024,
     min_workers: 8,
     max_workers: 256,
-    stack_bytes: REMOTE_WORKER_STACK_BYTES,
 };
 
 /// [`LIMITS`] within this machine's memory, as available when first asked.
@@ -310,7 +277,7 @@ impl PlannedReader {
 
     /// Concurrent requests: enough to keep the in-flight target full of
     /// ranges of this plan's mean size, within fixed bounds.
-    pub(crate) fn worker_count(plan: &BedReadPlan, limits: &Limits) -> usize {
+    fn worker_count(plan: &BedReadPlan, limits: &Limits) -> usize {
         let rows = &plan.ranges[1..];
         if rows.is_empty() {
             return 0;
@@ -321,25 +288,10 @@ impl PlannedReader {
             .min(rows.len())
     }
 
-    /// Ranges after the header, one request each.
-    pub(crate) fn ranges(&self) -> usize {
-        self.plan.ranges.len() - 1
-    }
-
-    pub(crate) fn workers(&self) -> usize {
-        Self::worker_count(&self.plan, &self.shared.limits)
-    }
-
-    /// The stacks of the threads this reader fetches on, each bounded by its stack size.
-    pub(crate) fn worker_stack_bytes(&self) -> usize {
-        self.workers()
-            .saturating_mul(self.shared.limits.stack_bytes)
-    }
-
     /// The most bytes this reader holds at once: ranges in flight plus received and unread stay
     /// within the window, except that a range is always dispatched into an empty one, and they
     /// never exceed the plan's row ranges together (the header is read directly).
-    pub(crate) fn held_bytes_bound(&self) -> usize {
+    fn held_bytes_bound(&self) -> usize {
         let rows = &self.plan.ranges[1..];
         let largest = rows.iter().map(|&(_, length)| length).max().unwrap_or(0);
         let total = rows
@@ -417,7 +369,7 @@ impl PlannedReader {
             let shared = Arc::clone(&self.shared);
             workers.push(
                 std::thread::Builder::new()
-                    .stack_size(self.shared.limits.stack_bytes)
+                    .stack_size(REMOTE_WORKER_STACK_BYTES)
                     .spawn(move || worker(&plan, &fetch, &shared))
                     .expect("failed to spawn a read-plan worker"),
             );
@@ -561,25 +513,6 @@ mod tests {
     use std::sync::Barrier;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-
-    #[cfg(unix)]
-    #[test]
-    fn local_plan_bounds_ranges_and_covers_requested_bytes() {
-        let rows: Vec<u64> = (0..2048).map(|i| i * 5).chain([20000]).collect();
-        let plan = BedReadPlan::local(&rows, 12800, 3 + 20001 * 12800).unwrap();
-        assert!(plan.ranges.len() < rows.len() / 10);
-        assert_eq!(plan.ranges[0], (0, 3));
-        for &(start, length) in &plan.ranges {
-            assert!(length <= BedReadPlan::MAX_RANGE);
-            assert!(start + length as u64 <= 3 + 20001 * 12800);
-        }
-        for row in rows {
-            let start = 3 + row * 12800;
-            assert!(plan.index_of(start).is_ok());
-            assert!(plan.index_of(start + 12799).is_ok());
-        }
-        assert!(plan.index_of(3 + 15000 * 12800).is_err());
-    }
 
     /// Byte value that identifies its own offset, so reassembly errors show.
     fn pattern(offset: u64, length: usize) -> Vec<u8> {
@@ -866,8 +799,7 @@ mod tests {
             in_flight_bytes: 1 << 20,
             min_workers: 8,
             max_workers: 8,
-            stack_bytes: REMOTE_WORKER_STACK_BYTES,
-        };
+                };
         let outstanding = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let reader = PlannedReader::with_limits(

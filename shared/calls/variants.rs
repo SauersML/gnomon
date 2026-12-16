@@ -1,7 +1,7 @@
 //! VCF and BCF files as one [`CallSource`], of what a score counts or of hard calls.
 //!
-//! A score counts a person's DS, or without one the GP, or without that the GT. The rules are those
-//! of `score/native_vcf`. Rows stay codes, four people a byte, as long as no record has dosages.
+//! A score counts a person's DS, or without one the GP, or without that the GT, by the rules of
+//! `dosage.rs`. Rows stay codes, four people a byte, as long as no record has dosages.
 //!
 //! A pass over all of a file also keeps where one record in each 64 KiB of it lies. A later pass
 //! for some positions then reads only the stretches between the kept records on either side of
@@ -11,20 +11,17 @@
 //! position up to its END. A pass for some positions gives them there too, each as a row of one
 //! allele, the base that the genome holds. A position with a record of its own has only that.
 
+use super::dosage::{Dose, Given, Rule, plain_decimal};
 use super::rows::{extend, failed};
 use super::{Alleles, Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::bcf_genotypes::{Cursor, GenotypeSeries, Series};
 use crate::filters::{self, FailedFilters};
 use crate::pipeline_error::PipelineError;
 use crate::reader::index::{Place, join};
-use crate::reader::records::{Layout, bcf_record_len, for_each_line, parts, read_u32};
+use crate::reader::records::{Layout, bcf_record_len, line_ends, parts, read_u32};
 use crate::reader::{VariantFile, check_same_samples};
-use crate::score::native_vcf::dosage::plain_decimal;
-use crate::score::native_vcf::{
-    BcfDosageFields, BcfDosageRoute, DecodedAltDosage, ScoredAlt, decode_vcf_sample, drop_bcf_calls_without_data,
-    drop_vcf_calls_without_data, for_each_vcf_dosage_best, info_end, names_no_alternate,
-};
 use crate::score::reference::Reference;
+use crate::score::site::DATA_FIELDS;
 use memchr::{memchr, memchr_iter};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -39,6 +36,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Bytes that a row takes beside its calls, for its position, its record and its alleles.
 const SITE_BYTES: usize = 32;
 
+/// The FORMAT keys that give a call, and then the [`DATA_FIELDS`].
+const KEYS: [&str; 3 + DATA_FIELDS.len()] = {
+    let [reads, fewest, quality, of_reference] = DATA_FIELDS;
+    ["GT", "DS", "GP", reads, fewest, quality, of_reference]
+};
 /// Bytes of records from one kept place to the next.
 const MARK_GAP: usize = 1 << 16;
 /// The code of a missing call.
@@ -167,8 +169,6 @@ struct Pass<'p> {
     wanted: Option<&'p Positions>,
     reads: Reads,
     people: usize,
-    /// The number of each person.
-    everyone: &'p [usize],
     /// As in [`VariantCalls`].
     hard: bool,
     dosages: bool,
@@ -218,6 +218,8 @@ impl Rows {
 struct LeftOut {
     calls: u64,
     sites: u64,
+    /// Whose calls they are, a bit each, where that is told.
+    people: Vec<u64>,
     examples: Vec<String>,
 }
 
@@ -235,9 +237,30 @@ impl LeftOut {
         }
     }
 
+    /// Adds a site where the calls of `people` are left out.
+    fn add_of(&mut self, people: &[u32], site: impl FnOnce() -> String) {
+        for &person in people {
+            let (word, bit) = (person as usize / 64, person % 64);
+            if self.people.len() <= word {
+                self.people.resize(word + 1, 0);
+            }
+            self.people[word] |= 1 << bit;
+        }
+        self.add(people.len() as u64, site);
+    }
+
+    /// How many people have such a call.
+    fn of_people(&self) -> u32 {
+        self.people.iter().map(|bits| bits.count_ones()).sum()
+    }
+
     fn merge(&mut self, later: Self) {
         self.calls += later.calls;
         self.sites += later.sites;
+        if self.people.len() < later.people.len() {
+            self.people.resize(later.people.len(), 0);
+        }
+        self.people.iter_mut().zip(&later.people).for_each(|(bits, later)| *bits |= later);
         self.examples.extend(later.examples);
         self.examples.truncate(Self::EXAMPLES);
     }
@@ -245,7 +268,11 @@ impl LeftOut {
     fn warn(&self, why: &str) {
         if self.calls > 0 {
             let examples = self.examples.join(", ");
-            eprintln!("> Warning: {} call(s) at {} site(s) are missing because {why}. Examples: {examples}", self.calls, self.sites);
+            let people = match self.of_people() {
+                0 => String::new(),
+                people => format!(" of {people} person(s)"),
+            };
+            eprintln!("> Warning: {} call(s){people} at {} site(s) are missing because {why}. Examples: {examples}", self.calls, self.sites);
         }
     }
 }
@@ -253,9 +280,10 @@ impl LeftOut {
 /// What a row's calls lack.
 #[derive(Default)]
 struct Missing {
-    /// How many are left out as having more copies than their person, and as having no data.
+    /// How many are left out as having more copies than their person.
     beyond: u64,
-    without_data: u64,
+    /// Whose are left out since the file has no data for them.
+    without_data: Vec<u32>,
     /// The filters that the record failed.
     filters: String,
 }
@@ -354,17 +382,13 @@ impl<'p> PartReader<'p> {
         let mut start = 0usize;
         match layout {
             Layout::Vcf => {
-                let mut result = Ok(());
-                for_each_line(text, |line, _| {
-                    result = reader.line(line, start);
-                    start += line.len();
-                    result.is_ok()
-                });
-                result?;
+                for end in line_ends(text) {
+                    reader.line(&text[start..end], start)?;
+                    start = end;
+                }
             }
             Layout::Bcf(header) => {
-                let key = |name| header.string_maps().strings().get_index_of(name);
-                let keys = [key("GT"), key("DS"), key("GP")];
+                let keys = KEYS.map(|name| header.string_maps().strings().get_index_of(name));
                 while start < text.len() {
                     let end = start + bcf_record_len(text, start);
                     reader.record(&text[start..end], start, header, keys)?;
@@ -428,7 +452,7 @@ impl<'p> PartReader<'p> {
         if wanted {
             let chrom = &runs.last().expect("the record's chromosome has a run").chrom;
             beyond.add(missing.beyond, || format!("{chrom}:{pos}"));
-            without_data.add(missing.without_data, || format!("{chrom}:{pos}"));
+            without_data.add_of(&missing.without_data, || format!("{chrom}:{pos}"));
             failed_filters.add(&missing.filters);
         }
         if !covers.is_empty() {
@@ -453,8 +477,8 @@ impl<'p> PartReader<'p> {
     }
 
     /// Reads the calls of a record at `pos`, which failed `filters`, for its `rows`, which were added
-    /// last, and gives what they lack. With `one_allele` the record names no ALT: a copy of one is a
-    /// copy of any allele there is, and a call without data is none.
+    /// last, and gives what they lack. With `one_allele` the record names no ALT, and a copy of one is
+    /// a copy of any allele there is.
     fn fill(
         &mut self,
         pos: u32,
@@ -464,7 +488,7 @@ impl<'p> PartReader<'p> {
         one_allele: bool,
         columns: &impl Columns,
     ) -> Result<Missing, String> {
-        let Pass { people, everyone, hard, dosages, failed_missing, .. } = *self.pass;
+        let Pass { people, hard, dosages, failed_missing, .. } = *self.pass;
         let dropped = failed_missing && !filters.is_empty();
         let dosed = !dropped && !hard && columns.dosed();
         if dosed && !dosages {
@@ -472,6 +496,10 @@ impl<'p> PartReader<'p> {
         }
         let calls = &mut self.part.calls;
         let mut missing = Missing { filters: filters.to_string(), ..Missing::default() };
+        if !dropped {
+            missing.without_data = columns.without_data(people, if one_allele { DATA_FIELDS.len() } else { 1 })?;
+        }
+        let without_data = missing.without_data.iter().map(|&person| person as usize);
         if dosed {
             if !calls.dosed {
                 calls.dose(people);
@@ -479,14 +507,11 @@ impl<'p> PartReader<'p> {
             let start = calls.digits.len();
             calls.digits.resize(start + rows * people, 0);
             let row = &mut calls.digits[start..];
-            let key = (self.number, pos);
-            let alts: Vec<ScoredAlt> = (0..rows).map(|alt| ScoredAlt::new(alt, shape.alts, one_allele, key)).collect();
-            missing.beyond = columns.doses(&alts, everyone, row)?;
+            missing.beyond = columns.doses(Rule::new(shape.alts, self.number, pos), people, row)?;
             if one_allele {
                 row.iter_mut().filter(|digits| **digits > 0).for_each(|digits| *digits = i32::MIN);
-                let mut drop_call = |person: usize| std::mem::replace(&mut row[person], i32::MIN) != i32::MIN;
-                missing.without_data = columns.without_data(everyone, &mut drop_call)? as u64;
             }
+            without_data.for_each(|person| row.iter_mut().skip(person).step_by(people).for_each(|digits| *digits = i32::MIN));
         } else {
             let start = calls.codes.len();
             calls.codes.resize(start + rows * shape.stride(), 0);
@@ -501,7 +526,9 @@ impl<'p> PartReader<'p> {
                     let copies = *codes & 0b1010_1010;
                     *codes = *codes & !(copies | copies >> 1) | copies >> 1;
                 }
-                missing.without_data = columns.without_data(everyone, &mut |person| lose_call(row, person))? as u64;
+            }
+            for person in without_data {
+                row.chunks_exact_mut(shape.stride()).for_each(|row| lose_call(row, person));
             }
             if calls.dosed {
                 calls.dose(people);
@@ -569,11 +596,7 @@ impl<'p> PartReader<'p> {
         let (Some(_), Some(format)) = (info, field()) else {
             return Err(format!("{chrom}:{pos} has no FORMAT column"));
         };
-        let columns = VcfColumns {
-            format,
-            columns: rest.unwrap_or_default(),
-            samples: &line[line.len() - rest.map_or(0, |rest| rest.len() + 1) - format.len()..],
-        };
+        let columns = VcfColumns { format, columns: rest.unwrap_or_default() };
         let failed_filters = filters::failed(text(filter.unwrap_or(b"."))?);
         let rows = self.add(position, first, alts.filter(|_| !one_allele));
         let missing = self
@@ -584,13 +607,13 @@ impl<'p> PartReader<'p> {
     }
 
     /// Reads the BCF `record`, `offset` bytes into the part. `keys` are the numbers that `header`
-    /// gives the FORMAT keys GT, DS and GP.
+    /// gives the [`KEYS`].
     fn record(
         &mut self,
         record: &[u8],
         offset: usize,
         header: &noodles_vcf::Header,
-        keys: [Option<usize>; 3],
+        keys: [Option<usize>; KEYS.len()],
     ) -> Result<(), String> {
         let site_len = read_u32(record, 0).expect("a complete record has a site length");
         let (site, calls) = record[8..].split_at(site_len);
@@ -645,12 +668,7 @@ impl<'p> PartReader<'p> {
             failed_filters.extend(Some(filters::failed(name)).filter(|name| !name.is_empty()));
         }
         let series = usize::from(fixed[23]);
-        let columns = BcfColumns {
-            block: calls,
-            series,
-            found: Series::find(calls, series, people, keys).map_err(|err| at_site(&err))?,
-            header,
-        };
+        let columns = BcfColumns { series, found: Series::find(calls, series, people, keys).map_err(|err| at_site(&err))? };
         let shape = self.shape(alts.len());
         let rows = self.add(pos, first, alts.iter().copied().filter(|_| !one_allele));
         let missing = self
@@ -668,6 +686,18 @@ impl<'p> PartReader<'p> {
             haploid: matches!(self.number, 23 | 24 | 26),
         }
     }
+}
+
+/// Whether an ALT field names no allele: it is missing, or holds alone what a gVCF writes for
+/// whatever other allele there may be.
+fn names_no_alternate(alts: &str) -> bool {
+    matches!(alts, "" | "." | "<NON_REF>" | "<*>")
+}
+
+/// The END that an INFO gives its record.
+fn info_end(info: &[u8]) -> Option<u32> {
+    let end = info.split(|&byte| byte == b';').find_map(|field| field.strip_prefix(b"END="))?;
+    std::str::from_utf8(end).ok()?.parse().ok()
 }
 
 fn text(field: &[u8]) -> Result<&str, String> {
@@ -708,71 +738,89 @@ trait Columns {
     /// Fills in the codes of its rows. Gives how many calls have more alleles than a row can hold.
     fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String>;
 
-    /// Fills in the dosages of its rows, one for each of `alts`. Gives how many of them have more
+    /// Fills in the dosages of its rows, of `people` each, by `rule`. Gives how many of them have more
     /// copies than their person.
-    fn doses(&self, alts: &[ScoredAlt], everyone: &[usize], digits: &mut [i32]) -> Result<u64, String>;
+    fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<u64, String>;
 
-    /// Gives `drop_call` everyone the record has no data for, and how many of them it says had a call.
-    fn without_data(&self, everyone: &[usize], drop_call: &mut dyn FnMut(usize) -> bool) -> Result<usize, String>;
+    /// Finds everyone whose GT names the REF alone though the record has no data for them, as a 0 in one
+    /// of the first `asked` of the [`DATA_FIELDS`] says. Someone with a DS or a GP is none of them: their
+    /// call comes from more than their own reads.
+    fn without_data(&self, people: usize, asked: usize) -> Result<Vec<u32>, String>;
 }
 
 struct VcfColumns<'r> {
     format: &'r [u8],
     /// The column of each person.
     columns: &'r [u8],
-    /// Both.
-    samples: &'r [u8],
+}
+
+impl VcfColumns<'_> {
+    /// The number of the field that `key` names.
+    fn field(&self, key: &str) -> Option<usize> {
+        self.format.split(|&byte| byte == b':').position(|name| name == key.as_bytes())
+    }
 }
 
 impl Columns for VcfColumns<'_> {
     fn dosed(&self) -> bool {
-        self.format.split(|&byte| byte == b':').any(|key| matches!(key, b"DS" | b"GP"))
+        self.field("DS").or(self.field("GP")).is_some()
     }
 
     fn codes(&self, shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
         vcf_calls(self.format, self.columns, shape, codes)
     }
 
-    fn doses(&self, alts: &[ScoredAlt], everyone: &[usize], digits: &mut [i32]) -> Result<u64, String> {
-        let people = everyone.len();
+    fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<u64, String> {
         let listed = memchr_iter(b'\t', self.columns).count() + usize::from(!self.columns.is_empty());
         if listed != people {
             return Err(format!("it has the calls of {listed} people, not of {people}"));
         }
-        let samples = text(self.samples)?;
-        let mut beyond = 0;
-        if let [alt] = alts
-            && alt.count == 1
-            && (self.format == b"GT:DS" || self.format.starts_with(b"GT:DS:"))
-        {
-            gt_ds_doses(text(self.format)?, text(self.columns)?, *alt, digits, &mut beyond)?;
-            return Ok(beyond);
+        let fields = ["GT", "DS", "GP"].map(|key| self.field(key));
+        let mut doses = Doses::new(rule, people, digits);
+        // Nearly every record has two alleles and a DS of its one ALT ahead of all else.
+        let usual = rule.alts == 1 && fields[..2] == [Some(0), Some(1)];
+        let mut rest = self.columns;
+        for person in 0..people {
+            let quick = Some(rest).filter(|_| usual).and_then(short_ds);
+            let read = quick.map_or(0, |(_, read)| read);
+            let end = memchr(b'\t', &rest[read..]).map_or(rest.len(), |end| read + end);
+            match quick {
+                Some((dose, _)) => doses.digits[person] = dose,
+                None => doses.read(person, &rest[..end], fields)?,
+            }
+            rest = rest.get(end + 1..).unwrap_or_default();
         }
-        if let Some(gt) = self.format.split(|&byte| byte == b':').position(|key| key == b"GT") {
-            for_each_column(self.columns, people, |_, column| column_call(column, gt, 1, most_of(alts)).map(drop))?;
-        }
-        for (row, &alt) in digits.chunks_exact_mut(people).zip(alts) {
-            for_each_vcf_dosage_best(samples, alt, everyone, |person, dosage| {
-                row[person] = billionths(dosage, &mut beyond);
-                Ok(())
-            })
-            .map_err(|err| err.to_string())?;
-        }
-        Ok(beyond)
+        Ok(doses.beyond)
     }
 
-    fn without_data(&self, everyone: &[usize], drop_call: &mut dyn FnMut(usize) -> bool) -> Result<usize, String> {
-        Ok(drop_vcf_calls_without_data(text(self.samples)?, everyone, drop_call))
+    fn without_data(&self, people: usize, asked: usize) -> Result<Vec<u32>, String> {
+        let fields: Vec<usize> = DATA_FIELDS[..asked].iter().filter_map(|key| self.field(key)).collect();
+        let (Some(gt), [_, ..]) = (self.field("GT"), &fields[..]) else {
+            return Ok(Vec::new());
+        };
+        let doses = ["DS", "GP"].map(|key| self.field(key));
+        let mut found = Vec::new();
+        for_each_column(self.columns, people, |person, column| {
+            let value = |field: usize| column.split(|&byte| byte == b':').nth(field).unwrap_or(b".");
+            let reference = value(gt).split(|byte| matches!(byte, b'/' | b'|')).all(|allele| allele == b"0");
+            let zero = |&field: &usize| {
+                let value = value(field);
+                value.starts_with(b"0") && text(value).is_ok_and(|value| value.parse::<f64>() == Ok(0.0))
+            };
+            let dose = |field: usize| value(field).iter().any(|byte| !matches!(byte, b'.' | b','));
+            if reference && fields.iter().any(zero) && !doses.into_iter().flatten().any(dose) {
+                found.push(person as u32);
+            }
+            Ok(())
+        })?;
+        Ok(found)
     }
 }
 
 struct BcfColumns<'r> {
-    /// The record's block of `series` FORMAT series.
-    block: &'r [u8],
+    /// How many FORMAT series the record has, and those that [`KEYS`] name.
     series: usize,
-    /// GT, DS and GP.
-    found: [Option<Series<'r>>; 3],
-    header: &'r noodles_vcf::Header,
+    found: [Option<Series<'r>>; KEYS.len()],
 }
 
 impl Columns for BcfColumns<'_> {
@@ -788,88 +836,134 @@ impl Columns for BcfColumns<'_> {
         bcf_calls(&self.found, shape, codes)
     }
 
-    fn doses(&self, alts: &[ScoredAlt], everyone: &[usize], digits: &mut [i32]) -> Result<u64, String> {
-        let people = everyone.len();
-        let fields = BcfDosageFields::read(self.block, self.series, people, self.header).map_err(|err| err.to_string())?;
-        if fields.route(self.header) != BcfDosageRoute::Typed {
-            return Err("its GT, DS or GP does not hold the numbers that the header says it does".to_string());
-        }
-        let genotypes = self.found[0].map(|gt| GenotypeSeries::of(gt, people)).transpose().map_err(|err| err.to_string())?;
-        let mut beyond = 0;
-        for (row, &alt) in digits.chunks_exact_mut(people).zip(alts) {
-            // Nearly every record has 8-bit alleles, two a person, and one dosage.
-            let usual = match &self.found {
-                [Some(gt), Some(ds), _] if alt.count == 1 && (gt.kind, gt.len, ds.kind, ds.len) == (1, 2, 5, 1) => {
-                    Some((gt.values.as_chunks::<2>().0, ds.values.as_chunks::<4>().0))
-                }
-                _ => None,
-            };
-            for (person, digits) in row.iter_mut().enumerate() {
-                let quick = usual.and_then(|(alleles, dosages)| {
-                    let [a, b] = alleles[person];
-                    // Past 5 is an allele after the one ALT, or one that is not there.
-                    if a.max(b) > 5 { None } else { short_dose(f32::from_le_bytes(dosages[person])) }
-                });
-                *digits = match quick {
-                    Some(dose) => dose,
-                    None => {
-                        if let Some(genotypes) = &genotypes {
-                            series_call(genotypes, person, 1, most_of(alts))?;
-                        }
-                        billionths(fields.decode_sample(person, alt).map_err(|err| err.to_string())?, &mut beyond)
-                    }
-                };
-            }
-        }
-        Ok(beyond)
-    }
-
-    fn without_data(&self, everyone: &[usize], drop_call: &mut dyn FnMut(usize) -> bool) -> Result<usize, String> {
-        drop_bcf_calls_without_data(self.block, (self.series, everyone.len()), self.header, everyone, drop_call)
-            .map_err(|err| err.to_string())
-    }
-}
-
-/// The largest allele number a GT may name in the record of `alts`, as [`Shape::most`] gives it.
-fn most_of(alts: &[ScoredAlt]) -> usize {
-    alts.first().map_or(1, |alt| alt.count.max(1))
-}
-
-/// A person's dosage in billionths of a copy, or a missing one. Adds to `beyond` one that has more
-/// copies than the person.
-fn billionths(dosage: Option<DecodedAltDosage>, beyond: &mut u64) -> i32 {
-    *beyond += u64::from(dosage == Some(DecodedAltDosage::BEYOND_PLOIDY));
-    dosage.and_then(|dosage| dosage.alt_dosage.billionths()).unwrap_or(i32::MIN)
-}
-
-/// Fills in each person's dosage of the one ALT of a record whose `format` starts with GT and DS. A
-/// DS of up to two copies in plain digits, beside two alleles, counts as it is written.
-fn gt_ds_doses(format: &str, columns: &str, alt: ScoredAlt, row: &mut [i32], beyond: &mut u64) -> Result<(), String> {
-    let gp = format.split(':').position(|key| key == "GP");
-    let mut rest = columns;
-    for digits in row {
-        let bytes = rest.as_bytes();
-        let quick = match bytes {
-            [b'0' | b'1' | b'.', b'/' | b'|', b'0' | b'1' | b'.', b':', ds @ ..] => {
-                let len = ds.iter().position(|byte| matches!(byte, b'\t' | b':')).unwrap_or(ds.len());
-                plain_decimal(&ds[..len]).and_then(|dose| dose.billionths()).map(|dose| (dose, 4 + len))
+    fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<u64, String> {
+        let [gt, ds, gp, ..] = self.found;
+        // Nearly every record has 8-bit alleles, two a person, and one dosage.
+        let usual = match (gt, ds) {
+            (Some(gt), Some(ds)) if rule.alts == 1 && (gt.kind, gt.len, ds.kind, ds.len) == (1, 2, 5, 1) => {
+                Some((gt.values.as_chunks::<2>().0, ds.values.as_chunks::<4>().0))
             }
             _ => None,
         };
-        let read = quick.map_or(0, |(_, read)| read);
-        let end = memchr(b'\t', &bytes[read..]).map_or(bytes.len(), |end| read + end);
-        *digits = match quick {
-            Some((dose, _)) => dose,
-            None => {
-                column_call(&bytes[..end], 0, 1, 1)?;
-                let column = if &rest[..end] == "." { "" } else { &rest[..end] };
-                let dosage = decode_vcf_sample(column, Some(1), gp, Some(0), gp.unwrap_or(1), alt);
-                billionths(dosage.map_err(|err| err.to_string())?, beyond)
+        let gt = gt.map(|gt| GenotypeSeries::of(gt, people)).transpose().map_err(|err| err.to_string())?;
+        let mut doses = Doses::new(rule, people, digits);
+        for person in 0..people {
+            let quick = usual.and_then(|(alleles, dosages)| {
+                let [a, b] = alleles[person];
+                // Past 5 is an allele after the one ALT, or one that is not there.
+                if a.max(b) > 5 { None } else { short_dose(f32::from_le_bytes(dosages[person])) }
+            });
+            if let Some(dose) = quick {
+                doses.digits[person] = dose;
+                continue;
             }
-        };
-        rest = rest.get(end + 1..).unwrap_or_default();
+            for (values, series) in [(&mut doses.ds, ds), (&mut doses.gp, gp)] {
+                values.clear();
+                let Some(series) = series else {
+                    continue;
+                };
+                for value in series.numbers(person).map_err(|err| err.to_string())? {
+                    values.push(value.map(|value| Dose::from_f32(value as f32)).transpose()?);
+                }
+            }
+            doses.count(person, |alt, most| gt.as_ref().map(|gt| series_call(gt, person, alt, most)).transpose())?;
+        }
+        Ok(doses.beyond)
     }
-    Ok(())
+
+    fn without_data(&self, people: usize, asked: usize) -> Result<Vec<u32>, String> {
+        let [gt, doses @ .., _, _, _, _] = &self.found;
+        let fields = &self.found[KEYS.len() - DATA_FIELDS.len()..][..asked];
+        let (Some(gt), true) = (*gt, fields.iter().any(Option::is_some)) else {
+            return Ok(Vec::new());
+        };
+        let gt = GenotypeSeries::of(gt, people).map_err(|err| err.to_string())?;
+        let mut found = Vec::new();
+        for person in 0..people {
+            let is = |series: &Series<'_>, told: fn(Option<f64>) -> bool| series.numbers(person).is_ok_and(|mut numbers| numbers.any(told));
+            let zero = fields.iter().flatten().any(|series| is(series, |number| number == Some(0.0)));
+            if !zero || doses.iter().flatten().any(|series| is(series, |number| number.is_some())) {
+                continue;
+            }
+            let mut alleles = gt.alleles(person).into_iter().flatten().peekable();
+            if alleles.peek().is_some() && alleles.all(|allele| matches!(allele, Ok(Some(0)))) {
+                found.push(person as u32);
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The dosages of a record's rows, one person after the other.
+struct Doses<'d> {
+    rule: Rule,
+    people: usize,
+    /// The rows, of `people` each: billionths of a copy, or `i32::MIN` for a missing dosage.
+    digits: &'d mut [i32],
+    /// How many are missing for having more copies than their person.
+    beyond: u64,
+    /// The values of one person's DS and GP.
+    ds: Vec<Option<Dose>>,
+    gp: Vec<Option<Dose>>,
+}
+
+impl<'d> Doses<'d> {
+    fn new(rule: Rule, people: usize, digits: &'d mut [i32]) -> Self {
+        Self { rule, people, digits, beyond: 0, ds: Vec::new(), gp: Vec::new() }
+    }
+
+    /// Reads the VCF `column` of `person`, whose GT, DS and GP are its fields of these numbers.
+    fn read(&mut self, person: usize, column: &[u8], [gt, ds, gp]: [Option<usize>; 3]) -> Result<(), String> {
+        for (values, field) in [(&mut self.ds, ds), (&mut self.gp, gp)] {
+            values.clear();
+            let Some(field) = field else {
+                continue;
+            };
+            let field = column.split(|&byte| byte == b':').nth(field).unwrap_or(b".");
+            for value in text(field)?.split(',') {
+                values.push(Dose::parse(value)?);
+            }
+        }
+        self.count(person, |alt, most| gt.map(|gt| column_call(column, gt, alt, most)).transpose())
+    }
+
+    /// Counts the copies of `person` by the values read, or else by their GT: `genotype` gives it for
+    /// an ALT by its number, given that of the record's last allele.
+    fn count(
+        &mut self,
+        person: usize,
+        genotype: impl Fn(usize, usize) -> Result<Option<Genotype>, String>,
+    ) -> Result<(), String> {
+        let Self { rule, people, digits, beyond, ds, gp } = self;
+        for (row, alt) in digits.chunks_exact_mut(*people).zip(1..) {
+            let genotype = genotype(alt, rule.alts.max(1))?;
+            let [of_ds, of_gp] = genotype.map_or([None; 2], |call| rule.ploidies(call.alleles, call.missing));
+            let given = match rule.by_ds(alt, ds, of_ds)? {
+                Given::Nothing => rule.by_gp(alt, gp, of_gp)?,
+                given => given,
+            };
+            row[person] = match (given, genotype.map_or(MISSING, Genotype::code)) {
+                (Given::Copies(billionths), _) => billionths,
+                (Given::Beyond, _) | (Given::Nothing, BEYOND) => {
+                    *beyond += 1;
+                    i32::MIN
+                }
+                (Given::Nothing, code) => DOSES[usize::from(code)],
+            };
+        }
+        Ok(())
+    }
+}
+
+/// The dosage of a person whose column starts with two alleles, each the REF, the one ALT or missing,
+/// and a DS of up to two copies in plain digits, which counts as it is written. Gives how much of the
+/// column was read as well.
+fn short_ds(column: &[u8]) -> Option<(i32, usize)> {
+    let [b'0' | b'1' | b'.', b'/' | b'|', b'0' | b'1' | b'.', b':', ds @ ..] = column else {
+        return None;
+    };
+    let len = ds.iter().position(|byte| matches!(byte, b'\t' | b':')).unwrap_or(ds.len());
+    Some((plain_decimal(&ds[..len])?.billionths()?, 4 + len))
 }
 
 /// The billionths of a copy of the shortest decimal that reads back as `value`, when that is one of
@@ -879,12 +973,10 @@ fn short_dose(value: f32) -> Option<i32> {
     ((0.0..=2e4).contains(&places) && (places / 1e4) as f32 == value).then(|| places as i32 * 100_000)
 }
 
-/// Leaves `person` without a call in a row of codes. Gives whether they had one.
-fn lose_call(row: &mut [u8], person: usize) -> bool {
+/// Leaves `person` without a call in a row of codes.
+fn lose_call(row: &mut [u8], person: usize) {
     let (codes, place) = (&mut row[person / 4], 2 * (person % 4));
-    let had = *codes >> place & 3 != MISSING;
     *codes = *codes & !(3 << place) | MISSING << place;
-    had
 }
 
 /// Fills in the codes of a VCF record's rows from its FORMAT and the `columns` of its samples. A
@@ -1045,55 +1137,66 @@ fn set_code(row: &mut [u8], person: usize, code: u8) {
     row[person / 4] |= code << (2 * (person % 4));
 }
 
-/// [`set_code`] for a call as [`code_of`] gives it, counting those of too many alleles.
-fn set_call(row: &mut [u8], person: usize, call: u8, beyond: &mut u64) {
-    *beyond += u64::from(call == BEYOND);
-    set_code(row, person, call & 3);
+/// [`set_code`] for `call`, counting it when it has too many alleles.
+fn set_call(row: &mut [u8], person: usize, call: Genotype, beyond: &mut u64) {
+    let code = call.code();
+    *beyond += u64::from(code == BEYOND);
+    set_code(row, person, code & 3);
 }
 
-/// The code for ALT number `alt` of the person whose `column` has their GT as field number `gt`.
-fn column_call(column: &[u8], gt: usize, alt: usize, most: usize) -> Result<u8, String> {
+/// The GT of the person whose `column` has it as field number `gt`, as far as ALT number `alt` goes.
+fn column_call(column: &[u8], gt: usize, alt: usize, most: usize) -> Result<Genotype, String> {
     let field = column.split(|&byte| byte == b':').nth(gt).unwrap_or(b".");
     call(field, alt, most).map_err(|problem| format!("'{}' {problem}", String::from_utf8_lossy(field)))
+}
+
+/// The alleles of a call, how many of them are the row's ALT, and whether one is missing.
+#[derive(Clone, Copy, Default)]
+struct Genotype {
+    alleles: usize,
+    copies: usize,
+    missing: bool,
+}
+
+impl Genotype {
+    /// Its code. A haploid call counts two copies, and one of more than two alleles is [`BEYOND`] a row.
+    fn code(self) -> u8 {
+        match self.alleles {
+            _ if self.missing => MISSING,
+            0 => MISSING,
+            1 => COPIES[2 * self.copies],
+            2 => COPIES[self.copies],
+            _ => BEYOND,
+        }
+    }
 }
 
 /// Why a GT that names an allele past the record's last is refused, as PLINK 2 refuses it.
 const UNLISTED: &str = "names an allele that the record does not list";
 
-/// The code of the GT `field` for ALT number `alt` in a record whose last allele is number `most`,
-/// or what is wrong with it.
-fn call(field: &[u8], alt: usize, most: usize) -> Result<u8, &'static str> {
+/// The GT `field` as far as ALT number `alt` goes, in a record whose last allele is number `most`, or
+/// what is wrong with it.
+fn call(field: &[u8], alt: usize, most: usize) -> Result<Genotype, &'static str> {
+    let mut call = Genotype::default();
     // A phase may stand ahead of the first allele as well.
     let alleles = field.strip_prefix(b"/").or(field.strip_prefix(b"|")).unwrap_or(field);
     if alleles.is_empty() {
-        return Ok(MISSING);
+        return Ok(call);
     }
-    let (mut count, mut copies, mut missing) = (0, 0, false);
     for allele in alleles.split(|byte| matches!(byte, b'/' | b'|')) {
-        count += 1;
+        call.alleles += 1;
         if allele == b"." {
-            missing = true;
-        } else {
-            let number = std::str::from_utf8(allele).ok().and_then(|digits| digits.parse::<usize>().ok());
-            let number = number.ok_or("is not a genotype")?;
-            if number > most {
-                return Err(UNLISTED);
-            }
-            copies += usize::from(number == alt);
+            call.missing = true;
+            continue;
         }
+        let number = std::str::from_utf8(allele).ok().and_then(|digits| digits.parse::<usize>().ok());
+        let number = number.ok_or("is not a genotype")?;
+        if number > most {
+            return Err(UNLISTED);
+        }
+        call.copies += usize::from(number == alt);
     }
-    Ok(code_of(count, copies, missing))
-}
-
-/// The code of a call of `count` alleles, `copies` of which are the row's ALT. A haploid call
-/// counts two copies, and one of more than two alleles is [`BEYOND`] a row.
-fn code_of(count: usize, copies: usize, missing: bool) -> u8 {
-    match count {
-        _ if missing => MISSING,
-        1 => COPIES[2 * copies],
-        2 => COPIES[copies],
-        _ => BEYOND,
-    }
+    Ok(call)
 }
 
 /// Fills in the codes of a record that gives no calls.
@@ -1105,9 +1208,9 @@ fn no_calls(shape: Shape, codes: &mut [u8]) {
 
 /// Fills in the codes of a BCF record's rows from its GT, DS and GP series, as [`vcf_calls`] fills
 /// in those of a VCF record.
-fn bcf_calls(found: &[Option<Series<'_>>; 3], shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
+fn bcf_calls(found: &[Option<Series<'_>>; KEYS.len()], shape: Shape, codes: &mut [u8]) -> Result<u64, String> {
     let people = shape.people;
-    let &[gt, ds, gp] = found;
+    let &[gt, ds, gp, ..] = found;
     if let Some(gt) = gt {
         let calls = GenotypeSeries::of(gt, people).map_err(|err| err.to_string())?;
         let mut beyond = 0;
@@ -1117,24 +1220,12 @@ fn bcf_calls(found: &[Option<Series<'_>>; 3], shape: Shape, codes: &mut [u8]) ->
         return Ok(beyond);
     }
     for (series, dosage) in [(ds, Dosage::Copies), (gp, Dosage::Probabilities)] {
-        let Some(Series { kind, len, values }) = series else {
+        let Some(series) = series else {
             continue;
         };
         shape.check_dosages()?;
-        if kind != 5 {
-            return Err(format!("its dosages have value type {kind}, not that of numbers"));
-        }
-        let mut read = Vec::with_capacity(len);
         for person in 0..people {
-            read.clear();
-            for value in values[4 * len * person..][..4 * len].as_chunks::<4>().0 {
-                match u32::from_le_bytes(*value) {
-                    0x7f80_0001 => read.push(None),
-                    // The person has fewer values than the widest.
-                    0x7f80_0002 => break,
-                    bits => read.push(Some(f64::from(f32::from_bits(bits)))),
-                }
-            }
+            let read: Vec<Option<f64>> = series.numbers(person).map_err(|err| err.to_string())?.collect();
             dosage.write(&read, shape, person, codes)?;
         }
         return Ok(0);
@@ -1165,19 +1256,19 @@ fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut
     Ok(())
 }
 
-fn series_call(series: &GenotypeSeries<'_>, person: usize, alt: usize, most: usize) -> Result<u8, String> {
-    let (mut count, mut copies, mut missing) = (0, 0, false);
+fn series_call(series: &GenotypeSeries<'_>, person: usize, alt: usize, most: usize) -> Result<Genotype, String> {
+    let mut call = Genotype::default();
     for allele in series.alleles(person).into_iter().flatten() {
-        count += 1;
+        call.alleles += 1;
         match allele.map_err(|err| err.to_string())? {
             Some(allele) if allele > most => {
                 return Err(format!("the GT of person {number} {UNLISTED}", number = person + 1));
             }
-            Some(allele) => copies += usize::from(allele == alt),
-            None => missing = true,
+            Some(allele) => call.copies += usize::from(allele == alt),
+            None => call.missing = true,
         }
     }
-    Ok(code_of(count, copies, missing || count == 0))
+    Ok(call)
 }
 
 /// The codes of four people whose two alleles each are the bytes of `word`, when every one of the
@@ -1423,13 +1514,11 @@ impl VariantCalls {
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let people = if reads == Reads::Calls { self.samples.len() } else { 0 };
-        let everyone: Vec<usize> = (0..people).collect();
         let reference = self.reference.clone();
         let pass = Pass {
             wanted,
             reads,
             people,
-            everyone: &everyone,
             hard: self.hard,
             dosages: self.dosages,
             failed_missing: self.failed_missing,
@@ -1453,7 +1542,7 @@ impl VariantCalls {
         self.read(&pass, |part| giving.take(part))?;
         giving.inside_blocks(None)?;
         giving.beyond.warn("the dosages add up to more copies than the person has, the call has more than two alleles, or a DS on X, Y or MT has no GT beside it that tells whether it counts a man's copies to 1 or to 2 (add GT to the file)");
-        giving.without_data.warn("the file has no data for them: a DP, MIN_DP, GQ or RGQ of 0");
+        giving.without_data.warn("the file has no data for them: a DP of 0 or, where the record names no other allele, a MIN_DP, GQ or RGQ of 0");
         giving.held.give(people.div_ceil(4), giving.visit)?;
         self.in_blocks = giving.in_blocks.into_iter().collect();
         self.failed_filters = giving.failed_filters;
@@ -1576,7 +1665,7 @@ impl Giving<'_> {
         }
         self.beyond.merge(part.beyond);
         self.without_data.merge(part.without_data);
-        self.failed_filters.merge(part.failed_filters);
+        self.failed_filters.merge(&part.failed_filters);
         Ok(())
     }
 
@@ -1608,7 +1697,7 @@ impl Giving<'_> {
                 };
                 let site = || format!("{chrom}:{position}");
                 self.beyond.add(block.missing.beyond, site);
-                self.without_data.add(block.missing.without_data, site);
+                self.without_data.add_of(&block.missing.without_data, site);
                 self.failed_filters.add(&block.missing.filters);
                 self.push(position, (base, "."), true, &block.calls, 0)?;
             }
@@ -1657,7 +1746,6 @@ impl CallSource for VariantCalls {
             wanted: None,
             reads: Reads::Loci,
             people: self.samples.len(),
-            everyone: &[],
             hard: self.hard,
             dosages: self.dosages,
             failed_missing: self.failed_missing,
@@ -1700,9 +1788,8 @@ impl CallSource for VariantCalls {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::written::write_vcf_and_bcf;
     use crate::reader::bgzf::compress;
-    use crate::score::native_vcf::dosage::Dose;
-    use crate::score::native_vcf::tests::write_vcf_and_bcf;
     use std::io::Write as _;
 
     /// A row as a test reads it: its chromosome, position, alleles and record, and each person's
@@ -2000,7 +2087,8 @@ mod tests {
                 ("G", of([Some(151), none, Some(25), Some(0), Some(0)])),
                 ("T", of([Some(50), none, Some(50), Some(0), Some(200)])),
             ]),
-            ("1\t320\t.\tA\t.\t.\t.\t.\tGT:DS:DP\t0/0:0:7\t0/0:0:0\t0/0:.:7\t0/0:0.5:7\t./.:.:7", vec![(".", of([Some(0), none, Some(0), none, none]))]),
+            // The second person's DS stands though they have no reads.
+            ("1\t320\t.\tA\t.\t.\t.\t.\tGT:DS:DP\t0/0:0:7\t0/0:0:0\t0/0:.:0\t0/0:0.5:7\t./.:.:7", vec![(".", of([Some(0), Some(0), none, none, none]))]),
             ("X\t3000000\t.\tA\tG\t.\t.\t.\tGT:DS\t0:0.4\t1:1\t0/1:1.1\t.:0.5\t0/0:.", vec![("G", of([Some(80), Some(200), Some(110), Some(100), Some(0)]))]),
             // Nothing tells whether these count a man's copies to 1 or to 2.
             ("X\t3000100\t.\tA\tG\t.\t.\t.\tDS\t0\t1\t0.5\t2\t.", vec![("G", of([none; 5]))]),
@@ -2060,6 +2148,114 @@ mod tests {
         assert_eq!(source.unit(), Unit::Decimal(0));
         let err = counted(&mut source, None, 100).expect_err("an unlisted DS").to_string();
         assert!(err.contains("1:300") && err.contains("##FORMAT"), "{err}");
+    }
+
+    /// Joint calling may write 0/0 for someone without a read. Such a call is missing in every record,
+    /// for every ALT, unless the person has a dosage. Where the record names an ALT the DP alone tells,
+    /// and a missing DP tells nothing.
+    #[test]
+    fn a_reference_call_without_reads_is_missing() {
+        let fields = "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
+                      ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n#CHROM";
+        let header = header(&["1", "X"], 5).replace("#CHROM", fields);
+        let (none, one, two) = (None, Some(1_000_000_000), Some(2_000_000_000));
+        let zero = Some(0);
+        // Each record with what each of its ALTs counts, from the dosages and from the calls alone.
+        let records = [
+            ("1\t100\t.\tA\tG\t.\t.\t.\tGT:DP\t0/0:0\t0|0:0\t0/0:7\t0/1:0\t./.:0", vec![[none, none, zero, one, none]], None),
+            (
+                "1\t200\t.\tA\tG,T\t.\t.\t.\tGT:GQ:DP\t0/0:0:0\t0/2:0:0\t0/0:0:.\t0/0:0:3\t0/0:9:0",
+                vec![[none, zero, zero, zero, none], [none, one, zero, zero, none]],
+                None,
+            ),
+            (
+                "1\t300\t.\tA\tG\t.\t.\t.\tGT:DS:GP:DP\t0/0:0.5:.:0\t0/0:.:0.5,0.5,0:0\t0/0:.:.:0\t0/0:.:.:5\t1/1:.:.:0",
+                vec![[Some(500_000_000), Some(500_000_000), none, zero, two]],
+                Some(vec![[zero, zero, none, zero, two]]),
+            ),
+            ("X\t3000000\t.\tA\tG\t.\t.\t.\tDP:GT\t0:0\t4:0\t0:1\t0:0/0\t3:0/1", vec![[none, zero, two, none, one]], None),
+        ];
+        let text: String = records.iter().map(|(line, ..)| format!("{line}\n")).collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (vcf, bcf) = write_vcf_and_bcf(dir.path(), "without_reads", &(header + &text));
+        for path in [vcf, bcf] {
+            for hard in [false, true] {
+                let source = VariantCalls::open(&path).expect("open");
+                let mut source = if hard { source.hard_calls() } else { source };
+                let given: Vec<_> = counted(&mut source, None, 1 << 20).expect("read").into_iter().map(|row| row.3).collect();
+                let expected = records.iter().flat_map(|(_, dosages, calls)| calls.as_ref().filter(|_| hard).unwrap_or(dosages));
+                assert_eq!(given, expected.map(|row| row.to_vec()).collect::<Vec<_>>(), "{}, calls alone: {hard}", path.display());
+            }
+        }
+        // Whose calls they are is told once each, whichever part of the file has them.
+        let (mut left_out, mut later) = (LeftOut::default(), LeftOut::default());
+        left_out.add_of(&[3], || "1:100".to_string());
+        later.add_of(&[3, 64, 200], || "1:200".to_string());
+        later.add_of(&[], || unreachable!("a site where nobody is left out"));
+        left_out.merge(later);
+        assert_eq!((left_out.calls, left_out.sites, left_out.of_people()), (4, 2, 3));
+    }
+
+    /// A VCF and a BCF of the same records give the same dosages, or both refuse them, whatever GT, DS
+    /// and GP they have, on X as on an autosome.
+    #[test]
+    fn a_bcf_gives_the_dosages_of_the_same_vcf() {
+        let mut state = 0x5eed_0bcf_u64;
+        let mut draw = |below: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(0x1405_7b7e_f767_814f);
+            (state >> 33) as usize % below
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (mut read, mut refused, mut dosed) = (0, 0, 0);
+        for _ in 0..1_500 {
+            let (chrom, pos) = [("1", 100), ("X", 1_000_100), ("X", 5_000_100), ("MT", 100)][draw(4)];
+            let alts = 1 + draw(3);
+            let format = ["GT:DS", "GT:GP", "GT:DS:GP", "DS", "GP", "DS:GP", "DS:GT", "GP:GT:DS"][draw(8)];
+            // Now and then a value that no such field has.
+            let odd = draw(8) == 0;
+            let columns: Vec<String> = (0..5)
+                .map(|_| {
+                    let ploidy = [2, 2, 2, 2, 1][draw(5)];
+                    let values = format.split(':').map(|key| match (key, draw(8)) {
+                        (_, 0) => ".".to_string(),
+                        ("GT", 1) => ["./.", "0/.", "0/1/1", "0|0"][draw(4)].to_string(),
+                        ("GT", _) => (0..ploidy).map(|_| draw(alts + 1).to_string()).collect::<Vec<_>>().join("/"),
+                        ("DS", _) => {
+                            let mut part = || match draw(if odd { 12 } else { 11 }) {
+                                0 => ".".to_string(),
+                                11 => ["-0.5", "1.7", "2.5"][draw(3)].to_string(),
+                                _ => format!("{:.3}", draw(1_000) as f64 / 1e3 * f64::from(ploidy) / alts as f64),
+                            };
+                            (0..alts).map(|_| part()).collect::<Vec<_>>().join(",")
+                        }
+                        _ => {
+                            let genotypes = if ploidy == 1 { alts + 1 } else { (alts + 1) * (alts + 2) / 2 };
+                            let sure = draw(genotypes);
+                            let part = |place: usize| if place == sure { "0.75" } else if place == (sure + 1) % genotypes { "0.25" } else { "0" };
+                            let mut parts: Vec<&str> = (0..genotypes).map(part).collect();
+                            if odd && draw(4) == 0 {
+                                parts[0] = ["30", "-1", "."][draw(3)];
+                            }
+                            parts.join(",")
+                        }
+                    });
+                    values.collect::<Vec<_>>().join(":")
+                })
+                .collect();
+            let line = format!("{chrom}\t{pos}\t.\tA\t{}\t.\t.\t.\t{format}\t{}\n", ["G", "G,T", "G,T,C"][alts - 1], columns.join("\t"));
+            let (vcf, bcf) = write_vcf_and_bcf(dir.path(), "one", &(header(&["1", "X", "MT"], 5) + &line));
+            let [of_vcf, of_bcf] = [vcf, bcf].map(|path| counted(&mut VariantCalls::open(&path).expect("open"), None, 1 << 20));
+            match (of_vcf, of_bcf) {
+                (Ok(of_vcf), Ok(of_bcf)) => {
+                    assert_eq!(of_vcf, of_bcf, "{line}");
+                    read += 1;
+                    dosed += usize::from(of_vcf.iter().flat_map(|row| &row.3).flatten().any(|dose| dose % 1_000_000_000 != 0));
+                }
+                (Err(_), Err(_)) => refused += 1,
+                (of_vcf, of_bcf) => panic!("{line}: {of_vcf:?}, but {of_bcf:?}"),
+            }
+        }
+        assert!(read > 300 && refused > 30 && dosed > 300, "{read} read, {refused} refused, {dosed} with dosages");
     }
 
     /// A gVCF of three people on `chrom`, and the bases of its genome. P1 has reads everywhere, P2 none
@@ -2290,7 +2486,7 @@ mod tests {
         let written = (0..=20_100).map(|places| (f64::from(places) / 1e4) as f32);
         let any = (0..200_000u32).map(|step| f32::from_bits(step.wrapping_mul(0x9e37_79b9)));
         for value in written.chain(any).chain([-0.0, 1e-5, f32::NAN, f32::INFINITY]) {
-            let slowly = value.is_finite().then(|| Dose::from_f32(f64::from(value)).expect("a dose").billionths()).flatten();
+            let slowly = Dose::from_f32(value).ok().and_then(Dose::billionths);
             if let Some(dose) = short_dose(value) {
                 assert_eq!(Some(dose), slowly, "{value:e}");
                 quick += 1;

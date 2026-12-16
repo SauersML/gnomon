@@ -8,11 +8,11 @@
 //! at most two copies in all. Anybody else has a missing call in it. A row that holds one allele
 //! alone fills in where no other row of the variant has a call.
 
+use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
-use crate::score::native_vcf::dosage::{Dose, reference_dosage};
-use crate::score::prepare::{EffectOnlyMatches, blocks::BlockPartition};
+use crate::score::blocks::BlockPartition;
 use crate::score::site::{RowMatch, Site, SiteAllele, UNSEEN, names_no_single_other_allele, unseen_alleles};
-use crate::score::unmatched::{Rows, Unmatched, UnmatchedRows, alleles_seen};
+use crate::score::unmatched::{EffectOnlyMatches, Rows, Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::Weight;
 use rayon::prelude::*;
 use std::ops::Range;
@@ -48,20 +48,38 @@ pub(crate) struct Join<'w> {
     /// The (effect, other) alleles that the weights name.
     pairs: &'w [(Box<str>, Box<str>)],
     people: usize,
+    scores: usize,
     /// The blocks (`--blocks`) whose parts of each score have columns after the score's own.
     blocks: Option<&'w BlockPartition>,
-    pub(crate) found: Found,
+    /// Whether to keep the weights that add no variant to their score.
+    unmatched: bool,
 }
 
-/// What a stretch of the genotypes says of the weights there.
+/// How much of the scores the genotypes hold. Each thread counts for itself.
+#[derive(Debug)]
+pub(crate) struct Counts {
+    /// The variants that each column is matched to.
+    pub(crate) variants: Vec<u32>,
+    /// For each score, its rows that name an allele of them.
+    pub(crate) rows: Vec<Rows>,
+}
+
+impl Counts {
+    pub(crate) fn new(scores: usize, columns: usize) -> Self {
+        Self { variants: vec![0; columns], rows: vec![Rows::default(); scores] }
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        self.variants.iter_mut().zip(&other.variants).for_each(|(all, variants)| *all += variants);
+        self.rows.iter_mut().zip(&other.rows).for_each(|(all, rows)| all.merge(rows));
+    }
+}
+
+/// What a stretch of the genotypes says of the weights there, beside their [`Counts`].
 #[derive(Debug)]
 pub(crate) struct Found {
     /// The weights from the first position to the last of each stretch.
     weights: Vec<Range<usize>>,
-    /// The variants that each column is matched to.
-    pub(crate) matched: Vec<u32>,
-    /// For each score, its rows that name an allele of them.
-    pub(crate) rows: Vec<Rows>,
     pub(crate) effect_only: EffectOnlyMatches,
     pub(crate) conflicts: Conflicts,
     /// The weights that add no variant to their score, if they are asked for.
@@ -69,15 +87,34 @@ pub(crate) struct Found {
 }
 
 impl Found {
-    fn new(scores: usize, columns: usize, unmatched: bool) -> Self {
+    pub(crate) fn new(unmatched: bool) -> Self {
         Self {
             weights: Vec::new(),
-            matched: vec![0; columns],
-            rows: vec![Rows::default(); scores],
             effect_only: EffectOnlyMatches::default(),
             conflicts: Conflicts::default(),
             unmatched: unmatched.then(UnmatchedRows::new),
         }
+    }
+
+    /// Adds what another stretch of the genotypes, or the weights of other chromosomes, have. The
+    /// warnings give their examples in the order these come.
+    pub(crate) fn merge(&mut self, found: Self) {
+        self.weights.extend(found.weights);
+        self.effect_only.merge(found.effect_only);
+        self.conflicts.merge(found.conflicts);
+        if let (Some(all), Some(unmatched)) = (&mut self.unmatched, found.unmatched) {
+            all.merge(unmatched);
+        }
+    }
+
+    /// Tells of the `weights` at the `covered` positions, which lie inside a gVCF's blocks without a base
+    /// there, that they do, and how many there are.
+    pub(crate) fn lie_in_blocks(&mut self, weights: &[Weight], covered: &Positions) -> u64 {
+        let lies = |(chromosome, position)| covered.on(&Chrom::Number(chromosome)).binary_search(&position).is_ok();
+        if let Some(unmatched) = &mut self.unmatched {
+            unmatched.lie_in_blocks(lies);
+        }
+        weights.iter().filter(|weight| lies(weight.key())).count() as u64
     }
 }
 
@@ -91,8 +128,21 @@ impl<'w> Join<'w> {
         blocks: Option<&'w BlockPartition>,
         unmatched: bool,
     ) -> Self {
-        let columns = scores * blocks.map_or(1, BlockPartition::columns_per_score);
-        Self { weights, pairs, people, blocks, found: Found::new(scores, columns, unmatched) }
+        Self { weights, pairs, people, scores, blocks, unmatched }
+    }
+
+    pub(crate) fn weights(&self) -> &'w [Weight] {
+        self.weights
+    }
+
+    /// The counts of a thread that has matched nothing yet.
+    pub(crate) fn counts(&self) -> Counts {
+        Counts::new(self.scores, self.scores * self.blocks.map_or(1, BlockPartition::columns_per_score))
+    }
+
+    /// What no genotypes say yet.
+    pub(crate) fn found(&self) -> Found {
+        Found::new(self.unmatched)
     }
 
     /// Where the weights lie, and so what to read of the genotypes.
@@ -103,16 +153,16 @@ impl<'w> Join<'w> {
 
     /// Matches the weights at the positions of `rows`, which hold every row of `batch` at each of
     /// them. The dosages of the batch count `unit`. Stretches of the genotypes may be matched at once,
-    /// in any order; [`Join::take`] puts together what they found.
+    /// in any order; [`Found::merge`] puts together what they found, and [`Join::finish`] ends it.
     pub(crate) fn rows(
         &self,
         batch: &SiteBatch<'_>,
         rows: Range<usize>,
         unit: Unit,
+        counts: &mut Counts,
     ) -> (Joined, Found) {
         let mut plan = Plan { rows: batch.len(), terms: Vec::new(), recipes: Vec::new() };
-        let mut found =
-            Found::new(self.found.rows.len(), self.found.matched.len(), self.found.unmatched.is_some());
+        let mut found = self.found();
         if let Some(chromosome) = batch.chrom.number()
             && let Some(&first) = batch.pos[rows.clone()].first()
         {
@@ -127,7 +177,7 @@ impl<'w> Join<'w> {
                 next += absent;
                 let here = self.weights[next..].iter().take_while(|weight| weight.key() == key).count();
                 if here > 0 {
-                    self.site(batch, rows, &self.weights[next..next + here], &mut plan, &mut found);
+                    self.site(batch, rows, &self.weights[next..next + here], &mut plan, counts, &mut found);
                 }
                 next += here;
             }
@@ -152,34 +202,17 @@ impl<'w> Join<'w> {
         (Joined { made, terms }, found)
     }
 
-    /// Adds what a stretch of the genotypes has, in any order: a VCF may keep chromosome 10 ahead of 2.
-    /// The warnings give their examples in the order the stretches come.
-    pub(crate) fn take(&mut self, found: Found) {
-        let all = &mut self.found;
-        all.weights.extend(found.weights);
-        all.matched.iter_mut().zip(found.matched).for_each(|(all, matched)| *all += matched);
-        for (all, rows) in all.rows.iter_mut().zip(found.rows) {
-            all.count += rows.count;
-            all.weight += rows.weight;
-        }
-        all.effect_only.merge(found.effect_only);
-        all.conflicts.merge(found.conflicts);
-        if let (Some(all), Some(unmatched)) = (&mut all.unmatched, found.unmatched) {
-            all.merge(unmatched);
-        }
-    }
-
-    /// What all stretches found, with the weights that lie in none of them.
-    pub(crate) fn finish(mut self) -> Found {
-        let mut held = std::mem::take(&mut self.found.weights);
+    /// Adds to what all stretches `found` the weights that lie in none of them. The stretches may be in
+    /// any order: a VCF may keep chromosome 10 ahead of 2.
+    pub(crate) fn finish(&self, found: &mut Found) {
+        let mut held = std::mem::take(&mut found.weights);
         held.sort_unstable_by_key(|weights| (weights.start, weights.end));
         held.push(self.weights.len()..self.weights.len());
         let mut next = 0;
         for weights in held {
-            pass(self.weights, next..weights.start, self.pairs, &mut self.found.unmatched);
+            pass(self.weights, next..weights.start, self.pairs, &mut found.unmatched);
             next = weights.end;
         }
-        self.found
     }
 
     /// Plans what the `weights` at one position count of its `rows`.
@@ -189,6 +222,7 @@ impl<'w> Join<'w> {
         rows: Range<usize>,
         weights: &[Weight],
         plan: &mut Plan,
+        counts: &mut Counts,
         found: &mut Found,
     ) {
         let pairs = self.pairs;
@@ -253,7 +287,7 @@ impl<'w> Join<'w> {
                 found.effect_only.record(decision, weight.key());
             }
             if let RowMatch::Scores(allele) = decision {
-                found.rows[weight.column as usize].add(weight.value());
+                counts.rows[weight.column as usize].add(weight.value());
                 named.push((allele, weight));
             } else if let Some(why) = Unmatched::of(decision) {
                 leave_out(&mut found.unmatched, weight, why);
@@ -285,7 +319,7 @@ impl<'w> Join<'w> {
             for group in of_variant.chunk_by(|a, b| a.1.column == b.1.column) {
                 let score = group[0].1.column;
                 for column in columns(score) {
-                    found.matched[column as usize] += 1;
+                    counts.variants[column as usize] += 1;
                 }
                 if found.unmatched.is_some() && group.len() > 1 {
                     let mut by_text: Vec<&Weight> = group.iter().map(|&(_, weight)| weight).collect();
@@ -470,9 +504,8 @@ impl Recipe {
             return (i32::MIN, false);
         }
         if total > i64::from(two) {
-            let written: Vec<Dose> =
-                self.variants.iter().filter_map(|rows| copies(rows).ok()?).map(|digits| written(digits, unit)).collect();
-            if reference_dosage(&written, Dose::copies(2)).is_none() {
+            let written = self.variants.iter().filter_map(|rows| copies(rows).ok()?).map(|digits| written(digits, unit));
+            if beyond_rounding(written, 2) {
                 return (i32::MIN, true);
             }
         }
@@ -644,10 +677,10 @@ mod tests {
     }
 
     /// Joins a batch's rows at once.
-    fn whole(join: &mut Join<'_>, batch: &SiteBatch<'_>, unit: Unit) -> Joined {
-        let (joined, found) = join.rows(batch, 0..batch.len(), unit);
-        join.take(found);
-        joined
+    fn whole(join: &Join<'_>, batch: &SiteBatch<'_>, unit: Unit) -> (Joined, Counts, Found) {
+        let mut counts = join.counts();
+        let (joined, found) = join.rows(batch, 0..batch.len(), unit, &mut counts);
+        (joined, counts, found)
     }
 
     /// The lines of the report of the weights that `found` leaves out.
@@ -752,10 +785,10 @@ mod tests {
             for (layout, declared) in [(joined, true), (split, true), (repeated, true), (turned, false)] {
                 for (one, unit) in [(None, Unit::Decimal(0)), (Some(1_000_000_000), NANO), (Some(1 << 14), Unit::Binary(14))] {
                     let batch = batch_of(&[(7, layout.clone())], declared, one);
-                    let mut join = Join::new(&weights, &pairs, 3, PEOPLE, None, false);
-                    let joined = whole(&mut join, &batch, unit);
+                    let join = Join::new(&weights, &pairs, 3, PEOPLE, None, false);
+                    let (joined, _, found) = whole(&join, &batch, unit);
                     assert_eq!(scored(&batch, &joined, unit, PEOPLE, 3), expected, "{rows:?} {layout:?} {unit:?}");
-                    assert_eq!(join.found.conflicts.doses, 0);
+                    assert_eq!(found.conflicts.doses, 0);
                     assert!(joined.terms.is_sorted_by_key(|term| (term.row, term.column)));
                 }
             }
@@ -778,9 +811,9 @@ mod tests {
         for (layout, declared) in layouts {
             for (one, unit) in [(None, Unit::Decimal(0)), (Some(1_000_000_000), NANO)] {
                 let batch = batch_of(&[(7, layout.clone())], declared, one);
-                let mut join = Join::new(&weights, &pairs, 4, 2, None, false);
-                let joined = whole(&mut join, &batch, unit);
-                assert_eq!(join.found.matched, [1, 1, 1, 0], "{layout:?}");
+                let join = Join::new(&weights, &pairs, 4, 2, None, false);
+                let (joined, counts, _) = whole(&join, &batch, unit);
+                assert_eq!(counts.variants, [1, 1, 1, 0], "{layout:?}");
                 assert_eq!(
                     scored(&batch, &joined, unit, 2, 4),
                     [[(20.0, 0), (2.0, 0), (2.0, 0), (0.0, 0)], [(0.0, 1), (0.0, 1), (0.0, 1), (0.0, 0)]],
@@ -803,14 +836,14 @@ mod tests {
             let site = vec![first, (1, "C", "T", of_t.clone()), (2, "C", "G", of_g.clone())];
             for (one, unit) in [(None, Unit::Decimal(0)), (Some(1_000_000_000), NANO)] {
                 let batch = batch_of(&[(7, site.clone())], declared, one);
-                let mut join = Join::new(&weights, &pairs, 2, 4, None, false);
-                let joined = whole(&mut join, &batch, unit);
+                let join = Join::new(&weights, &pairs, 2, 4, None, false);
+                let (joined, _, found) = whole(&join, &batch, unit);
                 assert_eq!(
                     scored(&batch, &joined, unit, 4, 2),
                     [[(1.0, 0), (1.0, 0)], [(0.0, 0), (1.0, 0)], [(1.0, 0), (1.0, 0)], [(0.0, 1), (0.0, 1)]],
                     "{unit:?}"
                 );
-                assert_eq!(join.found.conflicts.doses, 0);
+                assert_eq!(found.conflicts.doses, 0);
             }
         }
     }
@@ -829,9 +862,9 @@ mod tests {
         ];
         for (one, unit) in [(None, Unit::Decimal(0)), (Some(1_000_000_000), NANO)] {
             let batch = batch_of(&[(7, site.clone())], true, one);
-            let mut join = Join::new(&weights, &pairs, 2, 7, None, false);
-            let joined = whole(&mut join, &batch, unit);
-            assert_eq!(join.found.matched, [1, 1]);
+            let join = Join::new(&weights, &pairs, 2, 7, None, false);
+            let (joined, counts, found) = whole(&join, &batch, unit);
+            assert_eq!(counts.variants, [1, 1]);
             let (missing, called) = ((0.0, 1), |sum: f64| (sum, 0));
             assert_eq!(
                 scored(&batch, &joined, unit, 7, 2),
@@ -846,9 +879,8 @@ mod tests {
                 ]
             );
             // The disagreeing rows take a dose from both scores, and the third copy from the first.
-            assert_eq!((join.found.conflicts.doses, join.found.conflicts.variants), (3, 1));
-            assert_eq!(join.found.conflicts.examples, ["1:7 C>T (3)"]);
-            join.found.conflicts.report();
+            assert_eq!((found.conflicts.doses, found.conflicts.variants), (3, 1));
+            assert_eq!(found.conflicts.examples, ["1:7 C>T (3)"]);
         }
     }
 
@@ -863,10 +895,10 @@ mod tests {
             let row = |record, alt, doses: [i32; 3]| (record, "C", alt, doses.map(|dose| Some(stored(dose))).to_vec());
             // 1.51 and 0.50 are 2.00 rounded; 1.52 and 0.50 are not.
             let batch = batch_of(&[(7, vec![row(0, "T", [151, 152, 100]), row(1, "G", [50, 50, 100])])], true, Some(1));
-            let mut join = Join::new(&weights, &pairs, 1, 3, None, false);
-            let joined = whole(&mut join, &batch, unit);
+            let join = Join::new(&weights, &pairs, 1, 3, None, false);
+            let (joined, _, found) = whole(&join, &batch, unit);
             assert_eq!(scored(&batch, &joined, unit, 3, 1), [[(0.0, 0)], [(0.0, 1)], [(0.0, 0)]], "{unit:?}");
-            assert_eq!(join.found.conflicts.doses, 1);
+            assert_eq!(found.conflicts.doses, 1);
         }
     }
 
@@ -885,17 +917,21 @@ mod tests {
         let row = || vec![(0, "C", "T", vec![Some(1)])];
         let batch = batch_of(&[(6, row()), (7, row()), (8, row())], true, None);
         for parts in [vec![0..3], vec![0..1, 1..3], vec![0..2, 2..3], vec![0..1, 1..2, 2..2, 2..3]] {
-            let mut join = Join::new(&weights, &pairs, 1, 1, None, true);
-            let found: Vec<(Joined, Found)> =
-                parts.iter().rev().map(|rows| join.rows(&batch, rows.clone(), Unit::Decimal(0))).collect();
-            let mut terms = Vec::new();
-            for (joined, found) in found.into_iter().rev() {
+            let join = Join::new(&weights, &pairs, 1, 1, None, true);
+            let mut counts = join.counts();
+            let stretches: Vec<(Joined, Found)> = parts
+                .iter()
+                .rev()
+                .map(|rows| join.rows(&batch, rows.clone(), Unit::Decimal(0), &mut counts))
+                .collect();
+            let (mut terms, mut found) = (Vec::new(), join.found());
+            for (joined, here) in stretches.into_iter().rev() {
                 terms.extend(joined.terms.iter().map(|term| (term.row, term.first, term.counts)));
-                join.take(found);
+                found.merge(here);
             }
             assert_eq!(terms, [(1, true, true), (1, false, false), (2, false, true)], "{parts:?}");
-            let found = join.finish();
-            assert_eq!((&found.matched[..], found.rows[0]), (&[2][..], Rows { count: 3, weight: 3.0 }), "{parts:?}");
+            join.finish(&mut found);
+            assert_eq!((&counts.variants[..], counts.rows[0]), (&[2][..], Rows { count: 3, weight: 3.0 }), "{parts:?}");
             assert_eq!(
                 left_out(found, &["S"]),
                 [
@@ -917,10 +953,10 @@ mod tests {
             weights_of(&[(100, "T", "C", 0, 1.0), (200, "T", "C", 1, 10.0), (200, "T", "C", 0, 3.0), (400, "C", "T", 0, 5.0)]);
         let row = |copies| vec![(0, "C", "T", vec![copies])];
         let batch = batch_of(&[(100, row(Some(1))), (200, row(Some(2))), (400, row(None))], true, None);
-        let mut join = Join::new(&weights, &pairs, 2, 1, Some(&blocks), false);
-        let joined = whole(&mut join, &batch, Unit::Decimal(0));
+        let join = Join::new(&weights, &pairs, 2, 1, Some(&blocks), false);
+        let (joined, counts, _) = whole(&join, &batch, Unit::Decimal(0));
         // Of each score: all of it, what lies in no block, and the two blocks.
-        assert_eq!(join.found.matched, [3, 1, 1, 1, 1, 0, 0, 1]);
+        assert_eq!(counts.variants, [3, 1, 1, 1, 1, 0, 0, 1]);
         assert_eq!(
             scored(&batch, &joined, Unit::Decimal(0), 1, 8),
             [[(7.0, 1), (0.0, 1), (1.0, 0), (6.0, 0), (20.0, 0), (0.0, 0), (0.0, 0), (20.0, 0)]]
@@ -935,15 +971,18 @@ mod tests {
             weight.chromosome = chromosome;
         }
         for order in [["2", "10"], ["10", "2"]] {
-            let mut join = Join::new(&weights, &pairs, 1, 1, None, true);
+            let join = Join::new(&weights, &pairs, 1, 1, None, true);
+            let (mut counts, mut found) = (join.counts(), join.found());
             assert_eq!(join.positions().on(&Chrom::parse("10")), [7, 8]);
             for label in order {
                 let mut batch = batch_of(&[(7, vec![(0, "C", "T", vec![Some(1)])])], true, None);
                 batch.chrom = Chrom::parse(label);
-                assert_eq!(whole(&mut join, &batch, Unit::Decimal(0)).terms.len(), 1);
+                let (joined, here) = join.rows(&batch, 0..batch.len(), Unit::Decimal(0), &mut counts);
+                assert_eq!(joined.terms.len(), 1);
+                found.merge(here);
             }
-            let found = join.finish();
-            assert_eq!(found.matched, [2], "{order:?}");
+            join.finish(&mut found);
+            assert_eq!(counts.variants, [2], "{order:?}");
             assert_eq!(
                 left_out(found, &["S"]),
                 ["S\t10:8\tT\tC\tno_variant_at_position\t.", "S\t11:7\tT\tC\tno_variant_at_position\t."],
@@ -962,10 +1001,11 @@ mod tests {
         let twice = (vec![row(0, "T", 0), row(0, "T", 1), row(0, "G", 1)], true);
         for ((layout, declared), several) in [(insertions, ["CA\tC", "C\tG"]), (twice, ["T\tC", "C\tG"])] {
             let batch = batch_of(&[(7, layout)], declared, None);
-            let mut join = Join::new(&weights, &pairs, 2, 1, None, true);
-            let joined = whole(&mut join, &batch, Unit::Decimal(0));
+            let join = Join::new(&weights, &pairs, 2, 1, None, true);
+            let (joined, _, mut found) = whole(&join, &batch, Unit::Decimal(0));
             assert_eq!(scored(&batch, &joined, Unit::Decimal(0), 1, 2), [[(1.0, 0), (0.0, 0)]], "{several:?}");
-            let mut lines = left_out(join.finish(), &["R", "S"]);
+            join.finish(&mut found);
+            let mut lines = left_out(found, &["R", "S"]);
             lines.retain(|line| line.contains("\tseveral_alleles\t"));
             assert_eq!(lines.len(), 2, "{lines:?}");
             assert!(lines.iter().zip(several).all(|(line, alleles)| line.contains(alleles)), "{lines:?}");

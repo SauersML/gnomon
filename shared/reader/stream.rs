@@ -26,16 +26,6 @@ impl Bytes {
         &self.buf[..self.len]
     }
 
-    /// The bytes this buffer has touched, which it keeps.
-    pub(crate) fn touched(&self) -> usize {
-        self.buf.len()
-    }
-
-    /// The bytes it may hold until it moves to a larger allocation.
-    pub(crate) fn capacity(&self) -> usize {
-        self.buf.capacity()
-    }
-
     /// `extra` writable bytes after the filled ones.
     fn spare(&mut self, extra: usize) -> &mut [u8] {
         let needed = self.len + extra;
@@ -83,9 +73,6 @@ impl Bytes {
 /// `MultiGzDecoder`, which reports what is wrong with it. Plain text is read as it is.
 pub(crate) struct InflatedStream {
     input: Input,
-    /// What the gzip decoder a stream fell back to holds: the compressed bytes it was handed and
-    /// its own buffers, within a source read.
-    fallback: usize,
     /// How many bytes it has given.
     given: u64,
     /// Where the data of each block starts among those bytes, and the block in the file, as far
@@ -174,7 +161,6 @@ impl InflatedStream {
         };
         Ok(Self {
             input,
-            fallback: 0,
             given: 0,
             starts,
         })
@@ -213,7 +199,6 @@ impl InflatedStream {
         };
         Self {
             input,
-            fallback: 0,
             given: 0,
             starts: Vec::new(),
         }
@@ -243,14 +228,6 @@ impl InflatedStream {
         matches!(self.input, Input::Blocks(_))
     }
 
-    /// The compressed bytes held, and those the buffer that holds them may.
-    pub(crate) fn compressed(&self) -> (usize, usize) {
-        match &self.input {
-            Input::Blocks(blocks) => (blocks.compressed.touched(), blocks.compressed.capacity()),
-            Input::Plain { .. } | Input::Gzip(_) | Input::Done => (self.fallback, 0),
-        }
-    }
-
     /// Gives back what `text` and this stream's buffers hold besides the bytes still to be used
     /// and room for `room` bytes of text.
     pub(crate) fn release(&mut self, text: &mut Bytes, room: usize) {
@@ -260,15 +237,6 @@ impl InflatedStream {
             blocks.frames = Vec::new();
         }
         text.release(room);
-    }
-
-    /// The most bytes held besides [`Self::compressed`]: those fetched ahead of the reader.
-    pub(crate) fn fetched_ahead(&self) -> usize {
-        match &self.input {
-            Input::Blocks(blocks) => blocks.source.held_bytes(),
-            Input::Plain { source, .. } => source.held_bytes(),
-            Input::Gzip(_) | Input::Done => 0,
-        }
     }
 
     /// Appends at most `blocks` BGZF blocks of inflated bytes to `out`, or as many blocks' worth
@@ -325,7 +293,6 @@ impl InflatedStream {
         };
         // The compressed bytes move to the decoder in the buffer that holds them.
         let Bytes { mut buf, len } = blocks.compressed;
-        self.fallback = buf.len().saturating_add(SOURCE_READ_LEN);
         buf.truncate(len);
         buf.drain(..start);
         self.input = Input::Gzip(Box::new(MultiGzDecoder::new(Cursor::new(buf).chain(blocks.source))));

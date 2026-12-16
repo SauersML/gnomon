@@ -552,8 +552,8 @@ fn a_gvcf_scores_as_the_same_persons_vcf() {
     assert_success(&output);
     assert_eq!(fs::read_to_string(scores).unwrap(), expected(7, &[("20001002.0", 3)]));
     let said = messages(&output);
-    assert!(said.contains("7 of 14 score rows are not scored: they lie inside reference blocks"), "{said}");
-    let without_data = "2 reference call(s) at 2 scored site(s) are missing because the file has no data for them";
+    assert!(said.contains("7 of 14 weights are not scored: they lie inside reference blocks"), "{said}");
+    let without_data = "2 call(s) of 1 person(s) at 2 site(s) are missing because the file has no data for them";
     assert!(said.contains(without_data) && said.contains("Examples: 1:1071, 1:1081"), "{said}");
 
     let genome = dir.path().join("genome.fa");

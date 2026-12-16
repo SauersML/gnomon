@@ -196,8 +196,8 @@ def _extract_variants_processed(log_text: str, tool_name: str) -> int:
     """Parses tool logs to find the number of variants used in scoring."""
     tool_name_key = tool_name.split('_')[0]
     if 'gnomon' in tool_name_key:
-        # Gnomon log example: > Preparation complete in ... Found 64 individuals to score and 15880 overlapping variants
-        match = re.search(r'Found \d+ individuals to score and (\d+) overlapping variants', log_text)
+        # Gnomon log example: > Score 'X': the genotypes hold 15880 of its 16000 rows; ...
+        match = re.search(r'the genotypes hold (\d+) of its', log_text)
     elif 'plink2' in tool_name_key:
         # PLINK2 log example: --score: 15880 variants processed.
         match = re.search(r'--score: (\d+) variants processed', log_text)

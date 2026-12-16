@@ -228,6 +228,39 @@ impl<'a> Series<'a> {
         }
         Ok(found)
     }
+
+    /// The numbers of sample `i`, each `None` where it is missing, as far as the sample has some.
+    pub(crate) fn numbers(self, i: usize) -> Result<impl Iterator<Item = Option<f64>> + use<'a>, MalformedSamples> {
+        let Self { kind, len, values } = self;
+        let unit = match kind {
+            0 | 1 => 1,
+            2 => 2,
+            3 | 5 => 4,
+            other => return Err(MalformedSamples(format!("a number has value type {other}"))),
+        };
+        let values = &values[i * len * unit..][..len * unit];
+        Ok(values.chunks_exact(unit).map_while(move |bytes| {
+            let (value, missing) = match *bytes {
+                [a] => (i64::from(a as i8), i64::from(i8::MIN)),
+                [a, b] => (i64::from(i16::from_le_bytes([a, b])), i64::from(i16::MIN)),
+                [a, b, c, d] if kind == 3 => (i64::from(i32::from_le_bytes([a, b, c, d])), i64::from(i32::MIN)),
+                [a, b, c, d] => {
+                    return match u32::from_le_bytes([a, b, c, d]) {
+                        0x7f80_0001 => Some(None),
+                        0x7f80_0002 => None,
+                        bits => Some(Some(f32::from_bits(bits).into())),
+                    };
+                }
+                _ => unreachable!("a number takes one, two or four bytes"),
+            };
+            // The number after that of a missing one ends the values of a sample.
+            match value - missing {
+                0 => Some(None),
+                1 => None,
+                _ => Some(Some(value as f64)),
+            }
+        }))
+    }
 }
 
 /// Typed values read off the front of a part of a record.
@@ -375,6 +408,25 @@ mod tests {
         (0..n)
             .map(|i| series.alleles(i).unwrap().map(Result::unwrap).collect())
             .collect()
+    }
+
+    /// Integers of any width and floats give their numbers, up to where a sample has no more, and
+    /// text gives none.
+    #[test]
+    fn a_series_gives_the_numbers_of_each_sample() {
+        let expected = [vec![Some(3.0), None], vec![Some(-2.0)], vec![Some(0.0), Some(7.0)]];
+        let numbers = |series: Series<'_>| -> Vec<Vec<Option<f64>>> {
+            (0..3).map(|sample| series.numbers(sample).expect("numbers").collect()).collect()
+        };
+        for width in [8, 16, 32] {
+            let block = raw_block(width, &[&[3, i64::MIN], &[-2], &[0, 7]], 2);
+            let [found] = Series::find(&block, 2, 3, [Some(1)]).unwrap();
+            assert_eq!(numbers(found.unwrap()), expected, "{width}");
+        }
+        let bits = [3f32.to_bits(), 0x7f80_0001, (-2f32).to_bits(), 0x7f80_0002, 0, 7f32.to_bits()];
+        let values: Vec<u8> = bits.iter().flat_map(|bits| bits.to_le_bytes()).collect();
+        assert_eq!(numbers(Series { kind: 5, len: 2, values: &values }), expected);
+        assert!(Series { kind: 7, len: 2, values: b"0.10.2" }.numbers(0).is_err());
     }
 
     #[test]

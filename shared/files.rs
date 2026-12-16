@@ -28,10 +28,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
-/// The number of variants to process locally before updating the global atomic counter.
-/// A power of 2 is often efficient
-pub const PROGRESS_UPDATE_BATCH_SIZE: u64 = 1024;
-
 const REMOTE_BLOCK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Block size used when a remote object is read as a sparse set of small
@@ -45,7 +41,6 @@ const REMOTE_BLOCK_SIZE: usize = 8 * 1024 * 1024;
 /// 256 KB is small enough to keep that waste bounded while still amortising
 /// per-request latency over a run of neighbouring records.
 const REMOTE_SPARSE_BLOCK_SIZE: usize = 256 * 1024;
-const REMOTE_MEDIUM_BLOCK_SIZE: usize = 2 * 1024 * 1024;
 const REMOTE_READ_ATTEMPTS: usize = 4;
 const REMOTE_READ_INITIAL_BACKOFF_MS: u64 = 250;
 /// One stalled request must not hold a prefetch worker indefinitely.
@@ -245,30 +240,20 @@ pub struct BedSource {
     mmap: Option<Arc<Mmap>>,
     /// The open local file, for positional reads that bypass the mapping.
     file: Option<Arc<File>>,
-    /// Whether [`Self::read_at`] is served from `mmap`, so that rows may be borrowed from it.
-    mapped_reads: bool,
     /// Exact range requests against a remote `.bed`, from which read plans are built.
     fetch: Option<SegmentFetch>,
     /// Every byte of a remote `.bed` that was read whole when opened.
     whole: Option<Arc<Vec<u8>>>,
-    /// The most bytes this source holds in memory to serve its reads: a read plan's window, or
-    /// a remote `.bed` read whole. A mapping or plain reads hold none.
-    read_buffer: usize,
-    /// The stacks of the threads a read plan fetches its ranges on.
-    read_stack: usize,
 }
 
 impl BedSource {
     fn new(byte_source: Arc<dyn ByteRangeSource>, mmap: Option<Arc<Mmap>>) -> Self {
         Self {
             byte_source,
-            mapped_reads: mmap.is_some(),
             mmap,
             file: None,
             fetch: None,
             whole: None,
-            read_buffer: 0,
-            read_stack: 0,
         }
     }
 
@@ -277,11 +262,8 @@ impl BedSource {
             byte_source,
             mmap: None,
             file: None,
-            mapped_reads: false,
             fetch: None,
             whole: None,
-            read_buffer: 0,
-            read_stack: 0,
         }
     }
 
@@ -307,7 +289,6 @@ impl BedSource {
     }
 
     fn with_reader(&self, reader: PlannedReader) -> Self {
-        let (read_buffer, read_stack) = (reader.held_bytes_bound(), reader.worker_stack_bytes());
         Self {
             byte_source: Arc::new(PlannedByteRangeSource {
                 reader,
@@ -315,43 +296,24 @@ impl BedSource {
             }),
             mmap: None,
             file: None,
-            mapped_reads: false,
             fetch: self.fetch.clone(),
             whole: None,
-            read_buffer,
-            read_stack,
         }
-    }
-
-    /// The most bytes this source holds in memory to serve its reads.
-    pub fn read_buffer_bytes(&self) -> usize {
-        self.read_buffer
-    }
-
-    /// The stacks of the threads this source's read plan fetches on, 0 without one.
-    pub fn read_stack_bytes(&self) -> usize {
-        self.read_stack
     }
 
     pub fn byte_source(&self) -> Arc<dyn ByteRangeSource> {
         Arc::clone(&self.byte_source)
     }
 
-    pub fn mmap(&self) -> Option<Arc<Mmap>> {
-        self.mmap.as_ref().map(Arc::clone)
-    }
-
-    /// The mapping [`Self::read_at`] is served from, when it is, so a caller may borrow
-    /// rows instead of copying them. `None` when rows come through positional reads, a
-    /// remote fetch or PGEN decoding, even where a mapping of the file exists for
-    /// other callers.
+    /// The mapping of a local `.bed`, so that a caller may borrow rows instead of copying
+    /// them. `None` when rows come through a remote fetch or PGEN decoding.
     pub fn mapped_rows(&self) -> Option<Arc<Mmap>> {
-        if self.mapped_reads { self.mmap() } else { None }
+        self.mmap.clone()
     }
 
     /// `len` bytes from `offset`, borrowed without a read: from the local
     /// mapping, or from a remote `.bed` read whole when opened, so that both
-    /// decode on the same path. [`Self::mmap`] stays local-only.
+    /// decode on the same path. [`Self::mapped_rows`] stays local-only.
     pub fn mmap_slice(&self, offset: usize, len: usize) -> Option<&[u8]> {
         let bytes: &[u8] = match (&self.mmap, &self.whole) {
             (Some(mmap), _) => mmap,
@@ -382,8 +344,8 @@ impl BedSource {
     ///
     /// [`Self::read_at`] on a local `.bed` copies out of the mapping, which faults the
     /// rows in and charges them to the process's memory cgroup, exactly as slicing it
-    /// does. Callers whose rows do not fit the headroom ([`positional_reads_fit_better`])
-    /// read this way instead, and nothing stays mapped once `dst` is filled.
+    /// does. Callers whose rows do not fit in memory read this way instead, and nothing
+    /// stays mapped once `dst` is filled.
     pub fn read_at_positional(&self, offset: u64, dst: &mut [u8]) -> Result<(), PipelineError> {
         #[cfg(unix)]
         if let Some(file) = &self.file {
@@ -456,7 +418,7 @@ pub fn open_bed_source(
     if is_pgen_path(path) {
         let genome_build =
             genome_build.ok_or_else(|| PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))?;
-        return open_pgen_as_bed_source(path, genome_build, REMOTE_SPARSE_BLOCK_SIZE);
+        return open_pgen_as_bed_source(path, genome_build);
     }
     if is_gcs_path(path) {
         let uri = path
@@ -526,10 +488,7 @@ fn remote_bed_source(
             }),
             mmap: None,
             file: None,
-            mapped_reads: false,
             fetch: None,
-            read_buffer: bytes.len(),
-            read_stack: 0,
             whole: Some(bytes),
         });
     }
@@ -537,32 +496,9 @@ fn remote_bed_source(
         byte_source,
         mmap: None,
         file: None,
-        mapped_reads: false,
         fetch: Some(fetch),
         whole: None,
-        read_buffer: 0,
-        read_stack: 0,
     })
-}
-
-fn planned_reader(
-    fetch: SegmentFetch,
-    len: u64,
-    rows: &[u64],
-    row_bytes: u64,
-) -> Result<PlannedReader, PipelineError> {
-    let reader = PlannedReader::with_limits(
-        BedReadPlan::new(rows, row_bytes, len)?,
-        fetch,
-        crate::range_fetch::remote_limits(),
-    );
-    eprintln!(
-        "> Remote BED read plan: {} required rows of {row_bytes} B in {} ranges; up to {} concurrent requests.",
-        rows.len(),
-        reader.ranges(),
-        reader.workers()
-    );
-    Ok(reader)
 }
 
 fn range_clients(count: usize) -> Result<Vec<Client>, PipelineError> {
@@ -575,193 +511,6 @@ fn range_clients(count: usize) -> Result<Vec<Client>, PipelineError> {
                 .map_err(|e| PipelineError::Io(format!("Failed to build HTTP client: {e}")))
         })
         .collect()
-}
-
-/// Opens a scoring input using local row indices. A remote BED is read
-/// through a prefetching plan that covers only the required rows. PGEN uses
-/// its compressed index.
-pub fn open_bed_source_for_scoring(
-    path: &Path,
-    genome_build: Option<GenomeBuild>,
-    required_rows: &[u64],
-    bytes_per_variant: u64,
-    total_variants: u64,
-    _local_prefetch_bytes: usize,
-) -> Result<BedSource, PipelineError> {
-    if !is_gcs_path(path) && !is_http_path(path) {
-        let source = open_bed_source(path, genome_build)?;
-        #[cfg(unix)]
-        if !is_pgen_path(path) {
-            // Many wide rows from a large `.bed` take planned reads at any headroom, as
-            // before; any other rows do once they pass half of the headroom.
-            if bytes_per_variant >= 4096
-                && required_rows.len() >= 4096
-                && source.len() >= 1024 * 1024 * 1024
-                && _local_prefetch_bytes >= 2 * BedReadPlan::MAX_RANGE
-            {
-                return open_planned_local_bed(
-                    path,
-                    source,
-                    required_rows,
-                    bytes_per_variant,
-                    _local_prefetch_bytes,
-                );
-            }
-            let needed = (required_rows.len() as u64).saturating_mul(bytes_per_variant);
-            let (_, available) = crate::memory::memory_bytes();
-            if positional_reads_fit_better(needed, available) {
-                return open_planned_local_bed(
-                    path,
-                    source,
-                    required_rows,
-                    bytes_per_variant,
-                    local_read_window(available),
-                );
-            }
-        }
-        return Ok(source);
-    }
-    if !is_pgen_path(path) {
-        let source = open_bed_source(path, genome_build)?;
-        // A small object was read whole when opened and already serves every row.
-        let Some(fetch) = source.fetch.clone() else {
-            eprintln!("> Remote BED read whole: {} B in one request.", source.len());
-            return Ok(source);
-        };
-        let reader = planned_reader(fetch, source.len(), required_rows, bytes_per_variant)?;
-        return Ok(source.with_reader(reader));
-    }
-    let genome_build =
-        genome_build.ok_or_else(|| PipelineError::Io(PGEN_NEEDS_BUILD.to_string()))?;
-    let matched_variants = required_rows.len();
-    let block_size = remote_pgen_block_size(matched_variants, total_variants);
-    eprintln!(
-        "> Remote PGEN fetch block: {} KiB for {matched_variants}/{total_variants} matched variants.",
-        block_size / 1024
-    );
-    open_pgen_as_bed_source(path, genome_build, block_size)
-}
-
-/// Whether the rows a run needs from a local `.bed` are better served by planned
-/// positional reads than by the memory map, given the memory this process may still
-/// use (`available_bytes`, from [`crate::memory::memory_bytes`]).
-///
-/// A mapping is only fast while the page cache can hold the rows being read alongside
-/// the run. Past that, the kernel evicts mapped rows and faults them back one page at a
-/// time, and unmapping the touched pages at exit costs about 40 ms per GB. Scoring
-/// 845,000 rows (2.7 GB) of a 5.76 GB `.bed` under a 4 GiB Slurm limit took 22.7-44.1 s
-/// through the mapping, with 17,000-57,000 major faults, and 11.7-18.0 s through planned
-/// positional reads. Where the rows fit (676 MB of a 1.44 GB `.bed` under the same
-/// limit), the mapping was faster: 1.26 s against 1.53 s. Positional reads take over
-/// once the needed bytes pass half of the headroom.
-pub fn positional_reads_fit_better(needed_bytes: u64, available_bytes: u64) -> bool {
-    needed_bytes > available_bytes / 2
-}
-
-/// Prefetch window for planned local reads: a sixty-fourth of the headroom, at least
-/// four maximal ranges and at most 256 MiB.
-#[cfg(any(unix, test))]
-fn local_read_window(available_bytes: u64) -> usize {
-    usize::try_from(available_bytes / 64)
-        .unwrap_or(usize::MAX)
-        .clamp(4 * BedReadPlan::MAX_RANGE, 256 * 1024 * 1024)
-}
-
-/// A local read plan's worker stack. Its fetch is a positional read into a heap buffer, and on a
-/// 140,000-variant .bed the workers touched 8-16 KiB of their stacks, a sixteenth of this. A test
-/// below runs their deepest path, a read past a truncated file, on a stack of this size. Planned
-/// local reads are Unix-only (positional reads through `FileExt`), and so is this.
-#[cfg(unix)]
-const LOCAL_WORKER_STACK_BYTES: usize = 256 << 10;
-
-#[cfg(unix)]
-fn open_planned_local_bed(
-    path: &Path,
-    mut source: BedSource,
-    rows: &[u64],
-    row_bytes: u64,
-    window_bytes: usize,
-) -> Result<BedSource, PipelineError> {
-    use std::os::unix::fs::FileExt;
-    let file = File::open(path).map_err(|error| PipelineError::Io(error.to_string()))?;
-    let plan = BedReadPlan::local(rows, row_bytes, source.len())?;
-    let reader = PlannedReader::with_limits(
-        plan,
-        Arc::new(move |start, length| {
-            let mut bytes = vec![0; length];
-            file.read_exact_at(&mut bytes, start)
-                .map_err(|error| PipelineError::Io(error.to_string()))?;
-            Ok(bytes)
-        }),
-        crate::range_fetch::Limits {
-            window_bytes,
-            in_flight_bytes: 4 * 1024 * 1024,
-            min_workers: 1,
-            max_workers: 2,
-            stack_bytes: LOCAL_WORKER_STACK_BYTES,
-        },
-    );
-    eprintln!(
-        "> Local BED read plan: {} ranges, {} I/O workers, {} MiB prefetch window.",
-        reader.ranges(),
-        reader.workers(),
-        window_bytes / (1024 * 1024)
-    );
-    source.read_buffer = reader.held_bytes_bound();
-    source.read_stack = reader.worker_stack_bytes();
-    source.byte_source = Arc::new(PlannedLocalSource {
-        len: source.len(),
-        reader,
-    });
-    source.mapped_reads = false;
-    Ok(source)
-}
-
-#[cfg(unix)]
-struct PlannedLocalSource {
-    len: u64,
-    reader: PlannedReader,
-}
-
-#[cfg(unix)]
-impl ByteRangeSource for PlannedLocalSource {
-    fn len(&self) -> u64 {
-        self.len
-    }
-    fn read_at(&self, offset: u64, mut dst: &mut [u8]) -> Result<(), PipelineError> {
-        if offset
-            .checked_add(dst.len() as u64)
-            .is_none_or(|end| end > self.len)
-        {
-            return Err(PipelineError::Io(
-                "Local BED read exceeds file length".into(),
-            ));
-        }
-        let mut offset = offset;
-        while !dst.is_empty() {
-            let (start, bytes) = self.reader.range_at(offset)?;
-            let within = (offset - start) as usize;
-            let count = dst.len().min(bytes.len() - within);
-            dst[..count].copy_from_slice(&bytes[within..within + count]);
-            dst = &mut dst[count..];
-            offset += count as u64;
-        }
-        Ok(())
-    }
-}
-
-fn remote_pgen_block_size(matched_variants: usize, total_variants: u64) -> usize {
-    if total_variants == 0 {
-        return REMOTE_SPARSE_BLOCK_SIZE;
-    }
-    let density = matched_variants as f64 / total_variants as f64;
-    if density >= 0.01 {
-        REMOTE_BLOCK_SIZE
-    } else if density >= 0.002 {
-        REMOTE_MEDIUM_BLOCK_SIZE
-    } else {
-        REMOTE_SPARSE_BLOCK_SIZE
-    }
 }
 
 /// True for a PLINK 2 genotype table (`.pgen`), local or remote.
@@ -1025,11 +774,10 @@ fn retry_http<T>(
 fn open_pgen_as_bed_source(
     pgen_path: &Path,
     genome_build: GenomeBuild,
-    remote_block_size: usize,
 ) -> Result<BedSource, PipelineError> {
     let (pvar_path, psam_path) = pgen_sidecar_paths(pgen_path);
     // Sparse: scoring reads only the variant records a score file matched.
-    let pgen = open_byte_range_source(pgen_path, Some(remote_block_size))?;
+    let pgen = open_byte_range_source(pgen_path, Some(REMOTE_SPARSE_BLOCK_SIZE))?;
     let mut psam = open_text_source(&psam_path)?;
     let pvar_for_factory = pvar_path.clone();
     let pvar: crate::adapt_plink2::PvarFactory =
@@ -1489,20 +1237,6 @@ impl ByteRangeSource for WholeTextObject {
             })?;
         dst.copy_from_slice(&bytes[range]);
         Ok(())
-    }
-}
-
-/// Opens a variant- or sample-metadata stream that may be backed by either
-/// PLINK 1.9 (`.bim` / `.fam`) or PLINK 2 (`.pvar` / `.psam`) files.
-///
-/// PLINK 2 inputs are transformed on the fly into their PLINK 1.9 equivalents,
-/// so callers consume one row format regardless of which fileset flavour the
-/// user supplied.
-pub fn open_plink_text_source(path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("pvar") => crate::adapt_plink2::open_virtual_bim(path),
-        Some("psam") => crate::adapt_plink2::open_virtual_fam(path),
-        _ => open_text_source(path),
     }
 }
 
@@ -3444,58 +3178,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn planned_local_reads_reassemble_ranges_and_reject_truncation() {
-        use super::*;
-        let row_bytes = 1024 * 1024;
-        let len = 3 + 5 * row_bytes;
-        let reader = PlannedReader::with_limits(
-            BedReadPlan::local(&[0, 1, 2, 4], row_bytes, len).unwrap(),
-            Arc::new(|start, length| {
-                Ok((start..start + length as u64)
-                    .map(|i| (i % 251) as u8)
-                    .collect())
-            }),
-            crate::range_fetch::Limits {
-                window_bytes: 4 * 1024 * 1024,
-                in_flight_bytes: 2 * 1024 * 1024,
-                min_workers: 1,
-                max_workers: 2,
-                stack_bytes: LOCAL_WORKER_STACK_BYTES,
-            },
-        );
-        let source = PlannedLocalSource { len, reader };
-        for (offset, length) in [(0, 3), (3 + 2 * row_bytes - 7, 19), (len - 11, 11), (3, 17)] {
-            let mut bytes = vec![0; length];
-            source.read_at(offset, &mut bytes).unwrap();
-            assert_eq!(
-                bytes,
-                (offset..offset + length as u64)
-                    .map(|i| (i % 251) as u8)
-                    .collect::<Vec<_>>()
-            );
-        }
-        assert!(source.read_at(len, &mut [0]).is_err());
-        assert!(source.read_at(u64::MAX, &mut [0]).is_err());
-    }
-
-    #[test]
-    fn positional_reads_take_over_past_half_the_headroom() {
-        use super::*;
-        assert!(!positional_reads_fit_better(0, 0));
-        assert!(positional_reads_fit_better(1, 0));
-        assert!(!positional_reads_fit_better(676 << 20, 3500 << 20));
-        assert!(positional_reads_fit_better(2700 << 20, 3500 << 20));
-        assert!(!positional_reads_fit_better(2700 << 20, 12 << 30));
-        assert!(!positional_reads_fit_better(500, 1000));
-        assert!(positional_reads_fit_better(501, 1000));
-        assert_eq!(local_read_window(0), 4 * BedReadPlan::MAX_RANGE);
-        assert_eq!(local_read_window(3500 << 20), (3500 << 20) / 64);
-        assert_eq!(local_read_window(u64::MAX), 256 * 1024 * 1024);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn planned_local_bed_serves_the_same_bytes_as_the_mapping() {
+    fn positional_reads_give_the_same_bytes_as_the_mapping() {
         use super::*;
         let n_samples = 13usize;
         let row_bytes = n_samples.div_ceil(4);
@@ -3506,38 +3189,11 @@ mod tests {
         std::fs::write(file.path(), &bed).unwrap();
         let rows: Vec<u64> = [0usize, 1, 2, 7, 8, 21, 39].map(|r| r as u64).to_vec();
         let mapped = open_bed_source(file.path(), None).unwrap();
-        let planned = open_planned_local_bed(
-            file.path(),
-            open_bed_source(file.path(), None).unwrap(),
-            &rows,
-            row_bytes as u64,
-            4 * BedReadPlan::MAX_RANGE,
-        )
-        .unwrap();
         assert!(mapped.mapped_rows().is_some());
-        assert!(planned.mapped_rows().is_none());
-        // The planned reader holds at most its window, here more than its planned ranges together, so
-        // those bound it: at least the planned rows, at most the file's rows. The mapping holds no
-        // read buffer and fetches on no thread.
-        let held = planned.read_buffer_bytes();
-        assert!(
-            held >= rows.len() * row_bytes && held <= n_rows * row_bytes,
-            "{held}"
-        );
-        assert!(planned.read_stack_bytes() >= LOCAL_WORKER_STACK_BYTES);
-        assert_eq!(
-            (mapped.read_buffer_bytes(), mapped.read_stack_bytes()),
-            (0, 0)
-        );
         for &row in &rows {
             let offset = 3 + row * row_bytes as u64;
-            let (mut from_map, mut from_reads) = (vec![0; row_bytes], vec![0; row_bytes]);
+            let mut from_map = vec![0; row_bytes];
             mapped.read_at(offset, &mut from_map).unwrap();
-            planned
-                .byte_source()
-                .read_at(offset, &mut from_reads)
-                .unwrap();
-            assert_eq!(from_reads, from_map, "row {row}");
             let mut positional = vec![0; row_bytes];
             mapped.read_at_positional(offset, &mut positional).unwrap();
             assert_eq!(positional, from_map, "row {row}");
@@ -3550,38 +3206,6 @@ mod tests {
         );
     }
 
-    /// A local read plan's workers run on LOCAL_WORKER_STACK_BYTES. The deepest thing they do is
-    /// fail: a row past a file truncated after the plan opened takes the positional read's error
-    /// path on the worker, which must come back as an error, not a stack overflow.
-    #[cfg(unix)]
-    #[test]
-    fn a_local_read_plan_fails_on_its_own_stack_without_overflowing() {
-        use super::*;
-        let row_bytes = 4096usize;
-        let n_rows = 64usize;
-        let mut bed = vec![0x6c, 0x1b, 0x01];
-        bed.extend((0..n_rows * row_bytes).map(|i| (i % 253) as u8));
-        let file = tempfile::Builder::new().suffix(".bed").tempfile().unwrap();
-        std::fs::write(file.path(), &bed).unwrap();
-        let rows: Vec<u64> = (0..n_rows as u64).collect();
-        let planned = open_planned_local_bed(
-            file.path(),
-            open_bed_source(file.path(), None).unwrap(),
-            &rows,
-            row_bytes as u64,
-            4 * BedReadPlan::MAX_RANGE,
-        )
-        .unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(file.path())
-            .unwrap()
-            .set_len(3)
-            .unwrap();
-        let mut row = vec![0; row_bytes];
-        let offset = 3 + (n_rows as u64 - 1) * row_bytes as u64;
-        assert!(planned.byte_source().read_at(offset, &mut row).is_err());
-    }
     use super::*;
     use std::io::{BufRead, Write};
     use std::net::TcpListener;
@@ -3622,7 +3246,7 @@ mod tests {
     }
 
     #[test]
-    fn scoring_remote_bed_skips_unrequired_rows() {
+    fn a_read_plan_of_a_remote_bed_skips_other_rows() {
         // 100 rows of 100 KB exceed the one block in which a small object is read.
         let length = 10_000_003;
         let (url, server) = serve_http_responses(vec![
@@ -3635,13 +3259,8 @@ mod tests {
                 "a".repeat(100_000)
             ),
         ]);
-        let source = open_bed_source_for_scoring(Path::new(&url), None, &[99], 100_000, 100, 0)
-            .expect("planned remote BED source");
-        // One planned row of 100 KB, fetched on one thread, is all the plan can hold.
-        assert_eq!(
-            (source.read_buffer_bytes(), source.read_stack_bytes()),
-            (100_000, crate::range_fetch::REMOTE_WORKER_STACK_BYTES)
-        );
+        let source = open_bed_source(Path::new(&url), None).expect("remote BED");
+        let source = source.with_read_plan(&[99], 100_000).expect("read plan");
         let mut bytes = [0; 4];
         source.read_at(9_999_999, &mut bytes).expect("required row tail");
         assert_eq!(&bytes, b"aaaa");
@@ -3679,7 +3298,7 @@ mod tests {
             .read_at(3, &mut other_row)
             .expect("a mapping serves every row");
         assert_eq!(other_row, [1, 2, 3, 4]);
-        assert!(unplanned.mmap().is_some());
+        assert!(unplanned.mapped_rows().is_some());
     }
 
     #[test]
@@ -3697,13 +3316,12 @@ mod tests {
                 body.len()
             ),
         ]);
-        let source = open_bed_source_for_scoring(Path::new(&url), None, &[1], 4, 2, 0)
-            .expect("small remote BED");
+        let source = open_bed_source(Path::new(&url), None).expect("small remote BED");
         server.join().expect("one length probe and one whole-object range");
         assert!(!source.supports_read_plan());
         // The payload is borrowed like a mapping, so decoding takes the local
         // path, while the source still does not claim to be a local file.
-        assert!(source.mmap().is_none());
+        assert!(source.mapped_rows().is_none());
         assert_eq!(source.mmap_slice(3, 8), Some(&b"abcdefgh"[..]));
         assert_eq!(source.mmap_slice(7, 5), None);
         let mut row = [0; 4];
@@ -4060,14 +3678,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn remote_pgen_fetch_size_tracks_matched_variant_density() {
-        assert_eq!(remote_pgen_block_size(1, 1_000_000), 256 * 1024);
-        assert_eq!(remote_pgen_block_size(2_000, 1_000_000), 2 * 1024 * 1024);
-        assert_eq!(remote_pgen_block_size(10_000, 1_000_000), 8 * 1024 * 1024);
-        assert_eq!(remote_pgen_block_size(10_000, 0), 256 * 1024);
     }
 
     /// Two uploads of one length differ in nothing but their marks, so a range of the second

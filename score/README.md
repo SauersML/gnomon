@@ -58,9 +58,7 @@ files and converted genotypes.
 Nothing is written beside the genotypes or the score files, so the inputs may sit in a
 read-only or shared directory. Concurrent runs on the same inputs are safe when their
 prefixes differ. BCF, DTC and `--panel` inputs are converted to PLINK into a
-`<stem>.<key>.gnomon_cache/` directory under `gnomon_score_cache/`. One genotype-side
-intermediate still goes beside the genotypes: the re-sorted fileset written when a
-`.bim` is out of order (`<prefix>.sorted.{bed,bim,fam}`).
+`<stem>.<key>.gnomon_cache/` directory under `gnomon_score_cache/`.
 
 Without `--out`, the conversion cache stays in `<stem>.gnomon_cache/` beside the input,
 and so do the results. Each conversion is written to a private temporary directory and
@@ -68,8 +66,7 @@ renamed into place as `g-<key>/` once complete. The key covers the source file's
 and modification time and the `--build`, `--inferred-sex`, `--set-failed-calls-missing`,
 `--panel` and `--reference` in use, so a run never reads a partial conversion or one made
 from something else. Once a newer conversion under the same parameters is published, the
-older one is removed. Caches written by earlier gnomon versions are ignored and left in
-place.
+older one is removed.
 
 Results are written to a temporary file in their destination directory
 and renamed into place once complete, so another process never reads a partial
@@ -110,10 +107,14 @@ it would with both alleles named. When the score's other allele goes on from the
 file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
 row does not match. Where another row at the position names both alleles, as a second probe
 of an array does, a person's call there goes first, and the row with one allele fills in
-where that call is missing. In a VCF record that names no other allele, two calls are
-missing: one with a copy of an allele that is not named, and a reference call the file has
-no data for, with a depth (DP or MIN_DP) or a genotype quality (GQ or RGQ) of 0. The run
-says how many calls of the second kind there are, and where.
+where that call is missing. In a VCF record that names no other allele, a call with a copy
+of an allele that is not named is missing.
+
+Joint calling can write `0/0` for someone the file has no reads for. Such a call is missing:
+one of the reference allele alone with a depth (DP) of 0, in any record of a VCF or BCF, and
+in one that names no other allele also with a MIN_DP, GQ or RGQ of 0. A person with a dosage
+of their own there (DS or GP), as imputation gives, keeps their call. The run says how many
+calls are missing for this, of how many people, and where. plink2 counts them as reference.
 
 A gVCF writes a stretch without variants as one record, a block, with the reference's base
 at the first position alone. `--reference GENOME.fa`, the genome the file was called on,
@@ -169,10 +170,8 @@ sum to the unsplit score. The columns are `<SCORE>_b<ID>_AVG` and
 block holding no variant of a score reports `0.0` and `100.0`. The sidecar
 `<output>.blocks.tsv` maps each block id to its interval.
 
-The expansion happens when the variant plan is compiled: each variant's weight is
-routed to its score's column and to its `(score, block)` column, and the multi-score
-engine computes every partial with the arithmetic it uses for the unsplit score. The
-cost is `people x scores x (blocks + 2)` accumulator cells; more than 500 blocks
+Each weight counts in its score's column and in its block's, with the same exact
+arithmetic. The cost is `people x scores x (blocks + 2)` accumulator cells; more than 500 blocks
 needs `--blocks-max <n>` to proceed. Without `--blocks` nothing changes.
 
 #### Matched score rows
