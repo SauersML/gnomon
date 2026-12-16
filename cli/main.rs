@@ -125,6 +125,7 @@ impl GenotypeArgs {
             self.build,
             panel,
             inferred_sex,
+            false,
             cache_root.as_deref(),
         )
         .map_err(|err| err as Box<dyn Error>)?;

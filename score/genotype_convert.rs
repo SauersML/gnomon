@@ -26,6 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::adapt_plink2::GenomeBuild;
 use crate::files::refuse_cut_bgzf;
+use crate::filters::FailedFilters;
 use crate::terms::{Sex, infer_first_sample_sex};
 
 /// Where each reference genome can be downloaded, the most reliable first.
@@ -383,13 +384,15 @@ const CACHE_PARAMS_FILE: &str = "conversion_params.txt";
 /// Fingerprint of what changes a conversion of the same input: the converter, the build, the sex,
 /// and the panel and reference, where one replaced under its old name is another one. Without a
 /// stated build the input's own is found and lifted to GRCh38; `GRCh38` takes the positions as they
-/// are. The sex goes into the .fam, and when the converter lifts, it also leaves out a woman's Y
-/// records. The version is raised whenever the converter's output changes.
+/// are. The calls of records that failed a filter count or are missing. The sex goes into the .fam,
+/// and when the converter lifts, it also leaves out a woman's Y records. The version is raised
+/// whenever the converter's output changes.
 fn cache_params_fingerprint(
     build: Option<&str>,
     panel: Option<&Path>,
     reference: Option<&Path>,
     sex: Option<Sex>,
+    set_failed_calls_missing: bool,
 ) -> String {
     let found = "found in the input";
     let build = build.unwrap_or(found);
@@ -401,7 +404,11 @@ fn cache_params_fingerprint(
         },
         None => String::new(),
     };
-    format!("v7\nbuild={build}\nsex={sex}\npanel={}\nreference={}\n", named(panel), named(reference))
+    format!(
+        "v7\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
+        named(panel),
+        named(reference)
+    )
 }
 
 /// A file's size and modification time in nanoseconds, which tell it from an edited one.
@@ -469,17 +476,31 @@ fn is_generation_valid(generation: &Path, fingerprint: &str) -> bool {
             .is_ok_and(|found| found == fingerprint)
 }
 
+/// The report the converter wrote beside its files.
+fn conversion_report(conversion: &Path) -> Result<serde_json::Value, Box<dyn Error + Send + Sync>> {
+    let path = conversion.join("genotypes_report.json");
+    fs::read(&path)
+        .map_err(|err| err.to_string())
+        .and_then(|report| serde_json::from_slice(&report).map_err(|err| err.to_string()))
+        .map_err(|reason| format!("The conversion report '{}' cannot be read: {reason}", path.display()).into())
+}
+
+/// Says how many records of a VCF or BCF failed a filter, from the report of its conversion.
+fn report_failed_filters(conversion: &Path, missing: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut report = conversion_report(conversion)?;
+    let failed: FailedFilters = serde_json::from_value(report["statistics"].take())?;
+    failed.report("converted", missing);
+    Ok(())
+}
+
 /// Refuses a conversion to another genome build than its input's that moved no position. The
 /// converter only logs that it could not load the chain file that maps one build to the other, and
 /// writes the input's own positions. Its report names the build it found, and `standardize` is true
 /// there exactly when it had the chain file, because no caller here asks for it.
 fn require_lifted(conversion: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let path = conversion.join("genotypes_report.json");
-    let unreadable = |reason: String| format!("The conversion report '{}' cannot be read: {reason}", path.display());
-    let report = fs::read(&path).map_err(|err| unreadable(err.to_string()))?;
-    let report: serde_json::Value = serde_json::from_slice(&report).map_err(|err| unreadable(err.to_string()))?;
+    let report = conversion_report(conversion)?;
     let text = |field: &str| report.pointer(field).and_then(serde_json::Value::as_str);
-    let target = text("/reference/assembly").ok_or_else(|| unreadable("it names no assembly".to_string()))?;
+    let target = text("/reference/assembly").ok_or("The conversion report names no assembly.")?;
     match text("/build_detection/detected_build") {
         Some(found) if found != target && report["standardize"] != true => Err(format!(
             "The input is on {found}, and its positions could not be moved to {target}, because the UCSC chain file that maps one to the other could not be loaded. Its scores would be read at the wrong positions. Run again with a network connection, or keep the input's positions with --build {found} and use score files on that build."
@@ -742,6 +763,7 @@ fn variant_file_sample_count(
 /// * `panel` - Optional reference panel VCF whose alleles the SNV calls are placed on; a call that
 ///   fits none of a site's panel alleles is left missing
 /// * `inferred_sex` - The sample's sex, when it is known; `None` reads it from the whole VCF or BCF
+/// * `set_failed_calls_missing` - Leave the calls of VCF and BCF records missing that failed a filter
 /// * `cache_root` - Where the conversion cache goes; `None` keeps it beside the input
 ///
 /// # Returns
@@ -759,6 +781,7 @@ pub fn ensure_plink_format(
     build: Option<GenomeBuild>,
     panel: Option<&Path>,
     inferred_sex: Option<Sex>,
+    set_failed_calls_missing: bool,
     cache_root: Option<&Path>,
 ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     let build_name = build.map(GenomeBuild::name);
@@ -788,7 +811,7 @@ pub fn ensure_plink_format(
 
             // Check cache validity
             let cache_fingerprint =
-                cache_params_fingerprint(build_name, panel, reference, inferred_sex);
+                cache_params_fingerprint(build_name, panel, reference, inferred_sex, set_failed_calls_missing);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -798,6 +821,7 @@ pub fn ensure_plink_format(
                     "> Using cached PLINK conversion from '{}'",
                     generation.display()
                 );
+                report_failed_filters(&generation, set_failed_calls_missing)?;
                 return Ok(cache_prefix);
             }
 
@@ -845,7 +869,7 @@ pub fn ensure_plink_format(
                     assembly,
                     input_build: build_name.map(str::to_string),
                     include_reference_sites: true,
-                    set_failed_calls_missing: false,
+                    set_failed_calls_missing,
                     sex: Some(to_convert_sex(sample_sex)),
                     par_boundaries: None,
                     standardize: false,
@@ -870,13 +894,14 @@ pub fn ensure_plink_format(
                 "> Conversion complete. Cache stored at '{}'",
                 generation.display()
             );
+            report_failed_filters(&generation, set_failed_calls_missing)?;
 
             Ok(cache_prefix)
         }
         InputFormat::Dtc => {
             // Check cache validity
             // The converter finds the sex of a consumer file itself.
-            let cache_fingerprint = cache_params_fingerprint(build_name, panel, reference, None);
+            let cache_fingerprint = cache_params_fingerprint(build_name, panel, reference, None, false);
             let cache_dir = conversion_cache_dir(input_path, cache_root);
             let generation = generation_dir(&cache_dir, input_path, &cache_fingerprint);
             let cache_prefix = generation.join("genotypes");
@@ -977,7 +1002,7 @@ mod tests {
         let mut compressed = Vec::new();
         noodles_bgzf::io::Writer::new(&mut compressed).write_all(text.as_bytes()).unwrap();
         fs::write(&path, &compressed[..compressed.len() - BGZF_EOF_BLOCK.len()]).unwrap();
-        let refused = ensure_plink_format(&path, None, None, None, None, None).unwrap_err().to_string();
+        let refused = ensure_plink_format(&path, None, None, None, None, false, None).unwrap_err().to_string();
         assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
     }
 
@@ -1012,7 +1037,7 @@ mod tests {
         writer.try_finish().unwrap();
 
         for path in [&vcf_path, &bcf_path] {
-            let error = ensure_plink_format(path, None, None, None, None, None)
+            let error = ensure_plink_format(path, None, None, None, None, false, None)
                 .expect_err("a two-sample input must be refused")
                 .to_string();
             assert!(
@@ -1062,6 +1087,7 @@ mod tests {
             Some(GenomeBuild::Grch38),
             Some(&panel),
             Some(Sex::Unknown),
+            false,
             None,
         )
         .expect("conversion");
@@ -1354,7 +1380,7 @@ mod tests {
         let file = dir.path().join("panel.vcf");
         fs::write(&file, b"one").expect("write");
         let fingerprints = || [(Some(&*file), None), (None, Some(&*file))]
-            .map(|(panel, reference)| cache_params_fingerprint(None, panel, reference, None));
+            .map(|(panel, reference)| cache_params_fingerprint(None, panel, reference, None, false));
         let before = fingerprints();
         assert_eq!(before, fingerprints());
         assert_ne!(before[0], before[1]);
@@ -1365,8 +1391,9 @@ mod tests {
 
     #[test]
     fn a_stated_build_or_sex_is_another_conversion_than_the_one_found_in_the_input() {
-        let stated = |build, sex| cache_params_fingerprint(build, None, None, sex);
+        let stated = |build, sex| cache_params_fingerprint(build, None, None, sex, false);
         let conversions = [
+            cache_params_fingerprint(None, None, None, None, true),
             stated(None, None),
             stated(Some("GRCh37"), None),
             stated(Some("GRCh38"), None),
@@ -1551,7 +1578,7 @@ mod tests {
         fs::write(&input, text).expect("write");
 
         let prefix =
-            ensure_plink_format(&input, Some(&reference), Some(GenomeBuild::Grch38), None, None, None)
+            ensure_plink_format(&input, Some(&reference), Some(GenomeBuild::Grch38), None, None, false, None)
                 .expect("convert");
         let bim = fs::read_to_string(prefix.with_extension("bim")).expect("read .bim");
         let bed = fs::read(prefix.with_extension("bed")).expect("read .bed");
