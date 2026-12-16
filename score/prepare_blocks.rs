@@ -343,9 +343,10 @@ fn format_bytes(bytes: u128) -> String {
 /// Expands a compiled plan over `partition`. `row_keys[r]` is the locus of CSR
 /// row `r`. Every entry `(score, weight, correction)` becomes that entry on the
 /// score's unsplit column plus a copy on the column of the row's block; complex
-/// rules gain a block application beside each of theirs. Unsplit columns keep
-/// the join's own counts and baselines, so they are exactly the plan without
-/// blocks; block columns take theirs from the rows they receive.
+/// rules gain a block application beside each of theirs. The join has counted the
+/// variants of every expanded column. Unsplit columns keep its baselines, so they
+/// are exactly the plan without blocks; block columns take theirs from the rows
+/// they receive.
 pub(super) fn expand_plan(
     plan: VariantPlan,
     row_keys: &[VariantKey],
@@ -369,13 +370,6 @@ pub(super) fn expand_plan(
         ));
     };
     let base_scores = plan.names.len();
-    if plan.counts.len() != base_scores || parsed_baseline.len() != base_scores {
-        return Err(PrepError::Invariant(format!(
-            "Block expansion: {base_scores} score names, {} counts, {} baselines.",
-            plan.counts.len(),
-            parsed_baseline.len()
-        )));
-    }
     let per_score = partition.columns_per_score();
     let columns = base_scores
         .checked_mul(per_score)
@@ -385,6 +379,13 @@ pub(super) fn expand_plan(
                 "{base_scores} scores x {per_score} columns per score exceed the column space"
             ))
         })?;
+    if plan.counts.len() != columns || parsed_baseline.len() != base_scores {
+        return Err(PrepError::Invariant(format!(
+            "Block expansion: {base_scores} score names in {columns} columns, {} counts, {} baselines.",
+            plan.counts.len(),
+            parsed_baseline.len()
+        )));
+    }
     let allocation = |what: &'static str| {
         move |e: std::collections::TryReserveError| {
             PrepError::Invariant(format!("Cannot allocate block-expanded {what}: {e}"))
@@ -409,10 +410,8 @@ pub(super) fn expand_plan(
         .map_err(allocation("offsets"))?;
     let mut baseline = vec![0.0f64; columns];
     let mut errors = vec![0.0f64; columns];
-    let mut counts = vec![0u32; columns];
     for score in 0..base_scores {
         baseline[score * per_score] = parsed_baseline[score];
-        counts[score * per_score] = plan.counts[score];
     }
     offsets.push(0);
     for row in 0..rows {
@@ -435,7 +434,6 @@ pub(super) fn expand_plan(
             weights.push(weight);
             corrections.push(correction);
             accumulate_baseline(&mut baseline[partial], &mut errors[partial], correction);
-            counts[partial] += 1;
         }
         offsets.push(expanded_columns.len() as u64);
     }
@@ -464,7 +462,6 @@ pub(super) fn expand_plan(
             }
             let total = score * per_score;
             let partial = total + 1 + block;
-            counts[partial] += 1;
             applications.push(ScoreInfo {
                 score_column_index: crate::score::types::ScoreColumnIndex(total),
                 ..application.clone()
@@ -492,7 +489,7 @@ pub(super) fn expand_plan(
         required: plan.required,
         complex,
         names: partition.column_names(&plan.names),
-        counts,
+        counts: plan.counts,
         flags: plan.flags,
         starts: plan.starts,
         total_variants: plan.total_variants,
@@ -651,7 +648,8 @@ mod tests {
                 reference_declared: false,
             }],
             names: vec!["A".to_string(), "B".to_string()],
-            counts: vec![2, 2],
+            // Per score: total, b0000, b0001, b0002, as the join counts them.
+            counts: vec![2, 0, 1, 1, 2, 1, 1, 0],
             flags: vec![0, 1, 0],
             starts: vec![0],
             total_variants: 3,
@@ -676,9 +674,8 @@ mod tests {
         };
         assert_eq!(weights, &[0.5, 0.5, -1.0, -1.0, 2.0, 2.0]);
         assert_eq!(corrections, &[0.0, 0.0, 2.0, 2.0, 0.25, 0.25]);
-        // Unsplit columns keep the join's values; blocks count what they hold,
-        // complex applications included.
-        assert_eq!(expanded.counts, [2, 0, 1, 1, 2, 1, 1, 0]);
+        // Every column keeps the join's count, and unsplit ones its baseline.
+        assert_eq!(expanded.counts, plan().counts);
         assert_eq!(baseline, &[0.0, 0.0, 0.0, 0.0, 2.25, 0.25, 2.0, 0.0]);
         assert_eq!(expanded.required, plan().required);
         assert_eq!(expanded.flags, plan().flags);

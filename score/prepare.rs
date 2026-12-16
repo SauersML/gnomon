@@ -434,14 +434,48 @@ impl CsrBuilder {
     }
 }
 
+/// How many variants each score is matched to and, with blocks, how many of them each block holds, by
+/// expanded column. A variant counts once however many of the score's rows name it.
+struct VariantCounts<'a> {
+    columns: Vec<u32>,
+    blocks: Option<&'a blocks::BlockPartition>,
+}
+
+impl<'a> VariantCounts<'a> {
+    fn new(num_scores: usize, blocks: Option<&'a blocks::BlockPartition>) -> Result<Self, PrepError> {
+        let len = num_scores.saturating_mul(blocks.map_or(1, |partition| partition.columns_per_score()));
+        let mut columns = Vec::new();
+        columns
+            .try_reserve_exact(len)
+            .map_err(|e| PrepError::Invariant(format!("Cannot allocate variant counts: {e}")))?;
+        columns.resize(len, 0u32);
+        Ok(Self { columns, blocks })
+    }
+
+    /// The column of the block that holds `key`, among a score's own.
+    fn block(&self, key: VariantKey) -> Option<usize> {
+        self.blocks.map(|partition| 1 + partition.assign(key) as usize)
+    }
+
+    /// Counts one more variant of `score`, in the block with column `block`.
+    #[inline(always)]
+    fn add(&mut self, score: ScoreColumnIndex, block: Option<usize>) {
+        let own = score.0 * self.blocks.map_or(1, |partition| partition.columns_per_score());
+        self.columns[own] += 1;
+        if let Some(block) = block {
+            self.columns[own + block] += 1;
+        }
+    }
+}
+
 /// Everything the merge-join builds, locus by locus in key order.
-struct JoinOutputs {
+struct JoinOutputs<'a> {
     required_bim_indices: Vec<BimRowIndex>,
     required_is_complex: Vec<u8>,
     csr_builder: CsrBuilder,
     baseline_missing_sum_by_score: Vec<f64>,
     baseline_errors: Vec<f64>,
-    score_variant_counts: Vec<u32>,
+    counts: VariantCounts<'a>,
     final_complex_rules: Vec<GroupedComplexRule>,
     /// The entries of the row being reconciled, reused across loci.
     row_entries: Vec<(ScoreColumnIndex, SimpleScoreAssignment)>,
@@ -451,8 +485,8 @@ struct JoinOutputs {
     report: Option<UnmatchedRows>,
 }
 
-impl JoinOutputs {
-    fn new(num_scores: usize) -> Result<Self, PrepError> {
+impl<'a> JoinOutputs<'a> {
+    fn new(num_scores: usize, blocks: Option<&'a blocks::BlockPartition>) -> Result<Self, PrepError> {
         let csr_builder = CsrBuilder::new()?;
         let mut baseline_missing_sum_by_score = Vec::new();
         baseline_missing_sum_by_score
@@ -470,17 +504,12 @@ impl JoinOutputs {
             csr_builder,
             baseline_missing_sum_by_score,
             baseline_errors,
-            score_variant_counts: vec![0u32; num_scores],
+            counts: VariantCounts::new(num_scores, blocks)?,
             final_complex_rules: Vec::new(),
             row_entries: Vec::new(),
-            row_keys: None,
+            row_keys: blocks.map(|_| Vec::new()),
             report: None,
         })
-    }
-
-    /// Keeps each row's locus so [`blocks::expand_plan`] can place it.
-    fn record_row_keys(&mut self) {
-        self.row_keys = Some(Vec::new());
     }
 
     /// Keeps the score weights the join does not score, for `--unmatched-report`.
@@ -567,6 +596,7 @@ impl JoinOutputs {
         bim_group: &[KeyedBimRecord],
         score_group: &[KeyedScoreRecord],
     ) -> Result<(), PrepError> {
+        let block = self.counts.block(key);
         // A single marker and a single weight need no temporary trees,
         // sets, context vectors, or match lists. Emit their CSR row in
         // exactly the same arithmetic and record order as grouped loci.
@@ -593,7 +623,7 @@ impl JoinOutputs {
                     &mut self.baseline_errors[score.score_column_index.0],
                     assignment.missing_correction,
                 );
-                self.score_variant_counts[score.score_column_index.0] += 1;
+                self.counts.add(score.score_column_index, block);
             }
             return Ok(());
         }
@@ -632,7 +662,7 @@ impl JoinOutputs {
                         assignment.missing_correction,
                     );
                     if previous != Some(column) {
-                        self.score_variant_counts[column.0] += 1;
+                        self.counts.add(column, block);
                     }
                     previous = Some(column);
                 }
@@ -686,7 +716,7 @@ impl JoinOutputs {
             (a.variant(), x.score_column_index) == (b.variant(), y.score_column_index)
         }) {
             let variant = group[0].0.variant();
-            self.score_variant_counts[group[0].1.score_column_index.0] += 1;
+            self.counts.add(group[0].1.score_column_index, block);
             let whole_site = group.iter().any(|(allele, _)| site.reads_whole_site(*allele));
             let mut rows = (0..bim_group.len()).filter(|&row| site.row_variants()[row] == variant);
             match (rows.next(), rows.next()) {
@@ -1499,10 +1529,7 @@ fn prepare_for_computation_with_retry(
 
     // Build final artifacts incrementally during Stage 3 to avoid materializing
     // genome-scale intermediate maps that duplicate the final CSR/rule structures.
-    let mut outputs = JoinOutputs::new(score_names.len())?;
-    if blocks.is_some() {
-        outputs.record_row_keys();
-    }
+    let mut outputs = JoinOutputs::new(score_names.len(), blocks)?;
     if unmatched_report.is_some() {
         outputs.record_unmatched();
     }
@@ -1526,10 +1553,7 @@ fn prepare_for_computation_with_retry(
             // Only a join that matched nothing reports what it walked past, so
             // walk the same rows the streaming way to describe them, counting
             // resolved score rows afresh.
-            outputs = JoinOutputs::new(score_names.len())?;
-            if blocks.is_some() {
-                outputs.record_row_keys();
-            }
+            outputs = JoinOutputs::new(score_names.len(), blocks)?;
             if unmatched_report.is_some() {
                 outputs.record_unmatched();
             }
@@ -1604,7 +1628,7 @@ fn prepare_for_computation_with_retry(
         csr_builder,
         mut baseline_missing_sum_by_score,
         baseline_errors,
-        score_variant_counts,
+        counts,
         final_complex_rules,
         row_keys,
         report,
@@ -1756,7 +1780,7 @@ fn prepare_for_computation_with_retry(
         required: required_bim_indices,
         complex: final_complex_rules,
         names: score_names,
-        counts: score_variant_counts,
+        counts: counts.columns,
         flags: required_is_complex,
         total_variants: total_variants_in_bim,
         starts: bim_boundaries
@@ -2119,6 +2143,30 @@ mod tests {
         assert!(rows.next().unwrap().is_ok());
         let error = rows.next().unwrap().unwrap_err();
         assert!(error.to_string().contains("b.bim"), "{error}");
+    }
+
+    #[test]
+    fn a_block_counts_a_variant_once_however_many_rows_name_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("panel");
+        // A plain site, and a multiallelic one split into two rows.
+        write_bim_fileset(&prefix, &["1 v 0 100 G A\n", "1 w 0 200 C A\n", "1 x 0 200 T A\n"], 1);
+        let weights = dir.path().join("weights.tsv");
+        // Two rows name 1:100 G/A. Two name 1:200 C/A, one of them by the site's REF, which waits
+        // on both rows of the site.
+        std::fs::write(
+            &weights,
+            "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t0.5\n1:100\tA\tG\t0.25\n1:200\tA\tC\t1\n1:200\tC\tA\t2\n1:200\tT\tA\t4\n",
+        )
+        .unwrap();
+        let partition = blocks::BlockPartition::from_bed_text("1\t0\t150\n1\t150\t250\n").unwrap();
+        let prep = prepare_for_computation_with_blocks(
+            &[prefix], &[weights], None, None, Some(&partition), None, None,
+        )
+        .unwrap();
+        assert_eq!(prep.score_names, ["S", "S_b0000", "S_b0001", "S_b0002"]);
+        assert_eq!(prep.complex_rules.len(), 1);
+        assert_eq!(prep.score_variant_counts, [3, 0, 1, 2]);
     }
 
     fn write_bim_fileset(prefix: &Path, rows: &[&str], people: usize) {
