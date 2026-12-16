@@ -224,7 +224,8 @@ def cases():
                 plink2=(flag, table + ".tsv", "", PLINK2_TOLERANCE))
         add("terms/%s" % geno, "large", [("terms", {"geno": geno}, "")], truth={"sex": "tenth_sex.txt"})
     add("fit/tenth.vcf.gz", "large", [fit("tenth.vcf.gz")])
-    add("score/tenth.bed/5000-scores", "large", score("tenth.bed", "many"))
+    add("score/tenth.bed/5000-scores", "large", score("tenth.bed", "many"),  # plink2 checks the first
+        plink2=("--bfile tenth", "many/M0000.tsv", "", PLINK2_TOLERANCE))
     add("score/single.bed/one", "large", score("single.bed", "one.tsv"),
         plink2=("--bfile single", "one.tsv", "", PLINK2_TOLERANCE))
     add("score/cohort.bed/keep-one", "large", score("cohort.bed", "one.tsv", "--keep single.txt"),
@@ -243,6 +244,10 @@ def cases():
     for table in ["one", "sparse", "hundred", "common", "rare"]:
         add("score/cohort.bed/" + table, "huge", score("cohort.bed", table + ".tsv"),
             plink2=("--bfile cohort", table + ".tsv", "", PLINK2_TOLERANCE))
+    add("score/genome.bed/million", "huge", score("genome.bed", "million.tsv"),
+        plink2=("--bfile genome", "million.tsv", "", PLINK2_TOLERANCE))
+    add("score/array.bed/14-million-weights", "huge", score("array.bed", "heavy"),
+        plink2=("--bfile array", "heavy/S0000.tsv", "", PLINK2_TOLERANCE))
     return out
 
 
@@ -388,6 +393,7 @@ FILESETS = {".bed": (".bed", ".bim", ".fam"), ".pgen": (".pgen", ".pvar", ".psam
 def is_named(name, word):
     """Whether a word of a command line needs the file. A word with a format needs no other format of that name:
     a program that read the .bed instead of the .pgen it was given would go unnoticed."""
+    word = word.split("/")[0]
     base, others = stem(word), ()
     if base != word:
         others = tuple(e for ext, members in FILESETS.items() if ext != word[len(base):] for e in members)
@@ -615,8 +621,11 @@ TRUTH = {"scores": compare_truth, "sex": compare_sex, "predictions": compare_mod
 def compare_plink2(sscore, plink, tolerance):
     """gnomon's average is the sum over the called sites divided by their number; plink2's count is of alleles."""
     ours, theirs = averages(sscore), {}
-    names = [n[:-4] for n in next(iter(ours.values())) if n.endswith("_AVG")]
     lines = [l.split("\t") for l in as_text(plink)]
+    names = [n[:-4] for n in lines[0] if n.endswith("_SUM") and n != "NAMED_ALLELE_DOSAGE_SUM"]
+    lost = [n for n in names if n + "_AVG" not in next(iter(ours.values()))]
+    if lost or not names:
+        return 1.0, "the scores that plink2 has are not there: " + " ".join(lost)
     for row in lines[1:]:
         record = dict(zip(lines[0], row))
         called = int(record["ALLELE_CT"]) / 2.0

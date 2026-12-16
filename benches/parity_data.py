@@ -712,11 +712,31 @@ def cohort_with_scores(root, rng, n, *shape, **options):
     return sites
 
 
+def genome(prefix, rng, count):
+    """One person's .bed of many variants; returns every tenth site."""
+    pairs, sites = [(a, b) for a in BASES for b in BASES if a != b], []
+    with open(prefix + ".bed", "wb") as bed, open(prefix + ".bim", "w") as bim:
+        bed.write(b"\x6c\x1b\x01")
+        for c in range(1, 23):
+            n = count // 22 + (c <= count % 22)
+            bed.write(bytes(rng.choices((0, 2, 3, 1), (10, 20, 69, 1), k=n)))
+            here = [(str(c), 10000 + i * (100000000 // c // n)) + pair for i, pair in enumerate(rng.choices(pairs, k=n))]
+            bim.write("".join("%s\t%s:%d\t0\t%d\t%s\t%s\n" % (chrom, chrom, pos, pos, alt, ref) for chrom, pos, ref, alt in here))
+            sites += here[::10]
+    write(prefix + ".fam", "0 ME 0 0 2 -9\n")
+    return sites
+
+
 def huge(root):
     rng = random.Random(8)
     sites = cohort_with_scores(root, rng, 500000, 20000, rare=lambda pos: pos % 2)
     for name, odd in [("common", 0), ("rare", 1)]:
         random_score("%s/%s.tsv" % (root, name), rng, [s for s in sites if s[1] % 2 == odd], [name.upper()])
+    random_score(root + "/million.tsv", rng, genome(root + "/genome", rng, 10000000), ["MILLION"])
+    sites = cohort(root + "/array", rng, 3000, 500000)
+    os.mkdir(root + "/heavy")  # 5,000 scores of 20 to 20,000 rows, about 14 million weights
+    for i in range(5000):
+        random_score(root + "/heavy/S%04d.tsv" % i, rng, sorted(rng.sample(sites, int(20 * 1000 ** rng.random()))), ["S%04d" % i])
 
 
 def large(root):
