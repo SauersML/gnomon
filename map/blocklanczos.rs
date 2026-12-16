@@ -107,6 +107,27 @@
 //! None of this touches the iteration itself, which runs the same arithmetic
 //! either way.
 //!
+//! # Passes that need not be exact
+//!
+//! If the pass over block `j` returns `C·Q_j + E_j`, the recurrence describes
+//! the operator up to those errors, and a Ritz pair's true residual differs from
+//! the projected one by `Σ_j E_j s_j`. The weight `s_j` of a Ritz vector in block
+//! `j` falls as the solve converges: late blocks only correct what early ones
+//! found. So early passes have to be accurate and late ones do not (inexact
+//! Krylov methods: Bouras & Frayssé; Simoncini & Szyld). Once the residual is
+//! small enough that a coarse pass is predicted to cost a tenth of the
+//! tolerance, the solver uses [`BlockOperator::apply_block_coarse`].
+//!
+//! The prediction only chooses the pass. What counts is measured afterwards from
+//! the weights themselves: `‖E‖·Σ‖s_j‖` over the coarse blocks is added to the
+//! residual that is tested and reported, which then bounds the true one. Should
+//! that term alone keep a pair above the tolerance, the solve restarts from its
+//! Ritz block and stays exact.
+//!
+//! `T` must not average a coarse column with its mirror image, since that would
+//! put half of `E_j` into the rows of converged vectors, undamped. The entry
+//! from the earlier column is taken for both.
+//!
 //! # Clustered spectra
 //!
 //! Oversampling means `θ_{k+1}` is always computed, so the solver can see the
@@ -175,6 +196,10 @@ const UNRESOLVABLE_ALLOWANCE: f64 = 4.0;
 /// far below any `residual_tol` a fit uses.
 const RESOLVED_RESIDUAL: f64 = 1e-12;
 
+/// Share of `residual_tol` that the error of a coarse pass may be predicted to
+/// cost before the solver asks for one.
+const COARSE_SHARE: f64 = 0.1;
+
 /// A covariance operator whose block application costs one data pass.
 pub trait BlockOperator {
     type Error;
@@ -215,6 +240,23 @@ pub trait BlockOperator {
     /// anyway. See [`BlockKrylovOutcome::factor_products`].
     fn factor_rows(&self) -> Option<usize> {
         None
+    }
+
+    /// Bound on `‖E‖₂/‖C‖₂` for the error `E` of [`Self::apply_block_coarse`],
+    /// for an operator that has a cheaper, less accurate application.
+    fn coarse_error(&self) -> Option<f64> {
+        None
+    }
+
+    /// [`Self::apply_block`] to within [`Self::coarse_error`]. The solver calls
+    /// it only when that is `Some`.
+    fn apply_block_coarse(
+        &self,
+        out: MatMut<'_, f64>,
+        factor: Option<MatMut<'_, f64>>,
+        q: MatRef<'_, f64>,
+    ) -> Result<(), Self::Error> {
+        self.apply_block(out, factor, q)
     }
 }
 
@@ -388,7 +430,10 @@ enum PreviousTop {
     /// `K_new`'s leading `dim` columns are exactly `K_old`, so zero-padding
     /// these expresses the same vectors in the new basis and the overlap is a
     /// projected-size GEMM.
-    Coefficients { s: Mat<f64>, dim: usize },
+    Coefficients {
+        s: Mat<f64>,
+        dim: usize,
+    },
     /// Sample-space copy. A restart rebuilds the basis from scratch, so the
     /// prefix relation is gone and the comparison has to happen in `n`. That
     /// costs one lift per restart, not one per pass.
@@ -443,6 +488,7 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
     let mut start = random_start_block(n, width, params.seed);
     orthonormalize(start.as_mut(), None);
     let factor_rows = op.factor_rows();
+    let mut coarse_error = op.coarse_error();
 
     'restart: loop {
         // Depth limits, in bytes, recomputed here rather than once up front:
@@ -488,6 +534,11 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
         // over this basis. A restart changes the recurrence, so a rate measured
         // across one describes neither basis.
         let mut boundary_history: Vec<(Option<f64>, f64)> = Vec::new();
+        // The worst relative residual over this basis, times `θ₁/θ` of the last
+        // certified pair: what a unit of coarse error would cost the next pass.
+        let mut exposure = f64::INFINITY;
+        // The first block a coarse pass was applied to; later ones are coarse too.
+        let mut coarse_from: Option<usize> = None;
 
         for depth in 0..max_depth {
             if passes >= params.max_passes {
@@ -514,11 +565,18 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
 
             // --- the one expensive step: a single pass over the genotypes ---
             let mut z = Mat::<f64>::zeros(n, width);
-            op.apply_block(
-                z.as_mut(),
-                image.as_mut().map(|image| image.as_mut()),
-                blocks[depth].as_ref(),
-            )
+            if coarse_from.is_none()
+                && coarse_error
+                    .is_some_and(|error| error * exposure <= COARSE_SHARE * params.residual_tol)
+            {
+                coarse_from = Some(depth);
+            }
+            let factor = image.as_mut().map(|image| image.as_mut());
+            if coarse_from.is_some() {
+                op.apply_block_coarse(z.as_mut(), factor, blocks[depth].as_ref())
+            } else {
+                op.apply_block(z.as_mut(), factor, blocks[depth].as_ref())
+            }
             .map_err(BlockKrylovError::Operator)?;
             passes += 1;
             if let (Some(retained), Some(image)) = (images.as_mut(), image) {
@@ -584,7 +642,8 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             // --- Rayleigh–Ritz on the true projected operator ---
             let dim = (depth + 1) * width;
             let window = h.as_ref().submatrix(0, 0, dim, dim);
-            let t = symmetric_part(window);
+            let exact_dim = coarse_from.map_or(dim, |from| from * width);
+            let t = symmetric_part(window, exact_dim, width);
             let (theta, s) = dense_eigen_desc(t.as_ref())?;
 
             let available = theta.len();
@@ -597,27 +656,42 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             let (certified, splits_cluster) =
                 certification_span(&theta, output, guard, params.cluster_gap);
 
-            let boundary_gap = if available > output
-                && output > 0
-                && theta[output - 1].abs() > RITZ_SCALE_FLOOR
-            {
-                Some((theta[output - 1] - theta[output]) / theta[output - 1].abs())
-            } else {
-                None
-            };
+            let boundary_gap =
+                if available > output && output > 0 && theta[output - 1].abs() > RITZ_SCALE_FLOOR {
+                    Some((theta[output - 1] - theta[output]) / theta[output - 1].abs())
+                } else {
+                    None
+                };
 
             // Residuals from the projection alone — no extra genome pass.
             let residuals =
                 ritz_residuals(window, &theta, beta.as_ref(), s.as_ref(), certified, width);
+            let blurs = match (coarse_from, coarse_error) {
+                (Some(from), Some(error)) => coarse_residuals(
+                    s.as_ref(),
+                    certified,
+                    from..depth + 1,
+                    width,
+                    error * theta[0].abs(),
+                ),
+                _ => vec![0.0; certified],
+            };
+            let scale = |idx: usize| theta[idx].abs().max(RITZ_SCALE_FLOOR);
             let relative: Vec<f64> = residuals
                 .iter()
+                .zip(&blurs)
                 .enumerate()
-                .map(|(idx, residual)| residual / theta[idx].abs().max(RITZ_SCALE_FLOOR))
+                .map(|(idx, (residual, blur))| (residual + blur) / scale(idx))
                 .collect();
+            let blurred = blurs
+                .iter()
+                .enumerate()
+                .any(|(idx, blur)| blur / scale(idx) > params.residual_tol);
             let max_relative = relative
                 .iter()
                 .fold(0.0f64, |worst, value| worst.max(*value));
             boundary_history.push((boundary_gap, relative[output - 1]));
+            exposure = max_relative * theta[0].abs() / scale(certified - 1);
 
             let mut coefficients = Mat::<f64>::zeros(dim, guard);
             copy_into(&mut coefficients, s.as_ref(), dim, guard);
@@ -681,8 +755,12 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             // and the collapsed ones only make the residual estimate
             // conservative (‖Q v‖ ≤ ‖v‖ when Q has zero columns), so the
             // residual test remains the authority on convergence.
-            let exhausted = rank == 0
-                || residual_norm <= f64::EPSILON * 64.0 * (dim as f64).sqrt() * image_norm;
+            let roundoff = f64::EPSILON * 64.0 * (dim as f64).sqrt();
+            let floor = match (coarse_from, coarse_error) {
+                (Some(_), Some(error)) => error.max(roundoff),
+                _ => roundoff,
+            };
+            let exhausted = rank == 0 || residual_norm <= floor * image_norm;
             // ...and it stays the authority when the space is spent. Exhaustion
             // is complete only in exact arithmetic; on a rank-deficient operator
             // (fewer variants than samples) the basis covers the range with
@@ -718,14 +796,18 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 ));
             }
 
-            if exhausted {
+            if exhausted || blurred {
+                if blurred {
+                    coarse_error = None;
+                }
                 // No further pass can add a direction to this basis, so the
                 // only way forward is a fresh one: restart from the lifted Ritz
                 // block, which starts inside the range and refines the pairs
                 // the way subspace iteration does. The pass ceiling still
                 // bounds the work; at the ceiling the outcome is reported as
                 // it is, unconverged.
-                let (outcome, retained) = finish(&blocks, images.as_deref(), &current, width, n, restarts);
+                let (outcome, retained) =
+                    finish(&blocks, images.as_deref(), &current, width, n, restarts);
                 if passes >= params.max_passes {
                     return Ok(outcome);
                 }
@@ -746,7 +828,8 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 && boundary_gap.is_some_and(|gap| gap < params.cluster_gap)
                 && width < width_cap
             {
-                let (outcome, retained) = finish(&blocks, images.as_deref(), &current, width, n, restarts);
+                let (outcome, retained) =
+                    finish(&blocks, images.as_deref(), &current, width, n, restarts);
                 previous = PreviousTop::Lifted(leading_columns(&retained, current.certified));
                 best = Some(outcome);
                 widened = true;
@@ -761,7 +844,14 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             // later. See `boundary_unresolvable`.
             if enough_passes
                 && params.stop_when_unresolvable
-                && boundary_unresolvable(&boundary_history, &relative, &theta, output, passes, &params)
+                && boundary_unresolvable(
+                    &boundary_history,
+                    &relative,
+                    &theta,
+                    output,
+                    passes,
+                    &params,
+                )
             {
                 blocks.truncate(depth + 1);
                 return Ok(finish_returning(
@@ -782,7 +872,8 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 // it, so what the basis had converged is kept rather than
                 // regenerated from the same deterministic padding.
                 let current = stage.take().expect("stage was set immediately above");
-                let (outcome, retained) = finish(&blocks, images.as_deref(), &current, width, n, restarts);
+                let (outcome, retained) =
+                    finish(&blocks, images.as_deref(), &current, width, n, restarts);
                 previous = PreviousTop::Lifted(leading_columns(&retained, current.certified));
                 best = Some(outcome);
                 start = restart_block(&retained, n, width, params.seed, restarts);
@@ -806,10 +897,13 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
         break;
     }
 
-    best.map(|outcome| BlockKrylovOutcome { restarts, ..outcome })
-        .ok_or(BlockKrylovError::Invalid(
-            "block Krylov solver produced no Ritz pairs",
-        ))
+    best.map(|outcome| BlockKrylovOutcome {
+        restarts,
+        ..outcome
+    })
+    .ok_or(BlockKrylovError::Invalid(
+        "block Krylov solver produced no Ritz pairs",
+    ))
 }
 
 /// Lift the projected answer into sample space.
@@ -1256,15 +1350,43 @@ fn leading_columns(mat: &Mat<f64>, cols: usize) -> Mat<f64> {
 /// orthonormal `S`, both of which the rest of this module assumes. The part
 /// removed here is not discarded: `H s − θ s = (H − T)s` is one of the two
 /// terms of the residual, so it is measured rather than assumed away.
-fn symmetric_part(h: MatRef<'_, f64>) -> Mat<f64> {
+///
+/// Only the leading `exact` columns come from exact passes. An entry between two
+/// blocks of `width` that touches a later column is taken from the earlier one.
+fn symmetric_part(h: MatRef<'_, f64>, exact: usize, width: usize) -> Mat<f64> {
     let dim = h.nrows();
     let mut t = Mat::<f64>::zeros(dim, dim);
     for col in 0..dim {
         for row in 0..dim {
-            t[(row, col)] = 0.5 * (h[(row, col)] + h[(col, row)]);
+            let (early, late) = (row.min(col), row.max(col));
+            t[(row, col)] = if late >= exact && early / width != late / width {
+                h[(late, early)]
+            } else {
+                0.5 * (h[(row, col)] + h[(col, row)])
+            };
         }
     }
     t
+}
+
+/// `error·Σ_j ‖s_j‖` over the `coarse` blocks, for the leading `keep` columns of
+/// `s`: the most that the errors of those passes can add to each residual.
+fn coarse_residuals(
+    s: MatRef<'_, f64>,
+    keep: usize,
+    coarse: std::ops::Range<usize>,
+    width: usize,
+    error: f64,
+) -> Vec<f64> {
+    (0..keep)
+        .map(|col| {
+            let weight: f64 = coarse
+                .clone()
+                .map(|block| frobenius_norm(s.submatrix(block * width, col, width, 1)))
+                .sum();
+            error * weight
+        })
+        .collect()
 }
 
 fn dense_eigen_desc<E>(mat: MatRef<'_, f64>) -> Result<(Vec<f64>, Mat<f64>), BlockKrylovError<E>> {
@@ -1609,7 +1731,10 @@ mod tests {
             let outcome = block_krylov_eigen(&op, k, params).expect("solver runs");
 
             assert_eq!(outcome.passes, budget);
-            assert_eq!(outcome.certified_components, k, "no cluster at this boundary");
+            assert_eq!(
+                outcome.certified_components, k,
+                "no cluster at this boundary"
+            );
 
             let measured = measured_relative_residual(&op, &outcome);
             assert!(
@@ -1769,7 +1894,9 @@ mod tests {
             outcome.certified_components
         );
         assert_eq!(outcome.vectors.ncols(), 5, "only k is returned");
-        let gap = outcome.boundary_gap.expect("the boundary gap was observable");
+        let gap = outcome
+            .boundary_gap
+            .expect("the boundary gap was observable");
         assert!(gap.abs() < params.cluster_gap, "boundary gap {gap}");
         assert!(outcome.converged, "the cluster's span still converges");
         assert_values_match(&outcome.values, &spectrum, 1e-6);
@@ -1862,7 +1989,10 @@ mod tests {
         params.max_passes = 16;
         let outcome = block_krylov_eigen(&op, 6, params).expect("solver runs");
 
-        assert!(outcome.restarts >= 1, "the budget should have forced a restart");
+        assert!(
+            outcome.restarts >= 1,
+            "the budget should have forced a restart"
+        );
         assert!(
             outcome.converged,
             "restarting is a memory strategy, not a reason to give up: residual {}, delta {}",
@@ -1937,7 +2067,10 @@ mod tests {
         params.block_width = 400;
         params.min_passes = 4;
         let outcome = block_krylov_eigen(&op, k, params).expect("solver runs");
-        assert!(outcome.restarts >= 1, "the dense ceiling should have forced a restart");
+        assert!(
+            outcome.restarts >= 1,
+            "the dense ceiling should have forced a restart"
+        );
         assert!(outcome.converged);
         assert_factor_products_match(&op, &outcome);
     }
@@ -1958,7 +2091,10 @@ mod tests {
             factor: Option<MatMut<'_, f64>>,
             q: MatRef<'_, f64>,
         ) -> Result<(), Self::Error> {
-            assert!(factor.is_none(), "an operator with no factor is never asked for one");
+            assert!(
+                factor.is_none(),
+                "an operator with no factor is never asked for one"
+            );
             self.0.apply_block(out, None, q)
         }
     }
@@ -1985,6 +2121,117 @@ mod tests {
             for row in 0..factored.vectors.nrows() {
                 assert_eq!(factored.vectors[(row, col)], plain.vectors[(row, col)]);
             }
+        }
+    }
+
+    /// The same operator with a coarse application: every entry of the image is
+    /// moved by pseudo-random noise of `error` relative to the operator's norm.
+    struct Coarse<'a> {
+        exact: &'a ReflectedSpectrum,
+        error: f64,
+        /// How much of `error` the noise really is.
+        noise: f64,
+        coarse_passes: std::cell::Cell<usize>,
+    }
+
+    impl BlockOperator for Coarse<'_> {
+        type Error = std::convert::Infallible;
+
+        fn dim(&self) -> usize {
+            self.exact.dim()
+        }
+
+        fn apply_block(
+            &self,
+            out: MatMut<'_, f64>,
+            factor: Option<MatMut<'_, f64>>,
+            q: MatRef<'_, f64>,
+        ) -> Result<(), Self::Error> {
+            self.exact.apply_block(out, factor, q)
+        }
+
+        fn coarse_error(&self) -> Option<f64> {
+            Some(self.error)
+        }
+
+        fn apply_block_coarse(
+            &self,
+            mut out: MatMut<'_, f64>,
+            factor: Option<MatMut<'_, f64>>,
+            q: MatRef<'_, f64>,
+        ) -> Result<(), Self::Error> {
+            let pass = self.coarse_passes.get() + 1;
+            self.coarse_passes.set(pass);
+            self.exact.apply_block(out.rb_mut(), factor, q)?;
+            let noise = random_start_block(q.nrows(), q.ncols(), pass as u64);
+            // `‖noise‖_F` bounds its spectral norm.
+            let scale = self.noise * self.exact.spectrum[0] / frobenius_norm(noise.as_ref());
+            for col in 0..q.ncols() {
+                for row in 0..q.nrows() {
+                    out[(row, col)] += scale * noise[(row, col)];
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn coarse_passes_cost_neither_passes_nor_accuracy() {
+        let n = 1500;
+        let spectrum = geometric(n, 0.9, 1.0);
+        let op = reflected(spectrum.clone(), 15);
+        let params = BlockKrylovParams::auto(6, n, 1 << 30);
+        let exact = block_krylov_eigen(&op, 6, params).expect("exact run");
+        let coarse = Coarse {
+            exact: &op,
+            error: 1e-6,
+            noise: 1e-6,
+            coarse_passes: std::cell::Cell::new(0),
+        };
+        let mixed = block_krylov_eigen(&coarse, 6, params).expect("mixed run");
+
+        assert!(coarse.coarse_passes.get() >= 2, "no pass was coarse");
+        assert!(exact.converged && mixed.converged);
+        assert_eq!(mixed.restarts, 0);
+        assert!(
+            mixed.passes <= exact.passes + 1,
+            "{} passes against {}",
+            mixed.passes,
+            exact.passes
+        );
+        let measured = measured_relative_residual(&op, &mixed);
+        assert!(
+            measured <= mixed.max_relative_residual && mixed.max_relative_residual <= 1e-6,
+            "the true residual is {measured}, the reported one {}",
+            mixed.max_relative_residual
+        );
+        assert_values_match(&mixed.values, &spectrum, 1e-11);
+    }
+
+    #[test]
+    fn a_coarse_pass_worse_than_its_prediction_ends_in_an_exact_solve() {
+        // The bound claims far more error than the tolerance, so whatever the
+        // coarse passes contribute has to be thrown away again.
+        let n = 1500;
+        let spectrum = geometric(n, 0.9, 1.0);
+        let op = reflected(spectrum.clone(), 16);
+        let mut params = BlockKrylovParams::auto(6, n, 1 << 30);
+        params.residual_tol = 1e-9;
+        params.mev_tol = 1e-9;
+        for error in [1e-3, 1e-6, 1e-8] {
+            let coarse = Coarse {
+                exact: &op,
+                error,
+                noise: error,
+                coarse_passes: std::cell::Cell::new(0),
+            };
+            let outcome = block_krylov_eigen(&coarse, 6, params).expect("solver runs");
+            assert!(outcome.converged, "error {error}");
+            let measured = measured_relative_residual(&op, &outcome);
+            assert!(
+                measured <= 1e-9,
+                "error {error}: the true residual is {measured}"
+            );
         }
     }
 
@@ -2017,18 +2264,27 @@ mod tests {
             early.max_relative_residual,
             early.boundary_gap
         );
-        assert!(early.boundary_gap.is_some_and(|gap| gap < params.cluster_gap));
+        assert!(
+            early
+                .boundary_gap
+                .is_some_and(|gap| gap < params.cluster_gap)
+        );
         assert!(early.max_relative_residual > params.residual_tol);
         assert_values_match(&early.values[..4], &[164.0, 162.0, 160.0, 155.0], 1e-12);
         let exact = op.exact_basis(4);
         for col in 0..4 {
-            let overlap: f64 = (0..n).map(|row| exact[(row, col)] * early.vectors[(row, col)]).sum();
+            let overlap: f64 = (0..n)
+                .map(|row| exact[(row, col)] * early.vectors[(row, col)])
+                .sum();
             let sign = overlap.signum();
             let distance = (0..n)
                 .map(|row| (early.vectors[(row, col)] - sign * exact[(row, col)]).powi(2))
                 .sum::<f64>()
                 .sqrt();
-            assert!(distance <= 1e-10, "axis {col} is {distance:e} from the exact eigenvector");
+            assert!(
+                distance <= 1e-10,
+                "axis {col} is {distance:e} from the exact eigenvector"
+            );
         }
 
         // The rule projects against the passes left, so a lower ceiling stops
@@ -2050,7 +2306,10 @@ mod tests {
         assert_eq!(ceiling.subspace_delta, early.subspace_delta);
         assert_eq!(ceiling.boundary_gap, early.boundary_gap);
         assert_eq!(ceiling.certified_components, early.certified_components);
-        assert_eq!(ceiling.truncation_splits_cluster, early.truncation_splits_cluster);
+        assert_eq!(
+            ceiling.truncation_splits_cluster,
+            early.truncation_splits_cluster
+        );
         assert_eq!(ceiling.values, early.values);
         for col in 0..early.vectors.ncols() {
             for row in 0..n {
@@ -2099,7 +2358,10 @@ mod tests {
         let params = BlockKrylovParams::auto(3, n, 1 << 30);
         let outcome = block_krylov_eigen(&op, 3, params).expect("solver runs");
 
-        assert!(outcome.converged, "an invariant subspace is a complete answer");
+        assert!(
+            outcome.converged,
+            "an invariant subspace is a complete answer"
+        );
         assert!(
             outcome.passes <= 3,
             "exhaustion should be seen almost immediately, took {}",
@@ -2160,11 +2422,19 @@ mod tests {
 
         let mut r = Mat::<f64>::zeros(width, width);
         let rank = orthonormalize(block.as_mut(), Some(r.as_mut()));
-        assert_eq!(rank, width - 2, "both duplicates must be reported as collapsed");
+        assert_eq!(
+            rank,
+            width - 2,
+            "both duplicates must be reported as collapsed"
+        );
 
         for col in [5usize, 13] {
             for row in 0..n {
-                assert_eq!(block[(row, col)], 0.0, "collapsed column {col} must be zeroed");
+                assert_eq!(
+                    block[(row, col)],
+                    0.0,
+                    "collapsed column {col} must be zeroed"
+                );
             }
         }
 
@@ -2208,7 +2478,11 @@ mod tests {
         // R is upper triangular.
         for col in 0..width {
             for row in (col + 1)..width {
-                assert_eq!(r[(row, col)], 0.0, "R is not upper triangular at ({row},{col})");
+                assert_eq!(
+                    r[(row, col)],
+                    0.0,
+                    "R is not upper triangular at ({row},{col})"
+                );
             }
         }
     }
@@ -2239,7 +2513,10 @@ mod tests {
         assert_eq!(certification_span(&clean, 7, 7, tol), (7, false));
 
         // A spectrum with no scale is not a cluster.
-        assert_eq!(certification_span(&[0.0, 0.0, 0.0, 0.0], 2, 4, tol), (2, false));
+        assert_eq!(
+            certification_span(&[0.0, 0.0, 0.0, 0.0], 2, 4, tol),
+            (2, false)
+        );
     }
 
     #[test]
@@ -2301,7 +2578,10 @@ mod tests {
         let first = block_krylov_eigen(&op, 4, params).expect("first run");
         let second = block_krylov_eigen(&op, 4, params).expect("second run");
 
-        assert!(first.restarts >= 1, "this run should exercise the restart path");
+        assert!(
+            first.restarts >= 1,
+            "this run should exercise the restart path"
+        );
         assert_eq!(first.passes, second.passes);
         assert_eq!(first.restarts, second.restarts);
         assert_eq!(first.values, second.values, "eigenvalues must be identical");

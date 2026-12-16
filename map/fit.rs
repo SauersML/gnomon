@@ -3,7 +3,9 @@ use super::blocklanczos::{
     orthonormalize,
 };
 use super::io::plink_standardized_code_values;
-use super::packed::{covariance_product, gram_product, serves as packed_serves};
+use super::packed::{
+    Precision, SINGLE_PRODUCT_ERROR, covariance_product, gram_product, serves as packed_serves,
+};
 use super::partitioned::{
     add_gram_lower, add_mul_rows_in_chunks, gram_rows, gram_rows_in_chunks, mul_rows,
     self_adjoint_eigen_seq,
@@ -3836,14 +3838,15 @@ where
     fn n_samples(&self) -> usize {
         self.n_samples
     }
-}
 
-impl<'a, S, P> StandardizedCovarianceOp<'a, S, P>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
+    /// Counts one more pass and tells the progress display.
+    fn begin_pass(&self, passes: &AtomicUsize, max_passes: usize) {
+        let pass = passes.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        if let Some(progress) = self.progress.as_ref() {
+            progress.begin_pass(pass, max_passes);
+        }
+    }
+
     /// `out ← C·rhs`, and, when `factor` is given, `factor ← Xᵀ·rhs` for the
     /// standardized (and LD-weighted) genotypes `X` with `C = XXᵀ/(n−1)`.
     ///
@@ -3875,6 +3878,7 @@ where
             out.rb_mut(),
             factor.as_mut().map(|factor| factor.rb_mut()),
             rhs,
+            Precision::Double,
         ) {
             return Ok(());
         }
@@ -4135,6 +4139,8 @@ where
 {
     inner: &'a StandardizedCovarianceOp<'b, S, P>,
     par: Par,
+    /// Whether the source's 2-bit codes serve the products.
+    packed: bool,
     pass: AtomicUsize,
     max_passes: usize,
 }
@@ -4161,11 +4167,30 @@ where
         factor: Option<MatMut<'_, f64>>,
         q: MatRef<'_, f64>,
     ) -> Result<(), Self::Error> {
-        let pass = self.pass.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        if let Some(progress) = self.inner.progress.as_ref() {
-            progress.begin_pass(pass, self.max_passes);
-        }
+        self.inner.begin_pass(&self.pass, self.max_passes);
         self.inner.apply_with_factor(out, factor, q, self.par)
+    }
+
+    fn coarse_error(&self) -> Option<f64> {
+        self.packed.then_some(SINGLE_PRODUCT_ERROR)
+    }
+
+    fn apply_block_coarse(
+        &self,
+        mut out: MatMut<'_, f64>,
+        factor: Option<MatMut<'_, f64>>,
+        q: MatRef<'_, f64>,
+    ) -> Result<(), Self::Error> {
+        self.inner.begin_pass(&self.pass, self.max_passes);
+        out.fill(0.0);
+        if self
+            .inner
+            .try_apply_hardcall_packed(out, factor, q, Precision::Single)
+        {
+            Ok(())
+        } else {
+            Err(packed_view_lost())
+        }
     }
 }
 
@@ -4223,7 +4248,8 @@ where
     // is `p × b` a pass where the sample side's is `n × b`. At 500,000 samples
     // and 10,000 variants that is 23 MiB of basis in place of 1.1 GiB.
     let variants = operator.observed_variants;
-    if variants < n && operator.packed_gram_available() {
+    let packed = operator.packed_gram_available();
+    if variants < n && packed {
         return compute_variant_side_eigenpairs(
             operator,
             requested.min(variants),
@@ -4239,6 +4265,7 @@ where
     let block_operator = StreamingBlockOperator {
         inner: operator,
         par,
+        packed,
         pass: AtomicUsize::new(0),
         max_passes: params.max_passes,
     };
@@ -4366,10 +4393,36 @@ where
         _factor: Option<MatMut<'_, f64>>,
         q: MatRef<'_, f64>,
     ) -> Result<(), Self::Error> {
-        let pass = self.pass.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        if let Some(progress) = self.inner.progress.as_ref() {
-            progress.begin_pass(pass, self.max_passes);
-        }
+        self.apply(out, q, Precision::Double)
+    }
+
+    fn coarse_error(&self) -> Option<f64> {
+        Some(SINGLE_PRODUCT_ERROR)
+    }
+
+    fn apply_block_coarse(
+        &self,
+        out: MatMut<'_, f64>,
+        _factor: Option<MatMut<'_, f64>>,
+        q: MatRef<'_, f64>,
+    ) -> Result<(), Self::Error> {
+        self.apply(out, q, Precision::Single)
+    }
+}
+
+impl<S, P> VariantSideBlockOperator<'_, '_, S, P>
+where
+    S: VariantBlockSource + Send,
+    S::Error: Error + Send + Sync + 'static,
+    P: FitProgressObserver + Send + Sync + 'static,
+{
+    fn apply(
+        &self,
+        out: MatMut<'_, f64>,
+        q: MatRef<'_, f64>,
+        precision: Precision,
+    ) -> Result<(), HwePcaError> {
+        self.inner.begin_pass(&self.pass, self.max_passes);
         let mut image = self
             .image
             .lock()
@@ -4379,16 +4432,18 @@ where
         }
         if self
             .inner
-            .try_apply_gram_packed(image.as_mut(), Some(out), q)
+            .try_apply_gram_packed(image.as_mut(), Some(out), q, precision)
         {
             Ok(())
         } else {
-            Err(HwePcaError::Eigen(
-                "the packed genotype view stopped serving the variant-side covariance product"
-                    .into(),
-            ))
+            Err(packed_view_lost())
         }
     }
+}
+
+/// The error of a source that served 2-bit products and then stopped.
+fn packed_view_lost() -> HwePcaError {
+    HwePcaError::Eigen("the packed genotype view stopped serving covariance products".into())
 }
 
 /// Top eigenpairs of the sample covariance, solved on the variant side.
@@ -4462,10 +4517,13 @@ where
     let mut vectors = Mat::<f64>::zeros(n, keep);
     let mut images = Mat::<f64>::zeros(variants, keep);
     for _ in 0..2 {
-        if !operator.try_apply_gram_packed(vectors.as_mut(), Some(images.as_mut()), rhs.as_ref()) {
-            return Err(HwePcaError::Eigen(
-                "the packed genotype view stopped serving the variant-side lift".into(),
-            ));
+        if !operator.try_apply_gram_packed(
+            vectors.as_mut(),
+            Some(images.as_mut()),
+            rhs.as_ref(),
+            Precision::Double,
+        ) {
+            return Err(packed_view_lost());
         }
         std::mem::swap(&mut rhs, &mut images);
     }
@@ -4529,6 +4587,7 @@ where
         out: MatMut<'_, f64>,
         factor: Option<MatMut<'_, f64>>,
         rhs: MatRef<'_, f64>,
+        precision: Precision,
     ) -> bool {
         let mut guard = self
             .source
@@ -4556,6 +4615,7 @@ where
             rhs,
             out,
             factor,
+            precision,
             &progress,
         )
     }
@@ -4569,6 +4629,7 @@ where
         image: MatMut<'_, f64>,
         out: Option<MatMut<'_, f64>>,
         rhs: MatRef<'_, f64>,
+        precision: Precision,
     ) -> bool {
         let mut guard = self
             .source
@@ -4596,6 +4657,7 @@ where
             rhs,
             image,
             out,
+            precision,
             &progress,
         )
     }
@@ -5455,7 +5517,7 @@ impl LdBitplanes {
 
 /// Gathers bits 0, 2, 4, … 62 of `word` into bits 0 … 31.
 #[inline(always)]
-fn even_bits(word: u64) -> u64 {
+pub(crate) fn even_bits(word: u64) -> u64 {
     let mut bits = word & 0x5555_5555_5555_5555;
     bits = (bits | (bits >> 1)) & 0x3333_3333_3333_3333;
     bits = (bits | (bits >> 2)) & 0x0f0f_0f0f_0f0f_0f0f;
@@ -8621,7 +8683,12 @@ mod tests {
             .expect("tile product");
 
         let mut actual = Mat::<f64>::zeros(N_SAMPLES, 5);
-        assert!(packed.try_apply_hardcall_packed(actual.as_mut(), None, rhs.as_ref()));
+        assert!(packed.try_apply_hardcall_packed(
+            actual.as_mut(),
+            None,
+            rhs.as_ref(),
+            Precision::Double
+        ));
         let mut max_diff = 0.0f64;
         for col in 0..rhs.ncols() {
             for row in 0..N_SAMPLES {
@@ -8686,7 +8753,12 @@ mod tests {
             .expect("tile product");
 
         let mut actual = Mat::<f64>::zeros(n_samples, 5);
-        assert!(packed.try_apply_hardcall_packed(actual.as_mut(), None, rhs.as_ref()));
+        assert!(packed.try_apply_hardcall_packed(
+            actual.as_mut(),
+            None,
+            rhs.as_ref(),
+            Precision::Double
+        ));
         let mut scale = 0.0f64;
         let mut max_diff = 0.0f64;
         for col in 0..rhs.ncols() {
@@ -8803,7 +8875,12 @@ mod tests {
             // accumulates, so the caller owns the zeroing either way.
             let mut packed_out = Mat::<f64>::zeros(N_SAMPLES, ncols);
             assert!(
-                packed.try_apply_hardcall_packed(packed_out.as_mut(), None, rhs.as_ref()),
+                packed.try_apply_hardcall_packed(
+                    packed_out.as_mut(),
+                    None,
+                    rhs.as_ref(),
+                    Precision::Double
+                ),
                 "packed kernel refused a {ncols}-column right-hand side"
             );
 
@@ -8911,7 +8988,8 @@ mod tests {
                             packed.try_apply_hardcall_packed(
                                 out.as_mut(),
                                 Some(factor.as_mut()),
-                                rhs.as_ref()
+                                rhs.as_ref(),
+                                Precision::Double
                             ),
                             "packed product refused {n_samples} rows"
                         );
@@ -8954,6 +9032,110 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Over several tiles of variants the packed product must match the decoded
+    /// one to roundoff, and in single precision to within the bound the block
+    /// solver plans its coarse passes with.
+    #[test]
+    fn packed_products_span_tiles_and_single_precision_keeps_its_bound() {
+        const N_SAMPLES: usize = 2_107;
+        const N_VARIANTS: usize = 2_125;
+        const WIDTH: usize = 35;
+
+        let mut genotypes = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
+        for (index, value) in genotypes.iter_mut().enumerate() {
+            if index % 101 == 7 {
+                *value = f64::NAN;
+            }
+        }
+        let mut stats_source =
+            DenseBlockSource::new(&genotypes, N_SAMPLES, N_VARIANTS).expect("stats source");
+        let stats_progress = StageProgressHandle::new(
+            Arc::new(NoopFitProgress),
+            FitProgressStage::AlleleStatistics,
+        );
+        let (scaler, _, observed) = compute_variant_statistics(
+            &mut stats_source,
+            N_VARIANTS,
+            Par::Seq,
+            stats_progress,
+            N_VARIANTS,
+        )
+        .expect("variant statistics");
+
+        let mut general_source =
+            DenseBlockSource::new(&genotypes, N_SAMPLES, N_VARIANTS).expect("general source");
+        let general =
+            covariance_operator(&mut general_source, N_VARIANTS, observed, scaler.clone());
+        let mut direct = DirectPackedSource::new(&genotypes, N_SAMPLES, N_VARIANTS);
+        let mut cached = CachedVariantBlockSource::new(&mut direct, true);
+        let packed = covariance_operator(&mut cached, N_VARIANTS, observed, scaler);
+
+        let column_norm = |matrix: &Mat<f64>, col: usize| {
+            (0..matrix.nrows())
+                .map(|row| matrix[(row, col)].powi(2))
+                .sum::<f64>()
+                .sqrt()
+        };
+        let worst = |lhs: &Mat<f64>, rhs: &Mat<f64>| {
+            let difference = Mat::from_fn(lhs.nrows(), lhs.ncols(), |row, col| {
+                lhs[(row, col)] - rhs[(row, col)]
+            });
+            (0..WIDTH)
+                .map(|col| column_norm(&difference, col))
+                .fold(0.0f64, f64::max)
+        };
+
+        // The second block is an image of the first, so it leans on the leading
+        // axes, where running sums are largest.
+        let mut rhs = Mat::<f64>::from_fn(N_SAMPLES, WIDTH, |row, col| {
+            (((row * 31 + col * 17 + row * col) % 29) as f64 - 14.0) / 7.0
+        });
+        for _ in 0..2 {
+            for col in 0..WIDTH {
+                let norm = column_norm(&rhs, col);
+                for row in 0..N_SAMPLES {
+                    rhs[(row, col)] /= norm;
+                }
+            }
+            let mut decoded = Mat::<f64>::zeros(N_SAMPLES, WIDTH);
+            let mut decoded_factor = Mat::<f64>::zeros(observed, WIDTH);
+            general
+                .apply_with_factor(
+                    decoded.as_mut(),
+                    Some(decoded_factor.as_mut()),
+                    rhs.as_ref(),
+                    Par::Seq,
+                )
+                .expect("tile product");
+            // Unit columns, so each is a lower bound on the operator's norm.
+            let norm = (0..WIDTH)
+                .map(|col| column_norm(&decoded, col))
+                .fold(0.0f64, f64::max);
+            let factor_norm = (norm * (N_SAMPLES - 1) as f64).sqrt();
+            for (precision, bound) in [
+                (Precision::Double, 1.0e-13),
+                (Precision::Single, SINGLE_PRODUCT_ERROR),
+            ] {
+                let mut image = Mat::<f64>::zeros(N_SAMPLES, WIDTH);
+                let mut factor = Mat::<f64>::zeros(observed, WIDTH);
+                assert!(packed.try_apply_hardcall_packed(
+                    image.as_mut(),
+                    Some(factor.as_mut()),
+                    rhs.as_ref(),
+                    precision
+                ));
+                let error = worst(&image, &decoded) / norm;
+                let factor_error = worst(&factor, &decoded_factor) / factor_norm;
+                assert!(
+                    error <= bound && factor_error <= bound,
+                    "{precision:?}: image off by {error:e}, factor by {factor_error:e}, \
+                     relative to the operator"
+                );
+            }
+            rhs = decoded;
         }
     }
 
@@ -9065,7 +9247,8 @@ mod tests {
                                 packed.try_apply_gram_packed(
                                     image.as_mut(),
                                     Some(out.as_mut()),
-                                    rhs.as_ref()
+                                    rhs.as_ref(),
+                                    Precision::Double
                                 ),
                                 "packed gram product refused {n_samples} rows"
                             );

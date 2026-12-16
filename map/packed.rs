@@ -1,87 +1,159 @@
-//! Covariance products taken straight from 2-bit hard calls.
+//! Products with the standardized genotypes, taken straight from 2-bit calls.
 //!
-//! # Why this exists
+//! # One kernel for both directions
 //!
-//! A pass of the block solver is `C·Q = X·(Xᵀ·Q)/(n−1)` for an `n × b` block.
-//! Decoding each variant into an `n`-row f64 column and multiplying a few
-//! columns at a time against the whole block streams all `n·b` doubles of `Q`
-//! in, and of `C·Q` out, once per chunk: at 500,000 samples a pass moved the
-//! block through memory about 2,500 times, and the multiply kernels spent most
-//! of their cycles waiting on it (#2361).
+//! Off missing calls a standardized genotype is linear in its dosage,
+//! `z = base + step·d` with `d` in {0, 1, 2}, and a missing call is the mean
+//! dosage. So `Xᵀ·Q` needs only `Σ d·q` over the rows and `X·P` only
+//! `Σ d·(step·p)` over the variants: sums whose weights are 0, 1 or 2.
 //!
-//! Here the genotypes stay in their 2-bit codes and every product runs over row
-//! leaves that fit in cache:
+//! Eight terms at a time, such a sum is two table rows. With `once` the terms
+//! whose dosage is at least one and `twice` those whose dosage is two, both as
+//! bytes, it is `table[once] + table[twice]`, where `table` holds the sum of
+//! every subset of the eight. [`accumulate`] adds those two rows, and is the
+//! whole inner loop of both products: for `Xᵀ·Q` a table covers eight rows of
+//! `Q` and serves every variant of a tile, for `X·P` it covers eight variants'
+//! images and serves every row of a leaf. A table is built where it is used and
+//! stays in the core's own cache.
 //!
-//! * `Xᵀ·Q`: a leaf copies its rows of `Q` into row-major lanes once, and each
-//!   variant accumulates `z(code)·q` over them with the sums held in registers.
-//! * `X·P`: what a row takes from a variant is fixed by two code bits, so a row
-//!   takes a whole group of eight variants from three table rows, sums over
-//!   the subsets of the group that carry each bit, formed once per chunk of
-//!   groups. A leaf adds rows and multiplies nothing, three rows where it would
-//!   have added eight.
+//! Each variant counts the allele that makes its commoner homozygote dosage
+//! zero, so no sum is a small difference of large ones.
 //!
-//! [`covariance_product`] takes them in that order, for the sample-side
-//! operator `XXᵀ/(n−1)`; [`gram_product`] takes them the other way round, for
-//! the variant-side operator `XᵀX/(n−1)`, whose block has a row per variant.
+//! # The same bits on every machine
 //!
-//! The f64 working sets are a leaf of rows per thread, one tile of variant
-//! images and one chunk of tables, whatever the cohort size.
+//! The kernels only add, and multiply once a missing call, so vector width and
+//! fused instructions cannot reach the answer. Leaves, tiles and slabs are
+//! fixed by the shape of the product, partial sums merge in a fixed order, and
+//! rayon decides only which thread computes which.
 //!
-//! # The same bits at any thread count or tile width
+//! # Single and double precision
 //!
-//! A variant's image sums its leaves in leaf order with compensated additions,
-//! and the leaf height is a constant. Groups are fixed by variant index, and a
-//! row of `X·P` takes its groups' rows one after another in variant order,
-//! starting from what the row holds, so tile and chunk boundaries group nothing,
-//! and which thread runs a leaf decides nothing.
+//! [`Precision::Single`] keeps the running sums of one leaf by one tile in f32,
+//! a few hundred additions, and carries them on in f64. Such a product is within
+//! [`SINGLE_PRODUCT_ERROR`] of the exact one, and twice as many columns fit a
+//! vector. The block solver asks for it once an error of that size can no
+//! longer reach its answer.
 
-use super::fit::HardCallPacked;
-use faer::prelude::{Reborrow, ReborrowMut};
+use super::fit::{HardCallPacked, even_bits};
 use faer::{MatMut, MatRef};
 use rayon::prelude::*;
-use std::ops::Range;
-use std::simd::StdFloat;
-use std::simd::prelude::*;
+use std::ops::{Add, Mul, Range};
 use std::sync::{Mutex, MutexGuard};
 
-type Lanes = Simd<f64, 4>;
+/// Rows per leaf, a multiple of the 32 calls in a word.
+pub(crate) const LEAF_ROWS: usize = 1024;
 
-/// Rows per leaf. A multiple of four, so every leaf but the last starts on a
-/// packed byte, and a constant: it groups every image sum, so it is part of
-/// the answer. A leaf of 512 rows at 48 columns is 196 KiB of lanes, inside a
-/// core's own cache; 4,096 rows projected a third slower on EPYC 7763.
-pub(crate) const LEAF_ROWS: usize = 512;
+/// Variants per tile, a multiple of [`GROUP`].
+const TILE_VARIANTS: usize = 1024;
 
-/// Block columns one kernel instance carries in registers, in lanes of four.
-/// Twelve lanes take the usual 48-column block in one group.
-const GROUP_LANES: usize = 12;
+/// Terms one table covers, and the subsets of them it holds.
+const GROUP: usize = 8;
+const SUBSETS: usize = 1 << GROUP;
 
-/// Leaves computed together before their partial images merge.
-const LEAF_BATCH: usize = 32;
+/// Block columns are padded to a multiple of this many.
+pub(crate) const COLUMN_STEP: usize = 16;
 
-/// Bytes one batch of partial images may occupy. It sets how many variants a
-/// tile holds, which moves memory traffic and never the answer.
-const PARTIAL_BYTES: usize = 16 << 20;
+/// Most block columns one table row holds. 48 single-precision columns make a
+/// table 48 KiB.
+const MAX_COLUMNS: usize = 48;
 
-/// Variants whose code bits index one group's tables; one byte of mask each.
-const GROUP_VARIANTS: usize = 8;
+/// Independent tasks to have in flight. A cohort of few leaves takes several
+/// tiles at once to reach it. It moves work between threads, never a sum.
+const TASKS: usize = 128;
 
-/// Rows a table holds: one for every subset of a group's variants.
-const GROUP_SUBSETS: usize = 1 << GROUP_VARIANTS;
+const CALLS_PER_WORD: usize = 32;
+const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
 
-/// Tables a group keeps; see [`build_group_tables`].
-const TABLE_KINDS: usize = 3;
+/// Bound on the error of a single-precision product, relative to the norm of
+/// the operator, that callers may plan with.
+pub(crate) const SINGLE_PRODUCT_ERROR: f64 = 1.0e-6;
 
-/// Bytes one chunk of tables may occupy. A leaf reads them at random, so this
-/// keeps a chunk inside a last-level cache shared by several threads; it moves
-/// memory traffic and never the answer.
-const TABLE_BYTES: usize = 8 << 20;
+/// The arithmetic of the running sums; see the module documentation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Precision {
+    Single,
+    Double,
+}
 
-/// Where each leaf's logical rows sit among the packed physical lanes.
-enum LeafRows<'a> {
-    /// Every physical row, in order.
-    Whole { bytes_needed: usize },
-    /// A strictly increasing subset of rows: the retained-lane masks, and the
+trait Real: Copy + Default + Send + Sync + Add<Output = Self> + Mul<Output = Self> {
+    fn from_f64(value: f64) -> Self;
+    fn to_f64(self) -> f64;
+}
+
+impl Real for f32 {
+    #[inline(always)]
+    fn from_f64(value: f64) -> Self {
+        value as f32
+    }
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        f64::from(self)
+    }
+}
+
+impl Real for f64 {
+    #[inline(always)]
+    fn from_f64(value: f64) -> Self {
+        value
+    }
+    #[inline(always)]
+    fn to_f64(self) -> f64 {
+        self
+    }
+}
+
+/// `z = base + step·d` for one variant, and `mean`, the dosage at which `z` is
+/// zero. `d` counts copies of the allele code 11 carries, or of the other one
+/// when `flipped`.
+#[derive(Clone, Copy)]
+struct Coding {
+    base: f64,
+    step: f64,
+    mean: f64,
+    flipped: bool,
+}
+
+impl Coding {
+    fn new(values: &[f64; 4]) -> Self {
+        let [zero, one, two] = [values[0], values[2], values[3]];
+        let flipped = two.abs() < zero.abs();
+        let base = if flipped { two } else { zero };
+        let step = one - base;
+        let mean = if step == 0.0 { 0.0 } else { -base / step };
+        Self {
+            base,
+            step,
+            mean,
+            flipped,
+        }
+    }
+
+    /// The calls of a word with dosage at least one, with dosage two, and
+    /// missing, one bit a call. `valid` has the even bit of every call to keep.
+    #[inline(always)]
+    fn planes(&self, word: u64, valid: u64) -> (u32, u32, u32) {
+        let low = word & valid;
+        let high = (word >> 1) & valid;
+        let (once, twice) = if self.flipped {
+            (valid & !low, valid & !low & !high)
+        } else {
+            (high, high & low)
+        };
+        let missing = low & !high;
+        (
+            even_bits(once) as u32,
+            even_bits(twice) as u32,
+            even_bits(missing) as u32,
+        )
+    }
+}
+
+/// Where each leaf's logical rows sit among the packed physical ones.
+enum Rows<'a> {
+    Whole {
+        bytes_needed: usize,
+    },
+    /// A strictly increasing subset: the retained lanes of every byte, and the
     /// byte and lane each leaf starts at.
     Selected {
         masks: &'a [u8],
@@ -90,18 +162,15 @@ enum LeafRows<'a> {
     },
 }
 
-impl<'a> LeafRows<'a> {
+impl<'a> Rows<'a> {
     fn new(packed: &'a HardCallPacked<'_>, n_samples: usize) -> Option<Self> {
         match (packed.sample_selection(), packed.sample_byte_masks()) {
             (None, None) => Some(Self::Whole {
                 bytes_needed: n_samples.div_ceil(4),
             }),
             (Some(selection), Some(masks)) => {
-                if selection.len() != n_samples {
-                    return None;
-                }
                 let bytes_needed = selection.last().map_or(0, |&last| last / 4 + 1);
-                if masks.len() < bytes_needed {
+                if selection.len() != n_samples || masks.len() < bytes_needed {
                     return None;
                 }
                 let starts = selection
@@ -125,620 +194,172 @@ impl<'a> LeafRows<'a> {
         }
     }
 
-    /// The code of every row of `leaf`, one per row, into `codes`.
+    /// The `count` calls of `leaf`, 32 a word. Bits past the last call are
+    /// unspecified.
     #[inline(always)]
-    fn codes(&self, bytes: &[u8], leaf: usize, codes: &mut [u8]) {
-        match self {
-            Self::Whole { .. } => whole_codes(&bytes[leaf * LEAF_ROWS / 4..], codes),
-            Self::Selected { masks, starts, .. } => {
-                let (first_byte, first_lane) = starts[leaf];
-                selected_codes(bytes, masks, first_byte, first_lane, codes);
-            }
-        }
-    }
-
-    /// For every row of `leaf`, one bit per variant of `group` (at most
-    /// [`GROUP_VARIANTS`], in order): its code's high bit into `high`, its low
-    /// bit into `low`. `codes` is scratch as long as `high`.
-    #[inline(always)]
-    fn masks(
-        &self,
-        group: &[&[u8]],
-        leaf: usize,
-        high: &mut [u8],
-        low: &mut [u8],
-        codes: &mut [u8],
-    ) {
+    fn words(&self, bytes: &[u8], leaf: usize, count: usize, words: &mut [u64]) {
         match self {
             Self::Whole { .. } => {
-                let first = leaf * LEAF_ROWS / 4;
-                // A byte of each variant, variant `v` in byte `v` of the word:
-                // four rows, whose bits sit two apart inside every byte.
-                let word = |byte: usize| {
-                    group
-                        .iter()
-                        .enumerate()
-                        .fold(0u64, |word, (variant, bytes)| {
-                            word | (u64::from(bytes[first + byte]) << (8 * variant))
-                        })
-                };
-                let (high_quads, high_tail) = high.as_chunks_mut::<4>();
-                let (low_quads, low_tail) = low.as_chunks_mut::<4>();
-                let full = high_quads.len();
-                for (byte, (high, low)) in
-                    high_quads.iter_mut().zip(low_quads.iter_mut()).enumerate()
-                {
-                    let word = word(byte);
-                    for lane in 0..4 {
-                        let lanes = word >> (2 * lane);
-                        high[lane] = gather_bytes(lanes >> 1);
-                        low[lane] = gather_bytes(lanes);
-                    }
+                let bytes = &bytes[leaf * LEAF_ROWS / 4..][..count.div_ceil(4)];
+                let (full, tail) = bytes.as_chunks::<8>();
+                for (word, chunk) in words.iter_mut().zip(full) {
+                    *word = u64::from_le_bytes(*chunk);
                 }
-                if !high_tail.is_empty() {
-                    let word = word(full);
-                    for (lane, (high, low)) in
-                        high_tail.iter_mut().zip(low_tail.iter_mut()).enumerate()
-                    {
-                        let lanes = word >> (2 * lane);
-                        *high = gather_bytes(lanes >> 1);
-                        *low = gather_bytes(lanes);
-                    }
+                if !tail.is_empty() {
+                    let mut last = [0u8; 8];
+                    last[..tail.len()].copy_from_slice(tail);
+                    words[full.len()] = u64::from_le_bytes(last);
                 }
             }
-            Self::Selected { .. } => {
-                high.fill(0);
-                low.fill(0);
-                for (variant, bytes) in group.iter().enumerate() {
-                    self.codes(bytes, leaf, codes);
-                    for ((high, low), &code) in
-                        high.iter_mut().zip(low.iter_mut()).zip(codes.iter())
-                    {
-                        *high |= ((code >> 1) & 1) << variant;
-                        *low |= (code & 1) << variant;
-                    }
-                }
+            Self::Selected { masks, starts, .. } => {
+                let (first_byte, first_lane) = starts[leaf];
+                select_words(bytes, masks, first_byte, first_lane, count, words);
             }
         }
     }
 }
 
-/// Bit 0 of every byte of `word`, byte `v` to bit `v`. The multiplier puts
-/// byte `v`'s bit at bit `56 + v` and every other product term at a distinct
-/// bit below, so nothing carries into the top byte.
+/// Packs the retained calls from `first_lane` of `first_byte` on into words.
 #[inline(always)]
-fn gather_bytes(word: u64) -> u8 {
-    ((word & 0x0101_0101_0101_0101).wrapping_mul(0x0102_0408_1020_4080) >> 56) as u8
-}
-
-#[inline(always)]
-fn whole_codes(bytes: &[u8], codes: &mut [u8]) {
-    let (quads, tail) = codes.as_chunks_mut::<4>();
-    let full = quads.len();
-    for (quad, &byte) in quads.iter_mut().zip(bytes) {
-        *quad = [
-            byte & 0b11,
-            (byte >> 2) & 0b11,
-            (byte >> 4) & 0b11,
-            (byte >> 6) & 0b11,
-        ];
-    }
-    if !tail.is_empty() {
-        let byte = bytes[full];
-        for (lane, code) in tail.iter_mut().enumerate() {
-            *code = (byte >> (2 * lane)) & 0b11;
-        }
-    }
-}
-
-#[inline(always)]
-fn selected_codes(
+fn select_words(
     bytes: &[u8],
     masks: &[u8],
     first_byte: usize,
     first_lane: u32,
-    codes: &mut [u8],
+    count: usize,
+    words: &mut [u64],
 ) {
-    let wanted = codes.len();
-    let mut written = 0usize;
+    let mut lanes = masks[first_byte] & (0b1111u8 << first_lane);
     let mut index = first_byte;
-    let mut retained = masks[index] & (0b1111u8 << first_lane);
-    while written < wanted {
+    let mut written = 0usize;
+    let mut word = 0u64;
+    while written < count {
         let byte = bytes[index];
-        if retained == 0b1111 && written + 4 <= wanted {
-            let quad: &mut [u8; 4] = (&mut codes[written..written + 4])
-                .try_into()
-                .expect("a retained byte fills four codes");
-            *quad = [
-                byte & 0b11,
-                (byte >> 2) & 0b11,
-                (byte >> 4) & 0b11,
-                (byte >> 6) & 0b11,
-            ];
+        if lanes == 0b1111 && written % CALLS_PER_WORD <= CALLS_PER_WORD - 4 {
+            word |= u64::from(byte) << (2 * (written % CALLS_PER_WORD));
             written += 4;
+            if written % CALLS_PER_WORD == 0 {
+                words[written / CALLS_PER_WORD - 1] = word;
+                word = 0;
+            }
         } else {
-            while retained != 0 && written < wanted {
-                let lane = retained.trailing_zeros();
-                retained &= retained - 1;
-                codes[written] = (byte >> (2 * lane)) & 0b11;
+            while lanes != 0 && written < count {
+                let lane = lanes.trailing_zeros();
+                lanes &= lanes - 1;
+                let code = u64::from((byte >> (2 * lane)) & 0b11);
+                word |= code << (2 * (written % CALLS_PER_WORD));
                 written += 1;
+                if written % CALLS_PER_WORD == 0 {
+                    words[written / CALLS_PER_WORD - 1] = word;
+                    word = 0;
+                }
             }
         }
         index += 1;
-        if written < wanted {
-            retained = masks[index];
+        if written < count {
+            lanes = masks[index];
+        }
+    }
+    // Four retained calls are taken whole, so `written` can pass `count`.
+    let last = count.div_ceil(CALLS_PER_WORD) - 1;
+    if written.div_ceil(CALLS_PER_WORD) - 1 == last && written % CALLS_PER_WORD != 0 {
+        words[last] = word;
+    }
+}
+
+/// The even bits of the calls word `index` holds among `count`.
+#[inline(always)]
+fn valid_calls(count: usize, index: usize) -> u64 {
+    match count - index * CALLS_PER_WORD {
+        calls if calls >= CALLS_PER_WORD => EVEN_BITS,
+        calls => EVEN_BITS & ((1u64 << (2 * calls)) - 1),
+    }
+}
+
+/// Transposes an 8 × 8 bit matrix: bit `c` of byte `r` goes to bit `r` of
+/// byte `c`.
+#[inline(always)]
+fn transpose_bits(mut x: u64) -> u64 {
+    let swap = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
+    x ^= swap ^ (swap << 7);
+    let swap = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;
+    x ^= swap ^ (swap << 14);
+    let swap = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0;
+    x ^ swap ^ (swap << 28)
+}
+
+/// `table[s] ← Σ_{i in s} rows[i]` for every subset `s` of `rows`.
+#[inline(always)]
+fn build_table<T: Real, const W: usize>(rows: &[&[T; W]], table: &mut [[T; W]]) {
+    table[0] = [T::default(); W];
+    for (bit, row) in rows.iter().enumerate() {
+        let (known, fresh) = table.split_at_mut(1 << bit);
+        for (slot, prior) in fresh.iter_mut().zip(known.iter()) {
+            for column in 0..W {
+                slot[column] = prior[column] + row[column];
+            }
         }
     }
 }
 
-/// `Σ z(code_i)·row_i` over one leaf, the sums held in registers. `FUSED`
-/// takes each term as one fused multiply-add, which the caller selects only
-/// where the CPU has the instruction.
+/// `sums[i] ← sums[i] + table[once_i] + table[twice_i]`, with `once` the low
+/// byte of a mask and `twice` the high one.
 #[inline(always)]
-fn project<const LANES: usize, const FUSED: bool>(
-    codes: &[u8],
-    values: &[f64; 4],
-    rows: &[[Lanes; LANES]],
-) -> [Lanes; LANES] {
-    let mut sums = [Lanes::splat(0.0); LANES];
-    for (&code, row) in codes.iter().zip(rows) {
-        let z = Lanes::splat(values[usize::from(code & 0b11)]);
-        for (sum, &q) in sums.iter_mut().zip(row) {
-            *sum = if FUSED {
-                z.mul_add(q, *sum)
-            } else {
-                z * q + *sum
-            };
-        }
-    }
-    sums
-}
-
-/// `row_i ← row_i + het[high_i] + hom[high_i & low_i] + base[low_i & !high_i]`
-/// over one leaf, from one group's tables.
-#[inline(always)]
-fn scatter<const LANES: usize>(
-    high: &[u8],
-    low: &[u8],
-    [het, hom, base]: [&[Lanes]; TABLE_KINDS],
-    lanes_total: usize,
-    first_lane: usize,
-    rows: &mut [[Lanes; LANES]],
+fn accumulate<T: Real, const W: usize>(
+    sums: &mut [[T; W]],
+    masks: &[u16],
+    table: &[[T; W]; SUBSETS],
 ) {
-    for ((row, &high), &low) in rows.iter_mut().zip(high).zip(low) {
-        let (high, low) = (usize::from(high), usize::from(low));
-        let het = table_entry::<LANES>(het, high * lanes_total + first_lane);
-        let hom = table_entry::<LANES>(hom, (high & low) * lanes_total + first_lane);
-        let base = table_entry::<LANES>(base, (low & !high) * lanes_total + first_lane);
-        for (((value, &het), &hom), &base) in row.iter_mut().zip(het).zip(hom).zip(base) {
-            *value += (het + hom) + base;
+    for (sum, &mask) in sums.iter_mut().zip(masks) {
+        let once = &table[usize::from(mask & 0xFF)];
+        let twice = &table[usize::from(mask >> 8)];
+        for column in 0..W {
+            sum[column] = sum[column] + (once[column] + twice[column]);
         }
     }
 }
 
 #[inline(always)]
-fn table_entry<const LANES: usize>(table: &[Lanes], start: usize) -> &[Lanes; LANES] {
-    table[start..start + LANES]
+fn row<T, const W: usize>(rows: &[T], index: usize, stride: usize, first: usize) -> &[T; W] {
+    rows[index * stride + first..][..W]
         .try_into()
-        .expect("a table row holds every lane of the group")
+        .expect("a padded row holds the whole column group")
 }
 
-/// One worker's leaf buffers.
-struct Scratch {
-    lanes: Vec<Lanes>,
-    codes: Vec<u8>,
-    /// A chunk's masks for one leaf, a leaf of rows a group; see
-    /// [`LeafRows::masks`].
-    high: Vec<u8>,
-    low: Vec<u8>,
+/// One worker's buffers.
+struct Scratch<T> {
+    words: Vec<u64>,
+    masks: Vec<u16>,
+    /// `(row in leaf, variant in tile)` of every missing call.
+    missing: Vec<(u32, u32)>,
+    table: Vec<T>,
+    sums: Vec<T>,
 }
 
-/// The variants one tile covers.
-#[derive(Clone, Copy)]
-struct Tile<'t> {
-    slices: &'t [&'t [u8]],
-    values: &'t [[f64; 4]],
+/// The per-variant rows `X·P` adds: `step·p` a dosage, and `-base·p` for a
+/// missing call, which cancels the base every row is given at the end.
+struct Images<'i, T> {
+    steps: &'i [T],
+    imputed: &'i [T],
 }
 
-/// A leaf's `Xᵀ·q` for the block columns `columns`, which start at column
-/// `first_column`, into `partial` (variant-major, `width` columns a variant).
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn project_leaf<const LANES: usize, const FUSED: bool>(
-    rows: &LeafRows<'_>,
-    leaf: usize,
-    count: usize,
-    columns: &[&[f64]],
-    first_column: usize,
-    width: usize,
-    tile: Tile<'_>,
-    partial: &mut [f64],
-    scratch: &mut Scratch,
-) {
-    let Scratch { lanes, codes, .. } = scratch;
-    let (buffer, _) = lanes[..count * LANES].as_chunks_mut::<LANES>();
-    let first_row = leaf * LEAF_ROWS;
-    for row in buffer.iter_mut() {
-        *row = [Lanes::splat(0.0); LANES];
-    }
-    for (offset, values) in columns.iter().enumerate() {
-        for (row, &value) in buffer.iter_mut().zip(&values[first_row..first_row + count]) {
-            row[offset / 4].as_mut_array()[offset % 4] = value;
-        }
-    }
-    let codes = &mut codes[..count];
-    for (variant, (bytes, values)) in tile.slices.iter().zip(tile.values).enumerate() {
-        let target = &mut partial[variant * width + first_column..][..columns.len()];
-        if values.iter().all(|&value| value == 0.0) {
-            target.fill(0.0);
-            continue;
-        }
-        rows.codes(bytes, leaf, codes);
-        let sums = project::<LANES, FUSED>(codes, values, buffer);
-        for (offset, slot) in target.iter_mut().enumerate() {
-            *slot = sums[offset / 4].as_array()[offset % 4];
-        }
-    }
-}
-
-/// A leaf's rows of `out`, for the block columns `columns`, plus the
-/// contributions of a chunk's `groups`, taken in variant order from what the
-/// rows held. `high` and `low` hold the leaf's masks, a leaf of rows a group.
-#[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn scatter_leaf<const LANES: usize>(
-    mut chunk: MatMut<'_, f64>,
-    columns: Range<usize>,
-    first_lane: usize,
-    lanes_total: usize,
-    groups: usize,
-    high: &[u8],
-    low: &[u8],
-    tables: &[Lanes],
-    lanes: &mut [Lanes],
-) {
-    let count = chunk.nrows();
-    let (buffer, _) = lanes[..count * LANES].as_chunks_mut::<LANES>();
-    for row in buffer.iter_mut() {
-        *row = [Lanes::splat(0.0); LANES];
-    }
-    for (offset, column) in columns.clone().enumerate() {
-        let values = chunk
-            .rb()
-            .col(column)
-            .try_as_col_major()
-            .expect("covariance image columns are contiguous")
-            .as_slice();
-        for (row, &value) in buffer.iter_mut().zip(values) {
-            row[offset / 4].as_mut_array()[offset % 4] = value;
-        }
-    }
-    let subsets = GROUP_SUBSETS * lanes_total;
-    for group in 0..groups {
-        let entries = &tables[group * TABLE_KINDS * subsets..][..TABLE_KINDS * subsets];
-        let (het, rest) = entries.split_at(subsets);
-        let (hom, base) = rest.split_at(subsets);
-        scatter::<LANES>(
-            &high[group * count..][..count],
-            &low[group * count..][..count],
-            [het, hom, base],
-            lanes_total,
-            first_lane,
-            buffer,
-        );
-    }
-    for (offset, column) in columns.enumerate() {
-        let values = chunk
-            .rb_mut()
-            .col_mut(column)
-            .try_as_col_major_mut()
-            .expect("covariance image columns are contiguous")
-            .as_slice_mut();
-        for (slot, row) in values.iter_mut().zip(buffer.iter()) {
-            *slot = row[offset / 4].as_array()[offset % 4];
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2,fma")]
-/// # Safety
-/// The CPU must support AVX2 and FMA; see [`fused_multiply_add`].
-unsafe fn project_leaf_avx2<const LANES: usize>(
-    rows: &LeafRows<'_>,
-    leaf: usize,
-    count: usize,
-    columns: &[&[f64]],
-    first_column: usize,
-    width: usize,
-    tile: Tile<'_>,
-    partial: &mut [f64],
-    scratch: &mut Scratch,
-) {
-    project_leaf::<LANES, true>(
-        rows,
-        leaf,
-        count,
-        columns,
-        first_column,
-        width,
-        tile,
-        partial,
-        scratch,
-    );
-}
-
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-#[target_feature(enable = "avx2,fma")]
-/// # Safety
-/// The CPU must support AVX2 and FMA; see [`fused_multiply_add`].
-unsafe fn scatter_leaf_avx2<const LANES: usize>(
-    chunk: MatMut<'_, f64>,
-    columns: Range<usize>,
-    first_lane: usize,
-    lanes_total: usize,
-    groups: usize,
-    high: &[u8],
-    low: &[u8],
-    tables: &[Lanes],
-    lanes: &mut [Lanes],
-) {
-    scatter_leaf::<LANES>(
-        chunk,
-        columns,
-        first_lane,
-        lanes_total,
-        groups,
-        high,
-        low,
-        tables,
-        lanes,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-fn project_leaf_lanes<const LANES: usize>(
-    fused: bool,
-    rows: &LeafRows<'_>,
-    leaf: usize,
-    count: usize,
-    columns: &[&[f64]],
-    first_column: usize,
-    width: usize,
-    tile: Tile<'_>,
-    partial: &mut [f64],
-    scratch: &mut Scratch,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if fused {
-        // SAFETY: `fused` comes from `fused_multiply_add`, which saw AVX2 and
-        // FMA on this CPU.
-        unsafe {
-            project_leaf_avx2::<LANES>(
-                rows,
-                leaf,
-                count,
-                columns,
-                first_column,
-                width,
-                tile,
-                partial,
-                scratch,
-            );
-        }
-        return;
-    }
-    if fused {
-        project_leaf::<LANES, true>(
-            rows,
-            leaf,
-            count,
-            columns,
-            first_column,
-            width,
-            tile,
-            partial,
-            scratch,
-        );
-    } else {
-        project_leaf::<LANES, false>(
-            rows,
-            leaf,
-            count,
-            columns,
-            first_column,
-            width,
-            tile,
-            partial,
-            scratch,
-        );
-    }
-}
-
-/// The scatter kernel to run on x86_64, where `fused` picks AVX2 and FMA. No
-/// other target has a fused scatter, so they call [`scatter_leaf`] directly and
-/// never take the flag.
-#[cfg(target_arch = "x86_64")]
-#[allow(clippy::too_many_arguments)]
-fn scatter_leaf_lanes<const LANES: usize>(
-    fused: bool,
-    chunk: MatMut<'_, f64>,
-    columns: Range<usize>,
-    first_lane: usize,
-    lanes_total: usize,
-    groups: usize,
-    high: &[u8],
-    low: &[u8],
-    tables: &[Lanes],
-    lanes: &mut [Lanes],
-) {
-    if fused {
-        // SAFETY: `fused` comes from `fused_multiply_add`, which saw AVX2 and
-        // FMA on this CPU.
-        unsafe {
-            scatter_leaf_avx2::<LANES>(
-                chunk,
-                columns,
-                first_lane,
-                lanes_total,
-                groups,
-                high,
-                low,
-                tables,
-                lanes,
-            );
-        }
-        return;
-    }
-    scatter_leaf::<LANES>(
-        chunk,
-        columns,
-        first_lane,
-        lanes_total,
-        groups,
-        high,
-        low,
-        tables,
-        lanes,
-    );
-}
-
-macro_rules! by_lanes {
-    ($lanes:expr, $kernel:ident($($arg:expr),* $(,)?)) => {
-        match $lanes {
-            1 => $kernel::<1>($($arg),*),
-            2 => $kernel::<2>($($arg),*),
-            3 => $kernel::<3>($($arg),*),
-            4 => $kernel::<4>($($arg),*),
-            5 => $kernel::<5>($($arg),*),
-            6 => $kernel::<6>($($arg),*),
-            7 => $kernel::<7>($($arg),*),
-            8 => $kernel::<8>($($arg),*),
-            9 => $kernel::<9>($($arg),*),
-            10 => $kernel::<10>($($arg),*),
-            11 => $kernel::<11>($($arg),*),
-            12 => $kernel::<12>($($arg),*),
-            other => unreachable!("a kernel group carries at most {GROUP_LANES} lanes, not {other}"),
-        }
-    };
-}
-
-/// Whether the product may take its terms as fused multiply-adds here.
-fn fused_multiply_add() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        true
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    {
-        false
-    }
-}
-
-/// The tables of a chunk of variants, whose images are `images` (`width`
-/// columns a variant) and whose code values are `values`, into `tables`:
-/// for each group of [`GROUP_VARIANTS`], every subset's sum of its variants'
-/// het steps `scale·(z(10) − z(00))·image`, then of their hom steps
-/// `scale·(z(11) − z(10))·image`, then of their missing steps
-/// `scale·(z(01) − z(00))·image` on top of the group's base row
-/// `Σ scale·z(00)·image`, each row padded to whole lanes with zeros.
-///
-/// A code's high bit marks a het or hom call and its low bit a hom or missing
-/// one, so a row whose group has high bits `h` and low bits `l` takes
-/// `het[h] + hom[h & l] + base[l & !h]`, which is `Σ scale·z(code)·image` over
-/// the group. A short last group's absent variants have no bits.
-fn build_group_tables(
-    images: &[f64],
-    values: &[[f64; 4]],
-    width: usize,
-    lanes_total: usize,
-    scale: f64,
-    tables: &mut [Lanes],
-) {
-    let subsets = GROUP_SUBSETS * lanes_total;
-    tables
-        .par_chunks_mut(TABLE_KINDS * subsets)
-        .zip(values.par_chunks(GROUP_VARIANTS))
-        .zip(images.par_chunks(GROUP_VARIANTS * width))
-        .for_each(|((entries, values), images)| {
-            let lane_row = |image: &[f64], coefficient: f64, lane: usize| {
-                Lanes::from_array(std::array::from_fn(|offset| {
-                    image
-                        .get(4 * lane + offset)
-                        .map_or(0.0, |&value| coefficient * value)
-                }))
-            };
-            let mut steps = vec![Lanes::splat(0.0); TABLE_KINDS * GROUP_VARIANTS * lanes_total];
-            let (het_steps, rest) = steps.split_at_mut(GROUP_VARIANTS * lanes_total);
-            let (hom_steps, missing_steps) = rest.split_at_mut(GROUP_VARIANTS * lanes_total);
-            let (het, rest) = entries.split_at_mut(subsets);
-            let (hom, base) = rest.split_at_mut(subsets);
-            het[..lanes_total].fill(Lanes::splat(0.0));
-            hom[..lanes_total].fill(Lanes::splat(0.0));
-            base[..lanes_total].fill(Lanes::splat(0.0));
-            for (variant, values) in values.iter().enumerate() {
-                let image = &images[variant * width..(variant + 1) * width];
-                let steps = [
-                    (&mut *het_steps, values[2] - values[0]),
-                    (&mut *hom_steps, values[3] - values[2]),
-                    (&mut *missing_steps, values[1] - values[0]),
-                ];
-                for (steps, difference) in steps {
-                    for (lane, step) in steps[variant * lanes_total..(variant + 1) * lanes_total]
-                        .iter_mut()
-                        .enumerate()
-                    {
-                        *step = lane_row(image, scale * difference, lane);
-                    }
-                }
-                for (lane, slot) in base[..lanes_total].iter_mut().enumerate() {
-                    *slot += lane_row(image, scale * values[0], lane);
-                }
-            }
-            for (table, steps) in [
-                (het, &*het_steps),
-                (hom, &*hom_steps),
-                (base, &*missing_steps),
-            ] {
-                for mask in 1..GROUP_SUBSETS {
-                    let variant = mask.trailing_zeros() as usize;
-                    let (earlier, row) = table.split_at_mut(mask * lanes_total);
-                    let prior = &earlier[(mask & (mask - 1)) * lanes_total..][..lanes_total];
-                    let step = &steps[variant * lanes_total..(variant + 1) * lanes_total];
-                    for ((slot, &prior), &step) in
-                        row[..lanes_total].iter_mut().zip(prior).zip(step)
-                    {
-                        *slot = prior + step;
-                    }
-                }
-            }
-        });
-}
-
-/// A packed view and a block shape, checked and sized once and shared by both
-/// orders of multiplication.
+/// A packed view and a block shape, checked and sized once.
 struct Product<'a> {
-    rows: LeafRows<'a>,
+    rows: Rows<'a>,
     slices: Vec<&'a [u8]>,
-    code_values: &'a [[f64; 4]],
+    codings: Vec<Coding>,
     n_samples: usize,
     width: usize,
-    lanes_total: usize,
-    /// `(first lane, lanes)` of every kernel group of the block's columns.
+    /// Columns of a padded row.
+    stride: usize,
+    /// `(first column, columns)` of every table's column group.
     groups: Vec<(usize, usize)>,
     leaves: usize,
-    /// Variants a tile takes, in whole groups.
-    per_tile: usize,
-    /// Groups a chunk of tables takes.
-    chunk_groups: usize,
-    fused: bool,
-    scratch: Vec<Mutex<Scratch>>,
+    leaves_per_slab: usize,
+    slabs: usize,
+    /// Tiles taken at once.
+    batch_tiles: usize,
+    level: Level,
 }
 
 impl<'a> Product<'a> {
@@ -746,278 +367,650 @@ impl<'a> Product<'a> {
     /// Every count here is at least one.
     fn new(
         packed: &'a HardCallPacked<'_>,
-        code_values: &'a [[f64; 4]],
+        code_values: &[[f64; 4]],
         n_samples: usize,
         width: usize,
     ) -> Option<Self> {
-        let rows = LeafRows::new(packed, n_samples)?;
-        let variants = code_values.len();
-        let slices = (0..variants)
+        let rows = Rows::new(packed, n_samples)?;
+        let slices = (0..code_values.len())
             .map(|variant| packed.slice(variant, 1))
             .collect::<Option<Vec<&[u8]>>>()?;
         if slices.iter().any(|bytes| bytes.len() < rows.bytes_needed()) {
             return None;
         }
-        let lanes_total = width.div_ceil(4);
-        let groups = (0..lanes_total)
-            .step_by(GROUP_LANES)
-            .map(|first_lane| (first_lane, GROUP_LANES.min(lanes_total - first_lane)))
+        let stride = width.next_multiple_of(COLUMN_STEP);
+        let groups = (0..stride)
+            .step_by(MAX_COLUMNS)
+            .map(|first| (first, MAX_COLUMNS.min(stride - first)))
             .collect();
-        let leaf_height = LEAF_ROWS.min(n_samples);
-        // Whole groups to a tile and to a chunk, so neither boundary splits one.
-        let per_tile = (PARTIAL_BYTES / (LEAF_BATCH * width * std::mem::size_of::<f64>()))
-            .max(1)
-            .next_multiple_of(GROUP_VARIANTS)
-            .min(variants);
-        let group_len = TABLE_KINDS * GROUP_SUBSETS * lanes_total;
-        let chunk_groups = (TABLE_BYTES / (group_len * std::mem::size_of::<Lanes>()))
-            .clamp(1, per_tile.div_ceil(GROUP_VARIANTS));
-        let workers = rayon::current_num_threads().max(1);
-        let scratch = (0..workers)
-            .map(|_| {
-                Mutex::new(Scratch {
-                    lanes: vec![Lanes::splat(0.0); leaf_height * GROUP_LANES],
-                    codes: vec![0u8; leaf_height],
-                    high: vec![0u8; leaf_height * chunk_groups],
-                    low: vec![0u8; leaf_height * chunk_groups],
-                })
-            })
-            .collect();
+        let leaves = n_samples.div_ceil(LEAF_ROWS);
+        let leaves_per_slab = leaves.div_ceil(TASKS);
         Some(Self {
             rows,
             slices,
-            code_values,
+            codings: code_values.iter().map(Coding::new).collect(),
             n_samples,
             width,
-            lanes_total,
+            stride,
             groups,
-            leaves: n_samples.div_ceil(LEAF_ROWS),
-            per_tile,
-            chunk_groups,
-            fused: fused_multiply_add(),
-            scratch,
+            leaves,
+            leaves_per_slab,
+            slabs: leaves.div_ceil(leaves_per_slab),
+            batch_tiles: (TASKS / leaves).clamp(1, TASKS),
+            level: Level::detect(),
         })
     }
 
-    /// Doubles the partial images of one batch of leaves take.
-    fn partials_len(&self) -> usize {
-        LEAF_BATCH.min(self.leaves) * self.per_tile * self.width
+    fn leaf_count(&self, leaf: usize) -> usize {
+        LEAF_ROWS.min(self.n_samples - leaf * LEAF_ROWS)
     }
 
-    /// Lanes one chunk of tables takes.
-    fn tables_len(&self) -> usize {
-        self.chunk_groups * TABLE_KINDS * GROUP_SUBSETS * self.lanes_total
+    fn scratch<T: Real>(&self) -> Vec<Mutex<Scratch<T>>> {
+        let side = LEAF_ROWS.max(TILE_VARIANTS);
+        (0..rayon::current_num_threads().max(1))
+            .map(|_| {
+                Mutex::new(Scratch {
+                    words: vec![0; GROUP * LEAF_ROWS / CALLS_PER_WORD],
+                    masks: vec![0; LEAF_ROWS / GROUP * TILE_VARIANTS],
+                    missing: Vec::new(),
+                    table: vec![T::default(); SUBSETS * MAX_COLUMNS],
+                    sums: vec![T::default(); side * self.stride],
+                })
+            })
+            .collect()
     }
 
-    fn worker_scratch(&self) -> MutexGuard<'_, Scratch> {
-        let index = rayon::current_thread_index()
-            .unwrap_or(0)
-            .min(self.scratch.len() - 1);
-        self.scratch[index]
-            .lock()
-            .expect("packed covariance scratch poisoned")
-    }
-
-    /// `images ← Xᵀ·rhs` for the `count` variants from `first`, `width`
-    /// columns a variant, where `columns` are the columns of `rhs`: a batch of
-    /// leaves at a time, each leaf's partial merged into the running image in
-    /// leaf order.
-    fn project(
-        &self,
-        first: usize,
-        count: usize,
-        columns: &[&[f64]],
-        images: &mut [f64],
-        compensations: &mut [f64],
-        partials: &mut [f64],
-    ) {
-        let width = self.width;
-        let tile = Tile {
-            slices: &self.slices[first..first + count],
-            values: &self.code_values[first..first + count],
-        };
-        let span = count * width;
-        let images = &mut images[..span];
-        let compensations = &mut compensations[..span];
-        images.fill(0.0);
-        compensations.fill(0.0);
-        for batch_first in (0..self.leaves).step_by(LEAF_BATCH) {
-            let batch = LEAF_BATCH.min(self.leaves - batch_first);
-            partials[..batch * span]
-                .par_chunks_mut(span)
-                .enumerate()
-                .for_each(|(offset, partial)| {
-                    let leaf = batch_first + offset;
-                    let count = LEAF_ROWS.min(self.n_samples - leaf * LEAF_ROWS);
-                    let mut guard = self.worker_scratch();
-                    for &(first_lane, lanes) in &self.groups {
-                        let first_column = 4 * first_lane;
-                        let end_column = width.min(4 * (first_lane + lanes));
-                        by_lanes!(
-                            lanes,
-                            project_leaf_lanes(
-                                self.fused,
-                                &self.rows,
-                                leaf,
-                                count,
-                                &columns[first_column..end_column],
-                                first_column,
-                                width,
-                                tile,
-                                partial,
-                                &mut guard,
-                            )
-                        );
-                    }
-                });
-            let partials = &partials[..batch * span];
-            images
-                .par_chunks_mut(width)
-                .zip(compensations.par_chunks_mut(width))
-                .enumerate()
-                .for_each(|(variant, (sums, errors))| {
-                    for leaf in 0..batch {
-                        let partial = &partials[leaf * span + variant * width..][..width];
-                        for ((sum, error), &addend) in
-                            sums.iter_mut().zip(errors.iter_mut()).zip(partial)
-                        {
-                            // TwoSum (Knuth): the rounding error of each merge is
-                            // exact, and accumulates apart from the sum.
-                            let x = *sum;
-                            let s = x + addend;
-                            let z = s - x;
-                            *error += (x - (s - z)) + (addend - z);
-                            *sum = s;
+    /// The batches of variants a pass takes in turn. While `work` has one, a
+    /// second thread touches the next one's pages in file order, so a file
+    /// larger than memory is read ahead of the arithmetic.
+    fn for_each_batch(&self, mut work: impl FnMut(Range<usize>)) {
+        let variants = self.slices.len();
+        let step = self.batch_tiles * TILE_VARIANTS;
+        for first in (0..variants).step_by(step) {
+            let end = (first + step).min(variants);
+            let next = &self.slices[end..(end + step).min(variants)];
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    for bytes in next {
+                        for page in bytes.chunks(4096) {
+                            std::hint::black_box(page[0]);
                         }
                     }
                 });
-        }
-        for (image, error) in images.iter_mut().zip(compensations.iter()) {
-            *image += *error;
+                work(first..end);
+            });
         }
     }
 
-    /// `out ← out + scale·X·images` for the `count` variants from `first`,
-    /// whose images hold `width` columns a variant: a chunk of groups at a
-    /// time, its tables formed once and read by every leaf of rows.
-    fn scatter(
+    /// `images ← Xᵀ·Q` for `variants`, a padded row each. `q` holds `Q` by rows
+    /// and `totals` its column sums.
+    fn project<T: Real>(
         &self,
-        first: usize,
-        count: usize,
+        variants: Range<usize>,
+        q: &[T],
+        totals: &[f64],
+        scratch: &[Mutex<Scratch<T>>],
+        partials: &mut [f64],
+        images: &mut [f64],
+    ) {
+        let stride = self.stride;
+        let first = variants.start;
+        let partial_len = TILE_VARIANTS * stride;
+        let tiles = variants.len().div_ceil(TILE_VARIANTS);
+        partials[..tiles * self.slabs * partial_len]
+            .par_chunks_mut(partial_len)
+            .enumerate()
+            .for_each(|(task, partial)| {
+                let (tile, slab) = (task / self.slabs, task % self.slabs);
+                let start = first + tile * TILE_VARIANTS;
+                let members = start..(start + TILE_VARIANTS).min(variants.end);
+                let partial = &mut partial[..members.len() * stride];
+                partial.fill(0.0);
+                let mut scratch = worker(scratch);
+                let leaves = slab * self.leaves_per_slab..(slab + 1) * self.leaves_per_slab;
+                for leaf in leaves.start..leaves.end.min(self.leaves) {
+                    self.level
+                        .project_leaf(self, members.clone(), leaf, q, partial, &mut scratch);
+                }
+            });
+        let partials = &*partials;
+        images[..variants.len() * stride]
+            .par_chunks_mut(stride)
+            .with_min_len(GROUP)
+            .enumerate()
+            .for_each(|(offset, image)| {
+                let (tile, local) = (offset / TILE_VARIANTS, offset % TILE_VARIANTS);
+                image.fill(0.0);
+                for slab in 0..self.slabs {
+                    let partial = &partials[(tile * self.slabs + slab) * partial_len..];
+                    for (sum, value) in image.iter_mut().zip(&partial[local * stride..]) {
+                        *sum += value;
+                    }
+                }
+                let Coding { base, step, .. } = self.codings[first + offset];
+                for (value, total) in image.iter_mut().zip(totals) {
+                    *value = base * total + step * *value;
+                }
+            });
+    }
+
+    /// `out ← out + scale·X·P` less the base every row shares, which goes into
+    /// `shared`, for the images `P` of `variants`. `out` holds padded rows.
+    #[allow(clippy::too_many_arguments)]
+    fn scatter<T: Real>(
+        &self,
+        variants: Range<usize>,
         images: &[f64],
         scale: f64,
-        mut out: MatMut<'_, f64>,
-        tables: &mut [Lanes],
+        scratch: &[Mutex<Scratch<T>>],
+        partials: &mut Vec<T>,
+        out: &mut [f64],
+        shared: &mut [f64],
     ) {
-        let width = self.width;
-        let lanes_total = self.lanes_total;
-        let group_len = TABLE_KINDS * GROUP_SUBSETS * lanes_total;
-        let chunk_variants = self.chunk_groups * GROUP_VARIANTS;
-        for chunk_first in (0..count).step_by(chunk_variants) {
-            let chunk_count = chunk_variants.min(count - chunk_first);
-            let chunk_slices = &self.slices[first + chunk_first..first + chunk_first + chunk_count];
-            let chunk_groups = chunk_count.div_ceil(GROUP_VARIANTS);
-            let tables = &mut tables[..chunk_groups * group_len];
-            build_group_tables(
-                &images[chunk_first * width..(chunk_first + chunk_count) * width],
-                &self.code_values[first + chunk_first..first + chunk_first + chunk_count],
-                width,
-                lanes_total,
-                scale,
-                tables,
-            );
-            let tables = &*tables;
-            out.rb_mut()
-                .par_row_chunks_mut(LEAF_ROWS)
+        let stride = self.stride;
+        let scaled = |factor: fn(&Coding) -> f64| -> Vec<T> {
+            images[..variants.len() * stride]
+                .par_chunks(stride)
+                .zip(&self.codings[variants.clone()])
+                .flat_map_iter(|(image, coding)| {
+                    let factor = scale * factor(coding);
+                    image.iter().map(move |value| T::from_f64(factor * value))
+                })
+                .collect()
+        };
+        let steps = scaled(|coding| coding.step);
+        let imputed = scaled(|coding| -coding.base);
+        for (image, coding) in images.chunks(stride).zip(&self.codings[variants.clone()]) {
+            for (sum, value) in shared.iter_mut().zip(image) {
+                *sum += scale * coding.base * value;
+            }
+        }
+        let images = Images {
+            steps: &steps,
+            imputed: &imputed,
+        };
+        let tiles = variants.len().div_ceil(TILE_VARIANTS);
+        let tile_range = |tile: usize| {
+            let start = variants.start + tile * TILE_VARIANTS;
+            start..(start + TILE_VARIANTS).min(variants.end)
+        };
+        let leaf_len = LEAF_ROWS * stride;
+
+        if tiles == 1 {
+            out.par_chunks_mut(leaf_len)
                 .enumerate()
-                .for_each(|(leaf, mut chunk)| {
-                    let count = chunk.nrows();
-                    let mut guard = self.worker_scratch();
-                    let Scratch {
-                        lanes,
-                        codes,
-                        high,
-                        low,
-                    } = &mut *guard;
-                    for (group, members) in chunk_slices.chunks(GROUP_VARIANTS).enumerate() {
-                        self.rows.masks(
-                            members,
-                            leaf,
-                            &mut high[group * count..(group + 1) * count],
-                            &mut low[group * count..(group + 1) * count],
-                            &mut codes[..count],
-                        );
+                .for_each(|(leaf, out)| {
+                    let mut scratch = worker(scratch);
+                    let mut sums = std::mem::take(&mut scratch.sums);
+                    let sums_here = &mut sums[..out.len()];
+                    self.level.scatter_leaf(
+                        self,
+                        tile_range(0),
+                        variants.start,
+                        leaf,
+                        &images,
+                        sums_here,
+                        &mut scratch,
+                    );
+                    self.add_leaf(sums_here, out);
+                    scratch.sums = sums;
+                });
+            return;
+        }
+
+        // Too few leaves to keep the threads busy: every tile gets its own sums
+        // over every row, and the tiles are added in order afterwards.
+        partials.resize(tiles * self.leaves * leaf_len, T::default());
+        partials
+            .par_chunks_mut(leaf_len)
+            .enumerate()
+            .for_each(|(task, sums)| {
+                let (tile, leaf) = (task / self.leaves, task % self.leaves);
+                let mut scratch = worker(scratch);
+                self.level.scatter_leaf(
+                    self,
+                    tile_range(tile),
+                    variants.start,
+                    leaf,
+                    &images,
+                    &mut sums[..self.leaf_count(leaf) * stride],
+                    &mut scratch,
+                );
+            });
+        let partials = &*partials;
+        out.par_chunks_mut(leaf_len)
+            .enumerate()
+            .for_each(|(leaf, out)| {
+                for tile in 0..tiles {
+                    let first = (tile * self.leaves + leaf) * leaf_len;
+                    self.add_leaf(&partials[first..first + out.len()], out);
+                }
+            });
+    }
+
+    /// Adds a leaf's sums, a block of rows a column group, to its padded rows.
+    fn add_leaf<T: Real>(&self, sums: &[T], out: &mut [f64]) {
+        let rows = out.len() / self.stride;
+        for &(first, columns) in &self.groups {
+            let sums = &sums[first * rows..][..columns * rows];
+            for (out, sums) in out
+                .chunks_exact_mut(self.stride)
+                .zip(sums.chunks_exact(columns))
+            {
+                for (out, sum) in out[first..first + columns].iter_mut().zip(sums) {
+                    *out += sum.to_f64();
+                }
+            }
+        }
+    }
+
+    /// A leaf's `Σ d·q` for the variants `members`, added to `partial`.
+    #[inline(always)]
+    fn project_leaf<T: Real>(
+        &self,
+        members: Range<usize>,
+        leaf: usize,
+        q: &[T],
+        partial: &mut [f64],
+        scratch: &mut Scratch<T>,
+    ) {
+        let count = self.leaf_count(leaf);
+        let variants = members.len();
+        let codings = &self.codings[members.clone()];
+        let Scratch {
+            words,
+            masks,
+            missing,
+            table,
+            sums,
+        } = scratch;
+        let words = &mut words[..count.div_ceil(CALLS_PER_WORD)];
+        missing.clear();
+        for (variant, (bytes, coding)) in self.slices[members].iter().zip(codings).enumerate() {
+            self.rows.words(bytes, leaf, count, words);
+            for (index, &word) in words.iter().enumerate() {
+                let (once, twice, absent) = coding.planes(word, valid_calls(count, index));
+                let (once, twice) = (once.to_le_bytes(), twice.to_le_bytes());
+                for byte in 0..4 {
+                    let group = 4 * index + byte;
+                    if group * GROUP < count {
+                        masks[group * variants + variant] =
+                            u16::from_le_bytes([once[byte], twice[byte]]);
                     }
-                    for &(first_lane, lanes_here) in &self.groups {
-                        let columns = 4 * first_lane..width.min(4 * (first_lane + lanes_here));
-                        #[cfg(target_arch = "x86_64")]
-                        by_lanes!(
-                            lanes_here,
-                            scatter_leaf_lanes(
-                                self.fused,
-                                chunk.rb_mut(),
-                                columns,
-                                first_lane,
-                                lanes_total,
-                                chunk_groups,
-                                &high[..chunk_groups * count],
-                                &low[..chunk_groups * count],
-                                tables,
-                                lanes,
-                            )
-                        );
-                        #[cfg(not(target_arch = "x86_64"))]
-                        by_lanes!(
-                            lanes_here,
-                            scatter_leaf(
-                                chunk.rb_mut(),
-                                columns,
-                                first_lane,
-                                lanes_total,
-                                chunk_groups,
-                                &high[..chunk_groups * count],
-                                &low[..chunk_groups * count],
-                                tables,
-                                lanes,
-                            )
-                        );
+                }
+                note_missing(absent, index, variant, missing);
+            }
+        }
+        let q = &q[leaf * LEAF_ROWS * self.stride..][..count * self.stride];
+        for &(first, columns) in &self.groups {
+            by_columns!(columns, W => {
+                let (table, _) = table[..SUBSETS * W].as_chunks_mut::<W>();
+                let table: &mut [[T; W]; SUBSETS] =
+                    table.try_into().expect("the table holds every subset");
+                let (sums, _) = sums[..variants * W].as_chunks_mut::<W>();
+                sums.fill([T::default(); W]);
+                for (group, masks) in masks[..count.div_ceil(GROUP) * variants]
+                    .chunks_exact(variants)
+                    .enumerate()
+                {
+                    let zero = [T::default(); W];
+                    let mut rows = [&zero; GROUP];
+                    let members = GROUP.min(count - group * GROUP);
+                    for (offset, slot) in rows[..members].iter_mut().enumerate() {
+                        *slot = row(q, group * GROUP + offset, self.stride, first);
+                    }
+                    build_table(&rows[..members], table);
+                    accumulate(sums, masks, table);
+                }
+                for &(sample, variant) in missing.iter() {
+                    let mean = T::from_f64(codings[variant as usize].mean);
+                    let values: &[T; W] = row(q, sample as usize, self.stride, first);
+                    let sum = &mut sums[variant as usize];
+                    for column in 0..W {
+                        sum[column] = sum[column] + mean * values[column];
+                    }
+                }
+                for (partial, sums) in partial.chunks_exact_mut(self.stride).zip(sums.iter()) {
+                    for (partial, sum) in partial[first..first + W].iter_mut().zip(sums) {
+                        *partial += sum.to_f64();
+                    }
+                }
+            });
+        }
+    }
+
+    /// `sums ← Σ d·(step·p)` for a leaf's rows over the variants `members`, a
+    /// block of rows for every column group. `images` starts at `first_image`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn scatter_leaf<T: Real>(
+        &self,
+        members: Range<usize>,
+        first_image: usize,
+        leaf: usize,
+        images: &Images<'_, T>,
+        sums: &mut [T],
+        scratch: &mut Scratch<T>,
+    ) {
+        let count = self.leaf_count(leaf);
+        let leaf_words = count.div_ceil(CALLS_PER_WORD);
+        let Scratch {
+            words,
+            masks,
+            missing,
+            table,
+            ..
+        } = scratch;
+        sums.fill(T::default());
+        for start in members.clone().step_by(GROUP) {
+            let group = start..(start + GROUP).min(members.end);
+            missing.clear();
+            for (slice, words) in self.slices[group.clone()]
+                .iter()
+                .zip(words.chunks_mut(leaf_words))
+            {
+                self.rows.words(slice, leaf, count, words);
+            }
+            let masks = &mut masks[..count];
+            for index in 0..leaf_words {
+                let valid = valid_calls(count, index);
+                // Four 8 × 8 blocks of calls, a variant to a byte.
+                let (mut once, mut twice) = ([0u64; 4], [0u64; 4]);
+                for (offset, coding) in self.codings[group.clone()].iter().enumerate() {
+                    let word = words[offset * leaf_words + index];
+                    let (one, two, absent) = coding.planes(word, valid);
+                    for (block, (one, two)) in one
+                        .to_le_bytes()
+                        .into_iter()
+                        .zip(two.to_le_bytes())
+                        .enumerate()
+                    {
+                        once[block] |= u64::from(one) << (8 * offset);
+                        twice[block] |= u64::from(two) << (8 * offset);
+                    }
+                    note_missing(absent, index, offset, missing);
+                }
+                let masks = masks[index * CALLS_PER_WORD..].chunks_mut(GROUP);
+                for ((masks, once), twice) in masks.zip(once).zip(twice) {
+                    let once = transpose_bits(once).to_le_bytes();
+                    let twice = transpose_bits(twice).to_le_bytes();
+                    for ((mask, once), twice) in masks.iter_mut().zip(once).zip(twice) {
+                        *mask = u16::from_le_bytes([once, twice]);
+                    }
+                }
+            }
+            let image = start - first_image;
+            for &(first, columns) in &self.groups {
+                let sums = &mut sums[first * count..][..columns * count];
+                by_columns!(columns, W => {
+                    let (table, _) = table[..SUBSETS * W].as_chunks_mut::<W>();
+                    let table: &mut [[T; W]; SUBSETS] =
+                        table.try_into().expect("the table holds every subset");
+                    let (sums, _) = sums.as_chunks_mut::<W>();
+                    let zero = [T::default(); W];
+                    let mut rows = [&zero; GROUP];
+                    for (offset, slot) in rows[..group.len()].iter_mut().enumerate() {
+                        *slot = row(images.steps, image + offset, self.stride, first);
+                    }
+                    build_table(&rows[..group.len()], table);
+                    accumulate(sums, masks, table);
+                    for &(sample, offset) in missing.iter() {
+                        let values: &[T; W] =
+                            row(images.imputed, image + offset as usize, self.stride, first);
+                        let sum = &mut sums[sample as usize];
+                        for column in 0..W {
+                            sum[column] = sum[column] + values[column];
+                        }
                     }
                 });
+            }
         }
     }
 }
 
-/// The columns of `matrix` as slices, or `None` when one is not stored
-/// contiguously.
-fn contiguous_columns<'m>(matrix: MatRef<'m, f64>) -> Option<Vec<&'m [f64]>> {
-    (0..matrix.ncols())
+/// Records the missing calls of word `index` of `variant`.
+#[inline(always)]
+fn note_missing(mut absent: u32, index: usize, variant: usize, missing: &mut Vec<(u32, u32)>) {
+    while absent != 0 {
+        let sample = index * CALLS_PER_WORD + absent.trailing_zeros() as usize;
+        absent &= absent - 1;
+        missing.push((sample as u32, variant as u32));
+    }
+}
+
+/// Runs a block with the column count as a constant, so its loops compile to
+/// whole vectors.
+macro_rules! by_columns {
+    ($columns:expr, $W:ident => $body:block) => {
+        match $columns {
+            16 => {
+                const $W: usize = 16;
+                $body
+            }
+            32 => {
+                const $W: usize = 32;
+                $body
+            }
+            48 => {
+                const $W: usize = 48;
+                $body
+            }
+            other => unreachable!("a column group of {other}"),
+        }
+    };
+}
+use by_columns;
+
+/// The vector instructions the kernels are compiled for. They decide speed
+/// alone: the kernels only add and multiply, in one order.
+#[derive(Clone, Copy)]
+enum Level {
+    Portable,
+    #[cfg(target_arch = "x86_64")]
+    Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Avx512,
+}
+
+impl Level {
+    fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                return Self::Avx512;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return Self::Avx2;
+            }
+        }
+        Self::Portable
+    }
+
+    fn project_leaf<T: Real>(
+        self,
+        product: &Product<'_>,
+        members: Range<usize>,
+        leaf: usize,
+        q: &[T],
+        partial: &mut [f64],
+        scratch: &mut Scratch<T>,
+    ) {
+        match self {
+            Self::Portable => product.project_leaf(members, leaf, q, partial, scratch),
+            // SAFETY: `detect` saw these instructions on this CPU.
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2 => unsafe {
+                project_leaf_avx2(product, members, leaf, q, partial, scratch);
+            },
+            // SAFETY: `detect` saw these instructions on this CPU.
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512 => unsafe {
+                project_leaf_avx512(product, members, leaf, q, partial, scratch);
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scatter_leaf<T: Real>(
+        self,
+        product: &Product<'_>,
+        members: Range<usize>,
+        first_image: usize,
+        leaf: usize,
+        images: &Images<'_, T>,
+        sums: &mut [T],
+        scratch: &mut Scratch<T>,
+    ) {
+        match self {
+            Self::Portable => {
+                product.scatter_leaf(members, first_image, leaf, images, sums, scratch);
+            }
+            // SAFETY: `detect` saw these instructions on this CPU.
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2 => unsafe {
+                scatter_leaf_avx2(product, members, first_image, leaf, images, sums, scratch);
+            },
+            // SAFETY: `detect` saw these instructions on this CPU.
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx512 => unsafe {
+                scatter_leaf_avx512(product, members, first_image, leaf, images, sums, scratch);
+            },
+        }
+    }
+}
+
+macro_rules! compiled_for {
+    ($features:tt, $project:ident, $scatter:ident) => {
+        /// # Safety
+        /// The CPU must support the enabled features.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = $features)]
+        unsafe fn $project<T: Real>(
+            product: &Product<'_>,
+            members: Range<usize>,
+            leaf: usize,
+            q: &[T],
+            partial: &mut [f64],
+            scratch: &mut Scratch<T>,
+        ) {
+            product.project_leaf(members, leaf, q, partial, scratch);
+        }
+
+        /// # Safety
+        /// The CPU must support the enabled features.
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = $features)]
+        unsafe fn $scatter<T: Real>(
+            product: &Product<'_>,
+            members: Range<usize>,
+            first_image: usize,
+            leaf: usize,
+            images: &Images<'_, T>,
+            sums: &mut [T],
+            scratch: &mut Scratch<T>,
+        ) {
+            product.scatter_leaf(members, first_image, leaf, images, sums, scratch);
+        }
+    };
+}
+compiled_for!("avx2", project_leaf_avx2, scatter_leaf_avx2);
+compiled_for!(
+    "avx512f,avx512bw,avx512vl",
+    project_leaf_avx512,
+    scatter_leaf_avx512
+);
+
+/// The calling worker's buffers. Nothing that holds them waits on rayon, so a
+/// worker cannot be asked for them twice.
+fn worker<T>(scratch: &[Mutex<Scratch<T>>]) -> MutexGuard<'_, Scratch<T>> {
+    let index = rayon::current_thread_index().unwrap_or(0);
+    scratch[index % scratch.len()]
+        .lock()
+        .expect("packed product scratch poisoned")
+}
+
+/// `matrix` by rows, each padded with zeros to `stride` columns.
+fn padded_rows<T: Real>(matrix: MatRef<'_, f64>, stride: usize) -> Vec<T> {
+    let mut rows = vec![T::default(); matrix.nrows() * stride];
+    rows.par_chunks_mut(LEAF_ROWS * stride)
+        .enumerate()
+        .for_each(|(leaf, rows)| {
+            for column in 0..matrix.ncols() {
+                for (offset, row) in rows.chunks_exact_mut(stride).enumerate() {
+                    row[column] = T::from_f64(matrix[(leaf * LEAF_ROWS + offset, column)]);
+                }
+            }
+        });
+    rows
+}
+
+/// `out ← out + rows + shared`, for the padded `rows` of [`Product::scatter`].
+fn add_padded_rows(rows: &[f64], shared: &[f64], stride: usize, out: MatMut<'_, f64>) {
+    out.par_row_chunks_mut(LEAF_ROWS)
+        .zip(rows.par_chunks(LEAF_ROWS * stride))
+        .for_each(|(mut out, rows)| {
+            for column in 0..out.ncols() {
+                for (row, values) in rows.chunks_exact(stride).enumerate() {
+                    out[(row, column)] += values[column] + shared[column];
+                }
+            }
+        });
+}
+
+/// The sum of every column of `matrix`, padded with zeros to `stride`.
+fn column_totals(matrix: MatRef<'_, f64>, stride: usize) -> Vec<f64> {
+    (0..stride)
+        .into_par_iter()
         .map(|column| {
-            matrix
-                .col(column)
-                .try_as_col_major()
-                .map(|column| column.as_slice())
+            if column >= matrix.ncols() {
+                return 0.0;
+            }
+            (0..matrix.nrows()).map(|row| matrix[(row, column)]).sum()
         })
         .collect()
 }
 
 /// `out ← out + scale·X·Xᵀ·rhs`, and `factor ← Xᵀ·rhs` when given, for the
 /// standardized genotypes behind `packed`: logical variant `j` takes the value
-/// `code_values[j][c]` wherever its 2-bit code is `c`.
+/// `code_values[j][c]` wherever its 2-bit code is `c`. The three called values
+/// of a variant are equally spaced and a missing call's is zero.
 ///
 /// Returns `false` having written nothing when the view cannot serve every row
-/// and variant, or a matrix is not stored contiguously; the caller then takes
-/// the product another way.
+/// and variant; the caller then takes the product another way.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn covariance_product(
     packed: &HardCallPacked<'_>,
     code_values: &[[f64; 4]],
     scale: f64,
     rhs: MatRef<'_, f64>,
-    mut out: MatMut<'_, f64>,
-    mut factor: Option<MatMut<'_, f64>>,
-    progress: &dyn Fn(usize),
+    out: MatMut<'_, f64>,
+    factor: Option<MatMut<'_, f64>>,
+    precision: Precision,
+    progress: &(dyn Fn(usize) + Sync),
 ) -> bool {
-    let n_samples = rhs.nrows();
-    let width = rhs.ncols();
+    match precision {
+        Precision::Single => {
+            covariance_in::<f32>(packed, code_values, scale, rhs, out, factor, progress)
+        }
+        Precision::Double => {
+            covariance_in::<f64>(packed, code_values, scale, rhs, out, factor, progress)
+        }
+    }
+}
+
+fn covariance_in<T: Real>(
+    packed: &HardCallPacked<'_>,
+    code_values: &[[f64; 4]],
+    scale: f64,
+    rhs: MatRef<'_, f64>,
+    out: MatMut<'_, f64>,
+    mut factor: Option<MatMut<'_, f64>>,
+    progress: &(dyn Fn(usize) + Sync),
+) -> bool {
+    let (n_samples, width) = (rhs.nrows(), rhs.ncols());
     let variants = code_values.len();
     if out.nrows() != n_samples
         || out.ncols() != width
@@ -1025,12 +1018,6 @@ pub(crate) fn covariance_product(
             .as_ref()
             .is_some_and(|factor| factor.nrows() != variants || factor.ncols() != width)
     {
-        return false;
-    }
-    let Some(columns) = contiguous_columns(rhs) else {
-        return false;
-    };
-    if contiguous_columns(out.rb()).is_none() {
         return false;
     }
     if n_samples == 0 || width == 0 || variants == 0 {
@@ -1042,41 +1029,67 @@ pub(crate) fn covariance_product(
     let Some(product) = Product::new(packed, code_values, n_samples, width) else {
         return false;
     };
-
-    let mut partials = vec![0.0f64; product.partials_len()];
-    let mut images = vec![0.0f64; product.per_tile * width];
-    let mut compensations = vec![0.0f64; product.per_tile * width];
-    let mut tables = vec![Lanes::splat(0.0); product.tables_len()];
-    let mut first = 0usize;
-    while first < variants {
-        let count = product.per_tile.min(variants - first);
-        product.project(
-            first,
-            count,
-            &columns,
-            &mut images,
-            &mut compensations,
-            &mut partials,
-        );
+    let stride = product.stride;
+    let q = padded_rows::<T>(rhs, stride);
+    let totals = column_totals(rhs, stride);
+    let mut buffers = Buffers::new(&product, variants);
+    let mut rows = vec![0.0f64; n_samples * stride];
+    let mut shared = vec![0.0f64; stride];
+    product.for_each_batch(|batch| {
+        let Buffers {
+            scratch,
+            images,
+            projected,
+            scattered,
+        } = &mut buffers;
+        product.project(batch.clone(), &q, &totals, scratch, projected, images);
+        let images = &images[..batch.len() * stride];
         if let Some(factor) = factor.as_mut() {
-            for variant in 0..count {
-                for column in 0..width {
-                    factor[(first + variant, column)] = images[variant * width + column];
-                }
-            }
+            copy_images(images, stride, batch.start, factor);
         }
         product.scatter(
-            first,
-            count,
-            &images[..count * width],
+            batch.clone(),
+            images,
             scale,
-            out.rb_mut(),
-            &mut tables,
+            scratch,
+            scattered,
+            &mut rows,
+            &mut shared,
         );
-        first += count;
-        progress(first);
-    }
+        progress(batch.end);
+    });
+    add_padded_rows(&rows, &shared, stride, out);
     true
+}
+
+/// What a pass reuses from batch to batch.
+struct Buffers<T> {
+    scratch: Vec<Mutex<Scratch<T>>>,
+    images: Vec<f64>,
+    projected: Vec<f64>,
+    scattered: Vec<T>,
+}
+
+impl<T: Real> Buffers<T> {
+    fn new(product: &Product<'_>, variants: usize) -> Self {
+        let tiles = product.batch_tiles.min(variants.div_ceil(TILE_VARIANTS));
+        let tile_len = TILE_VARIANTS * product.stride;
+        Self {
+            scratch: product.scratch(),
+            images: vec![0.0; tiles * tile_len],
+            projected: vec![0.0; tiles * product.slabs * tile_len],
+            scattered: Vec::new(),
+        }
+    }
+}
+
+/// Copies padded image rows to `factor`'s rows from `first` on.
+fn copy_images(images: &[f64], stride: usize, first: usize, factor: &mut MatMut<'_, f64>) {
+    for column in 0..factor.ncols() {
+        for (offset, image) in images.chunks_exact(stride).enumerate() {
+            factor[(first + offset, column)] = image[column];
+        }
+    }
 }
 
 /// `image ← X·rhs`, and `out ← scale·Xᵀ·image` when given, for the same
@@ -1087,24 +1100,39 @@ pub(crate) fn covariance_product(
 /// `image` and `out` are overwritten. Returns `false` having written nothing
 /// on the same terms as [`covariance_product`]. `progress` sees the variants of
 /// both multiplications, half of the count each.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn gram_product(
+    packed: &HardCallPacked<'_>,
+    code_values: &[[f64; 4]],
+    scale: f64,
+    rhs: MatRef<'_, f64>,
+    image: MatMut<'_, f64>,
+    out: Option<MatMut<'_, f64>>,
+    precision: Precision,
+    progress: &(dyn Fn(usize) + Sync),
+) -> bool {
+    match precision {
+        Precision::Single => gram_in::<f32>(packed, code_values, scale, rhs, image, out, progress),
+        Precision::Double => gram_in::<f64>(packed, code_values, scale, rhs, image, out, progress),
+    }
+}
+
+fn gram_in<T: Real>(
     packed: &HardCallPacked<'_>,
     code_values: &[[f64; 4]],
     scale: f64,
     rhs: MatRef<'_, f64>,
     mut image: MatMut<'_, f64>,
     mut out: Option<MatMut<'_, f64>>,
-    progress: &dyn Fn(usize),
+    progress: &(dyn Fn(usize) + Sync),
 ) -> bool {
-    let n_samples = image.nrows();
-    let width = rhs.ncols();
+    let (n_samples, width) = (image.nrows(), rhs.ncols());
     let variants = code_values.len();
     if rhs.nrows() != variants
         || image.ncols() != width
         || out
             .as_ref()
             .is_some_and(|out| out.nrows() != variants || out.ncols() != width)
-        || contiguous_columns(image.rb()).is_none()
     {
         return false;
     }
@@ -1118,62 +1146,58 @@ pub(crate) fn gram_product(
     let Some(product) = Product::new(packed, code_values, n_samples, width) else {
         return false;
     };
-
-    let mut images = vec![0.0f64; product.per_tile * width];
-    let mut tables = vec![Lanes::splat(0.0); product.tables_len()];
+    let stride = product.stride;
     let halves = if out.is_some() { 2 } else { 1 };
-    image.fill(0.0);
-    let mut first = 0usize;
-    while first < variants {
-        let count = product.per_tile.min(variants - first);
-        for variant in 0..count {
-            for column in 0..width {
-                images[variant * width + column] = rhs[(first + variant, column)];
+    let mut buffers = Buffers::<T>::new(&product, variants);
+    let mut rows = vec![0.0f64; n_samples * stride];
+    let mut shared = vec![0.0f64; stride];
+    product.for_each_batch(|batch| {
+        let images = &mut buffers.images[..batch.len() * stride];
+        images.fill(0.0);
+        for column in 0..width {
+            for (offset, image) in images.chunks_exact_mut(stride).enumerate() {
+                image[column] = rhs[(batch.start + offset, column)];
             }
         }
         product.scatter(
-            first,
-            count,
-            &images[..count * width],
+            batch.clone(),
+            images,
             1.0,
-            image.rb_mut(),
-            &mut tables,
+            &buffers.scratch,
+            &mut buffers.scattered,
+            &mut rows,
+            &mut shared,
         );
-        first += count;
-        progress(first / halves);
-    }
+        progress(batch.end / halves);
+    });
+    image.fill(0.0);
+    add_padded_rows(&rows, &shared, stride, image.as_mut());
 
     if let Some(out) = out.as_mut() {
-        let columns = contiguous_columns(image.rb()).expect("image columns checked contiguous");
-        let mut partials = vec![0.0f64; product.partials_len()];
-        let mut compensations = vec![0.0f64; product.per_tile * width];
-        let mut first = 0usize;
-        while first < variants {
-            let count = product.per_tile.min(variants - first);
-            product.project(
-                first,
-                count,
-                &columns,
-                &mut images,
-                &mut compensations,
-                &mut partials,
-            );
-            for variant in 0..count {
-                for column in 0..width {
-                    out[(first + variant, column)] = scale * images[variant * width + column];
-                }
+        let q = padded_rows::<T>(image.as_ref(), stride);
+        let totals = column_totals(image.as_ref(), stride);
+        product.for_each_batch(|batch| {
+            let Buffers {
+                scratch,
+                images,
+                projected,
+                ..
+            } = &mut buffers;
+            product.project(batch.clone(), &q, &totals, scratch, projected, images);
+            for value in &mut images[..batch.len() * stride] {
+                *value *= scale;
             }
-            first += count;
-            progress((variants + first) / 2);
-        }
+            copy_images(&images[..batch.len() * stride], stride, batch.start, out);
+            progress((variants + batch.end) / 2);
+        });
     }
     true
 }
 
-/// Whether [`gram_product`] can serve `n_samples` rows of `variants` variants
-/// from `packed`.
+/// Whether the products can serve `n_samples` rows of `variants` variants from
+/// `packed`.
 pub(crate) fn serves(packed: &HardCallPacked<'_>, n_samples: usize, variants: usize) -> bool {
-    let Some(rows) = LeafRows::new(packed, n_samples) else {
+    let Some(rows) = Rows::new(packed, n_samples) else {
         return false;
     };
     (0..variants).all(|variant| {
@@ -1181,4 +1205,79 @@ pub(crate) fn serves(packed: &HardCallPacked<'_>, n_samples: usize, variants: us
             .slice(variant, 1)
             .is_some_and(|bytes| bytes.len() >= rows.bytes_needed())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every way of taking the eight calls of a word apart, against the calls.
+    #[test]
+    fn planes_and_transposition_follow_the_calls() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for _ in 0..200 {
+            state = state.wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(23) ^ 0x5DEE_CE66;
+            for (values, flipped) in [
+                ([-0.4, 0.0, 0.6, 1.6], false),
+                ([-1.6, 0.0, -0.6, 0.4], true),
+            ] {
+                let coding = Coding::new(&values);
+                assert_eq!(coding.flipped, flipped);
+                let calls = 19;
+                let (once, twice, missing) =
+                    coding.planes(state, valid_calls(CALLS_PER_WORD + calls, 1));
+                for call in 0..CALLS_PER_WORD {
+                    let code = (state >> (2 * call)) & 0b11;
+                    let bit = |plane: u32| f64::from((plane >> call) & 1);
+                    if call >= calls {
+                        assert_eq!(bit(once) + bit(twice) + bit(missing), 0.0);
+                        continue;
+                    }
+                    assert_eq!(bit(missing) == 1.0, code == 1);
+                    let dosage = bit(once) + bit(twice) + bit(missing) * coding.mean;
+                    let z = coding.base + coding.step * dosage;
+                    assert!((z - values[code as usize]).abs() < 1.0e-15);
+                }
+            }
+            let transposed = transpose_bits(state);
+            for r in 0..8 {
+                for c in 0..8 {
+                    assert_eq!((state >> (8 * r + c)) & 1, (transposed >> (8 * c + r)) & 1);
+                }
+            }
+        }
+    }
+
+    /// A subset's calls, packed again, are the calls of its rows in order.
+    #[test]
+    fn selected_words_hold_the_retained_calls_in_order() {
+        const PHYSICAL: usize = 5_000;
+        let mut state = 7u64;
+        let mut draw = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        let bytes: Vec<u8> = (0..PHYSICAL.div_ceil(4)).map(|_| draw() as u8).collect();
+        for keep_of_16 in [1u64, 9, 15, 16] {
+            let selection: Vec<usize> =
+                (0..PHYSICAL).filter(|_| draw() % 16 < keep_of_16).collect();
+            let packed =
+                HardCallPacked::new(&bytes, bytes.len(), 1).with_sample_selection(&selection);
+            let rows = Rows::new(&packed, selection.len()).expect("a valid selection");
+            for (leaf, chosen) in selection.chunks(LEAF_ROWS).enumerate() {
+                let mut words = vec![0u64; chosen.len().div_ceil(CALLS_PER_WORD)];
+                rows.words(&bytes, leaf, chosen.len(), &mut words);
+                for (index, &physical) in chosen.iter().enumerate() {
+                    let word = words[index / CALLS_PER_WORD];
+                    assert_eq!(
+                        (word >> (2 * (index % CALLS_PER_WORD))) & 0b11,
+                        u64::from(bytes[physical / 4] >> (2 * (physical % 4))) & 0b11,
+                        "leaf {leaf} row {index}"
+                    );
+                }
+            }
+        }
+    }
 }
