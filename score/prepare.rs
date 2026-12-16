@@ -8,14 +8,13 @@
 // blueprint." It now uses a low-memory, high-throughput streaming merge-join
 // algorithm to handle genome-scale data.
 
-use crate::adapt_plink2::GenomeBuild;
 use crate::pipeline_error::PipelineError;
 use crate::score::cells::{ExactPlan, PlanError};
 use crate::score::io::{TextSource, open_plink_text_source, open_text_source};
 use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side};
 use crate::score::types::{
     BimRowIndex, FilesetBoundary, GenomicRegion, GroupedComplexRule, PersonSubset, PipelineKind,
-    PreparationResult, ScoreColumnIndex, ScoreInfo, parse_chromosome_label,
+    PreparationResult, ScoreColumnIndex, ScoreFiles, ScoreInfo, parse_chromosome_label,
 };
 use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
 use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
@@ -1141,39 +1140,26 @@ pub fn prepare_for_computation(
     keep_file: Option<&Path>,
     score_regions: Option<&HashMap<String, GenomicRegion>>,
 ) -> Result<PreparationResult, PrepError> {
-    prepare_for_computation_with_blocks(
-        fileset_prefixes,
-        score_files,
-        keep_file,
-        score_regions,
-        None,
-        None,
-        None,
-        None,
-    )
+    let score_files = ScoreFiles { regions: score_regions, ..ScoreFiles::new(score_files) };
+    prepare_for_computation_with_blocks(fileset_prefixes, &score_files, keep_file, None, None, None)
 }
 
 /// [`prepare_for_computation`], expanding every score over `blocks` when one is
 /// given (`--blocks`); `blocks_max` is the `--blocks-max` limit. With `unmatched_report`
 /// (`--unmatched-report`), the score weights the plan does not score are written there, and a
-/// saved plan, which does not hold them, is compiled again. `genome_build` is what the user states
-/// for the genotypes (`--build`).
-#[allow(clippy::too_many_arguments)]
+/// saved plan, which does not hold them, is compiled again.
 pub fn prepare_for_computation_with_blocks(
     fileset_prefixes: &[PathBuf],
-    score_files: &[PathBuf],
+    score_files: &ScoreFiles,
     keep_file: Option<&Path>,
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
     blocks: Option<&blocks::BlockPartition>,
     blocks_max: Option<usize>,
     unmatched_report: Option<&Path>,
-    genome_build: Option<GenomeBuild>,
 ) -> Result<PreparationResult, PrepError> {
     let filesets = build_fileset_paths(fileset_prefixes)?;
-    let mut weights =
-        Weights::read(score_files, score_regions, unmatched_report.is_some()).map_err(PrepError::Parse)?;
+    let mut weights = Weights::read(score_files, unmatched_report.is_some()).map_err(PrepError::Parse)?;
     weights.report();
-    weights.builds.settle(genome_build).map_err(PrepError::OtherBuild)?;
+    weights.builds.settle(score_files.genome_build).map_err(PrepError::OtherBuild)?;
     // Each score's own column comes before those of its blocks.
     let report_matched = |counts: &[u32]| {
         let own = counts.iter().step_by(blocks.map_or(1, |partition| partition.columns_per_score()));
@@ -1182,7 +1168,7 @@ pub fn prepare_for_computation_with_blocks(
     // The plan cache only saves time. A plan that cannot be hashed, read, trusted or
     // held within this machine's memory budget is compiled again instead.
     let cache =
-        match cache::PlanCache::discover(&filesets, score_files, score_regions, blocks) {
+        match cache::PlanCache::discover(&filesets, score_files.paths, score_files.regions, blocks) {
             Ok(cache) => cache,
             Err(error) => {
                 eprintln!("> Compiled variant plans are unavailable for these inputs: {error}.");
@@ -1205,14 +1191,10 @@ pub fn prepare_for_computation_with_blocks(
                     partition.check_block_budget(blocks_max, base_scores, iids.len())?;
                 }
                 report_matched(&plan.counts);
-                return assemble_preparation(
-                    plan,
-                    &filesets,
-                    subset,
-                    iids,
-                    output_to_fam,
-                    total_people,
-                );
+                let mut prep =
+                    assemble_preparation(plan, &filesets, subset, iids, output_to_fam, total_people)?;
+                prep.joint_rows = weights.joint_rows;
+                return Ok(prep);
             }
             Ok(None) => {}
             Err(error) => {
@@ -1222,23 +1204,24 @@ pub fn prepare_for_computation_with_blocks(
             }
         }
     }
-    let (prep, clean) = prepare_for_computation_with_retry(
+    let (mut prep, clean) = prepare_for_computation_with_retry(
         fileset_prefixes,
         &weights,
         keep_file,
-        score_regions,
+        score_files.regions,
         blocks,
         blocks_max,
         BimRowOrder::Streamed,
         unmatched_report,
     )?;
     report_matched(&prep.score_variant_counts);
+    prep.joint_rows = weights.joint_rows;
     if clean && let Some(cache) = &cache {
         // Rehash after compilation so a changed source cannot be published
         // under the digest taken before the compiler opened its readers. A
         // rehash that cannot run now, such as when memory has become short,
         // publishes nothing; only a different digest means the inputs changed.
-        match cache::PlanCache::discover(&filesets, score_files, score_regions, blocks) {
+        match cache::PlanCache::discover(&filesets, score_files.paths, score_files.regions, blocks) {
             Ok(Some(current)) if !cache.same_inputs(&current) => {
                 return Err(PrepError::Invariant(
                     "Variant inputs changed during compilation; retry with stable inputs.".into(),
@@ -1863,7 +1846,7 @@ mod tests {
         std::fs::remove_file(prefixes[1].with_extension("bim")).unwrap();
         let mut rows = BimIterator::new(&filesets).unwrap();
         assert!(rows.next().unwrap().is_ok());
-        // Passing it over would number the rows of the files after it wrongly.
+        // Passing it over would leave its variants out of every score.
         let error = rows.next().unwrap().unwrap_err();
         assert!(error.to_string().contains("b.bim"), "{error}");
     }
@@ -1883,10 +1866,10 @@ mod tests {
         )
         .unwrap();
         let partition = blocks::BlockPartition::from_bed_text("1\t0\t150\n1\t150\t250\n").unwrap();
-        let prep = prepare_for_computation_with_blocks(
-            &[prefix], &[weights], None, None, Some(&partition), None, None, None,
-        )
-        .unwrap();
+        let score_files = [weights];
+        let score_files = ScoreFiles::new(&score_files);
+        let prep =
+            prepare_for_computation_with_blocks(&[prefix], &score_files, None, Some(&partition), None, None).unwrap();
         assert_eq!(prep.score_names, ["S", "S_b0000", "S_b0001", "S_b0002"]);
         assert_eq!(prep.complex_rules.len(), 1);
         assert_eq!(prep.score_variant_counts, [3, 0, 1, 2]);
@@ -2031,7 +2014,7 @@ mod tests {
             write_bim_fileset(&prefix, rows, 4);
             let weights = dir.path().join(format!("{name}.tsv"));
             std::fs::write(&weights, weights_text).unwrap();
-            let weights = Weights::read(&[weights], None, false).unwrap();
+            let weights = Weights::read(&ScoreFiles::new(&[weights]), false).unwrap();
             // The retry entry point compiles without the plan cache. A block of about a
             // line parses every row on its own, so the slice join takes one run per row
             // and joins each split locus across the runs that hold it.

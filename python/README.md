@@ -26,6 +26,7 @@ gnomon.score(
     panel="/cache/1kg_panel.vcf",
     inferred_sex="male",
     emit_components=False,
+    leave_out_joint_rows=False,
 )
 
 # Project genotypes onto a built-in HWE-PCA model.

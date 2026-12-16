@@ -77,11 +77,16 @@ A score file is a PGS Catalog file as published, or a tab-separated table headed
 `chr:pos`. It may be gzipped, and its rows may come in any order. A directory scores
 every file in it.
 
-A row that cannot be scored is left out, and the run says how many were, why, and on
-which lines: it has no position on chromosomes 1-22, X, Y or MT, an allele is missing or
-N, or a PGS Catalog flag says that its weight is not additive (`is_dominant`,
-`is_recessive`) or not for one variant (`is_interaction`, `is_haplotype`,
-`is_diplotype`). A weight that is not a finite number stops the run.
+A row that names no variant is left out, and the run says how many were, why, and on
+which lines: it has no position on chromosomes 1-22, X, Y or MT, or an allele is missing
+or N. A weight that is not a finite number stops the run.
+
+So does a PGS Catalog file with rows that are not additive weights of one variant, since a
+score without them is another score. For rows that weigh several variants together
+(`is_interaction`, `is_haplotype`, `is_diplotype`), `--leave-out-joint-rows` scores the
+others, and the `.sscore` header then has a line for each such score,
+`#LEFT_OUT SCORE ROWS SHARE_OF_ABSOLUTE_WEIGHT`. Dominant and recessive rows
+(`is_dominant`, `is_recessive`) are always refused.
 
 A PGS Catalog file says which genome build its positions are on. The run stops when the
 genotypes are on another one, which `--build`, the contig lengths of a VCF or BCF header,

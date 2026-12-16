@@ -98,6 +98,11 @@ struct ScoreArgs {
     /// REF.
     #[arg(long, value_name = "PATH")]
     unmatched_report: Option<PathBuf>,
+
+    /// Score a PGS Catalog file without its rows for an interaction, a haplotype or a diplotype
+    /// instead of refusing it. The output then says how many rows and how much weight are missing.
+    #[arg(long)]
+    leave_out_joint_rows: bool,
 }
 
 #[derive(Args)]
@@ -671,6 +676,7 @@ fn run_score(args: ScoreArgs) -> Result<(), Box<dyn std::error::Error>> {
         args.blocks,
         args.blocks_max,
         args.unmatched_report,
+        args.leave_out_joint_rows,
     )
     .map_err(|err| err as Box<dyn std::error::Error>)
 }

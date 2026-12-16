@@ -16,6 +16,7 @@ use std::sync::Arc;
 use gnomon::pipeline::{Dispatch, PipelineContext, run};
 use gnomon::prepare::prepare_for_computation;
 use gnomon::score::native_vcf::{NativeVcfScoreResult, score_vcf_streaming};
+use gnomon::types::ScoreFiles;
 
 use super::cli_outputs::{SCORE_BIN, assert_success};
 
@@ -1010,26 +1011,23 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         },
     )]);
     let expected = format!("{header}{unscored}S2\t1:300\tA\tG\toutside_region\t.\n");
+    let score_files = ScoreFiles { regions: Some(&regions), ..ScoreFiles::new(std::slice::from_ref(&score)) };
     let plink_report = dir.path().join("plink_region.tsv");
     gnomon::prepare::prepare_for_computation_with_blocks(
         &[dir.path().join("cohort")],
-        std::slice::from_ref(&score),
+        &score_files,
         None,
-        Some(&regions),
         None,
         None,
         Some(&plink_report),
-        None,
     )?;
     assert_eq!(fs::read_to_string(&plink_report)?, expected, "PLINK");
     let vcf_report = dir.path().join("vcf_region.tsv");
     gnomon::score::native_vcf::score_vcf_streaming_reporting(
         &dir.path().join("cohort.vcf"),
-        std::slice::from_ref(&score),
+        &score_files,
         None,
-        Some(&regions),
         Some(&vcf_report),
-        None,
     )
     .map_err(|error| error as Box<dyn Error>)?;
     assert_eq!(fs::read_to_string(&vcf_report)?, expected, "VCF");
@@ -1057,16 +1055,15 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
          #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP\n\
          chr1\t100\ta\tA\tG\t.\t.\t.\tGT\t0/1\n",
     )?;
-    let scores = std::slice::from_ref(&score);
+    let scores = |genome_build| ScoreFiles { genome_build, ..ScoreFiles::new(std::slice::from_ref(&score)) };
     let plink = |build| -> Result<Vec<u32>, String> {
-        gnomon::prepare::prepare_for_computation_with_blocks(
-            std::slice::from_ref(&cohort), scores, None, None, None, None, None, build,
-        )
-        .map(|prep| prep.score_variant_counts)
-        .map_err(|error| error.to_string())
+        let cohort = std::slice::from_ref(&cohort);
+        gnomon::prepare::prepare_for_computation_with_blocks(cohort, &scores(build), None, None, None, None)
+            .map(|prep| prep.score_variant_counts)
+            .map_err(|error| error.to_string())
     };
     let native = |build| -> Result<Vec<u32>, String> {
-        gnomon::score::native_vcf::score_vcf_streaming_reporting(&vcf, scores, None, None, None, build)
+        gnomon::score::native_vcf::score_vcf_streaming_reporting(&vcf, &scores(build), None, None)
             .map(|result| result.score_variant_counts)
             .map_err(|error| error.to_string())
     };

@@ -4,17 +4,19 @@
 //! published, and a table headed `variant_id`, `effect_allele`, `other_allele` and one column per
 //! score, whose ids are `chr:pos`.
 //!
-//! A row that cannot be scored is left out on its own, counted by reason. A weight that is not a
-//! finite number, or a table's position that is not a number, fails the run.
+//! A row that names no variant is left out on its own, counted by reason. A file with a weight that is
+//! not a finite number, a table's position that is not a number, or rows that are not additive weights
+//! of one variant fails the run: a score without them is another score. Rows that weigh several
+//! variants together can be left out on request, and the output then says what is missing.
 
-use crate::adapt_plink2::GenomeBuild;
 use crate::assembly::chromosome_length;
-use crate::score::types::{GenomicRegion, parse_chromosome_label};
+use crate::adapt_plink2::GenomeBuild;
+use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
 use crate::score::unmatched::Unmatched;
 use ahash::AHashMap;
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
@@ -22,6 +24,16 @@ use std::path::{Path, PathBuf};
 
 /// A score file is parsed in blocks of about this many bytes, each on its own thread.
 const BLOCK_BYTES: usize = 1 << 20;
+
+/// The columns of a PGS Catalog file that mark a row as something else than an additive weight of one
+/// variant, what they say of it, and whether it weighs several variants together.
+const NOT_ADDITIVE: [(&str, &str, bool); 5] = [
+    ("is_dominant", "dominant", false),
+    ("is_recessive", "recessive", false),
+    ("is_interaction", "for an interaction", true),
+    ("is_haplotype", "for a haplotype", true),
+    ("is_diplotype", "for a diplotype", true),
+];
 
 const NO_POSITION: &str = "no position on chromosomes 1-22, X, Y or MT";
 
@@ -48,26 +60,24 @@ pub(crate) struct Weights {
     /// The scores whose region holds none of their weights.
     pub(crate) empty_regions: Vec<String>,
     pub(crate) builds: StatedBuilds,
+    /// The scores that lack their joint rows.
+    pub(crate) joint_rows: Vec<JointRows>,
     files: Vec<PathBuf>,
     pairs: Pairs,
     skipped: Skipped,
 }
 
 impl Weights {
-    /// Reads `files`, with only the weights inside `regions` for the scores it names. The weights
-    /// this leaves out are kept when `keep_left_out`.
-    pub(crate) fn read(
-        files: &[PathBuf],
-        regions: Option<&HashMap<String, GenomicRegion>>,
-        keep_left_out: bool,
-    ) -> Result<Self, String> {
-        let mut files = files.to_vec();
+    /// Reads the score files. For a score with a region, only the weights inside it are read. The
+    /// weights this leaves out are kept when `keep_left_out`.
+    pub(crate) fn read(score_files: &ScoreFiles, keep_left_out: bool) -> Result<Self, String> {
+        let mut files = score_files.paths.to_vec();
         files.sort();
         files.dedup();
         let read: Vec<Result<Option<Table>, String>> = files
             .par_iter()
             .enumerate()
-            .map(|(file, path)| read_table(file, path, regions, keep_left_out))
+            .map(|(file, path)| read_table(file, path, score_files, keep_left_out))
             .collect();
         let mut tables = Vec::with_capacity(files.len());
         for (path, table) in files.iter().zip(read) {
@@ -100,6 +110,7 @@ impl Weights {
             if let Some(build) = table.build {
                 all.builds.0.entry(build).or_insert_with(|| path.clone());
             }
+            all.joint_rows.extend(table.joint_rows);
             let columns: Vec<u32> = table.names.iter().map(|name| columns[name.as_str()]).collect();
             for block in table.blocks {
                 let pairs: Vec<u32> =
@@ -117,7 +128,8 @@ impl Weights {
             }
         }
         all.weights.par_sort_by_key(|weight| weight.key);
-        if let Some(regions) = regions {
+        all.joint_rows.sort_by(|a, b| a.score.cmp(&b.score));
+        if let Some(regions) = score_files.regions {
             let mut held = vec![false; names.len()];
             for weight in &all.weights {
                 held[weight.column as usize] = true;
@@ -148,6 +160,12 @@ impl Weights {
                 .map(|&(file, line)| format!("{} line {line}", self.files[file].display()))
                 .collect();
             eprintln!("> Warning: left out {count} score row(s): {reason} (first: {}).", examples.join(", "));
+        }
+        for JointRows { score, rows, share } in &self.joint_rows {
+            eprintln!(
+                "> Warning: score '{score}' lacks its {rows} row(s) for several variants together, {:.1}% of its absolute weight. The output says so in its #LEFT_OUT lines.",
+                100.0 * share
+            );
         }
         for name in &self.empty_regions {
             eprintln!("> Warning: score '{name}' has no weights within the requested region.");
@@ -271,6 +289,7 @@ struct Table {
     names: Vec<String>,
     /// The genome build the file says its positions are on.
     build: Option<u8>,
+    joint_rows: Option<JointRows>,
     blocks: Vec<Block>,
 }
 
@@ -282,6 +301,10 @@ struct Block {
     left_out: Vec<(Weight, Unmatched)>,
     pairs: Pairs,
     skipped: Skipped,
+    /// For each of [`NOT_ADDITIVE`], its rows and the sum of their absolute weights.
+    not_additive: [(u64, f64); NOT_ADDITIVE.len()],
+    /// The sum of the absolute weights of all rows, in a file with one of those columns.
+    absolute: f64,
 }
 
 /// A row's position, effect allele, other allele and weights, one per score of its file.
@@ -306,8 +329,8 @@ struct Catalog {
     weight: usize,
     other: Option<usize>,
     description: Option<usize>,
-    /// The columns that mark a row as something else than an additive weight of one variant.
-    not_additive: Vec<(usize, &'static str)>,
+    /// The columns of [`NOT_ADDITIVE`] the file has.
+    not_additive: [Option<usize>; NOT_ADDITIVE.len()],
 }
 
 /// Opens a score file as text. Its first bytes, not its name, say whether it is compressed: renamed
@@ -326,7 +349,7 @@ fn open_text(path: &Path) -> io::Result<Box<dyn BufRead + Send>> {
 fn read_table(
     file: usize,
     path: &Path,
-    regions: Option<&HashMap<String, GenomicRegion>>,
+    score_files: &ScoreFiles,
     keep_left_out: bool,
 ) -> Result<Option<Table>, String> {
     let unreadable = |error: io::Error| format!("Could not read score file '{}': {error}", path.display());
@@ -390,23 +413,13 @@ fn read_table(
                 }
                 _ => vec![harmonized],
             };
-            let not_additive = [
-                ("is_dominant", "the weight is dominant (is_dominant), not additive"),
-                ("is_recessive", "the weight is recessive (is_recessive), not additive"),
-                ("is_interaction", "the weight is for an interaction (is_interaction)"),
-                ("is_haplotype", "the weight is for a haplotype (is_haplotype)"),
-                ("is_diplotype", "the weight is for a diplotype (is_diplotype)"),
-            ];
             let catalog = Catalog {
                 positions: positions.into_iter().flatten().collect(),
                 effect: required("effect_allele")?,
                 weight: required("effect_weight")?,
                 other: find("other_allele").or_else(|| find("hm_inferOtherAllele")),
                 description: find("variant_description"),
-                not_additive: not_additive
-                    .into_iter()
-                    .filter_map(|(name, reason)| Some((find(name)?, reason)))
-                    .collect(),
+                not_additive: NOT_ADDITIVE.map(|(name, _, _)| find(name)),
             };
             (vec![score_name(id, path)], Some(catalog))
         }
@@ -415,7 +428,7 @@ fn read_table(
         file,
         path,
         catalog,
-        regions: names.iter().map(|name| regions.and_then(|regions| regions.get(name)).copied()).collect(),
+        regions: names.iter().map(|name| score_files.regions.and_then(|regions| regions.get(name)).copied()).collect(),
         keep_left_out,
     };
 
@@ -453,8 +466,44 @@ fn read_table(
         })
         .collect();
     parsed.sort_by_key(|(first_line, _)| *first_line);
-    let blocks = parsed.into_iter().map(|(_, block)| block).collect::<Result<_, _>>()?;
-    Ok(Some(Table { names, build: harmonized_build.or(original_build), blocks }))
+    let blocks: Vec<Block> = parsed.into_iter().map(|(_, block)| block).collect::<Result<_, _>>()?;
+    let joint_rows = joint_rows(path, &names[0], &blocks, score_files.leave_out_joint_rows)?;
+    Ok(Some(Table { names, build: harmonized_build.or(original_build), joint_rows, blocks }))
+}
+
+/// What `score`, the one score of a PGS Catalog file, lacks without its rows that weigh several variants
+/// together, when it has any and they may be left out. Any other row that is not additive refuses it.
+fn joint_rows(path: &Path, score: &str, blocks: &[Block], leave_out: bool) -> Result<Option<JointRows>, String> {
+    let (mut refused, mut only_joint) = (Vec::new(), true);
+    let (mut rows, mut weight) = (0, 0.0);
+    for (index, (column, what, joint)) in NOT_ADDITIVE.into_iter().enumerate() {
+        let of_kind = || blocks.iter().map(|block| block.not_additive[index]);
+        let count: u64 = of_kind().map(|(rows, _)| rows).sum();
+        if count == 0 {
+            continue;
+        }
+        rows += count;
+        weight += of_kind().map(|(_, weight)| weight).sum::<f64>();
+        if !(joint && leave_out) {
+            refused.push(format!("{count} {what} ({column})"));
+            only_joint &= joint;
+        }
+    }
+    if refused.is_empty() {
+        let absolute: f64 = blocks.iter().map(|block| block.absolute).sum();
+        let share = if absolute > 0.0 { weight / absolute } else { 0.0 };
+        return Ok((rows > 0).then(|| JointRows { score: score.to_string(), rows, share }));
+    }
+    let advice = if only_joint {
+        " --leave-out-joint-rows scores the other rows, and the output then says how many rows and how much of the weight are missing."
+    } else {
+        ""
+    };
+    Err(format!(
+        "Score file '{}' has rows that are not additive weights of one variant: {}. gnomon cannot score them, and a score without them is another score.{advice}",
+        path.display(),
+        refused.join(", ")
+    ))
 }
 
 /// The number of a genome build a PGS Catalog header names.
@@ -495,6 +544,19 @@ impl Reader<'_> {
             }
             fields.clear();
             fields.extend(line.split('\t').map(str::trim));
+            if let Some(catalog) = &self.catalog
+                && catalog.not_additive.iter().any(Option::is_some)
+            {
+                let weight = fields.get(catalog.weight).and_then(|text| text.parse::<f64>().ok());
+                let weight = weight.filter(|weight| weight.is_finite()).map_or(0.0, f64::abs);
+                block.absolute += weight;
+                if let Some(kind) = catalog.not_additive(&fields) {
+                    let (rows, sum) = &mut block.not_additive[kind];
+                    *rows += 1;
+                    *sum += weight;
+                    continue;
+                }
+            }
             let row = match &self.catalog {
                 Some(catalog) => catalog.row(&fields),
                 None => self.table_row(&fields, line_number)?,
@@ -571,14 +633,18 @@ impl Reader<'_> {
 }
 
 impl Catalog {
+    /// Which of [`NOT_ADDITIVE`] a row is marked as, if any.
+    fn not_additive(&self, fields: &[&str]) -> Option<usize> {
+        self.not_additive.iter().position(|&column| {
+            column
+                .and_then(|column| fields.get(column))
+                .is_some_and(|text| text.eq_ignore_ascii_case("true") || *text == "1")
+        })
+    }
+
     /// A PGS Catalog row, or why it is left out.
     fn row<'a>(&self, fields: &'a [&'a str]) -> Result<Row<'a>, &'static str> {
         let field = |column: usize| fields.get(column).copied().filter(|text| !text.is_empty());
-        for &(column, reason) in &self.not_additive {
-            if field(column).is_some_and(|text| text.eq_ignore_ascii_case("true") || text == "1") {
-                return Err(reason);
-            }
-        }
         let key = self
             .positions
             .iter()
@@ -620,11 +686,12 @@ fn other_allele_in_description<'a>(description: &'a str, effect: &str) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::io::Write;
 
     fn read_with(
         files: &[(&str, &[u8])],
-        regions: Option<&HashMap<String, GenomicRegion>>,
+        options: ScoreFiles,
     ) -> Result<Weights, String> {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths: Vec<PathBuf> = files
@@ -635,11 +702,11 @@ mod tests {
                 path
             })
             .collect();
-        Weights::read(&paths, regions, true)
+        Weights::read(&ScoreFiles { paths: &paths, ..options }, true)
     }
 
     fn read(name: &str, text: &str) -> Result<Weights, String> {
-        read_with(&[(name, text.as_bytes())], None)
+        read_with(&[(name, text.as_bytes())], ScoreFiles::new(&[]))
     }
 
     fn describe(weights: &Weights, weight: &Weight) -> String {
@@ -733,12 +800,12 @@ mod tests {
             let error = read("s.tsv", &format!("{table}{row}")).unwrap_err();
             assert!(error.contains(message), "{error}");
         }
-        let error = read_with(&[("s.tsv", &[table.as_bytes(), b"1:2\t\xFF\tG\t1\n"].concat())], None).unwrap_err();
+        let error = read_with(&[("s.tsv", &[table.as_bytes(), b"1:2\t\xFF\tG\t1\n"].concat())], ScoreFiles::new(&[])).unwrap_err();
         assert!(error.contains("line 3: not UTF-8"), "{error}");
         assert!(read("s.tsv", "#only\n").unwrap_err().contains("no header line"));
         let error = read("s.tsv", "chr_name chr_position effect_allele\n").unwrap_err();
         assert!(error.contains("no 'effect_allele' column"), "{error}");
-        let error = read_with(&[("a.tsv", table.as_bytes()), ("b.tsv", table.as_bytes())], None).unwrap_err();
+        let error = read_with(&[("a.tsv", table.as_bytes()), ("b.tsv", table.as_bytes())], ScoreFiles::new(&[])).unwrap_err();
         assert!(error.contains("Duplicate Score ID 'S'"), "{error}");
     }
 
@@ -794,19 +861,29 @@ mod tests {
     }
 
     #[test]
-    fn catalog_rows_that_are_not_additive_are_left_out_by_name() {
+    fn rows_that_are_not_additive_weights_of_one_variant_refuse_their_file() {
         let columns = "effect_allele\tother_allele\teffect_weight\thm_chr\thm_pos\tis_dominant\tis_recessive\tis_interaction";
-        let weights = read(
-            "s.txt",
-            &catalog(
-                columns,
-                "A\tG\t1\t1\t1\tFALSE\tFALSE\tFALSE\nA\tG\t2\t1\t2\tTRUE\tFALSE\tFALSE\nA\tG\t3\t1\t3\tFalse\tTrue\tFalse\nA\tG\t4\t1\t4\t\t\tTRUE\n",
-            ),
-        )
-        .unwrap();
-        assert_eq!(rows(&weights), ["1:1 A G PGS_T 1"]);
-        assert_eq!(skipped(&weights).iter().map(|(_, count, _)| count).sum::<u64>(), 3);
-        assert_eq!(skipped(&weights).len(), 3);
+        let additive = "A\tG\t1\t1\t1\tFALSE\tFALSE\tFALSE\nA\tG\t-3\t1\t2\t\t\t\n";
+        let one_locus = "A\tG\t2\t1\t3\tTRUE\tFALSE\tFALSE\nA\tG\t3\t1\t4\tFalse\tTrue\tFalse\nA\tG\t3\t1\t5\t\t1\t\n";
+        let joint = "A\tG\t-4\t1\t6\t\t\tTRUE\nA_x_G\t\t8\t\t\t\t\tTRUE\n";
+        let read = |rows: String, leave_out_joint_rows| {
+            let options = ScoreFiles { leave_out_joint_rows, ..ScoreFiles::new(&[]) };
+            read_with(&[("s.txt", catalog(columns, &rows).as_bytes())], options)
+        };
+        assert!(read(additive.to_string(), false).unwrap().joint_rows.is_empty());
+
+        let error = read(format!("{additive}{joint}"), false).unwrap_err();
+        assert!(error.contains("one variant: 2 for an interaction (is_interaction)."), "{error}");
+        assert!(error.contains("--leave-out-joint-rows"), "{error}");
+        let left_out = read(format!("{additive}{joint}"), true).unwrap();
+        assert_eq!(rows(&left_out), ["1:1 A G PGS_T 1", "1:2 A G PGS_T -3"]);
+        // 4 + 8 of the 1 + 3 + 4 + 8 the rows weigh.
+        assert_eq!(left_out.joint_rows, [JointRows { score: "PGS_T".to_string(), rows: 2, share: 0.75 }]);
+
+        // No option leaves out rows of one variant: their doses exist, only not here yet.
+        let error = read(format!("{additive}{one_locus}{joint}"), true).unwrap_err();
+        assert!(error.contains("one variant: 1 dominant (is_dominant), 2 recessive (is_recessive)."), "{error}");
+        assert!(!error.contains("--leave-out-joint-rows"), "{error}");
     }
 
     #[test]
@@ -817,7 +894,7 @@ mod tests {
         );
         assert!(read("s.txt", &text).is_err());
         let table = b"variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n";
-        let weights = read_with(&[("a.txt", text.as_bytes()), ("b.tsv", table)], None).unwrap();
+        let weights = read_with(&[("a.txt", text.as_bytes()), ("b.tsv", table)], ScoreFiles::new(&[])).unwrap();
         assert_eq!(weights.names, ["S"]);
     }
 
@@ -826,7 +903,7 @@ mod tests {
         let table = b"variant_id\teffect_allele\tother_allele\tA\tB\tC\n1:10\tA\tG\t1\t2\t3\n1:20\tA\tG\t4\t5\t6\n";
         let region = |start, end| GenomicRegion { chromosome: 1, start, end };
         let regions = HashMap::from([("A".to_string(), region(15, 25)), ("C".to_string(), region(30, 40))]);
-        let weights = read_with(&[("s.tsv", table)], Some(&regions)).unwrap();
+        let weights = read_with(&[("s.tsv", table)], ScoreFiles { regions: Some(&regions), ..ScoreFiles::new(&[]) }).unwrap();
         assert_eq!(rows(&weights), ["1:10 A G B 2", "1:20 A G A 4", "1:20 A G B 5"]);
         assert_eq!(weights.empty_regions, ["C"]);
         assert_eq!(weights.left_out.len(), 3);
@@ -847,11 +924,11 @@ mod tests {
         assert!(plain.weights.windows(2).all(|pair| pair[0].key < pair[1].key));
         assert_eq!(skipped(&plain), [(NO_POSITION, 1, vec![120_002])]);
         for (name, bytes) in [("s.tsv.gz", gzip(text.as_bytes())), ("s.tsv", bgzf(text.as_bytes()))] {
-            let read = read_with(&[(name, &bytes)], None).unwrap();
+            let read = read_with(&[(name, &bytes)], ScoreFiles::new(&[])).unwrap();
             assert_eq!(rows(&read), rows(&plain), "{name}");
             assert_eq!(skipped(&read), skipped(&plain), "{name}");
         }
         let truncated = gzip(text.as_bytes());
-        assert!(read_with(&[("s.tsv.gz", &truncated[..truncated.len() / 2])], None).is_err());
+        assert!(read_with(&[("s.tsv.gz", &truncated[..truncated.len() / 2])], ScoreFiles::new(&[])).is_err());
     }
 }

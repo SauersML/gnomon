@@ -4,7 +4,9 @@
 
 // This file is ONLY for types that are SHARED BETWEEN FILES, not types that only are used in one file.
 
+use crate::adapt_plink2::GenomeBuild;
 use crate::score::cells::ExactPlan;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -20,6 +22,34 @@ impl GenomicRegion {
     pub fn contains(&self, key: (u8, u32)) -> bool {
         key.0 == self.chromosome && key.1 >= self.start && key.1 <= self.end
     }
+}
+
+/// The score files of a run, and how to read them.
+#[derive(Debug, Clone, Copy)]
+pub struct ScoreFiles<'a> {
+    pub paths: &'a [PathBuf],
+    /// The scores restricted to a region, by name.
+    pub regions: Option<&'a HashMap<String, GenomicRegion>>,
+    /// What the user states for the genotypes (`--build`).
+    pub genome_build: Option<GenomeBuild>,
+    /// Leave out rows that weigh several variants together instead of refusing their file
+    /// (`--leave-out-joint-rows`).
+    pub leave_out_joint_rows: bool,
+}
+
+impl<'a> ScoreFiles<'a> {
+    pub fn new(paths: &'a [PathBuf]) -> Self {
+        Self { paths, regions: None, genome_build: None, leave_out_joint_rows: false }
+    }
+}
+
+/// What a score lacks because its rows that weigh several variants together were left out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointRows {
+    pub score: String,
+    pub rows: u64,
+    /// Their share of the sum of the absolute weights of all the score's rows.
+    pub share: f64,
 }
 
 impl fmt::Display for GenomicRegion {
@@ -214,6 +244,8 @@ pub struct PreparationResult {
     /// This is used as the denominator for per-variant-average and missing % calculations.
     /// The order matches `score_names`.
     pub score_variant_counts: Vec<u32>,
+    /// The scores that lack their joint rows.
+    pub joint_rows: Vec<JointRows>,
     /// The exact subset of individuals to be processed.
     pub person_subset: PersonSubset,
     /// The list of Individual IDs (IIDs) for the individuals being scored, in the
@@ -277,6 +309,7 @@ impl PreparationResult {
             complex_rules,
             score_names,
             score_variant_counts,
+            joint_rows: Vec::new(),
             person_subset,
             final_person_iids,
             num_people_to_score,

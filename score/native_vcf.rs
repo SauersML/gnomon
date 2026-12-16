@@ -5,9 +5,8 @@ use crate::score::exact::{FixedPoint, shortest_decimal_hinted};
 use crate::score::pipeline::MemoryBudget;
 use crate::score::prepare::EffectOnlyMatches;
 use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side};
-use crate::score::types::{GenomicRegion, parse_chromosome_label};
+use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
 use crate::score::unmatched::{Line, Unmatched, alleles_seen, same_variant, write_report};
-use crate::adapt_plink2::GenomeBuild;
 use crate::score::weights::{self, StatedBuilds, Weights};
 use crate::shared::files::open_variant_source;
 use ahash::{AHashMap, AHashSet};
@@ -45,6 +44,8 @@ pub struct NativeVcfScoreResult {
     pub score_variant_counts: Vec<u32>,
     pub missing_counts: Vec<u32>,
     pub matched_variants: usize,
+    /// The scores that lack their joint rows.
+    pub joint_rows: Vec<JointRows>,
     /// Each person's exact sum of each score, at `10^places` of that score.
     cells: Vec<i128>,
     places: Vec<u32>,
@@ -155,6 +156,8 @@ struct ScoreRules {
     builds: StatedBuilds,
     /// How many weights each score has.
     totals: Vec<u64>,
+    /// The scores that lack their joint rows.
+    joint_rows: Vec<JointRows>,
 }
 
 /// A weight the rules leave out as they load, because its score's region does not hold its row or
@@ -329,6 +332,7 @@ impl ScoreRulesBuilder {
             unmatched,
             builds: StatedBuilds::default(),
             totals: Vec::new(),
+            joint_rows: Vec::new(),
         }
     }
 }
@@ -350,24 +354,23 @@ pub fn score_vcf_streaming(
     keep: Option<&Path>,
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
-    score_vcf_streaming_reporting(input_path, score_files, keep, score_regions, None, None)
+    let score_files = ScoreFiles { regions: score_regions, ..ScoreFiles::new(score_files) };
+    score_vcf_streaming_reporting(input_path, &score_files, keep, None)
 }
 
 /// [`score_vcf_streaming`], writing the report of the score rows' weights it does not score to
 /// `unmatched_report` when one is given (`--unmatched-report`), before a run that matched no
-/// variant refuses. `genome_build` is what the user states for the genotypes (`--build`); without
-/// it, the header's contig lengths tell their build.
+/// variant refuses. When the user does not state the genotypes' build, the header's contig lengths
+/// tell it.
 pub fn score_vcf_streaming_reporting(
     input_path: &Path,
-    score_files: &[PathBuf],
+    score_files: &ScoreFiles,
     keep: Option<&Path>,
-    score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
     unmatched_report: Option<&Path>,
-    genome_build: Option<GenomeBuild>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
     let (score_names, mut rules_by_key) =
-        load_score_rules(score_files, score_regions, unmatched_report.is_some())?;
-    rules_by_key.builds.settle(genome_build)?;
+        load_score_rules(score_files, unmatched_report.is_some())?;
+    rules_by_key.builds.settle(score_files.genome_build)?;
     let source = open_variant_source(input_path)?;
     let mut result =
         stream::score_source(source, input_path, keep, score_names, &rules_by_key, MemoryBudget::default)?;
@@ -378,6 +381,7 @@ pub fn score_vcf_streaming_reporting(
         eprintln!("> Unmatched score rows written to {}", path.display());
     }
     weights::report_matched(&result.score_names, &rules_by_key.totals, result.score_variant_counts.iter());
+    result.joint_rows = std::mem::take(&mut rules_by_key.joint_rows);
     require_overlap(result, input_path)
 }
 
@@ -580,6 +584,7 @@ fn native_result(
         score_variant_counts,
         missing_counts,
         matched_variants,
+        joint_rows: Vec::new(),
         cells,
         places: weight_places
             .iter()
@@ -3001,14 +3006,13 @@ fn ref_effect_error(score_name: &str, chromosome: &str, position: u32) -> String
     )
 }
 
-/// The rules of `score_files` within `score_regions`, and with `unmatched`, a record of the
+/// The rules of `score_files`, and with `unmatched`, a record of the
 /// weights left out as they are read, for `--unmatched-report`.
 fn load_score_rules(
-    score_files: &[PathBuf],
-    score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
+    score_files: &ScoreFiles,
     unmatched: bool,
 ) -> Result<(Vec<String>, ScoreRules), Box<dyn Error + Send + Sync>> {
-    let weights = Weights::read(score_files, score_regions, unmatched)?;
+    let weights = Weights::read(score_files, unmatched)?;
     weights.report();
     let mut rules = ScoreRulesBuilder {
         unmatched: unmatched.then(Vec::new),
@@ -3035,6 +3039,7 @@ fn load_score_rules(
     let rules = ScoreRules {
         totals: weights.totals(),
         builds: weights.builds,
+        joint_rows: weights.joint_rows,
         ..rules.finish()
     };
     Ok((weights.names, rules))

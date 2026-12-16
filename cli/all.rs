@@ -122,6 +122,7 @@ pub fn run(opts: AllOptions) -> Result<(), Box<dyn std::error::Error>> {
                 blocks: None,
                 blocks_max: None,
                 unmatched_report: None,
+                leave_out_joint_rows: false,
             })
         })
     };

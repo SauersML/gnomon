@@ -22,7 +22,7 @@ use gnomon::score::native_vcf::{self, NativeVcfScoreResult};
 use gnomon::score::pipeline::{self, MemoryBudget, PipelineContext};
 use gnomon::score::prepare;
 use gnomon::score::prepare::blocks::BlockPartition;
-use gnomon::score::types::{GenomicRegion, PreparationResult};
+use gnomon::score::types::{GenomicRegion, JointRows, PreparationResult, ScoreFiles};
 use natord::compare;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -117,6 +117,11 @@ struct Args {
     /// alleles the genotypes hold at its position.
     #[clap(long, value_name = "PATH")]
     unmatched_report: Option<PathBuf>,
+
+    /// Score a PGS Catalog file without its rows for an interaction, a haplotype or a diplotype
+    /// instead of refusing it. The output then says how many rows and how much weight are missing.
+    #[clap(long)]
+    leave_out_joint_rows: bool,
 }
 
 // ========================================================================================
@@ -130,8 +135,8 @@ struct Args {
 /// pre-computed sex to skip the internal VCF-scan sex inference. Pass `None`
 /// for `inferred_sex` to preserve the original full-scan behavior. `out` is
 /// `--out PREFIX`; `None` writes beside the inputs as before. `blocks` and
-/// `blocks_max` are `--blocks` and `--blocks-max`, and `unmatched_report` is
-/// `--unmatched-report PATH`.
+/// `blocks_max` are `--blocks` and `--blocks-max`, `unmatched_report` is
+/// `--unmatched-report PATH`, and `leave_out_joint_rows` is that option.
 #[allow(clippy::too_many_arguments)]
 pub fn run_gnomon_with_args(
     input_path: PathBuf,
@@ -146,6 +151,7 @@ pub fn run_gnomon_with_args(
     blocks: Option<String>,
     blocks_max: Option<usize>,
     unmatched_report: Option<PathBuf>,
+    leave_out_joint_rows: bool,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let args = Args {
         score,
@@ -160,6 +166,7 @@ pub fn run_gnomon_with_args(
         blocks,
         blocks_max,
         unmatched_report,
+        leave_out_joint_rows,
     };
     run_gnomon_impl(args)
 }
@@ -283,15 +290,14 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         let prep_start = Instant::now();
         let native_result = native_vcf::score_vcf_streaming_reporting(
             &args.input_path,
-            &resolved_score_files,
-            args.keep.as_deref(),
-            if score_regions_map.is_empty() {
-                None
-            } else {
-                Some(&score_regions_map)
+            &ScoreFiles {
+                paths: &resolved_score_files,
+                regions: (!score_regions_map.is_empty()).then_some(&score_regions_map),
+                genome_build,
+                leave_out_joint_rows: args.leave_out_joint_rows,
             },
+            args.keep.as_deref(),
             args.unmatched_report.as_deref(),
-            genome_build,
         )?;
         eprintln!(
             "> Native VCF scoring complete in {:.2?}. Found {} individuals to score and {} overlapping score variants across {} score(s).",
@@ -390,13 +396,16 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let prep_result = run_preparation_phase(
         &fileset_prefixes,
-        &resolved_score_files,
+        &ScoreFiles {
+            paths: &resolved_score_files,
+            regions: score_regions_ref,
+            genome_build,
+            leave_out_joint_rows: args.leave_out_joint_rows,
+        },
         args.keep.as_deref(),
-        score_regions_ref,
         blocks.as_ref(),
         args.blocks_max,
         args.unmatched_report.as_deref(),
-        genome_build,
     )?;
     let memory_budget = MemoryBudget::default();
     pipeline::preflight_memory(&prep_result, memory_budget)?;
@@ -578,16 +587,13 @@ fn score_files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Compiles the score files and the filesets' variants into a plan, and says what it found.
-#[allow(clippy::too_many_arguments)]
 fn run_preparation_phase(
     fileset_prefixes: &[PathBuf],
-    score_files: &[PathBuf],
+    score_files: &ScoreFiles,
     keep: Option<&Path>,
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
     blocks: Option<&BlockPartition>,
     blocks_max: Option<usize>,
     unmatched_report: Option<&Path>,
-    genome_build: Option<GenomeBuild>,
 ) -> Result<Arc<PreparationResult>, Box<dyn Error + Send + Sync>> {
     if fileset_prefixes.len() > 1 {
         eprintln!(
@@ -599,17 +605,15 @@ fn run_preparation_phase(
         eprintln!("> Using PLINK prefix: {}", fileset_prefixes[0].display());
     }
 
-    eprintln!("> Preparing {} score file(s)...", score_files.len());
+    eprintln!("> Preparing {} score file(s)...", score_files.paths.len());
     let prep_phase_start = Instant::now();
     let prep = prepare::prepare_for_computation_with_blocks(
         fileset_prefixes,
         score_files,
         keep,
-        score_regions,
         blocks,
         blocks_max,
         unmatched_report,
-        genome_build,
     )
     .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
 
@@ -645,6 +649,7 @@ fn finalize_and_write_native_output(
         &NativeCells { result },
         &result.missing_counts,
         score_regions,
+        &result.joint_rows,
         emit_components,
         None,
     )?;
@@ -717,6 +722,7 @@ fn finalize_and_write_output(
         },
         final_counts,
         score_regions,
+        &prep_result.joint_rows,
         emit_components,
         block_columns,
     )?;
@@ -1106,6 +1112,7 @@ fn write_scores_to_file<V: ScoreValues>(
     values: &V,
     missing_counts: &[u32],
     score_regions: Option<&HashMap<String, GenomicRegion>>,
+    joint_rows: &[JointRows],
     emit_components: bool,
     block_columns: Option<&[bool]>,
 ) -> io::Result<()> {
@@ -1117,6 +1124,7 @@ fn write_scores_to_file<V: ScoreValues>(
             score_names,
             score_variant_counts,
             score_regions,
+            joint_rows,
             emit_components,
         )?;
         write_score_rows(
@@ -1133,12 +1141,13 @@ fn write_scores_to_file<V: ScoreValues>(
     })
 }
 
-/// The `#SCORE_VARIANT_COUNT` and `#REGION` metadata rows, then the `#IID` header.
+/// The `#SCORE_VARIANT_COUNT`, `#REGION` and `#LEFT_OUT` metadata rows, then the `#IID` header.
 fn write_sscore_header<W: Write>(
     writer: &mut W,
     score_names: &[String],
     score_variant_counts: &[u32],
     score_regions: Option<&HashMap<String, GenomicRegion>>,
+    joint_rows: &[JointRows],
     emit_components: bool,
 ) -> io::Result<()> {
     if emit_components {
@@ -1158,6 +1167,13 @@ fn write_sscore_header<W: Write>(
                 }
                 writeln!(writer, "#REGION\t{name}\t{region}")?;
             }
+        }
+    }
+
+    if !joint_rows.is_empty() {
+        writeln!(writer, "#LEFT_OUT\tSCORE\tROWS\tSHARE_OF_ABSOLUTE_WEIGHT")?;
+        for JointRows { score, rows, share } in joint_rows {
+            writeln!(writer, "#LEFT_OUT\t{score}\t{rows}\t{share:.6}")?;
         }
     }
 
@@ -1626,6 +1642,7 @@ mod output_tests {
             &F64Sums { sums: &[6.0] },
             &[1],
             None,
+            &[JointRows { score: "PGS000001".to_string(), rows: 2, share: 0.125 }],
             true,
             None,
         )
@@ -1637,6 +1654,8 @@ mod output_tests {
             output,
             "#SCORE_VARIANT_COUNT\tSCORE\tCOUNT\n\
 #SCORE_VARIANT_COUNT\tPGS000001\t4\n\
+#LEFT_OUT\tSCORE\tROWS\tSHARE_OF_ABSOLUTE_WEIGHT\n\
+#LEFT_OUT\tPGS000001\t2\t0.125000\n\
 #IID\tPGS000001_SUM\tPGS000001_MISSING_CT\n\
 person-1\t6.0\t1\n"
         );
@@ -1661,6 +1680,7 @@ person-1\t6.0\t1\n"
             },
             &[0, 0, 1],
             None,
+            &[],
             false,
             Some(&flags),
         )
@@ -1681,6 +1701,7 @@ p1\t0.0\t0.0\t0.0\t100.0\t3.0\t50.0\n"
             },
             &[0, 0, 1],
             None,
+            &[],
             true,
             Some(&flags),
         )

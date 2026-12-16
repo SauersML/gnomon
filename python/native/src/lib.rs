@@ -57,6 +57,7 @@ fn parse_inferred_sex(value: Option<&str>) -> PyResult<Option<score_main::Inferr
     panel = None,
     inferred_sex = None,
     emit_components = false,
+    leave_out_joint_rows = false,
 ))]
 fn score(
     py: Python<'_>,
@@ -68,6 +69,7 @@ fn score(
     panel: Option<String>,
     inferred_sex: Option<String>,
     emit_components: bool,
+    leave_out_joint_rows: bool,
 ) -> PyResult<String> {
     let input_path_buf = PathBuf::from(&input_path);
     let inferred = parse_inferred_sex(inferred_sex.as_deref())?;
@@ -91,6 +93,7 @@ fn score(
             None,
             None,
             None,
+            leave_out_joint_rows,
         )
     })
     .map_err(|err| PyRuntimeError::new_err(format!("gnomon score failed: {err}")))?;

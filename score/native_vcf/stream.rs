@@ -1156,7 +1156,7 @@ mod tests {
             "variant_id\teffect_allele\tother_allele\tS\n1:100\tG\tA\t0.5\n1:100\tT\tA\t1\n1:200\tC\t.\t2\n",
         )
         .expect("write score");
-        let (_, rules) = load_score_rules(std::slice::from_ref(&score_path), None, false).expect("rules");
+        let (_, rules) = load_score_rules(&ScoreFiles::new(std::slice::from_ref(&score_path)), false).expect("rules");
         let (samples, held, threads) = (10, 4096, 2);
         let charge = |max| {
             super::MemoryCharge::new(MemoryBudget::of(max, held), Layout::Vcf, true, samples, samples, 1, &rules, threads)
@@ -1256,7 +1256,7 @@ mod tests {
         let score_path = dir.path().join("score.gnomon.tsv");
         std::fs::write(&score_path, score).expect("write score");
         let (score_names, rules) =
-            load_score_rules(std::slice::from_ref(&score_path), None, false).expect("rules");
+            load_score_rules(&ScoreFiles::new(std::slice::from_ref(&score_path)), false).expect("rules");
         let (start, end) = rules
             .ranges
             .values()
@@ -1339,7 +1339,7 @@ mod tests {
             let score_path = dir.path().join("score.gnomon.tsv");
             std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\n{rows}"))
                 .expect("write score");
-            let (_, rules) = load_score_rules(std::slice::from_ref(&score_path), None, false).expect("rules");
+            let (_, rules) = load_score_rules(&ScoreFiles::new(std::slice::from_ref(&score_path)), false).expect("rules");
             let &(start, end) = rules.ranges.values().next().expect("one position");
             let score_rules = &rules.rules[start..end];
             let need = scored_record_need(
@@ -1554,7 +1554,7 @@ mod tests {
             std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele{names}\n{rows}"))
                 .expect("write score");
             let (names, rules) =
-                load_score_rules(std::slice::from_ref(&score_path), None, reported).expect("rules");
+                load_score_rules(&ScoreFiles::new(std::slice::from_ref(&score_path)), reported).expect("rules");
             for path in cohort_files(&case, &format!("{}{body}", header(samples))) {
                 let run = |budget: usize| counted_run(&path, &names, &rules, budget);
                 let (unbounded, unbounded_added) = run(usize::MAX / 2);
@@ -2125,7 +2125,7 @@ mod tests {
         keep: Option<&Path>,
     ) -> Result<NativeVcfScoreResult, BoxError> {
         let (score_names, rules_by_key) =
-            load_score_rules(std::slice::from_ref(&score_path.to_path_buf()), None, false)?;
+            load_score_rules(&ScoreFiles::new(&[score_path.to_path_buf()]), false)?;
         let mut reader = VcfReader::new(BufReader::new(File::open(vcf_path)?));
         let header = crate::variant_header::read_vcf_header(&mut reader)?.header;
         let all_samples: Vec<String> = header.sample_names().iter().cloned().collect();
