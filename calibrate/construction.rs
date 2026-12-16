@@ -97,7 +97,7 @@ pub(crate) fn gaussian_termspec(
 mod tests {
     use super::*;
     use gam::data::{ColumnKindTag, DataSchema, SchemaColumn};
-    use gam::terms::basis::DuchonOperatorPenaltySpec;
+    use gam::terms::basis::{DuchonOperatorPenaltySpec, MaternLengthScale};
     use gam::terms::smooth::{SmoothBasisSpec, build_term_collection_design};
     use ndarray::Array2;
 
@@ -129,7 +129,9 @@ mod tests {
         }
     }
 
-    fn duchon_terms(terms: &TermCollectionSpec) -> Vec<(Vec<usize>, Option<f64>, f64, String)> {
+    fn duchon_terms(
+        terms: &TermCollectionSpec,
+    ) -> Vec<(Vec<usize>, Option<MaternLengthScale>, f64, String)> {
         terms
             .smooth_terms
             .iter()
