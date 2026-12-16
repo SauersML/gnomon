@@ -40,8 +40,9 @@ XXY, a lost Y, two mixed samples, or a long homozygous X.
 - **No Y on the array.** The X decides alone. A woman who has lost an X, as some cell lines have, is
   then called male: 6 of 1,735 and 9 of 1,160 women on two 1000 Genomes arrays read without their Y.
 - **No X on the array.** Men are called and women are `unknown`.
-- **Another array.** The constants were chosen with both of those arrays in view, Affymetrix 6.0 and
-  Omni 2.5. When a search over gaps and windows sees only one array, and its best setting is used on
+- **Another array.** The constants were chosen on those two arrays, Affymetrix 6.0 and Omni 2.5, and
+  have never been tested on one that had no part in the choice. So the counts above are not an
+  independent test. When a search over gaps and windows sees only one array, and its best setting is used on
   the other, Omni's setting makes 25 wrong calls on Affymetrix instead of 22, and Affymetrix's makes
   73 on Omni instead of 39. That is of 110,400 and 72,800 calls: each array whole and thinned, with
   and without its Y.

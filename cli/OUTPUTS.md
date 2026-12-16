@@ -11,11 +11,13 @@ per sample in input order. `PREFIX` is `--out`, or the default location of the c
 | --- | --- |
 | `#IID` | Individual ID |
 | `<SCORE>_AVG` | Sum of weight times effect-allele count, divided by the number of the score's variants the person has a call for; 0 when there is none |
-| `<SCORE>_MISSING_PCT` | Percentage of the score's matched variants without a call |
+| `<SCORE>_MISSING_PCT` | Percentage of the score's matched variants without a call; 100 when none matched |
 
 `--emit-components` replaces the two with `<SCORE>_SUM` and `<SCORE>_MISSING_CT`, and adds
 one `#SCORE_VARIANT_COUNT <SCORE> <COUNT>` line per score, so that scores of separate regions
-can be added up. A score limited to a region has a `#REGION <SCORE> <INTERVAL>` line.
+can be added up. A score limited to a region has a `#REGION <SCORE> <INTERVAL>` line. Above the
+lines of each kind stands one with their column names: `#SCORE_VARIANT_COUNT SCORE COUNT` or
+`#REGION SCORE INTERVAL`.
 
 `--blocks` adds the same two columns per block, named `<SCORE>_b<ID>_...`, and
 `PREFIX.blocks.tsv` with `#BLOCK_ID`, `CHROM`, `START`, `END` (0-based, half-open) and `NAME`.
@@ -50,8 +52,7 @@ absolute weight in the unmatched rows.
 little-endian `f64` in column-major order, and the sample IDs.
 `PREFIX.projection_scores.metadata.json` gives the byte offset and meaning of every part, and
 is written last, so its presence means that the matrix is complete. `--output-manifest FILE`
-writes a JSON object with the paths of the files: `scores`, `scores_metadata`, `alignment` and
-`alignment_metadata`, the last two `null` when they were not requested.
+writes a JSON object with the paths of the two files, `scores` and `scores_metadata`.
 
 ## `fit`
 
