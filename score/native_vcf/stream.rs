@@ -14,7 +14,7 @@ use super::{
 };
 use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::types::parse_chromosome_label;
-use crate::shared::files::{VariantCompression, VariantFormat, VariantSource};
+use crate::shared::files::{VariantCompression, VariantFormat, VariantSource, open_variant_source};
 use flate2::read::MultiGzDecoder;
 use libdeflater::Decompressor;
 use memchr::{memchr, memrchr};
@@ -91,8 +91,10 @@ impl Error for Refusal {}
 /// of their shares counts as held while the next is sized and decoded. A batch is read at a size
 /// whose records fit even were every one of them as short as a record carrying its samples can
 /// be, and as needy as a record at the neediest position, or when that is not one block, at one
-/// block, from buffers that gave back what larger batches grew them to: what a run is refused for
-/// is what it needs there, not what it read before.
+/// block, from buffers that gave back what larger batches grew them to. No batch reads while the
+/// text still holds complete records. A larger batch may have read past the record it is refused
+/// for, so its run is scanned again a block at a time ([`score_source`]), and what that is refused
+/// for is what the records up to there need.
 struct MemoryCharge {
     budget: MemoryBudget,
     sums: usize,
@@ -211,10 +213,8 @@ impl MemoryCharge {
     /// The most whole blocks, at most `limit`, the next batch may add to `leftover` bytes of text
     /// the last batch left, from `buffers`, with `held` held between batches: as many as fit the
     /// plan, or else one, when its text and one record at the least needy position fit, and its
-    /// records are decoded while they fit. When the leftover holds complete records a cut batch
-    /// left (`carried`), none need be added; otherwise it is at most one record's part, and a
-    /// batch that cannot add a block refuses.
-    fn blocks(&self, leftover: usize, buffers: Buffers, held: usize, limit: usize, carried: bool) -> Result<usize, BoxError> {
+    /// records are decoded while they fit.
+    fn blocks(&self, leftover: usize, buffers: Buffers, held: usize, limit: usize) -> Result<usize, BoxError> {
         let fits = |blocks: usize| {
             self.required(leftover.saturating_add(blocks * BGZF_MAX_DATA_LEN), blocks, buffers, held)
                 <= self.budget.max_ram_bytes()
@@ -236,9 +236,6 @@ impl MemoryCharge {
             .saturating_add(self.parts.saturating_mul(super::part_need()).saturating_add(self.least_need));
         if one <= self.budget.max_ram_bytes() {
             return Ok(1);
-        }
-        if carried {
-            return Ok(0);
         }
         Err(self.refusal(format!("A record longer than {leftover} bytes, with its decoded dosages,"), one))
     }
@@ -282,26 +279,9 @@ pub(super) fn score_source(
     let format = source.format();
     let bgzf = matches!(source.compression(), VariantCompression::Bgzf);
     let threads = rayon::current_num_threads().max(1);
-    let mut stream = InflatedStream::new(source);
-    let mut bytes = Bytes::default();
-    let mut at_end = false;
     let batch_blocks = threads * BGZF_BLOCKS_PER_WORKER;
-    // The header is read a block at first and twice as many each time after, so past its end it
-    // reads less than its own length and a block, and its scans total less than twice what it
-    // reads. Reading a whole batch each time put two batches of text in the first batch.
-    let mut header_blocks = 1usize;
-    let header_len = loop {
-        let len = match format {
-            VariantFormat::Vcf => vcf_header_len(bytes.filled(), at_end),
-            VariantFormat::Bcf => bcf_header_len(bytes.filled(), at_end),
-        };
-        if let Some(len) = len {
-            break len;
-        }
-        at_end = !stream.fill(&mut bytes, header_blocks)?;
-        header_blocks = (2 * header_blocks).min(batch_blocks);
-    };
-    let header_bytes = &bytes.filled()[..header_len];
+    let (mut reading, header_len) = Reading::open(source, batch_blocks)?;
+    let header_bytes = &reading.bytes.filled()[..header_len];
     let header = match format {
         VariantFormat::Vcf => {
             crate::variant_header::read_vcf_header(&mut VcfReader::new(header_bytes))?
@@ -311,8 +291,7 @@ pub(super) fn score_source(
         }
     }
     .warned(input_path);
-    bytes.consume(header_len);
-    stream.release(&mut bytes);
+    reading.pass(header_len);
     let (layout, format_name) = match format {
         VariantFormat::Vcf => (Layout::Vcf, "VCF"),
         VariantFormat::Bcf => (Layout::Bcf(&header), "BCF"),
@@ -345,7 +324,7 @@ pub(super) fn score_source(
         rules_by_key,
         threads,
     );
-    charge.check_floor(stream.buffers(&bytes))?;
+    charge.check_floor(reading.stream.buffers(&reading.bytes))?;
     let empty = Buffers {
         text: 0,
         text_capacity: 0,
@@ -361,25 +340,32 @@ pub(super) fn score_source(
         format_bytes(charge.most_need),
         format_bytes(charge.required(batch_blocks * BGZF_MAX_DATA_LEN, batch_blocks, empty, 0) - charge.fixed(0)),
     );
-    let mut accumulator = RecordAccumulator::new(rules_by_key, &score_names, person_iids.len());
-    let mut reading = Reading {
-        stream,
-        bytes,
-        at_end,
-        // The records the header's last block holds past the header are taken before more is
-        // read, so that besides its new blocks a batch holds at most the part of one record the
-        // last left.
-        read: false,
-        carried: false,
-        source_error: None,
-    };
-    reading.read = reading.bytes.filled().is_empty();
     let plan = BatchPlan {
         charge: &charge,
         layout,
         batch_blocks,
         context: &context,
     };
+    let scanned = match scan(reading, &plan, person_iids.len()) {
+        // The input is read again a block at a time, holding the least any scan holds at a record.
+        Err(refused) if refused.is::<Refusal>() => {
+            let (mut reading, header_len) = Reading::open(open_variant_source(input_path)?, batch_blocks)?;
+            reading.pass(header_len);
+            scan(reading, &BatchPlan { batch_blocks: 1, ..plan }, person_iids.len())
+        }
+        scanned => scanned,
+    }?;
+    let (totals, report) = scanned.finish()?;
+    Ok(native_result(totals, report, person_iids, score_names))
+}
+
+/// Takes every record of `reading` into the sums of `people` people, in the plan's batches.
+fn scan<'a>(
+    mut reading: Reading,
+    plan: &BatchPlan<'a, '_>,
+    people: usize,
+) -> Result<RecordAccumulator<'a>, BoxError> {
+    let mut accumulator = RecordAccumulator::new(plan.context.rules_by_key, plan.context.score_names, people);
     // Batch i is taken and applied while batch i + 1 is read, sized and decoded. Batch i + 1
     // starts once batch i is decoded and cut, so nothing past a cut is decoded ahead; it is sized
     // with what batch i's records took of their shares counted as held, so the two in flight fit
@@ -387,7 +373,7 @@ pub(super) fn score_source(
     // first error are a one-batch-at-a-time scan's. A batch i + 1 refused beside batch i is read
     // again once batch i is taken, with nothing else held, so a run is refused only where one
     // batch at a time is.
-    let mut batch = next_batch(&mut reading, &plan, accumulator.held_bytes())?;
+    let mut batch = next_batch(&mut reading, plan, accumulator.held_bytes())?;
     loop {
         let Batch {
             records,
@@ -403,7 +389,7 @@ pub(super) fn score_source(
             let held = accumulator.held_bytes().saturating_add(used);
             let (taken, next) = rayon::join(
                 || take_batch(&mut accumulator, records),
-                || next_batch(&mut reading, &plan, held),
+                || next_batch(&mut reading, plan, held),
             );
             (taken, Some(next))
         };
@@ -413,20 +399,18 @@ pub(super) fn score_source(
         }
         let Some(next) = next else {
             let filled = reading.bytes.filled();
-            if matches!(layout, Layout::Bcf(_)) && !stops && complete < filled.len() {
+            if matches!(plan.layout, Layout::Bcf(_)) && !stops && complete < filled.len() {
                 // A final record cut short fails as noodles fails to read it.
                 BcfReader::from(&filled[complete..])
                     .read_record(&mut noodles_bcf::Record::default())?;
             }
-            let (totals, report) = accumulator.finish()?;
-            return Ok(native_result(totals, report, person_iids, score_names));
+            return Ok(accumulator);
         };
         batch = match next {
             Ok(next) => next,
             Err(_) => {
                 accumulator.release();
-                reading.stream.release(&mut reading.bytes);
-                next_batch(&mut reading, &plan, accumulator.held_bytes())?
+                next_batch(&mut reading, plan, accumulator.held_bytes())?
             }
         };
     }
@@ -437,11 +421,47 @@ struct Reading {
     stream: InflatedStream,
     bytes: Bytes,
     at_end: bool,
-    /// Whether the next batch reads before it decodes.
+    /// Whether the next batch reads before it decodes: not while the text holds complete records.
     read: bool,
-    /// Whether the text past the records taken holds complete records a cut batch left.
-    carried: bool,
     source_error: Option<io::Error>,
+}
+
+impl Reading {
+    /// Opens `source` and reads its header, whose length is given beside the reading.
+    ///
+    /// The header is read a block at first and twice as many each time after, so past its end it
+    /// reads less than its own length and a block, and its scans total less than twice what it
+    /// reads. Reading a whole batch each time put two batches of text in the first batch.
+    fn open(source: VariantSource, batch_blocks: usize) -> io::Result<(Self, usize)> {
+        let header_len = match source.format() {
+            VariantFormat::Vcf => vcf_header_len,
+            VariantFormat::Bcf => bcf_header_len,
+        };
+        let mut reading = Self {
+            stream: InflatedStream::new(source),
+            bytes: Bytes::default(),
+            at_end: false,
+            read: false,
+            source_error: None,
+        };
+        let mut blocks = 1usize;
+        loop {
+            if let Some(len) = header_len(reading.bytes.filled(), reading.at_end) {
+                return Ok((reading, len));
+            }
+            reading.at_end = !reading.stream.fill(&mut reading.bytes, blocks)?;
+            blocks = (2 * blocks).min(batch_blocks);
+        }
+    }
+
+    /// Drops the `header_len` bytes of the header. The records its last block holds past it are
+    /// taken before more is read, so that besides its new blocks a batch holds at most the part of
+    /// one record the last left.
+    fn pass(&mut self, header_len: usize) {
+        self.bytes.consume(header_len);
+        self.stream.release(&mut self.bytes, BGZF_MAX_DATA_LEN);
+        self.read = self.bytes.filled().is_empty();
+    }
 }
 
 /// What sizing and decoding a batch needs besides the input.
@@ -473,6 +493,7 @@ struct Batch {
 /// record its share cannot hold, and drops the bytes of the records it takes from the text unless
 /// the scan ends with it. A batch refused leaves the reading as a batch read with less held
 /// continues it: from the text it was refused in, or when no block fit, from before its read.
+/// It is refused from buffers that hold only what is still to be used.
 fn next_batch(
     reading: &mut Reading,
     plan: &BatchPlan<'_, '_>,
@@ -483,27 +504,18 @@ fn next_batch(
         bytes,
         at_end,
         read,
-        carried,
         source_error,
     } = reading;
     let charge = plan.charge;
     let layout = plan.layout;
-    if !*at_end && source_error.is_none() && std::mem::replace(read, true) {
-        let blocks = charge.blocks(
-            bytes.filled().len(),
-            stream.buffers(bytes),
-            held,
-            plan.batch_blocks,
-            *carried,
-        )?;
-        if blocks <= 1 {
-            stream.release(bytes);
+    if *read && !*at_end && source_error.is_none() {
+        let blocks = charge.blocks(bytes.filled().len(), stream.buffers(bytes), held, plan.batch_blocks)?;
+        if blocks == 1 {
+            stream.release(bytes, BGZF_MAX_DATA_LEN);
         }
-        if blocks > 0 {
-            match stream.fill(bytes, blocks) {
-                Ok(more) => *at_end = !more,
-                Err(err) => *source_error = Some(err),
-            }
+        match stream.fill(bytes, blocks) {
+            Ok(more) => *at_end = !more,
+            Err(err) => *source_error = Some(err),
         }
     }
     // What the batch's records may allocate.
@@ -539,24 +551,29 @@ fn next_batch(
         }
     }
     if cut && taken == 0 {
-        // The first record needs more than its part's share: it is decoded alone, with all that
-        // the batch may allocate, or refused.
-        let first = first_record_len(layout, records);
-        let alone = decode_part(layout, &records[..first], plan.context, Share { left: allowance });
-        if let Some((_, need, locus)) = alone.cut {
-            // Read again once less is held, the batch decodes this text before it reads more.
-            *read = false;
-            let what = format!("Scoring {locus}, with {} for its decoded dosages,", format_bytes(need));
-            return Err(charge.refusal(what, beside.saturating_add(need)));
-        }
-        kept.push(alone.records);
+        // The first record needs more than its part's share: the records are decoded in turn, from
+        // released buffers, with all that the batch may allocate.
+        stream.release(bytes, 0);
+        let beside = charge.beside(stream.buffers(bytes), held);
+        let share = Share { left: charge.budget.max_ram_bytes().saturating_sub(beside) };
+        let part = decode_part(layout, &bytes.filled()[..complete], plan.context, share);
+        taken = match part.cut {
+            Some((0, need, locus)) => {
+                // Read again once less is held, the batch decodes this text before it reads more.
+                *read = false;
+                let what = format!("Scoring {locus}, with {} for its decoded dosages,", format_bytes(need));
+                return Err(charge.refusal(what, beside.saturating_add(need)));
+            }
+            Some((offset, _, _)) => offset,
+            None => complete,
+        };
+        kept.push(part.records);
         used = used
-            .saturating_add(alone.used)
+            .saturating_add(part.used)
             .saturating_add(super::part_need());
-        taken = first;
     }
-    *carried = taken < complete;
-    let ends = !*carried && (source_error.is_some() || *at_end || stops);
+    *read = taken == complete;
+    let ends = *read && (source_error.is_some() || *at_end || stops);
     if !ends {
         bytes.consume(taken);
     }
@@ -580,14 +597,6 @@ fn take_batch(
     }
     accumulator.apply();
     Ok(())
-}
-
-/// The length of the first of complete `records`.
-fn first_record_len(layout: Layout<'_>, records: &[u8]) -> usize {
-    match layout {
-        Layout::Vcf => memchr(b'\n', records).map_or(records.len(), |end| end + 1),
-        Layout::Bcf(_) => bcf_record_len(records, 0),
-    }
 }
 
 /// How records sit in inflated bytes.
@@ -986,12 +995,12 @@ impl InflatedStream {
     }
 
     /// Gives back what `text` and this stream's buffers hold besides the bytes still to be used
-    /// and room for one block of text.
-    fn release(&mut self, text: &mut Bytes) {
+    /// and room for `room` bytes of text.
+    fn release(&mut self, text: &mut Bytes, room: usize) {
         self.compressed.consume(std::mem::take(&mut self.start));
         self.compressed.release(0);
         self.frames = Vec::new();
-        text.release(BGZF_MAX_DATA_LEN);
+        text.release(room);
     }
 
     /// Appends at most `blocks` BGZF blocks of inflated bytes to `out`, or as many
@@ -1181,8 +1190,7 @@ mod tests {
 
     /// The charge is the stated sum of its terms (#2396). A batch takes the most blocks whose
     /// records fit the plan, else one when its text and one record at the least needy position
-    /// fit, else none when it carries records a cut batch left, and refuses otherwise; the floor
-    /// holds at its value and refuses one byte below it.
+    /// fit, and refuses otherwise; the floor holds at its value and refuses one byte below it.
     #[test]
     fn the_charge_plans_batches_and_refuses_below_its_floor() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1212,14 +1220,13 @@ mod tests {
 
         let leftover = 300;
         let three = required(leftover + 3 * 65_536, 3, 500);
-        assert_eq!(charge(three).blocks(leftover, EMPTY, 500, 64, false).expect("three fit"), 3);
-        assert_eq!(charge(three + 1).blocks(leftover, EMPTY, 500, 64, false).expect("three fit"), 3);
-        assert_eq!(charge(three).blocks(leftover, EMPTY, 500, 2, false).expect("the limit"), 2);
+        assert_eq!(charge(three).blocks(leftover, EMPTY, 500, 64).expect("three fit"), 3);
+        assert_eq!(charge(three + 1).blocks(leftover, EMPTY, 500, 64).expect("three fit"), 3);
+        assert_eq!(charge(three).blocks(leftover, EMPTY, 500, 2).expect("the limit"), 2);
         let one = fixed(500) + 2 * leftover + 65_536 + compressed(1) + parts * part_need() + least;
         assert!(one < required(leftover + 65_536, 1, 500), "one record needs less than the plan");
-        assert_eq!(charge(one).blocks(leftover, EMPTY, 500, 64, false).expect("one block"), 1);
-        assert_eq!(charge(one - 1).blocks(leftover, EMPTY, 500, 64, true).expect("carried"), 0);
-        let refused = charge(one - 1).blocks(leftover, EMPTY, 500, 64, false).expect_err("not one block fits");
+        assert_eq!(charge(one).blocks(leftover, EMPTY, 500, 64).expect("one block"), 1);
+        let refused = charge(one - 1).blocks(leftover, EMPTY, 500, 64).expect_err("not one block fits");
         assert!(refused.to_string().starts_with("A record longer than 300 bytes"), "{refused}");
         assert_eq!(least_of(&refused), one);
         // A buffer that must move to a larger one holds the one it moves from as well.
@@ -1233,9 +1240,9 @@ mod tests {
             required(100_000, 2, 500) + 70_000
         );
         // What one block needs is the same from buffers that larger batches grew.
-        let refused = charge(one - 1).blocks(leftover, grown, 500, 64, false).expect_err("not one block fits");
+        let refused = charge(one - 1).blocks(leftover, grown, 500, 64).expect_err("not one block fits");
         assert_eq!(least_of(&refused), one);
-        assert_eq!(charge(one).blocks(leftover, grown, 500, 64, false).expect("one block"), 1);
+        assert_eq!(charge(one).blocks(leftover, grown, 500, 64).expect("one block"), 1);
 
         let floor = fixed(0) + shortest + 65_536 + compressed(1) + part_need() + least;
         assert!(charge(floor).check_floor(EMPTY).is_ok());
@@ -1335,7 +1342,6 @@ mod tests {
             bytes,
             at_end: false,
             read: true,
-            carried: false,
             source_error: None,
         };
         // Held beside the batch, what leaves its one block of text a byte short of the record.
