@@ -814,6 +814,14 @@ pub fn ensure_plink_format(
                 .into());
             }
 
+            // For GRCh37 the converter would take UCSC's hg19 by itself, whose mitochondrion is an
+            // older sequence, and leave out every call on MT.
+            let downloaded = match (build, reference) {
+                (Some(GenomeBuild::Grch37), None) => Some(ensure_reference_genome("GRCh37")?),
+                _ => None,
+            };
+            let reference = reference.or(downloaded.as_deref());
+
             // Check cache validity
             let cache_fingerprint =
                 cache_params_fingerprint(build_name, panel, reference, inferred_sex, set_failed_calls_missing);
@@ -853,8 +861,8 @@ pub fn ensure_plink_format(
             };
 
             publish_generation(&generation, &cache_fingerprint, |staging| {
-                // With a panel the converter needs a reference, and downloads the
-                // assembly's when none is given.
+                // With a panel the converter needs a reference, and downloads
+                // GRCh38's when none is given.
                 let config = ConversionConfig {
                     input: input_path.to_path_buf(),
                     input_format,

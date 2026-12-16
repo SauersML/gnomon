@@ -850,6 +850,47 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     Ok(())
 }
 
+/// The genome that a conversion on GRCh37 takes by itself has the mitochondrion that `MT` stands for.
+/// UCSC's hg19 has an older one, and against it every call on MT is left out.
+#[cfg(unix)]
+#[test]
+fn a_panel_on_grch37_keeps_the_calls_on_mt() -> TestResult {
+    let dir = tempdir()?;
+    let header = "##fileformat=VCFv4.2\n##contig=<ID=1,length=249250621>\n##contig=<ID=MT,length=16569>\n\
+        ##INFO=<ID=AC,Number=A,Type=Integer,Description=\"ALT count\">\n\
+        ##INFO=<ID=AN,Number=1,Type=Integer,Description=\"Allele number\">\n\
+        ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+        #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n";
+    let (mut sample, mut panel) = (header.to_string(), header.to_string());
+    // A conversion of fewer than a thousand variants is refused.
+    let filler = (0..1500).map(|index| ("1", 100 + 10 * index, "0/1"));
+    for (chromosome, position, genotype) in filler.chain([("MT", 100, "1"), ("MT", 200, "0")]) {
+        sample.push_str(&format!("{chromosome}\t{position}\t.\tA\tG\t50\tPASS\t.\tGT\t{genotype}\n"));
+        panel.push_str(&format!("{chromosome}\t{position}\t.\tA\tG\t.\tPASS\tAC=20;AN=100\tGT\t0/0\n"));
+    }
+    let score = "variant_id\teffect_allele\tother_allele\tS\nMT:100\tG\tA\t1\nMT:200\tG\tA\t10\n";
+    for (name, text) in [("sample.vcf", &*sample), ("panel.vcf", &*panel), ("S.tsv", score)] {
+        fs::write(dir.path().join(name), text)?;
+    }
+    // Stands for the genome that gnomon has downloaded, whose length the marker holds.
+    let genomes = dir.path().join(".gnomon/refs");
+    fs::create_dir_all(&genomes)?;
+    let genome = format!(">1\n{}\n>MT\n{}\n", "A".repeat(20_000), "A".repeat(16_569));
+    fs::write(genomes.join("human_g1k_v37.fasta.complete"), genome.len().to_string())?;
+    fs::write(genomes.join("human_g1k_v37.fasta"), genome)?;
+
+    let output = command("score")
+        .current_dir(dir.path())
+        .env("HOME", dir.path())
+        .args(["S.tsv", "sample.vcf", "--build", "GRCh37", "--panel", "panel.vcf"])
+        .args(["--inferred-sex", "male", "--emit-components", "--out", "result"])
+        .output()?;
+    assert_success(&output);
+    let scores = fs::read_to_string(dir.path().join("result.sscore"))?;
+    assert!(scores.ends_with("sample\t1.0\t0\n"), "{scores}");
+    Ok(())
+}
+
 /// Before it looks for, or downloads, any score.
 #[test]
 fn a_pgen_without_a_build_is_refused_before_the_scores_are_read() -> TestResult {
