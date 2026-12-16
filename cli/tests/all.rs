@@ -345,7 +345,10 @@ fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
         for phase in ["score", "sex"] {
             assert!(stderr.contains(&format!("[all] {phase}: done")), "{stderr}");
         }
-        assert!(stderr.contains("1 of 3 phases failed (project: "), "{stderr}");
+        assert!(
+            stderr.contains("1 of 3 phases failed (project: "),
+            "{stderr}"
+        );
         assert_same_files(&all, &separate);
     }
     Ok(())

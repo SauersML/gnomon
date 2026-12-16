@@ -168,10 +168,7 @@ impl VariantScan {
 
     /// The records holding the rows `loci`, which ascend, with the ALT each row
     /// reads.
-    fn selected_records(
-        &self,
-        loci: &[(usize, LocusClass)],
-    ) -> Option<Vec<SelectedRecord>> {
+    fn selected_records(&self, loci: &[(usize, LocusClass)]) -> Option<Vec<SelectedRecord>> {
         let mut selected: Vec<SelectedRecord> = Vec::new();
         let mut uneven = self.uneven.iter().peekable();
         // Rows minus records, up to the next uneven record.
@@ -1716,7 +1713,12 @@ mod tests {
             (63, LocusClass::Autosome),
             (200, LocusClass::Autosome),
         ];
-        let alts = [(1, LocusClass::Autosome), (2, LocusClass::Autosome), (62, LocusClass::Autosome), (63, LocusClass::Autosome)];
+        let alts = [
+            (1, LocusClass::Autosome),
+            (2, LocusClass::Autosome),
+            (62, LocusClass::Autosome),
+            (63, LocusClass::Autosome),
+        ];
         let mut cases: Vec<(Vec<u8>, &[(usize, LocusClass)])> = Vec::new();
         for at in 0..8 {
             for code in 2..=127u8 {

@@ -843,15 +843,21 @@ mod tests {
                             if request.is_empty() {
                                 request = line.clone();
                             }
-                            if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                            if let Some(value) =
+                                line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                            {
                                 let (start, end) = value.trim().split_once('-').unwrap();
-                                range = Some((start.parse::<u64>().unwrap(), end.parse::<u64>().unwrap()));
+                                range = Some((
+                                    start.parse::<u64>().unwrap(),
+                                    end.parse::<u64>().unwrap(),
+                                ));
                             }
                         }
                         let len = object.len();
                         let response = match range {
                             _ if request.starts_with("HEAD") => {
-                                format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes()
+                                format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n")
+                                    .into_bytes()
                             }
                             Some((start, end)) => {
                                 log.lock().unwrap().push((start, end));
@@ -863,7 +869,9 @@ mod tests {
                                 response.extend_from_slice(&object[start as usize..=end as usize]);
                                 response
                             }
-                            None => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                            None => {
+                                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec()
+                            }
                         };
                         if stream.write_all(&response).is_err() {
                             return;
@@ -899,7 +907,8 @@ mod tests {
         object.extend_from_slice(&payload);
         let object_len = object.len() as u64;
         let (url, requests) = serve_ranges(object);
-        let source = crate::shared::files::open_bed_source(std::path::Path::new(&url), None).unwrap();
+        let source =
+            crate::shared::files::open_bed_source(std::path::Path::new(&url), None).unwrap();
         assert!(source.supports_read_plan());
         let rows = BedRows::new(&source, row_len, n_variants, n_samples);
         for batch_bytes in [3 * row_len, READ_BATCH_BYTES] {
@@ -914,7 +923,10 @@ mod tests {
             .iter()
             .map(|&(start, end)| end - start + 1)
             .sum();
-        assert!(fetched < object_len / 4, "fetched {fetched} of {object_len} bytes");
+        assert!(
+            fetched < object_len / 4,
+            "fetched {fetched} of {object_len} bytes"
+        );
     }
 
     /// A mapped `.bed` must give the naive decoding's counts through the map in one

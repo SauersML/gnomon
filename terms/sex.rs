@@ -17,7 +17,9 @@ use crate::map::io::{
 };
 use crate::map::variant_filter::VariantKey;
 use crate::shared::files::BedSource;
-use crate::terms::sex_call::{EvidenceCounts, LocusClass, Panel, Sex, SexCall, X_WINDOW, call_panel};
+use crate::terms::sex_call::{
+    EvidenceCounts, LocusClass, Panel, Sex, SexCall, X_WINDOW, call_panel,
+};
 use crate::terms::sex_counts::{BedRows, count_evidence};
 use crate::terms::sex_reader::VariantScan;
 
@@ -274,8 +276,9 @@ impl SexVariantSelection {
                 // intervals. Elsewhere its label and position disagree, and filing it
                 // under non-PAR X would read a male's diploid calls as heterozygous
                 // X evidence.
-                Some(LocusChromosome::XPar) => LocusClass::of_x(build, position)
-                    .filter(|&class| class == LocusClass::XPar),
+                Some(LocusChromosome::XPar) => {
+                    LocusClass::of_x(build, position).filter(|&class| class == LocusClass::XPar)
+                }
                 None => None,
             };
             if class == Some(LocusClass::XNonPar) {
@@ -293,7 +296,10 @@ impl SexVariantSelection {
             .clamp(AUTOSOME_SAMPLE.0, AUTOSOME_SAMPLE.1)
             .min(autosomes.len());
         rows.extend((0..sampled).map(|i| {
-            (autosomes[i * autosomes.len() / sampled], LocusClass::Autosome)
+            (
+                autosomes[i * autosomes.len() / sampled],
+                LocusClass::Autosome,
+            )
         }));
         rows.sort_unstable_by_key(|&(row, _)| row);
 
@@ -317,7 +323,9 @@ const PLAIN_PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
 enum TermsProgress {
     Terminal(ProgressBar),
     /// A line at most every [`PLAIN_PROGRESS_INTERVAL`], so a log stays short.
-    Plain { last_line: Instant },
+    Plain {
+        last_line: Instant,
+    },
     Silent,
 }
 
@@ -339,7 +347,9 @@ impl TermsProgress {
             pb.set_message("Inferring sex");
             Self::Terminal(pb)
         } else {
-            Self::Plain { last_line: Instant::now() }
+            Self::Plain {
+                last_line: Instant::now(),
+            }
         }
     }
 
@@ -597,9 +607,13 @@ fn resolve_build(
             }
             Ok(build)
         }
-        BuildEvidence::Neither { chromosome, position } => {
-            Err(SexInferenceError::UnsupportedBuild { chromosome, position })
-        }
+        BuildEvidence::Neither {
+            chromosome,
+            position,
+        } => Err(SexInferenceError::UnsupportedBuild {
+            chromosome,
+            position,
+        }),
         BuildEvidence::Conflict { max_x, max_y } => {
             Err(SexInferenceError::ConflictingBuildEvidence { max_x, max_y })
         }
@@ -855,7 +869,12 @@ fn call_records(
 
 /// How many samples were called each sex, and why when none was.
 fn report_calls(records: &[SexInferenceRecord]) {
-    let count = |sex| records.iter().filter(|record| record.call.sex == sex).count();
+    let count = |sex| {
+        records
+            .iter()
+            .filter(|record| record.call.sex == sex)
+            .count()
+    };
     let unknown = count(Sex::Unknown);
     eprintln!(
         "Sex: {} male, {} female, {unknown} unknown",
@@ -877,7 +896,12 @@ fn write_results(
     crate::output::write_atomically(path, |writer| {
         writeln!(writer, "{}", SEX_TSV_HEADER)?;
         let metric = |value: Option<f64>| value.map_or("NA".to_string(), |v| format!("{v:.6}"));
-        for SexInferenceRecord { individual_id, call, counts } in records {
+        for SexInferenceRecord {
+            individual_id,
+            call,
+            counts,
+        } in records
+        {
             let y_chromosome = match call.has_y {
                 Some(true) => "present",
                 Some(false) => "absent",
@@ -887,7 +911,8 @@ fn write_results(
                 writer,
                 "{individual_id}\t{}\t{}\t{y_chromosome}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{build}",
                 call.sex.label(),
-                call.x_copies.map_or("NA".to_string(), |copies| copies.to_string()),
+                call.x_copies
+                    .map_or("NA".to_string(), |copies| copies.to_string()),
                 metric(call.x_autosome_het_ratio),
                 metric(call.y_density),
                 counts.auto_valid,
@@ -973,7 +998,10 @@ fn infer_build(loci: &VariantLoci) -> BuildEvidence {
 
     for (chromosome, max, longest) in [('X', max_x, LONGEST_CHRX), ('Y', max_y, LONGEST_CHRY)] {
         if let Some(position) = max.filter(|&position| position > longest) {
-            return BuildEvidence::Neither { chromosome, position };
+            return BuildEvidence::Neither {
+                chromosome,
+                position,
+            };
         }
     }
     let proves_38 = max_x.is_some_and(|pos| pos > GRCH37_CHRX_LENGTH);
@@ -1269,7 +1297,11 @@ mod tests {
         );
         assert_eq!(
             selection.panel,
-            Panel { autosomes: 2000, y_non_par: 1, x_windows: 1 }
+            Panel {
+                autosomes: 2000,
+                y_non_par: 1,
+                x_windows: 1
+            }
         );
         let autosome_indices: Vec<usize> = rows[..2000].iter().map(|&(row, _)| row).collect();
         assert_eq!(autosome_indices.len(), 2000);
@@ -1282,10 +1314,20 @@ mod tests {
     fn the_table_holds_the_calls_and_the_evidence() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("sex.tsv");
-        let counts = EvidenceCounts { auto_valid: 9, auto_het: 3, ..Default::default() };
+        let counts = EvidenceCounts {
+            auto_valid: 9,
+            auto_het: 3,
+            ..Default::default()
+        };
         let record = |id: &str, sex, x_copies, has_y, ratio| SexInferenceRecord {
             individual_id: id.to_string(),
-            call: SexCall { sex, x_copies, has_y, y_density: None, x_autosome_het_ratio: ratio },
+            call: SexCall {
+                sex,
+                x_copies,
+                has_y,
+                y_density: None,
+                x_autosome_het_ratio: ratio,
+            },
             counts,
         };
         let records = [
@@ -1400,7 +1442,9 @@ mod tests {
             let keys = dataset.variant_keys_for_plan(&SelectionPlan::All)?;
             let loci = VariantLoci::from_keys(&keys);
             assert_eq!(VariantLoci::from_bim(plink)?, loci);
-            let build = infer_build(&loci).chosen().expect("the fixture proves one build");
+            let build = infer_build(&loci)
+                .chosen()
+                .expect("the fixture proves one build");
             assert_eq!(build, GenomeBuild::Grch38);
             let selection = SexVariantSelection::from_loci(&loci, build)?;
             let expected = collect_inference(&dataset, &selection, false)?;
@@ -1412,9 +1456,14 @@ mod tests {
             )?;
 
             assert_eq!(packed.len(), n_samples);
-            assert_eq!(packed, expected, "{n_samples} samples, {missing_percent}% missing");
-            let calls: HashSet<&str> =
-                packed.iter().map(|record| record.call.sex.label()).collect();
+            assert_eq!(
+                packed, expected,
+                "{n_samples} samples, {missing_percent}% missing"
+            );
+            let calls: HashSet<&str> = packed
+                .iter()
+                .map(|record| record.call.sex.label())
+                .collect();
             // A saturated panel is called on X, which separates the fixture's sexes too.
             if n_samples > 1 {
                 assert_eq!(calls, HashSet::from(["male", "female"]));
@@ -1433,15 +1482,17 @@ mod tests {
             GenotypeDataset::open_with_pvar_rows(&path, Some(GenomeBuild::Grch38))?;
         let keys = dataset.variant_keys_for_plan(&SelectionPlan::All)?;
         assert!(!keys.is_empty());
-        assert_eq!(VariantLoci::from_pvar_rows(&rows), VariantLoci::from_keys(&keys));
+        assert_eq!(
+            VariantLoci::from_pvar_rows(&rows),
+            VariantLoci::from_keys(&keys)
+        );
         Ok(())
     }
 
     /// A `.pgen` counted on the PLINK 1 rows it decodes to must reproduce the
     /// record reader's path over the same decoded calls.
     #[test]
-    fn packed_pgen_counts_reproduce_the_record_reader() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn packed_pgen_counts_reproduce_the_record_reader() -> Result<(), Box<dyn std::error::Error>> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata/xy_sex.pgen");
         let dataset = GenotypeDataset::open(&path, Some(GenomeBuild::Grch38))?;
         let GenotypeDataset::Pgen(pgen) = &dataset else {

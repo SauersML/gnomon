@@ -96,7 +96,12 @@ pub(super) fn run(args: AllArgs) -> CliResult {
     };
 
     let mut failures = Vec::new();
-    for PhaseOutcome { name, seconds, result } in &outcomes {
+    for PhaseOutcome {
+        name,
+        seconds,
+        result,
+    } in &outcomes
+    {
         match result {
             Ok(()) => eprintln!("[all] {name}: done in {seconds:.2}s"),
             Err(error) => {
@@ -110,7 +115,12 @@ pub(super) fn run(args: AllArgs) -> CliResult {
     if failures.is_empty() {
         return Ok(());
     }
-    Err(format!("{} of 3 phases failed ({})", failures.len(), failures.join("; ")).into())
+    Err(format!(
+        "{} of 3 phases failed ({})",
+        failures.len(),
+        failures.join("; ")
+    )
+    .into())
 }
 
 /// Whether score, project and sex may run at the same time: the number of

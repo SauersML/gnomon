@@ -119,7 +119,11 @@ impl EvidenceCounts {
     pub(super) fn add_counts(&mut self, other: &Self) {
         self.add(LocusClass::Autosome, other.auto_valid, other.auto_het);
         self.add(LocusClass::XPar, other.x_par_valid, other.x_par_het);
-        self.add(LocusClass::XNonPar, other.x_non_par_valid, other.x_non_par_het);
+        self.add(
+            LocusClass::XNonPar,
+            other.x_non_par_valid,
+            other.x_non_par_het,
+        );
         self.add(LocusClass::YPar, other.y_par_valid, 0);
         self.add(LocusClass::YNonPar, other.y_non_par_valid, 0);
     }
@@ -136,15 +140,17 @@ pub(super) struct Panel {
 
 /// Neighbouring X variants are inherited together, so a woman is often heterozygous
 /// at all of them at once, or at none. A window of this many base pairs counts as one
-/// heterozygous call at most.
-pub(super) const X_WINDOW: u64 = 10_000;
+/// heterozygous call at most. With 200 neighbouring X loci of an array and no Y, windows
+/// of 50 kb called 67 of 1,735 women male, and these none.
+pub(super) const X_WINDOW: u64 = 250_000;
 
 /// X heterozygosity relative to the autosomes: below the first with one X, above
-/// the second with two.
+/// the second with two. On the 1000 Genomes Omni 2.5 and Affymetrix 6.0 arrays, men
+/// reach 0.09 and 99% of women are above 0.5.
 const X_HET_RATIO_GAP: (f64, f64) = (0.2, 0.35);
 
 /// Y call rate relative to the autosomes: below the first without a Y, above the
-/// second with one.
+/// second with one. On the same arrays women reach 0.28, and 99% of men are above 0.67.
 const Y_DENSITY_GAP: (f64, f64) = (0.3, 0.6);
 
 /// How unlikely, as a natural log, the other answer has to make an observed rate:
@@ -259,7 +265,10 @@ pub(super) fn call_panel(panel: &Panel, evidence: &[EvidenceCounts]) -> Vec<SexC
             .map(|counts| call_alone(panel, counts, y_informs))
             .collect()
     };
-    if evidence.iter().all(|counts| counts.y_non_par_valid == panel.y_non_par) {
+    if evidence
+        .iter()
+        .all(|counts| counts.y_non_par_valid == panel.y_non_par)
+    {
         return call(false);
     }
     let calls = call(true);
@@ -269,7 +278,10 @@ pub(super) fn call_panel(panel: &Panel, evidence: &[EvidenceCounts]) -> Vec<SexC
             .filter(|call| call.x_copies == Some(x_copies))
             .filter_map(|call| call.has_y)
             .collect();
-        let contradicted = y_of_kind.iter().filter(|&&has_y| has_y == contradiction).count();
+        let contradicted = y_of_kind
+            .iter()
+            .filter(|&&has_y| has_y == contradiction)
+            .count();
         contradicted >= MIN_CONTRADICTIONS && 2 * contradicted > y_of_kind.len()
     };
     if mostly_contradicted(1, false) || mostly_contradicted(2, true) {
@@ -309,7 +321,10 @@ mod tests {
     }
 
     fn sexes(panel: &Panel, evidence: &[EvidenceCounts]) -> Vec<Sex> {
-        call_panel(panel, evidence).iter().map(|call| call.sex).collect()
+        call_panel(panel, evidence)
+            .iter()
+            .map(|call| call.sex)
+            .collect()
     }
 
     #[test]
@@ -322,28 +337,52 @@ mod tests {
 
     #[test]
     fn a_handful_of_loci_is_not_a_call() {
-        let few = Panel { autosomes: 2_000, y_non_par: 1, x_windows: 1 };
+        let few = Panel {
+            autosomes: 2_000,
+            y_non_par: 1,
+            x_windows: 1,
+        };
         for (x_het, y_valid) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
             let evidence = [sample(1, x_het, y_valid), sample(1, 0, 0), sample(1, 0, 1)];
-            assert_eq!(sexes(&few, &evidence), [Sex::Unknown; 3], "{x_het} {y_valid}");
+            assert_eq!(
+                sexes(&few, &evidence),
+                [Sex::Unknown; 3],
+                "{x_het} {y_valid}"
+            );
         }
-        let nothing = Panel { autosomes: 2_000, ..Default::default() };
+        let nothing = Panel {
+            autosomes: 2_000,
+            ..Default::default()
+        };
         assert_eq!(sexes(&nothing, &[sample(0, 0, 0)]), [Sex::Unknown]);
-        assert_eq!(sexes(&ARRAY, &[EvidenceCounts::default(), array_sample(XY)])[0], Sex::Unknown);
+        assert_eq!(
+            sexes(&ARRAY, &[EvidenceCounts::default(), array_sample(XY)])[0],
+            Sex::Unknown
+        );
     }
 
     #[test]
     fn an_array_without_y_is_called_on_x() {
-        let no_y = Panel { y_non_par: 0, ..ARRAY };
+        let no_y = Panel {
+            y_non_par: 0,
+            ..ARRAY
+        };
         let evidence = [sample(1_000, 3, 0), sample(1_000, 280, 0)];
         let calls = call_panel(&no_y, &evidence);
-        assert!(calls.iter().all(|call| call.has_y.is_none() && call.y_density.is_none()));
+        assert!(
+            calls
+                .iter()
+                .all(|call| call.has_y.is_none() && call.y_density.is_none())
+        );
         assert_eq!((calls[0].sex, calls[1].sex), (Sex::Male, Sex::Female));
     }
 
     #[test]
     fn a_panel_without_x_is_called_on_y() {
-        let no_x = Panel { x_windows: 0, ..ARRAY };
+        let no_x = Panel {
+            x_windows: 0,
+            ..ARRAY
+        };
         assert_eq!(
             sexes(&no_x, &[sample(0, 0, 98), sample(0, 0, 4)]),
             [Sex::Male, Sex::Female]
@@ -389,7 +428,11 @@ mod tests {
         let calls = sexes(&ARRAY, &evidence);
         assert_eq!(calls[..20], [Sex::Male; 20]);
         assert_eq!(calls[20..], [Sex::Female; 20]);
-        assert_eq!(sexes(&ARRAY, &evidence[..1]), [Sex::Unknown], "one sample cannot show it");
+        assert_eq!(
+            sexes(&ARRAY, &evidence[..1]),
+            [Sex::Unknown],
+            "one sample cannot show it"
+        );
     }
 
     /// A few X0 or XXY samples in a good panel do not switch its Y off.
@@ -405,9 +448,16 @@ mod tests {
     /// Five hundred homozygous loci in one linkage block are one missing heterozygote.
     #[test]
     fn one_linkage_block_is_one_observation() {
-        let block = Panel { autosomes: 2_000, y_non_par: 0, x_windows: 1 };
+        let block = Panel {
+            autosomes: 2_000,
+            y_non_par: 0,
+            x_windows: 1,
+        };
         assert_eq!(sexes(&block, &[sample(500, 0, 0)]), [Sex::Unknown]);
-        let spread = Panel { x_windows: 400, ..block };
+        let spread = Panel {
+            x_windows: 400,
+            ..block
+        };
         assert_eq!(sexes(&spread, &[sample(500, 0, 0)]), [Sex::Male]);
     }
 
@@ -428,9 +478,15 @@ mod tests {
 
     #[test]
     fn a_sample_without_autosomal_heterozygotes_has_no_x_ratio() {
-        let inbred = EvidenceCounts { auto_het: 0, ..array_sample((0, 98)) };
+        let inbred = EvidenceCounts {
+            auto_het: 0,
+            ..array_sample((0, 98))
+        };
         let calls = call_panel(&ARRAY, &[inbred, array_sample(XX)]);
-        assert_eq!((calls[0].x_copies, calls[0].x_autosome_het_ratio), (None, None));
+        assert_eq!(
+            (calls[0].x_copies, calls[0].x_autosome_het_ratio),
+            (None, None)
+        );
         assert_eq!(calls[0].sex, Sex::Male, "the Y still tells");
     }
 
@@ -440,12 +496,30 @@ mod tests {
         let x = |build, position| LocusClass::of_x(build, position);
         let y = |build, position| LocusClass::of_y(build, position);
         for (build, par1, body, par2, end) in [
-            (GenomeBuild::Grch37, 60_001, 2_699_521, 154_931_044, 155_260_560),
-            (GenomeBuild::Grch38, 10_001, 2_781_480, 155_701_383, 156_030_895),
+            (
+                GenomeBuild::Grch37,
+                60_001,
+                2_699_521,
+                154_931_044,
+                155_260_560,
+            ),
+            (
+                GenomeBuild::Grch38,
+                10_001,
+                2_781_480,
+                155_701_383,
+                156_030_895,
+            ),
         ] {
             assert_eq!([x(build, par1 - 1), x(build, par1)], [None, Some(XPar)]);
-            assert_eq!([x(build, body - 1), x(build, body)], [Some(XPar), Some(XNonPar)]);
-            assert_eq!([x(build, par2 - 1), x(build, par2)], [Some(XNonPar), Some(XPar)]);
+            assert_eq!(
+                [x(build, body - 1), x(build, body)],
+                [Some(XPar), Some(XNonPar)]
+            );
+            assert_eq!(
+                [x(build, par2 - 1), x(build, par2)],
+                [Some(XNonPar), Some(XPar)]
+            );
             assert_eq!([x(build, end), x(build, end + 1)], [Some(XPar), None]);
         }
         for (build, body, par2, end) in [
@@ -453,8 +527,14 @@ mod tests {
             (GenomeBuild::Grch38, 2_781_480, 56_887_903, 57_217_415),
         ] {
             assert_eq!([y(build, 10_000), y(build, 10_001)], [None, Some(YPar)]);
-            assert_eq!([y(build, body - 1), y(build, body)], [Some(YPar), Some(YNonPar)]);
-            assert_eq!([y(build, par2 - 1), y(build, par2)], [Some(YNonPar), Some(YPar)]);
+            assert_eq!(
+                [y(build, body - 1), y(build, body)],
+                [Some(YPar), Some(YNonPar)]
+            );
+            assert_eq!(
+                [y(build, par2 - 1), y(build, par2)],
+                [Some(YNonPar), Some(YPar)]
+            );
             assert_eq!([y(build, end), y(build, end + 1)], [Some(YPar), None]);
         }
     }

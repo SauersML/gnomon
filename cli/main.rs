@@ -438,9 +438,11 @@ fn run_project(args: ProjectArgs) -> CliResult {
 
 fn run_sex(args: SexArgs) -> CliResult {
     let table = match args.out {
-        Some(prefix) => {
-            infer_sex_to_tsv_at(&args.genotypes, args.build, &prefixed_path(&prefix, "sex.tsv"))?
-        }
+        Some(prefix) => infer_sex_to_tsv_at(
+            &args.genotypes,
+            args.build,
+            &prefixed_path(&prefix, "sex.tsv"),
+        )?,
         None => infer_sex_to_tsv(&args.genotypes, args.build)?,
     };
     println!("{}", table.display());
@@ -509,7 +511,9 @@ fn run_train(args: TrainArgs) -> CliResult {
         LatentLawArg::Empirical => LatentLaw::Empirical,
         LatentLawArg::StandardNormal => LatentLaw::StandardNormal,
     };
-    let pgs_basis_config = SmoothConfig { num_centers: args.pgs_centers };
+    let pgs_basis_config = SmoothConfig {
+        num_centers: args.pgs_centers,
+    };
     let model = if survival {
         let bundle = load_survival_training_data(&args.table, args.num_pcs)?;
         eprintln!(
@@ -518,12 +522,14 @@ fn run_train(args: TrainArgs) -> CliResult {
             bundle.data.pcs.ncols()
         );
         let options = args.survival;
-        let time_wiggle = options.survival_time_wiggle.then(|| SurvivalTimeWiggleConfig {
-            num_knots: options.survival_time_wiggle_knots,
-            degree: options.survival_time_wiggle_degree,
-            penalty_order: options.survival_time_wiggle_penalty_order,
-            double_penalty: options.survival_time_wiggle_double_penalty.then_some(true),
-        });
+        let time_wiggle = options
+            .survival_time_wiggle
+            .then(|| SurvivalTimeWiggleConfig {
+                num_knots: options.survival_time_wiggle_knots,
+                degree: options.survival_time_wiggle_degree,
+                penalty_order: options.survival_time_wiggle_penalty_order,
+                double_penalty: options.survival_time_wiggle_double_penalty.then_some(true),
+            });
         let config = ModelConfig {
             model_family: ModelFamily::Survival,
             pgs_basis_config,
@@ -584,7 +590,10 @@ fn run_infer(args: InferArgs) -> CliResult {
         }
         ModelFamily::Survival => {
             let data = load_survival_prediction_data(&args.table, num_pcs)?;
-            eprintln!("Predicting {} samples from {num_pcs} PCs", data.age_entry.len());
+            eprintln!(
+                "Predicting {} samples from {num_pcs} PCs",
+                data.age_entry.len()
+            );
             let prediction = model.predict_survival(
                 data.age_entry.view(),
                 data.age_exit.view(),
@@ -603,10 +612,10 @@ fn run_infer(args: InferArgs) -> CliResult {
 }
 
 fn range(data: ArrayView1<f64>) -> (f64, f64) {
-    data.iter().fold(
-        (f64::INFINITY, f64::NEG_INFINITY),
-        |(low, high), &value| (low.min(value), high.max(value)),
-    )
+    data.iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &value| {
+            (low.min(value), high.max(value))
+        })
 }
 
 #[cfg(test)]
@@ -640,7 +649,13 @@ mod tests {
         };
         assert_eq!(expand("/opt/gnomon-score"), ["score", "input"]);
         assert_eq!(expand("gnomon-terms-linux-x64"), ["sex", "input"]);
-        for name in ["gnomon", "gnomon.exe", "gnomon-map", "gnomon-main-0123", "renamed"] {
+        for name in [
+            "gnomon",
+            "gnomon.exe",
+            "gnomon-map",
+            "gnomon-main-0123",
+            "renamed",
+        ] {
             assert_eq!(expand(name), ["input"], "{name}");
         }
     }
@@ -656,7 +671,10 @@ mod tests {
             &["--build", "36"],
             &["--out", "results/"],
         ] {
-            assert_eq!(refusal(&[&fit[..], extra].concat()), ErrorKind::ValueValidation);
+            assert_eq!(
+                refusal(&[&fit[..], extra].concat()),
+                ErrorKind::ValueValidation
+            );
         }
         assert_eq!(
             refusal(&[&fit[..], &["--sites-window", "5"]].concat()),
@@ -669,7 +687,13 @@ mod tests {
     fn a_time_wiggle_setting_needs_the_time_wiggle() {
         assert_eq!(
             refusal(&[
-                "gnomon", "train", "t.tsv", "--num-pcs", "2", "--survival-time-wiggle-knots", "5",
+                "gnomon",
+                "train",
+                "t.tsv",
+                "--num-pcs",
+                "2",
+                "--survival-time-wiggle-knots",
+                "5",
             ]),
             ErrorKind::MissingRequiredArgument
         );

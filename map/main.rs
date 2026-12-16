@@ -4183,7 +4183,7 @@ mod ld_marker_budget_tests {
     fn plain_fit(
         genotype_path: PathBuf,
         output_prefix: Option<PathBuf>,
-    ) -> Result<(), MapDriverError> {
+    ) -> Result<PathBuf, MapDriverError> {
         run(MapCommand::Fit {
             genotype_path,
             genome_build: None,
