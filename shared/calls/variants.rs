@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::simd::prelude::*;
 
 /// Bytes of records from one kept place to the next.
 const MARK_GAP: usize = 1 << 16;
@@ -433,6 +434,16 @@ fn gt_calls(columns: &[u8], gt: usize, alt: usize, people: usize, row: &mut [u8]
     let mut rest = columns;
     let mut person = 0;
     while person < people && !rest.is_empty() {
+        if person % 4 == 0
+            && person + 16 <= people
+            && let Some((columns, after)) = rest.split_first_chunk()
+            && let Some(codes) = sixteen_calls(columns, alt)
+        {
+            row[person / 4..][..4].copy_from_slice(&codes);
+            rest = after;
+            person += 16;
+            continue;
+        }
         // Nearly every GT is two alleles of one digit, and nothing else is read of its column.
         let ends = matches!(rest.get(3), None | Some(b'\t' | b':'));
         let end = if let [a @ b'0'..=b'9', b'/' | b'|', b @ b'0'..=b'9', ..] = rest
@@ -450,6 +461,53 @@ fn gt_calls(columns: &[u8], gt: usize, alt: usize, people: usize, row: &mut [u8]
         person += 1;
     }
     Ok(person + usize::from(!rest.is_empty()))
+}
+
+/// The codes for ALT number `alt` of sixteen people whose `columns` are each two alleles of one
+/// character and a tab, or `None` when one of them is anything else.
+fn sixteen_calls(columns: &[u8; 64], alt: usize) -> Option<[u8; 4]> {
+    const FIRST: [usize; 16] = every_fourth(0);
+    const PHASE: [usize; 16] = every_fourth(1);
+    const SECOND: [usize; 16] = every_fourth(2);
+    const TAB: [usize; 16] = every_fourth(3);
+    let columns = u8x64::from_array(*columns);
+    let first = simd_swizzle!(columns, FIRST);
+    let phase = simd_swizzle!(columns, PHASE);
+    let second = simd_swizzle!(columns, SECOND);
+    let tab = simd_swizzle!(columns, TAB);
+    let is = |bytes: u8x16, byte: u8| bytes.simd_eq(u8x16::splat(byte));
+    let digit = |bytes: u8x16| bytes.simd_ge(u8x16::splat(b'0')) & bytes.simd_le(u8x16::splat(b'9'));
+    let missing = is(first, b'.') | is(second, b'.');
+    let alleles = (digit(first) | is(first, b'.')) & (digit(second) | is(second, b'.'));
+    if !(alleles & (is(phase, b'/') | is(phase, b'|')) & is(tab, b'\t')).all() {
+        return None;
+    }
+    // No digit names an ALT past the ninth.
+    let alt = if alt < 10 { b'0' + alt as u8 } else { 0 };
+    let (first, second) = (is(first, alt), is(second, alt));
+    // One copy is code 2, two are code 3 and a missing call is code 1.
+    let high = (first | second) & !missing;
+    let low = (first & second) | missing;
+    Some((spread(high.to_bitmask()) << 1 | spread(low.to_bitmask())).to_le_bytes())
+}
+
+const fn every_fourth(start: usize) -> [usize; 16] {
+    let mut places = [start; 16];
+    let mut place = 0;
+    while place < 16 {
+        places[place] += 4 * place;
+        place += 1;
+    }
+    places
+}
+
+/// Sixteen `bits`, each moved from its place to twice that.
+fn spread(bits: u64) -> u32 {
+    let bits = bits as u32;
+    let bits = (bits | bits << 8) & 0x00ff_00ff;
+    let bits = (bits | bits << 4) & 0x0f0f_0f0f;
+    let bits = (bits | bits << 2) & 0x3333_3333;
+    (bits | bits << 1) & 0x5555_5555
 }
 
 /// Sets the code of `person` in a row where it is 0.
@@ -883,7 +941,8 @@ mod tests {
         Ok(rows)
     }
 
-    const PEOPLE: usize = 7;
+    /// Two groups of sixteen, and some left over.
+    const PEOPLE: usize = 39;
 
     fn header(contigs: &[&str], people: usize) -> String {
         let mut text = String::from("##fileformat=VCFv4.3\n");
@@ -912,8 +971,10 @@ mod tests {
                 let alts = [".", "G", "T", "G,T", "C,GA,T"][draw(5)];
                 let format = ["GT", "GT:AD", "AD:GT"][draw(3)];
                 text.push_str(&format!("{contig}\t{pos}\t.\tA\t{alts}\t.\t.\t.\t{format}"));
+                // In half of the records, every GT is two alleles of one character.
+                let kinds = [8, 13][draw(2)];
                 for _ in 0..PEOPLE {
-                    let gt = ["0/0", "0|1", "1/1", "1|2", "2/3", ".", "./.", "1", "0", "0/.", "0/1/1", "3|1"][draw(12)];
+                    let gt = ["0/0", "0|1", "1/1", "1|2", "2/3", "./.", "0/.", "3|1", ".", "1", "0", "0/1/1", "0/10"][draw(kinds)];
                     text.push('\t');
                     text.push_str(&format.replace("GT", gt).replace("AD", "3,4"));
                 }
