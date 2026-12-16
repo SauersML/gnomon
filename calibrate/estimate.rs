@@ -8,10 +8,9 @@
 //! survival marginal-slope model of the target event, and of the competing event
 //! where the training rows hold one, through the formula route. In both
 //! marginal-slope fits the score enters as given: the marginal index is anchored
-//! on the law declared by `ModelConfig::latent_law`, by default the weighted
-//! empirical law of the training rows' scores, and no transform of the score is
-//! fitted. gam assembles every saved payload, so prediction replays what the fit
-//! consumed.
+//! on the law `ModelConfig::latent_law` names, by default the one gam estimates
+//! from the training rows, and no transform of the score is fitted. gam assembles
+//! every saved payload, so prediction replays what the fit consumed.
 
 use crate::calibrate::construction::{
     AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, EVENT_COLUMN, PHENOTYPE_COLUMN, SCORE_COLUMN,
@@ -510,9 +509,9 @@ fn train_survival_model_on_pool(
             "survival training requires a positive sample weight".into(),
         ));
     }
-    if survival_cfg.time_wiggle.is_some() && config.latent_law == LatentLaw::Empirical {
+    if survival_cfg.time_wiggle.is_some() && config.latent_law != LatentLaw::StandardNormal {
         return Err(EstimationError::Domain(
-            "a baseline time wiggle cannot be combined with the empirical latent law: gam anchors a declared law only on a rigid time baseline; drop the time wiggle or declare a standard-normal score".into(),
+            "a baseline time wiggle cannot be combined with an estimated score law: gam anchors one only on a rigid time baseline; drop the time wiggle or declare a standard-normal score".into(),
         ));
     }
 
@@ -646,7 +645,7 @@ mod tests {
     fn assert_empirical_training_law(saved: &FittedModelPayload, scores: ArrayView1<'_, f64>) {
         let grid = match saved.latent_measure.as_ref().expect("saved latent measure") {
             LatentMeasureKind::GlobalEmpirical { grid } => grid,
-            other => panic!("expected the declared empirical law, got {other:?}"),
+            other => panic!("expected the pooled empirical law, got {other:?}"),
         };
         let nodes: Vec<f64> = grid.nodes.iter().copied().collect();
         let weights: Vec<f64> = grid.weights.iter().copied().collect();

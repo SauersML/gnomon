@@ -297,14 +297,18 @@ enum ModelFamilyCli {
 
 #[derive(Clone, ValueEnum)]
 enum LatentLawCli {
-    Empirical,
+    Estimated,
+    Pooled,
+    LocationScale,
     StandardNormal,
 }
 
 impl From<LatentLawCli> for LatentLaw {
     fn from(law: LatentLawCli) -> Self {
         match law {
-            LatentLawCli::Empirical => LatentLaw::Empirical,
+            LatentLawCli::Estimated => LatentLaw::Estimated,
+            LatentLawCli::Pooled => LatentLaw::Pooled,
+            LatentLawCli::LocationScale => LatentLaw::LocationScale,
             LatentLawCli::StandardNormal => LatentLaw::StandardNormal,
         }
     }
@@ -333,10 +337,10 @@ struct TrainArgs {
     #[arg(long, default_value = "10")]
     pgs_centers: usize,
 
-    /// Law of the score the marginal-slope index is anchored on: the empirical
-    /// law of the training scores, or a declaration that the score is already
-    /// standard normal given the context
-    #[arg(long, value_enum, default_value_t = LatentLawCli::Empirical)]
+    /// Law of the score the marginal-slope index is anchored on: estimated from the
+    /// training rows, moving with sex and the PCs where the score does, or a
+    /// declaration that the score is already standard normal given them
+    #[arg(long, value_enum, default_value_t = LatentLawCli::Estimated)]
     latent_law: LatentLawCli,
 
     /// Removed; any value is refused
@@ -905,6 +909,9 @@ fn train(args: TrainArgs) -> Result<(), Box<dyn std::error::Error>> {
 
             println!("Training final model...");
             let trained_model = train_model(&data, &config)?;
+            if let Some(law) = trained_model.score_law() {
+                println!("The model anchors on the score's law: {law}");
+            }
             trained_model.save("model.json")?;
             println!("Model saved to: model.json");
         }
@@ -964,6 +971,9 @@ fn train_survival_from_args(args: &TrainArgs) -> Result<(), Box<dyn std::error::
 
     println!("Training survival model...");
     let trained_model = train_survival_model(&bundle, &config)?;
+    if let Some(law) = trained_model.score_law() {
+        println!("The model anchors on the score's law: {law}");
+    }
     if trained_model.competing.is_none() {
         println!("The model has no fit of the competing event and will predict net risk only.");
     }

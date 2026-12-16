@@ -142,12 +142,16 @@ pub enum ModelFamily {
 /// on. The score is never transformed to reach either law.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LatentLaw {
-    /// The weighted empirical law of the training rows' scores: the same rows,
-    /// weights and eligibility the outcome model is fitted on. It is pooled
-    /// over the context; its adequacy within a context stratum is a
-    /// diagnostic, not an assumption.
+    /// gam's estimate from the training rows: the same rows, weights and
+    /// eligibility the outcome model is fitted on. gam tests whether the
+    /// score's law moves with sex and the PCs and anchors on the simplest law
+    /// that fits: one pooled law, or one that moves with them.
     #[default]
-    Empirical,
+    Estimated,
+    /// The pooled empirical law of the training scores, whatever sex and the PCs show.
+    Pooled,
+    /// The empirical law of the score standardized by a mean and spread fitted on sex and the PCs.
+    LocationScale,
     /// An explicit declaration that the score is standard normal given the
     /// context, for a score already on that scale (for example a reference
     /// transform's output).
@@ -158,7 +162,9 @@ impl LatentLaw {
     /// gam's `latent_measure` name for this law.
     pub fn latent_measure(self) -> &'static str {
         match self {
-            Self::Empirical => "global-empirical",
+            Self::Estimated => "auto",
+            Self::Pooled => "global-empirical",
+            Self::LocationScale => "conditional-location-scale",
             Self::StandardNormal => "standard-normal",
         }
     }
@@ -445,6 +451,12 @@ fn with_predictor<R>(
 }
 
 impl TrainedModel {
+    /// gam's name for the law of the score this model anchors on; `None` for a
+    /// Gaussian model, which anchors on none.
+    pub fn score_law(&self) -> Option<&'static str> {
+        self.saved.latent_law_consumed.as_ref().map(|law| law.label())
+    }
+
     fn validate(&self) -> Result<(), ModelError> {
         if self.format_version != MODEL_BUNDLE_VERSION {
             return Err(ModelError::Serde(format!(

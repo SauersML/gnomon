@@ -63,27 +63,28 @@ P(Y=1 | x, z) = Φ(η(x, z)),   η(x, z) = α(x) + b(x)·z + b(x)·δ_h(z) + δ_
 where `q(x)` is the marginal index over the context formula, `b(x)` the slope
 over `1 + f(PC₁, …, PC_k)` (its own joint smooth), `δ_h` the score-warp and `δ_w` the link-deviation
 cubic blocks (`linkwiggle()` on the slope and marginal formulas), and `α(x)` is
-defined by the anchoring equation on the declared law `{(u_k, w_k)}` of the
-score:
+defined by the anchoring equation on the law `{(u_k, w_k)}` of the score at `x`:
 
 ```
 Σ_k w_k Φ(η(x, u_k)) = Φ(q(x))
 ```
 
 The score enters as given; no transform of it is fitted. `ModelConfig::latent_law`
-(CLI `--latent-law`) declares its law:
+(CLI `--latent-law`) names its law:
 
-- `empirical` (the default): the weighted empirical law of the training rows'
-  scores, the same rows, weights and eligibility the outcome model is fitted
-  on. gam compresses it to at most 65 equal-mass nodes and standardizes it to
-  mean 0 and sd 1. It is pooled over the context; whether it is adequate within
-  a context stratum is a diagnostic, not an assumption.
+- `estimated` (the default): gam's estimate from the training rows, the same
+  rows, weights and eligibility the outcome model is fitted on. gam tests whether
+  the score's mean, spread or shape moves with sex and the PCs. If not, it anchors
+  on one pooled law (at most 65 equal-mass nodes, mean 0 and sd 1) or on the
+  Gaussian closed form where that is as accurate; if so, on the simplest moving
+  law whose cross-fitted anchoring loss is within noise of the best. Training
+  prints the law used and the saved model records the evidence for it.
 - `standard-normal`: an explicit declaration that the score is already standard
   normal given the context, the case in which the anchor has the closed form
   `α = q·√(1 + b²)`. It is a declared special case, never the target of a
   transform.
 
-The saved model persists the declared law and prediction replays it.
+The saved model persists the law and prediction replays it.
 
 ### Identity path — Gaussian location-scale (GAMLSS)
 
@@ -109,7 +110,7 @@ records that scale and the link wiggle, so prediction reproduces both.
 
 The outcome is `Surv(age_entry, age_exit, event_target) ~ sex + f(PC₁, …, PC_k)`,
 the slope formula is `1 + f(PC₁, …, PC_k)`, and the score is the latent coordinate,
-declared exactly as on the binary path. The base link is probit.
+its law named exactly as on the binary path. The base link is probit.
 
 gam's I-spline time basis carries the baseline at gam's default degree and knot
 count unless `SurvivalModelConfig.baseline_knots` / `baseline_degree` (CLI
@@ -119,7 +120,7 @@ defaults. The baseline
 target is gam's default. gam chooses the time anchor: marginal-slope centres the time basis at the median exit age, because an
 earliest-entry anchor on delayed-entry ages inflates the unpenalized time column
 until every smoothing seed is refused (gam #751). gam persists the anchor, knots and
-offsets. Under the empirical law gam anchors the index on a rigid baseline:
+offsets. Under an estimated law gam anchors the index on a rigid baseline:
 there are no score-warp or link-deviation blocks, and a baseline time wiggle is
 refused before fitting. `--survival-time-wiggle*` therefore requires
 `--latent-law standard-normal`.

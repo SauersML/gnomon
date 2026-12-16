@@ -55,13 +55,14 @@ Optional arguments:
 - The PCs enter as one joint Duchon smooth in the context and one in the slope,
   with center counts derived from `--num-pcs` (9 and 8 at 6 PCs, 24 and 20 at
   16); there is no per-PC setting.
-- `--latent-law empirical|standard-normal`: the law of the score that a
-  marginal-slope model anchors on. `empirical` (the default) declares the
-  weighted empirical law of the training scores; `standard-normal` declares a
-  score that is already standard normal given the context. The score is never
-  transformed to reach either law.
-- `--survival-time-wiggle*` requires `--latent-law standard-normal`: gam anchors a
-  declared empirical law only on a rigid time baseline, so the combination is
+- `--latent-law estimated|standard-normal`: the law of the score that a
+  marginal-slope model anchors on. `estimated` (the default) learns it from the
+  training rows and lets it move with sex and the PCs where the score does;
+  `standard-normal` declares a score that is already standard normal given them.
+  The score is never transformed to reach either law. Training prints the law it
+  used.
+- `--survival-time-wiggle*` requires `--latent-law standard-normal`: gam anchors an
+  estimated law only on a rigid time baseline, so the combination is
   refused before fitting.
 
 Removed: `--max-iterations`, `--convergence-tolerance`, `--reml-max-iterations` and
