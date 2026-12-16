@@ -453,7 +453,7 @@ fn cache_params_fingerprint(
         },
         None => String::new(),
     };
-    format!("v6\nbuild={build}\nsex={sex}\npanel={}\nreference={}\n", named(panel), named(reference))
+    format!("v7\nbuild={build}\nsex={sex}\npanel={}\nreference={}\n", named(panel), named(reference))
 }
 
 /// A file's size and modification time in nanoseconds, which tell it from an edited one.
@@ -958,6 +958,7 @@ pub fn ensure_plink_format_in(
                     assembly,
                     input_build: build.map(|b| b.to_string()),
                     include_reference_sites: true,
+                    set_failed_calls_missing: false,
                     sex: Some(inferred_sex),
                     par_boundaries: None,
                     standardize: false,
@@ -1042,6 +1043,7 @@ pub fn ensure_plink_format_in(
                     assembly,
                     input_build: build.map(|b| b.to_string()),
                     include_reference_sites: true,
+                    set_failed_calls_missing: false,
                     sex: None,
                     par_boundaries,
                     standardize: false,
