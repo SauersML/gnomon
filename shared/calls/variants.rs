@@ -134,6 +134,12 @@ impl Shape {
         self.people.div_ceil(4)
     }
 
+    /// The largest allele number a GT may name. Where no ALT is listed, 1 stands for one that is not
+    /// named.
+    fn most(self) -> usize {
+        self.alts.max(1)
+    }
+
     /// Checks that a record without a GT may give calls by its dosages.
     fn check_dosages(self) -> Result<(), String> {
         if self.haploid {
@@ -371,7 +377,7 @@ fn vcf_calls(format: &[u8], columns: &[u8], shape: Shape, codes: &mut [u8]) -> R
     } else if let Some(gt) = key(b"GT") {
         let mut read = 0;
         for (row, alt) in codes.chunks_exact_mut(stride).zip(1..) {
-            read = gt_calls(columns, gt, alt, people, row)?;
+            read = gt_calls(columns, gt, alt, shape, row)?;
         }
         read
     } else if let Some((place, dosage)) = key(b"DS")
@@ -420,10 +426,11 @@ fn for_each_column(
 
 /// Writes each person's call of ALT number `alt`, from the GT that is field number `gt` of their
 /// column. Gives how many columns there are, as [`for_each_column`] does.
-fn gt_calls(columns: &[u8], gt: usize, alt: usize, people: usize, row: &mut [u8]) -> Result<usize, String> {
+fn gt_calls(columns: &[u8], gt: usize, alt: usize, shape: Shape, row: &mut [u8]) -> Result<usize, String> {
+    let (people, most) = (shape.people, shape.most());
     let code = |column: &[u8]| {
         let field = column.split(|&byte| byte == b':').nth(gt).unwrap_or(b".");
-        call(field, alt).ok_or_else(|| format!("'{}' is not a genotype", String::from_utf8_lossy(field)))
+        call(field, alt, most).map_err(|problem| format!("'{}' {problem}", String::from_utf8_lossy(field)))
     };
     if gt > 0 {
         return for_each_column(columns, people, |person, column| {
@@ -437,7 +444,7 @@ fn gt_calls(columns: &[u8], gt: usize, alt: usize, people: usize, row: &mut [u8]
         if person % 4 == 0
             && person + 16 <= people
             && let Some((columns, after)) = rest.split_first_chunk()
-            && let Some(codes) = sixteen_calls(columns, alt)
+            && let Some(codes) = sixteen_calls(columns, alt, most)
         {
             row[person / 4..][..4].copy_from_slice(&codes);
             rest = after;
@@ -448,6 +455,7 @@ fn gt_calls(columns: &[u8], gt: usize, alt: usize, people: usize, row: &mut [u8]
         let ends = matches!(rest.get(3), None | Some(b'\t' | b':'));
         let end = if let [a @ b'0'..=b'9', b'/' | b'|', b @ b'0'..=b'9', ..] = rest
             && ends
+            && usize::from(a.max(b) - b'0') <= most
         {
             let copies = usize::from(usize::from(a - b'0') == alt) + usize::from(usize::from(b - b'0') == alt);
             set_code(row, person, COPIES[copies]);
@@ -464,8 +472,8 @@ fn gt_calls(columns: &[u8], gt: usize, alt: usize, people: usize, row: &mut [u8]
 }
 
 /// The codes for ALT number `alt` of sixteen people whose `columns` are each two alleles of one
-/// character and a tab, or `None` when one of them is anything else.
-fn sixteen_calls(columns: &[u8; 64], alt: usize) -> Option<[u8; 4]> {
+/// character, none past number `most`, and a tab, or `None` when one of them is anything else.
+fn sixteen_calls(columns: &[u8; 64], alt: usize, most: usize) -> Option<[u8; 4]> {
     const FIRST: [usize; 16] = every_fourth(0);
     const PHASE: [usize; 16] = every_fourth(1);
     const SECOND: [usize; 16] = every_fourth(2);
@@ -476,7 +484,8 @@ fn sixteen_calls(columns: &[u8; 64], alt: usize) -> Option<[u8; 4]> {
     let second = simd_swizzle!(columns, SECOND);
     let tab = simd_swizzle!(columns, TAB);
     let is = |bytes: u8x16, byte: u8| bytes.simd_eq(u8x16::splat(byte));
-    let digit = |bytes: u8x16| bytes.simd_ge(u8x16::splat(b'0')) & bytes.simd_le(u8x16::splat(b'9'));
+    let last = u8x16::splat(b'0' + most.min(9) as u8);
+    let digit = |bytes: u8x16| bytes.simd_ge(u8x16::splat(b'0')) & bytes.simd_le(last);
     let missing = is(first, b'.') | is(second, b'.');
     let alleles = (digit(first) | is(first, b'.')) & (digit(second) | is(second, b'.'));
     if !(alleles & (is(phase, b'/') | is(phase, b'|')) & is(tab, b'\t')).all() {
@@ -515,12 +524,16 @@ fn set_code(row: &mut [u8], person: usize, code: u8) {
     row[person / 4] |= code << (2 * (person % 4));
 }
 
-/// The code of the GT `field` for ALT number `alt`, or `None` when it is not a genotype.
-fn call(field: &[u8], alt: usize) -> Option<u8> {
+/// Why a GT that names an allele past the record's last is refused, as PLINK 2 refuses it.
+const UNLISTED: &str = "names an allele that the record does not list";
+
+/// The code of the GT `field` for ALT number `alt` in a record whose last allele is number `most`,
+/// or what is wrong with it.
+fn call(field: &[u8], alt: usize, most: usize) -> Result<u8, &'static str> {
     // A phase may stand ahead of the first allele as well.
     let alleles = field.strip_prefix(b"/").or(field.strip_prefix(b"|")).unwrap_or(field);
     if alleles.is_empty() {
-        return Some(MISSING);
+        return Ok(MISSING);
     }
     let (mut count, mut copies, mut missing) = (0, 0, false);
     for allele in alleles.split(|byte| matches!(byte, b'/' | b'|')) {
@@ -528,11 +541,15 @@ fn call(field: &[u8], alt: usize) -> Option<u8> {
         if allele == b"." {
             missing = true;
         } else {
-            let digits = std::str::from_utf8(allele).ok()?;
-            copies += usize::from(digits.parse::<usize>().ok()? == alt);
+            let number = std::str::from_utf8(allele).ok().and_then(|digits| digits.parse::<usize>().ok());
+            let number = number.ok_or("is not a genotype")?;
+            if number > most {
+                return Err(UNLISTED);
+            }
+            copies += usize::from(number == alt);
         }
     }
-    Some(code_of(count, copies, missing))
+    Ok(code_of(count, copies, missing))
 }
 
 /// The code of a call of `count` alleles, `copies` of which are the row's ALT. A haploid call
@@ -571,7 +588,7 @@ fn bcf_calls(
     if let Some(gt) = gt {
         let calls = GenotypeSeries::of(gt, people).map_err(|err| err.to_string())?;
         for (row, alt) in codes.chunks_exact_mut(shape.stride()).zip(1..) {
-            series_calls(&calls, alt, people, row)?;
+            series_calls(&calls, alt, shape, row)?;
         }
         return Ok(());
     }
@@ -602,32 +619,34 @@ fn bcf_calls(
 }
 
 /// Writes each person's call of ALT number `alt` from a GT series.
-fn series_calls(series: &GenotypeSeries<'_>, alt: usize, people: usize, row: &mut [u8]) -> Result<(), String> {
+fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut [u8]) -> Result<(), String> {
+    let most = shape.most();
     let mut next = 0;
     if let Some(codes) = series.diploid_int8_codes() {
         for (group, bytes) in codes.as_chunks::<8>().0.iter().enumerate() {
-            match four_calls(u64::from_le_bytes(*bytes), alt) {
+            match four_calls(u64::from_le_bytes(*bytes), alt, most) {
                 Some(byte) => row[group] = byte,
                 None => {
                     for person in 4 * group..4 * group + 4 {
-                        set_code(row, person, series_call(series, person, alt)?);
+                        set_code(row, person, series_call(series, person, alt, most)?);
                     }
                 }
             }
             next = 4 * group + 4;
         }
     }
-    for person in next..people {
-        set_code(row, person, series_call(series, person, alt)?);
+    for person in next..shape.people {
+        set_code(row, person, series_call(series, person, alt, most)?);
     }
     Ok(())
 }
 
-fn series_call(series: &GenotypeSeries<'_>, person: usize, alt: usize) -> Result<u8, String> {
+fn series_call(series: &GenotypeSeries<'_>, person: usize, alt: usize, most: usize) -> Result<u8, String> {
     let (mut count, mut copies, mut missing) = (0, 0, false);
     for allele in series.alleles(person).into_iter().flatten() {
         count += 1;
         match allele.map_err(|err| err.to_string())? {
+            Some(allele) if allele > most => return Err(format!("the GT of person {} {UNLISTED}", person + 1)),
             Some(allele) => copies += usize::from(allele == alt),
             None => missing = true,
         }
@@ -636,14 +655,19 @@ fn series_call(series: &GenotypeSeries<'_>, person: usize, alt: usize) -> Result
 }
 
 /// The codes of four people whose two alleles each are the bytes of `word`, when every one of the
-/// eight names an allele.
-fn four_calls(word: u64, alt: usize) -> Option<u8> {
+/// eight names an allele, none past number `most`.
+fn four_calls(word: u64, alt: usize, most: usize) -> Option<u8> {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     const LOW: u64 = !HIGH;
     // A byte is twice the allele's number and two, and one more when phased. Below two it names
     // none, and with its high bit set it is missing or not there.
     let named = word & !0x0101_0101_0101_0101;
     if word & HIGH != 0 || (named + LOW) & HIGH != HIGH {
+        return None;
+    }
+    // What added to a byte sets its high bit when it is past that of the last allele.
+    let past = u64::from_ne_bytes([0x7f - (2 * most.min(62) + 2) as u8; 8]);
+    if (named + past) & HIGH != 0 {
         return None;
     }
     // No byte names an allele past 62.
@@ -968,13 +992,17 @@ mod tests {
             let mut pos = 100;
             for _ in 0..records {
                 pos += [0, 1, 50, 900][draw(4)];
-                let alts = [".", "G", "T", "G,T", "C,GA,T"][draw(5)];
+                let alts = [".", "G", "T", "G,T", "C,GA,T", "C,G,T,CA,CC,CG,CT,GA,GC,GG,GT"][draw(6)];
+                // A record without an ALT may give copies of one that it does not name.
+                let most = if alts == "." { 1 } else { alts.split(',').count() };
                 let format = ["GT", "GT:AD", "AD:GT"][draw(3)];
                 text.push_str(&format!("{contig}\t{pos}\t.\tA\t{alts}\t.\t.\t.\t{format}"));
                 // In half of the records, every GT is two alleles of one character.
-                let kinds = [8, 13][draw(2)];
+                let mut kinds = ["0/0", "0|1", "1/1", "1|2", "2/3", "./.", "0/.", "3|1", ".", "1", "0", "0/1/1", "0/10"].to_vec();
+                kinds.truncate([8, 13][draw(2)]);
+                kinds.retain(|gt| gt.split(['/', '|']).all(|allele| allele == "." || allele.parse::<usize>().unwrap() <= most));
                 for _ in 0..PEOPLE {
-                    let gt = ["0/0", "0|1", "1/1", "1|2", "2/3", "./.", "0/.", "3|1", ".", "1", "0", "0/1/1", "0/10"][draw(kinds)];
+                    let gt = kinds[draw(kinds.len())];
                     text.push('\t');
                     text.push_str(&format.replace("GT", gt).replace("AD", "3,4"));
                 }
@@ -1143,18 +1171,47 @@ mod tests {
             if word % 4 > 0 {
                 bytes.iter_mut().for_each(|byte| *byte = *byte % 9 + 2);
             }
-            for alt in [1, 2, 3, 62, 63, 300] {
+            for (alt, most) in [(1, 1), (1, 3), (2, 3), (3, 8), (62, 63), (63, 70), (300, 300)] {
                 let slowly = bytes.chunks_exact(2).enumerate().map(|(person, alleles)| {
                     let copies = alleles.iter().filter(|&&allele| usize::from(allele >> 1) == alt + 1).count();
                     COPIES[copies] << (2 * person)
                 });
-                let all_named = bytes.iter().all(|byte| (2..0x80).contains(byte));
+                let all_named = bytes.iter().all(|byte| (2..0x80).contains(byte) && usize::from(byte >> 1) <= most + 1);
                 let expected = all_named.then(|| slowly.sum::<u8>());
-                assert_eq!(four_calls(u64::from_le_bytes(bytes), alt), expected, "{bytes:?}, {alt}");
+                assert_eq!(four_calls(u64::from_le_bytes(bytes), alt, most), expected, "{bytes:?}, {alt} of {most}");
                 named += usize::from(all_named);
             }
         }
         assert!(named > 100_000);
+    }
+
+    /// An allele number past the record's last is refused for whichever person has it, among sixteen
+    /// or four read at once and after them, and is an ALT's where the record lists it.
+    #[test]
+    fn an_allele_that_the_record_does_not_list_is_refused() {
+        let shape = |alts| Shape { alts, people: PEOPLE, haploid: false };
+        let mut row = [0; PEOPLE.div_ceil(4)];
+        for person in 0..PEOPLE {
+            let mut alleles = [0, 1].repeat(PEOPLE);
+            alleles[2 * person + 1] = 2;
+            let text: Vec<String> = alleles.chunks(2).map(|pair| format!("{}/{}", pair[0], pair[1])).collect();
+            let text = text.join("\t");
+            let values: Vec<u8> = alleles.iter().map(|allele| 2 * (allele + 1)).collect();
+            let series = Series { kind: 1, len: 2, values: &values };
+            let series = GenotypeSeries::of(series, PEOPLE).expect("a GT series");
+            for alts in [0, 1] {
+                let err = gt_calls(text.as_bytes(), 0, 1, shape(alts), &mut row).expect_err("VCF");
+                assert_eq!(err, format!("'0/2' {UNLISTED}"));
+                let err = series_calls(&series, 1, shape(alts), &mut row).expect_err("BCF");
+                assert_eq!(err, format!("the GT of person {} {UNLISTED}", person + 1));
+            }
+            let mut rows = [[0; PEOPLE.div_ceil(4)]; 2];
+            assert_eq!(gt_calls(text.as_bytes(), 0, 2, shape(2), &mut rows[0]), Ok(PEOPLE));
+            series_calls(&series, 2, shape(2), &mut rows[1]).expect("BCF");
+            let mut expected = [0; PEOPLE.div_ceil(4)];
+            set_code(&mut expected, person, COPIES[1]);
+            assert_eq!(rows, [expected; 2], "{person}");
+        }
     }
 
     /// A damaged or disordered file is refused, with the site where it is.
@@ -1170,6 +1227,7 @@ mod tests {
             (line("1", "9", "0/1\t0/0") + &good, "1:5 comes after 1:9"),
             (good.clone() + &line("2", "5", "0/1\t0/0") + &good, "1:5 comes after 1:5"),
             (line("1", "5", "0/x\t0/0"), "1:5: '0/x' is not a genotype"),
+            (line("1", "5", "0/1\t2/2"), "1:5: '2/2' names an allele that the record does not list"),
             (line("1", "five", "0/1\t0/0"), "'five' on 1 is not a position"),
             (good.clone() + "1\t6\n" + &good, "a line is not a record"),
             (good.clone() + "1\t6\t.\tA\tG\t.\t.\t.\tGT\t0/1", "it stops after 10 of 11 columns"),
