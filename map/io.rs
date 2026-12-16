@@ -6244,12 +6244,7 @@ fn decode_bcf_record(
         ds_series = None;
         gp_series = None;
     }
-    if let Some(series) = &gt_series {
-        decode_bcf_genotype_series(series, alt_index, dest)?;
-    }
-    if let Some(series) = gp_series {
-        decode_bcf_gp_series(series, header, alt_index, alt_count, dest)?;
-    }
+    // Each is read only for the people whom the one before it leaves open.
     if let Some(series) = ds_series {
         decode_bcf_numeric_series(
             series,
@@ -6260,7 +6255,11 @@ fn decode_bcf_record(
             dest,
         )?;
     }
+    if let Some(series) = gp_series {
+        decode_bcf_gp_series(series, header, alt_index, alt_count, dest)?;
+    }
     if let Some(series) = &gt_series {
+        decode_bcf_genotype_series(series, alt_index, dest)?;
         for (sample_idx, value) in dest[..n_samples].iter_mut().enumerate() {
             if !value.is_nan() && bcf_genotype_ploidy(Some(series), sample_idx)? == 1 {
                 *value *= 2.0;
@@ -7056,6 +7055,9 @@ fn decode_bcf_gp_series(
 ) -> Result<(), VariantIoError> {
     let mut values = Vec::new();
     for (sample_idx, slot) in dest.iter_mut().enumerate() {
+        if !slot.is_nan() {
+            continue;
+        }
         let Some(value) = series.get(header, sample_idx) else {
             return Err(VariantIoError::Decode(
                 "BCF GP series shorter than expected".to_string(),
@@ -8368,7 +8370,7 @@ mod tests {
     }
 
     /// Phred scores are refused, since `0,30,60` is no 150 copies. Zeros alone say nothing, so
-    /// the GT beside them counts, and a person without one is missing.
+    /// the GT beside them counts, and a person without one is missing. Beside a DS neither is read.
     #[test]
     fn a_gp_counts_only_as_probabilities() {
         use crate::map::fit::VariantBlockSource;
@@ -8381,9 +8383,10 @@ mod tests {
                 "##fileformat=VCFv4.2\n\
                  ##contig=<ID=1>\n\
                  ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                 ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"ALT dosage\">\n\
                  ##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype probabilities\">\n\
                  #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\tS4\n\
-                 1\t100\tv1\tA\tG\t.\tPASS\t.\tGT:GP\t{calls}\n"
+                 1\t100\tv1\tA\tG\t.\tPASS\t.\t{calls}\n"
             );
             fs::write(&vcf, text).unwrap();
             let bcf = dir.path().join(format!("{name}.bcf"));
@@ -8405,12 +8408,15 @@ mod tests {
                 }
             })
         };
-        for dosages in read("zeros", "./.:0,0,0\t0/1:0,0,0\t0/1:0.25,0.25,0.5\t0/0:.") {
+        for dosages in read("zeros", "GT:GP\t./.:0,0,0\t0/1:0,0,0\t0/1:0.25,0.25,0.5\t0/0:.") {
             let [without_data, by_gt, by_gp, without_gp] = dosages.unwrap();
             assert!(without_data.is_nan(), "{without_data}");
             assert_eq!([by_gt, by_gp, without_gp], [1.0, 1.25, 0.0]);
         }
-        for dosages in read("phred", "0/0:0,30,60\t0/1:30,0,40\t1/1:60,30,0\t0/0:0,3,30") {
+        for dosages in read("ds", "GT:DS:GP\t0/0:0.5:0,30,60\t0/1:1:30,0,40\t1/1:1.75:60,30,0\t0/0:0:0,3,30") {
+            assert_eq!(dosages.unwrap(), [0.5, 1.0, 1.75, 0.0]);
+        }
+        for dosages in read("phred", "GT:GP\t0/0:0,30,60\t0/1:30,0,40\t1/1:60,30,0\t0/0:0,3,30") {
             let error = dosages.unwrap_err();
             assert!(error.contains("a GP value is 30") && error.contains("phred"), "{error}");
         }
