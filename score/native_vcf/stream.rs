@@ -1478,7 +1478,8 @@ mod tests {
 
     /// The memory budget bounds the heap a native run allocates (#2396), over cohorts whose
     /// decoded records dwarf their text: one sample at a time, dosages of forty, multiallelic
-    /// records at a position where a rule names no single other allele, split multiallelic records,
+    /// records at a position where a rule names no single other allele, records of a thousand ALTs
+    /// that need more than the batches of several blocks before them, split multiallelic records,
     /// some repeated, whose sites build columns for a REF-effect row and a repeated ALT, the same
     /// reporting the rows it does not score (--unmatched-report), and 500 scores at every
     /// position; each as plain VCF, BGZF VCF and BCF. A budget too small for the sums refuses before
@@ -1549,6 +1550,22 @@ mod tests {
                 if position % 10 == 0 { format!("1:{position}\tA\t.\t1\n") } else { format!("1:{position}\tG\tA\t1\n") }
             })
             .collect();
+        // Every 200th record needs more than several blocks of the others, so a budget near its need
+        // reads past it.
+        let thousand: Vec<String> = (0..1_000)
+            .map(|index| format!("C{}", (0..5).map(|digit| bases[(index >> (2 * digit)) % 4]).collect::<String>()))
+            .collect();
+        let heavy: String = (1..=1_200)
+            .map(|position| {
+                let alt = if position % 200 == 0 { thousand.join(",") } else { "G".to_string() };
+                format!("1\t{position}\t.\tA\t{alt}\t.\t.\t.\tGT\t{}\n", calls(200, position, ["0|0", "0|1", "1|1"]))
+            })
+            .collect();
+        let heavy_rows: String = (1..=1_200)
+            .map(|position| {
+                if position % 200 == 0 { format!("1:{position}\tA\t.\t1\n") } else { format!("1:{position}\tG\tA\t1\n") }
+            })
+            .collect();
         // A wide panel: 25 rows at every position, in both orientations, each weighing its own 20
         // of 500 scores. The calls give the ploidy a REF-effect row's dosage needs.
         let wide_panel: String = (1..=200)
@@ -1593,6 +1610,7 @@ mod tests {
             ("one sample", 1, one_sample, "\tS".to_string(), one_sample_rows, false),
             ("dosages", 40, dosages, "\tS".to_string(), dosage_rows, false),
             ("multiallelic", 20, multiallelic, "\tS".to_string(), multiallelic_rows, false),
+            ("heavy records", 200, heavy, "\tS".to_string(), heavy_rows, false),
             ("split", 20, split.clone(), "\tS1\tS2".to_string(), split_rows, false),
             ("split reported", 20, split, "\tS1\tS2".to_string(), reported_rows, true),
             ("wide panel", 10, wide_panel, wide_panel_names, wide_panel_rows, false),
