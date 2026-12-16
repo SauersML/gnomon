@@ -4,12 +4,12 @@
 use crate::calls::{CallSource, Chrom};
 use crate::keep::kept_people;
 use crate::pipeline_error::PipelineError;
+use crate::score::blocks::BlockPartition;
+use crate::score::budget::MemoryBudget;
 use crate::score::columns::Columns;
 use crate::score::engine::{Settings, Sums};
 use crate::score::exact::WeightSpan;
 use crate::score::join::{Found, Join};
-use crate::score::pipeline::MemoryBudget;
-use crate::score::prepare::blocks::BlockPartition;
 use crate::score::types::{JointRows, ScoreFiles};
 use crate::score::unmatched::Coverage;
 use crate::score::weights::Weights;

@@ -1223,28 +1223,6 @@ impl VirtualBimLines {
     }
 }
 
-/// Renders the `.pvar` text split into `pieces` of whole lines, in file order, as
-/// the virtual `.bim` a pass over the whole file renders it, and returns one state
-/// per piece. Pieces are rendered at once on the rayon pool; within a piece,
-/// `each_line` is given every line in order, as the renderer holding its rows or
-/// as its error, with the layout the lines before it set.
-pub(crate) fn render_virtual_bim_pieces<S: Default + Send>(
-    pieces: &[&[u8]],
-    each_line: impl Fn(&mut S, Result<&VirtualBimLines, PipelineError>) + Sync,
-) -> Vec<S> {
-    let pieces: Vec<PvarPiece<'_>> = pieces.iter().map(|&text| PvarPiece::Text(text)).collect();
-    let (rendered, _) = for_each_pvar_piece(&pieces, PvarLayout::default(), |layout, piece| {
-        let mut lines = VirtualBimLines::new(layout);
-        let mut state = S::default();
-        for line in piece.lines() {
-            let rendered = lines.render(line).map(|()| &lines);
-            each_line(&mut state, rendered);
-        }
-        state
-    });
-    rendered
-}
-
 /// One piece of a `.pvar` read for the variant plan: each record's ALT count, the
 /// chromosome runs the records form, and the line that ends the plan, if one does.
 #[derive(Default)]
@@ -4267,80 +4245,6 @@ mod tests {
     use super::*;
     use std::convert::TryFrom;
     use std::sync::Arc;
-
-    /// Pieces of a `.pvar` rendered at once give every line the rows, and every
-    /// refused line the error, that one streaming pass over the file gives it,
-    /// wherever the pieces split: header lines before and among the data, a header
-    /// that does not parse, a layout derived from the first data line with enough
-    /// fields, and lines the renderer refuses, with every line ending and whitespace
-    /// the streaming reader accepts.
-    #[test]
-    fn pvar_pieces_render_the_streamed_virtual_bim() {
-        let texts: [&[u8]; 4] = [
-            b"##fileformat=PVARv1.0\n#CHROM\tPOS\tID\tREF\tALT\nchr1\t100\trs1\tA\tG\n\
-              1  200 . AC A,T\r\n\n1\t300\trs3\tA\n1\x0b400\x0crs4 G T\n2\tx\trs5\tA\tC\n\
-              4\t10\trs6\t\xff\tC\n5\xc2\xa011 rs7 A C,T\n#CHROM\tID\tPOS\tREF\tALT\n\
-              6\trs8\t12\tA\t.\nMT\trs9\t13\tA\tC\n#NOT\ta header\n7\trs10\t14\tA\tG\r\n\
-              8\trs11\t15\tA\tG",
-            b"\n##meta\n22 rs1 0 13 A G\n\n\ny rs2 0 14 C T\n",
-            b"1 2 3\n\xff\xfe\n22 rs1 13 A G\n#CHROM POS ID REF ALT\n3 30 rs3 G A\n",
-            b"1 rs1 0 10 A C,T\n1 rs2 20 G A\n1 rs3 0 30 G A\n",
-        ];
-        let dir = tempfile::tempdir().unwrap();
-        for (file, text) in texts.iter().enumerate() {
-            let path = dir.path().join(format!("{file}.pvar"));
-            std::fs::write(&path, text).unwrap();
-            let mut bim = StreamingVirtualBim::new(open_text_source(&path).unwrap(), None);
-            let mut expected = Vec::new();
-            loop {
-                match bim.next_line() {
-                    Ok(Some(row)) => expected.push(format!("row {}", String::from_utf8_lossy(row))),
-                    Ok(None) => break,
-                    Err(error) => expected.push(format!("error {error}")),
-                }
-            }
-            // The second file reads cleanly; the others hold lines that are refused.
-            assert_eq!(
-                expected.iter().any(|item| item.starts_with("error")),
-                file != 1,
-                "file {file}"
-            );
-            if file == 0 {
-                assert!(
-                    expected.contains(&"row MT\trs9\t0\t13\tC\tA".to_string()),
-                    "the header among the data reorders the columns after it"
-                );
-            }
-
-            let line_starts: Vec<usize> = std::iter::once(0)
-                .chain(memchr::memchr_iter(b'\n', text).map(|newline| newline + 1))
-                .filter(|&start| start < text.len())
-                .collect();
-            for (i, &first) in line_starts.iter().enumerate() {
-                for &second in &line_starts[i..] {
-                    let pieces = [&text[..first], &text[first..second], &text[second..]];
-                    let rendered = render_virtual_bim_pieces(
-                        &pieces,
-                        |out: &mut Vec<String>, line| match line {
-                            Ok(lines) => {
-                                let mut index = 0;
-                                while let Some(row) = lines.row(index) {
-                                    out.push(format!("row {}", String::from_utf8_lossy(row)));
-                                    index += 1;
-                                }
-                            }
-                            Err(error) => out.push(format!("error {error}")),
-                        },
-                    );
-                    assert_eq!(
-                        rendered.concat(),
-                        expected,
-                        "file {file} split at bytes {first} and {second}"
-                    );
-                }
-            }
-        }
-    }
 
     /// Without a header line the ALT stands before the REF, as in a `.bim`, so a file and its copy
     /// with a header that names those columns give the same rows.

@@ -114,6 +114,71 @@ impl Coverage {
     }
 }
 
+/// Weights from score rows that name no single other allele, by how they matched the variants at
+/// their loci, and those of any row left out because its alleles are several there. Each weight is
+/// one score column of one score file row.
+#[derive(Debug, Default)]
+pub(crate) struct EffectOnlyMatches {
+    matched: u64,
+    several_rows: u64,
+    no_row: u64,
+    /// The first skipped loci, with why each was skipped.
+    examples: Vec<((u8, u32), RowMatch)>,
+}
+
+impl EffectOnlyMatches {
+    const EXAMPLES: usize = 5;
+
+    pub(crate) fn record(&mut self, decision: RowMatch, key: (u8, u32)) {
+        match decision {
+            RowMatch::Scores(_) => {
+                self.matched += 1;
+                return;
+            }
+            RowMatch::Several => self.several_rows += 1,
+            RowMatch::NoVariant => self.no_row += 1,
+        }
+        if self.examples.len() < Self::EXAMPLES {
+            self.examples.push((key, decision));
+        }
+    }
+
+    /// Adds what a later stretch of the genome has.
+    pub(crate) fn merge(&mut self, later: Self) {
+        self.matched += later.matched;
+        self.several_rows += later.several_rows;
+        self.no_row += later.no_row;
+        self.examples.extend(later.examples);
+        self.examples.truncate(Self::EXAMPLES);
+    }
+
+    pub(crate) fn report(&self) {
+        if self.matched > 0 {
+            eprintln!(
+                "> Matched {} weight(s) from score rows that name no single other allele on their effect allele, at loci where it names one allele of the variants there.",
+                self.matched
+            );
+        }
+        let skipped = self.several_rows + self.no_row;
+        if skipped == 0 {
+            return;
+        }
+        eprintln!(
+            "> Warning: Left out {skipped} weight(s) of score rows: {} whose alleles may be more than one allele of the variants at their position, and {} that name no single other allele and whose effect allele no variant there carries. To score the first kind, keep in the genotypes only the variant the row means, or score a format that writes the REF where the file is a .bim.",
+            self.several_rows, self.no_row
+        );
+        eprintln!("> Examples (first {}):", self.examples.len());
+        for ((chr, pos), decision) in &self.examples {
+            let reason = if *decision == RowMatch::Several {
+                "the row's alleles may be more than one allele of the variants there"
+            } else {
+                "no variant carries the effect allele"
+            };
+            eprintln!(">   - {}:{pos}: {reason}", chromosome_label(*chr));
+        }
+    }
+}
+
 /// Why a weight of a score row adds no variant to its score.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Unmatched {

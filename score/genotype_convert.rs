@@ -112,7 +112,7 @@ pub fn detect_input_format(path: &Path) -> Option<InputFormat> {
         // Not `with_extension`: a prefix may carry dots of its own
         // (`acaf_threshold.chr22`), which that would truncate.
         let stem =
-            crate::score::prepare::strip_fileset_extension(&path.to_string_lossy()).to_string();
+            crate::score::filesets::strip_fileset_extension(&path.to_string_lossy()).to_string();
         let exists = |ext: &str| Path::new(&format!("{stem}.{ext}")).exists();
         if (exists("bed") && exists("bim") && exists("fam"))
             || (exists("pgen") && exists("pvar") && exists("psam"))

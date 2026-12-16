@@ -8,8 +8,7 @@
 //! and lanes, which are put together exactly when the sum is rounded.
 
 use crate::calls::Unit;
-use crate::score::cells::round_long;
-use crate::score::exact::{ExponentGroup, FixedPoint, Split, WeightSpan};
+use crate::score::exact::{ExponentGroup, FixedPoint, Split, WeightSpan, round_long};
 use crate::score::join::Term;
 use std::cmp::Reverse;
 use std::ops::Range;

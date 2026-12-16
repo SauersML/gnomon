@@ -19,15 +19,15 @@ use gnomon::pipeline_error::PipelineError;
 use gnomon::score::download;
 use gnomon::score::genotype_convert;
 use gnomon::score::genotype_convert::{EnsurePlinkOptions, InputFormat, detect_input_format};
-use gnomon::score::io::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
+use gnomon::files::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
 use gnomon::score::native_vcf::{self, NativeOptions, NativeVcfScoreResult};
-use gnomon::score::prepare;
-use gnomon::score::prepare::blocks::BlockPartition;
+use gnomon::score::blocks::BlockPartition;
+use gnomon::score::filesets::{genotype_table, named_table, strip_fileset_extension};
 use gnomon::score::run::{self, Options, Scored};
 use gnomon::score::types::{GenomicRegion, JointRows, ScoreFiles};
 use natord::compare;
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
@@ -539,27 +539,16 @@ fn resolve_score_files(
     Ok((files, HashMap::new()))
 }
 
-/// The score files of a directory. Older versions left their own copies there: a sorted one,
-/// `<stem>.sorted.gnomon.tsv`, and a converted one, `<stem>.gnomon.tsv`, beside its source.
+/// The files of a directory, apart from hidden ones.
 fn score_files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
-    let mut names: Vec<String> = Vec::new();
+    let mut files = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.starts_with('.') && !name.ends_with(".sorted.gnomon.tsv") && entry.path().is_file() {
-            names.push(name);
+        if !entry.file_name().to_string_lossy().starts_with('.') && entry.path().is_file() {
+            files.push(entry.path());
         }
     }
-    let sources: HashSet<&str> = names
-        .iter()
-        .filter(|name| !name.ends_with(".gnomon.tsv"))
-        .filter_map(|name| Path::new(name).file_stem()?.to_str())
-        .collect();
-    Ok(names
-        .iter()
-        .filter(|name| name.strip_suffix(".gnomon.tsv").is_none_or(|stem| !sources.contains(stem)))
-        .map(|name| dir.join(name))
-        .collect())
+    Ok(files)
 }
 
 /// Opens the genotype tables of one cohort, all `.bed` or all `.pgen`.
@@ -652,7 +641,7 @@ fn resolve_filesets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error + Send + 
     }
 
     if !path.is_dir() {
-        let table = prepare::genotype_table(path)?;
+        let table = genotype_table(path)?;
         // The members of a remote fileset are checked when they are opened, with the server's
         // own error.
         if !is_remote_prefix(path) {
@@ -725,13 +714,12 @@ fn fileset_member(prefix: &Path, ext: &str) -> PathBuf {
 
 fn fileset_prefix(path: &Path) -> PathBuf {
     match path.to_str() {
-        Some(s) => PathBuf::from(gnomon::score::prepare::strip_fileset_extension(s)),
+        Some(s) => PathBuf::from(strip_fileset_extension(s)),
         None => path.to_path_buf(),
     }
 }
 
-/// Lists the genotype-table files of one flavour in a directory, skipping the
-/// `.sorted` intermediates gnomon writes itself.
+/// Lists the genotype-table files of one flavour in a directory.
 fn collect_fileset_members(
     dir: &Path,
     extension: &str,
@@ -739,14 +727,7 @@ fn collect_fileset_members(
     Ok(fs::read_dir(dir)?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension().is_some_and(|ext| ext == extension)
-                && !p
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .is_some_and(|stem| stem.ends_with(".sorted"))
-        })
+        .filter(|path| path.is_file() && path.extension().is_some_and(|end| end == extension))
         .collect())
 }
 
@@ -883,8 +864,8 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
     };
 
     if !wants_dir_scan && !object.ends_with('/') {
-        let triad_prefix = prepare::strip_fileset_extension(&object);
-        let named = prepare::named_table(&object);
+        let triad_prefix = strip_fileset_extension(&object);
+        let named = named_table(&object);
 
         // Probe PLINK 1.9 first, then PLINK 2, or only the one a member names. A HEAD per
         // member is cheap and avoids a bucket listing, which requester-pays buckets charge for.
@@ -1258,22 +1239,14 @@ mod output_tests {
     use super::{F64Sums, JointRows, write_score_rows, write_scores_to_file};
     use std::fs;
 
-    /// The copies an older version left in a directory are not score files of their own.
     #[test]
-    fn a_directory_s_score_files_leave_out_older_copies() {
+    fn a_directory_names_its_files_that_are_not_hidden() {
         let dir = tempfile::tempdir().unwrap();
         let header = "variant_id\teffect_allele\tother_allele\tSCORE\n";
-        for name in [
-            "a.tsv",
-            "a.sorted.gnomon.tsv",
-            "b.gnomon.tsv",
-            "b.sorted.gnomon.tsv",
-            "c.txt",
-            "c.gnomon.tsv",
-            ".hidden",
-        ] {
+        for name in ["a.tsv", "b.txt", ".hidden"] {
             fs::write(dir.path().join(name), header).unwrap();
         }
+        fs::create_dir(dir.path().join("inner")).unwrap();
         let (files, regions) =
             super::resolve_score_files(dir.path(), &dir.path().to_string_lossy(), dir.path())
                 .unwrap();
@@ -1282,7 +1255,7 @@ mod output_tests {
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         names.sort();
-        assert_eq!(names, ["a.tsv", "b.gnomon.tsv", "c.txt"]);
+        assert_eq!(names, ["a.tsv", "b.txt"]);
         assert!(regions.is_empty());
     }
 

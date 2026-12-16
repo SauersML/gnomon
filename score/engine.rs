@@ -21,7 +21,7 @@ use crate::score::join::{Found, Join, Term};
 use crate::score::kernel::{
     GROUP_ROWS, RowTerms, Scratch, WORD_CALLS, add_rows, for_each_other, sample_codes, unpack,
 };
-use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
+use crate::score::budget::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::weights::Weight;
 use crossbeam_channel::bounded;
 use rayon::prelude::*;

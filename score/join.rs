@@ -10,9 +10,9 @@
 
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::native_vcf::dosage::{Dose, reference_dosage};
-use crate::score::prepare::{EffectOnlyMatches, blocks::BlockPartition};
+use crate::score::blocks::BlockPartition;
 use crate::score::site::{RowMatch, Site, SiteAllele, UNSEEN, names_no_single_other_allele, unseen_alleles};
-use crate::score::unmatched::{Rows, Unmatched, UnmatchedRows, alleles_seen};
+use crate::score::unmatched::{EffectOnlyMatches, Rows, Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::Weight;
 use rayon::prelude::*;
 use std::ops::Range;

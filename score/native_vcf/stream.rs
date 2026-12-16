@@ -18,7 +18,7 @@ use crate::reader::bgzf::MAX_DATA_LEN;
 use crate::reader::records::{Layout, bcf_record_len, check_end, complete_records, for_each_line, parts, read_u32};
 use crate::reader::stream::{Bytes, InflatedStream, SOURCE_READ_LEN};
 use crate::reader::{BLOCKS_PER_WORKER, VariantFile, check_same_samples};
-use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
+use crate::score::budget::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::reference::Reference;
 use crate::score::types::parse_chromosome_label;
 use noodles_bcf::io::Reader as BcfReader;
@@ -908,7 +908,7 @@ mod tests {
         let planned = |text: usize| text / shortest * most + 4 * text + parts * part_need();
         let compressed = |blocks: usize| (blocks + 1) * (65_536 + 128) + 2 * (1 << 20) + threads * ((32 << 10) + 65_536);
         let fixed = |between: usize| {
-            held + fetched + RecordAccumulator::bytes(samples, 1, &rules) + threads * crate::score::pipeline::thread_stack_bytes() + between
+            held + fetched + RecordAccumulator::bytes(samples, 1, &rules) + threads * crate::score::budget::thread_stack_bytes() + between
         };
         let required = |text: usize, blocks: usize, between: usize| fixed(between) + text + compressed(blocks) + planned(text);
         assert_eq!(charge(usize::MAX).required(100_000, 2, EMPTY, 500), required(100_000, 2, 500));
@@ -1044,7 +1044,7 @@ mod tests {
             source_error: None,
         };
         // Held beside the batch, what leaves its one block of text a byte short of the record.
-        let stack = crate::score::pipeline::thread_stack_bytes();
+        let stack = crate::score::budget::thread_stack_bytes();
         let fixed = RecordAccumulator::bytes(20, 1, &rules) + stack;
         let held = budget - fixed - 65_536 - 4 * part_need() - (need - 1);
         let refused = super::next_batch(&mut reading, &plan, held)
@@ -1211,7 +1211,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let stacks = rayon::current_num_threads() * crate::score::pipeline::thread_stack_bytes();
+        let stacks = rayon::current_num_threads() * crate::score::budget::thread_stack_bytes();
         let header = |samples: usize| {
             let names: Vec<String> = (0..samples).map(|sample| format!("s{sample}")).collect();
             format!(
