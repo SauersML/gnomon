@@ -1678,19 +1678,6 @@ impl HwePcaModel {
         Self::fit_k_with_options_and_progress(source, components, &FitOptions::default(), &progress)
     }
 
-    pub fn fit_k_with_progress<S, P>(
-        source: &mut S,
-        components: usize,
-        progress: &Arc<P>,
-    ) -> Result<Self, HwePcaError>
-    where
-        S: VariantBlockSource + Send,
-        S::Error: Error + Send + Sync + 'static,
-        P: FitProgressObserver + Send + Sync + 'static,
-    {
-        Self::fit_k_with_options_and_progress(source, components, &FitOptions::default(), progress)
-    }
-
     pub fn fit_k_with_options_and_progress<S, P>(
         source: &mut S,
         components: usize,
