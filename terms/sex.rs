@@ -252,8 +252,10 @@ fn bim_label_and_position(line: &[u8]) -> Option<(&[u8], u64)> {
     Some((label, str::from_utf8(position).ok()?.parse().ok()?))
 }
 
-/// Autosomal rows sampled as the baseline.
-const AUTOSOME_SAMPLE_TARGET: usize = 2000;
+/// Autosomal rows sampled as the baseline: as many as the X has, between these two.
+/// Panels with more X rows have rarer variants, and need more rows to hold enough
+/// heterozygous calls.
+const AUTOSOME_SAMPLE: (usize, usize) = (2_000, 20_000);
 
 impl SexVariantSelection {
     fn from_loci(loci: &VariantLoci, build: GenomeBuild) -> Result<Self, SexInferenceError> {
@@ -284,17 +286,20 @@ impl SexVariantSelection {
         if autosomes.is_empty() {
             return Err(SexInferenceError::NoAutosomes);
         }
-        let sampled = AUTOSOME_SAMPLE_TARGET.min(autosomes.len());
+        let of_class =
+            |rows: &[(usize, LocusClass)], wanted| rows.iter().filter(|row| row.1 == wanted).count();
+        let x_non_par = of_class(&rows, LocusClass::XNonPar);
+        let sampled = x_non_par
+            .clamp(AUTOSOME_SAMPLE.0, AUTOSOME_SAMPLE.1)
+            .min(autosomes.len());
         rows.extend((0..sampled).map(|i| {
             (autosomes[i * autosomes.len() / sampled], LocusClass::Autosome)
         }));
         rows.sort_unstable_by_key(|&(row, _)| row);
 
-        let of_class = |wanted| rows.iter().filter(|&&(_, class)| class == wanted).count() as u64;
         let panel = Panel {
             autosomes: sampled as u64,
-            y_non_par: of_class(LocusClass::YNonPar),
-            x_non_par: of_class(LocusClass::XNonPar),
+            y_non_par: of_class(&rows, LocusClass::YNonPar) as u64,
             x_windows: x_windows.len() as u64,
         };
         Ok(Self { rows, panel })
@@ -1264,7 +1269,7 @@ mod tests {
         );
         assert_eq!(
             selection.panel,
-            Panel { autosomes: 2000, y_non_par: 1, x_non_par: 1, x_windows: 1 }
+            Panel { autosomes: 2000, y_non_par: 1, x_windows: 1 }
         );
         let autosome_indices: Vec<usize> = rows[..2000].iter().map(|&(row, _)| row).collect();
         assert_eq!(autosome_indices.len(), 2000);

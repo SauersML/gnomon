@@ -30,7 +30,8 @@ written before December 2026. More on each step:
 - **`--build 37|38`** names the genome build. PLINK 2 (`.pgen`) input needs it.
 - **Standard output** carries results only: the path of the command's main file (one line for
   each phase of `all`), or the JSON of `model-keys` and `correctability`. Progress and errors go to
-  standard error.
+  standard error. One exception: converting a GRCh37 consumer file to GRCh38 can print two `DEBUG:`
+  lines first, so read the path from the last line.
 - **Exit status** is 0 for success, 1 when the run failed, and 2 when the command line is
   wrong. A failed `all` still finishes the other phases, and names those that failed.
 - **`gnomon --version`** prints the version and the release the binary came from.

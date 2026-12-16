@@ -7,7 +7,7 @@
 | `gnomon terms --sex X` | `gnomon sex X` |
 | `gnomon version` | `gnomon --version` |
 | `fit --sites_window`, `--bp_window`, `--max_passes` | `--sites-window`, `--bp-window`, `--max-passes` |
-| `train` always fitted a `gam` unless told otherwise | `--model-family auto`: a table with survival columns gets a survival model |
+| `train --model-family gam`, also the default, fitted a survival model to a table with survival columns | The default is `auto`, which does that. `gam` now fits a model of the phenotype |
 | `train` accepted `--survival-*` options for any model | Refused unless the model is a survival model |
 | `train` and `infer` wrote to fixed names | The same names, or `PREFIX.model.json` and `PREFIX.predictions.tsv` with `--out` |
 | `all` had no `--inferred-sex` | It has |

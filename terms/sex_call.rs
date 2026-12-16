@@ -130,14 +130,13 @@ impl EvidenceCounts {
 pub(super) struct Panel {
     pub(super) autosomes: u64,
     pub(super) y_non_par: u64,
-    pub(super) x_non_par: u64,
     /// Distinct [`X_WINDOW`]s that hold non-PAR X loci.
     pub(super) x_windows: u64,
 }
 
-/// Neighbouring X variants are inherited together, so a woman is often homozygous
-/// at all of them at once. The loci of one window of this many base pairs count as
-/// one independent observation.
+/// Neighbouring X variants are inherited together, so a woman is often heterozygous
+/// at all of them at once, or at none. A window of this many base pairs counts as one
+/// heterozygous call at most.
 pub(super) const X_WINDOW: u64 = 10_000;
 
 /// X heterozygosity relative to the autosomes: below the first with one X, above
@@ -188,12 +187,18 @@ fn excludes(observed: f64, trials: f64, other: f64) -> bool {
 
 /// Which side of `gap` the rate is on, with `scale` turning the gap's relative
 /// rates into absolute ones: `Some(false)` below it, `Some(true)` above it, and
-/// `None` inside it or when `trials` are too few to exclude the far side.
-fn side_of_gap(observed: f64, trials: f64, gap: (f64, f64), scale: f64) -> Option<bool> {
+/// `None` inside it or when there are too few trials to exclude the far side.
+/// `trials` is how many independent trials a true rate would have had.
+fn side_of_gap(
+    observed: f64,
+    trials: impl Fn(f64) -> f64,
+    gap: (f64, f64),
+    scale: f64,
+) -> Option<bool> {
     let (low, high) = (gap.0 * scale, (gap.1 * scale).min(1.0 - 1e-9));
-    if observed < low && excludes(observed, trials, high) {
+    if observed < low && excludes(observed, trials(high), high) {
         Some(false)
-    } else if observed > high && excludes(observed, trials, low) {
+    } else if observed > high && excludes(observed, trials(low), low) {
         Some(true)
     } else {
         None
@@ -216,15 +221,18 @@ fn call_alone(panel: &Panel, counts: &EvidenceCounts, y_informs: bool) -> SexCal
 
     let x_copies = match (x_het_rate, auto_het_rate) {
         (Some(observed), Some(scale)) if counts.auto_het >= MIN_AUTOSOMAL_HETS => {
-            let independent = panel.x_windows as f64 / panel.x_non_par.max(1) as f64;
-            let trials = counts.x_non_par_valid as f64 * independent;
+            // A rate that would give more heterozygous calls than there are windows
+            // gives one per window. Rare variants stay below that, so each counts.
+            let trials = |rate: f64| {
+                (counts.x_non_par_valid as f64).min(panel.x_windows as f64 / rate)
+            };
             side_of_gap(observed, trials, X_HET_RATIO_GAP, scale).map(|two| 1 + u8::from(two))
         }
         _ => None,
     };
     let has_y = match (y_call_rate, auto_call_rate) {
         (Some(observed), Some(scale)) if y_informs => {
-            side_of_gap(observed, panel.y_non_par as f64, Y_DENSITY_GAP, scale)
+            side_of_gap(observed, |_| panel.y_non_par as f64, Y_DENSITY_GAP, scale)
         }
         _ => None,
     };
@@ -278,7 +286,6 @@ mod tests {
     const ARRAY: Panel = Panel {
         autosomes: 2_000,
         y_non_par: 100,
-        x_non_par: 1_000,
         x_windows: 800,
     };
 
@@ -315,7 +322,7 @@ mod tests {
 
     #[test]
     fn a_handful_of_loci_is_not_a_call() {
-        let few = Panel { autosomes: 2_000, y_non_par: 1, x_non_par: 1, x_windows: 1 };
+        let few = Panel { autosomes: 2_000, y_non_par: 1, x_windows: 1 };
         for (x_het, y_valid) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
             let evidence = [sample(1, x_het, y_valid), sample(1, 0, 0), sample(1, 0, 1)];
             assert_eq!(sexes(&few, &evidence), [Sex::Unknown; 3], "{x_het} {y_valid}");
@@ -336,7 +343,7 @@ mod tests {
 
     #[test]
     fn a_panel_without_x_is_called_on_y() {
-        let no_x = Panel { x_non_par: 0, x_windows: 0, ..ARRAY };
+        let no_x = Panel { x_windows: 0, ..ARRAY };
         assert_eq!(
             sexes(&no_x, &[sample(0, 0, 98), sample(0, 0, 4)]),
             [Sex::Male, Sex::Female]
@@ -395,13 +402,28 @@ mod tests {
         assert_eq!(calls[12..], [Sex::Male; 30]);
     }
 
-    /// Five hundred homozygous loci in one linkage block are one observation.
+    /// Five hundred homozygous loci in one linkage block are one missing heterozygote.
     #[test]
     fn one_linkage_block_is_one_observation() {
-        let block = Panel { autosomes: 2_000, y_non_par: 0, x_non_par: 500, x_windows: 1 };
+        let block = Panel { autosomes: 2_000, y_non_par: 0, x_windows: 1 };
         assert_eq!(sexes(&block, &[sample(500, 0, 0)]), [Sex::Unknown]);
         let spread = Panel { x_windows: 400, ..block };
         assert_eq!(sexes(&spread, &[sample(500, 0, 0)]), [Sex::Male]);
+    }
+
+    /// In a sequenced cohort most variants are rare, so each person is heterozygous at
+    /// few of them, and a window holds hundreds of loci.
+    #[test]
+    fn rare_variants_without_y_are_called_on_x() {
+        let exomes = Panel { autosomes: 20_000, y_non_par: 0, x_windows: 3_000 };
+        let person = |x_het| EvidenceCounts {
+            auto_valid: 20_000,
+            auto_het: 16,
+            x_non_par_valid: 650_000,
+            x_non_par_het: x_het,
+            ..Default::default()
+        };
+        assert_eq!(sexes(&exomes, &[person(10), person(390)]), [Sex::Male, Sex::Female]);
     }
 
     #[test]

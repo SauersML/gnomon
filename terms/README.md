@@ -18,8 +18,8 @@ Two questions are answered separately, on variants outside the pseudoautosomal r
   probes have nothing to read.
 
 An answer needs a rate on one side of a gap, and enough variants that the other answer would
-produce that rate less than once in a thousand times. X variants within 10 kb count as one,
-because they are inherited together. The constants are at the top of
+produce that rate less than once in a thousand times. X variants within 10 kb count as one
+heterozygous call at most, because they are inherited together. The constants are at the top of
 [`sex_call.rs`](sex_call.rs).
 
 | | Y present | Y absent | Y does not tell |
@@ -43,8 +43,8 @@ XXY, a Y lost in the sampled tissue, two mixed samples, or a long homozygous X.
 - **Genome build.** Positions that exist in only one of GRCh37 and GRCh38 settle it. Otherwise GRCh38
   or GRCh37 is assumed from the last X position, with a warning when that could change a call. A
   position that exists in neither is refused; `--build` overrides.
-- **No autosomes.** Refused, because both answers are relative to them. An even sample of 2,000
-  autosomal variants is read.
+- **No autosomes.** Refused, because both answers are relative to them. An even sample of
+  autosomal variants is read, as many as the X has, but at least 2,000 and at most 20,000.
 - **Dosages.** Genotype calls are read where a record has them. Otherwise a dosage within 0.1 of a
   whole number is a call and any other is missing. A dosage on X, Y or MT without a genotype call is
   refused, since a man's could be on either of two scales. A haploid call counts as homozygous.
