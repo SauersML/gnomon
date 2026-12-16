@@ -1,6 +1,6 @@
 //! Sites where a file holds one allele alone, because nobody in it carries another: `0` in a
-//! `.bim`, an ALT of `.` in a VCF or `.pvar`. The same people must score the same whether or not
-//! the file names the allele they lack.
+//! `.bim`, an ALT of `.` in a VCF or `.pvar`, `<NON_REF>` or `<*>` in a gVCF. The same people must
+//! score the same whether or not the file names the allele they lack.
 
 use super::cli_outputs::{SCORE_BIN, assert_success, run, with_suffix};
 use std::ffi::OsStr;
@@ -178,6 +178,24 @@ fn assert_formats_score(rows: &[Row], sex: u8, unseen: Unseen, weights: &str, wa
     assert_eq!(score(dir.path(), "Q.pgen", weights), want, "PLINK 2, unseen alleles {unseen:?}");
     write_vcf(dir.path(), rows, ["0/0", "0/1", "1/1"], unseen);
     assert_eq!(score(dir.path(), "P.vcf", weights), want, "VCF, unseen alleles {unseen:?}");
+    if unseen == Unseen::Unnamed {
+        let vcf = fs::read_to_string(dir.path().join("P.vcf")).unwrap();
+        for (name, other) in [("G.vcf", "<NON_REF>"), ("S.vcf", "<*>")] {
+            // A gVCF lists the placeholder at every site, after the alleles it names.
+            let gvcf: String = vcf.lines().map(|line| with_placeholder(line, other)).collect();
+            fs::write(dir.path().join(name), gvcf).unwrap();
+            assert_eq!(score(dir.path(), name, weights), want, "gVCF with {other}");
+        }
+    }
+}
+
+/// A VCF line with `other`, for any allele not named, as its last ALT.
+fn with_placeholder(line: &str, other: &str) -> String {
+    let mut fields: Vec<String> = line.split('\t').map(str::to_string).collect();
+    if !line.starts_with('#') {
+        fields[4] = if fields[4] == "." { other.to_string() } else { format!("{},{other}", fields[4]) };
+    }
+    fields.join("\t") + "\n"
 }
 
 /// One person, with the effect allele on either side, a palindrome, two copies of the ALT, a
@@ -272,6 +290,21 @@ fn a_mans_x_scores_alike_whether_or_not_the_allele_he_lacks_is_named() {
         write_vcf(dir.path(), &rows, ["0", "?", "1"], unseen);
         assert_eq!(score(dir.path(), "P.vcf", weights), expected(3, &[("101.0", 0)]));
     }
+}
+
+/// A copy of an allele the record does not name may be of any, so its person has no call there.
+#[test]
+fn a_copy_of_an_allele_the_record_does_not_name_is_a_missing_call() {
+    let rows = [
+        row(1010, "A", &["<NON_REF>"], &[Some(0), Some(1), Some(2), None]),
+        row(1040, "C", &["<*>"], &[Some(1), Some(0), Some(0), Some(0)]),
+        row(1070, "G", &["."], &[Some(0), Some(0), Some(1), Some(0)]),
+    ];
+    let weights = "1:1010\tA\tG\t1\n1:1040\tC\tT\t10\n1:1070\tA\tG\t100\n";
+    let dir = tempdir().unwrap();
+    write_vcf(dir.path(), &rows, ["0/0", "0/1", "1/1"], Unseen::Named);
+    let want = expected(3, &[("2.0", 1), ("20.0", 1), ("20.0", 2), ("20.0", 1)]);
+    assert_eq!(score(dir.path(), "P.vcf", weights), want);
 }
 
 /// `len` made-up bases, the same on every run.

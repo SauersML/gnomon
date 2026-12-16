@@ -81,14 +81,16 @@ and renamed into place once complete, so another process never reads a partial
 #### Sites with one allele
 
 A file whose people all carry one allele at a site may leave the other unnamed: `0` in a
-`.bim`, an ALT of `.` in a VCF, BCF or `.pvar`. Such a site is scored like any other when
+`.bim`, an ALT of `.` in a VCF, BCF or `.pvar`, and in a gVCF an ALT of `<NON_REF>` or
+`<*>` alone. Such a site is scored like any other when
 the allele it holds is one of the score row's two. A person's copies of it are known, and
 they have none of the other. Alleles are taken as written, so an A/T or C/G site counts as
 it would with both alleles named. When the score's other allele goes on from the one the
 file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
 row does not match. Where another row at the position names both alleles, as a second probe
 of an array does, a person's call there goes first, and the row with one allele fills in
-where that call is missing.
+where that call is missing. A call with a copy of an allele its record does not name is
+missing.
 
 #### Reference panels
 

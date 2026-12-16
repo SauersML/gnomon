@@ -900,23 +900,30 @@ fn alt_alleles_of(bases: &str) -> impl Iterator<Item = &str> {
     (!bases.is_empty()).then_some(bases).into_iter().flat_map(|bases| bases.split(','))
 }
 
-/// The ALT alleles a record is scored by: the ones it has `listed`, or, when it lists none, the
-/// alleles the rules at its position, `rules_start..rules_end`, put beside its REF.
+/// Whether an ALT field names no allele: it is missing, or holds alone what a gVCF writes for
+/// whatever other allele there may be.
+fn names_no_alternate(alternate_bases: &str) -> bool {
+    matches!(alternate_bases, "" | "." | "<NON_REF>" | "<*>")
+}
+
+/// The ALT alleles a record is scored by: the ones it has `listed`, or, with `one_allele`, when
+/// none of them is named, the alleles the rules at its position, `rules_start..rules_end`, put
+/// beside its REF.
 fn scored_alternates<'r>(
     rules_by_key: &'r ScoreRules,
     (rules_start, rules_end): (usize, usize),
     ref_allele: &'r str,
     listed: impl Iterator<Item = &'r str>,
+    one_allele: bool,
 ) -> impl Iterator<Item = &'r str> {
-    let mut listed = listed.peekable();
-    let unlisted = listed.peek().is_none().then(|| {
+    let unlisted = one_allele.then(|| {
         let rows = rules_by_key.runs(rules_start, rules_end).map(move |run| {
             let rule = &rules_by_key.rules[run];
             (rules_by_key.allele(rule.effect_allele), rules_by_key.allele(rule.other_allele))
         });
         unseen_alleles(ref_allele, rows)
     });
-    listed.chain(unlisted.into_iter().flatten())
+    listed.filter(move |_| !one_allele).chain(unlisted.into_iter().flatten())
 }
 
 #[derive(Default)]
@@ -927,7 +934,7 @@ struct DecodedAllele {
     column: DosageColumn,
     /// The column's scale, once it has been normalized where it was decoded.
     scale: Option<ColumnScale>,
-    /// Whether the record lists no ALT, and the allele is one it stands for.
+    /// Whether the record names no ALT, and the allele is one it stands for.
     one_allele: bool,
 }
 
@@ -1131,6 +1138,25 @@ impl DosageColumn {
         };
         dosages.clear();
         dosages
+    }
+
+    /// Leaves missing everyone with a copy of the ALT, which their record does not name: it may be
+    /// any allele.
+    fn drop_unnamed_copies(&mut self) {
+        match self {
+            Self::Calls(codes) => {
+                for code in codes.iter_mut().filter(|code| **code & 0x0f != 0) {
+                    *code = MISSING_CALL;
+                }
+            }
+            Self::Dosages(doses) => {
+                for (digits, places) in doses.digits.iter_mut().zip(&mut doses.places) {
+                    if digits[0] != 0 {
+                        (*digits, *places) = ([0; 2], [u8::MAX; 2]);
+                    }
+                }
+            }
+        }
     }
 
     /// Brings every dose to the column's most decimal places and gives its scale. Runs where the
@@ -2825,7 +2851,9 @@ fn decode_scored_fields(
     };
     let score_rules = &rules_by_key.rules[rules_start..rules_end];
     let listed = || alt_alleles_of(fields.alternate_bases);
-    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), fields.reference_bases, listed());
+    let one_allele = names_no_alternate(fields.alternate_bases);
+    let scored =
+        || scored_alternates(rules_by_key, (rules_start, rules_end), fields.reference_bases, listed(), one_allele);
     let need = scored_record_need(
         rules_by_key,
         rules_start,
@@ -2865,7 +2893,7 @@ fn decode_scored_fields(
         let allele = decoded.next_allele(alt_offset);
         decode_vcf_column(
             fields.samples,
-            alt_index(alt_offset, alt_count),
+            alt_index(alt_offset, one_allele),
             alt_count,
             context.kept_indices,
             &mut allele.column,
@@ -2875,17 +2903,20 @@ fn decode_scored_fields(
                 })
             },
         )?;
+        if one_allele {
+            allele.column.drop_unnamed_copies();
+        }
         allele.scale = Some(allele.column.normalize());
-        allele.one_allele = alt_count == 0;
+        allele.one_allele = one_allele;
         decoded.allele_count += 1;
     }
     Ok(Fit::Decoded)
 }
 
-/// The index genotypes give the ALT scored at `alt_offset` in a record listing `alt_count` ALTs.
-/// Every ALT a record without one is scored by is its first, of which no call has a copy.
-fn alt_index(alt_offset: usize, alt_count: usize) -> usize {
-    if alt_count == 0 { 1 } else { alt_offset + 1 }
+/// The index genotypes give the ALT scored at `alt_offset`. With `one_allele`, every ALT the record
+/// is scored by is its first, the one it does not name.
+fn alt_index(alt_offset: usize, one_allele: bool) -> usize {
+    if one_allele { 1 } else { alt_offset + 1 }
 }
 
 /// Keeps the record's REF and ALT alleles, its (REF, ALT) rows, for `PendingPosition`.
@@ -2982,7 +3013,11 @@ fn decode_scored_bcf_record(
         alt_allele?;
     }
     let listed = || alternate_bases.iter().filter_map(Result::ok);
-    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), ref_allele, listed());
+    let one_allele = match (listed().next(), listed().nth(1)) {
+        (first, None) => names_no_alternate(first.unwrap_or_default()),
+        _ => false,
+    };
+    let scored = || scored_alternates(rules_by_key, (rules_start, rules_end), ref_allele, listed(), one_allele);
     let need = scored_record_need(
         rules_by_key,
         rules_start,
@@ -3018,7 +3053,7 @@ fn decode_scored_bcf_record(
         decode_bcf_column(
             record,
             header,
-            alt_index(alt_offset, alt_count),
+            alt_index(alt_offset, one_allele),
             alt_count,
             context.kept_indices,
             &mut allele.column,
@@ -3028,8 +3063,11 @@ fn decode_scored_bcf_record(
                 })
             },
         )?;
+        if one_allele {
+            allele.column.drop_unnamed_copies();
+        }
         allele.scale = Some(allele.column.normalize());
-        allele.one_allele = alt_count == 0;
+        allele.one_allele = one_allele;
         decoded.allele_count += 1;
     }
     Ok(Fit::Decoded)
