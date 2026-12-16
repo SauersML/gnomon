@@ -50,6 +50,16 @@ impl Chrom {
         Self::Named(name.to_ascii_uppercase().into())
     }
 
+    /// The chromosome of a row's locus: as [`Self::parse`] gives it, but 25 where `label` names the
+    /// pseudoautosomal part of X alone, as `25`, `XY`, `PAR1` and `PAR2` do.
+    pub(crate) fn of_locus(label: &str) -> Self {
+        match Self::parse(label) {
+            // X itself is `X` or `23`.
+            Self::Number(23) if !label.trim_end().ends_with(['X', 'x', '3']) => Self::Number(25),
+            chrom => chrom,
+        }
+    }
+
     pub fn number(&self) -> Option<u8> {
         match self {
             Self::Number(number) => Some(*number),
@@ -188,7 +198,8 @@ pub enum Unit {
     Binary(u8),
 }
 
-/// A run of rows of one chromosome: that chromosome, and each row's position.
+/// A run of rows of one chromosome: that chromosome, and each row's position. Rows that a file puts
+/// into the pseudoautosomal part of X by their chromosome's name are on 25 here, and on X in a batch.
 pub type Locus = (Chrom, Vec<u32>);
 
 /// One person of a file.
@@ -266,6 +277,8 @@ mod tests {
             let chrom = Chrom::parse(labels[0]);
             assert!(labels.iter().all(|label| Chrom::parse(label) == chrom), "{labels:?}");
             assert_eq!(chrom.to_string(), shown);
+            let locus = if labels[0] == "chrXY" { Chrom::Number(25) } else { chrom };
+            assert!(labels.iter().all(|label| Chrom::of_locus(label) == locus), "{labels:?}");
         }
         assert!(Chrom::parse("chr2") < Chrom::parse("chr10") && Chrom::parse("MT") < Chrom::parse("chrUn_1"));
         assert_eq!(Chrom::parse("chrUn_1").number(), None);

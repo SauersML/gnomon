@@ -32,7 +32,6 @@ impl Region {
             Chrom::Number(23) => Some(Self::X),
             Chrom::Number(24) => Some(Self::Y),
             Chrom::Number(25) => Some(Self::XPar),
-            Chrom::Named(name) if matches!(&**name, "PAR1" | "PAR2") => Some(Self::XPar),
             Chrom::Number(_) | Chrom::Named(_) => None,
         }
     }
@@ -87,11 +86,17 @@ impl Selection {
             y_non_par: 0,
         };
         let constants = build.algorithm_constants();
+        let x = Chrom::Number(23);
+        // The rows of a batch do not tell which of them were on 25, so where one is left out, so are
+        // the others.
+        let par = loci.iter().filter(|run| Region::of(&run.0) == Some(Region::XPar)).flat_map(|run| &run.1);
+        let odd: HashSet<u32> = par.copied().filter(|&position| Region::XPar.class(&constants, position).is_none()).collect();
         for (chrom, positions) in loci {
             let Some(region) = Region::of(chrom).filter(|&region| region != Region::Autosome) else {
                 continue;
             };
-            for &position in positions {
+            let chrom = if region == Region::XPar { &x } else { chrom };
+            for &position in positions.iter().filter(|&position| region != Region::X || !odd.contains(position)) {
                 if let Some(class) = region.class(&constants, position) {
                     wanted.push((chrom.clone(), position));
                     selection.rows += 1;

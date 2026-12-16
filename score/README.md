@@ -91,7 +91,9 @@ scores the others, and the `.sscore` header then has a line for each such score,
 
 Of `d` copies of the effect allele, a dominant row (`is_dominant`) counts `min(d, 1)` and a
 recessive one (`is_recessive`) `max(d - 1, 0)`, dosages too, as `plink2 --score` does with
-`dominant` and `recessive`.
+`dominant` and `recessive` on chromosomes 1 to 22. plink2 refuses both on X, Y and MT, so the
+rule there is gnomon's own: where a person has one allele, every row counts it alike. A
+man's allele on X is two copies, and one on Y or MT is one.
 
 A PGS Catalog file says which genome build its positions are on. The run stops when the
 genotypes are on another one. `--build` says so, or else the conversion of a consumer file

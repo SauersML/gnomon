@@ -196,7 +196,8 @@ fn with_progress<T>(passed: &AtomicU64, total: u64, work: impl FnOnce() -> T) ->
 
 /// Why no weight met a variant, as far as the chromosomes of the two sides tell.
 fn why_nothing_matched(source: &mut dyn CallSource, weights: &Weights) -> Result<String, PipelineError> {
-    let genotypes: BTreeSet<Chrom> = source.loci()?.into_iter().map(|(chrom, _)| chrom).collect();
+    let whole = |chrom: Chrom| if chrom == Chrom::Number(25) { Chrom::Number(23) } else { chrom };
+    let genotypes: BTreeSet<Chrom> = source.loci()?.into_iter().map(|(chrom, _)| whole(chrom)).collect();
     let scores: BTreeSet<Chrom> = weights.chromosomes().map(Chrom::Number).collect();
     let list = |chroms: &BTreeSet<Chrom>| chroms.iter().map(Chrom::to_string).collect::<Vec<_>>().join(", ");
     let why = if genotypes.is_empty() {
