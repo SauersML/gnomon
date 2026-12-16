@@ -365,17 +365,9 @@ pub(crate) struct StatedBuilds(BTreeMap<u8, PathBuf>);
 
 impl StatedBuilds {
     /// Refuses a file on another build than the genotypes are known to be on, and by what. This
-    /// stands: what the genotypes themselves show is not held against the files after it. Warns when
-    /// nothing is known.
+    /// stands: what the genotypes themselves show is not held against the files after it.
     pub(crate) fn settle(&mut self, known: Option<(GenomeBuild, &str)>) -> Result<(), String> {
         let Some((known, source)) = known else {
-            if let Some((&build, path)) = self.0.first_key_value() {
-                eprintln!(
-                    "Warning: nothing tells the genome build of the genotypes, and score file '{}' is on {}. If they are on another build, the scores are wrong. State it with --build.",
-                    path.display(),
-                    build_name(build)
-                );
-            }
             return Ok(());
         };
         let build = match known {
@@ -385,6 +377,17 @@ impl StatedBuilds {
         self.check(build, source)?;
         self.0.clear();
         Ok(())
+    }
+
+    /// Warns that the header of the genotypes does not tell the build that a file states.
+    pub(crate) fn warn_of_silent_header(&self) {
+        if let Some((&build, path)) = self.0.first_key_value() {
+            eprintln!(
+                "Warning: the header of the genotypes has no contig lengths that tell their genome build, and score file '{}' is on {}. If they are on another build, the scores are wrong. State it with --build.",
+                path.display(),
+                build_name(build)
+            );
+        }
     }
 
     /// Refuses a file on another build than `genotypes`, which `source` tells.

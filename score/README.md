@@ -98,9 +98,9 @@ man's allele on X is two copies, and one on Y or MT is one.
 A PGS Catalog file says which genome build its positions are on. The run stops when the
 genotypes are on another one. `--build` says so, or else the conversion of a consumer file
 or of a `--panel` input (always to GRCh38 without `--build`), the contig lengths of a VCF or
-BCF header, or a `.bim` position past the end of a chromosome. Where none of them does, a
-warning says so. A score named by its PGS ID is downloaded for GRCh38. For a file of one person
-on GRCh37, `--panel PANEL.vcf` moves the calls there.
+BCF header, or a `.bim` position past the end of a chromosome. A header without contig
+lengths gets a warning. A score named by its PGS ID is downloaded for GRCh38. For a file of one
+person on GRCh37, `--panel PANEL.vcf` moves the calls there.
 
 #### Sites with one allele
 
