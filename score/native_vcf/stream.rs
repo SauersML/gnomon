@@ -351,13 +351,12 @@ pub(super) fn score_files(
     // Takes every record of `file` and of the rest into `sums`, in batches of at most so many blocks.
     let scan = |mut file: VariantFile, batch_blocks: usize, sums: &mut Option<_>| -> Result<(), BoxError> {
         for next in rest {
-            scan_file(&mut file, all_samples.len(), &context, budget, batch_blocks, sums)?;
-            drop(file);
+            scan_file(file, all_samples.len(), &context, budget, batch_blocks, sums)?;
             file = VariantFile::open(next)?;
             check_same_samples(&all_samples, &file)?;
             seek(&mut file);
         }
-        scan_file(&mut file, all_samples.len(), &context, budget, batch_blocks, sums)
+        scan_file(file, all_samples.len(), &context, budget, batch_blocks, sums)
     };
     let mut sums = None;
     let mut scanned = scan(file, rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER, &mut sums);
@@ -378,7 +377,7 @@ pub(super) fn score_files(
 /// Takes the records of `file`, whose header lists `samples` people, into `accumulator`, which
 /// the first file's scan makes once its plan is known to fit the budget.
 fn scan_file<'a>(
-    file: &mut VariantFile,
+    mut file: VariantFile,
     samples: usize,
     context: &DecodeContext<'a>,
     budget: MemoryBudget,
