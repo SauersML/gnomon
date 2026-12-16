@@ -3,7 +3,8 @@
 
 use super::io::{
     GenotypeDataset, GenotypeIoError, PlinkIoError, ProjectionOutputPaths, VariantLines,
-    VcfLikeDataset, create_projection_matrix_sink_at, save_projection_output_manifest,
+    VcfLikeDataset, create_projection_matrix_sink_at, is_unspecified,
+    save_projection_output_manifest,
 };
 use super::main::MapDriverError;
 use super::matching::{
@@ -378,6 +379,11 @@ impl<'a> Genotypes<'a> {
                 "The genotypes read some SNPs on the other strand than the model, so A/T and C/G SNPs, which do not show their strand, are left out"
             ),
         }
+        if self.evidence.covered > 0 && conventions.swapped.is_none() {
+            return Err(refused(
+                "the genotypes give reference calls in blocks, and the model lists the reference allele first at some variants and second at others, so those calls cannot be read; call genotypes at the model's positions, which `gnomon model-keys` lists",
+            ));
+        }
         let unlisted = census.unlisted_allele();
         if !absent_is_reference {
             return match unlisted {
@@ -537,18 +543,51 @@ impl<'a> RecordRounds<'a> {
         let mut records = self.dataset.records().map_err(failed)?;
         self.stated_build = self.stated_build.or(records.genome_build());
         let mut last = 0..0;
+        let mut block = 0..0;
         while let Some((chromosome, position)) = records.next_locus().map_err(failed)? {
             let rows = self.matcher.locate(chromosome.as_bytes(), position);
-            if rows.is_empty() {
+            if !rows.is_empty() {
+                reports.note(|| format!("{chromosome}:{position}"));
+            }
+            let covered = match records.block_end().map_err(failed)? {
+                Some(end) => self.matcher.span(position, end),
+                None => 0..0,
+            };
+            if rows.is_empty() && covered.is_empty() {
                 continue;
             }
-            // Records at one position settle together.
-            reports.note(|| format!("{chromosome}:{position}"));
-            if rows != last && self.candidates.len() >= self.round {
+            // Records at one position settle together, and with a block that covers it.
+            let next = if rows.is_empty() { covered.start } else { rows.start };
+            if rows != last && !block.contains(&next) && self.candidates.len() >= self.round {
                 self.release(false, add)?;
             }
             last = rows.clone();
             let (reference, alternates) = records.alleles().map_err(failed)?;
+            if !covered.is_empty() {
+                let overlap = block.contains(&covered.start);
+                let end = if overlap { block.end } else { 0 };
+                block = covered.start..covered.end.max(end);
+                let source = (self.held.len() / self.people) as u64;
+                let before = self.candidates.len();
+                let candidates = &mut self.candidates;
+                self.matcher.cover(covered, |row, fit| {
+                    candidates.push(Candidate {
+                        row: row as u32,
+                        source,
+                        fit,
+                    });
+                });
+                if self.candidates.len() > before {
+                    let start = self.held.len();
+                    self.held.resize(start + self.people, f64::NAN);
+                    records
+                        .decode(None, &mut self.held[start..])
+                        .map_err(failed)?;
+                }
+            }
+            if rows.is_empty() {
+                continue;
+            }
             let named: Vec<Option<&[u8]>> =
                 if alternates.iter().all(|allele| is_unspecified(allele)) {
                     vec![None]
@@ -621,11 +660,6 @@ impl<'a> RecordRounds<'a> {
         self.dosages.drain(..count * self.people);
         Ok(())
     }
-}
-
-/// Whether an ALT stands for any allele that is not the reference.
-fn is_unspecified(allele: &str) -> bool {
-    matches!(allele, "." | "<NON_REF>" | "<*>")
 }
 
 /// Counts variants at which everyone is homozygous for the same allele. A dataset
@@ -805,7 +839,7 @@ mod tests {
         ) -> PathBuf {
             let people = calls.len() / self.keys.len();
             let mut vcf = String::from(
-                "##fileformat=VCFv4.2\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
+                "##fileformat=VCFv4.2\n##contig=<ID=1>\n##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT",
             );
             for person in 0..people {
                 vcf.push_str(&format!("\tP{person}"));
@@ -1016,6 +1050,64 @@ mod tests {
             let found = fixture.project(&path).unwrap();
             assert_eq!(found.scores, plain.scores, "{unnamed}");
             assert_eq!(found.quality, plain.quality, "{unnamed}");
+        }
+    }
+
+    /// A gVCF gives the reference calls between its variants as blocks, whichever allele
+    /// of the model the reference is. A block nobody has a call in says nothing.
+    #[test]
+    fn the_blocks_of_a_gvcf_are_calls_at_every_position_they_cover() {
+        let fixture = Fixture::new(snps(VARIANTS));
+        let mut calls = cohort(1, VARIANTS, 2);
+        let missing = (100..VARIANTS - 1)
+            .find(|&at| calls[at - 1] != 0.0 && calls[at] == 0.0 && calls[at + 1] == 0.0)
+            .unwrap();
+        for call in calls[missing..].iter_mut().take_while(|call| **call == 0.0) {
+            *call = f64::NAN;
+        }
+        let known = |at: usize| !calls[at].is_nan() && calls[at] != 0.0;
+        fn turn<'a>(turned: bool, first: &'a str, second: &'a str) -> (&'a str, &'a str) {
+            if turned { (second, first) } else { (first, second) }
+        }
+        for turned in [false, true] {
+            let full = fixture.vcf("full.vcf", &calls, |at, first, second, own| {
+                let (reference, alternate) = turn(turned, first, second);
+                diploid(at, reference, alternate, own)
+            });
+            let full = fixture.project(&full).unwrap();
+            let blocks = fixture.vcf("blocks.vcf", &calls, |at, first, second, own| {
+                let (reference, alternate) = turn(turned, first, second);
+                let next = (at + 1..VARIANTS).find(|&next| known(next));
+                let last = next.unwrap_or(VARIANTS) - 1;
+                // Each block reaches into the next variant's record, which goes first.
+                let end = fixture.keys[last].position + 10;
+                let block = |base: &str, call: f64| {
+                    format!("{base}\t<NON_REF>\t.\t.\tEND={end}\tGT\t{}", genotype(call))
+                };
+                if !known(at) {
+                    return (at == 0).then(|| block(reference, calls[0]));
+                }
+                let own = diploid(at, reference, &format!("{alternate},<NON_REF>"), own)?;
+                if last == at {
+                    return Some(own);
+                }
+                let (start, block) = (fixture.keys[at].position + 1, block("N", calls[at + 1]));
+                Some(format!("{own}\n1\t{start}\t.\t{block}"))
+            });
+            let binary = blocks.with_extension("bcf");
+            let mut reader = noodles_vcf::io::Reader::new(fs::read(&blocks).map(std::io::Cursor::new).unwrap());
+            let header = reader.read_header().unwrap();
+            let mut writer = noodles_bcf::io::Writer::new(fs::File::create(&binary).unwrap());
+            writer.write_header(&header).unwrap();
+            for record in reader.records() {
+                writer.write_variant_record(&header, &record.unwrap()).unwrap();
+            }
+            writer.try_finish().unwrap();
+            for path in [&blocks, &binary] {
+                let found = fixture.project(path).unwrap();
+                assert_close(&found.scores, &full.scores);
+                assert_eq!(found.quality, full.quality, "{} turned {turned}", path.display());
+            }
         }
     }
 

@@ -4179,6 +4179,27 @@ impl VcfLikeVariantBlockSource {
         Ok(Some((chromosome, position)))
     }
 
+    /// The last position that the calls of the current record hold for, when it is a
+    /// gVCF's block: its ALTs name no allele, and its INFO has an END.
+    pub(crate) fn block_end(&self) -> Result<Option<u64>, VariantIoError> {
+        if let (Some(VariantFormat::Bcf), Some(header)) = (self.format, &self.header) {
+            for allele in self.bcf_record.alternate_bases().iter() {
+                if !is_unspecified(allele?) {
+                    return Ok(None);
+                }
+            }
+            return Ok(info_end(&self.bcf_record.info(), header)?);
+        }
+        let alternates = self.vcf_record.alternate_bases();
+        let alternates = alternates.as_ref();
+        if !alternates.is_empty() && !alternates.split(',').all(is_unspecified) {
+            return Ok(None);
+        }
+        let info = self.vcf_record.info();
+        let end = info.as_ref().split(';').find_map(|field| field.strip_prefix("END="));
+        Ok(end.and_then(|end| end.parse().ok()))
+    }
+
     /// REF and the ALTs of the current record.
     pub(crate) fn alleles(&mut self) -> Result<(String, Vec<String>), VariantIoError> {
         self.load_current_alt_alleles()?;
@@ -4230,6 +4251,20 @@ impl VcfLikeVariantBlockSource {
         self.tail_order_verified = true;
         Ok(())
     }
+}
+
+/// Whether an ALT stands for any allele that is not the reference.
+pub(crate) fn is_unspecified(allele: &str) -> bool {
+    matches!(allele, "." | "<NON_REF>" | "<*>")
+}
+
+/// INFO's END.
+fn info_end(info: &impl vcf::variant::record::Info, header: &vcf::Header) -> io::Result<Option<u64>> {
+    use vcf::variant::record::info::field::Value;
+    Ok(match info.get(header, "END").transpose()?.flatten() {
+        Some(Value::Integer(end)) => u64::try_from(end).ok(),
+        _ => None,
+    })
 }
 
 /// A BCF record states its own sample count. The header's is the only valid

@@ -491,7 +491,8 @@ strand. Some records need the rest of the file to be read correctly:
 * `T/TA` and `TA/T` are different variants, an insertion and a deletion. They are
   told apart by the allele order that 99% of the other records follow.
 * A `.bim` row with allele `0`, or a VCF record with ALT `.` or `<NON_REF>`, says
-  that everyone called there has two copies of the allele it names.
+  that everyone called there has two copies of the allele it names. A gVCF's block
+  says the same of every SNP up to its END, by the allele order of the other records.
 * A model fitted on a file that lists a variant twice holds it twice, and its rows
   take the records of that variant in turn.
 

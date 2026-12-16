@@ -67,6 +67,9 @@ pub(crate) enum Kind {
     /// Alleles of which one starts with the other.
     Indel,
     Other,
+    /// A SNP inside a gVCF's block, whose record says that these people have the
+    /// reference there, and not which allele that is.
+    Covered,
 }
 
 /// A dataset record that may be a model variant.
@@ -88,6 +91,8 @@ pub(crate) struct Evidence {
     other_order: usize,
     /// SNP records at a model SNP whose alleles do not fit it.
     misfits: usize,
+    /// Model SNPs inside a gVCF's blocks.
+    pub covered: usize,
     /// The last position on each autosome.
     extents: [u64; 22],
 }
@@ -99,6 +104,7 @@ impl Evidence {
         self.same_order += other.same_order;
         self.other_order += other.other_order;
         self.misfits += other.misfits;
+        self.covered += other.covered;
         for (extent, other) in self.extents.iter_mut().zip(other.extents) {
             *extent = (*extent).max(other);
         }
@@ -243,6 +249,7 @@ impl Conventions {
             },
             (Kind::Indel, Some(swapped)) => (fit.swapped == swapped).then_some(swapped),
             (Kind::Indel, None) if fit.ambiguous => None,
+            (Kind::Covered, swapped) => swapped,
             _ => Some(fit.swapped),
         }
     }
@@ -388,6 +395,35 @@ impl<'m> Matcher<'m> {
         }
         self.visited.extend(low as u32..end as u32);
         low..end
+    }
+
+    /// The model rows after `position`, the one last located, up to position `last`.
+    pub fn span(&self, position: u64, last: u64) -> Range<usize> {
+        let ahead = &self.model.positions()[self.cursor..self.rows.end];
+        let up_to = |end| self.cursor + ahead.partition_point(|&at| u64::from(at) <= end);
+        up_to(position)..up_to(last.max(position))
+    }
+
+    /// Offers a gVCF's block at the rows of its [`Self::span`], and calls `found` with
+    /// every SNP there. Its indels stay absent, as at the first position of a block.
+    pub fn cover(&mut self, rows: Range<usize>, mut found: impl FnMut(usize, Fit)) {
+        for row in rows {
+            let (first, second) = self.model.alleles(row);
+            if is_snp(first, second) {
+                self.visited.push(row as u32);
+                self.evidence.covered += 1;
+                found(
+                    row,
+                    Fit {
+                        swapped: false,
+                        flipped: false,
+                        kind: Kind::Covered,
+                        ambiguous: false,
+                        alone: true,
+                    },
+                );
+            }
+        }
     }
 
     /// Offers one record at the model rows [`Self::locate`] gave for it, and calls
