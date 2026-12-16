@@ -4,7 +4,6 @@
 use memchr::{memchr, memchr_iter, memrchr};
 use std::io;
 use std::ops::Range;
-use std::simd::prelude::*;
 
 /// How records sit in inflated bytes.
 #[derive(Clone, Copy)]
@@ -121,51 +120,10 @@ pub(crate) fn parts(layout: Layout<'_>, bytes: &[u8], count: usize) -> Vec<Range
     parts
 }
 
-/// Visits every line of `bytes`, with its newline when it has one, and whether
-/// the line holds only ASCII bytes, until `visit` returns `false`. One pass over
-/// sixty-four bytes at a time finds both the newlines and the bytes above 0x7f.
-pub(crate) fn for_each_line(bytes: &[u8], mut visit: impl FnMut(&[u8], bool) -> bool) {
-    let (chunks, rest) = bytes.as_chunks::<64>();
-    let mut line_start = 0usize;
-    // Whether the bytes of the open line scanned so far are ASCII.
-    let mut ascii = true;
-    for (index, chunk) in chunks.iter().enumerate() {
-        let base = index * 64;
-        let simd = u8x64::from_array(*chunk);
-        let high = simd.simd_ge(u8x64::splat(0x80)).to_bitmask();
-        let mut newlines = simd.simd_eq(u8x64::splat(b'\n')).to_bitmask();
-        while newlines != 0 {
-            let offset = newlines.trailing_zeros() as usize;
-            let from = line_start.saturating_sub(base);
-            let line_bits = (u64::MAX << from) & (u64::MAX >> (63 - offset));
-            let end = base + offset + 1;
-            if !visit(&bytes[line_start..end], ascii && (high & line_bits) == 0) {
-                return;
-            }
-            line_start = end;
-            ascii = true;
-            newlines &= newlines - 1;
-        }
-        let from = line_start.saturating_sub(base);
-        if from < 64 {
-            ascii &= (high >> from) == 0;
-        }
-    }
-    let base = chunks.len() * 64;
-    for (offset, &byte) in rest.iter().enumerate() {
-        ascii &= byte.is_ascii();
-        if byte == b'\n' {
-            let end = base + offset + 1;
-            if !visit(&bytes[line_start..end], ascii) {
-                return;
-            }
-            line_start = end;
-            ascii = true;
-        }
-    }
-    if line_start < bytes.len() {
-        visit(&bytes[line_start..], ascii);
-    }
+/// Where each line of `bytes` ends, after its newline when it has one.
+pub(crate) fn line_ends(bytes: &[u8]) -> impl Iterator<Item = usize> {
+    let unended = bytes.last().is_some_and(|&byte| byte != b'\n');
+    memchr_iter(b'\n', bytes).map(|newline| newline + 1).chain(unended.then_some(bytes.len()))
 }
 
 /// Where the VCF header in `bytes` ends: after the leading lines that start with

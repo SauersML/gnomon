@@ -266,7 +266,7 @@ fn scale_by_power_of_two(mut m: u64, mut e: i32) -> f64 {
 }
 
 /// Base-10^9 digits, least significant first, without trailing zero limbs.
-pub(crate) fn limbs_of(mut value: u128) -> Vec<u32> {
+fn limbs_of(mut value: u128) -> Vec<u32> {
     let mut limbs = Vec::new();
     while value > 0 {
         limbs.push((value % BILLION) as u32);
@@ -275,7 +275,7 @@ pub(crate) fn limbs_of(mut value: u128) -> Vec<u32> {
     limbs
 }
 
-pub(crate) fn shift_decimal(limbs: &mut Vec<u32>, digits: u32) {
+fn shift_decimal(limbs: &mut Vec<u32>, digits: u32) {
     if limbs.is_empty() {
         return;
     }
@@ -292,7 +292,7 @@ pub(crate) fn shift_decimal(limbs: &mut Vec<u32>, digits: u32) {
     limbs.splice(0..0, std::iter::repeat_n(0, (digits / 9) as usize));
 }
 
-pub(crate) fn add_limbs(sum: &mut Vec<u32>, value: &[u32]) {
+fn add_limbs(sum: &mut Vec<u32>, value: &[u32]) {
     if sum.len() < value.len() {
         sum.resize(value.len(), 0);
     }
@@ -313,14 +313,14 @@ fn trim(limbs: &mut Vec<u32>) {
     }
 }
 
-pub(crate) fn compare_limbs(a: &[u32], b: &[u32]) -> Ordering {
+fn compare_limbs(a: &[u32], b: &[u32]) -> Ordering {
     a.len()
         .cmp(&b.len())
         .then_with(|| a.iter().rev().cmp(b.iter().rev()))
 }
 
 /// `a - b` for `a >= b`.
-pub(crate) fn subtract_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
+fn subtract_limbs(a: &[u32], b: &[u32]) -> Vec<u32> {
     let mut out = Vec::with_capacity(a.len());
     let mut borrow = 0i64;
     for (i, &limb) in a.iter().enumerate() {
@@ -356,7 +356,7 @@ pub(crate) fn round_long(values: &[(i128, i32)], denominator: u128) -> f64 {
 }
 
 /// `±magnitude × 10^-top / denominator` (below 2^96), correctly rounded, as [`round_long`] rounds.
-pub(crate) fn round_decimal(negative_result: bool, magnitude: &[u32], top: i32, denominator: u128) -> f64 {
+fn round_decimal(negative_result: bool, magnitude: &[u32], top: i32, denominator: u128) -> f64 {
     if magnitude.is_empty() {
         return 0.0;
     }

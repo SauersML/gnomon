@@ -3,16 +3,15 @@
 //! by two rows and all four PLINK codes are scored with both kernels, both divisions of the work,
 //! some of the people and split filesets. Every sum and average must be the correctly rounded exact
 //! rational, which this file derives from the written weights with its own integer arithmetic. The
-//! same holds for VCF and BCF input scored natively, from GT calls, DS dosages and GP
-//! probabilities, and a GT panel prints the same numbers through the VCF, BCF and PLINK paths.
+//! same holds for VCF and BCF input, from GT calls, DS dosages and GP probabilities, and a GT panel
+//! gives the same numbers as a VCF, a BCF and a PLINK fileset.
 
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gnomon::calls::BedCalls;
-use gnomon::score::native_vcf::{NativeOptions, NativeVcfScoreResult, score_vcf_streaming};
+use gnomon::calls::{BedCalls, VariantCalls};
 use gnomon::score::run::{Dispatch, Options, Scored, Split, score};
 use gnomon::types::ScoreFiles;
 
@@ -581,19 +580,14 @@ impl NativePanel {
     }
 }
 
-/// Scores `input` natively against one score file, with every sample kept.
-fn score_natively(input: &Path, score: &Path) -> Result<NativeVcfScoreResult, Box<dyn Error>> {
-    score_vcf_streaming(input, &[score.to_path_buf()], None, None).map_err(|error| error as Box<dyn Error>)
-}
-
-/// The cell of `name` for `person`, and the score's variant count.
-fn native_cell(result: &NativeVcfScoreResult, name: &str, person: usize) -> (usize, u32) {
-    let column = result.score_names.iter().position(|n| n == name).expect("score column");
-    (person * result.score_names.len() + column, result.score_variant_counts[column])
+/// Scores the VCF or BCF at `input`.
+fn score_variants(input: &Path, files: &ScoreFiles, options: &Options) -> Result<Scored, String> {
+    let mut source = VariantCalls::open(input).map_err(|error| error.to_string())?;
+    score(&mut source, files, options).map_err(|error| error.to_string())
 }
 
 #[test]
-fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
+fn vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
     const SCALE: u128 = 1_000_000_000_000;
     let dir = tempfile::tempdir()?;
     let mut rng = Rng(0x2354_c0de_5eed_0001);
@@ -606,21 +600,24 @@ fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
             native.panel.write_scores(&score_path)?;
             let (vcf, bcf) = native.write_vcf_and_bcf(&scenario)?;
             let (sums, counts, missing) = native.oracle();
+            let files = ScoreFiles::new(std::slice::from_ref(&score_path));
             let results = [
-                ("vcf", score_natively(&vcf, &score_path)?),
-                ("bcf", score_natively(&bcf, &score_path)?),
+                ("vcf", score_variants(&vcf, &files, &Options::default())?),
+                ("bcf", score_variants(&bcf, &files, &Options::default())?),
             ];
             for (format, result) in &results {
                 let label = format!("people {people} scores {scores} {field:?} {format}");
-                assert_eq!(result.person_iids.len(), people, "{label}");
+                assert_eq!(result.people.len(), people, "{label}");
                 for score in 0..scores {
+                    let name = format!("S{score:02}");
+                    let column = result.columns.iter().position(|column| *column == name).ok_or("no column")?;
+                    let count = result.variants[column];
+                    assert_eq!(count, counts[score], "{label}");
                     for person in 0..people {
-                        let (cell, count) = native_cell(result, &format!("S{score:02}"), person);
                         let want = person * scores + score;
-                        assert_eq!(count, counts[score], "{label}");
-                        assert_eq!(result.missing_counts[cell], missing[want], "{label} person {person}");
+                        assert_eq!(result.missing[person * scores + column], missing[want], "{label} person {person}");
                         assert_eq!(
-                            result.sum(cell).to_bits(),
+                            result.sum(person, column).to_bits(),
                             rounded_quotient(sums[want], SCALE).to_bits(),
                             "sum: {label} person {person} score {score}"
                         );
@@ -631,7 +628,7 @@ fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
                             rounded_quotient(sums[want], SCALE * u128::from(used))
                         };
                         assert_eq!(
-                            result.average(cell, used).to_bits(),
+                            result.average(person, column).to_bits(),
                             want_average.to_bits(),
                             "average: {label} person {person} score {score}"
                         );
@@ -641,21 +638,17 @@ fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
             if field != Field::Gt {
                 continue;
             }
-            // The same calls as a PLINK fileset print the same numbers.
+            // The same calls as a PLINK fileset give the same numbers.
             let prefixes = native.panel.write_filesets(&scenario, false)?;
-            let files = ScoreFiles::new(std::slice::from_ref(&score_path));
             let scored = score_filesets(&prefixes, &files, &Options::default())?;
             let from_vcf = &results[0].1;
-            for (column, name) in scored.columns.iter().enumerate() {
-                for person in 0..people {
-                    let label = format!("people {people} scores {scores} plink {name} person {person}");
-                    let (cell, count) = native_cell(from_vcf, name, person);
-                    assert_eq!(scored.variants[column], count, "{label}");
-                    let missing = scored.missing[person * scores + column];
-                    assert_eq!(missing, from_vcf.missing_counts[cell], "{label}");
-                    assert_eq!(scored.sum(person, column).to_bits(), from_vcf.sum(cell).to_bits(), "{label}");
-                    let average = from_vcf.average(cell, count - missing);
-                    assert_eq!(scored.average(person, column).to_bits(), average.to_bits(), "{label}");
+            let label = format!("people {people} scores {scores} plink");
+            assert_eq!((&scored.columns, &scored.variants), (&from_vcf.columns, &from_vcf.variants), "{label}");
+            assert_eq!(scored.missing, from_vcf.missing, "{label}");
+            for person in 0..people {
+                for column in 0..scores {
+                    let cell = |scored: &Scored| (scored.sum(person, column).to_bits(), scored.average(person, column).to_bits());
+                    assert_eq!(cell(&scored), cell(from_vcf), "{label} person {person} column {column}");
                 }
             }
         }
@@ -664,7 +657,7 @@ fn native_vcf_and_bcf_give_the_correctly_rounded_exact_scores() -> TestResult {
 }
 
 #[test]
-fn native_lanes_flush_exactly_at_their_bound() -> TestResult {
+fn lanes_flush_exactly_at_their_bound() -> TestResult {
     // A weight of 2^52 on two copies bounds a term at 2^53, so a score's lanes take
     // k = floor((2^63 - 1) / 2^53) = 1023 alleles between flushes. The person with two copies
     // everywhere fills a lane to k × 2^53 = 2^63 - 2^53, where one more term would leave i64.
@@ -715,18 +708,20 @@ fn native_lanes_flush_exactly_at_their_bound() -> TestResult {
                 let (vcf_path, score_path) = (scenario.join("cohort.vcf"), scenario.join("weights.tsv"));
                 fs::write(&vcf_path, vcf)?;
                 fs::write(&score_path, weights)?;
-                let result = score_natively(&vcf_path, &score_path)?;
+                let files = ScoreFiles::new(std::slice::from_ref(&score_path));
+                let result = score_variants(&vcf_path, &files, &Options::default())?;
+                assert_eq!(result.columns, names);
                 for person in 0..3 {
                     for (score, name) in names.iter().enumerate() {
                         let label = format!("ds {ds} scores {} sites {sites} person {person} {name}", names.len());
                         let sum = if score == 0 { sums[person] } else { -sums[person] };
-                        let (cell, count) = native_cell(&result, name, person);
+                        let count = result.variants[score];
                         assert_eq!(count, sites as u32, "{label}");
-                        assert_eq!(result.missing_counts[cell], missing[person], "{label}");
-                        assert_eq!(result.sum(cell).to_bits(), rounded_quotient(sum, 1).to_bits(), "{label}");
+                        assert_eq!(result.missing[person * names.len() + score], missing[person], "{label}");
+                        assert_eq!(result.sum(person, score).to_bits(), rounded_quotient(sum, 1).to_bits(), "{label}");
                         let used = count - missing[person];
                         assert_eq!(
-                            result.average(cell, used).to_bits(),
+                            result.average(person, score).to_bits(),
                             rounded_quotient(sum, u128::from(used)).to_bits(),
                             "{label}"
                         );
@@ -1024,13 +1019,8 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
     score_filesets(&[dir.path().join("cohort")], &score_files, &options)?;
     assert_eq!(fs::read_to_string(&plink_report)?, expected, "PLINK");
     let vcf_report = dir.path().join("vcf_region.tsv");
-    gnomon::score::native_vcf::score_vcf_streaming_with(
-        &dir.path().join("cohort.vcf"),
-        &score_files,
-        None,
-        NativeOptions { unmatched_report: Some(&vcf_report), ..Default::default() },
-    )
-    .map_err(|error| error as Box<dyn Error>)?;
+    let options = Options { unmatched_report: Some(&vcf_report), ..Options::default() };
+    score_variants(&dir.path().join("cohort.vcf"), &score_files, &options)?;
     assert_eq!(fs::read_to_string(&vcf_report)?, expected, "VCF");
     Ok(())
 }
@@ -1064,10 +1054,8 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
         let cohort = std::slice::from_ref(&cohort);
         score_filesets(cohort, &scores(build), &Options::default()).map(|scored| scored.variants)
     };
-    let native = |build| -> Result<Vec<u32>, String> {
-        gnomon::score::native_vcf::score_vcf_streaming_with(&vcf, &scores(build), None, NativeOptions::default())
-            .map(|result| result.score_variant_counts)
-            .map_err(|error| error.to_string())
+    let variants = |build| -> Result<Vec<u32>, String> {
+        score_variants(&vcf, &scores(build), &Options::default()).map(|scored| scored.variants)
     };
     use gnomon::adapt_plink2::GenomeBuild::{Grch37, Grch38};
     for (build, why) in [(None, "1:249000000"), (Some(Grch37), "(--build)")] {
@@ -1075,10 +1063,10 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
         assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
     }
     for (build, why) in [(None, "contig lengths"), (Some(Grch37), "(--build)")] {
-        let error = native(build).unwrap_err();
+        let error = variants(build).unwrap_err();
         assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
     }
     // What the user states for the genotypes stands over what they show.
-    assert_eq!((plink(Some(Grch38))?, native(Some(Grch38))?), (vec![1], vec![1]));
+    assert_eq!((plink(Some(Grch38))?, variants(Some(Grch38))?), (vec![1], vec![1]));
     Ok(())
 }

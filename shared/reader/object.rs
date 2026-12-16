@@ -301,16 +301,6 @@ impl RangeReader {
         &self.ranges
     }
 
-    /// The most bytes fetched ahead that are held at once, with the stacks of the threads that
-    /// fetch them.
-    pub(crate) fn held_bytes(&self) -> usize {
-        self.object.first.len()
-            + match &self.source {
-                Source::Ahead(reader) => reader.held_bytes_bound().saturating_add(reader.worker_stack_bytes()),
-                Source::Direct | Source::Stream(_) => 0,
-            }
-    }
-
     /// The bytes left to read, when the object's length is known.
     pub(crate) fn left(&self) -> Option<u64> {
         self.object.len?;

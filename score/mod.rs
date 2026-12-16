@@ -9,7 +9,6 @@ pub mod filesets;
 pub mod genotype_convert;
 mod join;
 mod kernel;
-pub mod native_vcf;
 pub(crate) mod reference;
 pub mod run;
 pub(crate) mod site;

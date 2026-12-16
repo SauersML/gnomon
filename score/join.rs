@@ -8,8 +8,8 @@
 //! at most two copies in all. Anybody else has a missing call in it. A row that holds one allele
 //! alone fills in where no other row of the variant has a call.
 
+use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
-use crate::score::native_vcf::dosage::{Dose, reference_dosage};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{RowMatch, Site, SiteAllele, UNSEEN, names_no_single_other_allele, unseen_alleles};
 use crate::score::unmatched::{EffectOnlyMatches, Rows, Unmatched, UnmatchedRows, alleles_seen};
@@ -91,6 +91,16 @@ impl Found {
         if let (Some(all), Some(unmatched)) = (&mut self.unmatched, found.unmatched) {
             all.merge(unmatched);
         }
+    }
+
+    /// Tells of the `weights` at the `covered` positions, which lie inside a gVCF's blocks without a base
+    /// there, that they do, and how many there are.
+    pub(crate) fn lie_in_blocks(&mut self, weights: &[Weight], covered: &Positions) -> u64 {
+        let lies = |(chromosome, position)| covered.on(&Chrom::Number(chromosome)).binary_search(&position).is_ok();
+        if let Some(unmatched) = &mut self.unmatched {
+            unmatched.lie_in_blocks(lies);
+        }
+        weights.iter().filter(|weight| lies(weight.key())).count() as u64
     }
 }
 
@@ -471,9 +481,8 @@ impl Recipe {
             return (i32::MIN, false);
         }
         if total > i64::from(two) {
-            let written: Vec<Dose> =
-                self.variants.iter().filter_map(|rows| copies(rows).ok()?).map(|digits| written(digits, unit)).collect();
-            if reference_dosage(&written, Dose::copies(2)).is_none() {
+            let written = self.variants.iter().filter_map(|rows| copies(rows).ok()?).map(|digits| written(digits, unit));
+            if beyond_rounding(written, 2) {
                 return (i32::MIN, true);
             }
         }

@@ -123,24 +123,12 @@ pub(crate) fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allel
     Some(unseen).filter(differs)
 }
 
-/// Which side of the variant with `reference` and `alternate` a score row names: `Some(true)` the
-/// REF, `Some(false)` the ALT, and `None` neither. A row naming its other allele names the side of
+/// Which side of the variant with the trimmed `reference` and `alternate` a score row names:
+/// `Some(true)` the REF, `Some(false)` the ALT, and `None` neither. A row naming its other allele names the side of
 /// its effect allele when its trimmed alleles are the variant's; a row naming none, or several
 /// candidates, names the side its effect allele is, beside a listed other allele.
 #[inline]
-pub(crate) fn row_side(
-    effect_allele: &str,
-    other_allele: &str,
-    reference: &str,
-    alternate: &str,
-) -> Option<bool> {
-    let (reference, alternate) = trimmed(reference, alternate);
-    trimmed_side(effect_allele, other_allele, reference, alternate)
-}
-
-/// [`row_side`] for a variant whose alleles are already trimmed.
-#[inline]
-fn trimmed_side(
+fn row_side(
     effect_allele: &str,
     other_allele: &str,
     reference: &str,
@@ -362,7 +350,7 @@ impl<'a> Site<'a> {
         let one_reference = self.reference == SiteReference::Known;
         let mut found: Option<SiteAllele> = None;
         for (index, variant) in self.variants.iter().enumerate() {
-            let allele = match trimmed_side(effect_allele, other_allele, variant.reference, variant.alternate) {
+            let allele = match row_side(effect_allele, other_allele, variant.reference, variant.alternate) {
                 Some(false) => SiteAllele::Alternate(index),
                 Some(true) => SiteAllele::Reference(index),
                 None => continue,

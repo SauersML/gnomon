@@ -2,6 +2,7 @@
 //! added up for each person.
 
 use crate::calls::{CallSource, Chrom};
+use crate::filters::FailedFilters;
 use crate::keep::kept_people;
 use crate::pipeline_error::PipelineError;
 use crate::score::blocks::BlockPartition;
@@ -51,6 +52,8 @@ pub struct Scored {
     pub coverage: Coverage,
     /// The scores that lack their joint rows.
     pub joint_rows: Vec<JointRows>,
+    /// The filters that the records read had failed.
+    pub failed_filters: FailedFilters,
     arithmetic: Columns,
     cells: Vec<i64>,
 }
@@ -106,6 +109,7 @@ pub fn score(
     let places: Option<Vec<u32>> = keep.map(|_| kept.iter().map(|&place| place as u32).collect());
     let mut found = Found::new(scores, columns.len(), unmatched_report.is_some());
     let passed = AtomicU64::new(0);
+    let (mut failed_filters, mut in_blocks) = (FailedFilters::default(), 0);
     let sums = with_progress(&passed, weights.count(), || {
         let mut started: Option<(MemoryBudget, Sums<'_>)> = None;
         for group in &weights.groups {
@@ -122,7 +126,14 @@ pub fn score(
                     weights.builds.check_position((chromosome, *highest))?;
                 }
             }
-            found.merge(join.finish());
+            if let Some(filters) = source.failed_filters() {
+                failed_filters.merge(filters);
+            }
+            let mut here = join.finish();
+            if let Some(covered) = source.in_blocks().filter(|covered| !covered.is_empty()) {
+                in_blocks += here.lie_in_blocks(&held, covered);
+            }
+            found.merge(here);
         }
         Ok::<_, Box<dyn Error + Send + Sync>>(started.expect("the chromosomes are in one group at least").1)
     })?;
@@ -130,6 +141,12 @@ pub fn score(
 
     found.effect_only.report();
     found.conflicts.report();
+    if in_blocks > 0 {
+        eprintln!(
+            "> Warning: {in_blocks} of {} weights are not scored: they lie inside reference blocks of this gVCF, which give the calls there but not the base the reference holds. To score them, give the genome the file was called on: --reference GENOME.fa",
+            weights.count()
+        );
+    }
     if let (Some(path), Some(mut report)) = (unmatched_report, found.unmatched) {
         for (weight, reason) in &weights.left_out {
             let (effect, other) = &weights.pairs()[weight.pair as usize];
@@ -149,6 +166,7 @@ pub fn score(
         coverage: Coverage { all: weights.rows, matched: found.rows },
         scores: weights.names,
         joint_rows: weights.joint_rows,
+        failed_filters,
         arithmetic,
         cells,
     })
@@ -193,6 +211,9 @@ fn why_nothing_matched(source: &mut dyn CallSource, weights: &Weights) -> Result
     };
     Ok(format!("No row of the score files names a variant of the genotypes. {why}"))
 }
+
+#[cfg(test)]
+mod variant_tests;
 
 #[cfg(test)]
 mod tests {

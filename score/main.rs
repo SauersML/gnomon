@@ -14,13 +14,12 @@
 
 use clap::{Args, ValueEnum};
 use gnomon::adapt_plink2::GenomeBuild;
-use gnomon::calls::{BedCalls, CallSource, PgenCalls};
+use gnomon::calls::{BedCalls, CallSource, PgenCalls, VariantCalls};
 use gnomon::pipeline_error::PipelineError;
 use gnomon::score::download;
 use gnomon::score::genotype_convert;
 use gnomon::score::genotype_convert::{EnsurePlinkOptions, InputFormat, detect_input_format};
 use gnomon::files::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
-use gnomon::score::native_vcf::{self, NativeOptions, NativeVcfScoreResult};
 use gnomon::score::blocks::BlockPartition;
 use gnomon::score::filesets::{genotype_table, named_table, strip_fileset_extension};
 use gnomon::score::run::{self, Options, Scored};
@@ -222,142 +221,41 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         )
         .into());
     }
-    let use_native_vcf = variant_file && args.panel.is_none();
     if variant_file && args.panel.is_some() {
         eprintln!(
             "> --panel supplied; using PLINK conversion path so panel harmonization is applied."
         );
     }
 
-    if use_native_vcf {
-        if blocks.is_some() {
-            return Err(format!(
-                "--blocks scores PLINK and PGEN filesets, and VCF/BCF through --panel; convert '{}' to PLINK first (plink2 --vcf ... --make-bed).",
-                args.input_path.display()
-            )
-            .into());
-        }
-        let output_path = match args.out.as_deref() {
-            Some(prefix) => gnomon::output::prefixed_path(prefix, "sscore"),
-            None => score_output_path(&args.input_path, Some(&out_suffix)),
-        };
-        ensure_output_absent(&output_path)?;
-        let (resolved_score_files, score_regions_map) = resolve_score_files(
-            &args.score,
-            &score_arg_str,
-            args.out.as_deref().unwrap_or(&args.input_path),
-        )?;
-
-        if resolved_score_files.is_empty() {
-            return Err("No score files were found or resolved.".into());
-        }
-
-        eprintln!("> Using native noodles streaming scorer for VCF/BCF input.");
-        eprintln!(
-            "> Preparing {} score file(s)...",
-            resolved_score_files.len()
-        );
-        let prep_start = Instant::now();
-        let native_result = native_vcf::score_vcf_streaming_with(
-            &args.input_path,
-            &ScoreFiles {
-                paths: &resolved_score_files,
-                regions: (!score_regions_map.is_empty()).then_some(&score_regions_map),
-                genome_build,
-                leave_out_joint_rows: args.leave_out_joint_rows,
-            },
-            args.keep.as_deref(),
-            NativeOptions {
-                reference: args.reference.as_deref(),
-                unmatched_report: args.unmatched_report.as_deref(),
-                set_failed_calls_missing: args.set_failed_calls_missing,
-            },
-        )?;
-        eprintln!(
-            "> Native VCF scoring complete in {:.2?}. Found {} individuals to score and {} overlapping score variants across {} score(s).",
-            prep_start.elapsed(),
-            native_result.person_iids.len(),
-            native_result.matched_variants,
-            native_result.score_names.len()
-        );
-
-        let score_regions_ref = if score_regions_map.is_empty() {
-            None
-        } else {
-            Some(&score_regions_map)
-        };
-        finalize_and_write_native_output(
-            &output_path,
-            &native_result,
-            score_regions_ref,
-            args.emit_components,
-        )?;
-        let matched_path = output_path.with_extension("matched.tsv");
-        native_result.coverage.report(&matched_path, native_result.score_names.iter())?;
-
-        eprintln!(
-            "\nSuccess! Total execution time: {:.2?}",
-            overall_start_time.elapsed()
-        );
-        return Ok(());
-    }
-
-    // --- Genotype Format Conversion (if needed) ---
-    // PLINK inputs continue directly; DTC inputs, and VCF/BCF inputs with --panel,
-    // use the conversion path.
-    let inferred_sex_override = args.inferred_sex.map(|s| match s {
-        InferredSexArg::Male => genotype_convert::ConvertSex::Male,
-        InferredSexArg::Female => genotype_convert::ConvertSex::Female,
-        InferredSexArg::Unknown => genotype_convert::ConvertSex::Unknown,
-    });
-    // A converted input without --out keeps its conversion and its results in a
-    // cache directory beside the input, so refuse before converting when that
-    // location is not writable.
-    if args.out.is_none()
-        && let Some(naming_prefix) = genotype_convert::default_output_prefix(&args.input_path)
-    {
-        gnomon::output::ensure_output_writable(&fileset_output_path(
-            &naming_prefix,
-            Some(&out_suffix),
-        ))?;
-    }
-    // Under --out the conversion goes under PREFIX's directory, beside downloaded score files, so
-    // nothing is written beside the genotypes.
-    let conversion_dir =
-        args.out.as_deref().map(|prefix| prefix.with_file_name("gnomon_score_cache"));
-    let effective_input_path = genotype_convert::ensure_plink_format_in(
-        &args.input_path,
-        args.reference.as_deref(),
-        args.build.as_deref(),
-        args.panel.as_deref(),
-        EnsurePlinkOptions {
-            skip_sex_inference: false,
-            inferred_sex: inferred_sex_override,
-            set_failed_calls_missing: args.set_failed_calls_missing,
-        },
-        conversion_dir.as_deref(),
-    )?;
-
-    if genotype_convert::default_output_prefix(&args.input_path).is_some() {
-        // The input was converted, to GRCh38 where the user names no build.
-        let source = "the input was converted to it; --build GRCh37 keeps the positions of a GRCh37 input";
-        genome_build = genome_build.or(Some((GenomeBuild::Grch38, source)));
-    }
-
-    let filesets = resolve_filesets(&effective_input_path)?;
-    // Said before a score is downloaded.
-    if genome_build.is_none() && filesets.iter().any(|table| gnomon::files::is_pgen_path(table)) {
-        return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
-    }
-    // A converted input's default results and downloads keep their place in its cache
-    // directory, outside the generation directories that later conversions replace.
-    let naming_prefix = genotype_convert::default_output_prefix(&args.input_path)
-        .unwrap_or_else(|| fileset_prefix(&filesets[0]));
-    let output_path = match args.out.as_deref() {
+    let named = |default: PathBuf| match args.out.as_deref() {
         Some(prefix) => gnomon::output::prefixed_path(prefix, "sscore"),
-        None => fileset_output_path(&naming_prefix, Some(&out_suffix)),
+        None => default,
     };
-    ensure_output_absent(&output_path)?;
+    let (mut source, output_path, naming_prefix) =
+        if variant_file && args.panel.is_none() {
+            let output_path = named(score_output_path(&args.input_path, Some(&out_suffix)));
+            ensure_output_absent(&output_path)?;
+            (open_variants(&args)?, output_path, args.input_path.clone())
+        } else {
+            let converted = genotype_convert::default_output_prefix(&args.input_path).is_some();
+            let filesets = resolve_filesets(&convert_if_needed(&args, &out_suffix)?)?;
+            if converted {
+                // To GRCh38 where the user names no build.
+                let source = "the input was converted to it; --build GRCh37 keeps the positions of a GRCh37 input";
+                genome_build = genome_build.or(Some((GenomeBuild::Grch38, source)));
+            }
+            // Said before a score is downloaded.
+            if genome_build.is_none() && filesets.iter().any(|table| gnomon::files::is_pgen_path(table)) {
+                return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
+            }
+            // A converted input's default results and downloads keep their place in its cache
+            // directory, outside the generation directories that later conversions replace.
+            let naming_prefix = genotype_convert::default_output_prefix(&args.input_path)
+                .unwrap_or_else(|| fileset_prefix(&filesets[0]));
+            let output_path = named(fileset_output_path(&naming_prefix, Some(&out_suffix)));
+            ensure_output_absent(&output_path)?;
+            (open_filesets(&filesets)?, output_path, naming_prefix)
+        };
     let sidecar_path = blocks
         .as_ref()
         .map(|_| blocks_sidecar_path(&output_path));
@@ -381,15 +279,10 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         Some(&score_regions_map)
     };
 
-    eprintln!(
-        "> Scoring {} fileset(s), starting with {}, with {} score file(s)...",
-        filesets.len(),
-        filesets[0].display(),
-        resolved_score_files.len()
-    );
+    eprintln!("> Scoring {} with {} score file(s)...", args.input_path.display(), resolved_score_files.len());
     let started = Instant::now();
     let scored = run::score(
-        &mut *open_filesets(&filesets)?,
+        &mut *source,
         &ScoreFiles {
             paths: &resolved_score_files,
             regions: score_regions_ref,
@@ -405,6 +298,7 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         },
     )?;
     eprintln!("> Scored {} people in {:.2?}.", scored.people.len(), started.elapsed());
+    scored.failed_filters.report("scored", args.set_failed_calls_missing);
     write_scores_to_file(
         &output_path,
         &scored.people,
@@ -428,6 +322,52 @@ pub fn run_gnomon(args: ScoreArgs) -> Result<(), Box<dyn Error + Send + Sync>> {
         overall_start_time.elapsed()
     );
     Ok(())
+}
+
+/// Opens the VCF or BCF, or the directory of them, that `args` name.
+fn open_variants(args: &ScoreArgs) -> Result<Box<dyn CallSource>, PipelineError> {
+    let mut source = VariantCalls::open(&args.input_path)?;
+    if let Some(genome) = args.reference.as_deref() {
+        source = source.with_reference(genome)?;
+    }
+    Ok(Box::new(if args.set_failed_calls_missing { source.failed_calls_missing() } else { source }))
+}
+
+/// The PLINK filesets that `args` name, or those that their DTC file, or their VCF or BCF for
+/// `--panel`, is converted to.
+fn convert_if_needed(args: &ScoreArgs, out_suffix: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let inferred_sex_override = args.inferred_sex.map(|s| match s {
+        InferredSexArg::Male => genotype_convert::ConvertSex::Male,
+        InferredSexArg::Female => genotype_convert::ConvertSex::Female,
+        InferredSexArg::Unknown => genotype_convert::ConvertSex::Unknown,
+    });
+    // A converted input without --out keeps its conversion and its results in a
+    // cache directory beside the input, so refuse before converting when that
+    // location is not writable.
+    if args.out.is_none()
+        && let Some(naming_prefix) = genotype_convert::default_output_prefix(&args.input_path)
+    {
+        gnomon::output::ensure_output_writable(&fileset_output_path(
+            &naming_prefix,
+            Some(out_suffix),
+        ))?;
+    }
+    // Under --out the conversion goes under PREFIX's directory, beside downloaded score files, so
+    // nothing is written beside the genotypes.
+    let conversion_dir =
+        args.out.as_deref().map(|prefix| prefix.with_file_name("gnomon_score_cache"));
+    Ok(genotype_convert::ensure_plink_format_in(
+        &args.input_path,
+        args.reference.as_deref(),
+        args.build.as_deref(),
+        args.panel.as_deref(),
+        EnsurePlinkOptions {
+            skip_sex_inference: false,
+            inferred_sex: inferred_sex_override,
+            set_failed_calls_missing: args.set_failed_calls_missing,
+        },
+        conversion_dir.as_deref(),
+    )?)
 }
 
 /// The `--blocks` sidecar beside an `.sscore`: `<stem>.blocks.tsv`.
@@ -558,35 +498,6 @@ fn open_filesets(tables: &[PathBuf]) -> Result<Box<dyn CallSource>, PipelineErro
     } else {
         Box::new(BedCalls::open(tables)?)
     })
-}
-
-fn finalize_and_write_native_output(
-    out_path: &Path,
-    result: &NativeVcfScoreResult,
-    score_regions: Option<&HashMap<String, GenomicRegion>>,
-    emit_components: bool,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    eprintln!(
-        "> Writing {} scores per person to {}",
-        result.score_names.len(),
-        out_path.display()
-    );
-    let output_start = Instant::now();
-
-    write_scores_to_file(
-        out_path,
-        &result.person_iids,
-        &result.score_names,
-        &result.score_variant_counts,
-        &NativeCells { result },
-        &result.missing_counts,
-        score_regions,
-        &result.joint_rows,
-        emit_components,
-    )?;
-
-    eprintln!("> Final output written in {:.2?}", output_start.elapsed());
-    Ok(())
 }
 
 /// Default `.sscore` path for PLINK filesets: `<prefix>_<suffix>.sscore` beside
@@ -1068,25 +979,6 @@ impl ScoreValues for Scored {
     fn average(&self, cell: usize, _: u32) -> f64 {
         let columns = self.columns.len();
         Scored::average(self, cell / columns, cell % columns)
-    }
-}
-
-/// The native VCF scorer's exact cells, each rounded once.
-struct NativeCells<'a> {
-    result: &'a NativeVcfScoreResult,
-}
-
-impl ScoreValues for NativeCells<'_> {
-    fn cells(&self) -> usize {
-        self.result.missing_counts.len()
-    }
-
-    fn sum(&self, cell: usize) -> f64 {
-        self.result.sum(cell)
-    }
-
-    fn average(&self, cell: usize, variants_used: u32) -> f64 {
-        self.result.average(cell, variants_used)
     }
 }
 

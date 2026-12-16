@@ -7,11 +7,14 @@
 //! at a position come in one batch, so a caller can settle a site from its batch alone.
 
 mod bed;
+pub(crate) mod dosage;
 mod fetched;
 mod open;
 mod pgen;
 mod rows;
 mod variants;
+#[cfg(test)]
+pub(crate) mod written;
 
 pub use bed::BedCalls;
 pub use open::open_hard_calls;

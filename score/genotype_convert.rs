@@ -879,7 +879,7 @@ pub fn ensure_plink_format_in(
             let sample_count = variant_file_sample_count(input_path)?;
             if sample_count > 1 {
                 return Err(format!(
-                    "'{}' has {sample_count} samples, but converting a VCF or BCF writes a single-sample genome and would merge them. Score a multi-sample VCF without --panel to read it natively, or convert a multi-sample BCF to VCF.gz or PLINK first.",
+                    "'{}' has {sample_count} samples, but converting a VCF or BCF writes a single-sample genome and would merge them. Score it without --panel, which reads the file as it is.",
                     input_path.display()
                 )
                 .into());
