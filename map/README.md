@@ -18,7 +18,7 @@ recomputing cohort-specific statistics.
 ## CLI entry points
 | Command | Purpose | Required input | Primary outputs |
 | --- | --- | --- | --- |
-| `gnomon fit --components <N> [--threads N] [--allow-unconverged] [--maf MAF] [--geno RATE] [--mind RATE] [--list PATH] [--keep PATH] [--ld] [--out PREFIX] <GENOTYPE_PATH>` | Train a Hardy–Weinberg PCA model | Genotype source (PLINK trio or VCF/BCF files, local or remote) | `hwe.json`, `samples.tsv`, `hwe_summary.tsv`, `hwe_scores.bin` plus `hwe_scores.metadata.json` |
+| `gnomon fit --components <N> [--threads N] [--allow-unconverged] [--maf MAF] [--geno RATE] [--mind RATE] [--list PATH] [--all-chromosomes] [--keep PATH] [--ld] [--out PREFIX] <GENOTYPE_PATH>` | Train a Hardy–Weinberg PCA model | Genotype source (PLINK trio or VCF/BCF files, local or remote) | `hwe.json`, `samples.tsv`, `hwe_summary.tsv`, `hwe_scores.bin` plus `hwe_scores.metadata.json` |
 | `gnomon project [--model NAME\|PATH] [--absent-is-reference] [--out PREFIX] <GENOTYPE_PATH>` | Place samples on the axes of a fitted model | Genotypes on the model's genome build | `projection_scores.bin` plus `projection_scores.metadata.json`, `projection_scores.quality.tsv` |
 
 Both commands print sample and variant counts, resolved source paths, and
@@ -55,6 +55,15 @@ Optional arguments:
   remote) should contain two whitespace-separated columns—chromosome and
   1-based position—with an optional header. Any variants that cannot be found
   are reported before the command exits.
+* `--all-chromosomes` – Fit on the variants on X, Y, MT and unplaced contigs as
+  well. Without it a fit uses chromosomes 1 to 22 only, also where `--list` names
+  others, and says how many variants it left out. On X and Y people differ by sex,
+  and on MT by maternal line, and those differences would take up components.
+  Projection has no such rule: it uses the variants its model holds. Three of the
+  published models were fitted with variants on X, and a new fit on their sites leaves
+  those out: 22,699 of 583,240 in `hwe_1kg_hgdp_gsa_v2`, 21,522 of 570,709 in
+  `hwe_1kg_hgdp_gsa_v3` and 47,346 of 1,461,734 in `hwe_1kg_hgdp_gda_v1`.
+  `hwe_1kg_hgdp_intersection` has none.
 * `--keep <PATH>` – Restrict fitting to a sample subset. The file holds one
   individual ID (`IID`) per line, the same format `gnomon score --keep` takes;
   blank lines are ignored and an ID that is not in the dataset is an error, not
@@ -129,8 +138,9 @@ sample has a call for and how much noisier that makes it. See
 ## Fitting workflow
 1. `--keep`, `--list` and `--markers` select samples and variants, then `--mind`
    removes samples and `--geno` and `--maf` remove variants. Everything after
-   this step sees the remaining samples and variants only. Variants on X, Y and MT
-   are used like any other; name the autosomal ones in `--list` to leave them out.
+   this step sees the remaining samples and variants only. Variants outside
+   chromosomes 1 to 22 are left out before `--markers`, unless
+   `--all-chromosomes` is given.
 2. Each variant is centered on its mean and divided by √(2p(1−p)). A missing call
    does not count towards the mean and is 0 afterwards.
 3. `--ld` multiplies each variant by its weight, estimated within its window.

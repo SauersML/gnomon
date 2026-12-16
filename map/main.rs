@@ -16,6 +16,7 @@ use super::project_command::{ProjectRequest, run_project};
 use super::store::GenotypeStore;
 use super::variant_filter::{VariantFilter, VariantKey, VariantListError};
 use crate::adapt_plink2::GenomeBuild;
+use crate::calls::Chrom;
 use crate::keep::kept_people;
 use crate::output::prefixed_path;
 use std::fmt;
@@ -31,6 +32,8 @@ pub enum MapCommand {
         /// Optional artifact prefix, independent of the read-only/shared input.
         output_prefix: Option<PathBuf>,
         variant_list: Option<PathBuf>,
+        /// Fit on the variants outside chromosomes 1 to 22 as well.
+        all_chromosomes: bool,
         /// Optional file of individual IDs (one IID per line) restricting the
         /// fit to a sample subset — a within-ancestry PCA, for instance.
         keep: Option<PathBuf>,
@@ -148,6 +151,7 @@ pub fn run(command: MapCommand) -> Result<PathBuf, MapDriverError> {
             genome_build,
             output_prefix,
             variant_list,
+            all_chromosomes,
             keep,
             markers,
             components,
@@ -165,6 +169,7 @@ pub fn run(command: MapCommand) -> Result<PathBuf, MapDriverError> {
                     genome_build,
                     output_prefix: output_prefix.as_deref(),
                     variant_list: variant_list.as_deref(),
+                    all_chromosomes,
                     keep: keep.as_deref(),
                     markers,
                     components,
@@ -206,6 +211,7 @@ struct FitRequest<'a> {
     genome_build: Option<GenomeBuild>,
     output_prefix: Option<&'a Path>,
     variant_list: Option<&'a Path>,
+    all_chromosomes: bool,
     keep: Option<&'a Path>,
     markers: Option<usize>,
     components: usize,
@@ -223,6 +229,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
         genome_build,
         output_prefix,
         variant_list,
+        all_chromosomes,
         keep,
         markers,
         components,
@@ -350,8 +357,12 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
     };
 
     if let Some(list_path) = variant_list {
-        let filter = VariantFilter::from_file(list_path)
+        let mut filter = VariantFilter::from_file(list_path)
             .map_err(|err| map_variant_list_error(list_path, err))?;
+        if !all_chromosomes {
+            report_left_out(filter.chromosomes().map(|chrom| (chrom, 1)))?;
+            filter.retain_autosomes();
+        }
         if indexed {
             let selection = dataset.select_variants(&filter)?;
             if selection.indices.is_empty() {
@@ -373,11 +384,32 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
             );
             selection_plan = SelectionPlan::ByKeys(Arc::new(filter));
         }
+    } else if indexed && !all_chromosomes {
+        let keys = dataset.variant_keys_for_plan(&selection_plan)?;
+        report_left_out(keys.iter().map(|key| (key.chrom(), 1)))?;
+        let autosomal: Vec<usize> = (0..keys.len())
+            .filter(|&at| keys[at].chrom().is_autosome())
+            .collect();
+        if autosomal.len() < keys.len() {
+            variant_keys = Some(pick(&keys, &autosomal));
+            selection_plan = SelectionPlan::ByIndices(autosomal);
+        } else {
+            variant_keys = Some(keys);
+        }
     }
+    // Where a VCF's variants lie is known once it has been read to its end.
+    let mut unreported = !all_chromosomes && variant_list.is_none();
+    let mut report_stream = || match &dataset {
+        GenotypeDataset::Variants(vcf) if std::mem::take(&mut unreported) => {
+            report_left_out(vcf.chromosomes())
+        }
+        _ => Ok(()),
+    };
 
     if let Some(budget) = effective_marker_budget(markers, ld.is_some(), indexed, &selection_plan) {
         let available = match &selection_plan {
             SelectionPlan::Ordered(selection) => selection.indices.len(),
+            SelectionPlan::ByIndices(indices) => indices.len(),
             _ => dataset.n_variants(),
         };
         if let Some(slots) = marker_slots(available, budget, indexed)? {
@@ -388,7 +420,13 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
 
     let progress = fit_progress();
     let open_source = |plan: &SelectionPlan, keep: Option<&[usize]>| {
-        subset_samples(dataset.block_source_with_plan(plan.clone())?, keep)
+        let mut source = dataset.block_source_with_plan(plan.clone())?;
+        if let (false, SelectionPlan::All, DatasetBlockSource::Variants(stream)) =
+            (all_chromosomes, plan, &mut source)
+        {
+            stream.keep_autosomes();
+        }
+        subset_samples(source, keep)
     };
 
     // Match PLINK's operation order: --keep is already resolved, and --mind
@@ -398,7 +436,9 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
         progress.on_stage_start(FitProgressStage::SampleQc, source.n_variants());
         let stage_progress =
             StageProgressHandle::new(Arc::clone(&progress), FitProgressStage::SampleQc);
-        let scan = scan_sample_missing_filter(&mut source, max_missing_rate, &stage_progress)?;
+        let scan = scan_sample_missing_filter(&mut source, max_missing_rate, &stage_progress);
+        report_stream()?;
+        let scan = scan?;
         if scan.retained.is_empty() {
             return Err(MapDriverError::InvalidState(
                 "sample missingness QC removed every retained sample".into(),
@@ -488,24 +528,26 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
     };
 
     let mut source = open_source(&selection_plan, keep_indices.as_deref())?;
-    let (model, outcome) = if indexed {
+    let (fitted, outcome) = if indexed {
         let keys = match variant_keys {
             Some(keys) => keys,
             None => dataset.variant_keys_for_plan(&selection_plan)?,
         };
-        let model = fit_with_keys(&mut source, components, fit_options, keys, &progress)?;
-        (model, None)
+        let fitted = fit_with_keys(&mut source, components, fit_options, keys, &progress);
+        (fitted, None)
     } else if filters_variants {
         // The rows of a VCF cannot be selected beforehand, so it is filtered as
         // it is read.
         let mut source = StreamingVariantFilterSource::new(source, maf, geno)?;
-        let model = fit_vcf_source(&mut source, components, fit_options, &progress)?;
+        let fitted = fit_vcf_source(&mut source, components, fit_options, &progress);
         let outcome = source.inner_mut().inner_mut().take_selection_outcome();
-        (model, outcome)
+        (fitted, outcome)
     } else {
-        let model = fit_vcf_source(&mut source, components, fit_options, &progress)?;
-        (model, source.inner_mut().take_selection_outcome())
+        let fitted = fit_vcf_source(&mut source, components, fit_options, &progress);
+        (fitted, source.inner_mut().take_selection_outcome())
     };
+    report_stream()?;
+    let model = fitted?;
     if let Some(outcome) = outcome {
         report_matches(outcome.matched_keys.len(), outcome.requested_unique);
     }
@@ -567,6 +609,37 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
     eprintln!("  • Score metadata  : {}", scores_metadata_path.display());
 
     Ok(model_path)
+}
+
+/// Says how many variants a fit leaves out because they lie outside chromosomes 1 to 22,
+/// and refuses when those are all. On X and Y people differ by sex and on MT by maternal
+/// line, which would take up components. `variants` counts them by chromosome.
+fn report_left_out(
+    variants: impl IntoIterator<Item = (Chrom, usize)>,
+) -> Result<(), MapDriverError> {
+    let (mut kept, mut left_out, mut example) = (0, 0, None);
+    for (chrom, count) in variants {
+        if chrom.is_autosome() {
+            kept += count;
+        } else {
+            left_out += count;
+            if example.as_ref().is_none_or(|other| chrom < *other) {
+                example = Some(chrom);
+            }
+        }
+    }
+    match example {
+        Some(chrom) if kept == 0 => Err(MapDriverError::InvalidState(format!(
+            "a fit uses chromosomes 1 to 22, and none of the variants lies there: they are on {chrom}, for example. --all-chromosomes keeps them."
+        ))),
+        Some(_) => {
+            eprintln!(
+                "Left out {left_out} variants outside chromosomes 1 to 22; --all-chromosomes keeps them."
+            );
+            Ok(())
+        }
+        None => Ok(()),
+    }
 }
 
 /// The `--markers` budget `--ld` falls back to when none is given. LD weighting
@@ -1007,6 +1080,7 @@ mod tests {
             genome_build: None,
             output_prefix: None,
             variant_list: None,
+            all_chromosomes: false,
             keep: None,
             markers: None,
             components: 4,
@@ -1033,6 +1107,7 @@ mod tests {
             genome_build: None,
             output_prefix: None,
             variant_list: None,
+            all_chromosomes: false,
             keep: None,
             markers: None,
             components: 4,
@@ -1060,6 +1135,7 @@ mod tests {
             genome_build: None,
             output_prefix: None,
             variant_list: None,
+            all_chromosomes: false,
             keep: None,
             markers: None,
             components: 4,
@@ -1205,7 +1281,7 @@ mod tests {
         Ok(())
     }
 
-    fn read_projection_scores_column_major(
+    pub(super) fn read_projection_scores_column_major(
         path: &Path,
         rows: usize,
         cols: usize,
@@ -2084,7 +2160,7 @@ mod ld_marker_budget_tests {
         effective_marker_budget, prefixed_path, run, run_project,
     };
     use crate::adapt_plink2::GenomeBuild;
-    use crate::map::fit::{LdWindow, VariantBlockSource};
+    use crate::map::fit::{HwePcaModel, LdWindow, VariantBlockSource};
     use crate::map::io::{GenotypeDataset, SelectionPlan};
     use crate::map::variant_filter::{VariantFilter, VariantKey};
     use std::fmt::Write as _;
@@ -2125,22 +2201,52 @@ mod ld_marker_budget_tests {
         SPACING_BP * (variant as u64 + 1)
     }
 
-    fn vcf_text() -> String {
-        let mut text = String::from("##fileformat=VCFv4.2\n##contig=<ID=1>\n");
+    /// A variant's chromosome, and everyone's count of its G allele.
+    type Variant = (&'static str, Vec<u8>);
+
+    fn two_populations() -> Vec<Variant> {
+        let counts = |variant: usize| -> Vec<u8> {
+            (0..SAMPLES).map(|sample| dosage(sample, variant)).collect()
+        };
+        (0..VARIANTS)
+            .map(|variant| ("1", counts(variant)))
+            .collect()
+    }
+
+    /// One population, in which every second person is a man. He has one X, so
+    /// half a woman's count there, and as many variants are on X as on chromosome 1.
+    fn men_and_women() -> Vec<Variant> {
+        let counts = |variant: usize, copies_of_men: usize| -> Vec<u8> {
+            (0..SAMPLES)
+                .map(|sample| {
+                    let copies = if sample % 2 == 1 { copies_of_men } else { 2 };
+                    (0..copies)
+                        .filter(|&copy| draw(sample, variant, copy) < 50)
+                        .count() as u8
+                })
+                .collect()
+        };
+        let autosomal = (0..VARIANTS).map(|variant| ("1", counts(variant, 2)));
+        let on_x = (VARIANTS..2 * VARIANTS).map(|variant| ("X", counts(variant, 1)));
+        autosomal.chain(on_x).collect()
+    }
+
+    fn vcf_text(variants: &[Variant]) -> String {
+        let mut text = String::from("##fileformat=VCFv4.2\n##contig=<ID=1>\n##contig=<ID=X>\n");
         text.push_str("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT");
         for sample in 0..SAMPLES {
             write!(text, "\tS{sample}").unwrap();
         }
         text.push('\n');
-        for variant in 0..VARIANTS {
+        for (variant, (chromosome, counts)) in variants.iter().enumerate() {
             write!(
                 text,
-                "1\t{}\trs{variant}\tA\tG\t.\tPASS\t.\tGT",
+                "{chromosome}\t{}\trs{variant}\tA\tG\t.\tPASS\t.\tGT",
                 position(variant)
             )
             .unwrap();
-            for sample in 0..SAMPLES {
-                let genotype = match dosage(sample, variant) {
+            for count in counts {
+                let genotype = match count {
                     0 => "0/0",
                     1 => "0/1",
                     _ => "1/1",
@@ -2163,16 +2269,17 @@ mod ld_marker_budget_tests {
         path
     }
 
-    fn write_plink_fileset(dir: &Path) -> PathBuf {
+    fn write_plink_fileset(dir: &Path, variants: &[Variant]) -> PathBuf {
         let prefix = dir.join("cohort");
         let mut bed = vec![0x6c, 0x1b, 0x01];
         let mut bim = String::new();
-        for variant in 0..VARIANTS {
-            writeln!(bim, "1\trs{variant}\t0\t{}\tG\tA", position(variant)).unwrap();
+        for (variant, (chromosome, counts)) in variants.iter().enumerate() {
+            let position = position(variant);
+            writeln!(bim, "{chromosome}\trs{variant}\t0\t{position}\tG\tA").unwrap();
             let mut packed = vec![0u8; SAMPLES.div_ceil(4)];
-            for sample in 0..SAMPLES {
+            for (sample, count) in counts.iter().enumerate() {
                 // Two-bit codes counting the first allele: 00 two copies, 10 one, 11 none.
-                let code: u8 = match dosage(sample, variant) {
+                let code: u8 = match count {
                     2 => 0b00,
                     1 => 0b10,
                     _ => 0b11,
@@ -2206,6 +2313,7 @@ mod ld_marker_budget_tests {
             genome_build,
             output_prefix: Some(prefix.clone()),
             variant_list,
+            all_chromosomes: false,
             keep: None,
             markers,
             components: 2,
@@ -2320,7 +2428,7 @@ mod ld_marker_budget_tests {
     fn ld_fit_without_markers_succeeds_on_a_streamed_vcf_with_a_variant_list() {
         let dir = tempfile::tempdir().unwrap();
         let vcf = dir.path().join("cohort.vcf");
-        fs::write(&vcf, vcf_text()).unwrap();
+        fs::write(&vcf, vcf_text(&two_populations())).unwrap();
         let list = write_variant_list(dir.path());
         let model = ld_fit(vcf, None, Some(list), None, 50_000, dir.path())
             .expect("a streamed VCF with --list and --ld must fit");
@@ -2330,7 +2438,7 @@ mod ld_marker_budget_tests {
     #[test]
     fn ld_fit_without_markers_succeeds_on_a_remote_vcf_with_a_variant_list() {
         let dir = tempfile::tempdir().unwrap();
-        let url = serve_http_object(vcf_text().into_bytes(), "cohort.vcf");
+        let url = serve_http_object(vcf_text(&two_populations()).into_bytes(), "cohort.vcf");
         let list = write_variant_list(dir.path());
         let model = ld_fit(
             PathBuf::from(url),
@@ -2347,7 +2455,7 @@ mod ld_marker_budget_tests {
     #[test]
     fn ld_fit_without_markers_succeeds_on_a_plink_fileset() {
         let dir = tempfile::tempdir().unwrap();
-        let bed = write_plink_fileset(dir.path());
+        let bed = write_plink_fileset(dir.path(), &two_populations());
         let model = ld_fit(bed, None, None, None, 50_000, dir.path())
             .expect("a PLINK fileset with --ld must fit");
         assert!(model.is_file(), "no model at {}", model.display());
@@ -2427,7 +2535,7 @@ mod ld_marker_budget_tests {
     fn explicit_markers_on_a_streamed_vcf_with_a_variant_list_are_still_refused() {
         let dir = tempfile::tempdir().unwrap();
         let vcf = dir.path().join("cohort.vcf");
-        fs::write(&vcf, vcf_text()).unwrap();
+        fs::write(&vcf, vcf_text(&two_populations())).unwrap();
         let list = write_variant_list(dir.path());
         let error = ld_fit(vcf, None, Some(list), Some(50), 50_000, dir.path())
             .expect_err("an explicit budget cannot apply to a stream");
@@ -2442,11 +2550,22 @@ mod ld_marker_budget_tests {
         genotype_path: PathBuf,
         output_prefix: Option<PathBuf>,
     ) -> Result<PathBuf, MapDriverError> {
+        fit_on(genotype_path, output_prefix, None, false, None)
+    }
+
+    fn fit_on(
+        genotype_path: PathBuf,
+        output_prefix: Option<PathBuf>,
+        variant_list: Option<PathBuf>,
+        all_chromosomes: bool,
+        mind: Option<f64>,
+    ) -> Result<PathBuf, MapDriverError> {
         run(MapCommand::Fit {
             genotype_path,
             genome_build: None,
             output_prefix,
-            variant_list: None,
+            variant_list,
+            all_chromosomes,
             keep: None,
             markers: None,
             components: 2,
@@ -2455,9 +2574,103 @@ mod ld_marker_budget_tests {
             max_passes: None,
             maf: None,
             geno: None,
-            mind: None,
+            mind,
             ld: None,
         })
+    }
+
+    /// The X variants of a cohort without populations give it a component that is
+    /// its members' sex. A fit has them only when it is asked for all chromosomes,
+    /// also where a list names them, and whatever the format.
+    #[test]
+    fn x_makes_a_sex_component_only_with_all_chromosomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let cohort = men_and_women();
+        let bed = write_plink_fileset(dir.path(), &cohort);
+        let vcf = dir.path().join("cohort.vcf");
+        fs::write(&vcf, vcf_text(&cohort)).unwrap();
+        let list_of = |name: &str, first: usize| {
+            let path = dir.path().join(name);
+            let sites: String = (first..cohort.len())
+                .map(|variant| format!("{}\t{}\n", cohort[variant].0, position(variant)))
+                .collect();
+            fs::write(&path, sites).unwrap();
+            path
+        };
+        let everything = list_of("everything.list", 0);
+        let only_x = list_of("only_x.list", VARIANTS);
+
+        for (format, genotypes) in [("bed", bed), ("vcf", vcf)] {
+            for list in [None, Some(everything.clone())] {
+                for (all_chromosomes, variants) in [(false, VARIANTS), (true, 2 * VARIANTS)] {
+                    let case = format!("{format}_{}_{all_chromosomes}", list.is_some());
+                    let prefix = dir.path().join(&case);
+                    let model = fit_on(
+                        genotypes.clone(),
+                        Some(prefix.clone()),
+                        list.clone(),
+                        all_chromosomes,
+                        None,
+                    )
+                    .expect("fit");
+                    let model: HwePcaModel =
+                        serde_json::from_slice(&fs::read(model).unwrap()).unwrap();
+                    let keys = model.variant_keys().expect("variant keys");
+                    let on_x = keys.iter().filter(|key| key.chromosome == "X").count();
+                    assert_eq!(
+                        (keys.len(), on_x),
+                        (variants, variants - VARIANTS),
+                        "{case}"
+                    );
+
+                    let first = super::tests::read_projection_scores_column_major(
+                        &prefixed_path(&prefix, "hwe_scores.bin"),
+                        SAMPLES,
+                        1,
+                    )
+                    .unwrap();
+                    // Scores add up to zero, so this is the correlation with sex.
+                    let between: f64 = first
+                        .iter()
+                        .enumerate()
+                        .map(|(sample, score)| if sample % 2 == 1 { *score } else { -score })
+                        .sum();
+                    let norm = first.iter().map(|score| score * score).sum::<f64>().sqrt();
+                    let correlation = (between / (norm * (SAMPLES as f64).sqrt())).abs();
+                    if all_chromosomes {
+                        assert!(correlation > 0.9, "{case}: {correlation}");
+                    } else {
+                        assert!(correlation < 0.5, "{case}: {correlation}");
+                    }
+                }
+            }
+            let error = fit_on(genotypes, None, Some(only_x.clone()), false, None)
+                .expect_err("a list without autosomal variants")
+                .to_string();
+            assert!(error.contains("on X, for example"), "{error}");
+        }
+    }
+
+    /// A file whose chromosome names are not known is refused by what it calls them,
+    /// whichever pass over it comes first.
+    #[test]
+    fn a_fit_without_autosomes_names_a_chromosome_it_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let named = |(_, counts): Variant| ("NC_000001.11", counts);
+        let cohort: Vec<Variant> = two_populations().into_iter().map(named).collect();
+        let bed = write_plink_fileset(dir.path(), &cohort);
+        let vcf = dir.path().join("cohort.vcf");
+        fs::write(&vcf, vcf_text(&cohort)).unwrap();
+        for genotypes in [bed, vcf] {
+            for mind in [None, Some(0.5)] {
+                let error = fit_on(genotypes.clone(), None, None, false, mind)
+                    .expect_err("no autosomes")
+                    .to_string();
+                assert!(error.contains("on NC_000001.11, for example"), "{error}");
+                assert!(error.contains("--all-chromosomes"), "{error}");
+            }
+            fit_on(genotypes, None, None, true, None).expect("all chromosomes");
+        }
     }
 
     #[cfg(unix)]
@@ -2476,7 +2689,7 @@ mod ld_marker_budget_tests {
         let dir = tempfile::tempdir().unwrap();
         let inputs = dir.path().join("inputs");
         fs::create_dir(&inputs).unwrap();
-        let bed = write_plink_fileset(&inputs);
+        let bed = write_plink_fileset(&inputs, &two_populations());
         // A model beside the inputs, where `gnomon project` looks by default.
         plain_fit(bed.clone(), None).expect("fit into the writable input directory");
 
