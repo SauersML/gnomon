@@ -39,7 +39,8 @@ const NOT_ADDITIVE: [(&str, &str, bool); 5] = [
     ("is_diplotype", "for a diplotype", true),
 ];
 
-/// The share of the available memory the weights may take: the plan made from them comes on top.
+/// The share of the available memory the weights may take: the allele pairs and the plan made from
+/// them come on top.
 const MEMORY_SHARE: u64 = 4;
 
 #[cfg(test)]
@@ -100,6 +101,12 @@ impl Weights {
         files.dedup();
         let tally = Tally::new(most);
         let mut tables = read_tables(&files, score_files, keep_left_out, 0..=u8::MAX, &tally)?;
+        for path in files.iter().filter(|path| !tables.iter().any(|(read, _)| read == path)) {
+            eprintln!(
+                "> Warning: '{}' gives a weight per genotype (dosage_0_weight, dosage_1_weight, dosage_2_weight) and no additive effect_weight, so its score is left out.",
+                path.display()
+            );
+        }
 
         let mut owners: Vec<(&String, &PathBuf)> = tables
             .iter()
@@ -171,7 +178,17 @@ impl Weights {
             return Ok(Cow::Borrowed(held));
         }
         let tables = read_tables(&self.files, score_files, false, group.clone(), &Tally::new(u64::MAX))?;
-        self.placed(tables).map(Cow::Owned)
+        let weights = self.placed(tables)?;
+        let counted: u64 = self.by_chromosome[usize::from(*group.start())..=usize::from(*group.end())].iter().sum();
+        if weights.len() as u64 != counted {
+            return Err(format!(
+                "The score files changed while they were read: chromosomes {} to {} had {counted} weights and now have {}.",
+                group.start(),
+                group.end(),
+                weights.len()
+            ));
+        }
+        Ok(Cow::Owned(weights))
     }
 
     /// The weights of `tables` in the order of [`Weights::group`].
@@ -462,7 +479,7 @@ fn read_tables<'a>(
     Ok(tables)
 }
 
-/// Reads one file, or returns `None`, with a warning, when its only weights are per genotype.
+/// Reads one file, or returns `None` when its only weights are per genotype.
 fn read_table(
     file: usize,
     path: &Path,
@@ -507,10 +524,6 @@ fn read_table(
         }
         _ => {
             if find("effect_weight").is_none() && find("dosage_1_weight").is_some() {
-                eprintln!(
-                    "> Warning: '{}' gives a weight per genotype (dosage_0_weight, dosage_1_weight, dosage_2_weight) and no additive effect_weight, so its score is left out.",
-                    path.display()
-                );
                 return Ok(None);
             }
             let required = |name: &str| {
@@ -977,6 +990,13 @@ mod tests {
             assert_eq!((again, &some.groups, some.held.is_some()), (rows.clone(), &groups, false), "{most}");
             assert_eq!((&some.totals, some.chromosomes().collect::<Vec<_>>()), (&all.totals, vec![1, 2, 3, 23]));
         }
+
+        // A row added between the readings, with a known score and alleles.
+        let (_, some) = read(0);
+        let more = std::fs::read_to_string(&paths[1]).expect("read") + "3:2\tA\tG\t9\n";
+        std::fs::write(&paths[1], more).expect("write");
+        assert!(some.group(&files, &(0..=1)).is_ok());
+        assert!(some.group(&files, &(3..=22)).unwrap_err().contains("had 1 weights and now have 2"));
     }
 
     #[test]
