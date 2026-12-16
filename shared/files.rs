@@ -11,8 +11,6 @@ use google_cloud_storage::model_ext::ReadRange;
 use log::{debug, warn};
 use memmap2::Mmap;
 use natord::compare;
-use noodles_bgzf::io::Reader as BgzfReader;
-use noodles_vcf::io::Reader as VcfReader;
 use reqwest::StatusCode;
 use reqwest::Url;
 use reqwest::blocking::Client;
@@ -21,9 +19,8 @@ use rustls::crypto::ring;
 use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fs::{self, File};
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
@@ -74,49 +71,6 @@ fn requester_pays_media_url(
         .append_pair("alt", "media")
         .append_pair("userProject", billing_project);
     Ok(url)
-}
-
-const UNKNOWN_TOTAL_BYTES: u64 = u64::MAX;
-
-#[derive(Debug)]
-pub struct ReadMetrics {
-    bytes_read: AtomicU64,
-    total_bytes: AtomicU64,
-}
-
-impl ReadMetrics {
-    pub fn new(total_bytes: Option<u64>) -> Self {
-        Self {
-            bytes_read: AtomicU64::new(0),
-            total_bytes: AtomicU64::new(total_bytes.unwrap_or(UNKNOWN_TOTAL_BYTES)),
-        }
-    }
-
-    pub fn record(&self, bytes: usize) {
-        if bytes > 0 {
-            self.bytes_read.fetch_add(bytes as u64, Ordering::Relaxed);
-        }
-    }
-
-    pub fn snapshot(&self) -> (u64, Option<u64>) {
-        let read = self.bytes_read.load(Ordering::Relaxed);
-        let total = self.total_bytes.load(Ordering::Relaxed);
-        let total_opt = if total == UNKNOWN_TOTAL_BYTES {
-            None
-        } else {
-            Some(total)
-        };
-        (read, total_opt)
-    }
-
-    pub fn set_total(&self, total: Option<u64>) {
-        let value = total.unwrap_or(UNKNOWN_TOTAL_BYTES);
-        self.total_bytes.store(value, Ordering::Relaxed);
-    }
-
-    pub fn reset(&self) {
-        self.bytes_read.store(0, Ordering::Relaxed);
-    }
 }
 
 static RUNTIME_MANAGER: OnceLock<Arc<Runtime>> = OnceLock::new();
@@ -827,278 +781,6 @@ pub fn validate_plink_bed_header(header: &[u8], path: &Path) -> Result<(), Strin
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VariantCompression {
-    Plain,
-    Bgzf,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum VariantFormat {
-    Bcf,
-    Vcf,
-}
-
-struct PreparedVariantReader {
-    reader: Box<dyn Read + Send>,
-    len: u64,
-    skip_header: bool,
-    compression: VariantCompression,
-    format: VariantFormat,
-}
-
-/// Provides sequential access to one or more variant streams. The data is
-/// transparently decompressed when the underlying files are BGZF-compressed.
-pub struct VariantSource {
-    readers: VecDeque<PreparedVariantReader>,
-    current: Option<Box<dyn Read + Send>>,
-    total_len: Option<u64>,
-    compression: VariantCompression,
-    format: VariantFormat,
-    metrics: Arc<ReadMetrics>,
-}
-
-impl VariantSource {
-    fn from_readers(mut readers: Vec<PreparedVariantReader>) -> Result<Self, PipelineError> {
-        if readers.is_empty() {
-            return Err(PipelineError::Io(
-                "No variant files were discovered for the requested input".to_string(),
-            ));
-        }
-
-        let compression = readers
-            .first()
-            .map(|reader| reader.compression)
-            .ok_or_else(|| PipelineError::Io("Missing variant reader compression".to_string()))?;
-
-        let format = readers
-            .first()
-            .map(|reader| reader.format)
-            .ok_or_else(|| PipelineError::Io("Missing variant format".to_string()))?;
-
-        if readers
-            .iter()
-            .any(|reader| reader.compression != compression || reader.format != format)
-        {
-            return Err(PipelineError::Io(
-                "Mixed variant compression modes detected; expected all BGZF or all plain"
-                    .to_string(),
-            ));
-        }
-
-        let total_len = readers.iter().try_fold(0u64, |acc, r| {
-            acc.checked_add(r.len).ok_or_else(|| {
-                PipelineError::Io("Combined variant length exceeds u64::MAX".to_string())
-            })
-        })?;
-
-        let metrics = Arc::new(ReadMetrics::new(Some(total_len)));
-
-        let mut queue = VecDeque::with_capacity(readers.len());
-        for (idx, mut reader) in readers.drain(..).enumerate() {
-            reader.skip_header = idx > 0;
-            queue.push_back(reader);
-        }
-
-        Ok(Self {
-            readers: queue,
-            current: None,
-            total_len: Some(total_len),
-            compression,
-            format,
-            metrics,
-        })
-    }
-
-    fn read_internal(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-
-        loop {
-            if !self.ensure_current_reader()? {
-                return Ok(0);
-            }
-
-            if let Some(reader) = self.current.as_mut() {
-                match reader.read(buf) {
-                    Ok(0) => {
-                        self.current = None;
-                        continue;
-                    }
-                    Ok(bytes) => {
-                        self.metrics.record(bytes);
-                        return Ok(bytes);
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-        }
-    }
-
-    fn ensure_current_reader(&mut self) -> io::Result<bool> {
-        while self.current.is_none() {
-            let prepared = match self.readers.pop_front() {
-                Some(reader) => reader,
-                None => return Ok(false),
-            };
-
-            let mut reader = prepared.reader;
-            if prepared.skip_header {
-                skip_variant_header(reader.as_mut(), prepared.compression, prepared.format)?;
-                self.total_len = None;
-                self.metrics.set_total(None);
-            }
-
-            self.current = Some(reader);
-        }
-
-        Ok(true)
-    }
-
-    /// Returns the combined compressed length of the underlying variant objects
-    /// when known.
-    pub fn len(&self) -> Option<u64> {
-        self.total_len
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.total_len.is_none_or(|l| l == 0)
-    }
-
-    pub fn metrics(&self) -> Arc<ReadMetrics> {
-        Arc::clone(&self.metrics)
-    }
-
-    pub fn compression(&self) -> VariantCompression {
-        self.compression
-    }
-
-    pub fn format(&self) -> VariantFormat {
-        self.format
-    }
-}
-
-impl Read for VariantSource {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.read_internal(buf)
-    }
-}
-
-fn skip_variant_header(
-    reader: &mut dyn Read,
-    compression: VariantCompression,
-    format: VariantFormat,
-) -> io::Result<u64> {
-    match format {
-        VariantFormat::Bcf => skip_bcf_header(reader, compression),
-        VariantFormat::Vcf => skip_vcf_header(reader, compression),
-    }
-}
-
-fn skip_bcf_header(reader: &mut dyn Read, compression: VariantCompression) -> io::Result<u64> {
-    use noodles_bcf::io::Reader as BcfReader;
-    use noodles_bgzf::io::Reader as BgzfReader;
-
-    struct CountingReader<'a> {
-        inner: &'a mut dyn Read,
-        count: u64,
-    }
-
-    impl<'a> CountingReader<'a> {
-        fn new(inner: &'a mut dyn Read) -> Self {
-            Self { inner, count: 0 }
-        }
-
-        fn into_inner(self) -> (&'a mut dyn Read, u64) {
-            (self.inner, self.count)
-        }
-    }
-
-    impl Read for CountingReader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            self.count += n as u64;
-            Ok(n)
-        }
-    }
-
-    let counting_reader = CountingReader::new(reader);
-
-    let consumed = match compression {
-        VariantCompression::Plain => {
-            let mut bcf_reader = BcfReader::from(counting_reader);
-            bcf_reader.read_header()?;
-            let counting_reader = bcf_reader.into_inner();
-            let (_, consumed) = counting_reader.into_inner();
-            consumed
-        }
-        VariantCompression::Bgzf => {
-            let bgzf_reader = BgzfReader::new(counting_reader);
-            let mut bcf_reader = BcfReader::from(bgzf_reader);
-            bcf_reader.read_header()?;
-            let bgzf_reader = bcf_reader.into_inner();
-            let counting_reader = bgzf_reader.into_inner();
-            let (_, consumed) = counting_reader.into_inner();
-            consumed
-        }
-    };
-
-    Ok(consumed)
-}
-
-fn skip_vcf_header(reader: &mut dyn Read, compression: VariantCompression) -> io::Result<u64> {
-    struct CountingReader<'a> {
-        inner: &'a mut dyn Read,
-        count: u64,
-    }
-
-    impl<'a> CountingReader<'a> {
-        fn new(inner: &'a mut dyn Read) -> Self {
-            Self { inner, count: 0 }
-        }
-
-        fn into_inner(self) -> (&'a mut dyn Read, u64) {
-            (self.inner, self.count)
-        }
-    }
-
-    impl Read for CountingReader<'_> {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            self.count += n as u64;
-            Ok(n)
-        }
-    }
-
-    let counting_reader = CountingReader::new(reader);
-
-    let consumed = match compression {
-        VariantCompression::Plain => {
-            let buf_reader = BufReader::new(counting_reader);
-            let mut vcf_reader = VcfReader::new(buf_reader);
-            vcf_reader.read_header()?;
-            let buf_reader = vcf_reader.into_inner();
-            let counting_reader = buf_reader.into_inner();
-            let (_, consumed) = counting_reader.into_inner();
-            consumed
-        }
-        VariantCompression::Bgzf => {
-            let buf_reader = BufReader::new(counting_reader);
-            let bgzf_reader = BgzfReader::new(buf_reader);
-            let mut vcf_reader = VcfReader::new(bgzf_reader);
-            vcf_reader.read_header()?;
-            let bgzf_reader = vcf_reader.into_inner();
-            let buf_reader = bgzf_reader.into_inner();
-            let counting_reader = buf_reader.into_inner();
-            let (_, consumed) = counting_reader.into_inner();
-            consumed
-        }
-    };
-
-    Ok(consumed)
-}
-
 pub fn open_text_source(path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
     if is_gcs_path(path) {
         let uri = path
@@ -1268,23 +950,6 @@ pub fn list_variant_paths(path: &Path) -> Result<Vec<PathBuf>, PipelineError> {
     }
 }
 
-pub fn open_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
-    if is_gcs_path(path) {
-        return open_remote_variant_source(path);
-    }
-
-    if is_http_path(path) {
-        return open_http_variant_source(path);
-    }
-
-    let entries = list_variant_paths(path)?;
-    let readers = entries
-        .into_iter()
-        .map(|p| open_local_variant_reader(&p))
-        .collect::<Result<Vec<_>, _>>()?;
-    VariantSource::from_readers(readers)
-}
-
 pub(crate) fn is_gcs_path(path: &Path) -> bool {
     path.to_str()
         .map(|s| s.starts_with("gs://"))
@@ -1303,15 +968,6 @@ pub(crate) fn has_variant_extension(path: &Path) -> bool {
         || lower.ends_with(".vcf")
         || lower.ends_with(".vcf.gz")
         || lower.ends_with(".vcf.bgz")
-}
-
-fn infer_variant_format_from_path(path: &str) -> VariantFormat {
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".bcf") {
-        VariantFormat::Bcf
-    } else {
-        VariantFormat::Vcf
-    }
 }
 
 fn compare_paths(a: &Path, b: &Path) -> std::cmp::Ordering {
@@ -1406,44 +1062,6 @@ fn gather_local_variant_files(dir: &Path) -> Result<Vec<PathBuf>, PipelineError>
     }
 
     Ok(files)
-}
-
-fn open_local_variant_reader(path: &Path) -> Result<PreparedVariantReader, PipelineError> {
-    let mut file = File::open(path)
-        .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| PipelineError::Io(format!("Metadata for {}: {e}", path.display())))?;
-    let len = metadata.len();
-
-    let mut magic = [0u8; 2];
-    let bytes_read = file
-        .read(&mut magic)
-        .map_err(|e| PipelineError::Io(format!("Reading {}: {e}", path.display())))?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|e| PipelineError::Io(format!("Seeking {}: {e}", path.display())))?;
-
-    let compression = if bytes_read == 2 && is_gzip_magic(&magic) {
-        VariantCompression::Bgzf
-    } else {
-        VariantCompression::Plain
-    };
-
-    let reader: Box<dyn Read + Send> = Box::new(BufReader::new(file));
-
-    let format = infer_variant_format_from_path(&path.to_string_lossy());
-
-    Ok(PreparedVariantReader {
-        reader,
-        len,
-        skip_header: false,
-        compression,
-        format,
-    })
-}
-
-fn is_gzip_magic(magic: &[u8; 2]) -> bool {
-    magic[0] == 0x1F && magic[1] == 0x8B
 }
 
 fn parse_gcs_uri(uri: &str) -> Result<(String, String), PipelineError> {
@@ -1677,137 +1295,6 @@ fn no_remote_variant_objects_error(bucket: &str, prefix: &str) -> PipelineError 
         format!("gs://{bucket}/{prefix}")
     };
     PipelineError::Io(format!("No variant objects found under {location}"))
-}
-
-fn open_remote_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
-    let (bucket, objects) = resolve_remote_variant_objects(path)?;
-    let mut readers = Vec::with_capacity(objects.len());
-    for object in objects {
-        let path_display = format!("gs://{bucket}/{object}");
-        let (runtime, storage, len, user_project) =
-            create_remote_streaming_context(&bucket, &object)?;
-        let reader = GcsStreamingReader::new(
-            Arc::clone(&runtime),
-            storage,
-            format!("projects/_/buckets/{bucket}"),
-            object.clone(),
-            user_project,
-        );
-        readers.push(prepare_sequential_variant_reader(
-            path_display,
-            Box::new(reader),
-            len,
-        )?);
-    }
-    VariantSource::from_readers(readers)
-}
-
-fn open_http_variant_source(path: &Path) -> Result<VariantSource, PipelineError> {
-    ensure_rustls_provider();
-    let url = path
-        .to_str()
-        .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
-    let client = Client::builder()
-        .user_agent(HTTP_USER_AGENT)
-        .build()
-        .map_err(|e| PipelineError::Io(format!("Failed to build HTTP client: {e}")))?;
-    let len = fetch_http_length(&client, url)?;
-    let reader = HttpStreamingReader::new(client, url.to_string());
-    let reader = prepare_sequential_variant_reader(url.to_string(), Box::new(reader), len)?;
-    VariantSource::from_readers(vec![reader])
-}
-
-fn create_remote_streaming_context(
-    bucket: &str,
-    object: &str,
-) -> Result<(Arc<Runtime>, Storage, u64, Option<String>), PipelineError> {
-    let runtime = get_shared_runtime()?;
-    let anonymous = default_gcs_credentials_unusable();
-    let (mut storage, control, _) = shared_gcs_clients(&runtime, anonymous)?;
-    let bucket_path = format!("projects/_/buckets/{bucket}");
-    let user_project = gcs_billing_project_from_env();
-    let metadata = match RemoteByteRangeSource::fetch_object_metadata(
-        &runtime,
-        &control,
-        &bucket_path,
-        object,
-    ) {
-        Ok(metadata) => metadata,
-        Err(err) if !anonymous && RemoteByteRangeSource::is_authentication_error(&err) => {
-            let err_msg = err.to_string();
-            debug!(
-                "Retrying metadata fetch for gs://{bucket}/{object} with anonymous credentials after authentication failure: {err_msg}"
-            );
-            note_default_gcs_credentials_unusable();
-            let (fallback_storage, fallback_control, _) = shared_gcs_clients(&runtime, true)
-            .map_err(|client_err| {
-                PipelineError::Io(format!(
-                    "Failed to initialize Cloud Storage clients with anonymous credentials after authentication failure: {client_err} (initial error: {err_msg})"
-                ))
-            })?;
-            storage = fallback_storage;
-            RemoteByteRangeSource::fetch_object_metadata(
-                &runtime,
-                &fallback_control,
-                &bucket_path,
-                object,
-            )
-            .map_err(|retry_err| {
-                PipelineError::Io(format!(
-                    "Failed to fetch metadata for gs://{bucket}/{object} with anonymous credentials: {retry_err} (initial error: {err_msg})"
-                ))
-            })?
-        }
-        Err(err) => {
-            return Err(PipelineError::Io(format!(
-                "Failed to fetch metadata for gs://{bucket}/{object}: {err}"
-            )));
-        }
-    };
-    if metadata.size < 0 {
-        return Err(PipelineError::Io(format!(
-            "Remote object gs://{bucket}/{object} reported negative size"
-        )));
-    }
-    Ok((runtime, storage, metadata.size as u64, user_project))
-}
-
-fn fetch_http_length(client: &Client, url: &str) -> Result<u64, PipelineError> {
-    match client.head(url).send() {
-        Ok(response) if response.status().is_success() => {
-            if let Some(len) =
-                HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH))
-            {
-                return Ok(len);
-            }
-        }
-        Ok(_) | Err(_) => {}
-    }
-
-    let response = client
-        .get(url)
-        .header(RANGE, "bytes=0-0")
-        .send()
-        .map_err(|e| PipelineError::Io(format!("Failed to request HTTP range for {url}: {e:?}")))?;
-
-    if response.status() == StatusCode::PARTIAL_CONTENT
-        && let Some(total) =
-            HttpByteRangeSource::parse_content_range(response.headers().get(CONTENT_RANGE))
-    {
-        return Ok(total);
-    }
-
-    if response.status() == StatusCode::OK
-        && let Some(len) =
-            HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH))
-    {
-        return Ok(len);
-    }
-
-    let status = response.status();
-    Err(PipelineError::Io(format!(
-        "Failed to determine content length for {url}: HTTP {status}"
-    )))
 }
 
 struct MmapByteRangeSource {
@@ -2085,137 +1572,6 @@ impl TextSource for StreamingTextSource {
                 self.cursor = self.valid;
             }
         }
-    }
-}
-
-struct GcsStreamingReader {
-    runtime: Arc<Runtime>,
-    storage: Storage,
-    bucket_path: String,
-    object: String,
-    user_project: Option<String>,
-    response: Option<google_cloud_storage::read_object::ReadObjectResponse>,
-    buffer: Vec<u8>,
-    cursor: usize,
-    done: bool,
-}
-
-impl GcsStreamingReader {
-    fn new(
-        runtime: Arc<Runtime>,
-        storage: Storage,
-        bucket_path: String,
-        object: String,
-        user_project: Option<String>,
-    ) -> Self {
-        Self {
-            runtime,
-            storage,
-            bucket_path,
-            object,
-            user_project,
-            response: None,
-            buffer: Vec::new(),
-            cursor: 0,
-            done: false,
-        }
-    }
-
-    fn start_response(&mut self) -> io::Result<()> {
-        if self.response.is_some() {
-            return Ok(());
-        }
-        let bucket_path = self.bucket_path.clone();
-        let object = self.object.clone();
-        let storage = self.storage.clone();
-        let user_project = self.user_project.clone();
-        let response = self.runtime.block_on(async move {
-            storage
-                .read_object(bucket_path.clone(), object.clone())
-                .send()
-                .await
-                .map_err(|e| {
-                    let msg = e.to_string();
-                    if user_project.is_none() && msg.to_lowercase().contains("requester pays") {
-                        io::Error::new(
-                            io::ErrorKind::Other,
-                            format!(
-                                "Requester Pays bucket requires a billing project. Set GOOGLE_PROJECT (or run `gcloud config set project ...`) and re-run. Original error: {msg}"
-                            ),
-                        )
-                    } else {
-                        io::Error::new(
-                            io::ErrorKind::Other,
-                            format!(
-                                "Failed to start read for gs://{}/{}: {msg}",
-                                bucket_path, object
-                            ),
-                        )
-                    }
-                })
-        })?;
-        self.response = Some(response);
-        Ok(())
-    }
-
-    fn fill_buffer(&mut self) -> io::Result<bool> {
-        if self.done {
-            return Ok(false);
-        }
-        self.start_response()?;
-        let response = self.response.as_mut().unwrap();
-        loop {
-            let chunk = self
-                .runtime
-                .block_on(async { response.next().await })
-                .transpose()
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::Other,
-                        format!(
-                            "Error streaming data from gs://{}/{}: {e}",
-                            self.bucket_path, self.object
-                        ),
-                    )
-                })?;
-            match chunk {
-                Some(bytes) => {
-                    if bytes.is_empty() {
-                        continue;
-                    }
-                    self.buffer = bytes.to_vec();
-                    self.cursor = 0;
-                    return Ok(true);
-                }
-                None => {
-                    self.done = true;
-                    return Ok(false);
-                }
-            }
-        }
-    }
-}
-
-impl Read for GcsStreamingReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        let mut total = 0usize;
-        while total < buf.len() {
-            if self.cursor >= self.buffer.len() {
-                if !self.fill_buffer()? {
-                    break;
-                }
-            }
-            let available = self.buffer.len() - self.cursor;
-            let to_copy = available.min(buf.len() - total);
-            buf[total..total + to_copy]
-                .copy_from_slice(&self.buffer[self.cursor..self.cursor + to_copy]);
-            self.cursor += to_copy;
-            total += to_copy;
-        }
-        Ok(total)
     }
 }
 
@@ -2669,66 +2025,6 @@ struct HttpByteRangeSource {
     block_size: usize,
 }
 
-struct HttpStreamingReader {
-    client: Client,
-    url: String,
-    response: Option<reqwest::blocking::Response>,
-    done: bool,
-}
-
-impl HttpStreamingReader {
-    fn new(client: Client, url: String) -> Self {
-        Self {
-            client,
-            url,
-            response: None,
-            done: false,
-        }
-    }
-
-    fn start_response(&mut self) -> io::Result<()> {
-        if self.response.is_some() {
-            return Ok(());
-        }
-        let response = self.client.get(&self.url).send().map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("Failed to start HTTP read for {}: {e}", self.url),
-            )
-        })?;
-        if !response.status().is_success() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!(
-                    "HTTP read for {} returned unexpected status {}",
-                    self.url,
-                    response.status()
-                ),
-            ));
-        }
-        self.response = Some(response);
-        Ok(())
-    }
-}
-
-impl Read for HttpStreamingReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.done {
-            return Ok(0);
-        }
-        self.start_response()?;
-        let response = self.response.as_mut().unwrap();
-        let read = response.read(buf)?;
-        if read == 0 {
-            self.done = true;
-        }
-        Ok(read)
-    }
-}
-
 impl HttpByteRangeSource {
     fn new(url: &str) -> Result<Self, PipelineError> {
         Self::with_block_size(url, REMOTE_BLOCK_SIZE)
@@ -2754,10 +2050,6 @@ impl HttpByteRangeSource {
         header
             .and_then(|value| value.to_str().ok())
             .and_then(|text| text.parse::<u64>().ok())
-    }
-
-    fn parse_content_range(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
-        Self::parse_byte_content_range(header).map(|(_, _, total)| total)
     }
 
     fn parse_byte_content_range(
@@ -2953,79 +2245,6 @@ impl ByteRangeSource for HttpByteRangeSource {
     }
 }
 
-struct PrefixReader<R: Read + Send> {
-    prefix: Vec<u8>,
-    offset: usize,
-    inner: R,
-}
-
-impl<R: Read + Send> PrefixReader<R> {
-    fn new(prefix: Vec<u8>, inner: R) -> Self {
-        Self {
-            prefix,
-            offset: 0,
-            inner,
-        }
-    }
-}
-
-impl<R: Read + Send> Read for PrefixReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if self.offset < self.prefix.len() {
-            let available = self.prefix.len() - self.offset;
-            let to_copy = available.min(buf.len());
-            buf[..to_copy].copy_from_slice(&self.prefix[self.offset..self.offset + to_copy]);
-            self.offset += to_copy;
-            return Ok(to_copy);
-        }
-        self.inner.read(buf)
-    }
-}
-
-fn prepare_sequential_variant_reader(
-    path_display: String,
-    reader: Box<dyn Read + Send>,
-    len: u64,
-) -> Result<PreparedVariantReader, PipelineError> {
-    let (reader, compression) = detect_compression_from_prefix(reader)
-        .map_err(|e| PipelineError::Io(format!("Error reading {path_display}: {e}")))?;
-    let format = infer_variant_format_from_path(&path_display);
-    Ok(PreparedVariantReader {
-        reader,
-        len,
-        skip_header: false,
-        compression,
-        format,
-    })
-}
-
-fn detect_compression_from_prefix(
-    mut reader: Box<dyn Read + Send>,
-) -> io::Result<(Box<dyn Read + Send>, VariantCompression)> {
-    let mut prefix = [0u8; 2];
-    let mut read = 0usize;
-    while read < 2 {
-        let n = reader.read(&mut prefix[read..])?;
-        if n == 0 {
-            break;
-        }
-        read += n;
-    }
-    let is_gzip = read == 2 && prefix[0] == 0x1F && prefix[1] == 0x8B;
-    let mut stored = Vec::with_capacity(read);
-    stored.extend_from_slice(&prefix[..read]);
-    let wrapped: Box<dyn Read + Send> = Box::new(PrefixReader::new(stored, reader));
-    let compression = if is_gzip {
-        VariantCompression::Bgzf
-    } else {
-        VariantCompression::Plain
-    };
-    Ok((wrapped, compression))
-}
-
 /// One block of a remote object, filled by the first reader that misses it. A reader
 /// that misses it while that fetch is on its way waits for it and takes its result, so
 /// readers of one block at the same time issue one request between them.
@@ -3207,7 +2426,7 @@ mod tests {
     }
 
     use super::*;
-    use std::io::{BufRead, Write};
+    use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
     use std::sync::mpsc;
     use std::thread;
@@ -3513,7 +2732,7 @@ mod tests {
     /// A failed fetch is every waiting reader's error, and the next read fetches afresh.
     #[test]
     fn readers_missing_one_block_at_once_share_one_fetch() {
-        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         const READERS: usize = 8;
         let cache = Mutex::new(RemoteCache::new(4));
         let fetches = AtomicUsize::new(0);

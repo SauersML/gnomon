@@ -1659,26 +1659,12 @@ mod tests {
     };
     use crate::map::project_command::ProjectRequest;
     use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
-    use crate::shared::files::{
-        VariantCompression, VariantFormat, ensure_rustls_provider, open_variant_source,
-    };
-    use noodles_bcf::io::Reader as BcfReader;
-    use noodles_bgzf::io::Reader as BgzfReader;
-    use noodles_vcf::variant::RecordBuf;
-    use noodles_vcf::variant::record::AlternateBases as _;
-    use noodles_vcf::variant::record::samples::keys::key;
-    use noodles_vcf::variant::record_buf::samples::sample::Value;
-    use noodles_vcf::variant::record_buf::samples::sample::value::Array;
-    use noodles_vcf::variant::record_buf::samples::sample::value::genotype::{
-        Allele as SampleAllele, Genotype as SampleGenotype,
-    };
+    use crate::shared::files::ensure_rustls_provider;
     use std::error::Error;
-    use std::fmt::Write as _;
     use std::fs::{self, File};
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::str::FromStr;
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -1940,9 +1926,8 @@ mod tests {
     fn should_skip_remote_variant_test() -> bool {
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let path = PathBuf::from(HGDP_CHR20_BCF);
-            let result = open_variant_source(&path).map(|_| ());
-            let _ = tx.send(result);
+            let opened = GenotypeDataset::open(Path::new(HGDP_CHR20_BCF), None);
+            let _ = tx.send(opened.map(|_| ()).map_err(|err| err.to_string()));
         });
         match rx.recv_timeout(Duration::from_secs(20)) {
             Ok(Ok(())) => false,
@@ -1955,51 +1940,6 @@ mod tests {
                 true
             }
         }
-    }
-
-    fn first_variant_keys(path: &Path, limit: usize) -> Result<Vec<VariantKey>, Box<dyn Error>> {
-        let source =
-            open_variant_source(path).map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
-        match (source.format(), source.compression()) {
-            (VariantFormat::Bcf, VariantCompression::Plain) => {
-                collect_bcf_variant_keys(BcfReader::from(source), limit)
-            }
-            (VariantFormat::Bcf, VariantCompression::Bgzf) => {
-                collect_bcf_variant_keys(BcfReader::from(BgzfReader::new(source)), limit)
-            }
-            (other_format, other_compression) => Err(format!(
-                "unsupported variant source combination: format={other_format:?} compression={other_compression:?}"
-            )
-            .into()),
-        }
-    }
-
-    fn collect_bcf_variant_keys<R: Read>(
-        mut reader: BcfReader<R>,
-        limit: usize,
-    ) -> Result<Vec<VariantKey>, Box<dyn Error>> {
-        let header = reader
-            .read_header()
-            .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
-        let mut record = RecordBuf::default();
-        let mut keys = Vec::new();
-
-        while keys.len() < limit {
-            let bytes = reader
-                .read_record_buf(&header, &mut record)
-                .map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
-            if bytes == 0 {
-                break;
-            }
-
-            if let Some(position) = record.variant_start() {
-                let chrom = record.reference_sequence_name().to_string();
-                let key = VariantKey::new(&chrom, position.get() as u64);
-                keys.push(key);
-            }
-        }
-
-        Ok(keys)
     }
 
     fn download_and_extract(
@@ -2607,318 +2547,39 @@ mod tests {
         }
     }
 
-    struct LimitedReader<R> {
-        inner: R,
-        consumed: u64,
-        limit: u64,
-    }
-
-    impl<R> LimitedReader<R> {
-        fn new(inner: R, limit: u64) -> Self {
-            Self {
-                inner,
-                consumed: 0,
-                limit,
-            }
-        }
-
-        fn into_inner(self) -> (R, u64) {
-            (self.inner, self.consumed)
-        }
-    }
-
-    impl<R: Read> Read for LimitedReader<R> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if buf.is_empty() {
-                return Ok(0);
-            }
-            if self.consumed >= self.limit {
-                return Ok(0);
-            }
-            let remaining = (self.limit - self.consumed) as usize;
-            let to_read = remaining.min(buf.len());
-            let n = self.inner.read(&mut buf[..to_read])?;
-            self.consumed += n as u64;
-            Ok(n)
-        }
-    }
-
-    struct RecordingReader<R> {
-        inner: R,
-        recorded: Vec<u8>,
-        max_record: usize,
-    }
-
-    impl<R> RecordingReader<R> {
-        fn new(inner: R, max_record: usize) -> Self {
-            Self {
-                inner,
-                recorded: Vec::with_capacity(max_record.min(4096)),
-                max_record,
-            }
-        }
-
-        fn recorded_bytes(&self) -> &[u8] {
-            &self.recorded
-        }
-    }
-
-    impl<R: Read> Read for RecordingReader<R> {
-        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = self.inner.read(buf)?;
-            if n == 0 {
-                eprintln!("[partial-test] RecordingReader: inner returned EOF");
-            } else {
-                eprintln!("[partial-test] RecordingReader: read {n} bytes");
-            }
-            if n > 0 && self.recorded.len() < self.max_record {
-                let remaining = self.max_record - self.recorded.len();
-                let to_copy = remaining.min(n);
-                self.recorded.extend_from_slice(&buf[..to_copy]);
-                eprintln!(
-                    "[partial-test] RecordingReader: recorded {} total bytes",
-                    self.recorded.len()
-                );
-            }
-            Ok(n)
-        }
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum BcfCompression {
-        Bgzf,
-        Plain,
-    }
-
-    fn detect_compression(path: &Path) -> Result<(BcfCompression, Vec<u8>), Box<dyn Error>> {
-        let mut source =
-            open_variant_source(path).map_err(|err| -> Box<dyn Error> { Box::new(err) })?;
-        let mut prefix = vec![0u8; 4096];
-        let mut total = 0usize;
-        while total < prefix.len() {
-            let read = source.read(&mut prefix[total..])?;
-            if read == 0 {
+    /// The first `count` variants of the remote cohort, and everyone's copies of each, for which no
+    /// more than a tenth of the file is read.
+    fn first_variants(count: usize) -> Result<(Vec<VariantKey>, Vec<f64>), Box<dyn Error>> {
+        let dataset = GenotypeDataset::open(Path::new(HGDP_CHR20_BCF), None)?;
+        let people = dataset.n_samples();
+        let mut source = dataset.block_source()?;
+        let (mut keys, mut copies) = (Vec::new(), vec![0.0; people * count]);
+        while keys.len() < count {
+            let filled = source.next_block_into(count - keys.len(), &mut copies[people * keys.len()..])?;
+            if filled == 0 {
                 break;
             }
-            total += read;
+            keys.extend_from_slice(source.block_variant_keys().ok_or("a block without keys")?);
         }
-        prefix.truncate(total);
-
-        let compression = if prefix.starts_with(&[0x1F, 0x8B]) {
-            BcfCompression::Bgzf
-        } else if prefix.starts_with(b"BCF") {
-            BcfCompression::Plain
-        } else {
-            return Err(format!(
-                "Unable to determine compression for {}: prefix {:?}",
-                path.display(),
-                &prefix[..prefix.len().min(16)]
-            )
-            .into());
-        };
-
-        Ok((compression, prefix))
+        copies.truncate(people * keys.len());
+        let (read, whole) = source.progress_bytes().ok_or("a file without progress")?;
+        let whole = whole.ok_or("a remote file of unknown length")?;
+        assert!(0 < read && read < whole / 10, "{read} of {whole} bytes read for {} variants", keys.len());
+        Ok((keys, copies))
     }
 
-    fn hexdump(bytes: &[u8]) -> String {
-        let mut out = String::new();
-        for (idx, byte) in bytes.iter().enumerate() {
-            if idx > 0 {
-                if idx % 16 == 0 {
-                    out.push('\n');
-                } else if idx % 4 == 0 {
-                    out.push(' ');
-                }
-            }
-            let _ = write!(&mut out, "{:02X}", byte);
+    #[test]
+    fn the_first_variants_of_a_remote_bcf_are_read() -> Result<(), Box<dyn Error>> {
+        if should_skip_remote_variant_test() {
+            return Ok(());
         }
-        out
-    }
-
-    fn dosage_from_value(value: &Value) -> Option<f64> {
-        match value {
-            Value::Integer(n) => {
-                eprintln!("[partial-test] dosage_from_value: integer {n}");
-                Some(*n as f64)
-            }
-            Value::Float(n) => {
-                eprintln!("[partial-test] dosage_from_value: float {n}");
-                Some(*n as f64)
-            }
-            Value::String(s) => {
-                let trimmed = s.trim();
-                if trimmed.is_empty() {
-                    eprintln!("[partial-test] dosage_from_value: empty string");
-                    None
-                } else if let Ok(parsed) = trimmed.parse::<f64>() {
-                    eprintln!(
-                        "[partial-test] dosage_from_value: parsed numeric string '{trimmed}' -> {parsed}"
-                    );
-                    Some(parsed)
-                } else {
-                    eprintln!(
-                        "[partial-test] dosage_from_value: attempting genotype parse for '{trimmed}'"
-                    );
-                    SampleGenotype::from_str(trimmed)
-                        .ok()
-                        .and_then(|genotype| dosage_from_genotype(genotype.as_ref()))
-                }
-            }
-            Value::Array(Array::Integer(values)) => {
-                let result = values.get(0).copied().flatten().map(|n| n as f64);
-                eprintln!(
-                    "[partial-test] dosage_from_value: integer array {:?} -> {:?}",
-                    values, result
-                );
-                result
-            }
-            Value::Array(Array::Float(values)) => {
-                let result = values.get(0).copied().flatten().map(|n| n as f64);
-                eprintln!(
-                    "[partial-test] dosage_from_value: float array {:?} -> {:?}",
-                    values, result
-                );
-                result
-            }
-            Value::Genotype(genotype) => {
-                eprintln!("[partial-test] dosage_from_value: genotype {:?}", genotype);
-                dosage_from_genotype(genotype.as_ref())
-            }
-            other => {
-                eprintln!("[partial-test] dosage_from_value: unsupported value {other:?}");
-                None
-            }
-        }
-    }
-
-    fn dosage_from_genotype(genotype: &[SampleAllele]) -> Option<f64> {
-        let mut total = 0.0;
-        for (idx, allele) in genotype.iter().enumerate() {
-            eprintln!("[partial-test] dosage_from_genotype: allele[{idx}] = {allele:?}");
-            match allele.position() {
-                Some(0) => {}
-                Some(_) => total += 1.0,
-                None => return None,
-            }
-        }
-        eprintln!("[partial-test] dosage_from_genotype: total dosage {total}");
-        Some(total)
-    }
-
-    fn process_reader<R: Read>(
-        reader: &mut BcfReader<R>,
-    ) -> Result<(usize, Option<f64>), Box<dyn Error>> {
-        eprintln!("[partial-test] reading header");
-        let header = reader.read_header()?;
-        let sample_count = header.sample_names().len();
-        eprintln!(
-            "[partial-test] header read: samples={} contigs={}",
-            sample_count,
-            header.contigs().len()
-        );
-        let sample_preview: Vec<_> = header.sample_names().iter().take(5).collect();
-        eprintln!("[partial-test] sample preview: {sample_preview:?}");
-        if let Some(contig) = header.contigs().keys().next() {
-            eprintln!("[partial-test] first contig key: {contig}");
-        }
-        assert!(
-            !header.sample_names().is_empty(),
-            "BCF header should list at least one sample"
-        );
-        assert!(
-            !header.contigs().is_empty(),
-            "BCF header should include contig definitions"
-        );
-
-        let mut record = RecordBuf::default();
-        eprintln!("[partial-test] reading first record");
-        let bytes = reader.read_record_buf(&header, &mut record)?;
-        eprintln!("[partial-test] record byte count: {bytes}");
-        assert!(bytes > 0, "expected to decode the first variant record");
-        let variant_start = record
-            .variant_start()
-            .expect("variant start position should be present");
-        eprintln!(
-            "[partial-test] record location: {}:{}",
-            record.reference_sequence_name(),
-            usize::from(variant_start)
-        );
-        assert!(
-            usize::from(variant_start) > 0,
-            "variant position must be positive"
-        );
-        assert!(
-            !record.reference_bases().is_empty(),
-            "reference allele should not be empty"
-        );
-        eprintln!(
-            "[partial-test] reference bases: {}",
-            record.reference_bases()
-        );
-        assert!(
-            !record.alternate_bases().as_ref().is_empty(),
-            "alternate allele set should not be empty"
-        );
-        let mut alt_preview = Vec::new();
-        for alt in record.alternate_bases().iter() {
-            match alt {
-                Ok(allele) => alt_preview.push(allele.to_string()),
-                Err(err) => alt_preview.push(format!("<err: {err}>",)),
-            }
-        }
-        eprintln!("[partial-test] alternate alleles: {alt_preview:?}");
-        eprintln!("[partial-test] record IDs: {:?}", record.ids());
-        eprintln!("[partial-test] record filters: {:?}", record.filters());
-        eprintln!("[partial-test] record format keys: {:?}", record.format());
-
-        let samples = record.samples();
-        let observed_samples = samples.values().count();
-        eprintln!(
-            "[partial-test] observed sample records: {} (expected {})",
-            observed_samples, sample_count
-        );
-        assert_eq!(
-            observed_samples, sample_count,
-            "record should include per-sample data"
-        );
-        let ds_series = samples.select("DS");
-        let gt_series = samples.select(key::GENOTYPE);
-        eprintln!("[partial-test] DS present: {}", ds_series.is_some());
-        eprintln!("[partial-test] GT present: {}", gt_series.is_some());
-        let mut decoded = None;
-
-        for idx in 0..sample_count {
-            if let Some(series) = ds_series.as_ref() {
-                let raw = series.get(idx);
-                eprintln!("[partial-test] sample {idx} DS raw: {raw:?}");
-                if let Some(Some(value)) = raw {
-                    if let Some(dosage) = dosage_from_value(value) {
-                        eprintln!("[partial-test] sample {idx} DS-derived dosage: {dosage}");
-                        decoded = Some(dosage);
-                        break;
-                    }
-                }
-            }
-            if let Some(series) = gt_series.as_ref() {
-                let raw = series.get(idx);
-                eprintln!("[partial-test] sample {idx} GT raw: {raw:?}");
-                if let Some(Some(value)) = raw {
-                    if let Some(dosage) = dosage_from_value(value) {
-                        eprintln!("[partial-test] sample {idx} GT-derived dosage: {dosage}");
-                        decoded = Some(dosage);
-                        break;
-                    }
-                }
-            }
-        }
-
-        eprintln!("[partial-test] decoded dosage result: {decoded:?}");
-        assert!(
-            decoded.is_some(),
-            "expected to derive a dosage from DS or GT fields"
-        );
-
-        Ok((sample_count, decoded))
+        let (keys, copies) = first_variants(MANUAL_VARIANT_TARGET)?;
+        assert_eq!(keys.len(), MANUAL_VARIANT_TARGET);
+        assert!(keys.iter().all(|key| key.chromosome == "20"), "{keys:?}");
+        assert!(keys.windows(2).all(|pair| pair[0].position <= pair[1].position), "{keys:?}");
+        assert!(copies.iter().all(|copies| copies.is_nan() || [0.0, 1.0, 2.0].contains(copies)));
+        assert!(copies.iter().any(|copies| *copies > 0.0), "nobody has an ALT");
+        Ok(())
     }
 
     #[test]
@@ -2959,125 +2620,6 @@ mod tests {
             String::from_utf8_lossy(&project_output.stdout),
             String::from_utf8_lossy(&project_output.stderr)
         );
-
-        Ok(())
-    }
-
-    #[test]
-    fn download_partial_hgdp_chr20_header_and_first_record() -> Result<(), Box<dyn Error>> {
-        const MAX_COMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
-        if should_skip_remote_variant_test() {
-            return Ok(());
-        }
-
-        eprintln!(
-            "[partial-test] starting partial download with limit {} bytes",
-            MAX_COMPRESSED_BYTES
-        );
-
-        let path = Path::new(HGDP_CHR20_BCF);
-        let (compression, probe_prefix) = detect_compression(path)?;
-        eprintln!(
-            "[partial-test] compression probe: {:?} ({} bytes captured)",
-            compression,
-            probe_prefix.len()
-        );
-        if !probe_prefix.is_empty() {
-            let preview_len = probe_prefix.len().min(256);
-            eprintln!(
-                "[partial-test] probe hex preview ({} bytes):\n{}",
-                preview_len,
-                hexdump(&probe_prefix[..preview_len])
-            );
-        } else {
-            eprintln!("[partial-test] probe produced no bytes");
-        }
-
-        match compression {
-            BcfCompression::Bgzf => {
-                eprintln!("[partial-test] compression detected: BGZF");
-                let source = open_variant_source(path).map_err(|err| -> Box<dyn Error> {
-                    eprintln!("[partial-test] failed to reopen remote BCF: {err}");
-                    Box::new(err)
-                })?;
-                let recording = RecordingReader::new(source, 4096);
-                eprintln!("[partial-test] recording reader initialized (bgzf path)");
-                let limited = LimitedReader::new(recording, MAX_COMPRESSED_BYTES);
-                eprintln!(
-                    "[partial-test] limited reader created with limit {}",
-                    MAX_COMPRESSED_BYTES
-                );
-                let bgzf_reader = BgzfReader::new(limited);
-                eprintln!("[partial-test] BGZF reader instantiated");
-                let mut reader = BcfReader::from(bgzf_reader);
-                eprintln!("[partial-test] BCF reader ready (bgzf path)");
-
-                let (_, decoded) = process_reader(&mut reader)?;
-
-                let bgzf_reader = reader.into_inner();
-                let limited = bgzf_reader.into_inner();
-                let (recording, consumed) = limited.into_inner();
-                let recorded_bytes = recording.recorded_bytes();
-                eprintln!(
-                    "[partial-test] final recorded compressed bytes: {}",
-                    recorded_bytes.len()
-                );
-                if !recorded_bytes.is_empty() {
-                    let preview_len = recorded_bytes.len().min(256);
-                    eprintln!(
-                        "[partial-test] final compressed prefix hex ({} bytes):\n{}",
-                        preview_len,
-                        hexdump(&recorded_bytes[..preview_len])
-                    );
-                }
-                eprintln!("[partial-test] total compressed bytes consumed: {consumed}");
-                assert!(
-                    consumed > 0 && consumed <= MAX_COMPRESSED_BYTES,
-                    "expected to read only a small prefix of the remote object (read {consumed} bytes)"
-                );
-                eprintln!("[partial-test] decoded dosage (bgzf path): {decoded:?}");
-            }
-            BcfCompression::Plain => {
-                eprintln!("[partial-test] compression detected: plain BCF");
-                let source = open_variant_source(path).map_err(|err| -> Box<dyn Error> {
-                    eprintln!("[partial-test] failed to reopen remote BCF: {err}");
-                    Box::new(err)
-                })?;
-                let recording = RecordingReader::new(source, 4096);
-                eprintln!("[partial-test] recording reader initialized (plain path)");
-                let limited = LimitedReader::new(recording, MAX_COMPRESSED_BYTES);
-                eprintln!(
-                    "[partial-test] limited reader created with limit {}",
-                    MAX_COMPRESSED_BYTES
-                );
-                let mut reader = BcfReader::from(limited);
-                eprintln!("[partial-test] BCF reader ready (plain path)");
-
-                let (_, decoded) = process_reader(&mut reader)?;
-
-                let limited = reader.into_inner();
-                let (recording, consumed) = limited.into_inner();
-                let recorded_bytes = recording.recorded_bytes();
-                eprintln!(
-                    "[partial-test] final recorded bytes (plain path): {}",
-                    recorded_bytes.len()
-                );
-                if !recorded_bytes.is_empty() {
-                    let preview_len = recorded_bytes.len().min(256);
-                    eprintln!(
-                        "[partial-test] final plain prefix hex ({} bytes):\n{}",
-                        preview_len,
-                        hexdump(&recorded_bytes[..preview_len])
-                    );
-                }
-                eprintln!("[partial-test] total bytes consumed: {consumed}");
-                assert!(
-                    consumed > 0 && consumed <= MAX_COMPRESSED_BYTES,
-                    "expected to read only a small prefix of the remote object (read {consumed} bytes)"
-                );
-                eprintln!("[partial-test] decoded dosage (plain path): {decoded:?}");
-            }
-        }
 
         Ok(())
     }
@@ -3207,7 +2749,7 @@ mod tests {
         if should_skip_remote_variant_test() {
             return Ok(());
         }
-        let keys = first_variant_keys(Path::new(HGDP_CHR20_BCF), MANUAL_VARIANT_TARGET)?;
+        let (keys, _) = first_variants(MANUAL_VARIANT_TARGET)?;
         assert_eq!(
             keys.len(),
             MANUAL_VARIANT_TARGET,
