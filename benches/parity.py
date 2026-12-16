@@ -12,7 +12,8 @@
 
 Scores must equal the exact answers that parity_data.py works out, and agree with plink2. Other
 results are held to plink2, to what the data was made from, or to another run that must give the same:
-another format, one thread, one person alone. Nothing excuses a case. The exit code is 1 if one fails.
+another format, one thread, one person alone. Projections must be the least squares over the calls of
+each person, worked out again here from the model file. Nothing excuses a case. The exit code is 1 if one fails.
 A case is "right" only if something independent checked it. One that nothing checks has only "ran".
 
 With --old, the report also has that version's time and memory, and names the results that changed. A
@@ -31,8 +32,10 @@ import array
 import filecmp
 import gzip
 import hashlib
+import itertools
 import json
 import math
+import operator
 import os
 import platform
 import re
@@ -68,18 +71,19 @@ OLD_WORDS = {"sex": "terms --sex", "--sites-window": "--sites_window", "--bp-win
 OUTPUTS = {
     "score": {"scores": "out.sscore"},
     "fit": {"pcs": "{stem}.hwe_scores.bin", "variance": "{stem}.hwe_summary.tsv"},
-    "project": {"pcs": "{stem}.projection_scores.bin"},
+    "project": {"pcs": "{stem}.projection_scores.bin", "quality": "{stem}.projection_scores.quality.tsv"},
     "terms": {"sex": "out.sex.tsv"},
-    "all": {"scores": "out.sscore", "pcs": "out.projection_scores.bin", "sex": "out.sex.tsv"},
+    "all": {"scores": "out.sscore", "pcs": "out.projection_scores.bin", "quality": "out.projection_scores.quality.tsv", "sex": "out.sex.tsv"},
     "infer": {"predictions": "predictions.tsv"},
 }
-OLD_OUTPUTS = {}
+OLD_OUTPUTS = {command: {kind: path for kind, path in OUTPUTS[command].items() if kind != "quality"} for command in ("project", "all")}
 
 # Largest difference from the old version that is not a change, relative to the largest magnitude in the column.
-TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
+TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "quality": 6e-5, "variance": 1e-6, "sex": 1e-9,
              "predictions": 1e-4}
 PERCENT_TOLERANCE = 2e-7  # of a percentage, which is worked out and printed in single precision
 ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file or in another format
+LEAST_SQUARES_TOLERANCE = 1e-9  # for projected PCs, against the least squares worked out here
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
 MODEL_TOLERANCE = 0.5  # typical error of a prediction, as a share of how much the true risks vary
@@ -517,7 +521,7 @@ def distance(a, b):
 
 def is_exact(name):
     name = name.lstrip("#")
-    return name in ("FID", "IID", "sample_id", "Sex") or name.endswith(("_CT", "_Valid", "_Het")) or "MISSING" in name
+    return name in ("FID", "IID", "sample_id", "Sex", "variants_used", "model_variants") or name.endswith(("_CT", "_Valid", "_Het")) or "MISSING" in name
 
 
 def compare(kind, old, new, tolerance):
@@ -620,6 +624,96 @@ def self_check():
             assert check(table_file(head, right), against)[1] is None, (head, right)
             for rows in [right[:1], [["p", "0.6"], right[1]]] + [[["p", x], y] for x in ("NaN", "inf") for y in (right[1], ["q", x])]:
                 assert check(table_file(head, rows), against)[1], (head, rows)
+
+        # Two variants with loadings 0.6 and 0.8. p has 2 and 0 copies: 2 * 0.6 - 2 * 0.8. q has 2 and no call: 2 * 0.6 / 0.36.
+        model, people = os.path.join(folder, "two"), ["p", "q"]
+        sites = [parity_data.Site("1", pos, ["A", "C"], calls) for pos, calls in [(5, [(1, 1), (1, 1)]), (9, [(0, 0), None])]]
+        parity_data.write_bed(model, sites, people, [1, 2])
+        with open(model + ".hwe.json", "w") as out:
+            json.dump({"loadings": {"nrows": 2, "ncols": 1, "data": [0.6, 0.8]}, "scaler": {"frequencies": [0.5, 0.5], "scales": [0.5, 0.5]},
+                       "variant_keys": [{"chromosome": "1", "position": s.pos, "alleles": s.alleles} for s in sites]}, out)
+        head, right = ["IID", "variants_used", "model_variants", "noise_factor"], [["p", "2", "2", "1.0000"], ["q", "1", "2", "1.6667"]]
+        for x, last, wrong in [("%r" % (1.2 / 0.36), right[1], []), ("1.2", right[1], ["pcs"]), ("NaN", right[1], ["pcs"]),
+                               ("%r" % (1.2 / 0.36), ["q", "2", "2", "1.6667"], ["quality"]), ("%r" % (1.2 / 0.36), ["q", "1", "2", "1.0000"], ["quality"])]:
+            found = compare_projection({"pcs": table_file(pc, [["p", "-0.4"], ["q", x]]), "quality": table_file(head, [right[0], last])},
+                                       model + ".hwe.json", model + ".bed")
+            assert [kind for kind in sorted(found) if found[kind][1]] == wrong, (x, last, found)
+
+
+def copies(genotypes, keys):
+    """[(person, their copies of the second allele of each variant of a model, None where missing)], from a .bed, where
+    50 stand for a large cohort, or from the DS of the one person of a VCF."""
+    where = {(key["chromosome"], key["position"]) + tuple(key["alleles"]): i for i, key in enumerate(keys)}
+    if not genotypes.endswith(".bed"):
+        found = [None] * len(keys)
+        for line in as_text(genotypes):
+            if line.startswith("#CHROM"):
+                person = line.split("\t")[-1]
+            elif line[0] != "#":
+                fields = line.split("\t")
+                i = where.get((fields[0], int(fields[1]), fields[3], fields[4]))
+                dosage = fields[9].split(":")[1]
+                if i is not None and dosage != ".":
+                    found[i] = float(dosage)
+        return [(person, found)]
+    people = [line.split()[1] for line in as_text(stem(genotypes) + ".fam")]
+    width = (len(people) + 3) // 4
+    chosen = range(0, len(people), 1 if len(people) < 1000 else len(people) // 50)
+    found = [[None] * len(keys) for _ in chosen]
+    with open(genotypes, "rb") as bed:
+        for row, line in enumerate(as_text(stem(genotypes) + ".bim")):
+            chrom, _, _, pos, a1, a2 = line.split("\t")
+            for alleles, count in [((a2, a1), (2, None, 1, 0)), ((a1, a2), (0, None, 1, 2))]:
+                i = where.get((chrom, int(pos)) + alleles)
+                if i is not None:
+                    bed.seek(3 + row * width)
+                    packed = bed.read(width)
+                    for calls, p in zip(found, chosen):
+                        calls[i] = count[packed[p >> 2] >> 2 * (p & 3) & 3]
+    return [(people[p], calls) for p, calls in zip(chosen, found)]
+
+
+def inverse(matrix):
+    """Of a positive definite matrix, so no rows need changing places."""
+    rows = [list(row) + [float(i == j) for j in range(len(matrix))] for i, row in enumerate(matrix)]
+    for i in range(len(rows)):
+        rows[i] = [x / rows[i][i] for x in rows[i]]
+        rows = [row if j == i else [x - row[i] * y for x, y in zip(row, rows[i])] for j, row in enumerate(rows)]
+    return [row[len(rows):] for row in rows]
+
+
+def least_squares(model, genotypes):
+    """What a projection must write: for each person the coordinates that fit their own calls best, and how much
+    larger the standard error is than with a call for every variant, in the coordinate where that is most."""
+    with open(model) as text:
+        fit = json.load(text)
+    n, k = fit["loadings"]["nrows"], fit["loadings"]["ncols"]
+    loadings = [fit["loadings"]["data"][n * c:n * (c + 1)] for c in range(k)]
+    weights = (fit.get("ld") or {}).get("weights") or [1.0] * n
+    means = [2.0 * p for p in fit["scaler"]["frequencies"]]
+    factors = [weight / scale if scale > 0.0 else 0.0 for weight, scale in zip(weights, fit["scaler"]["scales"])]
+    products = [[list(map(operator.mul, a, b)) for b in loadings] for a in loadings]
+    spread = lambda called: inverse([[sum(itertools.compress(product, called)) for product in row] for row in products])
+    best = spread([True] * n)
+    pcs, quality = ["\t".join(["#IID"] + ["PC%d" % (c + 1) for c in range(k)])], ["IID\tvariants_used\tmodel_variants\tnoise_factor"]
+    for person, calls in copies(genotypes, fit["variant_keys"]):
+        called = [count is not None for count in calls]
+        values = [(count - mean) * factor if count is not None else 0.0 for count, mean, factor in zip(calls, means, factors)]
+        sums = [sum(map(operator.mul, values, column)) for column in loadings]
+        own = spread(called)
+        pcs.append("\t".join([person] + [repr(sum(map(operator.mul, row, sums))) for row in own]))
+        quality.append("%s\t%d\t%d\t%r" % (person, sum(called), n, max(own[c][c] / best[c][c] for c in range(k)) ** 0.5))
+    return {"pcs": pcs, "quality": quality}
+
+
+def compare_projection(paths, model, genotypes):
+    """{kind of output: (largest difference, what is wrong)}. The signs count too: the model has settled them."""
+    found = {}
+    for kind, lines in least_squares(model, genotypes).items():
+        people = {line.split("\t")[0] for line in lines[1:]}
+        found[kind] = compare("scores", lines, only(kind, people, as_text(paths[kind])),
+                              LEAST_SQUARES_TOLERANCE if kind == "pcs" else TOLERANCE[kind])
+    return found
 
 
 def averages(sscore):
@@ -939,13 +1033,22 @@ def one_case(session, case, programs):
             check, kind = (compare_pca, "pcs") if case.plink2[1] is None else (compare_plink2, "scores")
             checks["plink2"] = check(ours[kind], path, case.plink2[3]) if result["code"] == 0 \
                 else (1.0, "plink2 failed: " + result["log"])
-        alone = set(ours) - set(case.truth) - set(case.like and expected_outputs("new", Case("", case.size, case.like)) or ()) \
-            - {case.plink2 and session.plink2 and ("scores" if case.plink2[1] else "pcs")}
+        alone = set(ours) - set(case.truth)
+        if case.steps[-1][0] in ("project", "all"):
+            alone -= {"pcs", "quality"}
+            fitted = expected_outputs("new", Case("", case.size, [("fit", {"geno": genotype}, "")]))["pcs"]
+            # Every format holds the same calls as the .bed.
+            calls = genotype if genotype.endswith(".bed") or genotype == "person.vcf.gz" else {"small": "split.bed", "large": "cohort.bed"}[case.size]
+            for kind, found in compare_projection(ours, os.path.join(places["new"], fitted.replace("hwe_scores.bin", "hwe.json")),
+                                                  os.path.join(data, calls)).items():
+                checks["the least squares, " + kind] = found
+        alone -= set(case.like and expected_outputs("new", Case("", case.size, case.like)) or ()) \
+            | {case.plink2 and session.plink2 and ("scores" if case.plink2[1] else "pcs")}
         changed = {}
         if "old" in row and row["old"]["code"] == 0:
             for kind in ours:
                 wrong = compare(kind, as_text(paths["old"][kind]), as_text(ours[kind]), TOLERANCE[kind])[1] \
-                    if kind in paths["old"] else "the old version does not write it"
+                    if kind in paths["old"] else "not looked for in the old version"
                 changed.update({kind: wrong} if wrong else {})
             row["change"] = "; ".join("%s: %s" % pair for pair in sorted(changed.items()))
         row.update(status="CHANGED" if alone & set(changed) else "right" if set(ours) - alone or case.says else "ran",
