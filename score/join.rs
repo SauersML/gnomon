@@ -10,7 +10,7 @@
 use crate::calls::{Calls, SiteBatch, Unit};
 use crate::score::native_vcf::dosage::{Dose, reference_dosage};
 use crate::score::prepare::EffectOnlyMatches;
-use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele};
+use crate::score::site::{RowMatch, Site, SiteAllele, UNSEEN, names_no_single_other_allele, unseen_alleles};
 use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::Weight;
 use rayon::prelude::*;
@@ -143,16 +143,30 @@ impl<'w> Join<'w> {
         weights: &[Weight],
         plan: &mut Plan,
     ) -> Result<(), String> {
-        let written: Vec<(usize, &str, &str)> = rows
-            .clone()
-            .map(|row| {
-                let (first, second) = batch.alleles.get(row);
-                (batch.record[row] as usize, first, second)
-            })
-            .collect();
-        let declared = batch.declared[rows.clone()].iter().all(|&declared| declared);
-        let site = Site::new(&written, declared);
         let pairs = self.pairs;
+        let declared = batch.declared[rows.clone()].iter().all(|&declared| declared);
+        // The rows as the site rule reads them, and the batch's row behind each: one that holds one
+        // allele alone stands for several.
+        let mut written: Vec<(usize, &str, &str)> = Vec::with_capacity(rows.len());
+        let mut sources = Vec::with_capacity(rows.len());
+        for row in rows {
+            let record = batch.record[row] as usize;
+            let named = weights.iter().map(|weight| {
+                let (effect, other) = &pairs[weight.pair as usize];
+                (&**effect, &**other)
+            });
+            match batch.alleles.get(row) {
+                (UNSEEN, known) if known != UNSEEN => {
+                    written.extend(unseen_alleles(known, named).map(|allele| (record, allele, known)));
+                }
+                (known, UNSEEN) if known != UNSEEN => {
+                    written.extend(unseen_alleles(known, named).map(|allele| (record, known, allele)));
+                }
+                (first, second) => written.push((record, first, second)),
+            }
+            sources.resize(written.len(), row);
+        }
+        let site = Site::new(&written, declared);
         let mut seen = None;
         let mut leave_out = |unmatched: &mut Option<UnmatchedRows>, weight: &Weight, why: Unmatched| {
             if let Some(unmatched) = unmatched {
@@ -202,7 +216,7 @@ impl<'w> Join<'w> {
 
         // The rows of each variant, and whether a row's first allele is the variant's ALT.
         let mut measured: Vec<Vec<(usize, bool)>> = vec![Vec::new(); site.variants().len()];
-        for ((row, &variant), first_is_reference) in rows.zip(site.row_variants()).zip(site.first_is_reference()) {
+        for ((row, &variant), first_is_reference) in sources.into_iter().zip(site.row_variants()).zip(site.first_is_reference()) {
             measured[variant].push((row, !first_is_reference));
         }
         let text = |variant: usize| {
@@ -664,6 +678,34 @@ mod tests {
                     assert_eq!(join.conflicts.doses, 0);
                     assert!(joined.terms.is_sorted_by_key(|term| term.row));
                 }
+            }
+        }
+    }
+
+    /// Where nobody carries a second allele, a row that leaves it unnamed scores as one that names it,
+    /// for every allele the scores put there; a call of C says nothing about an insertion after it.
+    #[test]
+    fn a_row_of_one_allele_scores_every_allele_beside_it() {
+        let rows = [(7, "T", "C", 0, 1.0), (7, "C", "T", 0, 10.0), (7, "C", "G", 1, 1.0), (7, "C", ".", 2, 1.0), (7, "A", "G", 3, 1.0), (7, "CA", "C", 3, 1.0)];
+        let (weights, pairs) = weights_of(&rows);
+        let calls = |copies: i32| vec![Some(copies), None];
+        let layouts = [
+            (vec![(0, "C", UNSEEN, calls(0))], true),
+            (vec![(0, UNSEEN, "C", calls(2))], false),
+            (vec![(0, "C", UNSEEN, calls(0))], false),
+            (vec![(0, "C", "T", calls(0)), (1, "C", "G", calls(0))], true),
+        ];
+        for (layout, declared) in layouts {
+            for (one, unit) in [(None, Unit::Decimal(0)), (Some(1_000_000_000), NANO)] {
+                let batch = batch_of(&[(7, layout.clone())], declared, one);
+                let mut join = Join::new(&weights, &pairs, 4, 2, None);
+                let joined = join.batch(&batch, unit).expect("a join");
+                assert_eq!(join.matched, [1, 1, 1, 0], "{layout:?}");
+                assert_eq!(
+                    scored(&batch, &joined, unit, 2, 4),
+                    [[(20.0, 0), (2.0, 0), (2.0, 0), (0.0, 0)], [(0.0, 1), (0.0, 1), (0.0, 1), (0.0, 0)]],
+                    "{layout:?} {unit:?}"
+                );
             }
         }
     }
