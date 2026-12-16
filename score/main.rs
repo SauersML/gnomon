@@ -691,7 +691,7 @@ fn read_score_names_from_cached_file(
 /// score file, as always. `--out` moves them under the prefix's directory, and a
 /// score directory this process cannot write sends them to the user's cache
 /// directory, so neither case writes beside the score files.
-fn score_cache_dir(out: Option<&Path>, score_arg: &Path) -> Option<PathBuf> {
+pub fn score_cache_dir(out: Option<&Path>, score_arg: &Path) -> Option<PathBuf> {
     if let Some(prefix) = out {
         let out_dir = prefix
             .parent()
