@@ -815,7 +815,7 @@ fn run_single_file_pipeline(
                 if let Some(shared_accumulator) = shared_accumulator.as_ref() {
                     let sparse_accumulator = Arc::clone(shared_accumulator);
                     let dense_accumulator = Arc::clone(shared_accumulator);
-                    rayon::join(
+                    run_both(
                         || {
                             process_sparse_stream_bounded(
                                 sparse_rx,
@@ -835,7 +835,7 @@ fn run_single_file_pipeline(
                         },
                     )
                 } else {
-                    rayon::join(
+                    run_both(
                         || process_sparse_stream(sparse_rx, context, Arc::clone(&buffer_pool)),
                         || process_dense_stream(dense_rx, context, Arc::clone(&buffer_pool)),
                     )
@@ -1192,7 +1192,7 @@ fn run_multi_file_pipeline(
                 if let Some(shared_accumulator) = shared_accumulator.as_ref() {
                     let sparse_accumulator = Arc::clone(shared_accumulator);
                     let dense_accumulator = Arc::clone(shared_accumulator);
-                    rayon::join(
+                    run_both(
                         || {
                             process_sparse_stream_bounded(
                                 sparse_rx,
@@ -1212,7 +1212,7 @@ fn run_multi_file_pipeline(
                         },
                     )
                 } else {
-                    rayon::join(
+                    run_both(
                         || process_sparse_stream(sparse_rx, context, Arc::clone(&buffer_pool)),
                         || process_dense_stream(dense_rx, context, Arc::clone(&buffer_pool)),
                     )
@@ -1964,6 +1964,42 @@ mod tests {
         (prep, data, rounded, missing)
     }
 
+    /// A run ends, with the right totals, however few threads and row buffers it has: no consumer
+    /// waits for rows on the thread another needs, and their part-filled batches never hold every
+    /// buffer.
+    #[test]
+    fn a_run_ends_with_few_threads_and_few_buffers() {
+        let (people, rows) = (20_000, 1_500);
+        let (mut prep, data, want_totals, want_missing) = bound_panel(people, rows, [3, 5]);
+        let dir = tempfile::tempdir().unwrap();
+        let bed = dir.path().join("panel.bed");
+        std::fs::write(&bed, [&[0x6c, 0x1b, 0x01][..], &data].concat()).unwrap();
+        prep.pipeline_kind = PipelineKind::SingleFile(bed);
+        let prep = Arc::new(prep);
+        for threads in 1..=3 {
+            for (mib, forced) in [(20, true), (24, true), (27, true), (1024, true), (1024, false)] {
+                let budget = MemoryBudget::of(mib << 20, 0);
+                let mut context = PipelineContext::with_budget(Arc::clone(&prep), budget, None);
+                context.dispatch = Dispatch::Dense;
+                context.force_bounded_accumulator = forced;
+                let (done, ended) = bounded(1);
+                thread::spawn(move || {
+                    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                    done.send(pool.install(|| run(&context))).unwrap();
+                });
+                let label = format!("{threads} threads, {mib} MiB, forced {forced}");
+                match ended.recv_timeout(Duration::from_secs(60)) {
+                    Ok(Ok((cells, counts))) => {
+                        assert!(rounded_totals(&prep, &cells) == want_totals, "{label}");
+                        assert!(counts == want_missing, "{label}");
+                    }
+                    Ok(Err(refused)) => assert!(mib < 1024, "{label}: {refused}"),
+                    Err(_) => panic!("no end after a minute: {label}"),
+                }
+            }
+        }
+    }
+
     fn rounded_totals(prep: &PreparationResult, cells: &[i64]) -> Vec<u64> {
         let (scores, stride) = (prep.score_names.len(), prep.exact().stride());
         (0..cells.len() / stride * scores)
@@ -2369,6 +2405,21 @@ fn initialize_cells(
     Ok((final_scores, final_counts))
 }
 
+/// Runs both consumers at once and gives what each returns. Both wait for rows, so each has a
+/// thread of its own: a rayon pool of one thread runs the sides of a join one after the other,
+/// and the producer cannot end the sparse rows while nobody takes the dense ones.
+fn run_both<A: Send, B>(
+    sparse: impl FnOnce() -> A + Send,
+    dense: impl FnOnce() -> B,
+) -> (A, B) {
+    thread::scope(|s| {
+        let sparse = s.spawn(sparse);
+        let dense = dense();
+        let sparse = sparse.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (sparse, dense)
+    })
+}
+
 /// The widest any worker set may be: the global rayon pool's size, which
 /// follows `RAYON_NUM_THREADS` and otherwise the CPUs this process may run on
 /// (its affinity mask and cgroup quota). The visible CPU count is neither.
@@ -2525,7 +2576,8 @@ fn process_dense_stream(
         .map_err(|e| PipelineError::Compute(format!("Failed to build dense consumer pool: {e}")))?;
 
     // Instantiate our new Send-compatible batching iterator.
-    let batch_iterator = ChannelBatcher::new(rx, DENSE_BATCH_SIZE);
+    // A batch still filling must leave the producer a row buffer.
+    let batch_iterator = ChannelBatcher::new(rx, DENSE_BATCH_SIZE.min(context.io_buffer_count()?));
 
     // Use the exact same fold/reduce pattern as the sparse stream, but on batches.
     let (cells, counts, _, _, _) = pool.install(|| {
@@ -2609,8 +2661,10 @@ fn process_dense_stream_bounded(
 ) -> ConsumerResult {
     let _stop_producer = ScopeGuard::new(|| buffer_pool.close());
     let prep_result = &context.prep_result;
-    let batch_size = bounded_dense_batch_size(prep_result, context.memory_budget)?;
     let consumers = bounded_dense_consumers(prep_result, context.memory_budget, input)?;
+    // Batches still filling, one a consumer, must leave the producer a row buffer.
+    let batch_size = bounded_dense_batch_size(prep_result, context.memory_budget)?
+        .min((context.io_buffer_count()? / consumers).max(1));
     // The first consumer adds into the shared cells under the lock; every other one adds into
     // private cells the budget has room for and merges them when the stream ends.
     thread::scope(|s| {
