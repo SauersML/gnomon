@@ -284,6 +284,9 @@ When projections encounter missing loci, gnomon keeps track of how much loading 
   there with a depth or genotype quality of 0 (DP, MIN_DP, GQ or RGQ) is missing.
 * A haploid call, as of a man's X in a VCF, counts as the homozygous call a `.bed` has
   for it, in a fit too.
+* Without a `DS`, a `GP` counts as the copies its probabilities expect, in a fit too.
+  Zeros alone say nothing, so the `GT` counts. A value above 1 stops the run, since
+  VCF 4.2 and older define `GP` as phred-scaled.
 * A sample's scores depend on its own calls, the model, and which model variants
   the dataset has. They are the same bits whoever else is in the dataset.
 * The CLI writes `projection_scores.bin` with a JSON sidecar describing matrix

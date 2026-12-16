@@ -261,7 +261,8 @@ where
 /// The GP rules for one sample's `actual_len` probabilities, in field order, each already read as a
 /// dose or `None` for a missing value. They may pass one in all as ALT dosages may pass the ploidy
 /// ([`reference_dosage`]); a single one that does is no probability, so it is an error. A person of
-/// more than two copies has no dose.
+/// more than two copies has no dose. Zeros alone say nothing: files made from Oxford's have them for
+/// a person without data.
 pub(crate) fn gp_from_values<I>(
     actual_len: usize,
     parts: I,
@@ -318,6 +319,9 @@ where
             return Err("A GP value is more than 1, so GP does not hold probabilities. VCF 4.2 and older define it as phred-scaled. Remove GP from the file to score its GT.".into());
         }
         probabilities.push(probability);
+    }
+    if probabilities.iter().all(|probability| probability.digits == 0) {
+        return Ok(None);
     }
     if reference_dosage(&probabilities, Dose::copies(1)).is_none() {
         return Ok(Some(DecodedAltDosage::BEYOND_PLOIDY));
@@ -492,7 +496,8 @@ mod tests {
         for texts in [["-0.1", "0.2", "0.9"], ["0.1", "1.2", "0.0"], ["30", "0", "40"]] {
             assert!(gp_from_values(3, texts.map(parse_dose).into_iter(), 1, 1, Some(2)).is_err(), "{texts:?}");
         }
-        let parts = ["0.1", ".", "0.9"].map(parse_dose);
-        assert!(gp_from_values(3, parts.into_iter(), 1, 1, Some(2)).unwrap().is_none());
+        for texts in [["0.1", ".", "0.9"], ["0", "0", "0"], ["0", "0.000", "1e-40"]] {
+            assert_eq!(gp_from_values(3, texts.map(parse_dose).into_iter(), 1, 1, Some(2)).unwrap(), None, "{texts:?}");
+        }
     }
 }
