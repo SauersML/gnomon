@@ -1,54 +1,31 @@
-use std::collections::HashSet;
-use std::fs::File;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use infer_sex::{
-    Chromosome, EvidenceReport, GenomeBuild, InferenceConfig, InferenceError, InferenceResult,
-    InferredSex, PlatformDefinition, SexInferenceAccumulator, VariantInfo,
+    EvidenceReport, GenomeBuild, InferenceConfig, InferenceError, InferenceResult, InferredSex,
+    PlatformDefinition,
 };
-use memmap2::Mmap;
-use rayon::prelude::*;
 use thiserror::Error;
 
-use crate::adapt_plink2::{GenomeBuild as PgenGenomeBuild, PvarRowRun};
-use crate::map::fit::VariantBlockSource;
-use crate::map::io::{
-    DatasetBlockSource, GenotypeDataset, GenotypeIoError, PgenDataset, PlinkDataset, PlinkIoError,
-    SampleRecord, SelectionPlan,
-};
-use crate::map::variant_filter::VariantKey;
-use crate::shared::files::BedSource;
-use crate::terms::sex_counts::{
-    BedRows, EvidenceCounts, LocusClass, count_evidence, finish_counts,
-};
-use crate::terms::sex_reader::VariantScan;
+use crate::calls::{CallSource, Locus, open_hard_calls};
+use crate::map::io::derive_local_output_path;
+use crate::pipeline_error::PipelineError;
+use crate::terms::sex_counts::finish_counts;
+use crate::terms::sex_rows::{Region, Selection};
 
 #[derive(Debug, Error)]
 pub enum SexInferenceError {
     #[error("genotype I/O error: {0}")]
-    Dataset(#[from] GenotypeIoError),
-    #[error(
-        "the PLINK filesets in {directory} list different samples: {first} and {other} do not match"
-    )]
-    MismatchedFilesetSamples {
-        directory: String,
-        first: String,
-        other: String,
-    },
+    Genotypes(#[from] PipelineError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("sex inference error: {0:?}")]
     Inference(InferenceError),
     #[error(
-        "variant stream yielded more variants than expected (expected {expected}, observed {observed})"
+        "the genotypes changed while they were read: {observed} of the {expected} selected variants were found again"
     )]
-    VariantOverflow { expected: usize, observed: usize },
-    #[error(
-        "variant stream terminated early (processed {observed} of {expected} expected variants)"
-    )]
-    VariantUnderflow { expected: usize, observed: usize },
+    Changed { expected: usize, observed: usize },
     #[error(
         "insufficient sex-informative variants: {autosomes} autosomal and {y_non_par} Y non-PAR loci available"
     )]
@@ -65,260 +42,10 @@ impl From<InferenceError> for SexInferenceError {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SexInferenceRecord {
     pub individual_id: String,
     pub inference: InferenceResult,
-}
-
-#[derive(Debug, Clone)]
-struct SexVariantSelection {
-    keys: Vec<SelectedVariant>,
-    /// Row index of each selected variant, ascending and parallel to `keys`.
-    indices: Vec<usize>,
-    build: GenomeBuild,
-}
-
-#[derive(Debug, Clone)]
-struct SelectedVariant {
-    position: u64,
-    chrom: Chromosome,
-}
-
-/// How sex inference reads a variant's chromosome label.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum LocusChromosome {
-    Autosome,
-    X,
-    Y,
-    /// The X pseudoautosomal regions under a code of their own: PLINK's `25` or
-    /// `XY`, or plink2's `PAR1` and `PAR2` contigs. Positions are X coordinates.
-    XPar,
-}
-
-/// Chromosome class and position of every variant, in file order.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct VariantLoci {
-    pub(super) chroms: Vec<Option<LocusChromosome>>,
-    pub(super) positions: Vec<u64>,
-}
-
-impl VariantLoci {
-    fn from_keys(keys: &[VariantKey]) -> Self {
-        Self {
-            chroms: keys
-                .iter()
-                .map(|key| classify_chromosome(&key.chromosome))
-                .collect(),
-            positions: keys.iter().map(|key| key.position).collect(),
-        }
-    }
-
-    /// The loci of a PLINK 1 fileset, read from its `.bim` without building a key
-    /// per variant. A label is classified exactly as its normalized key would be,
-    /// once per run of rows that share it.
-    fn from_bim(dataset: &PlinkDataset) -> Result<Self, PlinkIoError> {
-        if let Some(loci) = Self::scan_local_bim(dataset, BIM_SCAN_CHUNK_BYTES) {
-            return Ok(loci);
-        }
-        let mut loci = Self {
-            chroms: Vec::with_capacity(dataset.n_variants()),
-            positions: Vec::with_capacity(dataset.n_variants()),
-        };
-        let mut label = String::new();
-        let mut class = None;
-        dataset.for_each_variant_position(|chromosome, position| {
-            if chromosome != label {
-                label.clear();
-                label.push_str(chromosome);
-                class = classify_chromosome(&VariantKey::new(chromosome, position).chromosome);
-            }
-            loci.chroms.push(class);
-            loci.positions.push(position);
-        })?;
-        Ok(loci)
-    }
-
-    /// [`VariantLoci::from_bim`] for a local `.bim`: the file is mapped and
-    /// scanned in parallel chunks, each extended to the end of its last line.
-    ///
-    /// `PlinkDataset::open` has already validated every line, so this pass only
-    /// looks for the label and position columns. It finds them as
-    /// `split_whitespace` does, and skips the lines `PlinkVariantRecordIter`
-    /// skips. It returns `None` when the path is not a local file or the scan
-    /// does not reproduce the validated shape, and the caller then reads through
-    /// the record reader, which reports whatever changed.
-    fn scan_local_bim(dataset: &PlinkDataset, chunk_bytes: usize) -> Option<Self> {
-        let file = File::open(dataset.bim_path()).ok()?;
-        // SAFETY: the map is read-only and dropped before this returns. As with
-        // the `.bed` map, the file must not be truncated while it is mapped.
-        let map = unsafe { Mmap::map(&file) }.ok()?;
-        let text: &[u8] = &map;
-
-        let mut bounds = vec![0];
-        let mut search_from = chunk_bytes.max(1);
-        while search_from < text.len() {
-            let Some(offset) = memchr::memchr(b'\n', &text[search_from..]) else {
-                break;
-            };
-            let end = search_from + offset + 1;
-            bounds.push(end);
-            search_from = end + chunk_bytes.max(1);
-        }
-        if bounds.last() != Some(&text.len()) {
-            bounds.push(text.len());
-        }
-
-        let chunks: Vec<Option<Self>> = bounds
-            .par_windows(2)
-            .map(|chunk| scan_bim_chunk(&text[chunk[0]..chunk[1]]))
-            .collect();
-        let mut loci = Self {
-            chroms: Vec::with_capacity(dataset.n_variants()),
-            positions: Vec::with_capacity(dataset.n_variants()),
-        };
-        for chunk in chunks {
-            let chunk = chunk?;
-            loci.chroms.extend_from_slice(&chunk.chroms);
-            loci.positions.extend_from_slice(&chunk.positions);
-        }
-        (loci.positions.len() == dataset.n_variants()).then_some(loci)
-    }
-
-    /// The loci of a `.pgen`'s rows, from the rows its variant plan read, without
-    /// building a key per row. A label is classified as its normalized key would be,
-    /// once per run of rows that share it.
-    fn from_pvar_rows(rows: &[PvarRowRun]) -> Self {
-        let n_rows = rows.iter().map(|run| run.positions.len()).sum();
-        let mut loci = Self {
-            chroms: Vec::with_capacity(n_rows),
-            positions: Vec::with_capacity(n_rows),
-        };
-        for run in rows {
-            let class = run.positions.first().and_then(|&position| {
-                classify_chromosome(&VariantKey::new(&run.chrom, position).chromosome)
-            });
-            loci.chroms
-                .extend(std::iter::repeat_n(class, run.positions.len()));
-            loci.positions.extend_from_slice(&run.positions);
-        }
-        loci
-    }
-}
-
-/// Bytes of `.bim` text per parallel scan chunk, before a chunk is extended to
-/// the end of its last line.
-const BIM_SCAN_CHUNK_BYTES: usize = 1 << 20;
-
-/// The loci of every line in one chunk of `.bim` text, or `None` if a line has
-/// no label or no `u64` position.
-fn scan_bim_chunk(text: &[u8]) -> Option<VariantLoci> {
-    let mut loci = VariantLoci::default();
-    let mut label: &[u8] = &[];
-    let mut class = None;
-    let mut rest = text;
-    while !rest.is_empty() {
-        let line = match memchr::memchr(b'\n', rest) {
-            Some(end) => {
-                let line = &rest[..end];
-                rest = &rest[end + 1..];
-                line
-            }
-            None => std::mem::take(&mut rest),
-        };
-        // `LocalTextSource` drops the newline and one carriage return, and the
-        // record reader skips lines that are only ASCII whitespace.
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let (line_label, position) = bim_label_and_position(line)?;
-        if loci.positions.is_empty() || line_label != label {
-            label = line_label;
-            class = classify_chromosome(
-                &VariantKey::new(str::from_utf8(line_label).ok()?, position).chromosome,
-            );
-        }
-        loci.chroms.push(class);
-        loci.positions.push(position);
-    }
-    Some(loci)
-}
-
-/// A `.bim` line's label and position columns, found as `split_whitespace`
-/// finds them.
-fn bim_label_and_position(line: &[u8]) -> Option<(&[u8], u64)> {
-    let (label, position) = if line.is_ascii() {
-        // On ASCII text `split_whitespace` splits on exactly these bytes.
-        let mut fields = line
-            .split(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r'))
-            .filter(|field| !field.is_empty());
-        let label = fields.next()?;
-        (label, fields.nth(2)?)
-    } else {
-        let mut fields = str::from_utf8(line).ok()?.split_whitespace();
-        let label = fields.next()?;
-        (label.as_bytes(), fields.nth(2)?.as_bytes())
-    };
-    Some((label, str::from_utf8(position).ok()?.parse().ok()?))
-}
-
-impl SexVariantSelection {
-    fn from_loci(loci: &VariantLoci, build: GenomeBuild) -> Self {
-        const AUTOSOME_SAMPLE_TARGET: usize = 2000;
-
-        let mut selected = Vec::new();
-        let mut selected_autosomes = HashSet::new();
-        let mut autosome_indices = Vec::new();
-
-        for (index, (&chrom, &position)) in loci.chroms.iter().zip(&loci.positions).enumerate() {
-            let chrom = match chrom {
-                Some(LocusChromosome::Autosome) => {
-                    autosome_indices.push(index);
-                    continue;
-                }
-                Some(LocusChromosome::X) => Chromosome::X,
-                Some(LocusChromosome::Y) => Chromosome::Y,
-                // A row coded pseudoautosomal is read as X only inside the build's PAR
-                // intervals. Elsewhere its label and position disagree, and filing it
-                // under non-PAR X would read a male's diploid calls as heterozygous
-                // X evidence.
-                Some(LocusChromosome::XPar) if build.is_in_x_par(position) => Chromosome::X,
-                Some(LocusChromosome::XPar) | None => continue,
-            };
-            selected.push((index, SelectedVariant { position, chrom }));
-        }
-
-        let autosome_sample_count = AUTOSOME_SAMPLE_TARGET.min(autosome_indices.len());
-        for i in 0..autosome_sample_count {
-            let source_idx = i * autosome_indices.len() / autosome_sample_count;
-            let key_index = autosome_indices[source_idx];
-            if selected_autosomes.insert(key_index) {
-                selected.push((
-                    key_index,
-                    SelectedVariant {
-                        position: loci.positions[key_index],
-                        chrom: Chromosome::Autosome,
-                    },
-                ));
-            }
-        }
-
-        selected.sort_by_key(|entry| entry.0);
-
-        let mut selected_indices = Vec::with_capacity(selected.len());
-        let mut selected_keys = Vec::with_capacity(selected.len());
-        for (index, variant) in selected.into_iter() {
-            selected_indices.push(index);
-            selected_keys.push(variant);
-        }
-
-        Self {
-            keys: selected_keys,
-            indices: selected_indices,
-            build,
-        }
-    }
 }
 
 const SEX_TSV_HEADER: &str = concat!(
@@ -393,20 +120,20 @@ pub fn infer_sex_to_tsv(
     force_build: Option<GenomeBuild>,
 ) -> Result<PathBuf, SexInferenceError> {
     crate::files::forget_remote_text();
-    let input = open_inference_input(genotype_path, force_build)?;
+    let mut source = open_hard_calls(genotype_path)?;
     // Refuse before inference when the table could not be saved, typically a
     // default location beside read-only inputs.
-    let default_output = input.output_path();
-    crate::output::ensure_output_writable(&default_output)?;
-    let (build, records) = input.infer(force_build, true)?;
+    let output = default_output(genotype_path);
+    crate::output::ensure_output_writable(&output)?;
+    let (build, records) = infer(&mut *source, force_build, true)?;
 
-    write_results(&default_output, &records, build)?;
+    write_results(&output, &records, build)?;
 
-    Ok(default_output)
+    Ok(output)
 }
 
 /// Identical to [`infer_sex_to_tsv`] but writes the sex TSV at an explicit
-/// caller-provided path instead of `dataset.output_path("sex.tsv")`. Used by
+/// caller-provided path instead of beside the genotypes. Used by
 /// `gnomon terms --out PREFIX`, and so by `gnomon all --out PREFIX`.
 pub fn infer_sex_to_tsv_at(
     genotype_path: &Path,
@@ -415,7 +142,7 @@ pub fn infer_sex_to_tsv_at(
 ) -> Result<PathBuf, SexInferenceError> {
     // Refuse before inference when the table could not be saved.
     crate::output::ensure_output_writable(output_path)?;
-    let (_, build, records) = infer_records(genotype_path, force_build, true)?;
+    let (build, records) = infer(&mut *open_hard_calls(genotype_path)?, force_build, true)?;
 
     write_results(output_path, &records, build)?;
 
@@ -427,172 +154,63 @@ pub fn infer_first_sample_sex(
     force_build: Option<GenomeBuild>,
 ) -> Result<Option<InferredSex>, SexInferenceError> {
     crate::files::forget_remote_text();
-    let (_, _, records) = infer_records(genotype_path, force_build, false)?;
+    let (_, records) = infer(&mut *open_hard_calls(genotype_path)?, force_build, false)?;
     Ok(records.first().map(|record| record.inference.final_call))
 }
 
-/// Infers sex for every sample of `genotype_path`, returning the table's default
-/// output path, the build used and one record per sample.
-fn infer_records(
-    genotype_path: &Path,
+/// Where the table of the genotypes at `path` goes unless the caller says: beside a local file,
+/// inside a local directory, and for remote genotypes in the working directory.
+fn default_output(path: &Path) -> PathBuf {
+    const TABLE: &str = "sex.tsv";
+    if path.is_dir() {
+        return path.join(TABLE);
+    }
+    let text = path.to_string_lossy();
+    let remote = text.contains("://");
+    let name = if remote {
+        text.trim_end_matches('*').trim_end_matches('/').rsplit('/').next().unwrap_or_default()
+    } else {
+        &*text
+    };
+    // A name that no file has is a fileset's prefix, whose last part is no extension.
+    let lower = name.to_ascii_lowercase();
+    let listed = ["bed", "bim", "fam", "pgen", "pvar", "psam", "vcf", "bcf", "gz", "bgz"];
+    let known = text.ends_with(['/', '*']) || lower.rsplit_once('.').is_some_and(|(_, end)| listed.contains(&end));
+    if known || (!remote && path.exists()) {
+        derive_local_output_path(Path::new(name), TABLE)
+    } else {
+        derive_local_output_path(Path::new(&format!("{name}.bed")), TABLE)
+    }
+}
+
+/// The build used, and one record per sample of `source`.
+fn infer(
+    source: &mut dyn CallSource,
     force_build: Option<GenomeBuild>,
     show_progress: bool,
-) -> Result<(PathBuf, GenomeBuild, Vec<SexInferenceRecord>), SexInferenceError> {
-    let input = open_inference_input(genotype_path, force_build)?;
-    let (build, records) = input.infer(force_build, show_progress)?;
-    Ok((input.output_path(), build, records))
-}
-
-/// What sex inference reads: one dataset, or a directory of PLINK 1 filesets,
-/// such as one per chromosome, read as one. A PGEN comes with the loci of its rows,
-/// read from its `.pvar` with the variant plan.
-enum InferenceInput {
-    Dataset {
-        dataset: GenotypeDataset,
-        pvar_rows: Vec<PvarRowRun>,
-    },
-    PlinkDirectory {
-        directory: PathBuf,
-        filesets: Vec<PlinkDataset>,
-    },
-}
-
-impl InferenceInput {
-    /// The table's default location. As for a directory of VCF files, a
-    /// directory's table goes inside it.
-    fn output_path(&self) -> PathBuf {
-        match self {
-            Self::Dataset { dataset, .. } => dataset.output_path("sex.tsv"),
-            Self::PlinkDirectory { directory, .. } => directory.join("sex.tsv"),
-        }
-    }
-
-    fn infer(
-        &self,
-        force_build: Option<GenomeBuild>,
-        show_progress: bool,
-    ) -> Result<(GenomeBuild, Vec<SexInferenceRecord>), SexInferenceError> {
-        match self {
-            Self::Dataset { dataset, pvar_rows } => {
-                infer_dataset_records(dataset, pvar_rows, force_build, show_progress)
-            }
-            Self::PlinkDirectory { filesets, .. } => {
-                infer_directory_records(filesets, force_build, show_progress)
-            }
-        }
-    }
-}
-
-fn open_inference_input(
-    genotype_path: &Path,
-    force_build: Option<GenomeBuild>,
-) -> Result<InferenceInput, SexInferenceError> {
-    if let Some(beds) = plink_fileset_directory(genotype_path)? {
-        let filesets = beds
-            .iter()
-            .map(PlinkDataset::open)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(GenotypeIoError::from)?;
-        ensure_same_samples(genotype_path, &filesets)?;
-        return Ok(InferenceInput::PlinkDirectory {
-            directory: genotype_path.to_path_buf(),
-            filesets,
-        });
-    }
-    let pgen_build = force_build.map(|build| match build {
-        GenomeBuild::Build37 => PgenGenomeBuild::Grch37,
-        GenomeBuild::Build38 => PgenGenomeBuild::Grch38,
+) -> Result<(GenomeBuild, Vec<SexInferenceRecord>), SexInferenceError> {
+    let (build, selection) = {
+        let loci = source.loci()?;
+        let build = resolve_build(force_build, &loci)?;
+        (build, Selection::from_loci(&loci, build))
+    };
+    let platform = selection.platform();
+    ensure_informative_platform(&platform)?;
+    let config = InferenceConfig {
+        build,
+        platform,
+        thresholds: None,
+    };
+    let mut progress = TermsProgress::new(selection.rows(), show_progress);
+    let evidence = selection.count(source, |counted| progress.update(counted, selection.rows()))?;
+    progress.finish(selection.rows());
+    let records = source.samples().iter().zip(&evidence).map(|(sample, counts)| {
+        Ok(SexInferenceRecord {
+            individual_id: sample.iid.clone(),
+            inference: finish_counts(&config, counts)?,
+        })
     });
-    let (dataset, pvar_rows) = GenotypeDataset::open_with_pvar_rows(genotype_path, pgen_build)?;
-    Ok(InferenceInput::Dataset { dataset, pvar_rows })
-}
-
-fn infer_dataset_records(
-    dataset: &GenotypeDataset,
-    pvar_rows: &[PvarRowRun],
-    force_build: Option<GenomeBuild>,
-    show_progress: bool,
-) -> Result<(GenomeBuild, Vec<SexInferenceRecord>), SexInferenceError> {
-    // A local VCF or BCF is read from its own bytes where they allow it, and
-    // through the record reader where they do not.
-    let scan = match dataset {
-        GenotypeDataset::Variants(variants) => VariantScan::read(variants),
-        _ => None,
-    };
-    let (loci, scan) = match (dataset, scan) {
-        (_, Some((loci, scan))) => (loci, Some(scan)),
-        (GenotypeDataset::Plink(plink), None) => (
-            VariantLoci::from_bim(plink).map_err(GenotypeIoError::from)?,
-            None,
-        ),
-        (GenotypeDataset::Pgen(pgen), None) => {
-            let loci = VariantLoci::from_pvar_rows(pvar_rows);
-            let (expected, observed) = (pgen.n_variants(), loci.positions.len());
-            if observed < expected {
-                return Err(SexInferenceError::VariantUnderflow { expected, observed });
-            }
-            if observed > expected {
-                return Err(SexInferenceError::VariantOverflow { expected, observed });
-            }
-            (loci, None)
-        }
-        (_, None) => (
-            VariantLoci::from_keys(&dataset.variant_keys_for_plan(&SelectionPlan::All)?),
-            None,
-        ),
-    };
-    let build = resolve_build(force_build, &loci)?;
-    let selection = SexVariantSelection::from_loci(&loci, build);
-    let records = match dataset {
-        GenotypeDataset::Plink(plink) => collect_packed_inference(
-            plink.samples(),
-            &[PackedPart::bed(plink, 0)],
-            &selection,
-            show_progress,
-        )?,
-        GenotypeDataset::Pgen(pgen) => collect_packed_inference(
-            pgen.samples(),
-            &[PackedPart::pgen(pgen)],
-            &selection,
-            show_progress,
-        )?,
-        GenotypeDataset::Variants(_) => {
-            let scanned = match &scan {
-                Some(scan) => {
-                    collect_scanned_inference(dataset.samples(), scan, &selection, show_progress)?
-                }
-                None => None,
-            };
-            match scanned {
-                Some(records) => records,
-                None => collect_inference(dataset, &selection, show_progress)?,
-            }
-        }
-    };
-    Ok((build, records))
-}
-
-/// Infers sex across PLINK 1 filesets that list the same samples.
-fn infer_directory_records(
-    filesets: &[PlinkDataset],
-    force_build: Option<GenomeBuild>,
-    show_progress: bool,
-) -> Result<(GenomeBuild, Vec<SexInferenceRecord>), SexInferenceError> {
-    // The filesets read as one: rows numbered across them in natural file
-    // order, so build inference and autosome sampling see every row at once.
-    let mut loci = VariantLoci::default();
-    let mut parts = Vec::with_capacity(filesets.len());
-    for fileset in filesets {
-        parts.push(PackedPart::bed(fileset, loci.positions.len()));
-        let fileset_loci = VariantLoci::from_bim(fileset).map_err(GenotypeIoError::from)?;
-        loci.chroms.extend(fileset_loci.chroms);
-        loci.positions.extend(fileset_loci.positions);
-    }
-    let build = resolve_build(force_build, &loci)?;
-    let selection = SexVariantSelection::from_loci(&loci, build);
-    let samples = filesets.first().map_or(&[][..], PlinkDataset::samples);
-    let records = collect_packed_inference(samples, &parts, &selection, show_progress)?;
-    Ok((build, records))
+    Ok((build, finalize_records(records, &platform)?))
 }
 
 /// The build `force_build` names, or the one the X and Y positions imply. A
@@ -600,7 +218,7 @@ fn infer_directory_records(
 /// builds are refused, since either choice would miscount someone's PAR calls.
 fn resolve_build(
     force_build: Option<GenomeBuild>,
-    loci: &VariantLoci,
+    loci: &[Locus],
 ) -> Result<GenomeBuild, SexInferenceError> {
     if let Some(build) = force_build {
         return Ok(build);
@@ -625,337 +243,10 @@ fn resolve_build(
     }
 }
 
-/// The `.bed` files of a local directory of PLINK 1 filesets, such as one per
-/// chromosome, in natural order; `None` when `path` is not a directory holding
-/// any. A directory holding VCF or BCF files stays with the variant reader, as
-/// before, whatever else it holds.
-fn plink_fileset_directory(path: &Path) -> Result<Option<Vec<PathBuf>>, SexInferenceError> {
-    if !path.is_dir() || crate::files::list_variant_paths(path).is_ok_and(|files| !files.is_empty())
-    {
-        return Ok(None);
-    }
-    let mut beds = Vec::new();
-    for entry in std::fs::read_dir(path)? {
-        let bed = entry?.path();
-        // `gnomon score` leaves `<stem>.sorted.*` caches beside its inputs.
-        if bed.is_file()
-            && bed.extension().is_some_and(|ext| ext == "bed")
-            && !bed
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .is_some_and(|stem| stem.ends_with(".sorted"))
-        {
-            beds.push(bed);
-        }
-    }
-    if beds.is_empty() {
-        return Ok(None);
-    }
-    beds.sort_by(|a, b| natord::compare(&a.to_string_lossy(), &b.to_string_lossy()));
-    Ok(Some(beds))
-}
-
-/// Filesets counted together must list the same samples, in the same order.
-fn ensure_same_samples(
-    directory: &Path,
-    filesets: &[PlinkDataset],
-) -> Result<(), SexInferenceError> {
-    let Some((first, rest)) = filesets.split_first() else {
-        return Ok(());
-    };
-    for other in rest {
-        let same = first.samples().len() == other.samples().len()
-            && first
-                .samples()
-                .iter()
-                .zip(other.samples())
-                .all(|(a, b)| a.family_id == b.family_id && a.individual_id == b.individual_id);
-        if !same {
-            return Err(SexInferenceError::MismatchedFilesetSamples {
-                directory: directory.display().to_string(),
-                first: first.fam_path().display().to_string(),
-                other: other.fam_path().display().to_string(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn collect_inference(
-    dataset: &GenotypeDataset,
-    selection: &SexVariantSelection,
-    show_progress: bool,
-) -> Result<Vec<SexInferenceRecord>, SexInferenceError> {
-    let sample_ids: Vec<String> = dataset
-        .samples()
-        .iter()
-        .map(|record| record.individual_id.clone())
-        .collect();
-    let n_samples = sample_ids.len();
-
-    let build = selection.build;
-    let platform = derive_platform_definition(&selection.keys, build);
-    ensure_informative_platform(&platform)?;
-    let config = InferenceConfig {
-        build,
-        platform,
-        thresholds: None,
-    };
-    let mut accumulators: Vec<SexInferenceAccumulator> = (0..n_samples)
-        .map(|_| SexInferenceAccumulator::new(config))
-        .collect();
-
-    let mut block_source =
-        dataset.block_source_with_plan(SelectionPlan::ByIndices(selection.indices.clone()))?;
-    // A haploid call is hemizygous, never heterozygous. Read it as the homozygous
-    // call a PLINK import makes of it, so a call of 1 below means two alleles.
-    // Where a record has calls, read them, not the dosage beside them, as
-    // plink2's VCF import does.
-    if let DatasetBlockSource::Variants(source) = &mut block_source {
-        source.count_haploid_calls_as_homozygous();
-        source.read_calls_over_dosages();
-    }
-    let total_variants = selection.keys.len();
-    let block_capacity = 256usize;
-    let mut storage = vec![f64::NAN; block_capacity * n_samples];
-    let mut processed = 0usize;
-    let mut progress = TermsProgress::new(total_variants, show_progress);
-
-    while processed < total_variants {
-        progress.update(processed, total_variants);
-        let capacity = block_capacity.min(total_variants - processed);
-        let slice_len = capacity * n_samples;
-        let filled = block_source.next_block_into(capacity, &mut storage[..slice_len])?;
-        if filled == 0 {
-            return Err(SexInferenceError::VariantUnderflow {
-                expected: total_variants,
-                observed: processed,
-            });
-        }
-        if processed + filled > total_variants {
-            return Err(SexInferenceError::VariantOverflow {
-                expected: total_variants,
-                observed: processed + filled,
-            });
-        }
-
-        for local_idx in 0..filled {
-            let selected = &selection.keys[processed + local_idx];
-            let chrom = selected.chrom;
-            let pos = selected.position;
-            let column_offset = local_idx * n_samples;
-
-            for sample_idx in 0..n_samples {
-                let Some(call) = hard_call(storage[column_offset + sample_idx]) else {
-                    continue;
-                };
-                let info = VariantInfo {
-                    chrom,
-                    pos,
-                    is_heterozygous: call == 1.0,
-                };
-                accumulators[sample_idx].process_variant(&info);
-            }
-        }
-
-        processed += filled;
-    }
-    progress.finish(total_variants);
-
-    if processed < total_variants {
-        return Err(SexInferenceError::VariantUnderflow {
-            expected: total_variants,
-            observed: processed,
-        });
-    }
-
-    finalize_records(
-        accumulators
-            .into_iter()
-            .zip(sample_ids)
-            .map(|(accumulator, individual_id)| {
-                Ok(SexInferenceRecord {
-                    individual_id,
-                    inference: accumulator.finish()?,
-                })
-            }),
-        &platform,
-    )
-}
-
-/// plink2's default `--hard-call-threshold`: a dosage farther than this from
-/// every allele count imports as a missing call.
-const HARD_CALL_THRESHOLD: f64 = 0.1;
-
-/// The call a dosage imports as in plink2: the allele count nearest to it, if
-/// within [`HARD_CALL_THRESHOLD`], and otherwise none. A call decoded from GT is
-/// an allele count already, and imports as itself.
-fn hard_call(dosage: f64) -> Option<f64> {
-    let call = dosage.round();
-    ((dosage - call).abs() <= HARD_CALL_THRESHOLD).then_some(call)
-}
-
-/// The packed PLINK 1 rows [`collect_packed_inference`] counts, and the number of
-/// rows numbered before them.
-struct PackedPart {
-    bed: BedSource,
-    bytes_per_variant: usize,
-    n_variants: usize,
-    first_row: usize,
-}
-
-impl PackedPart {
-    fn bed(dataset: &PlinkDataset, first_row: usize) -> Self {
-        Self {
-            bed: dataset.bed_source().clone(),
-            bytes_per_variant: dataset.bytes_per_variant(),
-            n_variants: dataset.n_variants(),
-            first_row,
-        }
-    }
-
-    /// A `.pgen`'s rows, as the PLINK 1 bytes they decode to, which
-    /// [`collect_inference`] decodes to the same calls.
-    fn pgen(dataset: &PgenDataset) -> Self {
-        Self {
-            bed: dataset.bed_source(),
-            bytes_per_variant: dataset.bytes_per_variant(),
-            n_variants: dataset.n_variants(),
-            first_row: 0,
-        }
-    }
-}
-
-/// [`collect_inference`] for PLINK 1 filesets, one or several read as one, and
-/// for a `.pgen`. The calls are counted directly on the packed rows, and only
-/// the rows that feed a counter are read; see `sex_counts`.
-fn collect_packed_inference(
-    samples: &[SampleRecord],
-    parts: &[PackedPart],
-    selection: &SexVariantSelection,
-    show_progress: bool,
-) -> Result<Vec<SexInferenceRecord>, SexInferenceError> {
-    let (config, selected) = counted_selection(selection)?;
-    let loci: Vec<(usize, LocusClass)> = selected
-        .iter()
-        .filter_map(|&(index, class)| class.map(|class| (index, class)))
-        .collect();
-
-    if parts.is_empty() {
-        return Ok(Vec::new());
-    }
-    let total_variants = selection.keys.len();
-    let mut progress = TermsProgress::new(total_variants, show_progress);
-    let mut evidence = vec![EvidenceCounts::default(); samples.len()];
-    let mut counted_before = 0;
-    for part in parts {
-        let end_row = part.first_row + part.n_variants;
-        let part_loci: Vec<(usize, LocusClass)> = loci
-            .iter()
-            .filter(|&&(index, _)| (part.first_row..end_row).contains(&index))
-            .map(|&(index, class)| (index - part.first_row, class))
-            .collect();
-        if part_loci.is_empty() {
-            continue;
-        }
-        let rows = BedRows::new(
-            &part.bed,
-            part.bytes_per_variant,
-            part.n_variants,
-            samples.len(),
-        );
-        let part_evidence = count_evidence(&rows, &part_loci, |counted| {
-            progress.update(counted_before + counted, total_variants)
-        })
-        .map_err(|err| GenotypeIoError::from(PlinkIoError::from(err)))?;
-        counted_before += part_loci.len();
-        // Every counter is a count of calls, so the filesets' counts add.
-        for (total, counts) in evidence.iter_mut().zip(&part_evidence) {
-            total.auto_valid += counts.auto_valid;
-            total.auto_het += counts.auto_het;
-            total.x_par_valid += counts.x_par_valid;
-            total.x_par_het += counts.x_par_het;
-            total.x_non_par_valid += counts.x_non_par_valid;
-            total.x_non_par_het += counts.x_non_par_het;
-            total.y_par_valid += counts.y_par_valid;
-            total.y_non_par_valid += counts.y_non_par_valid;
-        }
-    }
-    progress.finish(total_variants);
-
-    records_from_counts(samples, &evidence, &config)
-}
-
-/// [`collect_packed_inference`] for a VCF or BCF that [`VariantScan`] has read:
-/// the selected rows are packed from the files' own bytes. `None` where the
-/// record reader must decode them.
-fn collect_scanned_inference(
-    samples: &[SampleRecord],
-    scan: &VariantScan,
-    selection: &SexVariantSelection,
-    show_progress: bool,
-) -> Result<Option<Vec<SexInferenceRecord>>, SexInferenceError> {
-    let (config, selected) = counted_selection(selection)?;
-    let total_variants = selection.keys.len();
-    let mut progress = TermsProgress::new(total_variants, show_progress);
-    let Some(evidence) = scan.count_evidence(&selected, |counted| {
-        progress.update(counted, total_variants)
-    }) else {
-        return Ok(None);
-    };
-    progress.finish(total_variants);
-    records_from_counts(samples, &evidence, &config).map(Some)
-}
-
-/// The inference configuration of a selection, and every selected row with the
-/// counter it feeds, if any.
-fn counted_selection(
-    selection: &SexVariantSelection,
-) -> Result<(InferenceConfig, Vec<(usize, Option<LocusClass>)>), SexInferenceError> {
-    let build = selection.build;
-    let platform = derive_platform_definition(&selection.keys, build);
-    ensure_informative_platform(&platform)?;
-    let config = InferenceConfig {
-        build,
-        platform,
-        thresholds: None,
-    };
-    let constants = build.algorithm_constants();
-    let selected = selection
-        .indices
-        .iter()
-        .zip(&selection.keys)
-        .map(|(&index, selected)| {
-            (
-                index,
-                LocusClass::of(&constants, selected.chrom, selected.position),
-            )
-        })
-        .collect();
-    Ok((config, selected))
-}
-
-/// Every sample's result from its evidence counts.
-fn records_from_counts(
-    samples: &[SampleRecord],
-    evidence: &[EvidenceCounts],
-    config: &InferenceConfig,
-) -> Result<Vec<SexInferenceRecord>, SexInferenceError> {
-    finalize_records(
-        samples.iter().zip(evidence).map(|(sample, counts)| {
-            Ok(SexInferenceRecord {
-                individual_id: sample.individual_id.clone(),
-                inference: finish_counts(config, counts)?,
-            })
-        }),
-        &config.platform,
-    )
-}
-
 /// True when the Y density cannot separate the sexes in this panel: the panel
 /// carries no Y non-PAR locus, or no sample missed any Y non-PAR locus it carries.
 ///
-/// `derive_platform_definition` defines "attempted" as "present in this file",
+/// [`Selection::platform`] defines "attempted" as "present in this file",
 /// so when every sample called every attempted Y locus the Y call rate is
 /// `observed / observed = 1.0` by construction -- for every sample, of either
 /// sex. It is not a measurement of Y coverage, it is a restatement of the
@@ -1103,7 +394,7 @@ fn y_par_assignment_differs(position: u64) -> bool {
     (2_649_521..=2_781_479).contains(&position) || (56_887_903..=57_217_415).contains(&position)
 }
 
-fn infer_build(loci: &VariantLoci) -> BuildEvidence {
+fn infer_build(loci: &[Locus]) -> BuildEvidence {
     // Without a proof, an array whose last X probe sits near the end of the
     // chromosome tells the builds apart by where that end is.
     const GRCH38_THRESHOLD: u64 = 155_700_000;
@@ -1112,17 +403,21 @@ fn infer_build(loci: &VariantLoci) -> BuildEvidence {
     let mut max_x = None;
     let mut max_y = None;
     let mut contested = false;
-    for (&chrom, &position) in loci.chroms.iter().zip(&loci.positions) {
-        match chrom {
-            Some(LocusChromosome::X | LocusChromosome::XPar) => {
-                max_x = max_x.max(Some(position));
-                contested |= x_par_assignment_differs(position);
+    for (chrom, positions) in loci {
+        let last = positions.iter().max().map(|&position| u64::from(position));
+        let mut differs = |differs: fn(u64) -> bool| {
+            contested |= positions.iter().any(|&position| differs(u64::from(position)));
+        };
+        match Region::of(chrom) {
+            Some(Region::X | Region::XPar) => {
+                max_x = max_x.max(last);
+                differs(x_par_assignment_differs);
             }
-            Some(LocusChromosome::Y) => {
-                max_y = max_y.max(Some(position));
-                contested |= y_par_assignment_differs(position);
+            Some(Region::Y) => {
+                max_y = max_y.max(last);
+                differs(y_par_assignment_differs);
             }
-            Some(LocusChromosome::Autosome) | None => {}
+            Some(Region::Autosome) | None => {}
         }
     }
 
@@ -1146,60 +441,6 @@ fn infer_build(loci: &VariantLoci) -> BuildEvidence {
     }
 }
 
-pub(super) fn classify_chromosome(label: &str) -> Option<LocusChromosome> {
-    let trimmed = label.trim();
-    let bytes = trimmed.as_bytes();
-    let stripped = if bytes.len() >= 3
-        && matches!(bytes[0] | 32, b'c')
-        && matches!(bytes[1] | 32, b'h')
-        && matches!(bytes[2] | 32, b'r')
-    {
-        &trimmed[3..]
-    } else {
-        trimmed
-    };
-
-    for (name, chrom) in [
-        ("X", LocusChromosome::X),
-        ("Y", LocusChromosome::Y),
-        ("XY", LocusChromosome::XPar),
-        ("PAR1", LocusChromosome::XPar),
-        ("PAR2", LocusChromosome::XPar),
-    ] {
-        if stripped.eq_ignore_ascii_case(name) {
-            return Some(chrom);
-        }
-    }
-
-    match stripped.parse::<u8>().ok()? {
-        23 => Some(LocusChromosome::X),
-        24 => Some(LocusChromosome::Y),
-        25 => Some(LocusChromosome::XPar),
-        chrom if (1..=22).contains(&chrom) => Some(LocusChromosome::Autosome),
-        _ => None,
-    }
-}
-
-fn derive_platform_definition(keys: &[SelectedVariant], build: GenomeBuild) -> PlatformDefinition {
-    let mut n_attempted_autosomes = 0u64;
-    let mut n_attempted_y_nonpar = 0u64;
-
-    for selected in keys {
-        match selected.chrom {
-            Chromosome::Autosome => n_attempted_autosomes += 1,
-            Chromosome::Y if build.is_in_y_non_par(selected.position) => {
-                n_attempted_y_nonpar += 1
-            }
-            _ => {}
-        }
-    }
-
-    PlatformDefinition {
-        n_attempted_autosomes,
-        n_attempted_y_nonpar,
-    }
-}
-
 fn ensure_informative_platform(platform: &PlatformDefinition) -> Result<(), SexInferenceError> {
     if platform.n_attempted_autosomes == 0 {
         return Err(SexInferenceError::InsufficientInformativeVariants {
@@ -1213,53 +454,54 @@ fn ensure_informative_platform(platform: &PlatformDefinition) -> Result<(), SexI
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::Chrom;
+    use crate::reader::bgzf::compress;
+    use infer_sex::{Chromosome, SexInferenceAccumulator, VariantInfo};
+    use std::collections::HashSet;
     use std::fs::File;
     use std::io::BufWriter;
     use tempfile::tempdir;
 
+    /// A run for each row, on the chromosome of that label.
+    fn loci(rows: &[(&str, u32)]) -> Vec<Locus> {
+        rows.iter().map(|&(label, position)| (Chrom::parse(label), vec![position])).collect()
+    }
+
     #[test]
-    fn classify_chromosome_recognizes_common_labels() {
-        assert_eq!(classify_chromosome("X"), Some(LocusChromosome::X));
-        assert_eq!(classify_chromosome("chrX"), Some(LocusChromosome::X));
-        assert_eq!(classify_chromosome("Y"), Some(LocusChromosome::Y));
-        assert_eq!(classify_chromosome("chrY"), Some(LocusChromosome::Y));
-        assert_eq!(classify_chromosome("1"), Some(LocusChromosome::Autosome));
-        assert_eq!(
-            classify_chromosome("chr22"),
-            Some(LocusChromosome::Autosome)
-        );
-        for label in ["25", "XY", "xy", "chrXY", "PAR1", "PAR2", "chrPAR2", "par1"] {
-            assert_eq!(
-                classify_chromosome(label),
-                Some(LocusChromosome::XPar),
-                "{label}"
-            );
+    fn a_region_is_known_by_every_label_it_has() {
+        for (region, labels) in [
+            (Some(Region::X), &["X", "chrX", "x", "23"][..]),
+            (Some(Region::Y), &["Y", "chrY", "24"]),
+            (Some(Region::Autosome), &["1", "chr22", "01"]),
+            (Some(Region::XPar), &["25", "XY", "xy", "chrXY", "PAR1", "PAR2", "chrPAR2", "par1"]),
+            (None, &["MT", "26", "PAR3", "0", "chrUn_gl000220"]),
+        ] {
+            for label in labels {
+                assert_eq!(Region::of(&Chrom::parse(label)), region, "{label}");
+            }
         }
-        assert_eq!(classify_chromosome("MT"), None);
-        assert_eq!(classify_chromosome("26"), None);
-        assert_eq!(classify_chromosome("PAR3"), None);
     }
 
     #[test]
     fn infer_build_detects_build_thresholds() {
-        let loci = VariantLoci::from_keys(&[VariantKey::new("chrX", 155_800_000)]);
+        let runs = loci(&[("chrX", 155_800_000)]);
         assert_eq!(
-            infer_build(&loci),
+            infer_build(&runs),
             BuildEvidence::Proven(GenomeBuild::Build38)
         );
 
-        let loci = VariantLoci::from_keys(&[VariantKey::new("X", 155_000_000)]);
+        let runs = loci(&[("X", 155_000_000)]);
         assert_eq!(
-            infer_build(&loci),
+            infer_build(&runs),
             BuildEvidence::Guessed {
                 build: GenomeBuild::Build37,
                 contested: true
             }
         );
 
-        let loci = VariantLoci::from_keys(&[VariantKey::new("X", 154_910_000)]);
+        let runs = loci(&[("X", 154_910_000)]);
         assert_eq!(
-            infer_build(&loci),
+            infer_build(&runs),
             BuildEvidence::Guessed {
                 build: GenomeBuild::Build37,
                 contested: false
@@ -1267,7 +509,7 @@ mod tests {
         );
 
         assert_eq!(
-            infer_build(&VariantLoci::default()),
+            infer_build(&[]),
             BuildEvidence::Guessed {
                 build: GenomeBuild::Build38,
                 contested: false
@@ -1282,25 +524,21 @@ mod tests {
     #[test]
     fn x_positions_past_grch37_chrx_prove_build38() {
         for max_x in [155_270_561, 155_500_000, 155_683_512, 155_699_751] {
-            let loci = VariantLoci::from_keys(&[
-                VariantKey::new("X", 2_750_000),
-                VariantKey::new("X", max_x),
+            let runs = loci(&[
+                ("X", 2_750_000),
+                ("X", max_x),
             ]);
             assert_eq!(
-                infer_build(&loci),
+                infer_build(&runs),
                 BuildEvidence::Proven(GenomeBuild::Build38),
                 "max X {max_x}"
             );
-            let selection = SexVariantSelection::from_loci(&loci, GenomeBuild::Build38);
-            assert_eq!(
-                selection.indices,
-                vec![0, 1],
-                "both rows are non-PAR X in GRCh38"
-            );
+            let selection = Selection::from_loci(&runs, GenomeBuild::Build38);
+            assert_eq!(selection.rows(), 2, "both rows are non-PAR X in GRCh38");
         }
-        let loci = VariantLoci::from_keys(&[VariantKey::new("X", 155_270_560)]);
+        let runs = loci(&[("X", 155_270_560)]);
         assert_eq!(
-            infer_build(&loci),
+            infer_build(&runs),
             BuildEvidence::Guessed {
                 build: GenomeBuild::Build37,
                 contested: false
@@ -1311,32 +549,32 @@ mod tests {
 
     #[test]
     fn a_long_y_proves_build37_and_conflicts_with_a_long_x() {
-        let loci = VariantLoci::from_keys(&[VariantKey::new("Y", 58_000_000)]);
+        let runs = loci(&[("Y", 58_000_000)]);
         assert_eq!(
-            infer_build(&loci),
+            infer_build(&runs),
             BuildEvidence::Proven(GenomeBuild::Build37)
         );
 
-        let loci = VariantLoci::from_keys(&[
-            VariantKey::new("X", 155_500_000),
-            VariantKey::new("Y", 58_000_000),
+        let runs = loci(&[
+            ("X", 155_500_000),
+            ("Y", 58_000_000),
         ]);
         assert_eq!(
-            infer_build(&loci),
+            infer_build(&runs),
             BuildEvidence::Conflict {
                 max_x: 155_500_000,
                 max_y: 58_000_000
             }
         );
         assert!(matches!(
-            resolve_build(None, &loci),
+            resolve_build(None, &runs),
             Err(SexInferenceError::ConflictingBuildEvidence {
                 max_x: 155_500_000,
                 max_y: 58_000_000
             })
         ));
         assert_eq!(
-            resolve_build(Some(GenomeBuild::Build37), &loci).unwrap(),
+            resolve_build(Some(GenomeBuild::Build37), &runs).unwrap(),
             GenomeBuild::Build37,
             "--build overrides the evidence"
         );
@@ -1344,24 +582,24 @@ mod tests {
 
     #[test]
     fn a_guess_is_contested_only_where_the_par_boundaries_differ() {
-        let loci = VariantLoci::from_keys(&[
-            VariantKey::new("X", 1_000_000),
-            VariantKey::new("Y", 10_000_000),
+        let runs = loci(&[
+            ("X", 1_000_000),
+            ("Y", 10_000_000),
         ]);
         assert_eq!(
-            infer_build(&loci),
+            infer_build(&runs),
             BuildEvidence::Guessed {
                 build: GenomeBuild::Build38,
                 contested: false
             }
         );
         for key in [
-            VariantKey::new("X", 2_700_000),
-            VariantKey::new("Y", 57_000_000),
+            ("X", 2_700_000),
+            ("Y", 57_000_000),
         ] {
-            let loci = VariantLoci::from_keys(&[VariantKey::new("X", 1_000_000), key]);
+            let runs = loci(&[("X", 1_000_000), key]);
             assert_eq!(
-                infer_build(&loci),
+                infer_build(&runs),
                 BuildEvidence::Guessed {
                     build: GenomeBuild::Build38,
                     contested: true
@@ -1376,54 +614,27 @@ mod tests {
     #[test]
     fn par_coded_rows_set_the_build_and_count_only_inside_the_par() {
         let keys = [
-            VariantKey::new("1", 1_000),
-            VariantKey::new("X", 3_000_000),
-            VariantKey::new("X", 155_000_000),
-            VariantKey::new("XY", 1_000_000),
-            VariantKey::new("25", 3_000_000),
-            VariantKey::new("PAR2", 155_800_000),
+            ("1", 1_000),
+            ("X", 3_000_000),
+            ("X", 155_000_000),
+            ("XY", 1_000_000),
+            ("25", 3_000_000),
+            ("PAR2", 155_800_000),
         ];
-        let loci = VariantLoci::from_keys(&keys);
-        assert_eq!(infer_build(&loci).chosen(), Some(GenomeBuild::Build38));
-
-        let selection = SexVariantSelection::from_loci(&loci, GenomeBuild::Build38);
-        assert_eq!(selection.indices, vec![0, 1, 2, 3, 5]);
-        assert!(
-            selection.keys[1..]
-                .iter()
-                .all(|selected| selected.chrom == Chromosome::X)
-        );
+        let runs = loci(&keys);
+        assert_eq!(infer_build(&runs).chosen(), Some(GenomeBuild::Build38));
+        // All but the `25` row, which lies outside the PAR.
+        assert_eq!(Selection::from_loci(&runs, GenomeBuild::Build38).rows(), 5);
     }
 
     #[test]
-    fn platform_definition_counts_autosomes_and_y_nonpar() {
-        let build = GenomeBuild::Build38;
-        let keys = vec![
-            SelectedVariant {
-                position: 1_000,
-                chrom: Chromosome::Autosome,
-            },
-            SelectedVariant {
-                position: 2_000,
-                chrom: Chromosome::Autosome,
-            },
-            SelectedVariant {
-                position: 3_000_000,
-                chrom: Chromosome::Y,
-            },
-            SelectedVariant {
-                position: 56_887_902,
-                chrom: Chromosome::Y,
-            },
-            SelectedVariant {
-                position: 56_887_903,
-                chrom: Chromosome::Y,
-            },
-        ];
-
-        let platform = derive_platform_definition(&keys, build);
-        assert_eq!(platform.n_attempted_autosomes, 2);
-        assert_eq!(platform.n_attempted_y_nonpar, 2);
+    fn a_platform_counts_the_sampled_autosomes_and_y_outside_the_par() {
+        let y = [3_000_000, 56_887_902, 56_887_903];
+        let runs = vec![(Chrom::parse("1"), (10_000..13_000).collect()), (Chrom::parse("Y"), y.to_vec())];
+        let selection = Selection::from_loci(&runs, GenomeBuild::Build38);
+        let platform = selection.platform();
+        assert_eq!((platform.n_attempted_autosomes, platform.n_attempted_y_nonpar), (2_000, 2));
+        assert_eq!(selection.rows(), 2_003);
     }
 
     #[test]
@@ -1450,35 +661,6 @@ mod tests {
             }
             other => panic!("unexpected error: {other:?}"),
         }
-    }
-
-    #[test]
-    fn selection_limits_autosomes_but_keeps_sex_chromosomes() {
-        let build = GenomeBuild::Build38;
-        let mut keys = Vec::new();
-        for i in 0..3000u64 {
-            keys.push(VariantKey::new("1", 10_000 + i));
-        }
-        keys.push(VariantKey::new("X", 3_000_000));
-        keys.push(VariantKey::new("Y", 3_000_000));
-        keys.push(VariantKey::new("Y", 56_887_903));
-
-        let selection = SexVariantSelection::from_loci(&VariantLoci::from_keys(&keys), build);
-
-        assert_eq!(selection.keys.len(), 2003);
-        let indices = &selection.indices;
-        assert_eq!(indices.len(), selection.keys.len());
-        assert!(indices.windows(2).all(|w| w[0] < w[1]));
-        assert!(indices.contains(&0));
-        assert!(indices.contains(&3000));
-        assert!(indices.contains(&3001));
-        assert!(indices.contains(&3002));
-
-        let autosome_indices: Vec<_> = indices.iter().copied().filter(|idx| *idx < 3000).collect();
-        assert_eq!(autosome_indices.len(), 2000);
-        assert!(autosome_indices.contains(&0));
-        assert!(autosome_indices.contains(&1500));
-        assert!(autosome_indices.contains(&2998));
     }
 
     #[test]
@@ -1924,14 +1106,6 @@ mod tests {
         Ok(())
     }
 
-    fn metric_bits(result: &InferenceResult) -> [Option<u64>; 3] {
-        [
-            result.report.y_genome_density.map(f64::to_bits),
-            result.report.x_autosome_het_ratio.map(f64::to_bits),
-            result.report.composite_sex_index.map(f64::to_bits),
-        ]
-    }
-
     /// Writes a PLINK 1 fileset whose rows cover every locus class, every Build38
     /// PAR boundary, loci the accumulator ignores, missing calls and dirty padding
     /// codes, and returns its `.bed` path. Odd samples look male, even samples
@@ -2015,225 +1189,141 @@ mod tests {
         Ok(prefix.with_extension("bed"))
     }
 
-    /// The packed path must reproduce the accumulator path record for record,
-    /// down to the bits of every metric.
+    /// A row as a test reads it: its chromosome, its position and each sample's copies of its
+    /// second allele.
+    type Row = (String, u32, Vec<Option<u8>>);
+
+    /// The rows of the fileset at `bed`, read a call at a time.
+    fn bed_rows(bed: &Path, n_samples: usize) -> Vec<Row> {
+        let bim = std::fs::read_to_string(bed.with_extension("bim")).expect("bim");
+        let calls = std::fs::read(bed).expect("bed");
+        let rows = bim.lines().zip(calls[3..].chunks_exact(n_samples.div_ceil(4)));
+        rows.map(|(line, row)| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            let code = |sample: usize| usize::from(row[sample / 4] >> (2 * (sample % 4)) & 3);
+            let copies = (0..n_samples).map(|sample| [Some(0), None, Some(1), Some(2)][code(sample)]);
+            (fields[0].to_string(), fields[3].parse().expect("position"), copies.collect())
+        })
+        .collect()
+    }
+
+    /// A row for each ALT of the VCF `text`, read a GT at a time.
+    fn vcf_rows(text: &str) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for line in text.lines().filter(|line| !line.starts_with('#')) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            for (alt, _) in (1..).zip(fields[4].split(',').filter(|alt| *alt != ".")) {
+                let copies = fields[9..].iter().map(|column| {
+                    let gt = column.split(':').next().filter(|_| fields[8].starts_with("GT"))?;
+                    let alleles = gt.split(['/', '|']).map(|allele| allele.parse::<usize>().ok());
+                    let alleles = alleles.collect::<Option<Vec<usize>>>()?;
+                    let copies = alleles.iter().filter(|&&allele| allele == alt).count() as u8;
+                    [None, Some(2 * copies), Some(copies)].get(alleles.len()).copied().flatten()
+                });
+                rows.push((fields[0].to_string(), fields[1].parse().expect("position"), copies.collect()));
+            }
+        }
+        rows
+    }
+
+    /// What infer_sex's own accumulator makes of `rows`, fed one call after another: those of X
+    /// and Y, and of 2,000 autosomal rows evenly spaced in the file. Each sample is named by
+    /// `initial` and its number.
+    fn expected(rows: &[Row], initial: &str, build: GenomeBuild) -> Vec<SexInferenceRecord> {
+        let region = |row: &Row| Region::of(&Chrom::parse(&row.0));
+        let autosomes: Vec<&Row> = rows.iter().filter(|row| region(row) == Some(Region::Autosome)).collect();
+        let sampled = autosomes.len().min(2_000);
+        let sample = (0..sampled).map(|pick| (Chromosome::Autosome, autosomes[pick * autosomes.len() / sampled]));
+        let constants = build.algorithm_constants();
+        let others = rows.iter().filter_map(|row| match region(row)? {
+            Region::X => Some((Chromosome::X, row)),
+            Region::Y => Some((Chromosome::Y, row)),
+            Region::XPar => constants.is_in_x_par(row.1.into()).then_some((Chromosome::X, row)),
+            Region::Autosome => None,
+        });
+        let fed: Vec<(Chromosome, &Row)> = sample.chain(others).collect();
+        let y_non_par = |&&(chrom, row): &&(Chromosome, &Row)| {
+            chrom == Chromosome::Y && constants.is_in_y_non_par(row.1.into())
+        };
+        let platform = PlatformDefinition {
+            n_attempted_autosomes: sampled as u64,
+            n_attempted_y_nonpar: fed.iter().filter(y_non_par).count() as u64,
+        };
+        let config = InferenceConfig {
+            build,
+            platform,
+            thresholds: None,
+        };
+        let records = (0..rows[0].2.len()).map(|sample| {
+            let mut accumulator = SexInferenceAccumulator::new(config);
+            for &(chrom, (_, pos, calls)) in &fed {
+                if let Some(copies) = calls[sample] {
+                    accumulator.process_variant(&VariantInfo {
+                        chrom,
+                        pos: u64::from(*pos),
+                        is_heterozygous: copies == 1,
+                    });
+                }
+            }
+            Ok(SexInferenceRecord {
+                individual_id: format!("{initial}{sample}"),
+                inference: accumulator.finish()?,
+            })
+        });
+        finalize_records(records, &platform).expect("records")
+    }
+
+    fn infer_path(path: &Path) -> Result<(GenomeBuild, Vec<SexInferenceRecord>), SexInferenceError> {
+        infer(&mut *open_hard_calls(path)?, None, false)
+    }
+
     #[test]
-    fn packed_counts_reproduce_the_accumulator_path() -> Result<(), Box<dyn std::error::Error>> {
+    fn a_fileset_infers_what_its_calls_one_by_one_do() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
         for (n_samples, missing_percent) in [(1, 3), (7, 3), (64, 0), (203, 20)] {
             let bed = write_sex_fixture(dir.path(), n_samples, missing_percent)?;
-            let dataset = GenotypeDataset::open(&bed, None)?;
-            let GenotypeDataset::Plink(plink) = &dataset else {
-                panic!("the fixture is a PLINK 1 fileset");
-            };
-            let keys = dataset.variant_keys_for_plan(&SelectionPlan::All)?;
-            let loci = VariantLoci::from_keys(&keys);
-            assert_eq!(VariantLoci::from_bim(plink)?, loci);
-            let build = infer_build(&loci).chosen().expect("the fixture proves one build");
+            let (build, records) = infer_path(&bed)?;
             assert_eq!(build, GenomeBuild::Build38);
-            let selection = SexVariantSelection::from_loci(&loci, build);
-            let expected = collect_inference(&dataset, &selection, false)?;
-            let packed = collect_packed_inference(
-                plink.samples(),
-                &[PackedPart::bed(plink, 0)],
-                &selection,
-                false,
-            )?;
-
-            assert_eq!(packed.len(), n_samples);
-            assert_eq!(expected.len(), n_samples);
-            for (packed, expected) in packed.iter().zip(&expected) {
-                assert_eq!(packed.individual_id, expected.individual_id);
-                assert_eq!(
-                    packed.inference, expected.inference,
-                    "{n_samples} samples, {missing_percent}% missing"
-                );
-                assert_eq!(
-                    metric_bits(&packed.inference),
-                    metric_bits(&expected.inference)
-                );
-            }
-            let calls: HashSet<&str> = packed
-                .iter()
-                .map(|record| sex_label(record.inference.final_call))
-                .collect();
+            let expected = expected(&bed_rows(&bed, n_samples), "I", build);
+            assert_eq!(records, expected, "{n_samples} samples, {missing_percent}% missing");
+            let calls: HashSet<&str> =
+                records.iter().map(|record| sex_label(record.inference.final_call)).collect();
             // A saturated panel is called on X, which separates the fixture's sexes too.
-            if n_samples > 1 {
-                assert_eq!(calls, HashSet::from(["male", "female"]));
+            assert!(n_samples == 1 || calls == HashSet::from(["male", "female"]));
+        }
+        Ok(())
+    }
+
+    /// Rows that share positions, in runs out of order and taken up again, are sampled and
+    /// counted by their places in the file.
+    #[test]
+    fn a_shuffled_fileset_infers_what_its_calls_one_by_one_do() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let bed = write_sex_fixture(dir.path(), 7, 3)?;
+        let bim_path = bed.with_extension("bim");
+        let bim = std::fs::read_to_string(&bim_path)?;
+        let lines = bim.lines().enumerate().map(|(row, line)| {
+            let mut fields: Vec<String> = line.split('\t').map(str::to_string).collect();
+            if row < 2_600 {
+                fields[0] = (1 + row * 7 / 2_600 % 3).to_string();
+                fields[3] = (1_000 + row * 37 % 400).to_string();
             }
-        }
-        Ok(())
-    }
-
-    /// A `.pgen`'s loci read with its variant plan are the loci of its virtual `.bim`
-    /// keys, row for row.
-    #[test]
-    fn pgen_loci_read_with_the_plan_are_the_loci_of_its_keys()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata/xy_sex.pgen");
-        let (dataset, rows) =
-            GenotypeDataset::open_with_pvar_rows(&path, Some(PgenGenomeBuild::Grch38))?;
-        let keys = dataset.variant_keys_for_plan(&SelectionPlan::All)?;
-        assert!(!keys.is_empty());
-        assert_eq!(VariantLoci::from_pvar_rows(&rows), VariantLoci::from_keys(&keys));
-        Ok(())
-    }
-
-    /// A `.pgen` counted on the PLINK 1 rows it decodes to must reproduce the
-    /// accumulator path over the same decoded calls, down to the metric bits.
-    #[test]
-    fn packed_pgen_counts_reproduce_the_accumulator_path() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata/xy_sex.pgen");
-        let dataset = GenotypeDataset::open(&path, Some(PgenGenomeBuild::Grch38))?;
-        let GenotypeDataset::Pgen(pgen) = &dataset else {
-            panic!("the fixture is a .pgen");
-        };
-        let loci = VariantLoci::from_keys(&dataset.variant_keys_for_plan(&SelectionPlan::All)?);
-        let selection = SexVariantSelection::from_loci(&loci, GenomeBuild::Build38);
-        let expected = collect_inference(&dataset, &selection, false)?;
-        let packed =
-            collect_packed_inference(pgen.samples(), &[PackedPart::pgen(pgen)], &selection, false)?;
-        assert_eq!(packed.len(), 8);
-        assert_eq!(expected.len(), 8);
-        for (packed, expected) in packed.iter().zip(&expected) {
-            assert_eq!(packed.individual_id, expected.individual_id);
-            assert_eq!(packed.inference, expected.inference);
-            assert_eq!(
-                metric_bits(&packed.inference),
-                metric_bits(&expected.inference)
-            );
-        }
-        Ok(())
-    }
-
-    /// The `.bim` scan must classify every label as the normalized keys do,
-    /// including spellings that only resolve after normalization.
-    #[test]
-    fn bim_loci_classify_labels_like_normalized_keys() -> Result<(), Box<dyn std::error::Error>> {
-        let labels = [
-            "1",
-            "01",
-            "+1",
-            "chr1",
-            "CHR01",
-            "chrchr1",
-            "22",
-            "23",
-            "+23",
-            "chr+23",
-            "024",
-            "x",
-            "chrX",
-            "ChRx",
-            "chrchrX",
-            "X",
-            "Y",
-            "chry",
-            "25",
-            "XY",
-            "PAR1",
-            "MT",
-            "chrM",
-            "0",
-            "-1",
-            "256",
-            "chrUn_gl000220",
-            "1",
-            "X",
-        ];
-        let dir = tempdir()?;
-        let prefix = dir.path().join("labels");
-        let mut bim = BufWriter::new(File::create(prefix.with_extension("bim"))?);
-        for (index, label) in labels.iter().enumerate() {
-            writeln!(bim, "{label}\tv{index}\t0\t{}\tA\tG", 1_000 + index)?;
-        }
-        bim.flush()?;
-        let mut fam = BufWriter::new(File::create(prefix.with_extension("fam"))?);
-        writeln!(fam, "F0\tI0\t0\t0\t0\t-9")?;
-        fam.flush()?;
-        let mut bed = BufWriter::new(File::create(prefix.with_extension("bed"))?);
-        bed.write_all(&[0x6c, 0x1b, 0x01])?;
-        bed.write_all(&vec![0u8; labels.len()])?;
-        bed.flush()?;
-
-        let dataset = GenotypeDataset::open(prefix.with_extension("bed"), None)?;
-        let GenotypeDataset::Plink(plink) = &dataset else {
-            panic!("the fixture is a PLINK 1 fileset");
-        };
-        let keys = dataset.variant_keys_for_plan(&SelectionPlan::All)?;
-        let from_bim = VariantLoci::from_bim(plink)?;
-        assert_eq!(from_bim, VariantLoci::from_keys(&keys));
-        assert_eq!(from_bim.chroms[2], Some(LocusChromosome::Autosome));
-        assert_eq!(from_bim.chroms[5], Some(LocusChromosome::Autosome));
-        assert_eq!(from_bim.chroms[14], Some(LocusChromosome::X));
-        assert_eq!(from_bim.chroms[18], Some(LocusChromosome::XPar));
-        assert_eq!(from_bim.chroms[19], Some(LocusChromosome::XPar));
-        assert_eq!(from_bim.chroms[20], Some(LocusChromosome::XPar));
-        assert_eq!(from_bim.chroms[21], None);
-        Ok(())
-    }
-
-    /// The mapped scan must find the rows the record reader finds, on any
-    /// chunking and whatever the line endings, separators and blank lines.
-    #[test]
-    fn mapped_bim_scan_reads_what_the_record_reader_reads() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let lines = [
-            "1\tv0\t0\t1000\tA\tG\n",
-            "1 v1 0  1001 A G\r\n",
-            "\n",
-            "   \t\r\n",
-            "chr1\x0bv2\x0b0\x0b+1002\x0bA\x0bG\n",
-            "1\u{a0}v3\u{a0}0\u{a0}1003\u{a0}A\u{a0}G\n",
-            "X\tv4\t0\t155800000\tA\tG\n",
-            "25\tv5\t0\t155900000\tA\tG\r\n",
-            "Y\tv6\t0\t3000000\tA\tG",
-        ];
-        let dir = tempdir()?;
-        let prefix = dir.path().join("scan");
-        std::fs::write(prefix.with_extension("bim"), lines.concat())?;
-        std::fs::write(prefix.with_extension("fam"), "F0\tI0\t0\t0\t0\t-9\n")?;
-        std::fs::write(
-            prefix.with_extension("bed"),
-            [0x6c, 0x1b, 0x01, 0, 0, 0, 0, 0, 0, 0],
-        )?;
-
-        let dataset = GenotypeDataset::open(prefix.with_extension("bed"), None)?;
-        let GenotypeDataset::Plink(plink) = &dataset else {
-            panic!("the fixture is a PLINK 1 fileset");
-        };
-        let mut expected = VariantLoci::default();
-        plink.for_each_variant_position(|label, position| {
-            expected.chroms.push(classify_chromosome(
-                &VariantKey::new(label, position).chromosome,
-            ));
-            expected.positions.push(position);
-        })?;
-        assert_eq!(
-            expected.positions,
-            [1000, 1001, 1002, 1003, 155_800_000, 155_900_000, 3_000_000]
-        );
-        for chunk_bytes in [1, 2, 7, 64, BIM_SCAN_CHUNK_BYTES] {
-            assert_eq!(
-                VariantLoci::scan_local_bim(plink, chunk_bytes).as_ref(),
-                Some(&expected),
-                "{chunk_bytes}-byte chunks"
-            );
-        }
-        assert_eq!(VariantLoci::from_bim(plink)?, expected);
+            fields.join("\t") + "\n"
+        });
+        std::fs::write(&bim_path, lines.collect::<String>())?;
+        let (build, records) = infer_path(&bed)?;
+        assert_eq!(records, expected(&bed_rows(&bed, 7), "I", build));
         Ok(())
     }
 
     /// A directory of per-chromosome PLINK filesets must infer exactly what the
-    /// same rows in one fileset infer, filesets whose samples differ are refused,
-    /// and a directory that also holds VCF files stays with the variant reader.
+    /// same rows in one fileset infer, and filesets whose samples differ are refused.
     #[test]
     fn per_chromosome_filesets_infer_what_one_fileset_infers()
     -> Result<(), Box<dyn std::error::Error>> {
         let merged_dir = tempdir()?;
         let bed = write_sex_fixture(merged_dir.path(), 64, 3)?;
-        let (_, expected_build, expected) = infer_records(&bed, None, false)?;
+        let expected = infer_path(&bed)?;
 
         // Split the fixture at every change of chromosome label, as per-chromosome
         // exports are, naming the parts `<stem>.chr<label>`.
@@ -2262,34 +1352,33 @@ mod tests {
         }
         assert!(parts.len() > 20, "the fixture spans many chromosomes");
 
-        let (output, build, records) = infer_records(split_dir.path(), None, false)?;
-        assert_eq!(output, split_dir.path().join("sex.tsv"));
-        assert_eq!(build, expected_build);
-        assert_eq!(records.len(), expected.len());
-        for (record, expected) in records.iter().zip(&expected) {
-            assert_eq!(record.individual_id, expected.individual_id);
-            assert_eq!(record.inference, expected.inference);
-            assert_eq!(
-                metric_bits(&record.inference),
-                metric_bits(&expected.inference)
-            );
-        }
-
-        // A directory the variant reader can read stays with it.
-        let vcf = split_dir.path().join("calls.vcf.gz");
-        std::fs::write(&vcf, b"")?;
-        assert!(plink_fileset_directory(split_dir.path())?.is_none());
-        std::fs::remove_file(&vcf)?;
+        assert_eq!(default_output(split_dir.path()), split_dir.path().join("sex.tsv"));
+        assert_eq!(infer_path(split_dir.path())?, expected);
 
         std::fs::write(
             split_dir.path().join("fixture.chrY.fam"),
             fam.replacen("I0", "J0", 1),
         )?;
-        match infer_records(split_dir.path(), None, false) {
-            Err(SexInferenceError::MismatchedFilesetSamples { .. }) => {}
-            other => panic!("filesets with different samples must be refused, got {other:?}"),
-        }
+        let refusal = infer_path(split_dir.path()).expect_err("filesets of different samples");
+        assert!(refusal.to_string().contains("does not list the people"), "{refusal}");
         Ok(())
+    }
+
+    #[test]
+    fn a_table_goes_beside_its_genotypes() {
+        let dir = tempdir().expect("tempdir");
+        for (input, table) in [("a.chr1.bim", "a.chr1"), ("a.chr1", "a.chr1"), ("a.chr1.vcf.gz", "a.chr1")] {
+            assert_eq!(default_output(&dir.path().join(input)), dir.path().join(format!("{table}.sex.tsv")));
+        }
+        for (input, table) in [
+            ("gs://bucket/a.chr1.bed", "a.chr1.sex.tsv"),
+            ("gs://bucket/a.chr1", "a.chr1.sex.tsv"),
+            ("gs://bucket/a.chr1.pgen", "a.chr1.sex.tsv"),
+            ("gs://bucket/cohort/*", "cohort.sex.tsv"),
+            ("https://host/a.chr1.vcf.gz", "a.chr1.sex.tsv"),
+        ] {
+            assert_eq!(default_output(Path::new(input)), Path::new(table), "{input}");
+        }
     }
 
     /// PAR rows under a code of their own -- PLINK's `25` and `XY`, plink2's
@@ -2298,12 +1387,8 @@ mod tests {
     fn par_coded_rows_infer_what_the_rows_coded_x_infer() -> Result<(), Box<dyn std::error::Error>>
     {
         let reference_dir = tempdir()?;
-        let (_, expected_build, expected) = infer_records(
-            &write_sex_fixture(reference_dir.path(), 64, 3)?,
-            None,
-            false,
-        )?;
-        let constants = expected_build.algorithm_constants();
+        let expected = infer_path(&write_sex_fixture(reference_dir.path(), 64, 3)?)?;
+        let constants = expected.0.algorithm_constants();
         for par_label in ["25", "XY", "chrXY", "PAR1/PAR2"] {
             let dir = tempdir()?;
             let bed = write_sex_fixture(dir.path(), 64, 3)?;
@@ -2325,23 +1410,12 @@ mod tests {
             }
             std::fs::write(&bim_path, relabelled)?;
 
-            let (_, build, records) = infer_records(&bed, None, false)?;
-            assert_eq!(build, expected_build, "{par_label}");
-            assert_eq!(records.len(), expected.len());
-            for (record, expected) in records.iter().zip(&expected) {
-                assert_eq!(record.individual_id, expected.individual_id);
-                assert_eq!(record.inference, expected.inference, "{par_label}");
-                assert_eq!(
-                    metric_bits(&record.inference),
-                    metric_bits(&expected.inference)
-                );
-            }
+            assert_eq!(infer_path(&bed)?, expected, "{par_label}");
         }
         Ok(())
     }
 
-    /// A VCF whose records cover the shapes the byte-level reader must read as the
-    /// record reader reads them: multiallelic sites and sites without an ALT;
+    /// A VCF whose records cover many shapes: multiallelic sites and sites without an ALT;
     /// phased, haploid, partly missing and, with `with_triploids`, triploid calls;
     /// GT beside DS; X and Y rows outside both PAR intervals, in PAR1 and in the
     /// non-PAR body; and a contig sex inference ignores. Odd samples look male.
@@ -2415,28 +1489,6 @@ mod tests {
         text
     }
 
-    /// `text` as BGZF blocks of at most `block_len` bytes, then the empty EOF block.
-    fn bgzf(text: &[u8], block_len: usize) -> Vec<u8> {
-        let mut out = Vec::new();
-        for chunk in text.chunks(block_len).chain(std::iter::once(&[][..])) {
-            let mut encoder =
-                flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
-            encoder.write_all(chunk).expect("deflate");
-            let data = encoder.finish().expect("finish deflate");
-            let mut crc = flate2::Crc::new();
-            crc.update(chunk);
-            out.extend_from_slice(&[
-                0x1f, 0x8b, 0x08, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x06, 0x00, b'B', b'C',
-                0x02, 0x00,
-            ]);
-            out.extend_from_slice(&u16::try_from(data.len() + 25).expect("BSIZE").to_le_bytes());
-            out.extend_from_slice(&data);
-            out.extend_from_slice(&crc.sum().to_le_bytes());
-            out.extend_from_slice(&u32::try_from(chunk.len()).expect("ISIZE").to_le_bytes());
-        }
-        out
-    }
-
     /// Writes the BCF noodles writes from the GT-only VCF at `vcf`, with a missing
     /// call written as the string ".", as bcftools writes one.
     fn write_bcf(vcf: &Path, bcf: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -2471,194 +1523,79 @@ mod tests {
         Ok(())
     }
 
-    /// The byte-level reader must read the loci the key scan reads, and infer
-    /// exactly what the record reader infers, record for record and down to the
-    /// metric bits, reading a plain file in each window size of `windows`.
-    fn assert_scan_reproduces_the_reader(
-        path: &Path,
-        windows: &[usize],
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let dataset = GenotypeDataset::open(path, None)?;
-        let GenotypeDataset::Variants(variants) = &dataset else {
-            panic!("{} is a variant file", path.display());
-        };
-        let loci = VariantLoci::from_keys(&dataset.variant_keys_for_plan(&SelectionPlan::All)?);
-        let build = infer_build(&loci)
-            .chosen()
-            .expect("the fixture settles one build");
-        let selection = SexVariantSelection::from_loci(&loci, build);
-        let expected = collect_inference(&dataset, &selection, false)?;
-        for &window in windows {
-            let context = format!("{} in {window}-byte windows", path.display());
-            let (scanned_loci, scan) = VariantScan::read_in_windows(variants, window)
-                .unwrap_or_else(|| panic!("{context}: the first pass reads the file"));
-            assert_eq!(scanned_loci, loci, "{context}");
-            let records = collect_scanned_inference(dataset.samples(), &scan, &selection, false)?
-                .unwrap_or_else(|| panic!("{context}: the second pass decodes the rows"));
-            assert_eq!(records.len(), expected.len(), "{context}");
-            for (record, expected) in records.iter().zip(&expected) {
-                assert_eq!(record.individual_id, expected.individual_id);
-                assert_eq!(record.inference, expected.inference, "{context}");
-                assert_eq!(
-                    metric_bits(&record.inference),
-                    metric_bits(&expected.inference)
-                );
-            }
-        }
-        Ok(())
-    }
-
     #[test]
-    fn scanned_variants_infer_what_the_record_reader_infers()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn a_vcf_and_a_bcf_infer_what_their_calls_one_by_one_do() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
         let text = messy_vcf(13, true, true);
-        let plain = dir.path().join("messy.vcf");
-        std::fs::write(&plain, &text)?;
-        assert_scan_reproduces_the_reader(&plain, &[1, 7, 64, 4096, 1 << 20])?;
-        // Without the unselected MT record and the newline ahead of it, the file
-        // ends on a selected Y record that the second pass reads to the end of the
-        // file.
-        let (without_mt, mt) = text.trim_end_matches('\n').rsplit_once('\n').unwrap();
-        assert!(mt.starts_with("MT\t"), "{mt}");
-        let unterminated = dir.path().join("unterminated.vcf");
-        std::fs::write(&unterminated, without_mt)?;
-        assert_scan_reproduces_the_reader(&unterminated, &[1, 7, 4096, 1 << 20])?;
-        for block_len in [7, 257, 65_536] {
-            let compressed = dir.path().join(format!("messy_{block_len}.vcf.gz"));
-            std::fs::write(&compressed, bgzf(text.as_bytes(), block_len))?;
-            assert_scan_reproduces_the_reader(&compressed, &[1 << 20])?;
-        }
         let calls = dir.path().join("calls.vcf");
         // noodles' BCF writer pads a short call after each of its alleles, so a
         // record that mixes triploid and diploid calls is written corrupt.
-        std::fs::write(&calls, messy_vcf(13, false, false))?;
-        let bcf = dir.path().join("calls.bcf");
-        write_bcf(&calls, &bcf)?;
-        assert_scan_reproduces_the_reader(&bcf, &[1 << 20])?;
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata/xy_sex.vcf.gz");
-        assert_scan_reproduces_the_reader(&fixture, &[1 << 20])
-    }
-
-    fn assert_same_records(records: &[SexInferenceRecord], expected: &[SexInferenceRecord]) {
-        assert_eq!(records.len(), expected.len());
-        for (record, expected) in records.iter().zip(expected) {
-            assert_eq!(record.individual_id, expected.individual_id);
-            assert_eq!(record.inference, expected.inference);
-            assert_eq!(
-                metric_bits(&record.inference),
-                metric_bits(&expected.inference)
-            );
+        let diploid = messy_vcf(13, false, false);
+        std::fs::write(&calls, &diploid)?;
+        write_bcf(&calls, &dir.path().join("calls.bcf"))?;
+        for (name, bytes) in [
+            ("messy.vcf", text.clone().into_bytes()),
+            ("unterminated.vcf", text.trim_end().as_bytes().to_vec()),
+            ("carriage_returns.vcf", text.replace('\n', "\r\n").into_bytes()),
+            // An ID that is not ASCII.
+            ("named.vcf", text.replacen("\t.\tA", "\trs\u{e9}\tA", 1).into_bytes()),
+            ("small_blocks.vcf.gz", compress(text.as_bytes(), 257)),
+            ("blocks.vcf.gz", compress(text.as_bytes(), 65_000)),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes)?;
+            let (build, records) = infer_path(&path)?;
+            assert_eq!(build, GenomeBuild::Build38, "{name}");
+            assert_eq!(records, expected(&vcf_rows(&text), "S", build), "{name}");
         }
+        let (build, records) = infer_path(&dir.path().join("calls.bcf"))?;
+        assert_eq!(records, expected(&vcf_rows(&diploid), "S", build));
+        Ok(())
     }
 
-    /// What the byte-level reader cannot read as the record reader does goes to
-    /// the record reader, which gives the table, or the refusal, it gives anyway.
+    /// The VCF `text`, its first record holding `columns` from its FORMAT on.
+    fn with_first_columns(text: &str, columns: &str) -> String {
+        let start = text.find("\n1\t").expect("a record") + 1;
+        let end = start + text[start..].find('\n').expect("its end");
+        let site: Vec<&str> = text[start..end].split('\t').take(8).collect();
+        format!("{}{}\t{columns}{}", &text[..start], site.join("\t"), &text[end..])
+    }
+
+    /// One reader decides what a record says, so no shape of record is read by laxer rules: a
+    /// record of too few samples is refused, and a dosage without a GT is called as PLINK 2 does.
     #[test]
-    fn scanned_variants_leave_what_they_cannot_read_to_the_record_reader()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn every_record_is_read_by_the_same_rules() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
+        let path = dir.path().join("edited.vcf");
         let text = messy_vcf(13, true, true);
-        let plain = dir.path().join("plain.vcf");
-        std::fs::write(&plain, &text)?;
-        let (_, build, expected) = infer_records(&plain, None, false)?;
-        let lines: Vec<String> = text.lines().map(str::to_string).collect();
-        let first_record = lines
-            .iter()
-            .position(|line| !line.starts_with('#'))
-            .expect("the fixture has records");
-        let edited = |edit: &dyn Fn(&mut Vec<String>)| {
-            let mut lines = lines.clone();
-            edit(&mut lines);
-            lines.join("\n") + "\n"
+        for (columns, problem) in [
+            ("GT".to_string() + &"\t0/1".repeat(12), "the calls of 12 people, not of 13"),
+            ("GT".to_string() + &"\t0/1".repeat(14), "the calls of 14 people, not of 13"),
+            ("GT\t0/x".to_string() + &"\t0/1".repeat(12), "'0/x' is not a genotype"),
+        ] {
+            std::fs::write(&path, with_first_columns(&text, &columns))?;
+            let refusal = infer_path(&path).expect_err(problem);
+            assert!(refusal.to_string().contains(problem), "{refusal}");
+        }
+
+        let infer_columns = |columns: String| -> Result<Vec<SexInferenceRecord>, Box<dyn std::error::Error>> {
+            std::fs::write(&path, with_first_columns(&text, &columns))?;
+            Ok(infer_path(&path)?.1)
         };
+        let dosages = infer_columns("DS".to_string() + &"\t1.1\t0.3".repeat(6) + "\t1.9")?;
+        assert_eq!(dosages, infer_columns("GT".to_string() + &"\t0/1\t./.".repeat(6) + "\t1/1")?);
 
-        // A non-ASCII ID: the first pass refuses the file, and the record reader
-        // reads it to the same table.
-        let non_ascii = dir.path().join("non_ascii.vcf");
-        std::fs::write(
-            &non_ascii,
-            edited(&|lines| {
-                lines[first_record] = lines[first_record].replacen("\t.\t", "\trs\u{e9}\t", 1)
-            }),
-        )?;
-        let dataset = GenotypeDataset::open(&non_ascii, None)?;
-        let GenotypeDataset::Variants(variants) = &dataset else {
-            panic!("a variant file");
-        };
-        assert!(VariantScan::read(variants).is_none());
-        let (_, non_ascii_build, records) = infer_records(&non_ascii, None, false)?;
-        assert_eq!(non_ascii_build, build);
-        assert_same_records(&records, &expected);
-
-        // A selected autosome with dosages and no GT: the second pass refuses it,
-        // and the record reader decodes the dosages.
-        let dosages = dir.path().join("dosages.vcf");
-        std::fs::write(
-            &dosages,
-            edited(&|lines| {
-                let fields: Vec<&str> = lines[first_record].split('\t').collect();
-                lines[first_record] = fields[..8].join("\t") + "\tDS" + &"\t0.3".repeat(13);
-            }),
-        )?;
-        let dataset = GenotypeDataset::open(&dosages, None)?;
-        let GenotypeDataset::Variants(variants) = &dataset else {
-            panic!("a variant file");
-        };
-        let (loci, scan) = VariantScan::read(variants).expect("the first pass reads the file");
-        let selection = SexVariantSelection::from_loci(&loci, build);
-        assert_eq!(
-            selection.indices.first(),
-            Some(&0),
-            "the edited row is selected"
-        );
-        assert!(collect_scanned_inference(dataset.samples(), &scan, &selection, false)?.is_none());
-        let expected_dosages = collect_inference(&dataset, &selection, false)?;
-        let (_, _, records) = infer_records(&dosages, Some(build), false)?;
-        assert_same_records(&records, &expected_dosages);
-
-        // A GT the genotype parser refuses: the same refusal.
-        let malformed = dir.path().join("malformed.vcf");
-        std::fs::write(
-            &malformed,
-            edited(&|lines| {
-                let mut fields: Vec<String> = lines[first_record]
-                    .split('\t')
-                    .map(str::to_string)
-                    .collect();
-                fields[9] = "0/x".to_string();
-                lines[first_record] = fields.join("\t");
-            }),
-        )?;
-        assert!(infer_records(&malformed, None, false).is_err());
-
-        // A cut BGZF file: the first pass refuses it, and the record reader
-        // reports the cut.
-        let compressed = bgzf(text.as_bytes(), 4096);
+        let compressed = compress(text.as_bytes(), 4_096);
         let cut = dir.path().join("cut.vcf.gz");
         std::fs::write(&cut, &compressed[..compressed.len() - 40])?;
-        let dataset = GenotypeDataset::open(&cut, None)?;
-        let GenotypeDataset::Variants(variants) = &dataset else {
-            panic!("a variant file");
-        };
-        assert!(VariantScan::read(variants).is_none());
-        assert!(infer_records(&cut, None, false).is_err());
+        assert!(infer_path(&cut).is_err());
 
-        // A BCF whose sample blocks hold bytes past their series, as noodles'
-        // writer leaves after a triploid call: the second pass refuses it, and
-        // the record reader reports the bytes it cannot read.
+        // noodles' writer leaves bytes past the series of a triploid call.
         let triploid = dir.path().join("triploid.vcf");
         std::fs::write(&triploid, messy_vcf(13, false, true))?;
         let overrun = dir.path().join("overrun.bcf");
         write_bcf(&triploid, &overrun)?;
-        let dataset = GenotypeDataset::open(&overrun, None)?;
-        let GenotypeDataset::Variants(variants) = &dataset else {
-            panic!("a variant file");
-        };
-        let (loci, scan) = VariantScan::read(variants).expect("the site blocks read");
-        let selection = SexVariantSelection::from_loci(&loci, build);
-        assert!(collect_scanned_inference(dataset.samples(), &scan, &selection, false)?.is_none());
-        assert!(infer_records(&overrun, None, false).is_err());
+        assert!(infer_path(&overrun).is_err());
         Ok(())
     }
 }

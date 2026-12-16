@@ -23,16 +23,25 @@
 //! split site always has the reading whose REF every variant carries.
 //! - One reading: its REF is the site's.
 //! - Several readings: a score row is scored only when every reading gives it the same dose, and
-//!   refused otherwise. A lone variant's doses are its own rows' under every reading; variants read
+//!   left out otherwise. A lone variant's doses are its own rows' under every reading; variants read
 //!   more than one way need an allele that is a prefix of another (an insertion's C and CA). A row
-//!   naming a variant that several undeclared rows of such alleles measure is refused too: they
-//!   could be an insertion and a deletion.
+//!   naming a variant that several undeclared rows of such alleles measure is left out too: they
+//!   could be an insertion and a deletion. Rows that write the two alleles alike, and in one order,
+//!   are one variant. PLINK 1 writes a deletion in an insertion's order only when it is commoner
+//!   than what it deletes from, and then the two rows disagree on everyone with a copy of the REF.
 //! - No reading, as for a probe and its strand complement: the rows are separate measurements, no
 //!   REF is the site's, and a score row counts its effect allele on its own variant's rows.
 //!
+//! One allele alone. Where nobody carries a second allele, a row may leave it unnamed: `0` in a
+//! `.bim`, an ALT of `.` in a VCF, BCF or `.pvar`. Such a row stands for one row for each allele the
+//! score rows at its position put beside the one it holds ([`unseen_alleles`]), so a person's calls
+//! count as they do on a row that names both. Where another row names a variant's two alleles, its
+//! call goes first: an array may have a probe for C>G, which nobody here carries, beside one for
+//! C>T, and only the second sees the T. Alleles are taken as written here as everywhere.
+//!
 //! Score rows. A row naming its other allele names the variant whose trimmed alleles are its own
 //! two, trimmed, on the side its effect allele is on; two variants carrying them (C>CA and CA>C)
-//! are two variants the row cannot tell apart, and it is refused. A row naming none (".") or
+//! are two variants the row cannot tell apart, and it is left out. A row naming none (".") or
 //! candidates ("A/G") names the allele of the site its effect allele is, compared as written with
 //! each variant's trimmed alleles, beside a listed other allele: an ALT of one variant, or the REF,
 //! which a site read one way has once however many variants carry it. Naming more than one allele
@@ -61,6 +70,52 @@ pub(crate) fn trimmed<'a>(reference: &'a str, alternate: &'a str) -> (&'a str, &
             _ => return (reference, alternate),
         }
     }
+}
+
+/// The text of an allele that nobody carries and a row leaves unnamed.
+pub(crate) const UNSEEN: &str = ".";
+
+/// The alleles a row holding `known` alone stands for beside it: each allele that `rows`, the
+/// (effect, other) alleles of the score rows at its position, put there, once, or [`UNSEEN`] when
+/// they put none.
+pub(crate) fn unseen_alleles<'r>(
+    known: &'r str,
+    rows: impl Iterator<Item = (&'r str, &'r str)> + Clone,
+) -> impl Iterator<Item = &'r str> {
+    let named = rows.filter_map(move |(effect, other)| unseen_allele(known, effect, other));
+    let earlier = named.clone();
+    let mut distinct = named
+        .enumerate()
+        .filter(move |&(index, allele)| earlier.clone().take(index).all(|other| other != allele))
+        .map(|(_, allele)| allele)
+        .peekable();
+    let unnamed = distinct.peek().is_none().then_some(UNSEEN);
+    distinct.chain(unnamed)
+}
+
+/// The allele a score row puts beside `known`: the other of its two when one is `known`, or, when
+/// it names no single other allele, a candidate beside its effect allele. `None` when neither is
+/// `known`, and when the other goes on from it: two copies of C at a position say nothing about an
+/// insertion C>CA there.
+fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allele: &'r str) -> Option<&'r str> {
+    let differs = |allele: &&str| !allele.starts_with(known);
+    if names_no_single_other_allele(other_allele) {
+        let mut candidates = other_allele.split('/').filter(|&allele| allele != UNSEEN);
+        return if effect_allele == known {
+            candidates.find(differs)
+        } else {
+            candidates.any(|allele| allele == known).then_some(effect_allele).filter(differs)
+        };
+    }
+    let (effect, other) = trimmed(effect_allele, other_allele);
+    let unseen = if effect == known {
+        other
+    } else if other == known {
+        effect
+    } else {
+        return None;
+    };
+    Some(unseen).filter(differs)
 }
 
 /// Which side of the variant with `reference` and `alternate` a score row names: `Some(true)` the
@@ -142,11 +197,9 @@ pub(crate) enum RowMatch {
     Scores(SiteAllele),
     /// No variant at the site carries the row's alleles.
     NoVariant,
-    /// Two variants carry them, so which one the row means is unknown.
-    Several(usize, usize),
-    /// The site's alleles can be read in more than one way, and the row names a different allele,
-    /// or the REF of differently read variants, in different readings of variant `k`.
-    Unread(usize),
+    /// They are more than one allele of the site, or not the same one in every reading of it, so
+    /// which the row scores is unknown.
+    Several,
 }
 
 /// What the site's rows say about its REF.
@@ -171,8 +224,8 @@ pub(crate) struct Site<'a> {
     reference: SiteReference,
     /// Per variant, whether every reading gives it the same REF.
     settled: Vec<bool>,
-    /// Per variant, whether its rows could be two different variants: several undeclared rows of an
-    /// insertion's alleles, which read as an insertion and a deletion as well.
+    /// Per variant, whether its rows could be two different variants: undeclared rows that write an
+    /// insertion's alleles differently, which read as an insertion and a deletion as well.
     indistinct: Vec<bool>,
     /// A variant one record lists as two of its ALTs.
     listed_twice: Option<usize>,
@@ -212,7 +265,13 @@ impl<'a> Site<'a> {
         let indistinct = pairs
             .iter()
             .zip(&variant_rows)
-            .map(|(&(x, y), rows)| !declared && rows.len() > 1 && x != y && (x.starts_with(y) || y.starts_with(x)))
+            .map(|(&(x, y), measured)| {
+                let written = |row: usize| (rows[row].1, rows[row].2);
+                !declared
+                    && x != y
+                    && (x.starts_with(y) || y.starts_with(x))
+                    && measured.iter().any(|&row| written(row) != written(measured[0]))
+            })
             .collect();
 
         let (reference, chosen, settled) = match read_site(rows, &pairs, &row_variants, declared) {
@@ -309,7 +368,7 @@ impl<'a> Site<'a> {
                 // variant. Two variants carrying a named pair are two variants however they name it.
                 Some(SiteAllele::Reference(_))
                     if effect_only && one_reference && matches!(allele, SiteAllele::Reference(_)) => {}
-                Some(earlier) => return RowMatch::Several(earlier.variant(), allele.variant()),
+                Some(_) => return RowMatch::Several,
             }
         }
         let Some(allele) = found else {
@@ -323,43 +382,7 @@ impl<'a> Site<'a> {
             || (self.reference == SiteReference::Unread
                 && self.variants.len() > 1
                 && (!self.settled[variant] || matches!(allele, SiteAllele::Reference(_))));
-        if unread {
-            return RowMatch::Unread(variant);
-        }
-        RowMatch::Scores(allele)
-    }
-
-    /// The start of the error for a score row that two variants of the site carry, on `rows` of the
-    /// genotypes: which it scores is unknown, and they are different variants. The caller ends it
-    /// with how to keep the one the row means.
-    pub(crate) fn several_error(
-        &self,
-        chromosome: &str,
-        position: u32,
-        effect_allele: &str,
-        other_allele: &str,
-        (first, second): (usize, usize),
-        rows: &str,
-    ) -> String {
-        let (first, second) = (&self.variants[first], &self.variants[second]);
-        format!(
-            "More than one {rows} at {chromosome}:{position} carries the alleles {other_allele} and {effect_allele}, which a score row names, so which {rows} the row scores is unknown. One has REF {} and ALT {}, another REF {} and ALT {}, so they are different variants: keep the one the row means",
-            first.reference, first.alternate, second.reference, second.alternate
-        )
-    }
-
-    /// The error for a score row whose dose depends on how the site's rows are read.
-    pub(crate) fn unread_error(
-        &self,
-        chromosome: &str,
-        position: u32,
-        effect_allele: &str,
-        other_allele: &str,
-        rows: &str,
-    ) -> String {
-        format!(
-            "The {rows} at {chromosome}:{position} do not write which allele is the REF, and their alleles can be read as more than one set of variants, under which a score row naming {effect_allele} and {other_allele} scores different alleles, so which it scores is unknown."
-        )
+        if unread { RowMatch::Several } else { RowMatch::Scores(allele) }
     }
 }
 
@@ -453,14 +476,35 @@ mod tests {
     }
 
     #[test]
+    fn a_row_holding_one_allele_stands_for_each_allele_score_rows_put_beside_it() {
+        let beside = |known: &'static str, rows: &[(&'static str, &'static str)]| {
+            unseen_alleles(known, rows.iter().copied()).collect::<Vec<_>>()
+        };
+        // Whichever side the score counts, and once however many rows name it.
+        assert_eq!(beside("A", &[("A", "G"), ("G", "A"), ("T", "A"), ("AT", "GT")]), ["G", "T"]);
+        // Neither allele is the known one, or the other goes on from it.
+        assert_eq!(beside("A", &[("C", "T"), ("A", "AT"), ("AT", "A")]), [UNSEEN]);
+        // Two copies of CA rule out the deletion CA>C but not the insertion CA>CAT.
+        assert_eq!(beside("CA", &[("C", "CA"), ("CA", "CAT")]), ["C"]);
+        // A row naming no single other allele: its effect allele is the known one, or a candidate is.
+        assert_eq!(beside("A", &[("A", "C/G")]), ["C"]);
+        assert_eq!(beside("A", &[("G", "A/C")]), ["G"]);
+        assert_eq!(beside("A", &[("A", ".")]), [UNSEEN]);
+        assert_eq!(beside("A", &[("G", "."), ("G", "C/T")]), [UNSEEN]);
+        assert_eq!(row_side("A", ".", "A", UNSEEN), Some(true));
+        assert_eq!(row_side("G", ".", "A", UNSEEN), None);
+        assert_eq!(beside(UNSEEN, &[("A", "G"), ("A", ".")]), [UNSEEN]);
+    }
+
+    #[test]
     fn a_joined_record_and_its_split_records_give_one_site() {
         // bcftools norm -m+ of C>CA and CA>C pads the insertion to CA>CAA.
         let joined = records(&[(0, "CA", "CAA"), (0, "CA", "C")]);
         let split = records(&[(0, "C", "CA"), (1, "CA", "C")]);
         assert_eq!(alleles(&joined), alleles(&split));
         for site in [&joined, &split] {
-            assert_eq!(site.match_row("CA", "C"), RowMatch::Several(0, 1));
-            assert_eq!(site.match_row("CAA", "CA"), RowMatch::Several(0, 1));
+            assert_eq!(site.match_row("CA", "C"), RowMatch::Several);
+            assert_eq!(site.match_row("CAA", "CA"), RowMatch::Several);
         }
     }
 
@@ -496,15 +540,15 @@ mod tests {
     fn an_effect_allele_on_two_sides_of_a_site_is_two_alleles() {
         // A deletion CA>C and a SNP C>T at one position: C is the deletion's ALT and the SNP's REF.
         let site = records(&[(0, "CA", "C"), (1, "C", "T")]);
-        assert_eq!(site.match_row("C", "."), RowMatch::Several(0, 1));
+        assert_eq!(site.match_row("C", "."), RowMatch::Several);
         assert_eq!(site.match_row("C", "T"), RowMatch::Scores(SiteAllele::Reference(1)));
         assert_eq!(site.match_row("C", "CA"), RowMatch::Scores(SiteAllele::Alternate(0)));
         // A `.bim` writes no REF: the same rows read as an insertion C>CA and the SNP as well, under
-        // which C is the REF of both, so a row naming the REF there is refused.
+        // which C is the REF of both, so a row naming the REF there is left out.
         let site = bim(&[("CA", "C"), ("C", "T")]);
-        assert_eq!(site.match_row("C", "T"), RowMatch::Unread(1));
+        assert_eq!(site.match_row("C", "T"), RowMatch::Several);
         assert_eq!(site.match_row("T", "C"), RowMatch::Scores(SiteAllele::Alternate(1)));
-        assert_eq!(site.match_row("CA", "C"), RowMatch::Unread(0));
+        assert_eq!(site.match_row("CA", "C"), RowMatch::Several);
     }
 
     #[test]
@@ -517,15 +561,19 @@ mod tests {
         assert!(!site.reads_whole_site(SiteAllele::Reference(0)));
         let listed_twice = records(&[(0, "C", "CA"), (0, "C", "CA")]);
         assert_eq!(listed_twice.listed_twice(), Some(0));
-        // Two `.bim` rows of a SNP measure one variant whichever allele is the REF; two of an
-        // insertion's alleles may be an insertion and a deletion, which no `.bim` tells apart.
+        // Two `.bim` rows of a SNP measure one variant whichever allele is the REF. So do two that
+        // write an insertion's alleles alike; two that differ may be an insertion and a deletion.
         let probes = bim(&[("A", "G"), ("G", "A")]);
         assert_eq!(probes.variants().len(), 1);
         assert_eq!(probes.match_row("G", "A"), RowMatch::Scores(SiteAllele::Alternate(0)));
         assert_eq!(probes.match_row("A", "G"), RowMatch::Scores(SiteAllele::Reference(0)));
-        let indels = bim(&[("C", "CA"), ("C", "CA")]);
-        assert_eq!(indels.match_row("CA", "C"), RowMatch::Unread(0));
-        assert_eq!(bim(&[("C", "CA")]).match_row("CA", "C"), RowMatch::Scores(SiteAllele::Alternate(0)));
+        for alike in [bim(&[("C", "CA")]), bim(&[("C", "CA"), ("C", "CA")])] {
+            assert_eq!(alike.match_row("CA", "C"), RowMatch::Scores(SiteAllele::Alternate(0)));
+            assert_eq!(alike.match_row("C", "CA"), RowMatch::Scores(SiteAllele::Reference(0)));
+        }
+        for differing in [bim(&[("C", "CA"), ("CA", "C")]), bim(&[("C", "CA"), ("CA", "CAA")])] {
+            assert_eq!(differing.match_row("CA", "C"), RowMatch::Several);
+        }
     }
 
     #[test]
@@ -615,7 +663,7 @@ mod tests {
         let rows: Vec<(&str, &str)> = repeats[1..].iter().map(|allele| ("C", allele.as_str())).collect();
         let site = bim(&rows);
         assert_eq!(site.reference, SiteReference::Unread);
-        assert_eq!(site.match_row("CA", "C"), RowMatch::Unread(0));
+        assert_eq!(site.match_row("CA", "C"), RowMatch::Several);
         assert_eq!(site.match_row("G", "C"), RowMatch::NoVariant);
     }
 }

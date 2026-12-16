@@ -63,7 +63,7 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     files
 }
 
-fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
+pub(super) fn with_suffix(prefix: &Path, suffix: &str) -> PathBuf {
     let mut path = OsString::from(prefix.as_os_str());
     path.push(".");
     path.push(suffix);
@@ -282,7 +282,8 @@ fn score_out_writes_only_under_the_prefix_directory() -> TestResult {
     let results = snapshot(&tmp.path().join("results"));
     for path in results.keys() {
         assert!(
-            path == Path::new("eur.sscore") || path.starts_with("gnomon_score_cache"),
+            [Path::new("eur.sscore"), Path::new("eur.matched.tsv")].contains(&path.as_path())
+                || path.starts_with("gnomon_score_cache"),
             "unexpected output {}",
             path.display()
         );
@@ -570,6 +571,66 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
         "inference ran before refusing: {stderr}"
     );
     assert_eq!(snapshot(&inputs), before);
+    Ok(())
+}
+
+/// `cohort.bed` is scored as named, although a directory `cohort` holds a fileset of other calls.
+#[test]
+fn a_named_bed_is_scored_beside_a_directory_of_its_name() -> TestResult {
+    let tmp = tempdir()?;
+    let (genotypes, score) = stage_inputs(tmp.path())?;
+    let score_of = |genotypes: &Path, out: &str| {
+        let out = tmp.path().join("results").join(out);
+        let args = [score.as_os_str(), genotypes.as_os_str(), OsStr::new("--out"), out.as_os_str()];
+        assert_success(&run(SCORE_BIN, tmp.path(), &args));
+        fs::read_to_string(with_suffix(&out, "sscore"))
+    };
+    let bed = with_suffix(&genotypes, "bed");
+    let expected = score_of(&bed, "alone")?;
+
+    stage_inputs(&genotypes)?;
+    let mut others = fs::read(&bed)?;
+    others[3..].iter_mut().for_each(|calls| *calls = !*calls);
+    fs::write(genotypes.join("cohort.bed"), others)?;
+    assert_eq!(score_of(&bed, "beside")?, expected);
+    assert_ne!(score_of(&genotypes, "directory")?, expected);
+    Ok(())
+}
+
+/// A member names its own fileset, although the other PLINK has one of the same prefix with other
+/// calls. The prefix alone means the `.bed`, and the `.pgen` once there is no `.bed`.
+#[test]
+fn a_named_member_says_which_fileset_is_scored() -> TestResult {
+    let tmp = tempdir()?;
+    let (genotypes, score) = stage_inputs(tmp.path())?;
+    let score_of = |genotypes: &Path| {
+        let results = tempdir()?;
+        let out = results.path().join("scores");
+        let [out_flag, build_flag, build] = ["--out", "--build", "38"].map(OsStr::new);
+        let args = [score.as_os_str(), genotypes.as_os_str(), out_flag, out.as_os_str(), build_flag, build];
+        assert_success(&run(SCORE_BIN, tmp.path(), &args));
+        fs::read_to_string(with_suffix(&out, "sscore"))
+    };
+    let bed = with_suffix(&genotypes, "bed");
+    let mut others = fs::read(&bed)?;
+    others[3..].iter_mut().for_each(|calls| *calls = !*calls);
+    fs::write(&bed, others)?;
+    let of_bed = score_of(&bed)?;
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata");
+    for ext in ["pgen", "pvar", "psam"] {
+        fs::copy(fixture.join(format!("ld_p.{ext}")), with_suffix(&genotypes, ext))?;
+    }
+    let of_pgen = score_of(&with_suffix(&genotypes, "pgen"))?;
+    assert_ne!(of_pgen, of_bed);
+    for (ext, expected) in [("pvar", &of_pgen), ("psam", &of_pgen), ("bed", &of_bed), ("bim", &of_bed), ("fam", &of_bed)] {
+        assert_eq!(&score_of(&with_suffix(&genotypes, ext))?, expected, ".{ext}");
+    }
+    assert_eq!(score_of(&genotypes)?, of_bed);
+    for ext in ["bed", "bim", "fam"] {
+        fs::remove_file(with_suffix(&genotypes, ext))?;
+    }
+    assert_eq!(score_of(&genotypes)?, of_pgen);
     Ok(())
 }
 

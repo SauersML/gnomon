@@ -7,11 +7,7 @@
 //! decoding genotypes to dosages or feeding loci to `SexInferenceAccumulator`
 //! one sample at a time.
 //!
-//! Only the selected rows are read: from the memory map for a local file while
-//! they fit in the memory available to the process, otherwise in batches of
-//! positional reads of the file, and in batches of ranged reads for any other byte
-//! source. The kernel expands each
-//! packed byte into one flag byte per sample and adds the flags into byte-wide
+//! The kernel expands each packed byte into one flag byte per sample and adds the flags into byte-wide
 //! accumulators, which are folded into 64-bit totals every 255 rows. Samples are
 //! split into contiguous byte ranges that rayon counts in parallel, each range
 //! with its own accumulators, so no counter is shared between threads.
@@ -22,22 +18,11 @@ use infer_sex::{
     AlgorithmConstants, Chromosome, DecisionThresholds, EvidenceReport, InferenceConfig,
     InferenceError, InferenceResult, InferredSex,
 };
-#[cfg(unix)]
-use memmap2::{Advice, UncheckedAdvice};
 use rayon::prelude::*;
-
-use crate::pipeline_error::PipelineError;
-use crate::shared::files::{BedSource, positional_reads_fit_better};
-
-/// Bytes before the first variant row of a `.bed` file (magic number and mode).
-const BED_HEADER_LEN: usize = 3;
 
 /// PLINK 1 genotype codes that the counts distinguish.
 pub(super) const MISSING_CODE: u8 = 0b01;
 pub(super) const HET_CODE: u8 = 0b10;
-
-/// Upper bound on the bytes fetched per batch from a source without a memory map.
-const READ_BATCH_BYTES: usize = 64 << 20;
 
 /// Rows between folds of the byte accumulators into the 64-bit totals. Each row
 /// adds at most one to a sample's byte, so 255 rows cannot overflow it.
@@ -198,187 +183,6 @@ fn classify_sex(
     }
 }
 
-/// The variant rows of a `.bed` payload.
-pub(super) struct BedRows<'a> {
-    source: &'a BedSource,
-    bytes_per_variant: usize,
-    n_variants: usize,
-    n_samples: usize,
-}
-
-impl<'a> BedRows<'a> {
-    pub(super) fn new(
-        source: &'a BedSource,
-        bytes_per_variant: usize,
-        n_variants: usize,
-        n_samples: usize,
-    ) -> Self {
-        Self {
-            source,
-            bytes_per_variant,
-            n_variants,
-            n_samples,
-        }
-    }
-
-    /// Calls `f` with the rows at `indices`, in order, a batch at a time. A memory
-    /// map is sliced while the selected rows fit the headroom
-    /// ([`positional_reads_fit_better`]): in one batch when they take at most a
-    /// quarter of it, and in batches sized from it when they do not. Past it, and for
-    /// any other source, rows are read in batches of at most `batch_bytes`, one read
-    /// per run of consecutive rows: positional reads of a local file, which leave
-    /// nothing mapped, and ranged reads of a remote one, which first plans exactly the
-    /// selected rows.
-    fn for_each_batch(
-        &self,
-        indices: &[usize],
-        batch_bytes: usize,
-        available_bytes: u64,
-        mut f: impl FnMut(&[&[u8]]),
-    ) -> Result<(), PipelineError> {
-        let row_len = self.bytes_per_variant;
-        let needed_bytes = (indices.len() as u64).saturating_mul(row_len as u64);
-        if let Some(payload) = self
-            .source
-            .mmap_slice(BED_HEADER_LEN, row_len * self.n_variants)
-            .filter(|_| !positional_reads_fit_better(needed_bytes, available_bytes))
-        {
-            #[cfg(unix)]
-            let map = self.source.mmap();
-            // A mapped batch is bounded like a read batch. Sizing it by a share of
-            // free memory let one batch span a 40 GB file on a large node, and every
-            // page it touched stayed charged to the process (2.5 GB resident for a
-            // 2.5 GB fileset). Each batch is released once counted, so the working
-            // set is one batch plus the per-sample counters.
-            let batch_rows = mapped_batch_rows(indices.len(), row_len, available_bytes)
-                .min((batch_bytes / row_len).max(1));
-            for batch in indices.chunks(batch_rows) {
-                #[cfg(unix)]
-                let span = mapped_span(batch, row_len);
-                // Paging a selection larger than memory in through every counting
-                // thread at once thrashes: read each batch ahead, and drop its pages
-                // from this mapping once it is counted, so the resident set stays
-                // near one batch.
-                #[cfg(unix)]
-                if let Some(map) = &map {
-                    let _ = map.advise_range(Advice::WillNeed, span.start, span.len());
-                }
-                let rows: Vec<&[u8]> = batch
-                    .iter()
-                    .map(|&index| &payload[index * row_len..(index + 1) * row_len])
-                    .collect();
-                f(&rows);
-                #[cfg(unix)]
-                if let (Some(map), true) = (&map, batch.len() < indices.len()) {
-                    // SAFETY: the map is a read-only shared mapping of the `.bed`, and
-                    // `rows` has been dropped. Dropping these pages only discards this
-                    // process's view; the next access faults them back in from the
-                    // file, with the same bytes.
-                    drop(rows);
-                    let _ = unsafe {
-                        map.unchecked_advise_range(
-                            UncheckedAdvice::DontNeed,
-                            span.start,
-                            span.len(),
-                        )
-                    };
-                }
-            }
-            return Ok(());
-        }
-
-        // A remote `.bed` serves exactly these rows, fetched concurrently ahead of the
-        // counters, rather than one block request at a time.
-        let planned;
-        let source = if self.source.supports_read_plan() {
-            let rows: Vec<u64> = indices.iter().map(|&index| index as u64).collect();
-            planned = self.source.with_read_plan(&rows, row_len as u64)?;
-            &planned
-        } else {
-            self.source
-        };
-        let mut buffer = Vec::new();
-        let mut offsets = Vec::new();
-        for batch in indices.chunks((batch_bytes / row_len).max(1)) {
-            buffer.resize(batch.len() * row_len, 0);
-            offsets.clear();
-            offsets.extend(
-                batch
-                    .iter()
-                    .map(|&index| (BED_HEADER_LEN + index * row_len) as u64),
-            );
-            source.read_rows_positional(&offsets, row_len, &mut buffer)?;
-            let rows: Vec<&[u8]> = buffer.chunks_exact(row_len).collect();
-            f(&rows);
-        }
-        Ok(())
-    }
-}
-
-/// Rows per batch when slicing a memory map. Every selected row goes in one batch
-/// while they take at most a quarter of the memory available to this process;
-/// otherwise a batch takes that quarter, and at least one row.
-fn mapped_batch_rows(n_rows: usize, row_len: usize, available_bytes: u64) -> usize {
-    let budget = usize::try_from(available_bytes / 4).unwrap_or(usize::MAX);
-    if n_rows.saturating_mul(row_len) <= budget {
-        n_rows.max(1)
-    } else {
-        (budget / row_len.max(1)).max(1)
-    }
-}
-
-/// The byte range of the `.bed` file covering `batch`, whose indices ascend.
-#[cfg(any(unix, test))]
-fn mapped_span(batch: &[usize], row_len: usize) -> Range<usize> {
-    match (batch.first(), batch.last()) {
-        (Some(&first), Some(&last)) => {
-            BED_HEADER_LEN + first * row_len..BED_HEADER_LEN + (last + 1) * row_len
-        }
-        _ => BED_HEADER_LEN..BED_HEADER_LEN,
-    }
-}
-
-/// Counts sex evidence for every sample from the selected rows of a `.bed` payload.
-///
-/// `loci` pairs each selected row index with the counter it feeds; rows that feed
-/// no counter are left out. `progress` receives the number of rows counted so far.
-pub(super) fn count_evidence(
-    rows: &BedRows<'_>,
-    loci: &[(usize, LocusClass)],
-    progress: impl FnMut(usize),
-) -> Result<Vec<EvidenceCounts>, PipelineError> {
-    let (_, available_bytes) = crate::memory::memory_bytes();
-    count_evidence_batched(rows, loci, READ_BATCH_BYTES, available_bytes, progress)
-}
-
-/// [`count_evidence`] with the read batch size, and the memory available to the
-/// process, given explicitly.
-fn count_evidence_batched(
-    rows: &BedRows<'_>,
-    loci: &[(usize, LocusClass)],
-    batch_bytes: usize,
-    available_bytes: u64,
-    mut progress: impl FnMut(usize),
-) -> Result<Vec<EvidenceCounts>, PipelineError> {
-    let mut evidence = vec![EvidenceCounts::default(); rows.n_samples];
-    let mut counted = 0;
-    for class in LocusClass::ALL {
-        let indices: Vec<usize> = loci
-            .iter()
-            .filter(|(_, locus_class)| *locus_class == class)
-            .map(|&(index, _)| index)
-            .collect();
-        if indices.is_empty() {
-            continue;
-        }
-        let calls = count_calls(rows, &indices, batch_bytes, available_bytes)?;
-        record_calls(&mut evidence, class, indices.len() as u64, &calls);
-        counted += indices.len();
-        progress(counted);
-    }
-    Ok(evidence)
-}
-
 /// Files each sample's call counts over `n_rows` rows of `class` under the
 /// counters the accumulator keeps for that class.
 fn record_calls(
@@ -495,19 +299,6 @@ impl CallCounter {
         }
         CallCounts { missing, het }
     }
-}
-
-fn count_calls(
-    rows: &BedRows<'_>,
-    indices: &[usize],
-    batch_bytes: usize,
-    available_bytes: u64,
-) -> Result<CallCounts, PipelineError> {
-    let mut counter = CallCounter::new(rows.n_samples, rows.bytes_per_variant);
-    rows.for_each_batch(indices, batch_bytes, available_bytes, |batch| {
-        counter.add_rows(batch)
-    })?;
-    Ok(counter.finish(rows.n_samples))
 }
 
 /// Splits a row's packed bytes into contiguous ranges, returning each range with
@@ -742,9 +533,7 @@ unsafe fn add_row_avx2(packed: &[u8], missing: &mut [u8], het: &mut [u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::files::ByteRangeSource;
     use infer_sex::{GenomeBuild, PlatformDefinition, SexInferenceAccumulator, VariantInfo};
-    use std::sync::Arc;
 
     /// xorshift64, deterministic across platforms.
     struct TestRng(u64);
@@ -765,20 +554,6 @@ mod tests {
     /// Random packed rows, padding slots included, with every code frequent.
     fn random_rows(rng: &mut TestRng, len: usize) -> Vec<u8> {
         (0..len).map(|_| rng.next() as u8).collect()
-    }
-
-    struct MemorySource(Vec<u8>);
-
-    impl ByteRangeSource for MemorySource {
-        fn len(&self) -> u64 {
-            self.0.len() as u64
-        }
-
-        fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), PipelineError> {
-            let start = offset as usize;
-            dst.copy_from_slice(&self.0[start..start + dst.len()]);
-            Ok(())
-        }
     }
 
     fn code(row: &[u8], sample: usize) -> u8 {
@@ -835,25 +610,6 @@ mod tests {
         assert_eq!(MISSING_FLAGS[0x55], 0x0101_0101);
         assert_eq!(HET_FLAGS[0xaa], 0x0101_0101);
         assert_eq!(MISSING_FLAGS[0xff] | HET_FLAGS[0xff] | HET_FLAGS[0x00], 0);
-    }
-
-    /// A selection that fits in a quarter of available memory is one batch;
-    /// a larger one is cut to that quarter, and never below one row.
-    #[test]
-    fn mapped_batches_are_sized_from_available_memory() {
-        assert_eq!(mapped_batch_rows(55_000, 12_800, 64 << 30), 55_000);
-        assert_eq!(
-            mapped_batch_rows(55_000, 100_000, 4 << 30),
-            (1 << 30) / 100_000
-        );
-        assert_eq!(mapped_batch_rows(55_000, 100_000, 0), 1);
-        assert_eq!(mapped_batch_rows(10, 1 << 40, 4 << 30), 1);
-        assert_eq!(mapped_batch_rows(0, 800, 4 << 30), 1);
-        assert_eq!(
-            mapped_span(&[3, 4, 9], 25),
-            BED_HEADER_LEN + 75..BED_HEADER_LEN + 250
-        );
-        assert_eq!(mapped_span(&[], 25), BED_HEADER_LEN..BED_HEADER_LEN);
     }
 
     #[test]
@@ -938,209 +694,6 @@ mod tests {
                     expected,
                     "{n_samples} samples, batch {batch}"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn evidence_matches_naive_decoding_for_any_batching() {
-        let mut rng = TestRng(0x9e37_79b9_7f4a_7c15);
-        for n_samples in [1usize, 3, 7, 64, 65, 3197] {
-            let row_len = n_samples.div_ceil(4);
-            let n_variants = 900;
-            let payload = random_rows(&mut rng, n_variants * row_len);
-            // Runs, gaps, a duplicated row and more than 255 rows in one class, so the
-            // fold, the run coalescing and the batch boundaries are all crossed.
-            let mut loci = Vec::new();
-            for index in (0..n_variants).step_by(3) {
-                loci.push((index, LocusClass::Autosome));
-            }
-            for index in 100..700 {
-                loci.push((index, LocusClass::XNonPar));
-            }
-            loci.push((350, LocusClass::XNonPar));
-            for index in 700..760 {
-                loci.push((index, LocusClass::XPar));
-            }
-            for index in 760..840 {
-                loci.push((index, LocusClass::YNonPar));
-            }
-            loci.push((899, LocusClass::YPar));
-            loci.sort_by_key(|&(index, _)| index);
-            let expected = naive_evidence(&payload, row_len, n_samples, &loci);
-
-            let mut file = vec![0x6c, 0x1b, 0x01];
-            file.extend_from_slice(&payload);
-            let source = BedSource::from_byte_source(Arc::new(MemorySource(file)));
-            let rows = BedRows::new(&source, row_len, n_variants, n_samples);
-            for batch_bytes in [1, 3 * row_len, READ_BATCH_BYTES] {
-                let mut reported = Vec::new();
-                let evidence =
-                    count_evidence_batched(&rows, &loci, batch_bytes, u64::MAX, |done| {
-                        reported.push(done)
-                    })
-                    .unwrap();
-                assert_eq!(
-                    evidence, expected,
-                    "{n_samples} samples, batch {batch_bytes}"
-                );
-                assert_eq!(reported.last().copied(), Some(loci.len()));
-            }
-        }
-    }
-
-    /// Serves `object` over HTTP/1.1 byte ranges, a thread per connection, and records
-    /// every requested range.
-    fn serve_ranges(object: Vec<u8>) -> (String, Arc<std::sync::Mutex<Vec<(u64, u64)>>>) {
-        use std::io::{BufRead, BufReader, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/cohort.bed", listener.local_addr().unwrap());
-        let object = Arc::new(object);
-        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let log = Arc::clone(&requests);
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let (object, log) = (Arc::clone(&object), Arc::clone(&log));
-                std::thread::spawn(move || {
-                    let mut reader = BufReader::new(stream.try_clone().unwrap());
-                    loop {
-                        let (mut request, mut range) = (String::new(), None);
-                        loop {
-                            let mut line = String::new();
-                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                                return;
-                            }
-                            if line == "\r\n" {
-                                break;
-                            }
-                            if request.is_empty() {
-                                request = line.clone();
-                            }
-                            if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
-                                let (start, end) = value.trim().split_once('-').unwrap();
-                                range = Some((start.parse::<u64>().unwrap(), end.parse::<u64>().unwrap()));
-                            }
-                        }
-                        let len = object.len();
-                        let response = match range {
-                            _ if request.starts_with("HEAD") => {
-                                format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n").into_bytes()
-                            }
-                            Some((start, end)) => {
-                                log.lock().unwrap().push((start, end));
-                                let mut response = format!(
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{len}\r\nContent-Length: {}\r\n\r\n",
-                                    end - start + 1
-                                )
-                                .into_bytes();
-                                response.extend_from_slice(&object[start as usize..=end as usize]);
-                                response
-                            }
-                            None => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec(),
-                        };
-                        if stream.write_all(&response).is_err() {
-                            return;
-                        }
-                    }
-                });
-            }
-        });
-        (url, requests)
-    }
-
-    /// A remote `.bed` too large to be read whole plans only the selected rows of each
-    /// class, and counts them like the naive decoding.
-    #[test]
-    fn remote_rows_are_planned_and_count_like_the_naive_decoding() {
-        let mut rng = TestRng(0x6a09_e667_f3bc_c908);
-        let (n_samples, n_variants) = (8_001usize, 4_200usize);
-        let row_len = n_samples.div_ceil(4);
-        let payload = random_rows(&mut rng, n_variants * row_len);
-        // Autosomes 40 rows apart, wider than a request covers between rows, a run of
-        // X rows with a repeat, and a run on Y.
-        let mut loci: Vec<(usize, LocusClass)> = (0..n_variants)
-            .step_by(40)
-            .map(|index| (index, LocusClass::Autosome))
-            .collect();
-        loci.extend((1_000..1_100).map(|index| (index, LocusClass::XNonPar)));
-        loci.push((1_050, LocusClass::XNonPar));
-        loci.extend((3_000..3_020).map(|index| (index, LocusClass::YNonPar)));
-        loci.sort_by_key(|&(index, _)| index);
-        let expected = naive_evidence(&payload, row_len, n_samples, &loci);
-
-        let mut object = vec![0x6c, 0x1b, 0x01];
-        object.extend_from_slice(&payload);
-        let object_len = object.len() as u64;
-        let (url, requests) = serve_ranges(object);
-        let source = crate::shared::files::open_bed_source(std::path::Path::new(&url), None).unwrap();
-        assert!(source.supports_read_plan());
-        let rows = BedRows::new(&source, row_len, n_variants, n_samples);
-        for batch_bytes in [3 * row_len, READ_BATCH_BYTES] {
-            let evidence =
-                count_evidence_batched(&rows, &loci, batch_bytes, u64::MAX, |_| {}).unwrap();
-            assert_eq!(evidence, expected, "batch {batch_bytes}");
-        }
-        // Two passes over about 230 selected rows, not the object.
-        let fetched: u64 = requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|&(start, end)| end - start + 1)
-            .sum();
-        assert!(fetched < object_len / 4, "fetched {fetched} of {object_len} bytes");
-    }
-
-    /// A mapped `.bed` must give the naive decoding's counts through the map in one
-    /// batch, through the map in the batches a selection past a quarter of the
-    /// headroom is cut to, and through the positional reads that take over past half
-    /// of it, in any batch size.
-    #[test]
-    fn mapped_rows_count_the_same_in_any_number_of_batches() {
-        let mut rng = TestRng(0x3c6e_f372_fe94_f82b);
-        let dir = tempfile::tempdir().unwrap();
-        for n_samples in [1usize, 7, 64, 3197] {
-            let row_len = n_samples.div_ceil(4);
-            let n_variants = 700;
-            let payload = random_rows(&mut rng, n_variants * row_len);
-            let path = dir.path().join(format!("mapped_{n_samples}.bed"));
-            let mut file = vec![0x6c, 0x1b, 0x01];
-            file.extend_from_slice(&payload);
-            std::fs::write(&path, &file).unwrap();
-            let source = crate::shared::files::open_bed_source(&path, None).unwrap();
-            assert!(source.mmap().is_some(), "a local .bed is mapped");
-            let rows = BedRows::new(&source, row_len, n_variants, n_samples);
-
-            // Gaps and runs of consecutive rows, so reads coalesce and batches split.
-            let mut loci: Vec<(usize, LocusClass)> = (0..300)
-                .step_by(2)
-                .map(|index| (index, LocusClass::Autosome))
-                .collect();
-            loci.extend((600..650).map(|index| (index, LocusClass::Autosome)));
-            loci.extend((301..600).map(|index| (index, LocusClass::XNonPar)));
-            loci.extend((650..680).map(|index| (index, LocusClass::YNonPar)));
-            loci.sort_by_key(|&(index, _)| index);
-            let expected = naive_evidence(&payload, row_len, n_samples, &loci);
-
-            // Twice the largest class still maps it, in quarter-of-headroom batches;
-            // 4 bytes reads every class positionally, down to the 30-row Y class.
-            let x_bytes = 299 * row_len as u64;
-            assert!(!positional_reads_fit_better(x_bytes, 2 * x_bytes));
-            assert!(positional_reads_fit_better(30 * row_len as u64, 4));
-            for (available_bytes, batch_sizes) in [
-                (u64::MAX, vec![READ_BATCH_BYTES]),
-                (2 * x_bytes, vec![READ_BATCH_BYTES]),
-                (4, vec![row_len, 3 * row_len, READ_BATCH_BYTES]),
-            ] {
-                for batch_bytes in batch_sizes {
-                    let evidence =
-                        count_evidence_batched(&rows, &loci, batch_bytes, available_bytes, |_| {})
-                            .unwrap();
-                    assert_eq!(
-                        evidence, expected,
-                        "{n_samples} samples, {available_bytes} bytes available, batch {batch_bytes}"
-                    );
-                }
             }
         }
     }

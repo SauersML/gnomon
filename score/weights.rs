@@ -12,8 +12,9 @@
 
 use crate::assembly::chromosome_length;
 use crate::adapt_plink2::GenomeBuild;
+use crate::score::exact::{nearest_f64, read_decimal};
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
-use crate::score::unmatched::Unmatched;
+use crate::score::unmatched::{Rows, Unmatched};
 use ahash::AHashMap;
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
@@ -31,13 +32,17 @@ const BLOCK_BYTES: usize = 1 << 20;
 
 /// The columns of a PGS Catalog file that mark a row as something else than an additive weight of one
 /// variant, what they say of it, and whether it weighs several variants together.
-const NOT_ADDITIVE: [(&str, &str, bool); 5] = [
+const NOT_ADDITIVE: [(&str, &str, bool); 6] = [
     ("is_dominant", "dominant", false),
     ("is_recessive", "recessive", false),
     ("is_interaction", "for an interaction", true),
     ("is_haplotype", "for a haplotype", true),
     ("is_diplotype", "for a diplotype", true),
+    (INCLUSION, "that count only under a condition", true),
 ];
+
+/// The column that says in words when a row counts, mostly by the genotype at another variant.
+const INCLUSION: &str = "inclusion_criteria";
 
 /// The share of the available memory the weights may take: the allele pairs and the plan made from
 /// them come on top.
@@ -51,15 +56,18 @@ std::thread_local! {
 
 const NO_POSITION: &str = "no position on chromosomes 1-22, X, Y or MT";
 
-/// One weight of a score row.
+/// One weight of a score row: `digits * 10^exponent`, the shortest decimal of the f64 its text reads
+/// as, without trailing zeros.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Weight {
-    pub(crate) key: (u8, u32),
+    pub(crate) chromosome: u8,
+    pub(crate) exponent: i16,
+    pub(crate) position: u32,
     /// The row's alleles, by index into [`Weights::pairs`].
     pub(crate) pair: u32,
     /// The score, by index into [`Weights::names`].
     pub(crate) column: u32,
-    pub(crate) value: f64,
+    pub(crate) digits: i64,
 }
 
 /// Every weight of a run's score files.
@@ -73,8 +81,8 @@ pub(crate) struct Weights {
     pub(crate) groups: Vec<RangeInclusive<u8>>,
     /// How many weights each chromosome has.
     by_chromosome: Vec<u64>,
-    /// How many weights each score has.
-    pub(crate) totals: Vec<u64>,
+    /// All the rows of each score within its region.
+    pub(crate) rows: Vec<Rows>,
     /// For `--unmatched-report`, the weights left out here that have a position.
     pub(crate) left_out: Vec<(Weight, Unmatched)>,
     /// The scores whose region holds none of their weights.
@@ -127,7 +135,7 @@ impl Weights {
         let names: Vec<String> = owners.into_iter().map(|(name, _)| name.clone()).collect();
         let columns: AHashMap<&str, u32> = names.iter().map(String::as_str).zip(0..).collect();
 
-        let mut all = Self { totals: vec![0; names.len()], ..Self::default() };
+        let mut all = Self { rows: vec![Rows::default(); names.len()], ..Self::default() };
         for (path, table) in &mut tables {
             if let Some(build) = table.build {
                 all.builds.0.entry(build).or_insert_with(|| path.clone());
@@ -142,8 +150,10 @@ impl Weights {
                 for (reason, (count, examples)) in std::mem::take(&mut block.skipped.0) {
                     all.skipped.add(reason, count, &examples);
                 }
-                for (&column, total) in columns.iter().zip(&block.totals) {
-                    all.totals[column as usize] += total;
+                for (&column, rows) in columns.iter().zip(&block.rows) {
+                    let all = &mut all.rows[column as usize];
+                    all.count += rows.count;
+                    all.weight += rows.weight;
                 }
             }
         }
@@ -158,8 +168,8 @@ impl Weights {
             all.empty_regions = all
                 .names
                 .iter()
-                .zip(&all.totals)
-                .filter(|(name, total)| **total == 0 && regions.contains_key(*name))
+                .zip(&all.rows)
+                .filter(|(name, rows)| rows.count == 0 && regions.contains_key(*name))
                 .map(|(name, _)| name.clone())
                 .collect();
         }
@@ -205,7 +215,7 @@ impl Weights {
                 weights.extend(block.weights.iter().map(|weight| weight.placed(&pairs, &columns)));
             }
         }
-        weights.par_sort_by_key(|weight| weight.key);
+        weights.par_sort_by_key(Weight::key);
         Ok(weights)
     }
 
@@ -242,6 +252,25 @@ impl Weights {
 }
 
 impl Weight {
+    pub(crate) fn key(&self) -> (u8, u32) {
+        (self.chromosome, self.position)
+    }
+
+    pub(crate) fn value(&self) -> f64 {
+        nearest_f64(self.digits, self.exponent)
+    }
+
+    /// The digits and the exponent of what one copy of the effect allele adds. Everybody is written
+    /// with two copies on every chromosome; on Y and MT the two are one, as `plink2 --score` counts
+    /// them.
+    pub(crate) fn per_copy(&self) -> (i64, i16) {
+        match (self.chromosome, self.digits % 2) {
+            (24 | 26, 0) => (self.digits / 2, self.exponent),
+            (24 | 26, _) => (5 * self.digits, self.exponent - 1),
+            _ => (self.digits, self.exponent),
+        }
+    }
+
     /// This weight of a block, with the indices its pair and its column have among those of all files.
     fn placed(&self, pairs: &[u32], columns: &[u32]) -> Self {
         Self { pair: pairs[self.pair as usize], column: columns[self.column as usize], ..*self }
@@ -262,8 +291,8 @@ impl Tally {
     }
 
     fn count(&self, weights: &mut Vec<Weight>) {
-        for run in weights.chunk_by(|a, b| a.key.0 == b.key.0) {
-            self.by_chromosome[usize::from(run[0].key.0)].fetch_add(run.len() as u64, Ordering::Relaxed);
+        for run in weights.chunk_by(|a, b| a.chromosome == b.chromosome) {
+            self.by_chromosome[usize::from(run[0].chromosome)].fetch_add(run.len() as u64, Ordering::Relaxed);
         }
         let count = weights.len() as u64;
         if self.held.fetch_add(count, Ordering::Relaxed) + count > self.most {
@@ -285,22 +314,6 @@ fn groups(by_chromosome: &[u64], most: u64) -> Vec<RangeInclusive<u8>> {
     }
     groups.push(first..=u8::MAX);
     groups
-}
-
-/// Tells the user how many variants each score was matched to, of its `totals` weights: every score
-/// of a few, and of many those with the smallest share.
-pub(crate) fn report_matched<'a>(names: &[String], totals: &[u64], counts: impl Iterator<Item = &'a u32>) {
-    const SHOWN: usize = 10;
-    let share = |count: u32, total: u64| f64::from(count) / total.max(1) as f64;
-    let mut scores: Vec<_> = names.iter().zip(totals).zip(counts).collect();
-    if scores.len() > SHOWN {
-        scores.sort_by(|((_, a), i), ((_, b), j)| share(**i, **a).total_cmp(&share(**j, **b)));
-        scores.truncate(SHOWN);
-        eprintln!("> The {SHOWN} of {} scores with the smallest share of their weights matched:", names.len());
-    }
-    for ((name, total), count) in scores {
-        eprintln!("> Score '{name}': {count} of {total} weights matched ({:.1}%).", 100.0 * share(*count, *total));
-    }
 }
 
 /// The genome builds score files say their positions are on, each with the first file that says so.
@@ -407,8 +420,8 @@ struct Table {
 #[derive(Default)]
 struct Block {
     weights: Vec<Weight>,
-    /// How many weights each of the file's scores has here.
-    totals: Vec<u64>,
+    /// All the rows each of the file's scores has here, within its region.
+    rows: Vec<Rows>,
     left_out: Vec<(Weight, Unmatched)>,
     pairs: Pairs,
     skipped: Skipped,
@@ -670,7 +683,7 @@ impl Reader<'_> {
             let before = memchr::memchr_iter(b'\n', &bytes[..error.valid_up_to()]).count() as u64;
             format!("Score file '{}' line {}: not UTF-8 text.", self.path.display(), first_line + before)
         })?;
-        let mut block = Block { totals: vec![0; self.regions.len()], ..Block::default() };
+        let mut block = Block { rows: vec![Rows::default(); self.regions.len()], ..Block::default() };
         let mut fields = Vec::new();
         for (line_number, line) in (first_line..).zip(text.split('\n')) {
             if line.starts_with('#') || line.trim().is_empty() {
@@ -715,26 +728,22 @@ impl Reader<'_> {
                 if text.is_empty() {
                     continue;
                 }
-                let value = match text.parse::<f64>() {
-                    Ok(value) if value.is_finite() => Ok(value),
-                    Ok(_) => Err("not a finite number".to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
-                let value = value.map_err(|problem| {
+                let (digits, exponent) = read_decimal(text).map_err(|problem| {
                     format!(
                         "Invalid weight '{text}' on line {line_number} of score file '{}': {problem}. Weights must be finite numbers; leave the field empty for a score that does not use the variant.",
                         self.path.display()
                     )
                 })?;
-                let weight = Weight { key, pair, column, value };
-                let why = if unknown_other {
-                    Unmatched::NoOtherAllele
-                } else if region.is_some_and(|region| !region.contains(key)) {
+                let weight = Weight { chromosome: key.0, exponent, position: key.1, pair, column, digits };
+                let why = if region.is_some_and(|region| !region.contains(key)) {
                     Unmatched::OutsideRegion
                 } else {
-                    block.weights.push(weight);
-                    block.totals[column as usize] += 1;
-                    continue;
+                    block.rows[column as usize].add(weight.value());
+                    if !unknown_other {
+                        block.weights.push(weight);
+                        continue;
+                    }
+                    Unmatched::NoOtherAllele
                 };
                 if self.keep_left_out {
                     block.left_out.push((weight, why));
@@ -774,10 +783,11 @@ impl Reader<'_> {
 impl Catalog {
     /// Which of [`NOT_ADDITIVE`] a row is marked as, if any.
     fn not_additive(&self, fields: &[&str]) -> Option<usize> {
-        self.not_additive.iter().position(|&column| {
-            column
-                .and_then(|column| fields.get(column))
-                .is_some_and(|text| text.eq_ignore_ascii_case("true") || *text == "1")
+        NOT_ADDITIVE.iter().zip(self.not_additive).position(|(&(name, ..), column)| {
+            column.and_then(|column| fields.get(column)).is_some_and(|text| match name {
+                INCLUSION => !text.is_empty(),
+                _ => text.eq_ignore_ascii_case("true") || *text == "1",
+            })
         })
     }
 
@@ -850,9 +860,9 @@ mod tests {
 
     fn describe(weights: &Weights, weight: &Weight) -> String {
         let (effect, other) = &weights.pairs()[weight.pair as usize];
-        let (chromosome, position) = weight.key;
+        let (chromosome, position) = weight.key();
         let name = &weights.names[weight.column as usize];
-        format!("{chromosome}:{position} {effect} {other} {name} {}", weight.value)
+        format!("{chromosome}:{position} {effect} {other} {name} {}", weight.value())
     }
 
     fn rows(weights: &Weights) -> Vec<String> {
@@ -988,7 +998,7 @@ mod tests {
         for (most, groups) in [(8, vec![0..=22, 23..=255]), (4, vec![0..=1, 2..=2, 3..=255]), (0, vec![0..=1, 2..=2, 3..=22, 23..=255])] {
             let (again, some) = read(most);
             assert_eq!((again, &some.groups, some.held.is_some()), (rows.clone(), &groups, false), "{most}");
-            assert_eq!((&some.totals, some.chromosomes().collect::<Vec<_>>()), (&all.totals, vec![1, 2, 3, 23]));
+            assert_eq!((&some.rows, some.chromosomes().collect::<Vec<_>>()), (&all.rows, vec![1, 2, 3, 23]));
         }
 
         // A row added between the readings, with a known score and alleles.
@@ -1019,7 +1029,7 @@ mod tests {
         assert_eq!(lifted.check_position((1, 248_956_423)), Ok(()));
         let unstated = read("s.tsv", "variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n").unwrap();
         assert_eq!(unstated.builds.check(37, "header"), Ok(()));
-        assert_eq!(unstated.totals, [1]);
+        assert_eq!(unstated.rows, [Rows { count: 1, weight: 1.0 }]);
     }
 
     #[test]
@@ -1063,6 +1073,23 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_a_condition_refuses_its_file() {
+        let columns = "effect_allele\tother_allele\teffect_weight\thm_chr\thm_pos\tinclusion_criteria";
+        let read = |criterion: &str, leave_out_joint_rows| {
+            let rows = format!("A\tG\t1\t1\t1\t\nA\tG\t3\t1\t2\t{criterion}\n");
+            let options = ScoreFiles { leave_out_joint_rows, ..ScoreFiles::new(&[]) };
+            read_with(&[("s.txt", catalog(columns, &rows).as_bytes())], options)
+        };
+        assert_eq!(rows(&read("", false).unwrap()), ["1:1 A G PGS_T 1", "1:2 A G PGS_T 3"]);
+        let criterion = "Included if the person has no copy of A at 1:1";
+        let error = read(criterion, false).unwrap_err();
+        assert!(error.contains("one variant: 1 that count only under a condition (inclusion_criteria)."), "{error}");
+        let left_out = read(criterion, true).unwrap();
+        assert_eq!(rows(&left_out), ["1:1 A G PGS_T 1"]);
+        assert_eq!(left_out.joint_rows, [JointRows { score: "PGS_T".to_string(), rows: 1, share: 0.75 }]);
+    }
+
+    #[test]
     fn a_score_of_genotype_weights_is_left_out_beside_others() {
         let text = catalog(
             "effect_allele\tother_allele\tdosage_0_weight\tdosage_1_weight\tdosage_2_weight\thm_chr\thm_pos",
@@ -1072,6 +1099,14 @@ mod tests {
         let table = b"variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n";
         let weights = read_with(&[("a.txt", text.as_bytes()), ("b.tsv", table)], ScoreFiles::new(&[])).unwrap();
         assert_eq!(weights.names, ["S"]);
+    }
+
+    #[test]
+    fn a_copy_on_y_and_mt_has_half_of_the_weight() {
+        let table = "variant_id\teffect_allele\tother_allele\tA\nX:1\tA\tG\t0.3\nY:1\tA\tG\t-0.3\nMT:1\tA\tG\t40\n";
+        let weights = read("s.tsv", table).unwrap();
+        let per_copy: Vec<_> = weights.held.iter().flatten().map(|weight| (weight.chromosome, weight.per_copy())).collect();
+        assert_eq!(per_copy, [(23, (3, -1)), (24, (-15, -2)), (26, (2, 1))]);
     }
 
     #[test]
@@ -1096,8 +1131,9 @@ mod tests {
         text.push_str("HLA:1\tA\tG\t1\n");
         assert!(text.len() > 2 * BLOCK_BYTES);
         let plain = read("s.tsv", &text).unwrap();
-        assert_eq!(plain.weights.len(), 120_000);
-        assert!(plain.weights.windows(2).all(|pair| pair[0].key < pair[1].key));
+        let held = plain.held.as_ref().unwrap();
+        assert_eq!(held.len(), 120_000);
+        assert!(held.is_sorted_by_key(Weight::key));
         assert_eq!(skipped(&plain), [(NO_POSITION, 1, vec![120_002])]);
         for (name, bytes) in [("s.tsv.gz", gzip(text.as_bytes())), ("s.tsv", bgzf(text.as_bytes()))] {
             let read = read_with(&[(name, &bytes)], ScoreFiles::new(&[])).unwrap();

@@ -52,15 +52,13 @@ current working directory.
 
 ### Sex inference algorithm
 
-The implementation streams genotype data in 256-variant blocks, forwarding the
-X and Y chromosome slices to the [`infer_sex`](https://docs.rs/infer_sex)
-accumulators provided by the upstream crate. Each sample maintains its own
-accumulator, which digests heterozygosity on the X chromosome together with Y
-coverage statistics to arrive at a final `InferredSex` call. Missing dosages are
-preserved as `NaN` by the genotype reader and therefore do not contribute to the
-summary counts. Both pseudoautosomal (PAR) and non-PAR Y variants are tracked
-and written to `sex.tsv`; the upstream algorithm uses non-PAR Y density for its
-decision metrics while still surfacing PAR counts for QC.
+Every format is read the same way, twice. The first pass finds the chromosome and
+position of every variant. The second reads the calls of the X and Y variants and
+of up to 2,000 autosomal ones, spaced evenly over the input, and counts each
+sample's valid and heterozygous calls. The [`infer_sex`](https://docs.rs/infer_sex)
+rule then sets heterozygosity on X and coverage of Y against the autosomes. Both
+pseudoautosomal (PAR) and non-PAR Y variants are counted and written to
+`sex.tsv`; the decision uses the non-PAR ones.
 
 Calls are counted as plink2 imports them. Wherever a VCF or BCF record has GT,
 its calls are read, whatever DS or GP sits beside them, and a haploid call counts
@@ -71,11 +69,7 @@ dosage is a missing call.
 Before processing, gnomon inspects the maximum observed X-chromosome position to
 automatically select between the GRCh37 and GRCh38 coordinate systems. This is
 important because the reference position threshold for pseudoautosomal boundary
-detection differs by build. All other variant metadata are streamed directly
-from the genotype reader, so the command inherits the same provenance and
-validation guarantees as the PCA and scoring pipelines. Autosomal variants are
-downsampled to a maximum of 2,000 evenly spaced sites across the input order to
-stay fast while avoiding bias toward the earliest chromosomes in the BIM.
+detection differs by build.
 
 ### Library API
 
@@ -95,10 +89,9 @@ pipelines without shelling out to the CLI.
 
 ### Failure modes and validation
 
-* **Unexpected variant counts.** The streaming interface expects the genotype
-  iterator to yield exactly the advertised number of variants. Overflows or
-  underflows raise explicit errors so the CLI exits instead of silently
-  skipping data.
+* **Files that are damaged, or change during a run.** A VCF or BCF record that
+  does not hold a call for each sample, a truncated file and a `.bed` or `.pgen`
+  that does not fit its other files are refused.
 * **Insufficient informative loci.** Sex inference requires at least one
   autosomal variant after selection; Y evidence is optional to support X-only
   datasets. Runs missing the autosomal baseline terminate with a clear error

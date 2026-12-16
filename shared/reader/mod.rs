@@ -19,10 +19,11 @@ pub(crate) mod records;
 pub(crate) mod stream;
 
 use crate::files::{VariantFormat, has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths};
+use crate::pipeline_error::PipelineError;
 use crate::variant_header::{HeaderRead, read_bcf_header, read_vcf_header};
 use index::{Index, Place};
 use object::Object;
-use records::{Layout, bcf_header_len, vcf_header_len};
+use records::{Layout, bcf_header_len, check_end, complete_records, vcf_header_len};
 use std::error::Error;
 use std::io;
 use std::ops::Range;
@@ -48,6 +49,8 @@ pub(crate) struct VariantFile {
     text: Bytes,
     /// Whether the stream is exhausted.
     at_end: bool,
+    /// Whether the file is compressed, in BGZF blocks unless `stream` finds that it is not.
+    compressed: bool,
 }
 
 impl VariantFile {
@@ -78,6 +81,7 @@ impl VariantFile {
     fn read(object: Object) -> Result<Self, BoxError> {
         let object = Arc::new(object);
         let mut stream = InflatedStream::whole(Arc::clone(&object))?;
+        let compressed = stream.is_bgzf();
         let mut text = Bytes::default();
         let mut at_end = false;
         // The header is read a block at first and twice as many each time after, so past its end
@@ -106,6 +110,7 @@ impl VariantFile {
             stream,
             text,
             at_end,
+            compressed,
         })
     }
 
@@ -148,20 +153,74 @@ impl VariantFile {
     pub(crate) fn seek<'p>(&mut self, positions: impl Fn(&str) -> &'p [u32]) {
         match self.sought(positions) {
             Some((index, stretches)) => {
-                let blocks: u64 = stretches.iter().map(compressed_len).sum();
                 eprintln!(
-                    "> Reading {:.1} of {:.1} MiB of '{}', in {} stretches its index '{}' gives.",
-                    blocks as f64 / (1 << 20) as f64,
-                    self.object.len().unwrap_or(0) as f64 / (1 << 20) as f64,
-                    self.path().display(),
+                    "> Reading {} stretches of '{}' by its index '{}': {:.1} of {:.1} MiB, besides the block each ends in.",
                     stretches.len(),
+                    self.path().display(),
                     index.display(),
+                    len_before_last_blocks(&stretches) as f64 / (1 << 20) as f64,
+                    self.object.len().unwrap_or(0) as f64 / (1 << 20) as f64,
                 );
-                self.stream = InflatedStream::stretches(Arc::clone(&self.object), stretches);
-                self.text.clear();
-                self.at_end = false;
+                self.read_only(stretches);
             }
             None => self.scan(),
+        }
+    }
+
+    /// Reads on from here only `stretches` of the file, which ascend with no two in one block, and
+    /// lie between places that [`Self::for_each_batch`] gave or an index gives.
+    pub(crate) fn read_only(&mut self, stretches: Vec<Range<Place>>) {
+        self.stream = InflatedStream::stretches(Arc::clone(&self.object), stretches, self.compressed);
+        self.text.clear();
+        self.at_end = false;
+    }
+
+    /// The place where the file ends.
+    pub(crate) fn end(&self) -> Place {
+        Place {
+            block: self.object.len().unwrap_or(u64::MAX),
+            within: 0,
+        }
+    }
+
+    /// Gives `visit` what is left to read as batches of whole records, each with what gives the
+    /// place of a byte of it, unless the file cannot be read again from there.
+    pub(crate) fn for_each_batch(
+        &mut self,
+        mut visit: impl FnMut(Layout<'_>, &[u8], &dyn Fn(usize) -> Option<Place>) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError> {
+        let path = self.path().to_path_buf();
+        let failed = |err: io::Error| PipelineError::Io(format!("'{}': {err}", path.display()));
+        let samples = self.sample_names().len();
+        let (compressed, seekable) = (self.compressed, self.object.serves_ranges());
+        let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER;
+        let (layout, stream, text, at_end) = self.split();
+        loop {
+            let (whole, broken) = complete_records(layout, text.filled(), *at_end);
+            let ends = *at_end || broken;
+            if ends {
+                check_end(layout, text.filled(), whole, broken, samples).map_err(failed)?;
+            }
+            let held = text.filled().len();
+            visit(layout, &text.filled()[..whole], &|offset| {
+                let (block, within) = stream.place(held - offset).filter(|_| seekable)?;
+                Some(if compressed {
+                    Place {
+                        block,
+                        within: within as usize,
+                    }
+                } else {
+                    Place {
+                        block: block + within,
+                        within: 0,
+                    }
+                })
+            })?;
+            if ends {
+                return Ok(());
+            }
+            text.consume(whole);
+            *at_end = !stream.fill(text, blocks).map_err(failed)?;
         }
     }
 
@@ -195,15 +254,15 @@ impl VariantFile {
         };
         let contigs = self.header.string_maps().contigs();
         let stretches = index.stretches(|number| contigs.get_index(number), positions);
-        let needed: u64 = stretches.iter().map(compressed_len).sum();
         // Reading all of a file checks all of it, which is worth a twentieth of the work.
-        (needed < len / 20 * 19).then_some((path, stretches))
+        (len_before_last_blocks(&stretches) < len / 20 * 19).then_some((path, stretches))
     }
 }
 
-/// About how many compressed bytes a stretch takes.
-fn compressed_len(stretch: &Range<Place>) -> u64 {
-    stretch.end.block - stretch.start.block + if stretch.end.within > 0 { bgzf::MAX_DATA_LEN as u64 / 4 } else { 0 }
+/// The compressed bytes that `stretches` take ahead of the block each ends in, whose length is
+/// known only once it is read.
+fn len_before_last_blocks(stretches: &[Range<Place>]) -> u64 {
+    stretches.iter().map(|stretch| stretch.end.block - stretch.start.block).sum()
 }
 
 fn layout_of(format: VariantFormat, header: &noodles_vcf::Header) -> Layout<'_> {

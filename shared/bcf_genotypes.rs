@@ -81,13 +81,13 @@ pub struct GenotypeSeries<'a> {
     values: &'a [u8],
 }
 
-/// Why a record's sample block could not be read as a series list.
+/// Why a record's typed values could not be read.
 #[derive(Debug, PartialEq, Eq)]
 pub struct MalformedSamples(String);
 
 impl fmt::Display for MalformedSamples {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "malformed BCF sample block: {}", self.0)
+        write!(f, "malformed BCF record: {}", self.0)
     }
 }
 
@@ -109,46 +109,29 @@ impl<'a> GenotypeSeries<'a> {
         sample_count: usize,
         gt_key: usize,
     ) -> Result<Option<Self>, MalformedSamples> {
-        let mut cursor = Cursor { src: block, pos: 0 };
-        for _ in 0..format_count {
-            let key = cursor.typed_int()?;
-            let (ty, len) = cursor.descriptor()?;
-            let unit = match ty {
-                1 | 7 => 1,
-                2 => 2,
-                3 | 5 => 4,
-                0 if len == 0 => 0,
-                other => {
-                    return Err(MalformedSamples(format!(
-                        "FORMAT series has unknown value type {other}"
-                    )));
-                }
-            };
-            let size = sample_count
-                .checked_mul(len)
-                .and_then(|n| n.checked_mul(unit))
-                .ok_or_else(|| MalformedSamples("FORMAT series size overflows".to_string()))?;
-            let values = cursor.take(size)?;
-            if key == gt_key {
-                let width = match ty {
-                    1 => Width::Int8,
-                    2 => Width::Int16,
-                    3 => Width::Int32,
-                    other => {
-                        return Err(MalformedSamples(format!(
-                            "GT series has value type {other}; a genotype is an integer vector"
-                        )));
-                    }
-                };
-                return Ok(Some(GenotypeSeries {
-                    width,
-                    len,
-                    sample_count,
-                    values,
-                }));
+        let [series] = Series::find(block, format_count, sample_count, [Some(gt_key)])?;
+        series.map(|series| Self::of(series, sample_count)).transpose()
+    }
+
+    /// The genotypes that a record's GT series holds.
+    pub(crate) fn of(series: Series<'a>, sample_count: usize) -> Result<Self, MalformedSamples> {
+        let Series { kind, len, values } = series;
+        let width = match kind {
+            1 => Width::Int8,
+            2 => Width::Int16,
+            3 => Width::Int32,
+            other => {
+                return Err(MalformedSamples(format!(
+                    "GT series has value type {other}; a genotype is an integer vector"
+                )));
             }
-        }
-        Ok(None)
+        };
+        Ok(GenotypeSeries {
+            width,
+            len,
+            sample_count,
+            values,
+        })
     }
 
     /// The record's sample count, as it states it.
@@ -195,13 +178,79 @@ impl<'a> GenotypeSeries<'a> {
     }
 }
 
-struct Cursor<'a> {
+/// One FORMAT series of a record: the values of every sample, one sample after the other.
+pub(crate) struct Series<'a> {
+    /// The type of its values, by the number BCF gives it.
+    pub(crate) kind: u8,
+    /// Values per sample.
+    pub(crate) len: usize,
+    pub(crate) values: &'a [u8],
+}
+
+impl<'a> Series<'a> {
+    /// Finds the series that each of `keys` names in a record's sample block, which is given as
+    /// [`GenotypeSeries::find`] takes it and must end with its last series.
+    pub(crate) fn find<const KEYS: usize>(
+        block: &'a [u8],
+        format_count: usize,
+        sample_count: usize,
+        keys: [Option<usize>; KEYS],
+    ) -> Result<[Option<Self>; KEYS], MalformedSamples> {
+        let mut found = [const { None }; KEYS];
+        let mut cursor = Cursor::new(block);
+        for _ in 0..format_count {
+            let named = cursor.typed_int()?;
+            let (kind, len) = cursor.descriptor()?;
+            let unit = match kind {
+                1 | 7 => 1,
+                2 => 2,
+                3 | 5 => 4,
+                0 if len == 0 => 0,
+                other => {
+                    return Err(MalformedSamples(format!(
+                        "FORMAT series has unknown value type {other}"
+                    )));
+                }
+            };
+            let size = sample_count
+                .checked_mul(len)
+                .and_then(|n| n.checked_mul(unit))
+                .ok_or_else(|| MalformedSamples("FORMAT series size overflows".to_string()))?;
+            let values = cursor.take(size)?;
+            if let Some(place) = keys.iter().position(|key| *key == Some(named)) {
+                found[place] = Some(Self { kind, len, values });
+            }
+        }
+        if cursor.pos != block.len() {
+            let message = format!("{} bytes follow its last FORMAT series", block.len() - cursor.pos);
+            return Err(MalformedSamples(message));
+        }
+        Ok(found)
+    }
+}
+
+/// Typed values read off the front of a part of a record.
+pub(crate) struct Cursor<'a> {
     src: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8], MalformedSamples> {
+    pub(crate) fn new(src: &'a [u8]) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    /// A string, such as an ID or an allele. A missing one is empty.
+    pub(crate) fn string(&mut self) -> Result<&'a str, MalformedSamples> {
+        let (kind, len) = self.descriptor()?;
+        if kind != 7 && (kind, len) != (0, 0) {
+            return Err(MalformedSamples(format!("a string has value type {kind}")));
+        }
+        let text = self.take(len)?;
+        std::str::from_utf8(text).map_err(|err| MalformedSamples(format!("a string is not UTF-8: {err}")))
+    }
+
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], MalformedSamples> {
         let end = self
             .pos
             .checked_add(n)
@@ -355,7 +404,9 @@ mod tests {
     fn absent_gt_and_wrong_key_are_none() {
         let bytes = block(8, &[&[0, 0]], 2);
         assert!(GenotypeSeries::find(&bytes, 2, 1, 9).unwrap().is_none());
-        assert!(GenotypeSeries::find(&bytes, 0, 1, 1).unwrap().is_none());
+        assert!(GenotypeSeries::find(&[], 0, 1, 1).unwrap().is_none());
+        // A block ends with its last series.
+        assert!(GenotypeSeries::find(&bytes, 1, 1, 1).is_err());
     }
 
     #[test]

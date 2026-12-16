@@ -202,7 +202,7 @@ fn passes_one(value: Dose) -> bool {
 /// missing value. Without a stated ploidy the values may add up to two copies, and leave no REF
 /// dosage. A person of more than two copies has no dose. One value above one copy for a person of one
 /// says that the whole file counts such people twice, so it is an error.
-pub(super) fn dosage_from_values<I>(
+pub(crate) fn dosage_from_values<I>(
     values: I,
     alt_index: usize,
     alt_count: usize,
@@ -211,6 +211,8 @@ pub(super) fn dosage_from_values<I>(
 where
     I: Iterator<Item = Result<Option<Dose>, DecodeError>>,
 {
+    // A record without an ALT may still write one dosage, of the allele nobody carries.
+    let alt_count = alt_count.max(1);
     if alt_index == 0 || alt_index > alt_count {
         return Err("ALT allele index is out of range".into());
     }
@@ -247,9 +249,12 @@ where
     let Some(reference) = reference else {
         return Ok(Some(DecodedAltDosage::BEYOND_PLOIDY));
     };
-    Ok(alt_dosage.map(|alt| DecodedAltDosage {
-        alt_dosage: Dose::at_most(copies, alt.units(), alt.places),
-        ref_dosage: (ploidy.is_some() && present.len() == alt_count).then_some(reference),
+    Ok(alt_dosage.map(|alt| {
+        DecodedAltDosage {
+            alt_dosage: Dose::at_most(copies, alt.units(), alt.places),
+            ref_dosage: (ploidy.is_some() && present.len() == alt_count).then_some(reference),
+        }
+        .as_two_copies(copies)
     }))
 }
 
@@ -257,7 +262,7 @@ where
 /// dose or `None` for a missing value. They may pass one in all as ALT dosages may pass the ploidy
 /// ([`reference_dosage`]); a single one that does is no probability, so it is an error. A person of
 /// more than two copies has no dose.
-pub(super) fn gp_from_values<I>(
+pub(crate) fn gp_from_values<I>(
     actual_len: usize,
     parts: I,
     alt_index: usize,
@@ -267,6 +272,10 @@ pub(super) fn gp_from_values<I>(
 where
     I: Iterator<Item = Result<Option<Dose>, DecodeError>>,
 {
+    if alt_count == 0 {
+        // Without an ALT there is one genotype, and its probability says no more than GT does.
+        return Ok(None);
+    }
     if alt_index == 0 || alt_index > alt_count {
         return Err(format!(
             "ALT allele index {alt_index} is out of range for {alt_count} alternate alleles"
@@ -324,10 +333,11 @@ where
         reference += probability.units() * copies(0);
         places = probability.places.max(places);
     }
-    Ok(Some(DecodedAltDosage {
+    let dosage = DecodedAltDosage {
         alt_dosage: Dose::at_most(ploidy, alternate, places),
         ref_dosage: Some(Dose::at_most(ploidy, reference, places)),
-    }))
+    };
+    Ok(Some(dosage.as_two_copies(ploidy)))
 }
 
 #[cfg(test)]
@@ -455,7 +465,7 @@ mod tests {
         let haploid = |texts: &[&str]| dosage_from_values(texts.iter().map(|text| parse_dose(text)), 1, texts.len(), Some(1));
         assert!(haploid(&["1.4"]).is_err());
         assert!(haploid(&["0.2", "1.4"]).is_err());
-        assert_eq!(haploid(&["1.000001"]).unwrap(), dosage(d(1, 0), Some(d(0, 6))));
+        assert_eq!(haploid(&["1.000001"]).unwrap(), dosage(d(2, 0), Some(d(0, 6))));
         assert_eq!(haploid(&["0.8", "0.6"]).unwrap(), beyond);
         let triploid = |texts: [&str; 4]| gp_from_values(4, texts.map(parse_dose).into_iter(), 1, 1, Some(3)).unwrap();
         assert_eq!(triploid(["0", "1", "0", "0"]), beyond);

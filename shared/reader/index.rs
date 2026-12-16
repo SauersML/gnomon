@@ -5,7 +5,8 @@
 //! positions, not for those that overlap them, and in a sorted file those lie together: after
 //! every record of a bin that ends ahead of the position's window, and ahead of every record of a
 //! bin that begins past it. Two searches per window therefore give the one stretch of the file
-//! that can hold its records.
+//! that can hold its records. It also holds a gVCF's block around the position, since no record
+//! starts inside a block.
 
 use super::bgzf;
 use super::object::Object;
@@ -14,7 +15,8 @@ use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-/// A place in a BGZF file: a block's offset, and an offset in the data it inflates to.
+/// A place in a BGZF file: a block's offset, and an offset in the data it inflates to. In text
+/// that is not compressed, every byte is a block of its own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Place {
     pub(crate) block: u64,
@@ -273,16 +275,20 @@ impl Index {
             }
         }
         stretches.sort_unstable_by_key(|stretch| stretch.start);
-        let mut joined: Vec<Range<Place>> = Vec::new();
-        for stretch in stretches {
-            let (start, end) = (Place::of(stretch.start), Place::of(stretch.end));
-            match joined.last_mut() {
-                Some(last) if start.block <= last.end.block => last.end = last.end.max(end),
-                _ => joined.push(start..end),
-            }
-        }
-        joined
+        join(stretches.into_iter().map(|stretch| Place::of(stretch.start)..Place::of(stretch.end)))
     }
+}
+
+/// `stretches`, which ascend, with those that meet in a block made one.
+pub(crate) fn join(stretches: impl IntoIterator<Item = Range<Place>>) -> Vec<Range<Place>> {
+    let mut joined: Vec<Range<Place>> = Vec::new();
+    for stretch in stretches {
+        match joined.last_mut() {
+            Some(last) if stretch.start.block <= last.end.block => last.end = last.end.max(stretch.end),
+            _ => joined.push(stretch),
+        }
+    }
+    joined
 }
 
 /// The sequence names of a tabix header, which follow its column numbers. Only the header of a
@@ -396,9 +402,11 @@ pub(crate) mod tests {
                 names.push(fields[0]);
             }
             let first = fields[1].parse::<u64>().expect("position") - 1;
+            let end = fields.get(7).and_then(|info| info.strip_prefix("END="));
+            let end = end.map_or(first + fields[3].len() as u64, |end| end.parse().expect("END"));
             records.push(Indexed {
                 sequence: names.len() - 1,
-                bases: first..first + fields[3].len() as u64,
+                bases: first..end,
                 bytes,
             });
         }

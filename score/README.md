@@ -19,6 +19,9 @@ Run a local score:
 ./gnomon/target/release/gnomon score "score.txt" arrays
 ```
 
+`arrays` is a prefix: its `.bed` fileset is scored, or its `.pgen` fileset when there is no `.bed`.
+Name one of the files, such as `arrays.pgen --build 38`, to choose yourself.
+
 Or use a score from PGS catalog:
 ```
 ./gnomon/target/release/gnomon score "PGS003725" arrays
@@ -42,7 +45,8 @@ awk '{print $2}' arrays.fam | head -n 256 > keep.txt
 
 By default the results land beside the genotypes as `<genotypes>_<score stem>.sscore`
 (`arrays_score.sscore` for the first run above), or in the working directory for
-`gs://` and `https://` inputs. gnomon refuses to overwrite an existing `.sscore`.
+`gs://` and `https://` inputs. gnomon refuses to overwrite an existing `.sscore`. Beside it,
+under the same name, goes `.matched.tsv` (see [Matched score rows](#matched-score-rows)).
 
 `--out PREFIX` writes the results to `PREFIX.sscore` instead. Everything else the run
 keeps goes into `gnomon_score_cache/` under PREFIX's directory: downloaded PGS Catalog
@@ -83,16 +87,38 @@ or N. A weight that is not a finite number stops the run.
 
 So does a PGS Catalog file with rows that are not additive weights of one variant, since a
 score without them is another score. For rows that weigh several variants together
-(`is_interaction`, `is_haplotype`, `is_diplotype`), `--leave-out-joint-rows` scores the
-others, and the `.sscore` header then has a line for each such score,
+(`is_interaction`, `is_haplotype`, `is_diplotype`) or count only under a condition (a text in
+`inclusion_criteria`), `--leave-out-joint-rows` scores the others, and the `.sscore` header
+then has a line for each such score,
 `#LEFT_OUT SCORE ROWS SHARE_OF_ABSOLUTE_WEIGHT`. Dominant and recessive rows
 (`is_dominant`, `is_recessive`) are always refused.
 
 A PGS Catalog file says which genome build its positions are on. The run stops when the
 genotypes are on another one. `--build` says so, or else the conversion of a consumer file
 or of a `--panel` input (always to GRCh38 without `--build`), the contig lengths of a VCF or
-BCF header, or a `.bim` position past the end of a chromosome. For each score the run prints
-how many of its weights matched a variant.
+BCF header, or a `.bim` position past the end of a chromosome.
+
+#### Sites with one allele
+
+A file whose people all carry one allele at a site may leave the other unnamed: `0` in a
+`.bim`, an ALT of `.` in a VCF, BCF or `.pvar`, and in a gVCF an ALT of `<NON_REF>` or
+`<*>` alone. Such a site is scored like any other when
+the allele it holds is one of the score row's two. A person's copies of it are known, and
+they have none of the other. Alleles are taken as written, so an A/T or C/G site counts as
+it would with both alleles named. When the score's other allele goes on from the one the
+file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
+row does not match. Where another row at the position names both alleles, as a second probe
+of an array does, a person's call there goes first, and the row with one allele fills in
+where that call is missing. In a VCF record that names no other allele, two calls are
+missing: one with a copy of an allele that is not named, and a reference call the file has
+no data for, with a depth (DP or MIN_DP) or a genotype quality (GQ or RGQ) of 0. The run
+says how many calls of the second kind there are, and where.
+
+A gVCF writes a stretch without variants as one record, a block, with the reference's base
+at the first position alone. `--reference GENOME.fa`, the genome the file was called on,
+gives the others, and the score rows inside blocks are scored like the rest. Without it they
+are not, since the file does not say which of their alleles the reference is: the run says
+how many there are, and `--unmatched-report` names them.
 
 #### Reference panels
 
@@ -138,6 +164,24 @@ engine computes every partial with the arithmetic it uses for the unsplit score.
 cost is `people x scores x (blocks + 2)` accumulator cells; more than 500 blocks
 needs `--blocks-max <n>` to proceed. Without `--blocks` nothing changes.
 
+#### Matched score rows
+
+`_MISSING_PCT` is about one person: the share of the variants found for the score at which they
+have no call. It is 100 when none was found. What the genotypes lack of a score is the same for
+everyone in them, and is told apart: a row of a score matches when the genotypes hold its
+alleles at its position, and a row that does not match adds nothing to the score. Every run
+writes `<results>.matched.tsv`:
+
+```
+#score	rows_matched	rows_unmatched	unmatched_weight_share
+S1	812	188	0.123400
+```
+
+The share is that of the score's total absolute weight. The run also prints it for the five
+scores that lose most, and warns when less than half of a score's rows match: people scored
+on different parts of a score cannot be compared. Rows outside a score's region are in neither count, nor are the rows
+that the normalization drops with a warning.
+
 #### Unmatched score rows
 
 `--unmatched-report PATH` writes each weight of a score row that adds no variant to its
@@ -152,8 +196,10 @@ S1	1:100	C	A	no_allele_pair	A/G,A/T
 S1	1:300	A	G	no_variant_at_position	.
 ```
 
-The reasons are `no_variant_at_position`, `no_allele_pair`, `several_alleles` (a row
-naming no single other allele whose effect allele is more than one allele there),
+The reasons are `no_variant_at_position`, `in_reference_block` (a gVCF's block covers the
+position without giving its base), `no_allele_pair`, `several_alleles` (the row's alleles
+are more than one allele there, or a `.bim`, which writes no REF, leaves open which: an
+insertion and a deletion of the same bases, say),
 `outside_region`, `no_other_allele` (an N other allele) and `same_variant`: a variant
 counts once in its score however many rows name it, every row's weight adding to its
 dose, and the rows after the first by allele text are listed here. Every path decides a
@@ -162,16 +208,29 @@ give the same file, and so does a `.bed` wherever its alleles read as the REF th
 declare (a `.bim` declares none). Rows left out as the score files are read, for want of
 a position or an additive weight, are in that warning instead.
 
+#### X, Y and MT
+
+Every format counts copies as `plink2 --score` does by default. A call of one allele, such as
+`1` on a man's X, is two copies of it, as `1/1` is; a man's heterozygous calls on X stay one
+copy of each. Two copies on Y or MT count as one. The sex in a `.fam` or `.psam` is not used,
+so a woman's calls on Y count as the file writes them. `_AVG` divides by the variants a person
+has calls at, on Y and MT too; plink2's divides by their alleles.
+
 #### VCF and BCF dosages
 
 `DS` and `GP` values are read to nine decimal places. A REF effect allele has the copies
-that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by rounding
-alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong, and the
-person counts as missing there, as with `GP` values that add up to more than 1. Without a
-`GT`, or with a `GT` of `.`, the limit is two copies. A person whose `GT` has more than two
-alleles counts as missing: a score is defined for one or two copies. A warning gives the
-number of such doses. When each ALT has a record of its own, a weight on an ALT reads that
-record alone.
+that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by
+rounding alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong,
+and the person counts as missing there, as with `GP` values that add up to more than 1.
+Without a `GT` the limit is two copies. A `GT` of `.` beside a `DS` stands for two
+copies on chromosomes 1 to 22 and for one on X, Y and MT, where plink2 writes men's
+missing calls like that; write a woman's there as `./.`. A `DS` beside one allele runs
+from 0 to 1 and counts twice. One on X, Y or MT without a `GT` leaves the person
+missing, since its scale is unknown. The pseudoautosomal region at the start of X counts
+as chromosomes 1 to 22 do. A person whose `GT` has more than two alleles counts as
+missing: a score is defined for one or two copies. A warning gives the number of such
+doses. When each ALT has a record of its own, a weight on an ALT reads that record
+alone.
 
 Two values stop the run, because they say that the whole file counts in another way: a
 `DS` above 1 beside a `GT` of one allele (men's dosages on X written from 0 to 2), and a

@@ -1,7 +1,8 @@
 //! Records in inflated bytes: where the header ends, which records are whole, and how to cut them
 //! into parts.
 
-use memchr::{memchr, memrchr};
+use memchr::{memchr, memchr_iter, memrchr};
+use std::io;
 use std::ops::Range;
 use std::simd::prelude::*;
 
@@ -40,6 +41,40 @@ pub(crate) fn complete_records(layout: Layout<'_>, bytes: &[u8], at_end: bool) -
                 }
                 offset = end;
             }
+        }
+    }
+}
+
+/// Refuses a file whose last bytes, `filled`, of which `complete` hold whole records, show that it
+/// was cut or damaged: a BCF record that states no length or stops short of the one it states, or
+/// a VCF line without a newline that lacks columns.
+pub(crate) fn check_end(layout: Layout<'_>, filled: &[u8], complete: usize, broken: bool, samples: usize) -> io::Result<()> {
+    match layout {
+        Layout::Bcf(_) if broken => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the file is corrupt: a BCF record states that it is empty",
+        )),
+        Layout::Bcf(_) if complete < filled.len() => {
+            // A final record cut short fails as noodles fails to read it.
+            noodles_bcf::io::Reader::from(&filled[complete..])
+                .read_record(&mut noodles_bcf::Record::default())
+                .and(Err(io::ErrorKind::UnexpectedEof.into()))
+        }
+        Layout::Bcf(_) => Ok(()),
+        Layout::Vcf => {
+            let last = memrchr(b'\n', filled).map_or(0, |end| end + 1);
+            let line = &filled[last..];
+            let columns = memchr_iter(b'\t', line).count() + 1;
+            if line.is_empty() || columns >= 9 + samples {
+                return Ok(());
+            }
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "the file is truncated: its last line stops after {columns} of {} columns",
+                    9 + samples
+                ),
+            ))
         }
     }
 }

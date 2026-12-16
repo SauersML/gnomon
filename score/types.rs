@@ -6,6 +6,7 @@
 
 use crate::adapt_plink2::GenomeBuild;
 use crate::score::cells::ExactPlan;
+use crate::score::unmatched::Coverage;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -88,6 +89,12 @@ pub fn chromosome_label(number: u8) -> String {
         26 => "MT".to_string(),
         n => n.to_string(),
     }
+}
+
+/// What one copy of an allele adds to a score that gives it `weight`. Everybody is written with two
+/// copies on every chromosome; on Y and MT the two are one, as `plink2 --score` counts them.
+pub fn weight_per_copy(chromosome: u8, weight: f64) -> f64 {
+    if matches!(chromosome, 24 | 26) { weight / 2.0 } else { weight }
 }
 
 #[cfg(test)]
@@ -184,6 +191,10 @@ pub struct GroupedComplexRule {
     /// now stored only once per complex variant, not duplicated for every score.
     pub possible_contexts: Vec<(BimRowIndex, String, String)>, // (BimRowIndex, allele1, allele2)
 
+    /// How many contexts, the last ones, are rows that hold one allele alone. Their call of a
+    /// person counts where no other context of the variant has one.
+    pub one_allele: usize,
+
     /// A list of all scores that apply to this set of contexts.
     pub score_applications: Vec<ScoreInfo>,
 
@@ -242,6 +253,8 @@ pub struct PreparationResult {
     pub score_variant_counts: Vec<u32>,
     /// The scores that lack their joint rows.
     pub joint_rows: Vec<JointRows>,
+    /// How many rows of each score, before `--blocks` splits it, the genotypes hold.
+    pub coverage: Coverage,
     /// The exact subset of individuals to be processed.
     pub person_subset: PersonSubset,
     /// The list of Individual IDs (IIDs) for the individuals being scored, in the
@@ -306,6 +319,7 @@ impl PreparationResult {
             score_names,
             score_variant_counts,
             joint_rows: Vec::new(),
+            coverage: Coverage::default(),
             person_subset,
             final_person_iids,
             num_people_to_score,

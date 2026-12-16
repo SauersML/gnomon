@@ -54,7 +54,8 @@ struct ScoreArgs {
     #[arg(long, value_name = "PREFIX")]
     out: Option<PathBuf>,
 
-    /// Reference genome FASTA for DTC and --panel inputs (auto-downloaded if not provided)
+    /// Reference genome FASTA, for DTC and --panel inputs (auto-downloaded if not provided) and for
+    /// the positions inside a gVCF's reference blocks (not scored without it)
     #[arg(long)]
     reference: Option<PathBuf>,
 
