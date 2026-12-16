@@ -15,6 +15,7 @@ import struct
 import sys
 import zlib
 from fractions import Fraction
+from operator import mul
 
 BASES = "ACGT"
 PAR1_END = 2781479  # GRCh38
@@ -80,18 +81,24 @@ def typed_string(text):
     return head + data
 
 
-def bcf_bytes(sites, chroms, people):
-    header = vcf_header(chroms, people, ["GT"]).encode() + b"\0"
+def bcf_bytes(sites, chroms, people, dosage=None):
+    """dosage is as vcf_text takes it, for sites of one ALT."""
+    fields = ["GT"] if dosage is None else ["GT", "DS"]
+    header = vcf_header(chroms, people, fields).encode() + b"\0"
     out = [b"BCF\2\2", struct.pack("<I", len(header)), header]
     for s in sites:
         shared = struct.pack("<iiiIII", chroms.index(s.chrom), s.pos - 1, len(s.alleles[0]), 0x7F800001,
-                             len(s.alleles) << 16, 1 << 24 | len(people))
+                             len(s.alleles) << 16, len(fields) << 24 | len(people))
         shared += typed_string(s.id) + b"".join(map(typed_string, s.alleles)) + b"\x11\0"
         values = bytearray()
         for call in s.calls:
             pair = [0, 0] if call is None else [(a + 1) << 1 for a in call]
             values += bytes(pair if len(pair) == 2 else pair + [0x81])
         individual = b"\x11\1\x21" + bytes(values)  # GT is entry 1 of the string dictionary, after PASS
+        if dosage is not None:
+            doses = [dosage[s.id, i] for i in range(len(people))]
+            individual += b"\x11\2\x15" + b"".join(
+                struct.pack("<I", 0x7F800001) if d is None else struct.pack("<f", d / 1000.0) for d in doses)
         out.append(struct.pack("<II", len(shared), len(individual)) + shared + individual)
     return b"".join(out)
 
@@ -118,6 +125,131 @@ def write_bed(prefix, rows, people, sexes):
             bed.write(bytes(packed))
             bim.write("%s\t%s\t0\t%d\t%s\t%s\n" % (s.chrom, s.id, s.pos, s.alleles[1], s.alleles[0]))
     write(prefix + ".fam", "".join("0 %s 0 0 %d -9\n" % (p, x) for p, x in zip(people, sexes)))
+
+
+# ---------------------------------------------------------------- the exact PCs of a fit
+
+def solve(matrix, right):
+    """x with matrix·x = right for a symmetric matrix, or None where that is not positive definite."""
+    lower, half, x = [], [], [0.0] * len(right)
+    for i, line in enumerate(matrix):
+        row = []
+        for j in range(i):
+            row.append((line[j] - sum(map(mul, row, lower[j]))) / lower[j][j])
+        rest = line[i] - sum(map(mul, row, row))
+        if rest <= 0:
+            return None
+        half.append((right[i] - sum(map(mul, row, half))) / math.sqrt(rest))
+        lower.append(row + [math.sqrt(rest)])
+    for i in reversed(range(len(x))):
+        x[i] = (half[i] - sum(lower[j][i] * x[j] for j in range(i + 1, len(x)))) / lower[i][i]
+    return x
+
+
+def solve_shares(matrix, right):
+    """The one x >= 0 with matrix·x >= right, and equal to it wherever x > 0 (Lawson and Hanson's method)."""
+    x, having = [0.0] * len(matrix), []
+    while True:
+        short = {i: right - sum(map(mul, line, x)) for i, line in enumerate(matrix) if i not in having}
+        if not short or max(short.values()) <= 1e-10 * right:
+            return x
+        having.append(max(short, key=short.get))
+        while True:
+            found = solve([[matrix[i][j] for j in having] for i in having], [right] * len(having))
+            if min(found) > 0:
+                break
+            step = min(x[i] / (x[i] - f) for i, f in zip(having, found) if f <= 0)
+            for i, f in zip(having, found):
+                x[i] += step * (f - x[i])
+            having = [i for i, f in zip(having, found) if f > 0 or x[i] > 1e-15]
+        x = [0.0] * len(matrix)
+        for i, f in zip(having, found):
+            x[i] = f
+
+
+def ld_weights(sites, counts, near):
+    """What a fit with --ld multiplies each site by. near(i, j) says whether j is in the window of i.
+
+    R holds the r^2 of each pair among the people called at both, freed of its bias, and 1.001 on its
+    diagonal. A site's share of the independent signal around it is its x, where x >= 0 covers every site,
+    R x >= 1, and none with a share more than once. The multiplier is the root of that, 1e-6 at least. A
+    ridge ten times as large, as often as needed, makes R positive definite; the 1 then grows as the
+    diagonal does."""
+    ones = lambda bits: bin(bits).count("1")
+    masks = [[sum(1 << i for i, c in enumerate(row) if c is not None and c in wanted) for wanted in ((0, 1, 2), (1,), (2,))]
+             for row in counts]
+    known = {}
+
+    def r2(a, b):
+        if (a, b) not in known:
+            (called_a, one_a, two_a), (called_b, one_b, two_b) = masks[a], masks[b]
+            n = ones(called_a & called_b)
+            a1, a2, b1, b2 = (ones(x) for x in (one_a & called_b, two_a & called_b, one_b & called_a, two_b & called_a))
+            both = ones(one_a & one_b) + 2 * (ones(one_a & two_b) + ones(two_a & one_b)) + 4 * ones(two_a & two_b)
+            spread = (n * (a1 + 4 * a2) - (a1 + 2 * a2) ** 2) * (n * (b1 + 4 * b2) - (b1 + 2 * b2) ** 2)
+            shared = (n * both - (a1 + 2 * a2) * (b1 + 2 * b2)) ** 2 / spread if spread else 0.0
+            known[a, b] = min(1.0, max(0.0, ((n - 1) * shared - 1) / (n - 2))) if n > 2 and spread else 0.0
+        return known[a, b]
+
+    weights = []
+    for i, site in enumerate(sites):
+        inside = lambda j: 0 <= j < len(sites) and sites[j].chrom == site.chrom and near(i, j)
+        start, end = i, i + 1
+        while inside(start - 1):
+            start -= 1
+        while inside(end):
+            end += 1
+        window, ridge = range(start, end), 1e-3
+        matrix = [[1 + ridge if a == b else r2(min(a, b), max(a, b)) for b in window] for a in window]
+        while solve(matrix, [1.0] * len(window)) is None:
+            ridge *= 10
+            for k, line in enumerate(matrix):
+                line[k] = 1 + ridge
+        weights.append(max(1e-6, math.sqrt(solve_shares(matrix, (1 + ridge) / 1.001)[i - start])))
+    return weights
+
+
+def fit_exactly(path, sites, kept, people, near=None):
+    """Writes the first four PCs of a fit on these sites and people, and what its summary says of the variance."""
+    counts = [[None if s.calls[i] is None else sum(s.calls[i]) * (2 // len(s.calls[i])) for i in kept] for s in sites]
+    columns = []
+    for row, weight in zip(counts, ld_weights(sites, counts, near) if near else [1.0] * len(sites)):
+        called = [c for c in row if c is not None]
+        frequency = sum(called) / (2.0 * len(called)) if called else 0.0
+        spread = math.sqrt(2 * frequency * (1 - frequency))
+        columns.append([weight * (c - 2 * frequency) / spread if spread and c is not None else 0.0 for c in row])
+    rows, n = list(zip(*columns)), len(kept)
+    covariance = [[0.0] * n for _ in rows]
+    for i in range(n):
+        for j in range(i + 1):
+            covariance[i][j] = covariance[j][i] = sum(map(mul, rows[i], rows[j])) / (n - 1)
+
+    # Powers of the covariance on eight vectors. Jacobi's rotations keep those apart, longest first.
+    axes, moved = [[float(i == k) for i in range(n)] for k in range(8)], 1.0
+    for _ in range(2000):
+        before, axes = axes, [[sum(map(mul, line, axis)) for line in covariance] for axis in axes]
+        for _ in range(12):
+            for p in range(8):
+                for q in range(p + 1, 8):
+                    a, b, dot = (sum(map(mul, axes[x], axes[y])) for x, y in ((p, p), (q, q), (p, q)))
+                    if abs(dot) > 1e-16 * math.sqrt(a * b):
+                        half = (b - a) / (2 * dot)
+                        tangent = (1 if half >= 0 else -1) / (abs(half) + math.sqrt(1 + half * half))
+                        cosine = 1 / math.sqrt(1 + tangent * tangent)
+                        axes[p], axes[q] = ([cosine * (u - tangent * v) for u, v in zip(axes[p], axes[q])],
+                                            [cosine * (v + tangent * u) for u, v in zip(axes[p], axes[q])])
+        axes.sort(key=lambda axis: -sum(map(mul, axis, axis)))
+        lengths = [math.sqrt(sum(map(mul, axis, axis))) for axis in axes]
+        axes = [[v / length for v in axis] for axis, length in zip(axes, lengths)]
+        moved = max(1 - abs(sum(map(mul, old, new))) for old, new in zip(before[:4], axes[:4]))
+        if moved < 1e-14:
+            break
+    assert moved < 1e-14, "the PCs of %s have not settled" % path
+    write(path + ".axes", "#IID\tPC1\tPC2\tPC3\tPC4\n" + "".join(
+        "\t".join([people[person]] + [repr(axis[i]) for axis in axes[:4]]) + "\n" for i, person in enumerate(kept)))
+    total = sum(covariance[i][i] for i in range(n))
+    write(path + ".variance", "n_samples\t%d\nn_variants\t%d\ntotal_variance\t%r\n" % (n, len(sites), total) + "".join(
+        "explained_variance%s_PC%d\t%r\n" % (kind, k + 1, lengths[k] / by) for kind, by in (("", 1.0), ("_ratio", total)) for k in range(4)))
 
 
 # ---------------------------------------------------------------- small
@@ -431,6 +563,41 @@ def haploid(root):
                      lambda site, _, i: dose((site, i)) if (site, i) in called else None)
 
 
+def limits(root):
+    """Scores worked out by hand, of people named after what is unusual about their dosages. A dosage above
+    two copies by more than its rounding is missing, and so is one of a person with three alleles. A GT of
+    "." states no ploidy, and one of a single allele is of two copies alike. Dosages count to nine decimals.
+    The files `men` and `phred` are on other scales. `named_phred` says so in its header, and its GT counts."""
+    def vcf(name, fields, people, records):
+        head = vcf_header(["1", "X"], people, fields)
+        if "GP" in fields:
+            head = head.replace("#CHROM", '##FORMAT=<ID=GP,Number=G,Type=Float,Description="Genotype posteriors">\n#CHROM')
+        write("%s/%s.vcf" % (root, name), head + "".join(
+            "%s\t%d\t.\t%s\t%s\t.\tPASS\t.\t%s\t%s\n" % (chrom, pos, ref, alt, ":".join(fields), "\t".join(calls.split()))
+            for chrom, pos, ref, alt, calls in records))
+
+    vcf("limits", ["GT", "DS"], ["plain", "above", "three", "rounded", "digits"], [
+        ("1", 1000, "A", "G", "0/1:0.9 0/1:2.5 0/1/1:0.9 0/1:2.000001 0/1:0.1234567894"),
+        ("1", 2000, "C", "T,G", "0/1:0.5,0.3 0/1:1.52,0.50 0/1/1:0.5,0.3 0/1:1.51,0.50 0/1:0.3333333333,0.3333333333"),
+        ("1", 3000, "A", "C", ".:1.4 .:2.4 1:0.7 0/1:1 0/1:0.0000000005")])
+    native_scores(root + "/limits.tsv", [("1:1000", "G", "A"), ("1:1000", "A", "G"), ("1:2000", "C", "T"), ("1:3000", "C", "A")],
+                  ["ALT", "REF"], [["1", ""], ["", "1"], ["", "2"], ["1", ""]])
+    write(root + "/limits.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\tREF_AVG\tREF_MISSING_PCT\n"
+          "plain\t1.15\t0\t1.75\t0\nabove\t0\t100\t0\t100\nthree\t1.4\t50\t0\t100\n"
+          "rounded\t1.5\t0\t0\t0\ndigits\t0.0617283945\t0\t2.2716049395\t0\n")
+    vcf("men", ["GT", "DS"], ["woman", "man"], [("X", 5000000, "A", "G", "0/1:1 1:1.9")])
+    vcf("phred", ["GT", "GP"], ["one", "two"], [("X", 5000000, "A", "G", "0/1:30,0,40 0/0:0,30,60")])
+    with open(root + "/phred.vcf") as made:
+        write(root + "/named_phred.vcf", made.read().replace("Genotype posteriors", "Phred-scaled genotype posteriors"))
+    write(root + "/named_phred.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\none\t1\t0\ntwo\t0\t0\n")
+    native_scores(root + "/x_site.tsv", [("X:5000000", "G", "A")], ["ALT"], [["1"]])
+
+    # PLINK's own chromosome for the pseudoautosomal part of X.
+    write_bed(root + "/par", [Site("25", 1000000, ["A", "G"], [(0, 0), (0, 1), (1, 1)])], ["ref", "het", "alt"], [2, 2, 2])
+    native_scores(root + "/par.tsv", [("X:1000000", "G", "A")], ["ALT"], [["1"]])
+    write(root + "/par.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\nref\t0\t0\nhet\t1\t0\nalt\t2\t0\n")
+
+
 def insertions(root):
     """One position with 40 insertions into the same repeat. A .bim does not say which allele is REF, so C and CA may be a
     deletion too. Someone with CA twice then has two copies or none, and the row can only be left out."""
@@ -599,8 +766,10 @@ def small(root):
     dosages = {(s.id, i): None if call is None else min(2000, max(0, 1000 * sum(call) + noise.choice([0, 0, -70, 49, 131])))
                for s in biallelic for i, call in enumerate(s.calls)}
     write(root + "/dosage.vcf", vcf_text(biallelic, chroms[:3], people, dosages))
+    bgzf(root + "/dosage.bcf", bcf_bytes(biallelic, chroms[:3], people, dosages))
     small_scores(root, rng, sites, people, dosages)
     known(root)
+    limits(root)
     haploid(root)
     insertions(root)
     carriers(root, 256, 400)
@@ -615,18 +784,27 @@ def small(root):
 
     def screen(name, kept, common, called):
         """The sites of sites.txt with an allele frequency from 1/common up and 1/called missing at most, among these people."""
-        with open(root + "/" + name, "w") as out:
-            for s in listed:
-                calls = [s.calls[i] for i in kept if s.calls[i] is not None]
-                copies, alleles = sum(map(sum, calls)), 2 * len(calls)
-                if calls and common * min(copies, alleles - copies) >= alleles and called * (len(kept) - len(calls)) <= len(kept):
-                    out.write("%s\t%d\n" % (s.chrom, s.pos))
+        passed = []
+        for s in listed:
+            calls = [s.calls[i] for i in kept if s.calls[i] is not None]
+            copies, alleles = sum(map(sum, calls)), 2 * len(calls)
+            if calls and common * min(copies, alleles - copies) >= alleles and called * (len(kept) - len(calls)) <= len(kept):
+                passed.append(s)
+        write(root + "/" + name, "".join("%s\t%d\n" % (s.chrom, s.pos) for s in passed))
+        return passed
 
     present = [i for i in range(n) if 5 * sum(s.calls[i] is None for s in listed) <= len(listed)]
     assert 0 < len(present) < n
     write(root + "/present.txt", "".join(people[i] + "\n" for i in present))
     screen("screened.txt", present, 20, 20)
-    screen("half_screened.txt", half, 50, 0)
+    common = screen("half_screened.txt", half, 50, 0)
+
+    # A fit takes chromosomes 1 to 22 of a file unless it is told otherwise.
+    autosomal, everyone = [s for s in rows if s.chrom not in "XY"], range(n)
+    fit_exactly(root + "/all-sites", autosomal, everyone, people)
+    fit_exactly(root + "/markers", [autosomal[i * len(autosomal) // 2000] for i in range(2000)], everyone, people)
+    fit_exactly(root + "/ld-sites", autosomal, everyone, people, lambda i, j: abs(i - j) <= 10)
+    fit_exactly(root + "/everything", common, half, people, lambda i, j: abs(common[i].pos - common[j].pos) <= 50000)
     calibration(root, rng, 1200, 2)
 
 

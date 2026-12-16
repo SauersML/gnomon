@@ -19,6 +19,7 @@ pub(crate) mod written;
 pub use bed::BedCalls;
 pub use open::open_hard_calls;
 pub use pgen::PgenCalls;
+pub(crate) use pgen::failed_rows;
 pub use variants::{Progress, VariantCalls};
 
 pub use crate::adapt_plink2::GenomeBuild as Build;
@@ -65,6 +66,11 @@ impl Chrom {
             Self::Number(number) => Some(*number),
             Self::Named(_) => None,
         }
+    }
+
+    /// Whether this is one of the chromosomes 1 to 22.
+    pub(crate) fn is_autosome(&self) -> bool {
+        matches!(self, Self::Number(1..=22))
     }
 }
 

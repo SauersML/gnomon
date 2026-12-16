@@ -272,9 +272,9 @@ impl Weights {
                 .collect();
             eprintln!("> Warning: left out {count} score row(s): {reason} (first: {}).", examples.join(", "));
         }
-        for JointRows { score, rows, share } in &self.joint_rows {
+        for JointRows { score, kinds, share, .. } in &self.joint_rows {
             eprintln!(
-                "> Warning: score '{score}' lacks its {rows} row(s) for several variants together, {:.1}% of its absolute weight. The output says so in its #LEFT_OUT lines.",
+                "> Warning: score '{score}' lacks its rows that are not weights of one variant: {kinds}, {:.1}% of its absolute weight. The output says so in its #LEFT_OUT lines.",
                 100.0 * share
             );
         }
@@ -547,6 +547,15 @@ fn read_tables<'a>(
     for (path, table) in files.iter().zip(read) {
         tables.extend(table?.map(|table| (path, table)));
     }
+    let joint = tables.iter().filter_map(|(path, table)| Some((path, table.joint_rows.as_ref()?)));
+    let joint: Vec<String> = joint.map(|(path, rows)| format!("\n  {}: {}", path.display(), rows.kinds)).collect();
+    if !joint.is_empty() && !score_files.leave_out_joint_rows {
+        return Err(format!(
+            "{} score file(s) have rows that are not weights of one variant:{}\ngnomon cannot score them, and a score without them is another score. --leave-out-joint-rows scores the other rows, and the output then says how many rows and how much of the weight are missing.",
+            joint.len(),
+            joint.concat()
+        ));
+    }
     Ok(tables)
 }
 
@@ -674,13 +683,13 @@ fn read_table(
         .collect();
     parsed.sort_by_key(|(first_line, _)| *first_line);
     let blocks: Vec<Block> = parsed.into_iter().map(|(_, block)| block).collect::<Result<_, _>>()?;
-    let joint_rows = joint_rows(path, &names[0], &blocks, score_files.leave_out_joint_rows)?;
+    let joint_rows = joint_rows(&names[0], &blocks);
     Ok(Some(Table { names, build: harmonized_build.or(original_build), joint_rows, blocks }))
 }
 
 /// What `score`, the one score of a PGS Catalog file, lacks without its rows that weigh several variants
-/// together, when it has any. They refuse the file unless they may be left out.
-fn joint_rows(path: &Path, score: &str, blocks: &[Block], leave_out: bool) -> Result<Option<JointRows>, String> {
+/// together, when it has any.
+fn joint_rows(score: &str, blocks: &[Block]) -> Option<JointRows> {
     let (mut kinds, mut rows, mut weight) = (Vec::new(), 0, 0.0);
     for (index, (column, what)) in JOINT.into_iter().enumerate() {
         let of_kind = || blocks.iter().map(|block| block.joint[index]);
@@ -691,16 +700,9 @@ fn joint_rows(path: &Path, score: &str, blocks: &[Block], leave_out: bool) -> Re
             kinds.push(format!("{count} {what} ({column})"));
         }
     }
-    if rows > 0 && !leave_out {
-        return Err(format!(
-            "Score file '{}' has rows that are not weights of one variant: {}. gnomon cannot score them, and a score without them is another score. --leave-out-joint-rows scores the other rows, and the output then says how many rows and how much of the weight are missing.",
-            path.display(),
-            kinds.join(", ")
-        ));
-    }
     let absolute: f64 = blocks.iter().map(|block| block.absolute).sum();
     let share = if absolute > 0.0 { weight / absolute } else { 0.0 };
-    Ok((rows > 0).then(|| JointRows { score: score.to_string(), rows, share }))
+    (rows > 0).then(|| JointRows { score: score.to_string(), rows, kinds: kinds.join(", "), share })
 }
 
 /// The number of a genome build a PGS Catalog header names.
@@ -1141,12 +1143,13 @@ mod tests {
         assert!(read(alone.to_string(), false).unwrap().joint_rows.is_empty());
 
         let error = read(format!("{alone}{joint}"), false).unwrap_err();
-        assert!(error.contains("one variant: 2 for an interaction (is_interaction)."), "{error}");
+        assert!(error.contains("s.txt: 2 for an interaction (is_interaction)\n"), "{error}");
         assert!(error.contains("--leave-out-joint-rows"), "{error}");
         let left_out = read(format!("{alone}{joint}"), true).unwrap();
         assert_eq!(rows(&left_out), ["1:1 A G PGS_T 1", "1:2 A G PGS_T -3"]);
         // 4 + 8 of the 1 + 3 + 4 + 8 the rows weigh.
-        assert_eq!(left_out.joint_rows, [JointRows { score: "PGS_T".to_string(), rows: 2, share: 0.75 }]);
+        let kinds = "2 for an interaction (is_interaction)".to_string();
+        assert_eq!(left_out.joint_rows, [JointRows { score: "PGS_T".to_string(), rows: 2, kinds, share: 0.75 }]);
     }
 
     #[test]
@@ -1185,10 +1188,11 @@ mod tests {
         assert_eq!(rows(&read("", false).unwrap()), ["1:1 A G PGS_T 1", "1:2 A G PGS_T 3"]);
         let criterion = "Included if the person has no copy of A at 1:1";
         let error = read(criterion, false).unwrap_err();
-        assert!(error.contains("one variant: 1 that count only under a condition (inclusion_criteria)."), "{error}");
+        let kinds = "1 that count only under a condition (inclusion_criteria)".to_string();
+        assert!(error.contains(&format!("s.txt: {kinds}\n")), "{error}");
         let left_out = read(criterion, true).unwrap();
         assert_eq!(rows(&left_out), ["1:1 A G PGS_T 1"]);
-        assert_eq!(left_out.joint_rows, [JointRows { score: "PGS_T".to_string(), rows: 1, share: 0.75 }]);
+        assert_eq!(left_out.joint_rows, [JointRows { score: "PGS_T".to_string(), rows: 1, kinds, share: 0.75 }]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub mod progress;
 pub mod project;
 pub mod project_command;
 pub mod projection_model;
+pub(crate) mod store;
 pub mod variant_filter;
 pub mod vcf;
 pub use fit::{

@@ -94,9 +94,9 @@ or N. A weight that is not a finite number stops the run.
 
 So does a PGS Catalog file with rows that weigh several variants together (`is_interaction`,
 `is_haplotype`, `is_diplotype`) or count only under a condition (a text in
-`inclusion_criteria`), since a score without them is another score. `--leave-out-joint-rows`
-scores the others, and the `.sscore` header then has a line for each such score,
-`#LEFT_OUT SCORE ROWS SHARE_OF_ABSOLUTE_WEIGHT`.
+`inclusion_criteria`), since a score without them is another score. The message names every
+such file. `--leave-out-joint-rows` scores the others, and the `.sscore` header then has a
+line for each such score, `#LEFT_OUT SCORE ROWS SHARE_OF_ABSOLUTE_WEIGHT`.
 
 Of `d` copies of the effect allele, a dominant row (`is_dominant`) counts `min(d, 1)` and a
 recessive one (`is_recessive`) `max(d - 1, 0)`, dosages too, as `plink2 --score` does with
@@ -147,8 +147,7 @@ imputed cohorts often use the column for something else than wrong calls. The ru
 how many of the scored sites failed a filter, and which. `--set-failed-calls-missing`
 leaves their calls missing, dosages too, also with `--panel`. Use it for a single genome
 from a sequencing lab, where a failed record is a call the lab does not stand behind.
-The option is for the scores only: `gnomon all` projects the samples and calls their sex
-from these calls all the same.
+`gnomon project`, `gnomon sex` and all three phases of `gnomon all` treat them alike.
 
 #### Reference panels
 

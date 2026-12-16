@@ -785,7 +785,7 @@ pub struct ConvertOptions<'a> {
     /// The VCF of a reference panel to place SNV calls on. One that fits none of its site's alleles
     /// is left missing.
     pub panel: Option<&'a Path>,
-    /// The sex to write, which saves the pass over a VCF or BCF that infers it.
+    /// The sample's sex, when it is known. Without it, it is inferred from the whole file.
     pub sex: Option<Sex>,
     /// Leave the calls of VCF and BCF records missing that failed a filter.
     pub set_failed_calls_missing: bool,
