@@ -1970,6 +1970,10 @@ impl HttpByteRangeSource {
         })
     }
 
+    fn parse_content_range(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+        Self::parse_byte_content_range(header).map(|(_, _, total)| total)
+    }
+
     fn parse_content_length(header: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
         header
             .and_then(|value| value.to_str().ok())
