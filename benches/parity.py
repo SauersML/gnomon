@@ -381,6 +381,12 @@ def run(command, cwd, threads, timeout, gigabytes=0):
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
+            for _ in range(300):  # the program is this process's child, and can outlive it while it writes
+                try:
+                    os.killpg(process.pid, 0)
+                except OSError:
+                    break
+                time.sleep(0.1)
             return {"code": "timeout", "wall": float(timeout), "cpu": 0.0, "mb": 0.0, "log": "over %d s" % timeout}
     with open(note) as result:
         result = json.load(result)
@@ -831,7 +837,7 @@ def one_case(session, case, programs):
                     checks["the first run"] = max(checks.get("the first run", (0.0, None)), compare(
                         kind, as_text(first), as_text(again), TOLERANCE[kind]) if os.path.exists(again)
                         else (1.0, "%s is not written every time" % kind), key=lambda found: (found[1] is not None, found[0]))
-            shutil.rmtree(cwd)
+            shutil.rmtree(cwd, ignore_errors=True)  # what stays goes with the working directory
     paths = {which: {k: os.path.join(places[which], v) for k, v in expected_outputs(which, case).items()}
              for which in labels if places[which]}
     for which, runs in results.items():
@@ -878,7 +884,7 @@ def one_case(session, case, programs):
     row.update(checks=checks, failed=row["status"] in ("WRONG", "FAILS", "NOT REFUSED", "CHANGED"))
     for place in places.values():
         if place and not options.keep:
-            shutil.rmtree(place)
+            shutil.rmtree(place, ignore_errors=True)
     return row
 
 
@@ -935,6 +941,8 @@ def main():
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--compare", nargs=2, metavar=("A", "B"), help="compare two score files, and nothing else")
     options = parser.parse_args()
+    if not options.new or options.old == "":
+        parser.error("an empty revision")
     self_check()
     if options.compare:
         gap, wrong = compare("scores", *map(as_text, options.compare), tolerance=1e-10)
