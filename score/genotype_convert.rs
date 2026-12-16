@@ -928,15 +928,7 @@ pub fn ensure_plink_format_in(
     })?;
 
     match format {
-        InputFormat::Plink => {
-            // Already PLINK format, return the prefix
-            let prefix = if input_path.extension().is_some_and(|ext| ext == "bed") {
-                input_path.with_extension("")
-            } else {
-                input_path.to_path_buf()
-            };
-            Ok(prefix)
-        }
+        InputFormat::Plink => Ok(input_path.to_path_buf()),
         InputFormat::Vcf | InputFormat::Bcf => {
             // Conversion writes one genome, so a cohort would be merged into a single
             // sample. Refuse before anything else, a cached conversion included.
