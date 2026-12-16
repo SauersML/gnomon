@@ -167,7 +167,7 @@ fn stage_vcf(dir: &Path, n_samples: usize) -> TestResult {
     let mut rows: Vec<(String, u64)> = (0..2_600u64)
         .map(|i| ((1 + i * 22 / 2_600).to_string(), 1_000 + i * 10))
         .collect();
-    let mut x_positions: Vec<u64> = (0..700u64).map(|i| 5_000 + i * 224_000).collect();
+    let mut x_positions: Vec<u64> = (0..700u64).map(|i| 5_000 + i * 223_000).collect();
     x_positions.extend([
         10_000,
         10_001,

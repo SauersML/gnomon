@@ -138,7 +138,7 @@ pub(super) struct Panel {
 /// Neighbouring X variants are inherited together, so a woman is often homozygous
 /// at all of them at once. The loci of one window of this many base pairs count as
 /// one independent observation.
-pub(super) const X_WINDOW: u64 = 100_000;
+pub(super) const X_WINDOW: u64 = 10_000;
 
 /// X heterozygosity relative to the autosomes: below the first with one X, above
 /// the second with two.
@@ -153,7 +153,7 @@ const Y_DENSITY_GAP: (f64, f64) = (0.3, 0.6);
 const LOG_ODDS_NEEDED: f64 = 6.907_755_278_982_137;
 
 /// Fewer heterozygous autosomal calls than this do not measure heterozygosity.
-const MIN_AUTOSOMAL_HETS: u64 = 20;
+const MIN_AUTOSOMAL_HETS: u64 = 10;
 
 /// Samples of one kind needed before they can show that the panel's Y calls do not
 /// follow the Y chromosome.
