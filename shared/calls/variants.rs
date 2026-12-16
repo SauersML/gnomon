@@ -646,7 +646,9 @@ fn series_call(series: &GenotypeSeries<'_>, person: usize, alt: usize, most: usi
     for allele in series.alleles(person).into_iter().flatten() {
         count += 1;
         match allele.map_err(|err| err.to_string())? {
-            Some(allele) if allele > most => return Err(format!("the GT of person {} {UNLISTED}", person + 1)),
+            Some(allele) if allele > most => {
+                return Err(format!("the GT of person {number} {UNLISTED}", number = person + 1));
+            }
             Some(allele) => copies += usize::from(allele == alt),
             None => missing = true,
         }
@@ -1192,7 +1194,7 @@ mod tests {
         let shape = |alts| Shape { alts, people: PEOPLE, haploid: false };
         let mut row = [0; PEOPLE.div_ceil(4)];
         for person in 0..PEOPLE {
-            let mut alleles = [0, 1].repeat(PEOPLE);
+            let mut alleles = [0u8, 1].repeat(PEOPLE);
             alleles[2 * person + 1] = 2;
             let text: Vec<String> = alleles.chunks(2).map(|pair| format!("{}/{}", pair[0], pair[1])).collect();
             let text = text.join("\t");
