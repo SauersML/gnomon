@@ -120,6 +120,11 @@ struct FitArgs {
     #[arg(long, value_name = "PATH")]
     list: Option<PathBuf>,
 
+    /// Fit on the variants on X, Y, MT and unplaced contigs as well. Without this
+    /// only chromosomes 1 to 22 are used, whatever --list names.
+    #[arg(long)]
+    all_chromosomes: bool,
+
     /// Path to a file containing a list of individual IDs (IIDs) to include.
     /// The PCA is then fitted on that subset alone — allele frequencies, the
     /// MAF screen and LD weights all come from the retained samples.
@@ -771,6 +776,7 @@ fn run_map_fit(args: FitArgs) -> Result<(), Box<dyn std::error::Error>> {
         genome_build,
         output_prefix: args.out,
         variant_list: args.list,
+        all_chromosomes: args.all_chromosomes,
         keep: args.keep,
         markers: args.markers,
         components: args.components,

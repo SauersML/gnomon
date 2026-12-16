@@ -73,6 +73,7 @@ the fit itself without writing an intermediate PLINK fileset:
   --mind 0.05 --geno 0.05 --maf 0.01 --threads 4 --out results/aou
 ```
 
+A fit uses chromosomes 1 to 22; `--all-chromosomes` adds X, Y, MT and the rest.
 The QC order matches PLINK: `--list`/`--markers`, then `--keep`, `--mind`,
 `--geno`, and `--maf`. Thresholds are inclusive, so a sample or variant exactly
 at its requested maximum missingness is retained. PCA frequencies, LD weights,

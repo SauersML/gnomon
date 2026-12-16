@@ -32,10 +32,11 @@ Writes `<GENOTYPE>.sex.tsv` beside the genotype data, or `PREFIX.sex.tsv` with
 ### `fit`
 Fit an HWE PCA model from genotype data.
 
-Usage: `gnomon fit <GENOTYPE_PATH> --components <N> [--out <PREFIX>] [--maf <MAF>] [--list <PATH>] [--ld [--sites_window <SITES> | --bp_window <BP>]]`
+Usage: `gnomon fit <GENOTYPE_PATH> --components <N> [--out <PREFIX>] [--maf <MAF>] [--list <PATH>] [--all-chromosomes] [--ld [--sites_window <SITES> | --bp_window <BP>]]`
 
 With `--ld` alone, gnomon uses a 500 kbp window and a 100,000-marker safety
-budget. `--out` isolates all fit artifacts from the genotype directory.
+budget. `--out` isolates all fit artifacts from the genotype directory. Only
+chromosomes 1 to 22 are used unless `--all-chromosomes` is given.
 
 ### `project`
 Project samples into an existing HWE PCA space.
