@@ -94,7 +94,13 @@ def install(bash, api, data, *args, script=SCRIPT, installed=None, indent=2, **e
             files=sorted(str(f.relative_to(home)) for f in home.rglob("*") if f.is_file()),
             binary=target.read_bytes() if target.exists() else None,
             urls=urls.read_text().split() if urls.exists() else [],
-            leftovers=sorted(set(os.listdir(root)) - {"fix", "home", "bin"}),
+            # bash deletes the file behind a <<< while it is open. On NFS that file stays
+            # visible for a moment as .nfs...; anything else was left by install.sh.
+            leftovers=sorted(
+                name
+                for name in set(os.listdir(root)) - {"fix", "home", "bin"}
+                if not name.startswith(".nfs")
+            ),
         )
 
 
