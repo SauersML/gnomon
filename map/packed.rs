@@ -53,15 +53,21 @@ const SUBSETS: usize = 1 << GROUP;
 /// Block columns are padded to a multiple of this many.
 pub(crate) const COLUMN_STEP: usize = 16;
 
-/// Most block columns one table row holds. 48 single-precision columns make a
-/// table 48 KiB.
-const MAX_COLUMNS: usize = 48;
+/// Bytes of a table row, which holds as many block columns as fit. A whole table
+/// is 256 of them and has to stay in the first-level cache beside a few sums.
+const TABLE_ROW_BYTES: usize = 64;
 
 /// Independent tasks to have in flight. A cohort of few leaves takes several
 /// tiles at once to reach it. It moves work between threads, never a sum.
 const TASKS: usize = 128;
 
 const CALLS_PER_WORD: usize = 32;
+const LEAF_WORDS: usize = LEAF_ROWS / CALLS_PER_WORD;
+const LEAF_GROUPS: usize = LEAF_ROWS / GROUP;
+
+/// Variants whose masks are gathered before they are stored: a cache line's
+/// worth for each group of rows.
+const GATHERED: usize = 32;
 const EVEN_BITS: u64 = 0x5555_5555_5555_5555;
 
 /// Bound on the error of a single-precision product, relative to the norm of
@@ -82,6 +88,8 @@ pub(crate) enum Precision {
 }
 
 trait Real: Copy + Default + Send + Sync + Add<Output = Self> {
+    /// Block columns of one table row.
+    const COLUMNS: usize = TABLE_ROW_BYTES / size_of::<Self>();
     fn from_f64(value: f64) -> Self;
     fn to_f64(self) -> f64;
 }
@@ -134,24 +142,66 @@ impl Coding {
         }
     }
 
-    /// The calls of a word with dosage at least one, with dosage two, and
-    /// missing, one bit a call. `valid` has the even bit of every call to keep.
+    /// Splits a leaf's `words` into its masks. `valid` has the even bit of every
+    /// call to keep.
     #[inline(always)]
-    fn planes(&self, word: u64, valid: u64) -> (u32, u32, u32) {
-        let low = word & valid;
-        let high = (word >> 1) & valid;
-        let (once, twice) = if self.flipped {
-            (valid & !low, valid & !low & !high)
-        } else {
-            (high, high & low)
-        };
-        let missing = low & !high;
-        (
-            even_bits(once) as u32,
-            even_bits(twice) as u32,
-            even_bits(missing) as u32,
-        )
+    fn split(&self, words: &[u64; LEAF_WORDS], valid: &[u64; LEAF_WORDS], out: &mut LeafMasks) {
+        // Counting the other allele swaps codes 00 and 11 and keeps 10 and 01.
+        let flip = if self.flipped { !0 } else { 0 };
+        for index in 0..LEAF_WORDS {
+            let word = words[index];
+            let differ = (word ^ (word >> 1)) & EVEN_BITS;
+            let word = word ^ (flip & !(differ | (differ << 1)));
+            let (low, high) = (word, word >> 1);
+            let once = even_bits(high & valid[index]) as u32;
+            let twice = even_bits(high & low & valid[index]) as u32;
+            out.once[4 * index..4 * index + 4].copy_from_slice(&once.to_le_bytes());
+            out.twice[4 * index..4 * index + 4].copy_from_slice(&twice.to_le_bytes());
+            out.missing[index] = low & !high & valid[index];
+        }
     }
+}
+
+/// One variant's calls in a leaf. Bit `r` of byte `g` is row `8·g + r`.
+struct LeafMasks {
+    /// Dosage at least one.
+    once: [u8; LEAF_GROUPS],
+    /// Dosage two.
+    twice: [u8; LEAF_GROUPS],
+    /// Missing, two bits a call as in the packed words.
+    missing: [u64; LEAF_WORDS],
+}
+
+impl LeafMasks {
+    fn new() -> Self {
+        Self {
+            once: [0; LEAF_GROUPS],
+            twice: [0; LEAF_GROUPS],
+            missing: [0; LEAF_WORDS],
+        }
+    }
+
+    /// Appends `(row, member)` for every missing call.
+    #[inline(always)]
+    fn note_missing(&self, member: usize, missing: &mut Vec<(u32, u32)>) {
+        for (index, &absent) in self.missing.iter().enumerate() {
+            let mut absent = absent;
+            while absent != 0 {
+                let row = index * CALLS_PER_WORD + absent.trailing_zeros() as usize / 2;
+                absent &= absent - 1;
+                missing.push((row as u32, member as u32));
+            }
+        }
+    }
+}
+
+/// The even bit of every call a leaf of `count` rows holds.
+fn valid_calls(count: usize) -> [u64; LEAF_WORDS] {
+    std::array::from_fn(|index| match count.saturating_sub(index * CALLS_PER_WORD) {
+        0 => 0,
+        calls if calls >= CALLS_PER_WORD => EVEN_BITS,
+        calls => EVEN_BITS & ((1u64 << (2 * calls)) - 1),
+    })
 }
 
 /// Where each leaf's logical rows sit among the packed physical ones.
@@ -203,7 +253,7 @@ impl<'a> Rows<'a> {
     /// The `count` calls of `leaf`, 32 a word. Bits past the last call are
     /// unspecified.
     #[inline(always)]
-    fn words(&self, bytes: &[u8], leaf: usize, count: usize, words: &mut [u64]) {
+    fn words(&self, bytes: &[u8], leaf: usize, count: usize, words: &mut [u64; LEAF_WORDS]) {
         match self {
             Self::Whole { .. } => {
                 let bytes = &bytes[leaf * LEAF_ROWS / 4..][..count.div_ceil(4)];
@@ -273,15 +323,6 @@ fn select_words(
     }
 }
 
-/// The even bits of the calls word `index` holds among `count`.
-#[inline(always)]
-fn valid_calls(count: usize, index: usize) -> u64 {
-    match count - index * CALLS_PER_WORD {
-        calls if calls >= CALLS_PER_WORD => EVEN_BITS,
-        calls => EVEN_BITS & ((1u64 << (2 * calls)) - 1),
-    }
-}
-
 /// Transposes an 8 × 8 bit matrix: bit `c` of byte `r` goes to bit `r` of
 /// byte `c`.
 #[inline(always)]
@@ -337,16 +378,16 @@ fn row<T, const W: usize>(rows: &[T], index: usize, stride: usize, first: usize)
 macro_rules! by_columns {
     ($columns:expr, $W:ident => $body:block) => {
         match $columns {
+            8 => {
+                const $W: usize = 8;
+                $body
+            }
             16 => {
                 const $W: usize = 16;
                 $body
             }
             32 => {
                 const $W: usize = 32;
-                $body
-            }
-            48 => {
-                const $W: usize = 48;
                 $body
             }
             other => unreachable!("a column group of {other}"),
@@ -356,7 +397,6 @@ macro_rules! by_columns {
 
 /// One worker's buffers.
 struct Scratch<T> {
-    words: Vec<u64>,
     masks: Vec<u16>,
     /// `(row in leaf, variant in tile)` of every missing call.
     missing: Vec<(u32, u32)>,
@@ -392,7 +432,7 @@ struct Product<'a> {
 impl<'a> Product<'a> {
     /// `None` when the view cannot serve `n_samples` rows of every variant.
     /// Every count here is at least one.
-    fn new(
+    fn new<T: Real>(
         packed: &'a HardCallPacked<'_>,
         code_values: &[[f64; 4]],
         n_samples: usize,
@@ -407,8 +447,8 @@ impl<'a> Product<'a> {
         }
         let stride = width.next_multiple_of(COLUMN_STEP);
         let groups = (0..stride)
-            .step_by(MAX_COLUMNS)
-            .map(|first| (first, MAX_COLUMNS.min(stride - first)))
+            .step_by(T::COLUMNS)
+            .map(|first| (first, T::COLUMNS.min(stride - first)))
             .collect();
         let leaves = n_samples.div_ceil(LEAF_ROWS);
         let leaves_per_slab = leaves.div_ceil(TASKS);
@@ -436,10 +476,9 @@ impl<'a> Product<'a> {
         (0..rayon::current_num_threads().max(1))
             .map(|_| {
                 Mutex::new(Scratch {
-                    words: vec![0; GROUP * LEAF_ROWS / CALLS_PER_WORD],
-                    masks: vec![0; LEAF_ROWS / GROUP * TILE_VARIANTS],
+                    masks: vec![0; LEAF_GROUPS * TILE_VARIANTS],
                     missing: Vec::new(),
-                    table: vec![T::default(); SUBSETS * MAX_COLUMNS],
+                    table: vec![T::default(); SUBSETS * T::COLUMNS],
                     sums: vec![T::default(); side * self.stride],
                 })
             })
@@ -644,27 +683,34 @@ impl<'a> Product<'a> {
         let variants = members.len();
         let codings = &self.codings[members.clone()];
         let Scratch {
-            words,
             masks,
             missing,
             table,
             sums,
         } = scratch;
-        let words = &mut words[..count.div_ceil(CALLS_PER_WORD)];
         missing.clear();
-        for (variant, (bytes, coding)) in self.slices[members].iter().zip(codings).enumerate() {
-            self.rows.words(bytes, leaf, count, words);
-            for (index, &word) in words.iter().enumerate() {
-                let (once, twice, absent) = coding.planes(word, valid_calls(count, index));
-                let (once, twice) = (once.to_le_bytes(), twice.to_le_bytes());
-                for byte in 0..4 {
-                    let group = 4 * index + byte;
-                    if group * GROUP < count {
-                        masks[group * variants + variant] =
-                            u16::from_le_bytes([once[byte], twice[byte]]);
-                    }
+        let valid = valid_calls(count);
+        let mut words = [0u64; LEAF_WORDS];
+        let mut split = LeafMasks::new();
+        // Written straight to `masks`, one variant's groups lie a tile apart and
+        // fall into a few sets of the cache.
+        let mut gathered = [[0u16; GATHERED]; LEAF_GROUPS];
+        for (block, (slices, block_codings)) in self.slices[members]
+            .chunks(GATHERED)
+            .zip(codings.chunks(GATHERED))
+            .enumerate()
+        {
+            let first = block * GATHERED;
+            for (lane, (bytes, coding)) in slices.iter().zip(block_codings).enumerate() {
+                self.rows.words(bytes, leaf, count, &mut words);
+                coding.split(&words, &valid, &mut split);
+                for (group, gathered) in gathered.iter_mut().enumerate() {
+                    gathered[lane] = u16::from_le_bytes([split.once[group], split.twice[group]]);
                 }
-                note_missing(absent, index, variant, missing);
+                split.note_missing(first + lane, missing);
+            }
+            for (masks, gathered) in masks.chunks_exact_mut(variants).zip(&gathered) {
+                masks[first..first + slices.len()].copy_from_slice(&gathered[..slices.len()]);
             }
         }
         let q = &q[leaf * LEAF_ROWS * self.stride..][..count * self.stride];
@@ -722,52 +768,42 @@ impl<'a> Product<'a> {
         scratch: &mut Scratch<T>,
     ) {
         let count = self.leaf_count(leaf);
-        let leaf_words = count.div_ceil(CALLS_PER_WORD);
         let Scratch {
-            words,
             masks,
             missing,
             table,
             ..
         } = scratch;
+        let valid = valid_calls(count);
+        let mut words = [0u64; LEAF_WORDS];
+        let mut split = LeafMasks::new();
         sums.fill(T::default());
         for start in members.clone().step_by(GROUP) {
             let group = start..(start + GROUP).min(members.end);
             missing.clear();
-            for (slice, words) in self.slices[group.clone()]
-                .iter()
-                .zip(words.chunks_mut(leaf_words))
+            // 8 × 8 blocks of calls, a variant to a byte.
+            let (mut once, mut twice) = ([0u64; LEAF_GROUPS], [0u64; LEAF_GROUPS]);
+            for (offset, variant) in group.clone().enumerate() {
+                self.rows
+                    .words(self.slices[variant], leaf, count, &mut words);
+                self.codings[variant].split(&words, &valid, &mut split);
+                for block in 0..LEAF_GROUPS {
+                    once[block] |= u64::from(split.once[block]) << (8 * offset);
+                    twice[block] |= u64::from(split.twice[block]) << (8 * offset);
+                }
+                split.note_missing(offset, missing);
+            }
+            for (masks, (once, twice)) in masks[..LEAF_ROWS]
+                .chunks_exact_mut(GROUP)
+                .zip(once.iter().zip(&twice))
             {
-                self.rows.words(slice, leaf, count, words);
-            }
-            let masks = &mut masks[..count];
-            for index in 0..leaf_words {
-                let valid = valid_calls(count, index);
-                // Four 8 × 8 blocks of calls, a variant to a byte.
-                let (mut once, mut twice) = ([0u64; 4], [0u64; 4]);
-                for (offset, coding) in self.codings[group.clone()].iter().enumerate() {
-                    let word = words[offset * leaf_words + index];
-                    let (one, two, absent) = coding.planes(word, valid);
-                    for (block, (one, two)) in one
-                        .to_le_bytes()
-                        .into_iter()
-                        .zip(two.to_le_bytes())
-                        .enumerate()
-                    {
-                        once[block] |= u64::from(one) << (8 * offset);
-                        twice[block] |= u64::from(two) << (8 * offset);
-                    }
-                    note_missing(absent, index, offset, missing);
-                }
-                let masks = masks[index * CALLS_PER_WORD..].chunks_mut(GROUP);
-                for ((masks, once), twice) in masks.zip(once).zip(twice) {
-                    let once = transpose_bits(once).to_le_bytes();
-                    let twice = transpose_bits(twice).to_le_bytes();
-                    for ((mask, once), twice) in masks.iter_mut().zip(once).zip(twice) {
-                        *mask = u16::from_le_bytes([once, twice]);
-                    }
+                let once = transpose_bits(*once).to_le_bytes();
+                let twice = transpose_bits(*twice).to_le_bytes();
+                for row in 0..GROUP {
+                    masks[row] = u16::from_le_bytes([once[row], twice[row]]);
                 }
             }
+            let masks = &masks[..count];
             let image = start - first_image;
             for &(first, columns) in &self.groups {
                 let sums = &mut sums[first * count..][..columns * count];
@@ -794,16 +830,6 @@ impl<'a> Product<'a> {
                 });
             }
         }
-    }
-}
-
-/// Records the missing calls of word `index` of `variant`.
-#[inline(always)]
-fn note_missing(mut absent: u32, index: usize, variant: usize, missing: &mut Vec<(u32, u32)>) {
-    while absent != 0 {
-        let sample = index * CALLS_PER_WORD + absent.trailing_zeros() as usize;
-        absent &= absent - 1;
-        missing.push((sample as u32, variant as u32));
     }
 }
 
@@ -1032,7 +1058,7 @@ fn covariance_in<T: Real>(
         }
         return true;
     }
-    let Some(product) = Product::new(packed, code_values, n_samples, width) else {
+    let Some(product) = Product::new::<T>(packed, code_values, n_samples, width) else {
         return false;
     };
     let stride = product.stride;
@@ -1149,7 +1175,7 @@ fn gram_in<T: Real>(
         }
         return true;
     }
-    let Some(product) = Product::new(packed, code_values, n_samples, width) else {
+    let Some(product) = Product::new::<T>(packed, code_values, n_samples, width) else {
         return false;
     };
     let stride = product.stride;
@@ -1230,8 +1256,20 @@ mod tests {
                 let coding = Coding::new(&values);
                 assert_eq!(coding.flipped, flipped);
                 let calls = 19;
-                let (once, twice, missing) =
-                    coding.planes(state, valid_calls(CALLS_PER_WORD + calls, 1));
+                let mut split = LeafMasks::new();
+                let valid = valid_calls(CALLS_PER_WORD + calls);
+                coding.split(&[state; LEAF_WORDS], &valid, &mut split);
+                assert!(split.once[8..].iter().all(|&byte| byte == 0));
+                let second = |bytes: &[u8]| {
+                    u32::from_le_bytes(bytes[4..8].try_into().expect("four groups a word"))
+                };
+                let (once, twice) = (second(&split.once), second(&split.twice));
+                let mut listed = Vec::new();
+                split.note_missing(3, &mut listed);
+                let missing = listed
+                    .iter()
+                    .filter(|&&(row, member)| member == 3 && row >= 32)
+                    .fold(0u32, |plane, &(row, _)| plane | 1 << (row - 32));
                 for call in 0..CALLS_PER_WORD {
                     let code = (state >> (2 * call)) & 0b11;
                     let bit = |plane: u32| f64::from((plane >> call) & 1);
@@ -1273,7 +1311,7 @@ mod tests {
                 HardCallPacked::new(&bytes, bytes.len(), 1).with_sample_selection(&selection);
             let rows = Rows::new(&packed, selection.len()).expect("a valid selection");
             for (leaf, chosen) in selection.chunks(LEAF_ROWS).enumerate() {
-                let mut words = vec![0u64; chosen.len().div_ceil(CALLS_PER_WORD)];
+                let mut words = [0u64; LEAF_WORDS];
                 rows.words(&bytes, leaf, chosen.len(), &mut words);
                 for (index, &physical) in chosen.iter().enumerate() {
                     let word = words[index / CALLS_PER_WORD];
