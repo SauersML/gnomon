@@ -80,18 +80,24 @@ def typed_string(text):
     return head + data
 
 
-def bcf_bytes(sites, chroms, people):
-    header = vcf_header(chroms, people, ["GT"]).encode() + b"\0"
+def bcf_bytes(sites, chroms, people, dosage=None):
+    """dosage is as vcf_text takes it, for sites of one ALT."""
+    fields = ["GT"] if dosage is None else ["GT", "DS"]
+    header = vcf_header(chroms, people, fields).encode() + b"\0"
     out = [b"BCF\2\2", struct.pack("<I", len(header)), header]
     for s in sites:
         shared = struct.pack("<iiiIII", chroms.index(s.chrom), s.pos - 1, len(s.alleles[0]), 0x7F800001,
-                             len(s.alleles) << 16, 1 << 24 | len(people))
+                             len(s.alleles) << 16, len(fields) << 24 | len(people))
         shared += typed_string(s.id) + b"".join(map(typed_string, s.alleles)) + b"\x11\0"
         values = bytearray()
         for call in s.calls:
             pair = [0, 0] if call is None else [(a + 1) << 1 for a in call]
             values += bytes(pair if len(pair) == 2 else pair + [0x81])
         individual = b"\x11\1\x21" + bytes(values)  # GT is entry 1 of the string dictionary, after PASS
+        if dosage is not None:
+            doses = [dosage[s.id, i] for i in range(len(people))]
+            individual += b"\x11\2\x15" + b"".join(
+                struct.pack("<I", 0x7F800001) if d is None else struct.pack("<f", d / 1000.0) for d in doses)
         out.append(struct.pack("<II", len(shared), len(individual)) + shared + individual)
     return b"".join(out)
 
@@ -431,6 +437,41 @@ def haploid(root):
                      lambda site, _, i: dose((site, i)) if (site, i) in called else None)
 
 
+def limits(root):
+    """Scores worked out by hand, of people named after what is unusual about their dosages. A dosage above
+    two copies by more than its rounding is missing, and so is one of a person with three alleles. A GT of
+    "." states no ploidy, and one of a single allele is of two copies alike. Dosages count to nine decimals.
+    The files `men` and `phred` are on other scales. `named_phred` says so in its header, and its GT counts."""
+    def vcf(name, fields, people, records):
+        head = vcf_header(["1", "X"], people, fields)
+        if "GP" in fields:
+            head = head.replace("#CHROM", '##FORMAT=<ID=GP,Number=G,Type=Float,Description="Genotype posteriors">\n#CHROM')
+        write("%s/%s.vcf" % (root, name), head + "".join(
+            "%s\t%d\t.\t%s\t%s\t.\tPASS\t.\t%s\t%s\n" % (chrom, pos, ref, alt, ":".join(fields), "\t".join(calls.split()))
+            for chrom, pos, ref, alt, calls in records))
+
+    vcf("limits", ["GT", "DS"], ["plain", "above", "three", "rounded", "digits"], [
+        ("1", 1000, "A", "G", "0/1:0.9 0/1:2.5 0/1/1:0.9 0/1:2.000001 0/1:0.1234567894"),
+        ("1", 2000, "C", "T,G", "0/1:0.5,0.3 0/1:1.52,0.50 0/1/1:0.5,0.3 0/1:1.51,0.50 0/1:0.3333333333,0.3333333333"),
+        ("1", 3000, "A", "C", ".:1.4 .:2.4 1:0.7 0/1:1 0/1:0.0000000005")])
+    native_scores(root + "/limits.tsv", [("1:1000", "G", "A"), ("1:1000", "A", "G"), ("1:2000", "C", "T"), ("1:3000", "C", "A")],
+                  ["ALT", "REF"], [["1", ""], ["", "1"], ["", "2"], ["1", ""]])
+    write(root + "/limits.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\tREF_AVG\tREF_MISSING_PCT\n"
+          "plain\t1.15\t0\t1.75\t0\nabove\t0\t100\t0\t100\nthree\t1.4\t50\t0\t100\n"
+          "rounded\t1.5\t0\t0\t0\ndigits\t0.0617283945\t0\t2.2716049395\t0\n")
+    vcf("men", ["GT", "DS"], ["woman", "man"], [("X", 5000000, "A", "G", "0/1:1 1:1.9")])
+    vcf("phred", ["GT", "GP"], ["one", "two"], [("X", 5000000, "A", "G", "0/1:30,0,40 0/0:0,30,60")])
+    with open(root + "/phred.vcf") as made:
+        write(root + "/named_phred.vcf", made.read().replace("Genotype posteriors", "Phred-scaled genotype posteriors"))
+    write(root + "/named_phred.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\none\t1\t0\ntwo\t0\t0\n")
+    native_scores(root + "/x_site.tsv", [("X:5000000", "G", "A")], ["ALT"], [["1"]])
+
+    # PLINK's own chromosome for the pseudoautosomal part of X.
+    write_bed(root + "/par", [Site("25", 1000000, ["A", "G"], [(0, 0), (0, 1), (1, 1)])], ["ref", "het", "alt"], [2, 2, 2])
+    native_scores(root + "/par.tsv", [("X:1000000", "G", "A")], ["ALT"], [["1"]])
+    write(root + "/par.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\nref\t0\t0\nhet\t1\t0\nalt\t2\t0\n")
+
+
 def insertions(root):
     """One position with 40 insertions into the same repeat. A .bim does not say which allele is REF, so C and CA may be a
     deletion too. Someone with CA twice then has two copies or none, and the row can only be left out."""
@@ -599,8 +640,10 @@ def small(root):
     dosages = {(s.id, i): None if call is None else min(2000, max(0, 1000 * sum(call) + noise.choice([0, 0, -70, 49, 131])))
                for s in biallelic for i, call in enumerate(s.calls)}
     write(root + "/dosage.vcf", vcf_text(biallelic, chroms[:3], people, dosages))
+    bgzf(root + "/dosage.bcf", bcf_bytes(biallelic, chroms[:3], people, dosages))
     small_scores(root, rng, sites, people, dosages)
     known(root)
+    limits(root)
     haploid(root)
     insertions(root)
     carriers(root, 256, 400)
