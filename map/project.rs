@@ -159,6 +159,10 @@ where
         ))
     }
 
+    fn is_model_gap(&self, variant: usize) -> bool {
+        !self.present_mask[variant]
+    }
+
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
         self.inner
             .hard_call_packed()
@@ -249,8 +253,6 @@ pub const PROJECTION_CONDITIONING_COLUMNS: usize = 3;
 /// with the zeros the buffer was allocated with, which reads as a confident
 /// answer rather than as a missing one.
 const _: () = assert!(PROJECTION_CONDITIONING_COLUMNS == 3);
-
-const SPARSE_MISSING_WOODBURY_MAX: usize = 1;
 
 /// The retention floor, as a fraction of the model's information.
 ///
@@ -494,11 +496,27 @@ impl<'model> HwePcaProjector<'model> {
             progress.on_stage_total(ProjectionProgressStage::Projection, expected_variants);
         }
 
+        // Every sample's system is the model's global one less the information
+        // of the calls that sample is missing: its own missing calls summed in
+        // model order, then the model variants the dataset lacks, which every
+        // sample is missing alike and which are summed once. Both paths below
+        // follow that one order, so a person's scores do not depend on who else
+        // is in the batch, not even in their last bit.
+        let gaps: Vec<bool> = (0..expected_variants)
+            .map(|variant| source.is_model_gap(variant))
+            .collect();
+        let mut missing_info_storage = vec![
+            0.0f64;
+            n_samples.checked_mul(packed_info_size).ok_or_else(
+                || { HwePcaError::InvalidInput("WLS info matrix storage overflow") }
+            )?
+        ];
+
         if let Some(packed) = source.hard_call_packed() {
             eprintln!("> Projection backend path: packed hard-call input (2-bit PLINK detected)");
-            let mut missing_variants = vec![Vec::<u32>::new(); n_samples];
-            let dense_missing_info = project_from_packed_hard_calls(
+            project_from_packed_hard_calls(
                 packed,
+                &gaps,
                 n_samples,
                 expected_variants,
                 components,
@@ -506,49 +524,13 @@ impl<'model> HwePcaProjector<'model> {
                 scaler,
                 loadings,
                 &mut scores,
-                &mut missing_variants,
+                &mut missing_info_storage,
                 progress,
             )?;
-            progress.on_stage_finish(ProjectionProgressStage::Projection);
-            match dense_missing_info {
-                // The model's cached global info matrix was accumulated over
-                // `model_variants` terms, which is what sets the rounding scale
-                // the identity test is allowed to forgive.
-                Some(missing_info_storage) => solve_projection_with_dense_missing_info(
-                    scores,
-                    alignment_out,
-                    conditioning_out,
-                    &missing_info_storage,
-                    projection_global_info_packed,
-                    normalization,
-                    components,
-                    packed_info_size,
-                    model_variants,
-                    opts.on_zero_alignment,
-                ),
-                None => solve_projection_with_sparse_missing_variants(
-                    scores,
-                    alignment_out,
-                    conditioning_out,
-                    &missing_variants,
-                    projection_global_info_packed,
-                    normalization,
-                    loadings,
-                    model_variants,
-                    opts.on_zero_alignment,
-                ),
-            }
-            return Ok(());
         } else {
             eprintln!(
                 "> Projection backend path: dense/streaming input (no packed hard-call source)"
             );
-            let mut missing_info_storage = vec![
-                0.0f64;
-                n_samples.checked_mul(packed_info_size).ok_or_else(
-                    || { HwePcaError::InvalidInput("WLS info matrix storage overflow") }
-                )?
-            ];
             let block_capacity = projection_block_capacity(n_samples, expected_variants);
             let elements = n_samples
                 .checked_mul(block_capacity)
@@ -593,64 +575,23 @@ impl<'model> HwePcaProjector<'model> {
                     block_info_contrib.resize(block_contrib_len, 0.0);
                 }
                 for j_local in 0..filled {
-                    let contrib = &mut block_info_contrib
-                        [j_local * packed_info_size..(j_local + 1) * packed_info_size];
-                    let mut idx = 0usize;
-                    for k in 0..components {
-                        let l_jk = loadings_block[(j_local, k)];
-                        for l in k..components {
-                            contrib[idx] = l_jk * loadings_block[(j_local, l)];
-                            idx += 1;
-                        }
-                    }
-                }
-
-                // Sparse missingness complement:
-                // A_missing_sample += C_j only when the raw value is missing.
-                // Raw block is column-major with n_samples contiguous values per variant.
-                let raw_block = &block_storage[..n_samples * filled];
-                let scan = if let Some(packed) = source.hard_call_packed() {
-                    if packed.n_variants() >= processed + filled {
-                        scan_block_missingness_from_packed(packed, processed, n_samples, filled)
-                    } else {
-                        scan_block_missingness(raw_block, n_samples, filled)
-                    }
-                } else {
-                    scan_block_missingness(raw_block, n_samples, filled)
-                };
-                let total_calls = n_samples.saturating_mul(filled);
-                let present_calls = total_calls.saturating_sub(scan.missing_count);
-                if scan.missing_count <= present_calls {
-                    if let Some(mut missing_coords) = scan.coords {
-                        apply_missing_coordinates_sparse(
-                            &mut missing_coords,
-                            packed_info_size,
-                            &block_info_contrib[..block_contrib_len],
-                            &mut missing_info_storage,
-                            par,
-                        );
-                    } else {
-                        accumulate_missing_info_from_raw(
-                            raw_block,
-                            n_samples,
-                            filled,
-                            packed_info_size,
-                            &block_info_contrib[..block_contrib_len],
-                            &mut missing_info_storage,
-                            par,
-                        );
-                    }
-                } else {
-                    accumulate_missing_info_from_present(
-                        raw_block,
-                        n_samples,
-                        filled,
-                        packed_info_size,
-                        &block_info_contrib[..block_contrib_len],
-                        &mut missing_info_storage,
-                        par,
+                    populate_packed_info_contrib_from_model_row(
+                        loadings,
+                        components,
+                        processed + j_local,
+                        &mut block_info_contrib
+                            [j_local * packed_info_size..(j_local + 1) * packed_info_size],
                     );
                 }
+
+                accumulate_missing_info(
+                    &block_storage[..n_samples * filled],
+                    n_samples,
+                    &gaps[processed..processed + filled],
+                    packed_info_size,
+                    &block_info_contrib[..block_contrib_len],
+                    &mut missing_info_storage,
+                );
 
                 // Standardize raw genotypes in-place for RHS matmul.
                 let mut block = MatMut::from_column_major_slice_mut(
@@ -734,24 +675,41 @@ impl<'model> HwePcaProjector<'model> {
                     ));
                 }
             }
-
-            progress.on_stage_finish(ProjectionProgressStage::Projection);
-            // Every sample's system is the model's global one less what that
-            // sample is missing, exactly as on the packed path, so both paths
-            // solve against the same cached matrix of `model_variants` terms.
-            solve_projection_with_dense_missing_info(
-                scores,
-                alignment_out,
-                conditioning_out,
-                &missing_info_storage,
-                projection_global_info_packed,
-                normalization,
-                components,
-                packed_info_size,
-                model_variants,
-                opts.on_zero_alignment,
-            );
         }
+
+        if gaps.contains(&true) {
+            let mut gap_info = vec![0.0f64; packed_info_size];
+            let mut contrib = vec![0.0f64; packed_info_size];
+            for variant in (0..expected_variants).filter(|&variant| gaps[variant]) {
+                populate_packed_info_contrib_from_model_row(
+                    loadings,
+                    components,
+                    variant,
+                    &mut contrib,
+                );
+                add_score_vector(&mut gap_info, &contrib);
+            }
+            missing_info_storage
+                .par_chunks_mut(packed_info_size)
+                .for_each(|row| add_score_vector(row, &gap_info));
+        }
+
+        progress.on_stage_finish(ProjectionProgressStage::Projection);
+        // The model's cached global info matrix was accumulated over
+        // `model_variants` terms, which is what sets the rounding scale the
+        // identity test is allowed to forgive.
+        solve_projection_with_missing_info(
+            scores,
+            alignment_out,
+            conditioning_out,
+            &missing_info_storage,
+            projection_global_info_packed,
+            normalization,
+            components,
+            packed_info_size,
+            model_variants,
+            opts.on_zero_alignment,
+        );
         Ok(())
     }
 
@@ -1352,7 +1310,7 @@ fn retained_alignment(mass: f64, normalization: f64) -> f64 {
     }
 }
 
-fn solve_projection_with_dense_missing_info(
+fn solve_projection_with_missing_info(
     mut scores: MatMut<'_, f64>,
     mut alignment_out: Option<MatMut<'_, f64>>,
     mut conditioning_out: Option<MatMut<'_, f64>>,
@@ -1488,254 +1446,6 @@ fn solve_projection_with_dense_missing_info(
             }
         },
     );
-}
-
-fn solve_projection_with_sparse_missing_variants(
-    mut scores: MatMut<'_, f64>,
-    mut alignment_out: Option<MatMut<'_, f64>>,
-    mut conditioning_out: Option<MatMut<'_, f64>>,
-    missing_variants: &[Vec<u32>],
-    global_info_packed: &[f64],
-    normalization: &[f64],
-    loadings: faer::MatRef<'_, f64>,
-    accumulated_variants: usize,
-    zero_action: ZeroAlignmentAction,
-) {
-    let n_samples = scores.nrows();
-    let components = scores.ncols();
-    let solve_base = build_projection_solve_base(
-        global_info_packed,
-        normalization,
-        components,
-        accumulated_variants,
-    );
-    let outputs =
-        SampleOutputAddresses::new(&mut scores, &mut alignment_out, &mut conditioning_out);
-    let want_conditioning = outputs.wants_conditioning();
-    let solve_chunk = projection_solve_sample_chunk(n_samples);
-    let solve_chunks = n_samples.div_ceil(solve_chunk);
-
-    // `loadings` is column-major over `p` variants, so one variant's `k` loadings
-    // sit a whole column apart. Each is gathered once into `row` and the
-    // rank-one downdate runs over that contiguous copy: read strided `k` times
-    // per missing variant, not `k²/2` times through a bounds-checked index,
-    // which was 92% of a K = 64 projection's time and grew faster than `k²`.
-    // The products and their order are unchanged, so the result is the same.
-    let fill_sample_info = |dst: &mut [f64], row: &mut [f64], missing: &[u32]| {
-        let dense = components * components;
-        dst[..dense].copy_from_slice(&solve_base.base_info[..dense]);
-        for &variant in missing {
-            let variant = variant as usize;
-            for (k, slot) in row[..components].iter_mut().enumerate() {
-                *slot = loadings[(variant, k)];
-            }
-            for (r, &row_loading) in row[..components].iter().enumerate() {
-                for c in r..components {
-                    dst[c * components + r] -= row_loading * row[c];
-                }
-            }
-        }
-    };
-
-    (0..solve_chunks).into_par_iter().for_each_init(
-        || {
-            (
-                vec![0.0f64; components * components],
-                vec![0.0f64; components],
-                vec![0.0f64; components],
-                vec![0.0f64; components],
-                vec![0.0f64; components],
-                vec![0.0f64; components],
-                vec![0.0f64; SPARSE_MISSING_WOODBURY_MAX * components],
-                vec![0.0f64; SPARSE_MISSING_WOODBURY_MAX],
-                vec![0.0f64; SPARSE_MISSING_WOODBURY_MAX * SPARSE_MISSING_WOODBURY_MAX],
-            )
-        },
-        |(
-            info_matrix,
-            row_scratch,
-            rhs,
-            diag_mass,
-            alignment_values,
-            inverse_column,
-            low_missing_z,
-            low_missing_rhs,
-            low_missing_gram,
-        ),
-         chunk_idx| {
-            let outputs = outputs.as_pointers();
-            let sample_start = chunk_idx * solve_chunk;
-            let sample_end = (sample_start + solve_chunk).min(n_samples);
-
-            for sample in sample_start..sample_end {
-                let missing = &missing_variants[sample];
-
-                // Retained mass per component: the global diagonal less the
-                // squared loading of every variant this sample did not observe.
-                diag_mass[..components].copy_from_slice(&solve_base.global_diag[..components]);
-                for &variant in missing {
-                    let variant = variant as usize;
-                    for row in 0..components {
-                        let row_loading = loadings[(variant, row)];
-                        diag_mass[row] -= row_loading * row_loading;
-                    }
-                }
-                let trace: f64 = diag_mass[..components].iter().sum();
-
-                if trace <= solve_base.information_floor {
-                    outputs.write_undetermined(sample, components, zero_action);
-                    continue;
-                }
-
-                // The exact case: `VᵀV = I` and every model variant was observed,
-                // so the least squares system is the identity and the projection
-                // is the accumulated `Vᵀy` already in `scores`. See
-                // `solve_projection_with_dense_missing_info`.
-                if missing.is_empty() && solve_base.info_is_identity {
-                    outputs.write_alignment(sample, &solve_base.base_alignment);
-                    outputs.write_conditioning(sample, SampleConditioning::EXACT);
-                    continue;
-                }
-
-                // Both shortcuts reuse the shared factor instead of forming this
-                // sample's matrix, so neither leaves anything to measure a
-                // conditioning bound from; they are skipped when one was asked
-                // for, and the sample takes the explicit factorization instead.
-                let shortcut_applicable = solve_base.base_factor_ready
-                    && (missing.is_empty()
-                        || (!want_conditioning && missing.len() <= SPARSE_MISSING_WOODBURY_MAX));
-
-                let mut conditioning = if shortcut_applicable {
-                    outputs.read_rhs(sample, components, rhs);
-                    if missing.is_empty() {
-                        solve_cholesky_factor_in_place(
-                            &solve_base.base_factor,
-                            &mut rhs[..components],
-                            components,
-                        )
-                        .then_some(solve_base.base_conditioning)
-                    } else {
-                        solve_projection_low_missing_with_woodbury(
-                            &solve_base.base_factor,
-                            &mut rhs[..components],
-                            missing,
-                            loadings,
-                            &mut low_missing_z[..missing.len() * components],
-                            &mut low_missing_rhs[..missing.len()],
-                            &mut low_missing_gram[..missing.len() * missing.len()],
-                            components,
-                        )
-                        .then_some(SampleConditioning::UNMEASURED)
-                    }
-                } else {
-                    None
-                };
-
-                if conditioning.is_none() {
-                    // No shortcut applied, or one was tried and failed. A failed
-                    // shortcut leaves `rhs` holding a partial solve rather than
-                    // `VᵀΩy`, so the right-hand side is re-read from the scores;
-                    // the previous fallback did not, and solved the explicit
-                    // system against that corrupted vector.
-                    outputs.read_rhs(sample, components, rhs);
-                    fill_sample_info(&mut info_matrix[..], &mut row_scratch[..], missing);
-                    conditioning = solve_sample_information_system(
-                        info_matrix,
-                        &mut rhs[..components],
-                        inverse_column,
-                        components,
-                        trace,
-                        solve_base.policy,
-                        want_conditioning,
-                        |restored| fill_sample_info(restored, &mut row_scratch[..], missing),
-                    );
-                }
-
-                match conditioning {
-                    Some(conditioning) => {
-                        outputs.write_scores(sample, components, rhs);
-                        if outputs.alignment.is_some() {
-                            if missing.is_empty() {
-                                outputs.write_alignment(sample, &solve_base.base_alignment);
-                            } else {
-                                for k in 0..components {
-                                    alignment_values[k] = retained_alignment(
-                                        diag_mass[k],
-                                        normalization.get(k).copied().unwrap_or(0.0),
-                                    );
-                                }
-                                outputs.write_alignment(sample, &alignment_values[..components]);
-                            }
-                        }
-                        outputs.write_conditioning(sample, conditioning);
-                    }
-                    None => outputs.write_undetermined(sample, components, zero_action),
-                }
-            }
-        },
-    );
-}
-
-fn solve_projection_low_missing_with_woodbury(
-    base_factor: &[f64],
-    rhs: &mut [f64],
-    missing: &[u32],
-    loadings: faer::MatRef<'_, f64>,
-    z_workspace: &mut [f64],
-    rhs_workspace: &mut [f64],
-    gram_workspace: &mut [f64],
-    components: usize,
-) -> bool {
-    let missing_len = missing.len();
-    debug_assert_eq!(z_workspace.len(), missing_len * components);
-    debug_assert_eq!(rhs_workspace.len(), missing_len);
-    debug_assert_eq!(gram_workspace.len(), missing_len * missing_len);
-
-    if !solve_cholesky_factor_in_place(base_factor, rhs, components) {
-        return false;
-    }
-
-    for (idx, &variant) in missing.iter().enumerate() {
-        let variant = variant as usize;
-        let z = &mut z_workspace[idx * components..(idx + 1) * components];
-        let mut rhs_dot = 0.0f64;
-        for k in 0..components {
-            let loading = loadings[(variant, k)];
-            z[k] = loading;
-            rhs_dot += loading * rhs[k];
-        }
-        rhs_workspace[idx] = rhs_dot;
-        if !solve_cholesky_factor_in_place(base_factor, z, components) {
-            return false;
-        }
-    }
-
-    for row in 0..missing_len {
-        let row_variant = missing[row] as usize;
-        let row_loading_start = row * missing_len;
-        for col in 0..=row {
-            let z = &z_workspace[col * components..(col + 1) * components];
-            let mut dot = 0.0f64;
-            for k in 0..components {
-                dot += loadings[(row_variant, k)] * z[k];
-            }
-            gram_workspace[row_loading_start + col] = if row == col { 1.0 - dot } else { -dot };
-        }
-    }
-
-    if !solve_spd_lower_in_place(gram_workspace, rhs_workspace, missing_len) {
-        return false;
-    }
-
-    for idx in 0..missing_len {
-        let coeff = rhs_workspace[idx];
-        let z = &z_workspace[idx * components..(idx + 1) * components];
-        for k in 0..components {
-            rhs[k] += coeff * z[k];
-        }
-    }
-
-    true
 }
 
 fn standardize_projection_block(
@@ -1886,6 +1596,7 @@ fn packed_tri_index(components: usize, row: usize, col: usize) -> usize {
 
 fn project_from_packed_hard_calls<P>(
     packed: HardCallPacked<'_>,
+    gaps: &[bool],
     n_samples: usize,
     expected_variants: usize,
     components: usize,
@@ -1893,20 +1604,15 @@ fn project_from_packed_hard_calls<P>(
     scaler: &HweScaler,
     loadings: faer::MatRef<'_, f64>,
     scores: &mut MatMut<'_, f64>,
-    missing_variants: &mut [Vec<u32>],
+    missing_info_storage: &mut [f64],
     progress: &P,
-) -> Result<Option<Vec<f64>>, HwePcaError>
+) -> Result<(), HwePcaError>
 where
     P: ProjectionProgressObserver,
 {
     if packed.n_variants() < expected_variants {
         return Err(HwePcaError::InvalidInput(
             "VariantBlockSource terminated early during projection",
-        ));
-    }
-    if expected_variants > u32::MAX as usize {
-        return Err(HwePcaError::InvalidInput(
-            "Projection variant dimension exceeds packed missingness index capacity",
         ));
     }
     if packed_score_vectors.len()
@@ -1934,40 +1640,16 @@ where
         "> Projection packed batch: {block_variants} variants/block; {sample_chunk} samples/chunk"
     );
     let mut scores_row_major = vec![0.0f64; n_samples * components];
-    // A missing-index list can otherwise grow with people × variants. Count
-    // packed missing calls until dense information storage becomes cheaper;
-    // usually this examines only a small prefix of a large cohort's markers.
-    let use_dense_missing =
-        prefer_dense_packed_missing(&packed, n_samples, expected_variants, packed_info_size)?;
-    let mut dense_missing_info_storage =
-        use_dense_missing.then(|| vec![0.0f64; n_samples * packed_info_size]);
-    // Model variants the dataset lacks are missing for every sample alike. With
-    // information matrices they leave the per-sample pass: their scores are zero,
-    // and their information loss is summed once and added to every sample after
-    // it, instead of once per sample per variant. On a sparse overlap that is
-    // almost the whole model.
-    let present_order = dense_missing_info_storage
-        .is_some()
-        .then(|| {
-            (0..expected_variants)
-                .filter(|&variant| !packed.is_model_gap(variant))
-                .collect::<Vec<usize>>()
-        })
-        .filter(|present| present.len() < expected_variants);
-    eprintln!(
-        "> Projection missingness storage: {}",
-        if use_dense_missing {
-            "information matrices"
-        } else {
-            "sparse indices"
-        }
-    );
+    // Model variants the dataset lacks leave the per-sample pass: their scores
+    // are zero, and the caller adds their information loss to every sample at
+    // once. On a sparse overlap that is almost the whole model.
+    let present_order = gaps.contains(&true).then(|| {
+        (0..expected_variants)
+            .filter(|&variant| !gaps[variant])
+            .collect::<Vec<usize>>()
+    });
     let mut processed = 0usize;
-    let mut block_info_contrib = if dense_missing_info_storage.is_some() {
-        vec![0.0f64; block_variants * packed_info_size]
-    } else {
-        Vec::new()
-    };
+    let mut block_info_contrib = vec![0.0f64; block_variants * packed_info_size];
     let mut block_variant_bytes: Vec<&[u8]> = Vec::with_capacity(block_variants);
     let mut block_swapped = vec![false; block_variants];
 
@@ -1980,7 +1662,6 @@ where
             .as_deref()
             .map(|order| &order[processed..processed + filled]);
         block_variant_bytes.clear();
-        let contrib_len = filled * packed_info_size;
         let score_len = filled * components * 3;
         let block_score_vectors = match block_order {
             None => {
@@ -1998,15 +1679,6 @@ where
                 &gathered_score_vectors[..]
             }
         };
-        let needs_dense_missing_info = dense_missing_info_storage.is_some();
-        if needs_dense_missing_info {
-            if block_info_contrib.len() < contrib_len {
-                block_info_contrib.resize(contrib_len, 0.0);
-            } else {
-                block_info_contrib[..contrib_len].fill(0.0);
-            }
-        }
-
         for j_local in 0..filled {
             let j_global = block_order.map_or(processed + j_local, |order| order[j_local]);
             let bytes = packed.slice(j_global, 1).ok_or(HwePcaError::InvalidInput(
@@ -2016,66 +1688,33 @@ where
             let swapped = packed.match_kind(j_global) == MatchKind::Swap;
             block_swapped[j_local] = swapped;
 
-            if needs_dense_missing_info {
-                populate_packed_info_contrib_from_model_row(
-                    loadings,
-                    components,
-                    j_global,
-                    &mut block_info_contrib
-                        [j_local * packed_info_size..(j_local + 1) * packed_info_size],
-                );
-            }
+            populate_packed_info_contrib_from_model_row(
+                loadings,
+                components,
+                j_global,
+                &mut block_info_contrib
+                    [j_local * packed_info_size..(j_local + 1) * packed_info_size],
+            );
         }
 
-        if let Some(missing_info_storage) = dense_missing_info_storage.as_mut() {
-            accumulate_packed_cpu_block_row_major_dense_missing(
-                &block_variant_bytes,
-                block_score_vectors,
-                &block_swapped[..filled],
-                &block_info_contrib[..contrib_len],
-                sample_chunk,
-                components,
-                packed_info_size,
-                &mut scores_row_major,
-                missing_info_storage,
-            );
-        } else {
-            accumulate_packed_cpu_block_row_major_sparse_missing(
-                &block_variant_bytes,
-                block_score_vectors,
-                &block_swapped[..filled],
-                processed,
-                sample_chunk,
-                components,
-                &mut scores_row_major,
-                missing_variants,
-            );
-        }
+        accumulate_packed_cpu_block_row_major(
+            &block_variant_bytes,
+            block_score_vectors,
+            &block_swapped[..filled],
+            &block_info_contrib[..filled * packed_info_size],
+            sample_chunk,
+            components,
+            packed_info_size,
+            &mut scores_row_major,
+            missing_info_storage,
+        );
 
         processed += filled;
         let covered = block_order.map_or(processed, |order| order[filled - 1] + 1);
         progress.on_stage_advance(ProjectionProgressStage::Projection, covered);
     }
 
-    if let (Some(_), Some(missing_info_storage)) =
-        (present_order.as_ref(), dense_missing_info_storage.as_mut())
-    {
-        // Every sample lacks the same model variants, so their information loss
-        // is one shared sum, accumulated in model order.
-        let mut absent_info = vec![0.0f64; packed_info_size];
-        let mut contrib = vec![0.0f64; packed_info_size];
-        for variant in (0..expected_variants).filter(|&variant| packed.is_model_gap(variant)) {
-            populate_packed_info_contrib_from_model_row(
-                loadings,
-                components,
-                variant,
-                &mut contrib,
-            );
-            add_score_vector(&mut absent_info, &contrib);
-        }
-        missing_info_storage
-            .par_chunks_mut(packed_info_size)
-            .for_each(|row| add_score_vector(row, &absent_info));
+    if present_order.is_some() {
         progress.on_stage_advance(ProjectionProgressStage::Projection, expected_variants);
     }
 
@@ -2086,52 +1725,7 @@ where
         }
     }
 
-    Ok(dense_missing_info_storage)
-}
-
-/// Count only actual samples, excluding arbitrary PLINK padding bits.
-fn count_packed_missing_calls(bytes: &[u8], samples: usize) -> usize {
-    let (words, tail) = bytes[..samples / 4].as_chunks::<8>();
-    let mut count = 0usize;
-    for &word in words {
-        let word = u64::from_le_bytes(word);
-        count += (word & !(word >> 1) & 0x5555_5555_5555_5555).count_ones() as usize;
-    }
-    for &byte in tail {
-        count += genotype_table::missing_bits(byte).count_ones() as usize;
-    }
-    if samples % 4 != 0 {
-        let mask = (1 << (2 * (samples % 4))) - 1;
-        count += (genotype_table::missing_bits(bytes[samples / 4]) & mask).count_ones() as usize;
-    }
-    count
-}
-
-/// Sparse Vec capacities need fewer than two indices per missing call, plus
-/// at most four initial slots per sample. Stop before that payload exceeds the
-/// fixed-size information matrix by more than 16 bytes per sample.
-fn prefer_dense_packed_missing(
-    packed: &HardCallPacked<'_>,
-    samples: usize,
-    variants: usize,
-    info_size: usize,
-) -> Result<bool, HwePcaError> {
-    let threshold = samples
-        .checked_mul(info_size)
-        .ok_or(HwePcaError::InvalidInput(
-            "Projection missingness dimensions overflow",
-        ))?;
-    let mut missing = 0usize;
-    for variant in 0..variants {
-        let bytes = packed.slice(variant, 1).ok_or(HwePcaError::InvalidInput(
-            "Packed projection is missing a variant",
-        ))?;
-        missing = missing.saturating_add(count_packed_missing_calls(bytes, samples));
-        if missing >= threshold {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(())
 }
 
 #[inline(always)]
@@ -2245,7 +1839,7 @@ fn accumulate_packed_group_scores(
     }
 }
 
-fn accumulate_packed_cpu_block_row_major_dense_missing(
+fn accumulate_packed_cpu_block_row_major(
     block_variant_bytes: &[&[u8]],
     block_score_vectors: &[f64],
     block_swapped: &[bool],
@@ -2285,46 +1879,6 @@ fn accumulate_packed_cpu_block_row_major_dense_missing(
             scores_row_major,
             missing_info_storage,
             packed_info_size,
-            add_missing,
-        );
-    }
-}
-
-fn accumulate_packed_cpu_block_row_major_sparse_missing(
-    block_variant_bytes: &[&[u8]],
-    block_score_vectors: &[f64],
-    block_swapped: &[bool],
-    variant_offset: usize,
-    sample_chunk: usize,
-    components: usize,
-    scores_row_major: &mut [f64],
-    missing_variants: &mut [Vec<u32>],
-) {
-    let samples = scores_row_major.len() / components;
-    let add_missing =
-        |dst: &mut [Vec<u32>], variant: usize| dst[0].push((variant_offset + variant) as u32);
-    if use_grouped_projection(samples, components, block_variant_bytes.len()) {
-        accumulate_grouped_projection(
-            block_variant_bytes,
-            block_score_vectors,
-            block_swapped,
-            sample_chunk,
-            components,
-            scores_row_major,
-            missing_variants,
-            1,
-            add_missing,
-        );
-    } else {
-        accumulate_direct_projection(
-            block_variant_bytes,
-            block_score_vectors,
-            block_swapped,
-            sample_chunk,
-            components,
-            scores_row_major,
-            missing_variants,
-            1,
             add_missing,
         );
     }
@@ -2602,10 +2156,6 @@ fn solve_cholesky_factor_in_place(factor: &[f64], b: &mut [f64], n: usize) -> bo
     true
 }
 
-fn solve_spd_lower_in_place(a: &mut [f64], b: &mut [f64], n: usize) -> bool {
-    factorize_spd_lower_in_place(a, n, 0.0) && solve_cholesky_factor_in_place(a, b, n)
-}
-
 fn projection_solve_sample_chunk(n_samples: usize) -> usize {
     if n_samples >= 250_000 {
         8192
@@ -2624,13 +2174,15 @@ fn populate_packed_info_contrib_from_model_row(
     variant: usize,
     contrib: &mut [f64],
 ) {
-    let mut idx = 0usize;
-    for k in 0..components {
-        let l_jk = loadings[(variant, k)];
-        for l in k..components {
-            contrib[idx] = l_jk * loadings[(variant, l)];
-            idx += 1;
+    // One variant's loadings sit a whole column apart, so gather them once.
+    let row: Vec<f64> = (0..components).map(|k| loadings[(variant, k)]).collect();
+    let mut start = 0usize;
+    for (k, &l_jk) in row.iter().enumerate() {
+        let end = start + components - k;
+        for (dst, &l_jl) in contrib[start..end].iter_mut().zip(&row[k..]) {
+            *dst = l_jk * l_jl;
         }
+        start = end;
     }
 }
 
@@ -2677,384 +2229,44 @@ fn packed_projection_sample_chunk(n_samples: usize) -> usize {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct MissingCoord {
-    sample: u32,
-    variant: u32,
-}
-
-struct BlockMissingnessScan {
-    missing_count: usize,
-    coords: Option<Vec<MissingCoord>>,
-}
-
-fn scan_block_missingness(
+/// Adds to each sample's row of `missing_info` the information `C_j` of every
+/// variant of the block that the sample is missing, in variant order. Model
+/// variants the whole dataset lacks (`gaps`) are left to the caller, which adds
+/// them to every sample at once.
+fn accumulate_missing_info(
     raw_block: &[f64],
     n_samples: usize,
-    filled: usize,
-) -> BlockMissingnessScan {
-    if n_samples == 0 || filled == 0 {
-        return BlockMissingnessScan {
-            missing_count: 0,
-            coords: Some(Vec::new()),
-        };
-    }
-    if n_samples > (u32::MAX as usize) || filled > (u32::MAX as usize) {
-        return BlockMissingnessScan {
-            missing_count: raw_block.iter().filter(|v| !v.is_finite()).count(),
-            coords: None,
-        };
-    }
-
-    // If missingness grows too large, building/sorting sparse coordinates
-    // becomes slower and more memory-hungry than direct scan accumulation.
-    let max_sparse = raw_block.len() / 5;
-    let mut coords = Vec::with_capacity(raw_block.len() / 100 + 1);
-    let mut missing_count = 0usize;
-    let mut sparse_enabled = true;
-
-    for j_local in 0..filled {
-        let column = &raw_block[j_local * n_samples..(j_local + 1) * n_samples];
-        for (sample, &raw) in column.iter().enumerate() {
-            if raw.is_finite() {
-                continue;
-            }
-            missing_count += 1;
-            if sparse_enabled {
-                coords.push(MissingCoord {
-                    sample: sample as u32,
-                    variant: j_local as u32,
-                });
-                if coords.len() > max_sparse {
-                    sparse_enabled = false;
-                    coords.clear();
-                }
-            }
-        }
-    }
-
-    BlockMissingnessScan {
-        missing_count,
-        coords: if sparse_enabled { Some(coords) } else { None },
-    }
-}
-
-fn scan_block_missingness_from_packed(
-    packed: HardCallPacked<'_>,
-    start_variant: usize,
-    n_samples: usize,
-    filled: usize,
-) -> BlockMissingnessScan {
-    if n_samples == 0 || filled == 0 {
-        return BlockMissingnessScan {
-            missing_count: 0,
-            coords: Some(Vec::new()),
-        };
-    }
-    if n_samples > (u32::MAX as usize) || filled > (u32::MAX as usize) {
-        return BlockMissingnessScan {
-            missing_count: 0,
-            coords: None,
-        };
-    }
-
-    let total = n_samples.saturating_mul(filled);
-    let max_sparse = total / 5;
-    let mut coords = Vec::with_capacity(total / 100 + 1);
-    let mut missing_count = 0usize;
-    let mut sparse_enabled = true;
-
-    for j_local in 0..filled {
-        let bytes = match packed.slice(start_variant + j_local, 1) {
-            Some(bytes) => bytes,
-            None => {
-                return BlockMissingnessScan {
-                    missing_count,
-                    coords: None,
-                };
-            }
-        };
-
-        let mut sample = 0usize;
-        for &byte in bytes {
-            if sample >= n_samples {
-                break;
-            }
-            for offset in 0..4 {
-                if sample >= n_samples {
-                    break;
-                }
-                let code = (byte >> (offset * 2)) & 0b11;
-                if code == 1 {
-                    missing_count += 1;
-                    if sparse_enabled {
-                        coords.push(MissingCoord {
-                            sample: sample as u32,
-                            variant: j_local as u32,
-                        });
-                        if coords.len() > max_sparse {
-                            sparse_enabled = false;
-                            coords.clear();
-                        }
-                    }
-                }
-                sample += 1;
-            }
-        }
-    }
-
-    BlockMissingnessScan {
-        missing_count,
-        coords: if sparse_enabled { Some(coords) } else { None },
-    }
-}
-
-fn apply_missing_coordinates_sparse(
-    missing_coords: &mut [MissingCoord],
+    gaps: &[bool],
     packed_info_size: usize,
     block_info_contrib: &[f64],
-    missing_info_storage: &mut [f64],
-    par: Par,
+    missing_info: &mut [f64],
 ) {
-    if missing_coords.is_empty() {
-        return;
-    }
-    if par.degree() <= 1 || missing_coords.len() < 4_096 {
-        apply_missing_coordinates_sparse_serial(
-            missing_coords,
-            packed_info_size,
-            block_info_contrib,
-            missing_info_storage,
-        );
-        return;
-    }
-
-    // Stable, so each sample's contributions stay in the order the scan found
-    // them. The serial branch adds them in exactly that order, and the two
-    // branches must agree to the bit, since the thread count picks between them.
-    missing_coords.sort_by_key(|coord| coord.sample);
-    let sample_chunk = sparse_sample_range_chunk(missing_info_storage.len() / packed_info_size);
-    let chunk_width = sample_chunk * packed_info_size;
-    missing_info_storage
-        .par_chunks_mut(chunk_width)
+    const ROWS: usize = 256;
+    missing_info
+        .par_chunks_mut(ROWS * packed_info_size)
         .enumerate()
-        .for_each(|(chunk_idx, missing_chunk)| {
-            let sample_start = chunk_idx * sample_chunk;
-            let chunk_samples = missing_chunk.len() / packed_info_size;
-            let sample_end = sample_start + chunk_samples;
-
-            let coord_start = lower_bound_by_sample(missing_coords, sample_start as u32);
-            let coord_end = lower_bound_by_sample(missing_coords, sample_end as u32);
-
-            for coord in &missing_coords[coord_start..coord_end] {
-                let sample = coord.sample as usize - sample_start;
-                let variant = coord.variant as usize;
-                let contrib = &block_info_contrib
-                    [variant * packed_info_size..(variant + 1) * packed_info_size];
-                let dst_offset = sample * packed_info_size;
-                let dst = &mut missing_chunk[dst_offset..dst_offset + packed_info_size];
-                for idx in 0..packed_info_size {
-                    dst[idx] += contrib[idx];
-                }
-            }
-        });
-}
-
-fn apply_missing_coordinates_sparse_serial(
-    missing_coords: &[MissingCoord],
-    packed_info_size: usize,
-    block_info_contrib: &[f64],
-    missing_info_storage: &mut [f64],
-) {
-    for coord in missing_coords {
-        let sample = coord.sample as usize;
-        let variant = coord.variant as usize;
-        let sample_offset = sample * packed_info_size;
-        let contrib =
-            &block_info_contrib[variant * packed_info_size..(variant + 1) * packed_info_size];
-        let dst = &mut missing_info_storage[sample_offset..sample_offset + packed_info_size];
-        for idx in 0..packed_info_size {
-            dst[idx] += contrib[idx];
-        }
-    }
-}
-
-fn sparse_sample_range_chunk(range_count: usize) -> usize {
-    if range_count >= 1_000_000 {
-        4_096
-    } else if range_count >= 100_000 {
-        2_048
-    } else if range_count >= 10_000 {
-        1_024
-    } else {
-        256
-    }
-}
-
-fn lower_bound_by_sample(coords: &[MissingCoord], sample: u32) -> usize {
-    let mut left = 0usize;
-    let mut right = coords.len();
-    while left < right {
-        let mid = left + (right - left) / 2;
-        if coords[mid].sample < sample {
-            left = mid + 1;
-        } else {
-            right = mid;
-        }
-    }
-    left
-}
-
-fn accumulate_missing_info_from_raw(
-    raw_block: &[f64],
-    n_samples: usize,
-    filled: usize,
-    packed_info_size: usize,
-    block_info_contrib: &[f64],
-    missing_info_storage: &mut [f64],
-    par: Par,
-) {
-    let prefer_serial = n_samples <= 128 || filled <= 16 || par.degree() <= 1;
-    if prefer_serial {
-        for j_local in 0..filled {
-            let contrib =
-                &block_info_contrib[j_local * packed_info_size..(j_local + 1) * packed_info_size];
-            let column = &raw_block[j_local * n_samples..(j_local + 1) * n_samples];
-            for (sample, &raw) in column.iter().enumerate() {
-                if raw.is_finite() {
+        .for_each(|(chunk, rows)| {
+            let first = chunk * ROWS;
+            for ((column, contrib), &gap) in raw_block
+                .chunks_exact(n_samples)
+                .zip(block_info_contrib.chunks_exact(packed_info_size))
+                .zip(gaps)
+            {
+                if gap {
                     continue;
                 }
-                let sample_offset = sample * packed_info_size;
-                let missing_info =
-                    &mut missing_info_storage[sample_offset..sample_offset + packed_info_size];
-                for idx in 0..packed_info_size {
-                    missing_info[idx] += contrib[idx];
-                }
-            }
-        }
-        return;
-    }
-
-    let chunk_samples = missing_scan_chunk_samples();
-    let chunk_width = chunk_samples * packed_info_size;
-    missing_info_storage
-        .par_chunks_mut(chunk_width)
-        .enumerate()
-        .for_each(|(chunk_idx, chunk_missing)| {
-            let sample_start = chunk_idx * chunk_samples;
-            let chunk_len = chunk_missing.len() / packed_info_size;
-
-            for j_local in 0..filled {
-                let contrib = &block_info_contrib
-                    [j_local * packed_info_size..(j_local + 1) * packed_info_size];
-                let column = &raw_block[j_local * n_samples..(j_local + 1) * n_samples];
-
-                for local in 0..chunk_len {
-                    let sample = sample_start + local;
-                    let raw = column[sample];
-                    if raw.is_finite() {
-                        continue;
-                    }
-                    let dst_offset = local * packed_info_size;
-                    let missing_info =
-                        &mut chunk_missing[dst_offset..dst_offset + packed_info_size];
-                    for idx in 0..packed_info_size {
-                        missing_info[idx] += contrib[idx];
+                for (call, row) in column[first..]
+                    .iter()
+                    .zip(rows.chunks_exact_mut(packed_info_size))
+                {
+                    if !call.is_finite() {
+                        add_score_vector(row, contrib);
                     }
                 }
             }
         });
 }
 
-fn accumulate_missing_info_from_present(
-    raw_block: &[f64],
-    n_samples: usize,
-    filled: usize,
-    packed_info_size: usize,
-    block_info_contrib: &[f64],
-    missing_info_storage: &mut [f64],
-    par: Par,
-) {
-    if filled == 0 || n_samples == 0 {
-        return;
-    }
-
-    let mut block_global = vec![0.0f64; packed_info_size];
-    for j_local in 0..filled {
-        let contrib =
-            &block_info_contrib[j_local * packed_info_size..(j_local + 1) * packed_info_size];
-        for idx in 0..packed_info_size {
-            block_global[idx] += contrib[idx];
-        }
-    }
-
-    let chunk_samples = missing_scan_chunk_samples();
-    let chunk_width = chunk_samples * packed_info_size;
-
-    let serial = par.degree() <= 1 || n_samples <= chunk_samples;
-    if serial {
-        let mut present = vec![0.0f64; packed_info_size];
-        for sample in 0..n_samples {
-            present.fill(0.0);
-            for j_local in 0..filled {
-                let raw = raw_block[j_local * n_samples + sample];
-                if !raw.is_finite() {
-                    continue;
-                }
-                let contrib = &block_info_contrib
-                    [j_local * packed_info_size..(j_local + 1) * packed_info_size];
-                for idx in 0..packed_info_size {
-                    present[idx] += contrib[idx];
-                }
-            }
-            let dst_offset = sample * packed_info_size;
-            let dst = &mut missing_info_storage[dst_offset..dst_offset + packed_info_size];
-            for idx in 0..packed_info_size {
-                dst[idx] += block_global[idx] - present[idx];
-            }
-        }
-        return;
-    }
-
-    missing_info_storage
-        .par_chunks_mut(chunk_width)
-        .enumerate()
-        .for_each(|(chunk_idx, chunk_missing)| {
-            let sample_start = chunk_idx * chunk_samples;
-            let chunk_len = chunk_missing.len() / packed_info_size;
-            let mut present_chunk = vec![0.0f64; chunk_len * packed_info_size];
-
-            for j_local in 0..filled {
-                let contrib = &block_info_contrib
-                    [j_local * packed_info_size..(j_local + 1) * packed_info_size];
-                let column = &raw_block[j_local * n_samples..(j_local + 1) * n_samples];
-                for local in 0..chunk_len {
-                    let sample = sample_start + local;
-                    if !column[sample].is_finite() {
-                        continue;
-                    }
-                    let p_offset = local * packed_info_size;
-                    let present = &mut present_chunk[p_offset..p_offset + packed_info_size];
-                    for idx in 0..packed_info_size {
-                        present[idx] += contrib[idx];
-                    }
-                }
-            }
-
-            for local in 0..chunk_len {
-                let p_offset = local * packed_info_size;
-                let present = &present_chunk[p_offset..p_offset + packed_info_size];
-                let dst = &mut chunk_missing[p_offset..p_offset + packed_info_size];
-                for idx in 0..packed_info_size {
-                    dst[idx] += block_global[idx] - present[idx];
-                }
-            }
-        });
-}
-
-fn missing_scan_chunk_samples() -> usize {
-    256
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3601,9 +2813,8 @@ mod tests {
 
     #[test]
     fn projection_does_not_depend_on_the_thread_count() {
-        // Enough samples that a thread-scaled tile budget would bind, and enough
-        // missing calls for the sparse missingness branch to take its parallel
-        // form, over genotypes that share one latent factor.
+        // Enough samples that a thread-scaled tile budget would bind, with missing
+        // calls in every worker's share, over genotypes that share one latent factor.
         let n_samples = 20_000;
         let n_variants = 64;
         let components = 4;
@@ -3891,19 +3102,6 @@ mod tests {
     }
 
     #[test]
-    fn packed_missing_count_excludes_padding() {
-        for byte in 0..=255u8 {
-            let bytes = [byte; 24];
-            for samples in 0..=96 {
-                let expected = (0..samples)
-                    .filter(|sample| (bytes[sample / 4] >> (2 * (sample % 4))) & 3 == 1)
-                    .count();
-                assert_eq!(count_packed_missing_calls(&bytes, samples), expected);
-            }
-        }
-    }
-
-    #[test]
     fn packed_projection_kernels_match_scalar_calls_and_missingness() {
         for components in [1usize, 3, 4, 5, 20, 65] {
             for samples in [1usize, 2, 3, 4, 5, 31, 33, 257, 1025] {
@@ -3921,13 +3119,11 @@ mod tests {
                     .map(|i| (i % 71) as f64 / 131.0)
                     .collect();
                 let mut expected = vec![0.123; samples * components];
-                let mut expected_missing = vec![Vec::new(); samples];
                 let mut expected_info = vec![0.0; samples * info_size];
                 for variant in 0..variants {
                     for sample in 0..samples {
                         let code = (data[variant][sample / 4] >> (2 * (sample % 4))) & 3;
                         if code == 1 {
-                            expected_missing[sample].push((17 + variant) as u32);
                             for entry in 0..info_size {
                                 expected_info[sample * info_size + entry] +=
                                     contrib[variant * info_size + entry];
@@ -3943,24 +3139,8 @@ mod tests {
                     }
                 }
                 let mut scores = vec![0.123; samples * components];
-                let mut missing = vec![Vec::new(); samples];
-                accumulate_packed_cpu_block_row_major_sparse_missing(
-                    &bytes,
-                    &vectors,
-                    &swapped,
-                    17,
-                    256,
-                    components,
-                    &mut scores,
-                    &mut missing,
-                );
-                for (actual, expected) in scores.iter().zip(&expected) {
-                    assert!((actual - expected).abs() <= 1e-11 * (1.0 + expected.abs()));
-                }
-                assert_eq!(missing, expected_missing);
-                scores.fill(0.123);
                 let mut info = vec![0.0; samples * info_size];
-                accumulate_packed_cpu_block_row_major_dense_missing(
+                accumulate_packed_cpu_block_row_major(
                     &bytes,
                     &vectors,
                     &swapped,
@@ -4090,20 +3270,26 @@ mod tests {
                 // Blocks of 8, 92 and 103 variants, each taking the kernel its
                 // shape selects.
                 let mut scores = vec![0.0; samples * components];
-                let mut missing = vec![Vec::new(); samples];
+                let positions: Vec<f64> = (17..17 + variants).map(|variant| variant as f64).collect();
+                let mut missing = vec![0.0; samples];
                 for (start, end) in [(0, 8), (8, 100), (100, variants)] {
-                    accumulate_packed_cpu_block_row_major_sparse_missing(
+                    accumulate_packed_cpu_block_row_major(
                         &bytes[start..end],
                         &vectors[start * 3 * components..end * 3 * components],
                         &swapped[start..end],
-                        17 + start,
+                        &positions[start..end],
                         256,
                         components,
+                        1,
                         &mut scores,
                         &mut missing,
                     );
                 }
-                runs.push(("blocks", scores, missing));
+                assert!(same_bits(&scores[..]), "blocks: {components} components, {samples} samples");
+                for (missing, expected) in missing.iter().zip(&expected_missing) {
+                    let expected: u32 = expected.iter().sum();
+                    assert_eq!(*missing, f64::from(expected), "{components} components, {samples} samples");
+                }
                 for (kernel, scores, missing) in runs {
                     assert!(
                         same_bits(&scores[..]),
@@ -4187,6 +3373,131 @@ mod tests {
                     "person {person} alone"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn a_persons_missing_calls_round_the_same_whoever_is_in_the_batch() {
+        // Person 0 is complete, 1 lacks one call, 2 a run of forty and 3 every
+        // other call. The next 146 lack seven calls in ten, so a batch holding
+        // them is mostly missing, and the last 150 are complete, so one holding
+        // those is mostly observed. The absent model variants fill most of one
+        // streamed block and part of another.
+        let n_samples = 300;
+        let n_variants = 1_100;
+        let components = 4;
+        let mut state = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let factors: Vec<u64> = (0..n_samples).map(|_| next() % 3).collect();
+        let mut calls = Vec::with_capacity(n_samples * n_variants);
+        for _ in 0..n_variants {
+            let flipped = next() % 2 == 1;
+            for &factor in &factors {
+                let call = if next() % 3 == 0 { next() % 3 } else { factor };
+                let call = if flipped { 2 - call } else { call };
+                calls.push(call as f64);
+            }
+        }
+        let mut fit_source =
+            DenseBlockSource::new(&calls, n_samples, n_variants).expect("fit source");
+        let fit_options = FitOptions {
+            allow_unconverged: true,
+            ..FitOptions::default()
+        };
+        let progress = Arc::new(NoopFitProgress::default());
+        let model = HwePcaModel::fit_k_with_options_and_progress(
+            &mut fit_source,
+            components,
+            &fit_options,
+            &progress,
+        )
+        .expect("model fit");
+        for variant in 0..n_variants {
+            for sample in 0..n_samples {
+                let missing = match sample {
+                    0 => false,
+                    1 => variant == 700,
+                    2 => variant < 40,
+                    3 => variant % 2 == 0,
+                    4..150 => next() % 10 < 7,
+                    _ => false,
+                };
+                if missing {
+                    calls[variant * n_samples + sample] = f64::NAN;
+                }
+            }
+        }
+        let options = ProjectionOptions {
+            missing_axis_renormalization: true,
+            return_alignment: true,
+            return_conditioning: false,
+            on_zero_alignment: ZeroAlignmentAction::Zero,
+        };
+        let project = |people: &[usize], present: &[bool], packed: bool| {
+            let mut data = Vec::new();
+            for variant in (0..n_variants).filter(|&variant| present[variant]) {
+                for &person in people {
+                    data.push(calls[variant * n_samples + person]);
+                }
+            }
+            let matched = data.len() / people.len();
+            let projector = model.projector();
+            let result = if packed {
+                let inner = PackedDenseBlockSource::new(data, people.len(), matched);
+                let mut source =
+                    GappedProjectionSource::new(inner, present.to_vec()).expect("gapped");
+                projector.project_with_options(&mut source, &options)
+            } else {
+                let inner =
+                    DenseBlockSource::new(&data, people.len(), matched).expect("dense source");
+                let mut source =
+                    GappedProjectionSource::new(inner, present.to_vec()).expect("gapped");
+                projector.project_with_options(&mut source, &options)
+            }
+            .expect("projection");
+            (result.scores, result.alignment.expect("alignment"))
+        };
+        let same_row = |a: &Mat<f64>, row: usize, b: &Mat<f64>, person: usize| {
+            (0..components).all(|k| a[(row, k)].to_bits() == b[(person, k)].to_bits())
+        };
+        let whole = vec![true; n_variants];
+        let sparse: Vec<bool> = (0..n_variants)
+            .map(|variant| !(100..480).contains(&variant) && variant % 5 != 3)
+            .collect();
+        let everyone: Vec<usize> = (0..n_samples).collect();
+        let batches: [Vec<usize>; 7] = [
+            vec![0],
+            vec![1],
+            vec![2],
+            vec![3],
+            vec![0, 1, 2, 3],
+            (0..150).collect(),
+            (0..4).chain(150..300).collect(),
+        ];
+        for (panel, present) in [("whole", &whole), ("sparse", &sparse)] {
+            let mut backends = Vec::new();
+            for packed in [true, false] {
+                let (scores, alignment) = project(&everyone[..], &present[..], packed);
+                for people in &batches {
+                    let (part, part_alignment) = project(&people[..], &present[..], packed);
+                    for (row, &person) in people.iter().enumerate() {
+                        assert!(
+                            same_row(&part, row, &scores, person)
+                                && same_row(&part_alignment, row, &alignment, person),
+                            "{panel} panel, packed {packed}, person {person} among {}",
+                            people.len()
+                        );
+                    }
+                }
+                backends.push((scores, alignment));
+            }
+            assert_mats_close(&backends[0].0, &backends[1].0, 1e-10);
+            assert_mats_close(&backends[0].1, &backends[1].1, 1e-12);
         }
     }
 
