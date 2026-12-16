@@ -869,18 +869,14 @@ pub fn ensure_plink_format(
 
             let assembly = build.unwrap_or("GRCh38").to_string();
             let sex = if let Some(preset) = sex {
-                eprintln!(
-                    "> Using caller-provided sex {:?}; skipping pre-conversion sex inference pass.",
-                    preset
-                );
+                eprintln!("> Using the stated sex, without a pass that infers it.");
                 preset
             } else {
                 let build_hint = parse_genome_build_hint(&assembly);
                 match infer_first_sample_sex(input_path, build_hint) {
                     Ok(Some(sex)) => {
-                        let convert_sex = to_convert_sex(sex);
-                        eprintln!("> Inferred sample sex from input: {:?}", convert_sex);
-                        convert_sex
+                        eprintln!("> Inferred the sample's sex from the input; the converted .fam has it.");
+                        to_convert_sex(sex)
                     }
                     Ok(None) => {
                         eprintln!(

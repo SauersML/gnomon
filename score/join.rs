@@ -291,7 +291,7 @@ impl<'w> Join<'w> {
                 }
             };
             if weight.of_row() && (decision == RowMatch::Several || names_no_single_other_allele(other)) {
-                found.effect_only.record(decision, weight.key());
+                found.effect_only.record(decision);
             }
             if let RowMatch::Scores(allele) = decision {
                 if weight.of_row() {

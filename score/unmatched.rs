@@ -116,30 +116,21 @@ impl Coverage {
 
 /// Weights from score rows that name no single other allele, by how they matched the variants at
 /// their loci, and those of any row left out because its alleles are several there. Each weight is
-/// one score column of one score file row.
+/// one score column of one score file row. Their positions are for the report alone: of a file with
+/// one person in it, they tell what that person carries.
 #[derive(Debug, Default)]
 pub(crate) struct EffectOnlyMatches {
     matched: u64,
     several_rows: u64,
     no_row: u64,
-    /// The first skipped loci, with why each was skipped.
-    examples: Vec<((u8, u32), RowMatch)>,
 }
 
 impl EffectOnlyMatches {
-    const EXAMPLES: usize = 5;
-
-    pub(crate) fn record(&mut self, decision: RowMatch, key: (u8, u32)) {
+    pub(crate) fn record(&mut self, decision: RowMatch) {
         match decision {
-            RowMatch::Scores(_) => {
-                self.matched += 1;
-                return;
-            }
+            RowMatch::Scores(_) => self.matched += 1,
             RowMatch::Several => self.several_rows += 1,
             RowMatch::NoVariant => self.no_row += 1,
-        }
-        if self.examples.len() < Self::EXAMPLES {
-            self.examples.push((key, decision));
         }
     }
 
@@ -148,8 +139,6 @@ impl EffectOnlyMatches {
         self.matched += later.matched;
         self.several_rows += later.several_rows;
         self.no_row += later.no_row;
-        self.examples.extend(later.examples);
-        self.examples.truncate(Self::EXAMPLES);
     }
 
     pub(crate) fn report(&self) {
@@ -164,18 +153,9 @@ impl EffectOnlyMatches {
             return;
         }
         eprintln!(
-            "> Warning: Left out {skipped} weight(s) of score rows: {} whose alleles may be more than one allele of the variants at their position, and {} that name no single other allele and whose effect allele no variant there carries. To score the first kind, keep in the genotypes only the variant the row means, or score a format that writes the REF where the file is a .bim.",
+            "> Warning: Left out {skipped} weight(s) of score rows: {} whose alleles may be more than one allele of the variants at their position, and {} that name no single other allele and whose effect allele no variant there carries. --unmatched-report PATH writes them to a file. To score the first kind, keep in the genotypes only the variant the row means, or score a format that writes the REF where the file is a .bim.",
             self.several_rows, self.no_row
         );
-        eprintln!("> Examples (first {}):", self.examples.len());
-        for ((chr, pos), decision) in &self.examples {
-            let reason = if *decision == RowMatch::Several {
-                "the row's alleles may be more than one allele of the variants there"
-            } else {
-                "no variant carries the effect allele"
-            };
-            eprintln!(">   - {}:{pos}: {reason}", chromosome_label(*chr));
-        }
     }
 }
 
