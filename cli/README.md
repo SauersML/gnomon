@@ -76,9 +76,11 @@ cap or tolerance; passing any of these flags is an error.
 ### `infer`
 Apply a previously trained calibration model to new samples and saves predictions
 as `predictions.tsv`.
-For a binary model the table holds `probit_index` (the model's mean is
-`Φ(probit_index)`) and `prediction`; for a survival model it holds each row's
-`sample_id`, the cumulative hazards, `net_risk_entry`/`net_risk_exit` and
+Every table starts with `sample_id`. For a binary model it holds the risk
+(`prediction`, a posterior mean) with its 95% interval, and `probit_index`; for a
+continuous one the expected value with the interval of that mean, and
+`standard_deviation`, how far people with the same predictors spread around it. For a
+survival model it holds the cumulative hazards, `net_risk_entry`/`net_risk_exit` and
 `conditional_risk` (net risks: what the risk would be if the competing event could
 not occur), and `absolute_risk`, the probability that a person event-free at
 `age_entry` has the target event by `age_exit` when the competing event may come

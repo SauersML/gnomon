@@ -3,6 +3,7 @@ use gam::families::survival::{
     SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
     predict_survival,
 };
+use gam::families::inference::predict_input::build_predict_input_for_model;
 use gam::inference::model::{FittedModel, FittedModelPayload, MODEL_PAYLOAD_VERSION};
 use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
 use gam::predict::{FittedModelPredictExt, PosteriorMeanOptions};
@@ -29,7 +30,7 @@ pub struct SmoothConfig {
 /// null space, spectral power `s = (k − 1)/2`, the kernel `r³` in every
 /// dimension), which meets both of gam's conditions on a pure Duchon kernel,
 /// `2s < k` and `2(p + s) > k + 2` (`p = 2` for the affine null space), at
-/// every `k`. `power` overrides `s` and is held to the same conditions.
+/// every `k`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PcSmoothConfig {
@@ -39,8 +40,6 @@ pub struct PcSmoothConfig {
     pub context_centers: usize,
     /// Centers of the joint smooth in the slope formula.
     pub slope_centers: usize,
-    /// An explicit Duchon spectral power, or `None` for gam's default.
-    pub power: Option<f64>,
 }
 
 impl PcSmoothConfig {
@@ -55,16 +54,10 @@ impl PcSmoothConfig {
             num_pcs,
             context_centers: (3 * num_pcs).div_ceil(2).max(floor),
             slope_centers: (5 * num_pcs).div_ceil(4).max(floor),
-            power: None,
         }
     }
 
-    /// Refuses, before any fit, a center count gam would refuse for `k`
-    /// components and an explicit power gam would refuse or override: the pure
-    /// Duchon kernel needs `2s < k` (conditional positive definiteness on the
-    /// null-space complement) and `2(p + s) > k + 2` with `p = 2` (existence at
-    /// the second-derivative operator of gam's default penalty; below it gam
-    /// raises the null space instead). gam's default `s = (k - 1)/2` meets both.
+    /// Refuses, before any fit, a center count gam would refuse for `k` components.
     /// The center counts are explicit because gam's default count grows like
     /// `n^0.4` in high dimension (about 1,970 at `n = 50,000`, `k = 16`;
     /// gam#2993); `for_pcs` is an interim rule until the AoU study's center
@@ -85,31 +78,6 @@ impl PcSmoothConfig {
                     self.num_pcs
                 ));
             }
-        }
-        let Some(power) = self.power else {
-            return Ok(());
-        };
-        if !(power.is_finite() && power >= 0.0) {
-            return Err(format!(
-                "the joint PC smooth's power must be a finite non-negative number, not {power}"
-            ));
-        }
-        let dimension = self.num_pcs as f64;
-        if 2.0 * power >= dimension {
-            return Err(format!(
-                "the joint PC smooth's power {power} is not below half its dimension {}; the pure \
-                 Duchon kernel needs 2s < k. Omit the power to use gam's default s = (k - 1)/2",
-                self.num_pcs
-            ));
-        }
-        if 2.0 * (2.0 + power) <= dimension + 2.0 {
-            return Err(format!(
-                "the joint PC smooth's power {power} leaves 2(p + s) = {} at or below its dimension \
-                 plus the penalty's derivative order, {} (p = 2 for the affine null space); gam \
-                 would raise the null space. Omit the power to use gam's default s = (k - 1)/2",
-                2.0 * (2.0 + power),
-                self.num_pcs + 2
-            ));
         }
         Ok(())
     }
@@ -223,19 +191,20 @@ pub(super) fn check_fit(payload: &FittedModelPayload) -> Result<(), String> {
     model.validate_numeric_finiteness().map_err(|error| error.to_string())
 }
 
-/// Version 5 names the user's covariates and records the schema version of the gam models it holds.
+/// Version 6 names the user's covariates and records the schema version of the gam models it holds.
 /// A bundle of another version, or holding gam models of another schema version, is refused at load:
 /// gam's fields have defaults, so it could otherwise be read with some of them silently absent.
-pub(super) const MODEL_BUNDLE_VERSION: u32 = 5;
+pub(super) const MODEL_BUNDLE_VERSION: u32 = 6;
 
-/// gam's point prediction: the linear predictor at the fitted coefficients, the
-/// response-scale point, and the linear predictor's posterior SD where the
-/// point integrates the coefficient posterior.
+/// gam's prediction: the linear predictor at the fitted coefficients with its posterior SD, and the
+/// posterior mean on the response's scale.
 #[derive(Debug, Clone)]
 pub struct Prediction {
     pub eta: Array1<f64>,
     pub mean: Array1<f64>,
-    pub se_eta: Option<Array1<f64>>,
+    pub se_eta: Array1<f64>,
+    /// A continuous trait's standard deviation around `mean`, in its own units; `None` for a binary one.
+    pub standard_deviation: Option<Array1<f64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,7 +218,6 @@ pub struct SurvivalPrediction {
     /// Net risk over the window, for a person event-free at entry.
     pub conditional_risk: Array1<f64>,
     pub logit_risk: Array1<f64>,
-    pub logit_risk_se: Option<Array1<f64>>,
     /// The probability that a person event-free at entry has the target event by
     /// exit, given that the competing event may come first; `None` from a model
     /// without the competing event's fit, NaN in a row whose integral did not settle.
@@ -286,36 +254,6 @@ impl From<std::io::Error> for ModelError {
     fn from(e: std::io::Error) -> Self {
         ModelError::Io(e)
     }
-}
-
-/// Runs `work` on the saved model, its predictor and its prediction input for `data`.
-fn with_predictor<R>(
-    payload: &FittedModelPayload,
-    data: &EncodedDataset,
-    work: impl FnOnce(
-        &FittedModel,
-        &dyn gam::predict::PredictableModel,
-        &gam::predict::PredictInput,
-    ) -> Result<R, ModelError>,
-) -> Result<R, ModelError> {
-    let model = FittedModel::from_payload(payload.clone());
-    let n = data.values.nrows();
-    let offset = Array1::<f64>::zeros(n);
-    let offset_noise = Array1::<f64>::zeros(n);
-    let pred_input = gam::families::inference::predict_input::build_predict_input_for_model(
-        &model,
-        data.values.view(),
-        &data.column_map(),
-        model.payload().training_headers.as_ref(),
-        &offset,
-        &offset_noise,
-        false,
-    )
-    .map_err(ModelError::Predict)?;
-    let predictor = model
-        .predictor()
-        .ok_or_else(|| ModelError::Predict("saved model could not construct a predictor".into()))?;
-    work(&model, predictor.as_ref(), &pred_input)
 }
 
 impl TrainedModel {
@@ -416,49 +354,38 @@ impl TrainedModel {
         Ok(())
     }
 
-    /// gam's own default point, as `gam predict` and gamfit report it: the
-    /// posterior mean wherever the inverse link is curved, where it differs from
-    /// the response at the fitted coefficients.
+    /// gam's own default point, as `gam predict` and gamfit report it: the posterior mean, which
+    /// differs from the response at the fitted coefficients where the inverse link is curved.
     pub fn predict(&self, table: &PredictionTable) -> Result<Prediction, ModelError> {
         self.check(table, false)?;
         on_gam_pool(|| {
-            with_predictor(&self.saved, &table.data, |model, predictor, input| {
-                if !model.prediction_uses_posterior_mean() {
-                    let plugin = predictor.predict_plugin_response(input).map_err(|e| {
-                        ModelError::Predict(format!("predict_plugin_response failed: {e}"))
-                    })?;
-                    return Ok(Prediction { eta: plugin.eta, mean: plugin.mean, se_eta: None });
-                }
-                let fit = fit_result_from_saved_model_for_prediction(model)
-                    .map_err(ModelError::Predict)?;
-                let posterior = predictor
-                    .predict_posterior_mean(input, &fit, &PosteriorMeanOptions::point_only())
-                    .map_err(|e| {
-                        ModelError::Predict(format!("predict_posterior_mean failed: {e}"))
-                    })?;
-                Ok(Prediction {
-                    eta: posterior.eta,
-                    mean: posterior.mean,
-                    se_eta: Some(posterior.eta_standard_error),
-                })
-            })
-        })
-        .map_err(ModelError::Predict)?
-    }
-
-    /// The Gaussian location-scale model's predicted standard deviation σ(x) of
-    /// each row, in the response's units; `None` for a model with no per-row
-    /// distribution scale.
-    pub fn predict_standard_deviation(
-        &self,
-        table: &PredictionTable,
-    ) -> Result<Option<Array1<f64>>, ModelError> {
-        self.check(table, false)?;
-        on_gam_pool(|| {
-            with_predictor(&self.saved, &table.data, |_, predictor, input| {
-                predictor
-                    .predict_noise_scale(input)
-                    .map_err(|e| ModelError::Predict(format!("predict_noise_scale failed: {e}")))
+            let model = FittedModel::from_payload(self.saved.clone());
+            let offset = Array1::<f64>::zeros(table.data.values.nrows());
+            let input = build_predict_input_for_model(
+                &model,
+                table.data.values.view(),
+                &table.data.column_map(),
+                model.payload().training_headers.as_ref(),
+                &offset,
+                &offset,
+                false,
+            )
+            .map_err(ModelError::Predict)?;
+            let predictor = model.predictor().ok_or_else(|| {
+                ModelError::Predict("saved model could not construct a predictor".into())
+            })?;
+            let fit = fit_result_from_saved_model_for_prediction(&model).map_err(ModelError::Predict)?;
+            let posterior = predictor
+                .predict_posterior_mean(&input, &fit, &PosteriorMeanOptions::point_only())
+                .map_err(|e| ModelError::Predict(format!("predict_posterior_mean failed: {e}")))?;
+            let standard_deviation = predictor
+                .predict_noise_scale(&input)
+                .map_err(|e| ModelError::Predict(format!("predict_noise_scale failed: {e}")))?;
+            Ok(Prediction {
+                eta: posterior.eta,
+                mean: posterior.mean,
+                se_eta: posterior.eta_standard_error,
+                standard_deviation,
             })
         })
         .map_err(ModelError::Predict)?
@@ -693,7 +620,6 @@ fn survival_risks_from_hazards(
         net_risk_exit,
         conditional_risk,
         logit_risk,
-        logit_risk_se: None,
         absolute_risk: None,
     })
 }

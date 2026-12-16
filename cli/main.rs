@@ -910,10 +910,10 @@ fn infer(args: InferArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let output_path = "predictions.tsv";
     match &model.config.model_family {
-        ModelFamily::Gam(link_function) => {
+        ModelFamily::Gam(_) => {
             let prediction = model.predict(&table)?;
             let mut out = std::fs::File::create(output_path)?;
-            write_predictions(&mut out, &table.sample_ids, &prediction, *link_function)?;
+            write_predictions(&mut out, &table.sample_ids, &prediction)?;
         }
         ModelFamily::Survival => {
             let prediction = model.predict_survival(&table)?;

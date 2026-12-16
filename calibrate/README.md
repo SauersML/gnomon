@@ -52,8 +52,7 @@ the Gaussian model's terms are gam's own term builder applied to that text.
 `k`: `⌈3k/2⌉` in the context and `⌈5k/4⌉` in the slope (9 and 8 at `k = 6`,
 24 and 20 at `k = 16`), never fewer than `k + 2`, since gam needs more centers
 than the null space has columns. The smooth works for any `k`; the examples use
-6 PCs, which fit much faster than 16. A configuration with too few centers, or with an explicit
-power at which the kernel does not exist, is refused before any fit.
+6 PCs, which fit much faster than 16. A configuration with too few centers is refused before any fit.
 `--pgs-centers` (at least four) sizes the score smooth of the Gaussian model;
 the marginal-slope models do not smooth the score as a covariate, because the
 score is their latent coordinate.
@@ -182,46 +181,20 @@ route), and the inner solver runs to gam's own certificates. No smooth carries a
 length scale, so no spatial length-scale search runs, and calibrate sets no
 iteration cap or tolerance anywhere.
 
-## Optimization strategy
+## Uncertainty
 
-The P-IRLS solver iteratively forms working responses and weights, solves the
-penalized normal equations with the `faer` linear algebra backend, and checks
-for hazards such as separation or ill-conditioning. Transformed Hessians, trace
-corrections, and effective degrees of freedom are cached so the outer REML/LAML
-optimizer can evaluate gradients efficiently. The final Hessian, effective
-penalty factors, and fitted scale (when applicable) are preserved inside the
-[`TrainedModel`](model.rs) artifact for downstream uncertainty estimates.
+A binary or continuous prediction comes with a standard error from the fit's penalized
+Hessian, at the chosen smoothing parameters. It says how well the coefficients are known.
+It does not cover smoothing bias: penalized splines flatten peaks and round corners, so an
+interval can sit in the wrong place at extreme scores or in an ancestry with few training
+rows (Ruppert, Wand and Carroll, *Semiparametric Regression*, 6.6 to 6.9). Survival
+predictions have no standard error.
 
-## Uncertainty estimation
-
-The stored penalized Hessian enables standard error estimation at prediction time
-via the delta method: `Var(η) = x' H⁻¹ x`. However, these intervals have important
-limitations:
-
-**Smoothing bias**: Penalized splines systematically flatten peaks, fill valleys,
-and round corners. The Hessian-based SE captures _parameter uncertainty_ but not
-_smoothing-induced bias_. At extremes of the predictor space (high/low PGS, rare
-ancestries), the confidence interval may be centered incorrectly and under-cover.
-
-**Conditional vs. unconditional**: The current implementation computes the
-_conditional_ variance treating spline coefficients as fixed parameters. The
-_unconditional_ approach (averaging over the prior on coefficients) would give
-wider intervals but is "too large where bias is small and too small where bias
-is large" (Nychka 1988). Neither approach is perfect.
-
-**Practical guidance**: Treat SEs as approximate. They are most reliable in
-smooth regions of the predictor space with dense training data. For clinical
-use, a measure of proximity to training support (e.g. the peeled-hull distance
-implemented in `gam::terms::hull` — not yet wired through this adapter) may be
-more informative than the SE magnitude.
-
-**Point estimate**: a binary prediction is gam's posterior mean of the risk,
-`E[Φ(η(β))]` over `β ~ Normal(β̂, H⁻¹)` with the anchor re-solved at every
-posterior node, the same point `gam predict` and `gamfit` report. The probit
-index beside it is `η(β̂)`, with its posterior SD.
-
-See Ruppert, Wand, Carroll "Semiparametric Regression" Ch. 6.6-6.9 for theoretical
-background on confidence intervals for penalized splines.
+A binary prediction is gam's posterior mean of the risk, `E[Φ(η(β))]` over
+`β ~ Normal(β̂, H⁻¹)` with the anchor re-solved at every posterior node, the same point
+`gam predict` and `gamfit` report. The probit index beside it is `η(β̂)`, with its
+posterior SD. A continuous prediction's interval is that of the mean `μ(x)`; one person's
+value varies around it by `standard_deviation`, the fitted `σ(x)`.
 
 ## What lives where
 
@@ -262,7 +235,7 @@ Engine-owned modules live in the separate `gam` workspace (`gam-models`:
 order and with their saved labels, and gam's predictor evaluates the saved model:
 
 - **Identity** — evaluates `μ(x)` and `log σ(x)` from the mean and noise
-  term collections, applies the stored link wiggle, and reports the mean.
+  term collections, applies the stored link wiggle, and reports `μ` and `σ`.
 - **Binary** — evaluates `q(x)` and `b(x)`, solves the anchor on the saved
   latent law, applies the stored deviation blocks, and averages `Φ(·)` over
   the coefficient posterior.
@@ -288,16 +261,3 @@ non-finite or non-numeric cell in a column that is read is refused by name.
 | `sample_id` | not read | required, copied as written |
 
 Training needs at least 20 rows. It names the columns it did not use.
-
-## Repo split note
-
-Path ownership is intentionally split:
-- Adapter/domain layer: `gnomon/calibrate`
-- Math/solver engine: separate solver repository
-
-Contract summary:
-- `gnomon/calibrate` names the columns, writes the formulas and declares the
-  latent law; it passes a named table and a `FitConfig` to the solver engine.
-- The solver engine performs basis construction, PIRLS/REML and persistence,
-  and returns the saved model.
-- Public call flow remains adapter-stable via `gnomon::calibrate::*` entrypoints.
