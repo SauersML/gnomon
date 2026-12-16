@@ -194,6 +194,10 @@ jobs:
             echo ""
             echo "--- host uname ---"
             (uname -a || true)
+            echo ""
+            # Release builds pass --locked, so any change cargo made here must be committed.
+            echo "--- Cargo.lock as cargo resolved it, against the commit ---"
+            (git diff -- Cargo.lock || true)
           } > export/build-meta.txt
 
       - name: Upload artifact – build metadata (always)

@@ -29,12 +29,12 @@ use gam::FailureCategory;
 use gam::data::{ColumnKindTag, DataSchema, EncodedDataset, SchemaColumn};
 use gam::families::custom_family::BlockwiseFitOptions;
 use gam::families::gamlss::{GaussianLocationScaleFitResult, GaussianLocationScaleTermSpec};
-use gam::inference::model::FittedModelPayload;
+use gam::inference::model::{FittedModelPayload, MODEL_PAYLOAD_VERSION};
 use gam::inference::model_payload_builders::{
     LocationScaleInputs, LocationScaleResponse, LocationScaleWiggle, SavedModelSourceMetadata,
     assemble_location_scale_payload, fit_formula_to_payload,
 };
-use gam::model_types::{BlockRole, EstimationError as GamEstimationError};
+use gam::model_types::EstimationError as GamEstimationError;
 use gam::solver::fit_orchestration::{
     FitConfig, FitFailure, FitRequest, FitResult, GaussianLocationScaleFitRequest, LinkWiggleConfig,
     WorkflowError, fit_model,
@@ -295,7 +295,7 @@ pub fn train_model(
     data: &TrainingData,
     config: &ModelConfig,
 ) -> Result<TrainedModel, EstimationError> {
-    on_gam_pool(|| train_model_on_pool(data, config)).map_err(EstimationError::Gam)?
+    on_gam_pool(|| train_model_on_pool(data, config))
 }
 
 fn train_model_on_pool(
@@ -350,6 +350,7 @@ fn train_model_on_pool(
     let saved = fit_payload(formula, &dataset, fit_config, num_predictors)?;
     Ok(TrainedModel {
         format_version: MODEL_BUNDLE_VERSION,
+        gam_payload_version: MODEL_PAYLOAD_VERSION,
         config: config.clone(),
         saved,
         competing: None,
@@ -410,11 +411,10 @@ fn assemble_gaussian_location_scale(
     dataset: &EncodedDataset,
     num_predictors: usize,
 ) -> Result<TrainedModel, EstimationError> {
-    let wiggle = match (result.wiggle_knots, result.wiggle_degree, result.beta_link_wiggle) {
-        (Some(knots), Some(degree), Some(beta_link_wiggle)) => LocationScaleWiggle {
+    let wiggle = match (result.wiggle_knots, result.wiggle_degree) {
+        (Some(knots), Some(degree)) => LocationScaleWiggle {
             knots: knots.to_vec(),
             degree,
-            beta_link_wiggle,
         },
         _ => {
             return Err(EstimationError::Gam(
@@ -427,10 +427,6 @@ fn assemble_gaussian_location_scale(
         freeze_term_collection_from_design(&block.meanspec_resolved, &block.mean_design)?;
     let resolved_termspec_noise =
         freeze_term_collection_from_design(&block.noisespec_resolved, &block.noise_design)?;
-    let beta_noise = block
-        .fit
-        .block_by_role(BlockRole::Scale)
-        .map(|scale| scale.beta.to_vec());
     let rhs = gaussian_rhs(&config.pgs_basis_config, &config.pcs);
     let mut saved = assemble_location_scale_payload(
         LocationScaleInputs {
@@ -440,11 +436,11 @@ fn assemble_gaussian_location_scale(
             resolved_termspec,
             resolved_termspec_noise,
             fit_result: block.fit,
-            beta_noise,
             wiggle: Some(wiggle),
         },
         LocationScaleResponse::Gaussian {
             response_scale: result.response_scale,
+            sigma_floor: result.sigma_floor,
             base_link: None,
         },
         SavedModelSourceMetadata {
@@ -458,6 +454,7 @@ fn assemble_gaussian_location_scale(
     record_training_metadata(&mut saved, dataset, num_predictors);
     Ok(TrainedModel {
         format_version: MODEL_BUNDLE_VERSION,
+        gam_payload_version: MODEL_PAYLOAD_VERSION,
         config: config.clone(),
         saved,
         competing: None,
@@ -482,7 +479,7 @@ pub fn train_survival_model(
     bundle: &SurvivalTrainingBundle,
     config: &ModelConfig,
 ) -> Result<TrainedModel, EstimationError> {
-    on_gam_pool(|| train_survival_model_on_pool(bundle, config)).map_err(EstimationError::Gam)?
+    on_gam_pool(|| train_survival_model_on_pool(bundle, config))
 }
 
 fn train_survival_model_on_pool(
@@ -586,6 +583,7 @@ fn train_survival_model_on_pool(
     };
     Ok(TrainedModel {
         format_version: MODEL_BUNDLE_VERSION,
+        gam_payload_version: MODEL_PAYLOAD_VERSION,
         config: config.clone(),
         saved,
         competing,
@@ -988,14 +986,22 @@ mod tests {
         }
         assert!((one.absolute_risk.expect("absolute risk")[0] - restored[17]).abs() < 1e-10);
 
-        // A version 3 bundle has no competing fit: it loads, and predicts net risk alone.
-        let mut json: serde_json::Value =
+        // A bundle of another version, or holding gam models of another version, is refused by name.
+        let json: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).expect("read bundle")).expect("parse bundle");
-        json["format_version"] = 3.into();
-        json.as_object_mut().expect("a JSON object").remove("competing").expect("a competing fit");
-        std::fs::write(&path, json.to_string()).expect("write a version 3 bundle");
-        let version_3 = TrainedModel::load(path.to_str().expect("path")).expect("load version 3");
-        assert!(version_3.competing.is_none());
+        for (field, message) in [
+            ("format_version", "calibration bundle version 3"),
+            ("gam_payload_version", "gam models of version 3"),
+        ] {
+            let mut other = json.clone();
+            other[field] = 3.into();
+            std::fs::write(&path, other.to_string()).expect("write the other bundle");
+            let error = match TrainedModel::load(path.to_str().expect("path")) {
+                Ok(_) => panic!("a bundle with {field} 3 loaded"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains(message) && error.contains("Retrain it"), "{error}");
+        }
 
         // With no competing event to fit, there is no absolute risk to report.
         let mut alone = survival_bundle(n);

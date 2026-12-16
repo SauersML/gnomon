@@ -8,9 +8,9 @@ Training writes `model.json`, an atomic, versioned bundle containing the model
 configuration and gam's saved model: the fitted predictor, the feature schema
 and ranges, and, for a marginal-slope model, the latent law the fit anchored
 on; a survival bundle also holds the competing event's saved model. Phenotype and
-sample weights are never prediction features. A version 3 bundle, written before the
-competing event was fitted, still loads and predicts net risk; older ones require
-refitting.
+sample weights are never prediction features. A bundle loads only in a gnomon with the
+same bundle version and the same gam model version; any other is refused by name and
+has to be trained again.
 
 Core numerical engine modules (basis construction, PIRLS/REML, the
 marginal-slope kernels, persistence, prediction, and shared math types) live in
@@ -48,8 +48,7 @@ than the null space has columns. The smooth works for any `k`; the examples use
 power at which the kernel does not exist, is refused before any fit.
 `--pgs-centers` (at least four) sizes the score smooth of the Gaussian model;
 the marginal-slope models do not smooth the score as a covariate, because the
-score is their latent coordinate. A saved bundle from before the joint smooth
-(format version 2, one smooth per PC) is refused by name at load; retrain it.
+score is their latent coordinate.
 
 ### Binary path — Bernoulli marginal-slope
 
@@ -150,12 +149,11 @@ window until its risk settles to 1e-6, so a person's risk does not depend on who
 predicted beside them.
 
 `absolute_risk` is `NA`, never the net risk, when the model has no fit of the
-competing event: no training row had one, gam refused that fit (training warns and
-keeps the target event's model), or the bundle is version 3. The competing fit costs
-about as much as the target one; code `event_competing` as 0 to train for net risk
-only. It is also `NA` in a single row where a cumulative hazard falls over the age
-window or the integral does not settle; prediction warns with the count and the first
-such row.
+competing event: no training row had one, or gam refused that fit (training warns
+and keeps the target event's model). The competing fit costs about as much as the
+target one; code `event_competing` as 0 to train for net risk only. It is also `NA` in
+a single row where a cumulative hazard falls over the age window or the integral does
+not settle; prediction warns with the count and the first such row.
 
 ## Penalties and smoothing selection
 
