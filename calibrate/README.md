@@ -160,6 +160,11 @@ to train for net risk only. It is also `NA` in a single row where a cumulative h
 falls over the age window or the integral does not settle; prediction warns with the
 count and the first such row.
 
+Every risk of a row is `NA` when its age window leaves the ages of training, from the
+lowest `age_entry` to the highest `age_exit` of the rows with positive weight. gam's
+hazard is flat past them, so the risk would come out low where it should be highest.
+Prediction warns with the count and the ages.
+
 ## Penalties and smoothing selection
 
 Each Duchon smooth carries gam's default operator penalty, respecting its
@@ -260,4 +265,5 @@ non-finite or non-numeric cell in a column that is read is refused by name.
 | `weights` | optional, not negative | not read |
 | `sample_id` | not read | required, copied as written |
 
-Training needs at least 20 rows. It names the columns it did not use.
+Training needs at least 20 rows. It names the columns it did not use. Prediction warns of
+numbers outside their column's training range, where the model only continues its trend.

@@ -187,6 +187,8 @@ pub fn train_model(
             config: config.clone(),
             saved,
             competing,
+            followed_ages: matches!(table.family, ModelFamily::Survival)
+                .then(|| followed_ages(&table.data)),
         })
     })
     .map_err(EstimationError::Gam)?
@@ -319,6 +321,17 @@ fn cubic_link_wiggle() -> LinkWiggleConfig {
         penalty_orders: penalty.penalty_orders,
         double_penalty: penalty.double_penalty,
     }
+}
+
+/// The lowest entry and the highest exit age of the rows with positive weight.
+fn followed_ages(data: &EncodedDataset) -> [f64; 2] {
+    let [entry, exit, weights] =
+        [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, WEIGHT_COLUMN].map(|name| column(data, name));
+    (0..weights.len())
+        .filter(|&row| weights[row] > 0.0)
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[first, last], row| {
+            [first.min(entry[row]), last.max(exit[row])]
+        })
 }
 
 /// The survival marginal-slope fits of the target event and, where a weighted row has one, of the
@@ -644,6 +657,16 @@ mod tests {
     }
 
     #[test]
+    fn the_training_ages_are_those_of_weighted_rows() {
+        let mut columns = survival_columns(32);
+        let table = train_on(&columns, true, 0, &[]).expect("a training table");
+        assert_eq!(followed_ages(&table.data), [20.0, 52.0]);
+        columns.push(("weights", cells(32, |row| u8::from(row % 5 != 0 && row % 13 != 12))));
+        let table = train_on(&columns, true, 0, &[]).expect("a weighted training table");
+        assert_eq!(followed_ages(&table.data), [21.0, 51.0]);
+    }
+
+    #[test]
     fn a_configuration_the_table_or_gam_cannot_serve_is_refused_before_fitting() {
         use crate::calibrate::model::SurvivalTimeWiggleConfig;
         let table = train_on(&survival_columns(32), true, 0, &[]).expect("a training table");
@@ -733,6 +756,27 @@ mod tests {
             assert!((expected - actual).abs() < 1e-10);
         }
         assert!((one.absolute_risk.expect("absolute risk")[0] - restored[17]).abs() < 1e-10);
+
+        // A window that leaves the training ages, 20 to 52, has no risk and changes no other row's.
+        let mut leaving = columns.clone();
+        leaving[0].1[5] = "19".to_string();
+        leaving[1].1[3] = "53".to_string();
+        leaving[0].1[9] = "60".to_string();
+        leaving[1].1[9] = "70".to_string();
+        let leaving = to_predict(&loaded, &leaving).expect("ages outside training");
+        let leaving = loaded.predict_survival(&leaving).expect("predict outside the training ages");
+        let absolute = leaving.absolute_risk.expect("the competing event's fit");
+        for row in 0..n {
+            let risks = [leaving.conditional_risk[row], leaving.net_risk_exit[row], absolute[row]];
+            if [3, 5, 9].contains(&row) {
+                assert!(risks.iter().all(|risk| risk.is_nan()), "row {row}: {risks:?}");
+            } else {
+                let expected = [after.conditional_risk[row], after.net_risk_exit[row], restored[row]];
+                for (risk, expected) in risks.iter().zip(expected) {
+                    assert!((risk - expected).abs() < 1e-10, "row {row}: {risk} vs {expected}");
+                }
+            }
+        }
 
         // A bundle of another version, or holding gam models of another version, is refused by name.
         let json: serde_json::Value =

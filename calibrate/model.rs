@@ -172,6 +172,8 @@ pub struct TrainedModel {
     pub saved: FittedModelPayload,
     /// The competing event's fit, which absolute risk needs beside `saved`, the target event's.
     pub competing: CompetingFit,
+    /// A survival model's training ages: the lowest entry and the highest exit of its weighted rows.
+    pub(super) followed_ages: Option<[f64; 2]>,
 }
 
 /// What a survival model knows of the competing event.
@@ -191,10 +193,11 @@ pub(super) fn check_fit(payload: &FittedModelPayload) -> Result<(), String> {
     model.validate_numeric_finiteness().map_err(|error| error.to_string())
 }
 
-/// Version 6 names the user's covariates and records the schema version of the gam models it holds.
+/// Version 7 holds a survival model's training ages, the names of the user's covariates and the
+/// schema version of its gam models.
 /// A bundle of another version, or holding gam models of another schema version, is refused at load:
 /// gam's fields have defaults, so it could otherwise be read with some of them silently absent.
-pub(super) const MODEL_BUNDLE_VERSION: u32 = 6;
+pub(super) const MODEL_BUNDLE_VERSION: u32 = 7;
 
 /// gam's prediction: the linear predictor at the fitted coefficients with its posterior SD, and the
 /// posterior mean on the response's scale.
@@ -207,6 +210,7 @@ pub struct Prediction {
     pub standard_deviation: Option<Array1<f64>>,
 }
 
+/// Every value is NaN in a row whose age window leaves the training ages.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SurvivalPrediction {
     pub cumulative_hazard_entry: Array1<f64>,
@@ -391,25 +395,55 @@ impl TrainedModel {
         .map_err(ModelError::Predict)?
     }
 
-    /// Each row's risk of the target event over its own `(age_entry, age_exit]`.
+    /// Each row's risk of the target event over its own `(age_entry, age_exit]`. A window that leaves
+    /// the training ages gets none: gam's hazard is flat past them, so the risk would come out low
+    /// where it should be highest.
     pub fn predict_survival(&self, table: &PredictionTable) -> Result<SurvivalPrediction, ModelError> {
         self.check(table, true)?;
-        let [age_entry, age_exit] =
-            [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN].map(|name| column(&table.data, name));
+        let Some([first, last]) = self.followed_ages else {
+            return Err(ModelError::Predict("the model does not hold its training ages".into()));
+        };
+        let ages = [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN].map(|name| column(&table.data, name));
+        let rows: Vec<usize> = (0..ages[0].len()).collect();
+        let outside: Vec<usize> =
+            rows.iter().copied().filter(|&row| ages[0][row] < first || ages[1][row] > last).collect();
+        // Those rows are computed at the nearest training ages, so that they stop no other row.
+        let [age_entry, age_exit] = ages.map(|ages| ages.mapv(|age| age.clamp(first, last)));
         let target = CauseHazard::new(&self.saved, &table.data);
-        let rows: Vec<usize> = (0..age_entry.len()).collect();
         let mut prediction = survival_risks_from_hazards(
-            target.cumulative(&rows, age_entry)?,
-            target.cumulative(&rows, age_exit)?,
+            target.cumulative(&rows, age_entry.view())?,
+            target.cumulative(&rows, age_exit.view())?,
         )?;
         if let CompetingFit::Fitted(saved) = &self.competing {
             let competing = CauseHazard::new(saved, &table.data);
-            let mut absolute = absolute_risks(age_entry, age_exit, |rows, ages| {
+            let mut absolute = absolute_risks(age_entry.view(), age_exit.view(), |rows, ages| {
                 Ok([target.cumulative(rows, ages)?, competing.cumulative(rows, ages)?])
             })?;
             // Extrapolation can leave [0, net risk] by as much as its tolerance.
             absolute.zip_mut_with(&prediction.conditional_risk, |risk, &net| *risk = risk.clamp(0.0, net));
             prediction.absolute_risk = Some(absolute);
+        }
+        if let Some(row) = outside.first() {
+            log::warn!(
+                "every risk is NA for {} of {} rows, first for row {}: the age window leaves the ages \
+                 of training, {first} to {last}",
+                outside.len(),
+                rows.len(),
+                row + 1
+            );
+        }
+        let columns = [
+            &mut prediction.cumulative_hazard_entry,
+            &mut prediction.cumulative_hazard_exit,
+            &mut prediction.net_risk_entry,
+            &mut prediction.net_risk_exit,
+            &mut prediction.conditional_risk,
+            &mut prediction.logit_risk,
+        ];
+        for values in columns.into_iter().chain(&mut prediction.absolute_risk) {
+            for &row in &outside {
+                values[row] = f64::NAN;
+            }
         }
         Ok(prediction)
     }
@@ -432,6 +466,10 @@ impl<'a> CauseHazard<'a> {
     fn cumulative(&self, rows: &[usize], ages: ArrayView1<f64>) -> Result<Array1<f64>, ModelError> {
         let mut table = self.table.values.select(Axis(0), rows);
         table.column_mut(self.columns[AGE_EXIT_COLUMN]).assign(&ages);
+        // gam refuses an entry above the exit.
+        table
+            .column_mut(self.columns[AGE_ENTRY_COLUMN])
+            .zip_mut_with(&ages, |entry, &age| *entry = entry.min(age));
         let offset = Array1::<f64>::zeros(rows.len());
         let request = SurvivalPredictRequest {
             model: &self.model,

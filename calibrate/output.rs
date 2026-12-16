@@ -21,7 +21,8 @@ pub const CONTINUOUS_PREDICTION_HEADER: &str = "sample_id\tprediction\tstandard_
 /// event's cause-specific hazard and `conditional_risk` the same over the window:
 /// the risk were the competing event unable to occur. `absolute_risk` is the
 /// window's risk with the competing event in play, `NA` from a model without a
-/// competing-event fit and in a row whose integral did not settle.
+/// competing-event fit and in a row whose integral did not settle. All are `NA`
+/// in a row whose window leaves the training ages.
 pub const SURVIVAL_PREDICTION_HEADER: &str = "sample_id\tage_entry\tage_exit\tcumulative_hazard_entry\tcumulative_hazard_exit\tnet_risk_entry\tnet_risk_exit\tconditional_risk\tlogit_risk\tabsolute_risk";
 
 const Z_975: f64 = 1.959964;
@@ -73,26 +74,24 @@ pub fn write_survival_predictions(
     writeln!(out, "{SURVIVAL_PREDICTION_HEADER}")?;
     let [age_entry, age_exit] =
         [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN].map(|name| column(&table.data, name));
-    for index in 0..prediction.conditional_risk.len() {
-        let absolute_risk = match &prediction.absolute_risk {
-            Some(risks) if !risks[index].is_nan() => risks[index].to_string(),
-            _ => "NA".to_string(),
-        };
-        write_row(
-            out,
-            &[
-                &table.sample_ids[index] as &dyn Display,
-                &age_entry[index],
-                &age_exit[index],
-                &prediction.cumulative_hazard_entry[index],
-                &prediction.cumulative_hazard_exit[index],
-                &prediction.net_risk_entry[index],
-                &prediction.net_risk_exit[index],
-                &prediction.conditional_risk[index],
-                &prediction.logit_risk[index],
-                &absolute_risk,
-            ],
-        )?;
+    let columns = [
+        Some(&prediction.cumulative_hazard_entry),
+        Some(&prediction.cumulative_hazard_exit),
+        Some(&prediction.net_risk_entry),
+        Some(&prediction.net_risk_exit),
+        Some(&prediction.conditional_risk),
+        Some(&prediction.logit_risk),
+        prediction.absolute_risk.as_ref(),
+    ];
+    for (index, sample_id) in table.sample_ids.iter().enumerate() {
+        write!(out, "{sample_id}\t{}\t{}", age_entry[index], age_exit[index])?;
+        for values in columns {
+            match values.map(|values| values[index]) {
+                Some(value) if !value.is_nan() => write!(out, "\t{value}")?,
+                _ => write!(out, "\tNA")?,
+            }
+        }
+        writeln!(out)?;
     }
     Ok(())
 }
@@ -153,8 +152,8 @@ mod tests {
             cumulative_hazard_exit: risks.clone(),
             net_risk_entry: risks.clone(),
             net_risk_exit: risks.clone(),
-            conditional_risk: risks.clone(),
-            logit_risk: risks,
+            conditional_risk: risks,
+            logit_risk: array![f64::NAN, 0.2],
             absolute_risk: Some(array![f64::NAN, 0.2]),
         };
         let rows = |prediction: &SurvivalPrediction| -> Vec<Vec<String>> {
@@ -167,7 +166,8 @@ mod tests {
         assert_eq!(written[0].last().expect("a header"), "absolute_risk");
         assert_eq!(written[1][..3], ["000123", "50", "60"]);
         assert_eq!(written[2][0], "sample-A");
-        assert_eq!([1, 2].map(|row| written[row][9].as_str()), ["NA", "0.2"]);
+        assert_eq!(written[1][3..], ["0.1", "0.1", "0.1", "0.1", "0.1", "NA", "NA"]);
+        assert_eq!(written[2][3..], ["0.2"; 7]);
         prediction.absolute_risk = None;
         assert!(rows(&prediction)[1..].iter().all(|row| row[9] == "NA"));
     }
