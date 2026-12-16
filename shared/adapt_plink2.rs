@@ -2950,8 +2950,10 @@ impl PgenDecoder {
 
         let has_multiallelic = (rec_ty & 0b0000_1000) != 0;
         let mut a1dosage = vec![255u8; n];
+        // The phase track covers every heterozygous call, those of two ALTs among them.
+        let mut hets_of_alts = 0usize;
         if has_multiallelic {
-            apply_multiallelic_and_project(
+            hets_of_alts = apply_multiallelic_and_project(
                 buf,
                 &mut cursor,
                 n,
@@ -2981,7 +2983,7 @@ impl PgenDecoder {
             let mut bit_cursor = 0usize;
             let phasepresent = (buf[start] & 1) == 1;
             bit_cursor += 1;
-            let h = cats.iter().filter(|&&c| c == 1).count();
+            let h = cats.iter().filter(|&&c| c == 1).count() + hets_of_alts;
             let mut phased_count = h;
             if phasepresent {
                 let mut present_count = 0usize;
@@ -3658,6 +3660,8 @@ fn collect_cat_ids(cats: &[u8], cat: u8) -> Vec<u32> {
     out
 }
 
+/// Counts each person's copies of ALT `alt_ord_1b` into `out`, and returns how many people
+/// carry two ALTs that differ.
 fn apply_multiallelic_and_project(
     record: &[u8],
     cursor: &mut usize,
@@ -3666,10 +3670,10 @@ fn apply_multiallelic_and_project(
     alt_count: u16,
     alt_ord_1b: u16,
     out: &mut [u8],
-) -> Result<(), PipelineError> {
+) -> Result<usize, PipelineError> {
     if alt_count <= 1 {
         cats_to_a1dosage(out, cats);
-        return Ok(());
+        return Ok(0);
     }
 
     if *cursor >= record.len() {
@@ -3834,7 +3838,7 @@ fn apply_multiallelic_and_project(
         };
     }
 
-    Ok(())
+    Ok(cat2_override.iter().filter(|(_, (a, b))| a != b).count())
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -5072,6 +5076,35 @@ mod tests {
             ..DosageCoercionReport::default()
         };
         assert_eq!(meter.report(), expected);
+    }
+
+    /// Seven people carry REF and ALT1, the eighth ALT1 and ALT2: eight phase bits and the flag
+    /// before them take two bytes, not the one that seven would.
+    #[test]
+    fn a_phase_track_covers_calls_of_two_alts() {
+        let n = 9usize;
+        let mut record = pack_twobit_values(&[1, 1, 1, 1, 1, 1, 1, 2, 0]);
+        // No REF/ALT2 calls, and the one call of two ALTs is not ALT2 twice.
+        record.extend([0x0f, 0b1, 0b0]);
+        record.extend([0b1010_1010, 0b1]);
+        let hdr = PgenHeader {
+            mode: PgenMode::Var,
+            m_variants: 1,
+            n_samples: n as u32,
+            fmt_byte: 0,
+            block_offsets: vec![0],
+            rec_types: vec![0x18],
+            rec_lens: vec![record.len() as u32],
+        };
+        let src: Arc<dyn ByteRangeSource> = Arc::new(VecSource::new(record));
+        let mut decoder = PgenDecoder::new(src, hdr, n, 1, vec![2]).unwrap();
+        for (alt, expected) in [(1, [1, 1, 1, 1, 1, 1, 1, 1, 0]), (2, [0, 0, 0, 0, 0, 0, 0, 1, 0])] {
+            let mut calls = vec![0u8; n];
+            decoder
+                .decode_variant_hardcalls(0, alt, &mut calls, None)
+                .unwrap();
+            assert_eq!(calls, expected, "ALT{alt}");
+        }
     }
 
     #[test]
