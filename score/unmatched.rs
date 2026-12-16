@@ -2,8 +2,8 @@
 //!
 //! `--unmatched-report PATH` writes a line for each weight of a score row that adds no variant to
 //! its score: the score, the row's variant and alleles as its normalized score file writes them,
-//! why, and the alleles the genotypes hold at its position. So for every score, the weights its
-//! rows hold are its #SCORE_VARIANT_COUNT and its lines in the report, exactly. Both scoring
+//! why, and the alleles the genotypes hold at its position. A variant named by weights with one of
+//! the first three reasons below is one everyone is missing ([`count_absent`]). Both scoring
 //! paths decide a row by the one site rule of [`crate::score::site`], so the report is the same
 //! file for a joined or split VCF, a BCF or a PGEN of the same genotypes, and for a `.bed`
 //! wherever its alleles read as the REF the others declare (a `.bim` declares none).
@@ -13,6 +13,8 @@
 //! - `no_allele_pair`: they hold variants there, but none carries the row's alleles.
 //! - `several_alleles`: the row names no single other allele, and its effect allele is more than
 //!   one allele of the site.
+//!
+//! Or why its variant is not one the score needs of these genotypes, or is counted already:
 //! - `outside_region`: its score is restricted to a region the row lies outside.
 //! - `no_other_allele`: its other allele is N, which pairs with no variant.
 //! - `same_variant`: another row of the score names the variant this row names. A variant counts
@@ -76,6 +78,34 @@ pub(crate) fn same_variant<'n, T: Copy>(
     named
         .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
         .flat_map(|rows| rows[1..].iter().map(|row| row.4))
+}
+
+/// Counts the variants that `weights` name for each score, weights of one position that no variant
+/// of the genotypes there takes: `count` is given a score once for each. A weight is its score and
+/// its row's effect and other alleles. Rows naming one allele pair, in either order and whatever
+/// bases both end in, name one variant, and a row naming no single other allele names one of a pair
+/// its effect allele is in, when the score has such a pair here. Reorders `weights`.
+pub(crate) fn count_absent<'r>(weights: &mut [(usize, &'r str, &'r str)], mut count: impl FnMut(usize)) {
+    for (_, first, second) in weights.iter_mut() {
+        if names_no_single_other_allele(second) {
+            *second = "";
+        } else {
+            let (effect, other) = trimmed(*first, *second);
+            (*first, *second) = if effect <= other { (effect, other) } else { (other, effect) };
+        }
+    }
+    weights.sort_unstable();
+    for named in weights.chunk_by(|a, b| a.0 == b.0) {
+        let in_a_pair = |allele: &str| {
+            named.iter().any(|&(_, first, second)| !second.is_empty() && (first == allele || second == allele))
+        };
+        for variant in named.chunk_by(|a, b| a == b) {
+            let (score, first, second) = variant[0];
+            if !second.is_empty() || !in_a_pair(first) {
+                count(score);
+            }
+        }
+    }
 }
 
 /// The alleles a site's rows hold, as the report writes them: each row's two alleles without the
@@ -228,6 +258,25 @@ pub(crate) fn write_report<'a>(path: &Path, lines: impl Iterator<Item = Line<'a>
 mod tests {
     use super::*;
     use crate::score::site::Site;
+
+    #[test]
+    fn absent_weights_count_each_variant_of_each_score_once() {
+        let mut weights = [
+            (0, "A", "G"),
+            (0, "G", "A"),
+            (0, "GT", "AT"),
+            (0, "A", "C"),
+            (0, "G", "."),
+            (0, "T", "."),
+            (0, "T", "."),
+            (1, "T", "A/C"),
+            (2, "C", "CA"),
+        ];
+        let mut counts = [0; 3];
+        count_absent(&mut weights, |score| counts[score] += 1);
+        // A/G three ways, A/C and the T that no pair holds; G is A/G's.
+        assert_eq!(counts, [3, 1, 1]);
+    }
 
     #[test]
     fn a_joined_record_its_split_records_and_a_bim_row_see_the_same_alleles() {

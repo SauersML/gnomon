@@ -214,6 +214,8 @@ pub struct PreparationResult {
     /// This is used as the denominator for per-variant-average and missing % calculations.
     /// The order matches `score_names`.
     pub score_variant_counts: Vec<u32>,
+    /// For each score, the variants its rows name that the genotypes lack, which everyone is missing.
+    pub absent_variants: Vec<u32>,
     /// The exact subset of individuals to be processed.
     pub person_subset: PersonSubset,
     /// The list of Individual IDs (IIDs) for the individuals being scored, in the
@@ -275,6 +277,7 @@ impl PreparationResult {
             sparse_row_offsets,
             required_bim_indices,
             complex_rules,
+            absent_variants: vec![0; score_names.len()],
             score_names,
             score_variant_counts,
             person_subset,

@@ -8,7 +8,7 @@ use crate::score::site::{
     RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
 use crate::score::types::{GenomicRegion, parse_chromosome_label};
-use crate::score::unmatched::{Line, Unmatched, alleles_seen, same_variant, write_report};
+use crate::score::unmatched::{Line, Unmatched, alleles_seen, count_absent, same_variant, write_report};
 use crate::shared::files::open_variant_source;
 use ahash::{AHashMap, AHashSet};
 use flate2::read::MultiGzDecoder;
@@ -44,6 +44,8 @@ pub struct NativeVcfScoreResult {
     pub person_iids: Vec<String>,
     pub score_names: Vec<String>,
     pub score_variant_counts: Vec<u32>,
+    /// For each score, the variants its rows name that the records lack, which everyone is missing.
+    pub absent_variants: Vec<u32>,
     pub missing_counts: Vec<u32>,
     pub matched_variants: usize,
     /// Each person's exact sum of each score, at `10^places` of that score.
@@ -179,6 +181,13 @@ impl ScoreRules {
     fn merged(&self, rule: usize) -> &[MergedApplication] {
         let (start, end) = self.rules[rule].merged;
         &self.merged[start..end]
+    }
+
+    /// The score, effect allele and other allele of each weight of the run starting at `run`.
+    fn weights(&self, run: usize) -> impl Iterator<Item = (usize, &str, &str)> + '_ {
+        let rule = &self.rules[run];
+        let (effect, other) = (self.allele(rule.effect_allele), self.allele(rule.other_allele));
+        self.merged(run).iter().map(move |weight| (weight.score_index, effect, other))
     }
 
     /// The first rule of each run among `start..end`, a position's rules.
@@ -473,11 +482,11 @@ impl<'a> RecordAccumulator<'a> {
     /// What an accumulator for `people` and `scores` over `rules_by_key` allocates besides the
     /// records it takes: each person-score's i128 cell, i64 lane and u32 missing count (the lanes
     /// are freed before [`ScoreTotals::finish`] puts the missing counts in person order); each
-    /// score's headroom, matched count, weight and dosage places and output places, and the scores
-    /// an allele grows or flushes; each rule's decision; each range of people's wide cell parts
-    /// and, as it adds, a cursor a run and one score's weights of an allele; the same once more to
-    /// take alleles; the smallest buffers of its queues; and the one column a position builds at a
-    /// time, with its queue slots at the position with the most runs and weights; and with
+    /// score's headroom, matched and absent counts, weight and dosage places and output places, and
+    /// the scores an allele grows or flushes; each rule's decision; each range of people's wide cell
+    /// parts and, as it adds, a cursor a run and one score's weights of an allele; the same once more
+    /// to take alleles; a position's weights that no variant takes; the smallest buffers of its
+    /// queues; and the one column a position builds at a time, with its queue slots at the position with the most runs and weights; and with
     /// `--unmatched-report`, a line for every weight, the first buffer of the alleles seen and a
     /// position's weights as their rows are compared. Its rules and weights are the plan's, held
     /// before the budget was read.
@@ -495,6 +504,7 @@ impl<'a> RecordAccumulator<'a> {
             cells.saturating_mul(std::mem::size_of::<u32>()),
             scores * std::mem::size_of::<u128>(),
             scores * std::mem::size_of::<u32>(),
+            scores * std::mem::size_of::<u32>(),
             scores * std::mem::size_of::<i32>(),
             scores * std::mem::size_of::<u8>(),
             scores * std::mem::size_of::<u32>(),
@@ -507,6 +517,7 @@ impl<'a> RecordAccumulator<'a> {
         .saturating_add(grown_bytes(scores, std::mem::size_of::<usize>()))
         .saturating_add(grown_bytes(scores, std::mem::size_of::<(usize, u128)>()))
         .saturating_add(grown_bytes(rules_by_key.most_weights, std::mem::size_of::<i64>()))
+        .saturating_add(grown_bytes(rules_by_key.most_weights, std::mem::size_of::<(usize, &str, &str)>()))
         .saturating_add(vec_base(std::mem::size_of::<i64>()))
         .saturating_add(ranges.saturating_add(1).saturating_mul(walk))
         .saturating_add(vec_base(std::mem::size_of::<ScoredAllele>()))
@@ -533,8 +544,20 @@ impl<'a> RecordAccumulator<'a> {
         self.totals.finish(self.rules_by_key);
         self.effect_only_matches.report();
         self.conflicts.report();
-        if let Some(report) = self.report.as_mut() {
-            report.add_unreached(self.rules_by_key, &self.pending.resolved);
+        // No record reached the other positions.
+        let mut weights = Vec::new();
+        for (&key, &(start, end)) in &self.rules_by_key.ranges {
+            if self.pending.resolved.get(start).copied().unwrap_or(false) {
+                continue;
+            }
+            weights.clear();
+            for run in self.rules_by_key.runs(start, end) {
+                weights.extend(self.rules_by_key.weights(run));
+                if let Some(report) = self.report.as_mut() {
+                    report.add_run(self.rules_by_key, run, key, Unmatched::NoVariant, 0);
+                }
+            }
+            count_absent(&mut weights, |score| self.totals.absent_variants[score] += 1);
         }
         Ok((self.totals, self.report))
     }
@@ -551,6 +574,7 @@ fn native_result(
         cells,
         missing_counts,
         score_variant_counts,
+        absent_variants,
         weight_places,
         dosage_places,
         spills,
@@ -569,6 +593,7 @@ fn native_result(
         person_iids,
         score_names,
         score_variant_counts,
+        absent_variants,
         missing_counts,
         matched_variants,
         cells,
@@ -1185,6 +1210,7 @@ struct ScoreTotals {
     headroom: Vec<u128>,
     missing_counts: Vec<u32>,
     score_variant_counts: Vec<u32>,
+    absent_variants: Vec<u32>,
     weight_places: Vec<i32>,
     dosage_places: Vec<u8>,
     /// People per range when the cells are split across the rayon pool.
@@ -1529,6 +1555,7 @@ impl ScoreTotals {
             headroom: vec![0u128; num_scores],
             missing_counts: vec![0u32; num_people * num_scores],
             score_variant_counts: vec![0u32; num_scores],
+            absent_variants: vec![0u32; num_scores],
             weight_places,
             dosage_places: vec![0u8; num_scores],
             range_people,
@@ -2119,19 +2146,21 @@ impl PendingPosition {
         // rule does.
         let (start, end) = rules_by_key.ranges.get(&key).copied().unwrap_or_default();
         let mut named: Vec<(usize, (usize, bool))> = Vec::new();
+        let mut unplaced = Vec::new();
         let mut seen = None;
         for run in rules_by_key.runs(start, end) {
             let rule = &rules_by_key.rules[run];
             let effect_allele = rules_by_key.allele(rule.effect_allele);
             let other_allele = rules_by_key.allele(rule.other_allele);
             let decision = site.match_row(effect_allele, other_allele);
-            if let Some(report) = report.as_deref_mut()
-                && let Some(reason) = Unmatched::of(decision, other_allele)
-            {
-                let seen = *seen.get_or_insert_with(|| {
-                    report.add_seen(alleles_seen(site_rows.iter().map(|&(_, reference, alternate)| (reference, alternate))))
-                });
-                report.add_run(rules_by_key, run, key, reason, seen);
+            if let Some(reason) = Unmatched::of(decision, other_allele) {
+                unplaced.extend(rules_by_key.weights(run));
+                if let Some(report) = report.as_deref_mut() {
+                    let seen = *seen.get_or_insert_with(|| {
+                        report.add_seen(alleles_seen(site_rows.iter().map(|&(_, reference, alternate)| (reference, alternate))))
+                    });
+                    report.add_run(rules_by_key, run, key, reason, seen);
+                }
             }
             let effect_only = names_no_single_other_allele(other_allele);
             if effect_only {
@@ -2168,6 +2197,7 @@ impl PendingPosition {
             }
             named.push((allele.variant(), run));
         }
+        count_absent(&mut unplaced, |score| totals.absent_variants[score] += 1);
         if let Some(report) = report.as_deref_mut() {
             // Of the weights naming one variant for one score, every one after the first by allele text
             // adds no variant to the score.
@@ -2631,18 +2661,6 @@ impl NativeReport {
         self.seen_bytes = self.seen_bytes.saturating_add(allocation_bytes(seen.len().saturating_add(16)));
         self.seen.push(seen);
         (self.seen.len() - 1) as u32
-    }
-
-    /// Records every weight at each position no record reached.
-    fn add_unreached(&mut self, rules_by_key: &ScoreRules, resolved: &[bool]) {
-        for (&key, &(start, end)) in &rules_by_key.ranges {
-            if resolved.get(start).copied().unwrap_or(false) {
-                continue;
-            }
-            for run in rules_by_key.runs(start, end) {
-                self.add_run(rules_by_key, run, key, Unmatched::NoVariant, 0);
-            }
-        }
     }
 
     /// Writes the report of these weights and of the weights the regions of `rules_by_key` leave

@@ -214,6 +214,34 @@ fn people_score_alike_where_some_sites_hold_one_allele() {
     assert_every_format_scores(&rows, 0, weights, &want);
 }
 
+/// A variant of the score that the file does not hold is missing for everyone: at a position before,
+/// between or after the file's, at one whose alleles are others, and beside one allele that does not
+/// tell. Rows naming one variant twice count it once.
+#[test]
+fn variants_the_file_lacks_count_as_missing() {
+    let rows = [
+        row(1010, "A", &["G"], &[Some(0), Some(1), None]),
+        row(1040, "C", &["T"], &[Some(0), Some(0), Some(0)]),
+        row(1070, "G", &["A"], &[Some(0), Some(0), None]),
+    ];
+    let weights = "1:900\tA\tG\t7\n1:1010\tA\tG\t1\n1:1010\tC\tT\t7\n1:1020\tA\t.\t7\n\
+                   1:1040\tC\tT\t10\n1:1040\tC\tCA\t7\n1:1070\tA\tG\t100\n1:1070\tT\t.\t7\n\
+                   1:2000\tA\tG\t7\n1:2000\tG\tA\t7\n2:900\tT\tC\t7\n";
+    let want = expected(10, &[("22.0", 7), ("21.0", 7), ("20.0", 9)]);
+    assert_every_format_scores(&rows, 0, weights, &want);
+
+    // Each is missing from its own block too.
+    let dir = tempdir().unwrap();
+    write_plink(dir.path(), &rows, 0, Unseen::Unnamed);
+    fs::write(dir.path().join("w.tsv"), format!("{HEADER}{weights}")).unwrap();
+    let args = ["w.tsv", "P.bed", "--emit-components", "--blocks", "chrom", "--out", "blocks"].map(OsStr::new);
+    assert_success(&run(SCORE_BIN, dir.path(), &args));
+    let text = fs::read_to_string(dir.path().join("blocks.sscore")).unwrap();
+    for (column, count) in [("S", 10), ("S_b0001", 9), ("S_b0002", 1), ("S_b0003", 0)] {
+        assert!(text.contains(&format!("#SCORE_VARIANT_COUNT\t{column}\t{count}\n")), "{column}: {text}");
+    }
+}
+
 /// A man's X, called as one allele or as two copies of it.
 #[test]
 fn a_mans_x_scores_alike_whether_or_not_the_allele_he_lacks_is_named() {

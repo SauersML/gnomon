@@ -19,7 +19,7 @@ use crate::score::types::{
     PreparationResult, ScoreColumnIndex, ScoreInfo, parse_chromosome_label,
 };
 use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
-use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
+use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, count_absent, same_variant};
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -435,24 +435,34 @@ impl CsrBuilder {
 }
 
 /// Everything the merge-join builds, locus by locus in key order.
-struct JoinOutputs {
+struct JoinOutputs<'b> {
     required_bim_indices: Vec<BimRowIndex>,
     required_is_complex: Vec<u8>,
     csr_builder: CsrBuilder,
     baseline_missing_sum_by_score: Vec<f64>,
     baseline_errors: Vec<f64>,
     score_variant_counts: Vec<u32>,
+    /// For each output column, the variants its score's rows name and the genotypes lack.
+    absent_variants: Vec<u32>,
+    /// The records of the locus being joined that no variant there takes, reused across loci.
+    unplaced: Vec<KeyedScoreRecord>,
     final_complex_rules: Vec<GroupedComplexRule>,
     /// The entries of the row being reconciled, reused across loci.
     row_entries: Vec<(ScoreColumnIndex, SimpleScoreAssignment)>,
     /// The locus of every row, kept only for a block expansion after the join.
     row_keys: Option<Vec<VariantKey>>,
+    /// The blocks the scores are split into after the join.
+    partition: Option<&'b blocks::BlockPartition>,
     /// With `--unmatched-report`, the score weights the join does not score.
     report: Option<UnmatchedRows>,
 }
 
-impl JoinOutputs {
-    fn new(num_scores: usize) -> Result<Self, PrepError> {
+impl<'b> JoinOutputs<'b> {
+    fn new(
+        num_scores: usize,
+        partition: Option<&'b blocks::BlockPartition>,
+        unmatched_report: bool,
+    ) -> Result<Self, PrepError> {
         let csr_builder = CsrBuilder::new()?;
         let mut baseline_missing_sum_by_score = Vec::new();
         baseline_missing_sum_by_score
@@ -471,25 +481,49 @@ impl JoinOutputs {
             baseline_missing_sum_by_score,
             baseline_errors,
             score_variant_counts: vec![0u32; num_scores],
+            absent_variants: vec![0u32; num_scores * partition.map_or(1, |blocks| blocks.columns_per_score())],
+            unplaced: Vec::new(),
             final_complex_rules: Vec::new(),
             row_entries: Vec::new(),
-            row_keys: None,
-            report: None,
+            row_keys: partition.map(|_| Vec::new()),
+            partition,
+            report: unmatched_report.then(UnmatchedRows::new),
         })
     }
 
-    /// Keeps each row's locus so [`blocks::expand_plan`] can place it.
-    fn record_row_keys(&mut self) {
-        self.row_keys = Some(Vec::new());
+    /// Counts the variants `records` name, all at one position, as ones the genotypes lack.
+    fn count_absent(&mut self, records: &[KeyedScoreRecord]) {
+        let mut count = |score: usize| match self.partition {
+            None => self.absent_variants[score] += 1,
+            Some(blocks) => {
+                let total = score * blocks.columns_per_score();
+                self.absent_variants[total] += 1;
+                self.absent_variants[total + 1 + blocks.assign(records[0].key) as usize] += 1;
+            }
+        };
+        // One weight a score, as one score row gives them, is one variant a score.
+        if records.windows(2).all(|pair| pair[0].score_column_index < pair[1].score_column_index) {
+            for record in records {
+                count(record.score_column_index.0);
+            }
+            return;
+        }
+        let mut weights: Vec<(usize, &str, &str)> = records
+            .iter()
+            .map(|record| {
+                let (effect, other) = record.alleles();
+                (record.score_column_index.0, effect, other)
+            })
+            .collect();
+        count_absent(&mut weights, count);
     }
 
-    /// Keeps the score weights the join does not score, for `--unmatched-report`.
-    fn record_unmatched(&mut self) {
-        self.report = Some(UnmatchedRows::new());
-    }
-
-    /// Records each weight of `records`, at positions no `.bim` row holds, as unscored.
-    fn report_absent(&mut self, records: &[KeyedScoreRecord]) {
+    /// Counts the variants `records` name, at positions no `.bim` row holds, as absent, and
+    /// reports each of the weights as unscored.
+    fn add_absent(&mut self, records: &[KeyedScoreRecord]) {
+        for position in records.chunk_by(|a, b| a.key == b.key) {
+            self.count_absent(position);
+        }
         let Some(report) = self.report.as_mut() else {
             return;
         };
@@ -554,8 +588,16 @@ impl JoinOutputs {
     ) -> Result<(), PrepError> {
         let bim_group = &name_unseen_alleles(bim_group, score_group);
         self.report_locus(key, bim_group, score_group);
-        let score_group = &resolve_effect_only_records(key, bim_group, score_group, effect_only_matches);
-        self.reconcile_locus(key, bim_group, score_group)
+        let score_group =
+            &resolve_effect_only_records(key, bim_group, score_group, effect_only_matches, &mut self.unplaced);
+        self.reconcile_locus(key, bim_group, score_group)?;
+        if !self.unplaced.is_empty() {
+            let mut unplaced = std::mem::take(&mut self.unplaced);
+            self.count_absent(&unplaced);
+            unplaced.clear();
+            self.unplaced = unplaced;
+        }
+        Ok(())
     }
 
     /// Builds the plan rows of one locus from the `.bim` rows and score records that share `key`,
@@ -594,6 +636,8 @@ impl JoinOutputs {
                     assignment.missing_correction,
                 );
                 self.score_variant_counts[score.score_column_index.0] += 1;
+            } else {
+                self.unplaced.push(score.clone());
             }
             return Ok(());
         }
@@ -607,6 +651,7 @@ impl JoinOutputs {
                     bim.allele2.as_str(),
                     bim.allele1.as_str(),
                 ) else {
+                    self.unplaced.push(score.clone());
                     continue;
                 };
                 let mut assignment = SimpleScoreAssignment {
@@ -648,7 +693,7 @@ impl JoinOutputs {
         for score in score_group {
             let (effect, other) = (score.effect_allele.as_str(), score.other_allele.as_str());
             match site.match_row(effect, other) {
-                RowMatch::NoVariant => {}
+                RowMatch::NoVariant => self.unplaced.push(score.clone()),
                 RowMatch::Several(first, second) => {
                     return Err(PrepError::AmbiguousReconciliation(format!(
                         "{}: remove the other's .bim row from the genotypes, or the row from the score file.",
@@ -764,7 +809,7 @@ impl JoinOutputs {
 fn join_streams<B, S>(
     bim_iter: &mut std::iter::Peekable<B>,
     score_iter: &mut std::iter::Peekable<S>,
-    outputs: &mut JoinOutputs,
+    outputs: &mut JoinOutputs<'_>,
     diagnostics: &mut MergeDiagnosticInfo,
     seen_invalid_bim_chrs: &mut AHashSet<String>,
     seen_invalid_score_chrs: &mut AHashSet<String>,
@@ -821,71 +866,34 @@ where
                 bim_iter.next();
             }
             Ordering::Greater => {
-                diagnostics.add_score_key(score_key);
-                diagnostics.total_score_records_processed += 1;
-                if let Some(Ok(record)) = score_iter.next() {
-                    outputs.report_absent(std::slice::from_ref(&record));
+                next_group(score_iter, |record| record.key, score_key, &mut score_group);
+                for record in &score_group {
+                    diagnostics.add_score_key(record.key);
                 }
+                diagnostics.total_score_records_processed += score_group.len() as u64;
+                outputs.add_absent(&score_group);
             }
             Ordering::Equal => {
                 let key = bim_key;
                 diagnostics.add_bim_key(key);
                 diagnostics.add_score_key(key);
 
-                bim_group.clear();
-                while let Some(Ok(peek_item)) = bim_iter.peek() {
-                    if peek_item.key != key {
-                        break;
-                    }
-                    match bim_iter.next().unwrap() {
-                        Ok(item) => bim_group.push(item),
-                        Err(PrepError::Parse(msg)) => {
-                            if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                                && seen_invalid_bim_chrs.insert(chr_name.to_string())
-                            {
-                                eprintln!(
-                                    "Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'."
-                                );
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
+                next_group(bim_iter, |row| row.key, key, &mut bim_group);
                 diagnostics.total_bim_variants_processed += bim_group.len() as u64;
-
-                score_group.clear();
-                while let Some(Ok(peek_item)) = score_iter.peek() {
-                    if peek_item.key != key {
-                        break;
-                    }
-                    match score_iter.next().unwrap() {
-                        Ok(item) => score_group.push(item),
-                        Err(PrepError::Parse(msg)) => {
-                            if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                                && seen_invalid_score_chrs.insert(chr_name.to_string())
-                            {
-                                eprintln!(
-                                    "Warning: Skipping variant(s) in score file due to unparsable chromosome name: '{chr_name}'."
-                                );
-                            }
-                        }
-                        Err(e) => return Err(e),
-                    }
-                }
+                next_group(score_iter, |record| record.key, key, &mut score_group);
                 diagnostics.total_score_records_processed += score_group.len() as u64;
 
                 outputs.join_locus(key, &bim_group, &score_group, effect_only_matches)?;
             }
         }
     }
-    // Score rows past the last `.bim` row sit where no row does. Without a report, the reader
-    // walks them later only for the errors they raise.
-    while outputs.report.is_some() {
+    // Score rows past the last `.bim` row sit where no row does.
+    loop {
         match score_iter.peek() {
-            Some(Ok(_)) => {
-                if let Some(Ok(record)) = score_iter.next() {
-                    outputs.report_absent(std::slice::from_ref(&record));
-                }
+            Some(Ok(record)) => {
+                let key = record.key;
+                next_group(score_iter, |record| record.key, key, &mut score_group);
+                outputs.add_absent(&score_group);
             }
             Some(Err(PrepError::Parse(msg))) if extract_chr_from_parse_error(msg).is_some() => {
                 if let Some(Err(PrepError::Parse(msg))) = score_iter.next()
@@ -921,6 +929,19 @@ where
     Ok(())
 }
 
+/// Moves the rows at `key` that come next in `rows` to `group`, in place of what it held.
+fn next_group<T>(
+    rows: &mut std::iter::Peekable<impl Iterator<Item = Result<T, PrepError>>>,
+    key_of: impl Fn(&T) -> VariantKey,
+    key: VariantKey,
+    group: &mut Vec<T>,
+) {
+    group.clear();
+    while let Some(Ok(row)) = rows.next_if(|row| row.as_ref().is_ok_and(|row| key_of(row) == key)) {
+        group.push(row);
+    }
+}
+
 /// The merge-join over rows already in memory, each side sorted by key with no row
 /// errors between: the loci `join_streams` reconciles, in the same order, without
 /// stepping through non-matching rows one at a time or recording diagnostics.
@@ -932,7 +953,7 @@ where
 fn join_sorted_slices(
     bim: &[&[KeyedBimRecord]],
     scores: &[KeyedScoreRecord],
-    outputs: &mut JoinOutputs,
+    outputs: &mut JoinOutputs<'_>,
     effect_only_matches: &mut EffectOnlyMatches,
 ) -> Result<(), PrepError> {
     let mut s = 0;
@@ -959,7 +980,7 @@ fn join_sorted_slices(
         group.extend_from_slice(end);
     }
     s = join_sorted_rows(&group, scores, s, outputs, effect_only_matches)?;
-    outputs.report_absent(&scores[s..]);
+    outputs.add_absent(&scores[s..]);
     Ok(())
 }
 
@@ -969,7 +990,7 @@ fn join_sorted_rows(
     bim: &[KeyedBimRecord],
     scores: &[KeyedScoreRecord],
     mut s: usize,
-    outputs: &mut JoinOutputs,
+    outputs: &mut JoinOutputs<'_>,
     effect_only_matches: &mut EffectOnlyMatches,
 ) -> Result<usize, PrepError> {
     let mut b = 0;
@@ -979,7 +1000,7 @@ fn join_sorted_rows(
             Ordering::Less => b += leading_count(&bim[b..], |row| row.key < score_key),
             Ordering::Greater => {
                 let absent = leading_count(&scores[s..], |record| record.key < bim_key);
-                outputs.report_absent(&scores[s..s + absent]);
+                outputs.add_absent(&scores[s..s + absent]);
                 s += absent;
             }
             Ordering::Equal => {
@@ -1027,12 +1048,13 @@ fn name_unseen_alleles<'g>(
 }
 
 /// `score_group` with each record that names no single other allele as the pair of the one allele
-/// of its site that its effect allele names, or counted and dropped.
+/// of its site that its effect allele names, or counted and moved to `unplaced`.
 fn resolve_effect_only_records<'s>(
     key: VariantKey,
     bim_group: &[KeyedBimRecord],
     score_group: &'s [KeyedScoreRecord],
     effect_only_matches: &mut EffectOnlyMatches,
+    unplaced: &mut Vec<KeyedScoreRecord>,
 ) -> Cow<'s, [KeyedScoreRecord]> {
     let effect_only = |record: &KeyedScoreRecord| names_no_single_other_allele(record.other_allele.as_str());
     if !score_group.iter().any(effect_only) {
@@ -1047,6 +1069,7 @@ fn resolve_effect_only_records<'s>(
         let decision = site.match_row(record.effect_allele.as_str(), record.other_allele.as_str());
         effect_only_matches.record(decision, key);
         let RowMatch::Scores(allele) = decision else {
+            unplaced.push(record.clone());
             return false;
         };
         let variant = site.variants()[allele.variant()];
@@ -1538,13 +1561,7 @@ fn prepare_for_computation_with_retry(
 
     // Build final artifacts incrementally during Stage 3 to avoid materializing
     // genome-scale intermediate maps that duplicate the final CSR/rule structures.
-    let mut outputs = JoinOutputs::new(score_names.len())?;
-    if blocks.is_some() {
-        outputs.record_row_keys();
-    }
-    if unmatched_report.is_some() {
-        outputs.record_unmatched();
-    }
+    let mut outputs = JoinOutputs::new(score_names.len(), blocks, unmatched_report.is_some())?;
 
     // Rows already in memory, in key order and with nothing to report between
     // them, are joined as slices. Anything else walks the streams. Nothing checks
@@ -1565,13 +1582,7 @@ fn prepare_for_computation_with_retry(
             // Only a join that matched nothing reports what it walked past, so
             // walk the same rows the streaming way to describe them, counting
             // resolved score rows afresh.
-            outputs = JoinOutputs::new(score_names.len())?;
-            if blocks.is_some() {
-                outputs.record_row_keys();
-            }
-            if unmatched_report.is_some() {
-                outputs.record_unmatched();
-            }
+            outputs = JoinOutputs::new(score_names.len(), blocks, unmatched_report.is_some())?;
             effect_only_matches = EffectOnlyMatches::default();
             join_streams(
                 &mut bim
@@ -1644,6 +1655,7 @@ fn prepare_for_computation_with_retry(
         mut baseline_missing_sum_by_score,
         baseline_errors,
         score_variant_counts,
+        absent_variants,
         final_complex_rules,
         row_keys,
         report,
@@ -1796,6 +1808,7 @@ fn prepare_for_computation_with_retry(
         complex: final_complex_rules,
         names: score_names,
         counts: score_variant_counts,
+        absent: absent_variants,
         flags: required_is_complex,
         total_variants: total_variants_in_bim,
         starts: bim_boundaries
@@ -1921,7 +1934,7 @@ fn assemble_preparation(
         )
     };
 
-    Ok(PreparationResult::new(
+    let mut prep = PreparationResult::new(
         exact,
         plan.columns,
         plan.offsets,
@@ -1943,7 +1956,9 @@ fn assemble_preparation(
         spool_dense_map,
         spool_bytes_per_variant,
         pipeline_kind,
-    ))
+    );
+    prep.absent_variants = plan.absent;
+    Ok(prep)
 }
 
 // ========================================================================================
@@ -4070,16 +4085,10 @@ impl ScoreRows {
     }
 
     /// Reads whatever the merge-join left unread, so a row that fails the run fails
-    /// it wherever it sits, and returns every rejected row for the report. The
-    /// malformed-line count keeps its meaning: lines the join read.
+    /// it wherever it sits, and returns every rejected row for the report.
     fn finish(&mut self) -> Result<RejectedScoreRows, PrepError> {
         match self {
             Self::Streamed(merge) => {
-                let malformed: Vec<usize> = merge
-                    .streams
-                    .iter()
-                    .map(|s| s.malformed_lines_count)
-                    .collect();
                 while let Some(item) = merge.next() {
                     if let Err(error) = item
                         && !is_unkeyable_contig(&error)
@@ -4088,8 +4097,7 @@ impl ScoreRows {
                     }
                 }
                 let mut rejected = RejectedScoreRows::default();
-                for (stream, count) in merge.streams.iter_mut().zip(malformed) {
-                    stream.malformed_lines_count = count;
+                for stream in &mut merge.streams {
                     rejected.absorb(std::mem::take(&mut stream.rejected));
                 }
                 Ok(rejected)

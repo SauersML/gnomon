@@ -28,11 +28,11 @@ use std::{
 /// weight past i64 at its band's scale as its f64, flagged in its slot (format 5 stored its
 /// integer's entry and limbs beside the slot, 24 bytes more): a header holding the key and one
 /// BLAKE3 digest per section, then little-endian arrays padded to multiples of 8 bytes.
-const MAGIC: [u8; 8] = *b"GNPLAN07";
+const MAGIC: [u8; 8] = *b"GNPLAN08";
 /// Inputs are hashed in leaves of this many bytes, so a key depends only on the
 /// bytes, never on thread count, read sizes or available memory.
 const LEAF_BYTES: u64 = 4 << 20;
-const SECTIONS: usize = 21;
+const SECTIONS: usize = 22;
 const HEADER_BYTES: usize = MAGIC.len() + 32 + SECTIONS * (8 + 32) + 32;
 /// A temporary plan file younger than this may belong to a writer still running.
 const STALE_TEMPORARY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -56,6 +56,8 @@ pub(super) struct VariantPlan {
     pub complex: Vec<GroupedComplexRule>,
     pub names: Vec<String>,
     pub counts: Vec<u32>,
+    /// For each score, the variants its rows name that the genotypes lack.
+    pub absent: Vec<u32>,
     pub flags: Vec<u8>,
     pub starts: Vec<u64>,
     pub total_variants: u64,
@@ -591,6 +593,7 @@ struct Sections<'a> {
     required: Cow<'a, [u64]>,
     flags: Cow<'a, [u8]>,
     counts: Cow<'a, [u32]>,
+    absent: Cow<'a, [u32]>,
     string_ends: Cow<'a, [u64]>,
     string_bytes: Cow<'a, [u8]>,
     rule_positions: Cow<'a, [u32]>,
@@ -619,6 +622,7 @@ impl Sections<'_> {
             Column::U64(&self.required),
             Column::U8(&self.flags),
             Column::U32(&self.counts),
+            Column::U32(&self.absent),
             Column::U64(&self.string_ends),
             Column::U8(&self.string_bytes),
             Column::U32(&self.rule_positions),
@@ -659,6 +663,7 @@ impl Sections<'_> {
             required: Cow::Owned(reader.read()?),
             flags: Cow::Owned(reader.read()?),
             counts: Cow::Owned(reader.read()?),
+            absent: Cow::Owned(reader.read()?),
             string_ends: Cow::Owned(reader.read()?),
             string_bytes: Cow::Owned(reader.read()?),
             rule_positions: Cow::Owned(reader.read()?),
@@ -732,6 +737,7 @@ impl<'a> Sections<'a> {
             required: Cow::Owned(prep.required_bim_indices.iter().map(|r| r.0).collect()),
             flags: Cow::Borrowed(prep.required_is_complex()),
             counts: Cow::Borrowed(&prep.score_variant_counts),
+            absent: Cow::Borrowed(&prep.absent_variants),
             string_ends: Cow::Owned(strings.ends),
             string_bytes: Cow::Owned(strings.bytes),
             rule_positions: Cow::Owned(rule_positions),
@@ -851,6 +857,7 @@ impl<'a> Sections<'a> {
             complex,
             names,
             counts: self.counts.into_owned(),
+            absent: self.absent.into_owned(),
             flags: self.flags.into_owned(),
             starts: self.starts.into_owned(),
             total_variants,
@@ -954,6 +961,7 @@ impl VariantPlan {
             || self.offsets.len() != rows + 1
             || self.flags.len() != rows
             || self.counts.len() != scores
+            || self.absent.len() != scores
             || self.offsets.first() != Some(&0)
             || self.offsets.last() != Some(&(self.columns.len() as u64))
             || self.offsets.par_windows(2).any(|w| w[0] > w[1])
@@ -1173,6 +1181,7 @@ mod tests {
         assert_eq!(plan.required, prep.required_bim_indices);
         assert_eq!(plan.flags, prep.required_is_complex());
         assert_eq!(plan.counts, prep.score_variant_counts);
+        assert_eq!(plan.absent, prep.absent_variants);
         assert_eq!(plan.names, prep.score_names);
         assert_eq!(plan.total_variants, prep.total_variants_in_bim);
         assert_eq!(plan.starts, vec![0]);

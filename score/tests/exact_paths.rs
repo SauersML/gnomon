@@ -981,8 +981,8 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
             format!("{header}{unscored}S2\t1:300\tA\tG\tno_variant_at_position\t.\n"),
             "{input}"
         );
-        // Every weight a score's rows hold is one of its variants, which --emit-components counts, or
-        // one line of the report.
+        // Every weight a score's rows hold names a variant of its own, which --emit-components
+        // counts, held by the genotypes or not, or its line says why it adds none.
         let sscore = fs::read_to_string(dir.path().join(format!("{}.sscore", input.replace('.', "_"))))?;
         for (column, name) in [(3, "S1"), (4, "S2")] {
             let rows = fs::read_to_string(&score)?
@@ -995,7 +995,11 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
                 .find_map(|row| row.strip_prefix(&format!("#SCORE_VARIANT_COUNT\t{name}\t")))
                 .ok_or("no variant count")?
                 .parse()?;
-            let reported = lines.lines().filter(|line| line.starts_with(&format!("{name}\t"))).count();
+            let reported = lines
+                .lines()
+                .filter(|line| line.starts_with(&format!("{name}\t")))
+                .filter(|line| line.contains("\tsame_variant\t") || line.contains("\tno_other_allele\t"))
+                .count();
             assert_eq!(rows, counted + reported, "{input} {name}: {rows} rows, {counted} variants, {reported} lines");
         }
     }

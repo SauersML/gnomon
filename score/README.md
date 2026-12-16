@@ -88,6 +88,15 @@ it would with both alleles named. When the score's other allele goes on from the
 file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
 row does not match.
 
+#### Missing variants
+
+Each score's `_AVG` is over the variants a person has a call for, and `_MISSING_PCT` is the
+share of the score's variants they have none for. A variant the genotypes do not hold, because
+no record sits at its position or none there carries the row's alleles, is missing for
+everyone, so a score of 1,000 variants of which a file holds 600 is at least 40% missing. With
+`--emit-components`, `_SUM` and `_MISSING_CT` replace them, and `#SCORE_VARIANT_COUNT` gives
+the variants of each score: `_AVG` is `_SUM` divided by that count less `_MISSING_CT`.
+
 #### Reference panels
 
 `--panel PANEL.vcf` places each SNV call of a DTC file or a single-sample VCF or BCF on
@@ -135,8 +144,7 @@ needs `--blocks-max <n>` to proceed. Without `--blocks` nothing changes.
 `--unmatched-report PATH` writes each weight of a score row that adds no variant to its
 score, one line a weight: the score, the row's variant and alleles, why, and the
 alleles the genotypes hold at its position (each row's pair without the trailing bases
-it shares, in text order). For every score, the weights its rows hold are its
-`#SCORE_VARIANT_COUNT` and its lines here, exactly.
+it shares, in text order).
 
 ```
 #score	variant_id	effect_allele	other_allele	reason	alleles_seen

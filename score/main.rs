@@ -1131,7 +1131,10 @@ fn finalize_and_write_native_output(
         out_path,
         &result.person_iids,
         &result.score_names,
-        &result.score_variant_counts,
+        VariantCounts {
+            matched: &result.score_variant_counts,
+            absent: &result.absent_variants,
+        },
         &NativeCells { result },
         &result.missing_counts,
         score_regions,
@@ -1199,7 +1202,10 @@ fn finalize_and_write_output(
         out_path,
         &prep_result.final_person_iids,
         &prep_result.score_names,
-        &prep_result.score_variant_counts,
+        VariantCounts {
+            matched: &prep_result.score_variant_counts,
+            absent: &prep_result.absent_variants,
+        },
         &ExactCells {
             exact: prep_result.exact(),
             lanes: final_scores,
@@ -1582,6 +1588,14 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
         .collect())
 }
 
+/// For each score, the variants its rows name: those the genotypes hold, and those they lack,
+/// which everyone is missing.
+#[derive(Clone, Copy)]
+struct VariantCounts<'a> {
+    matched: &'a [u32],
+    absent: &'a [u32],
+}
+
 /// Writes the final calculated scores to a self-describing, tab-separated file.
 /// This function now calculates the final per-variant average and missing percentage.
 /// `block_columns[i]` marks a `--blocks` partial column, whose `_MISSING_PCT`
@@ -1592,7 +1606,7 @@ fn write_scores_to_file<V: ScoreValues>(
     path: &Path,
     person_iids: &[String],
     score_names: &[String],
-    score_variant_counts: &[u32],
+    variants: VariantCounts<'_>,
     values: &V,
     missing_counts: &[u32],
     score_regions: Option<&HashMap<String, GenomicRegion>>,
@@ -1600,19 +1614,28 @@ fn write_scores_to_file<V: ScoreValues>(
     block_columns: Option<&[bool]>,
 ) -> io::Result<()> {
     let num_scores = score_names.len();
+    let unsplit = |&score: &usize| block_columns.is_none_or(|flags| !flags[score]);
+    let total = |counts: &[u32]| (0..num_scores).filter(unsplit).map(|score| u64::from(counts[score])).sum::<u64>();
+    let absent = total(variants.absent);
+    if absent > 0 {
+        eprintln!(
+            "> The genotypes lack {absent} of the {} variants the score rows name. They count as missing for everyone.",
+            total(variants.matched) + absent
+        );
+    }
 
     gnomon::output::write_atomically(path, |writer| {
         write_sscore_header(
             writer,
             score_names,
-            score_variant_counts,
+            variants,
             score_regions,
             emit_components,
         )?;
         write_score_rows(
             writer,
             person_iids,
-            score_variant_counts,
+            variants,
             values,
             missing_counts,
             num_scores,
@@ -1627,14 +1650,14 @@ fn write_scores_to_file<V: ScoreValues>(
 fn write_sscore_header<W: Write>(
     writer: &mut W,
     score_names: &[String],
-    score_variant_counts: &[u32],
+    variants: VariantCounts<'_>,
     score_regions: Option<&HashMap<String, GenomicRegion>>,
     emit_components: bool,
 ) -> io::Result<()> {
     if emit_components {
         writeln!(writer, "#SCORE_VARIANT_COUNT\tSCORE\tCOUNT")?;
-        for (name, count) in score_names.iter().zip(score_variant_counts) {
-            writeln!(writer, "#SCORE_VARIANT_COUNT\t{name}\t{count}")?;
+        for ((name, matched), absent) in score_names.iter().zip(variants.matched).zip(variants.absent) {
+            writeln!(writer, "#SCORE_VARIANT_COUNT\t{name}\t{}", matched + absent)?;
         }
     }
 
@@ -1775,7 +1798,7 @@ fn score_rows_per_block(person_iids: &[String], num_scores: usize) -> usize {
 fn write_score_rows<W: Write, V: ScoreValues>(
     writer: &mut W,
     person_iids: &[String],
-    score_variant_counts: &[u32],
+    variants: VariantCounts<'_>,
     values: &V,
     missing_counts: &[u32],
     num_scores: usize,
@@ -1820,7 +1843,7 @@ fn write_score_rows<W: Write, V: ScoreValues>(
                     text,
                     person_iids,
                     start..end,
-                    score_variant_counts,
+                    variants,
                     values,
                     missing_counts,
                     num_scores,
@@ -1843,7 +1866,7 @@ fn format_score_rows<V: ScoreValues>(
     text: &mut Vec<u8>,
     person_iids: &[String],
     persons: std::ops::Range<usize>,
-    score_variant_counts: &[u32],
+    variants: VariantCounts<'_>,
     values: &V,
     missing_counts: &[u32],
     num_scores: usize,
@@ -1856,8 +1879,9 @@ fn format_score_rows<V: ScoreValues>(
         text.extend_from_slice(person_iids[person].as_bytes());
         let row = person * num_scores;
         for i in 0..num_scores {
-            let missing_count = missing_counts[row + i];
-            let total_variants_for_score = score_variant_counts[i];
+            let variants_used = variants.matched[i].saturating_sub(missing_counts[row + i]);
+            let missing_count = variants.absent[i] + missing_counts[row + i];
+            let total_variants_for_score = variants.absent[i] + variants.matched[i];
 
             text.push(b'\t');
             if emit_components {
@@ -1865,7 +1889,6 @@ fn format_score_rows<V: ScoreValues>(
                 text.push(b'\t');
                 write!(text, "{missing_count}").unwrap();
             } else {
-                let variants_used = total_variants_for_score.saturating_sub(missing_count);
                 let avg_score = values.average(row + i, variants_used);
                 let missing_pct = if total_variants_for_score > 0 {
                     (missing_count as f32 / total_variants_for_score as f32) * 100.0
@@ -1886,7 +1909,7 @@ fn format_score_rows<V: ScoreValues>(
 
 #[cfg(test)]
 mod output_tests {
-    use super::{F64Sums, write_score_rows, write_scores_to_file};
+    use super::{F64Sums, VariantCounts, write_score_rows, write_scores_to_file};
     use std::fs;
 
     /// A directory scored once holds each file's `<stem>.sorted.gnomon.tsv`
@@ -1955,7 +1978,7 @@ mod output_tests {
     /// the byte-identity reference.
     fn serial_rows(
         person_iids: &[String],
-        score_variant_counts: &[u32],
+        variants: VariantCounts<'_>,
         sum_scores: &[f64],
         missing_counts: &[u32],
         num_scores: usize,
@@ -1980,8 +2003,8 @@ mod output_tests {
 
             for i in 0..num_scores {
                 let final_sum_score = person_sum_scores[i];
-                let missing_count = person_missing_counts[i];
-                let total_variants_for_score = score_variant_counts[i];
+                let missing_count = person_missing_counts[i] + variants.absent[i];
+                let total_variants_for_score = variants.matched[i] + variants.absent[i];
                 let variants_used = total_variants_for_score.saturating_sub(missing_count);
                 let avg_score = if variants_used > 0 {
                     final_sum_score / (variants_used as f64)
@@ -2054,14 +2077,15 @@ mod output_tests {
     #[test]
     fn score_rows_match_the_serial_writer_byte_for_byte() {
         let (iids, counts, sums, missing) = cohort(1_001, 3);
+        let variants = VariantCounts { matched: &counts, absent: &[4, 0, 2] };
         for emit_components in [false, true] {
-            let expected = serial_rows(&iids, &counts, &sums, &missing, 3, emit_components);
+            let expected = serial_rows(&iids, variants, &sums, &missing, 3, emit_components);
             for rows_per_block in [1, 2, 7, 1_000, 5_000] {
                 let mut written = Vec::new();
                 write_score_rows(
                     &mut written,
                     &iids,
-                    &counts,
+                    variants,
                     &F64Sums { sums: &sums },
                     &missing,
                     3,
@@ -2081,11 +2105,12 @@ mod output_tests {
     #[test]
     fn score_rows_refuse_fewer_values_than_persons() {
         let (iids, counts, sums, missing) = cohort(10, 2);
+        let variants = VariantCounts { matched: &counts, absent: &[0, 0] };
         for (sums, missing) in [(&sums[..19], &missing[..]), (&sums[..], &missing[..19])] {
             let error = write_score_rows(
                 &mut Vec::new(),
                 &iids,
-                &counts,
+                variants,
                 &F64Sums { sums },
                 missing,
                 2,
@@ -2103,8 +2128,9 @@ mod output_tests {
     #[test]
     fn rows_written_block_by_block_match_the_serial_writer() {
         let (iids, counts, sums, missing) = cohort(1_001, 3);
+        let variants = VariantCounts { matched: &counts, absent: &[4, 0, 2] };
         for emit_components in [false, true] {
-            let expected = serial_rows(&iids, &counts, &sums, &missing, 3, emit_components);
+            let expected = serial_rows(&iids, variants, &sums, &missing, 3, emit_components);
             for block in [1, 7, 333, 4_096] {
                 let mut written = Vec::new();
                 let mut first = 0;
@@ -2113,7 +2139,7 @@ mod output_tests {
                     write_score_rows(
                         &mut written,
                         &iids[first..first + n],
-                        &counts,
+                        variants,
                         &F64Sums {
                             sums: &sums[first * 3..(first + n) * 3],
                         },
@@ -2146,7 +2172,7 @@ mod output_tests {
             &path,
             &["person-1".to_string()],
             &["PGS000001".to_string()],
-            &[4],
+            VariantCounts { matched: &[4], absent: &[3] },
             &F64Sums { sums: &[6.0] },
             &[1],
             None,
@@ -2160,9 +2186,9 @@ mod output_tests {
         assert_eq!(
             output,
             "#SCORE_VARIANT_COUNT\tSCORE\tCOUNT\n\
-#SCORE_VARIANT_COUNT\tPGS000001\t4\n\
+#SCORE_VARIANT_COUNT\tPGS000001\t7\n\
 #IID\tPGS000001_SUM\tPGS000001_MISSING_CT\n\
-person-1\t6.0\t1\n"
+person-1\t6.0\t4\n"
         );
     }
 
@@ -2179,7 +2205,7 @@ person-1\t6.0\t1\n"
             &averaged,
             &iids,
             &names,
-            &[0, 0, 2],
+            VariantCounts { matched: &[0, 0, 2], absent: &[0, 0, 0] },
             &F64Sums {
                 sums: &[0.0, 0.0, 3.0],
             },
@@ -2199,7 +2225,7 @@ p1\t0.0\t0.0\t0.0\t100.0\t3.0\t50.0\n"
             &components,
             &iids,
             &names,
-            &[0, 0, 2],
+            VariantCounts { matched: &[0, 0, 2], absent: &[0, 0, 0] },
             &F64Sums {
                 sums: &[0.0, 0.0, 3.0],
             },
