@@ -799,7 +799,7 @@ mod tests {
             in_flight_bytes: 1 << 20,
             min_workers: 8,
             max_workers: 8,
-                };
+        };
         let outstanding = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
         let reader = PlannedReader::with_limits(

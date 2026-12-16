@@ -1527,7 +1527,8 @@ mod tests {
     fn columns_of(weights: &[Weight], scores: u32, unit: Unit) -> Columns {
         let mut spans = vec![WeightSpan::default(); scores as usize];
         for weight in weights {
-            spans[weight.column as usize].add(weight.digits, weight.exponent);
+            let (digits, exponent) = weight.per_copy();
+            spans[weight.column as usize].add(digits, exponent);
         }
         Columns::new(&spans, unit)
     }

@@ -32,8 +32,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Rows of a score, and the sum of their absolute weights: half of it for a dominant or a recessive
-/// row, which gives two copies what another gives one.
+/// Rows of a score, and the sum of their absolute weights.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rows {
     pub count: u64,
