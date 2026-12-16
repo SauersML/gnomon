@@ -234,6 +234,11 @@ struct FitArgs {
     #[arg(long, value_name = "FILE")]
     list: Option<PathBuf>,
 
+    /// Fit on the variants on X, Y, MT and other contigs as well. Without this only
+    /// chromosomes 1 to 22 are used, whatever --list names
+    #[arg(long)]
+    all_chromosomes: bool,
+
     /// Fit on the individual IDs (IIDs) listed in this file
     #[arg(long, value_name = "FILE")]
     keep: Option<PathBuf>,
@@ -520,6 +525,7 @@ fn run_fit(args: FitArgs) -> CliResult {
         genome_build: args.build,
         output_prefix: args.out,
         variant_list: args.list,
+        all_chromosomes: args.all_chromosomes,
         keep: args.keep,
         markers: args.markers,
         components: args.components.get(),
