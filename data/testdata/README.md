@@ -16,7 +16,7 @@ male and 4 female, and every 200th biallelic SNP of the 30x chrX/Y SNP VCF. The
 `terms/cross_format_tests.rs` test runs sex inference on the .bed, the .pgen and
 the .vcf.gz, and again with one female recorded as male in the .psam and the .fam.
 All five tables must be identical: a sex check must not read the label it infers.
-Regenerate from the chrX/Y SNP VCF and its .psam (`xysnp` on MSI):
+Regenerate from the chrX/Y SNP VCF and its .psam (`xysnp` on the cluster):
 
     awk -F'\t' 'NR > 1 && $4 == 1 { print $1 }' xysnp.psam | head -4 > samples
     awk -F'\t' 'NR > 1 && $4 == 2 { print $1 }' xysnp.psam | head -4 >> samples

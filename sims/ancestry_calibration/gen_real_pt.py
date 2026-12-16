@@ -53,13 +53,13 @@ from sklearn.decomposition import PCA
 from sklearn.metrics import roc_auc_score
 from sklearn.preprocessing import StandardScaler
 
-PLINK1 = "/common/software/install/migrated/plink/1.90b6.10/bin/plink"
-PLINK2 = "/users/0/sauer354/bin/plink2"
+PLINK1 = os.environ.get("PLINK1", "plink")
+PLINK2 = os.environ.get("PLINK2", "plink2")
 
 MU = 1.25e-8
 RECOMB = 1.0e-8
 NPER = 250                 # non-training demes (match synth)
-NPER_TRAIN = 5000          # large training deme for GWAS power (team-lead spec)
+NPER_TRAIN = 5000          # large training deme for GWAS power
 PREV = 0.15
 SIGMA_E = 1.0              # environmental SD on the liability scale (matches synth "normal")
 BASELINE_AFFINE_SPAN = 1.4 # large liability-scale range across the affine baseline

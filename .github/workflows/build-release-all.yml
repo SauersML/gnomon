@@ -261,9 +261,19 @@ jobs:
       - name: Display structure of downloaded files
         run: ls -R artifacts
 
-      - name: Generate release tag
+      # The release action makes a missing tag at the newest commit of main, which by now can be
+      # a later one than the commit that was built.
+      - name: Tag the built commit
         id: tag
-        run: echo "release_tag=main-${{ github.sha }}" >> $GITHUB_OUTPUT
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="main-$GITHUB_SHA"
+          echo "release_tag=$tag" >> "$GITHUB_OUTPUT"
+          refs="repos/$GITHUB_REPOSITORY/git"
+          gh api "$refs/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" --silent || true
+          [ "$(gh api "$refs/ref/tags/$tag" --jq .object.sha)" = "$GITHUB_SHA" ] ||
+            echo "::warning::$tag does not name the commit it was built from"
 
       - name: Create Release
         uses: softprops/action-gh-release@v2

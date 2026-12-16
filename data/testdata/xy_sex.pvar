@@ -79,7 +79,7 @@
 ##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count in genotypes">
 ##INFO=<ID=AN,Number=1,Type=Integer,Description="Total number of alleles in called genotypes">
 ##bcftools_viewVersion=1.6+htslib-1.16
-##bcftools_viewCommand=view -S samples -m2 -M2 -v snps -Ov /scratch.global/sauer354/gnomon-swarm/team-alt-formats/data/xysnp.vcf.gz; Date=Mon Sep 14 11:16:33 2026
+##bcftools_viewCommand=view -S samples -m2 -M2 -v snps -Ov xysnp.vcf.gz; Date=Mon Sep 14 11:16:33 2026
 ##bcftools_viewCommand=view -Oz -o xy_sex.vcf.gz; Date=Mon Sep 14 11:16:33 2026
 #CHROM	POS	ID	REF	ALT	INFO
 22	16000052	22:16000052:C:T	C	T	AC=0;AN=16
