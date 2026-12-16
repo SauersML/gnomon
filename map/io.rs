@@ -6033,94 +6033,55 @@ fn parse_vcf_gp(
     if field.is_empty() || field == "." {
         return Ok(None);
     }
-    if alt_index > alt_count {
-        return Err(VariantIoError::Decode(format!(
-            "ALT allele index {alt_index} is out of range for {alt_count} alternate alleles"
-        )));
-    }
-
-    let allele_count = alt_count + 1;
-    if field.split(',').count() == allele_count {
-        let values = field
-            .split(',')
-            .map(parse_numeric_str)
-            .collect::<Result<Option<Vec<_>>, _>>()?;
-        return values
-            .map(|values| expected_dosage_from_gp_values(&values, alt_index, alt_count))
-            .transpose();
-    }
-    let expected_len = allele_count
-        .checked_mul(allele_count + 1)
-        .map(|n| n / 2)
-        .ok_or_else(|| VariantIoError::Decode("GP allele count overflow".to_string()))?;
-    let mut dosage = 0.0f64;
-    let mut idx = 0usize;
-    let mut parts = field.split(',');
-    for second in 0..allele_count {
-        for first in 0..=second {
-            let Some(part) = parts.next() else {
-                return Err(VariantIoError::Decode(format!(
-                    "GP field has {idx} values, expected {expected_len} for {alt_count} alternate alleles"
-                )));
-            };
-            if part == "." {
-                return Ok(None);
-            }
-            let probability = part
-                .parse::<f64>()
-                .map_err(|_| VariantIoError::Decode(format!("Invalid GP float: {part}")))?;
-            let copies = usize::from(first == alt_index) + usize::from(second == alt_index);
-            dosage += probability * copies as f64;
-            idx += 1;
-        }
-    }
-
-    if parts.next().is_some() {
-        let actual_len = expected_len + 1 + parts.count();
-        return Err(VariantIoError::Decode(format!(
-            "GP field has {actual_len} values, expected {expected_len} for {alt_count} alternate alleles"
-        )));
-    }
-
-    Ok(Some(dosage))
+    let values = field.split(',').map(parse_numeric_str);
+    expected_dosage_from_gp_values(field.split(',').count(), values, alt_index, alt_count)
 }
 
+/// The copies of ALT `alt_index` that a GP of `count` `values` expects, on the scale of the
+/// person's own ploidy. `None` where a value is missing, and for zeros alone, which files made
+/// from Oxford's have for a person without data. A value above one is no probability: VCF 4.2 and
+/// older define GP as phred-scaled.
 fn expected_dosage_from_gp_values(
-    values: &[f64],
+    count: usize,
+    values: impl Iterator<Item = Result<Option<f64>, VariantIoError>>,
     alt_index: usize,
     alt_count: usize,
-) -> Result<f64, VariantIoError> {
+) -> Result<Option<f64>, VariantIoError> {
     if alt_index > alt_count {
         return Err(VariantIoError::Decode(format!(
             "ALT allele index {alt_index} is out of range for {alt_count} alternate alleles"
         )));
     }
-
     let allele_count = alt_count + 1;
-    if values.len() == allele_count {
-        return Ok(values[alt_index]);
+    let haploid = count == allele_count;
+    let genotypes = (0..allele_count).flat_map(|second| {
+        let first = if haploid { second } else { 0 };
+        (first..=second).map(move |first| (first, second))
+    });
+    let (mut total, mut dosage) = (0.0f64, 0.0f64);
+    for (value, (first, second)) in values.zip(genotypes) {
+        let Some(value) = value? else {
+            return Ok(None);
+        };
+        if !(0.0..=1.0 + 1e-6).contains(&value) {
+            return Err(VariantIoError::Decode(format!(
+                "a GP value is {value}, so GP does not hold probabilities: VCF 4.2 and older define it as phred-scaled. Remove GP from the file to use its GT"
+            )));
+        }
+        let copies = usize::from(!haploid && first == alt_index) + usize::from(second == alt_index);
+        total += value;
+        dosage += value * copies as f64;
     }
     let expected_len = allele_count
         .checked_mul(allele_count + 1)
         .map(|n| n / 2)
         .ok_or_else(|| VariantIoError::Decode("GP allele count overflow".to_string()))?;
-    if values.len() != expected_len {
+    if !haploid && count != expected_len {
         return Err(VariantIoError::Decode(format!(
-            "GP field has {} values, expected {expected_len} for {alt_count} alternate alleles",
-            values.len()
+            "GP field has {count} values, expected {expected_len} for {alt_count} alternate alleles"
         )));
     }
-
-    let mut dosage = 0.0f64;
-    let mut idx = 0usize;
-    for second in 0..allele_count {
-        for first in 0..=second {
-            let copies = usize::from(first == alt_index) + usize::from(second == alt_index);
-            dosage += values[idx] * copies as f64;
-            idx += 1;
-        }
-    }
-    Ok(dosage)
+    Ok((total > 0.0).then_some(dosage))
 }
 
 /// Decodes one ALT's dosages into `dest`, returning false when the record has
@@ -7093,6 +7054,7 @@ fn decode_bcf_gp_series(
     alt_count: usize,
     dest: &mut [f64],
 ) -> Result<(), VariantIoError> {
+    let mut values = Vec::new();
     for (sample_idx, slot) in dest.iter_mut().enumerate() {
         let Some(value) = series.get(header, sample_idx) else {
             return Err(VariantIoError::Decode(
@@ -7102,24 +7064,18 @@ fn decode_bcf_gp_series(
 
         match value {
             Some(Ok(SeriesValue::Array(SeriesArray::Float(v)))) => {
-                let mut values = Vec::new();
-                let mut missing = false;
+                values.clear();
                 for item in v.iter() {
-                    match item {
-                        Ok(Some(value)) if value.is_finite() => values.push(value as f64),
-                        Ok(Some(_)) | Ok(None) => {
-                            missing = true;
-                            break;
-                        }
-                        Err(err) => {
-                            return Err(VariantIoError::Decode(format!(
-                                "failed to decode BCF GP value: {err}"
-                            )));
-                        }
-                    }
+                    let value = item.map_err(|err| {
+                        VariantIoError::Decode(format!("failed to decode BCF GP value: {err}"))
+                    })?;
+                    values.push(value.map(f64::from).filter(|value| value.is_finite()));
                 }
-                if !missing {
-                    *slot = expected_dosage_from_gp_values(&values, alt_index, alt_count)?;
+                let given = values.iter().map(|&value| Ok(value));
+                if let Some(dosage) =
+                    expected_dosage_from_gp_values(values.len(), given, alt_index, alt_count)?
+                {
+                    *slot = dosage;
                 }
             }
             Some(Ok(_)) => {}
@@ -8409,6 +8365,55 @@ mod tests {
         assert_eq!(filled, 2);
         assert_eq!(&storage[..3], &[1.0, 0.0, 1.0]);
         assert_eq!(&storage[3..6], &[0.0, 1.0, 1.0]);
+    }
+
+    /// Phred scores are refused, since `0,30,60` is no 150 copies. Zeros alone say nothing, so
+    /// the GT beside them counts, and a person without one is missing.
+    #[test]
+    fn a_gp_counts_only_as_probabilities() {
+        use crate::map::fit::VariantBlockSource;
+        use noodles_vcf::variant::io::Write as _;
+
+        let dir = tempdir().unwrap();
+        let read = |name: &str, calls: &str| {
+            let vcf = dir.path().join(format!("{name}.vcf"));
+            let text = format!(
+                "##fileformat=VCFv4.2\n\
+                 ##contig=<ID=1>\n\
+                 ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+                 ##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype probabilities\">\n\
+                 #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3\tS4\n\
+                 1\t100\tv1\tA\tG\t.\tPASS\t.\tGT:GP\t{calls}\n"
+            );
+            fs::write(&vcf, text).unwrap();
+            let bcf = dir.path().join(format!("{name}.bcf"));
+            let mut reader = VcfReader::new(BufReader::new(File::open(&vcf).unwrap()));
+            let header = reader.read_header().unwrap();
+            let mut writer = noodles_bcf::io::Writer::new(File::create(&bcf).unwrap());
+            writer.write_header(&header).unwrap();
+            let mut record = RecordBuf::default();
+            reader.read_record_buf(&header, &mut record).unwrap();
+            writer.write_variant_record(&header, &record).unwrap();
+            writer.try_finish().unwrap();
+            [vcf, bcf].map(|path| {
+                let dataset = VcfLikeDataset::open(&path).unwrap();
+                let mut source = dataset.block_source().unwrap();
+                let mut dosages = [0.0; 4];
+                match source.next_block_into(1, &mut dosages) {
+                    Ok(_) => Ok(dosages),
+                    Err(error) => Err(error.to_string()),
+                }
+            })
+        };
+        for dosages in read("zeros", "./.:0,0,0\t0/1:0,0,0\t0/1:0.25,0.25,0.5\t0/0:.") {
+            let [without_data, by_gt, by_gp, without_gp] = dosages.unwrap();
+            assert!(without_data.is_nan(), "{without_data}");
+            assert_eq!([by_gt, by_gp, without_gp], [1.0, 1.25, 0.0]);
+        }
+        for dosages in read("phred", "0/0:0,30,60\t0/1:30,0,40\t1/1:60,30,0\t0/0:0,3,30") {
+            let error = dosages.unwrap_err();
+            assert!(error.contains("a GP value is 30") && error.contains("phred"), "{error}");
+        }
     }
 
     #[test]
