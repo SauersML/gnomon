@@ -7381,6 +7381,25 @@ mod tests {
         }
     }
 
+    /// Cut between two blocks, what is left inflates without an error, and scored without a word.
+    #[test]
+    fn a_vcf_cut_between_two_blocks_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (vcf, score) = prefilter_cohort();
+        let score_path = dir.path().join("score.gnomon.tsv");
+        std::fs::write(&score_path, &score).expect("write score");
+        let path = dir.path().join("cut.vcf.gz");
+        let score_of = || score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None);
+        let blocks: Vec<Vec<u8>> = vcf.as_bytes().chunks(512).map(bgzf_block).collect();
+        for kept in [blocks.len() / 2, blocks.len()] {
+            std::fs::write(&path, blocks[..kept].concat()).expect("write cut file");
+            let refused = score_of().expect_err("a cut file").to_string();
+            assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
+        }
+        std::fs::write(&path, bgzf_bytes(vcf.as_bytes(), 512)).expect("write whole file");
+        score_of().expect("the whole file");
+    }
+
     #[test]
     fn corrupt_or_truncated_bgzf_streams_are_errors() {
         let dir = tempfile::tempdir().expect("tempdir");
