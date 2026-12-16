@@ -1,7 +1,7 @@
-"""How often `gnomon-calibrate` can fit a survival model with a competing event, and how close its risks come
+"""How often `gnomon` can fit a survival model with a competing event, and how close its risks come
 to the true ones (gnomon#2384).
 
-    python sims/survival_fits.py path/to/gnomon-calibrate [--draws 5] [--jobs 4] [--limit 600]
+    python sims/survival_fits.py path/to/gnomon [--draws 5] [--jobs 4] [--limit 600]
 
 Both events follow probit models with a constant score effect and an index linear in log age. People enter at
 ages 40 to 65 and are followed for 3 to 20 years. The score's mean and spread move with ancestry, as real scores

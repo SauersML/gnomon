@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Compare standalone score/project/terms with `gnomon all` using matching,
+# Compare standalone score/project/sex with `gnomon all` using matching,
 # caller-provided inputs. Keep results for inspection; never accept failed
 # commands or missing output as evidence of parity.
 # Usage: gnomon_all_parity.sh GNOMON FIXTURE_VCF SCORE MODEL WORK_DIR BUILD
@@ -40,7 +40,7 @@ cp "$FIXTURE" "$ALL_DIR/fixture.vcf"
 echo "[parity] serial baseline"
 (cd "$SERIAL_DIR" && "$GNOMON_BIN" score "$SCORE" fixture.vcf --build "$BUILD")
 (cd "$SERIAL_DIR" && "$GNOMON_BIN" project fixture.vcf --model "$MODEL" --build "$BUILD")
-(cd "$SERIAL_DIR" && "$GNOMON_BIN" terms --sex fixture.vcf --build "$BUILD")
+(cd "$SERIAL_DIR" && "$GNOMON_BIN" sex fixture.vcf --build "$BUILD")
 
 echo "[parity] unified pipeline"
 (cd "$ALL_DIR" && "$GNOMON_BIN" all "$SCORE" fixture.vcf --model "$MODEL" --build "$BUILD")

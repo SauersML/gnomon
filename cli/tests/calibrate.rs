@@ -1,4 +1,4 @@
-//! Survival calibration through the real `gnomon-calibrate` binary.
+//! Survival calibration through the real `gnomon` binary.
 
 use std::fmt::Write;
 use std::fs;
@@ -7,13 +7,13 @@ use std::process::Command;
 
 use tempfile::tempdir;
 
-/// Runs `gnomon-calibrate <args>` in `dir`, which must succeed, and returns its standard error.
+/// Runs `gnomon <args>` in `dir`, which must succeed, and returns its standard error.
 fn calibrate(dir: &Path, args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_gnomon-calibrate"))
+    let output = Command::new(super::GNOMON)
         .current_dir(dir)
         .args(args)
         .output()
-        .expect("spawn gnomon-calibrate");
+        .expect("spawn gnomon");
     super::assert_success(&output);
     String::from_utf8(output.stderr).expect("UTF-8 on standard error")
 }

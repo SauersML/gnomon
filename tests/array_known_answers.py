@@ -26,10 +26,9 @@ CHROMOSOMES = {"23": "X", "24": "Y", "25": "X", "26": "MT"}
 KINDS = {"23": "X", "24": "Y", "25": "PAR", "26": "MT"}
 
 # What each file still loses or gets wrong. A fix has to take its line out.
-# Two sites: SNP8-2289865, which GRCh38 has on an alternate contig alone, and one of the
-# pseudoautosomal region.
-MAN = {"autosome: het call missing": 1, "PAR: hom REF call missing": 1}
-WOMAN = {"autosome: hom REF call missing": 1, "PAR: het call missing": 1}
+# One site: SNP8-2289865, which GRCh38 has on an alternate contig alone.
+MAN = {"autosome: het call missing": 1}
+WOMAN = {"autosome: hom REF call missing": 1}
 LOSSES = {"man_ancestry": MAN, "man_23andme": MAN, "man_other_strand": MAN,
           "woman_ancestry": WOMAN, "woman_23andme": WOMAN}
 
@@ -135,6 +134,31 @@ def score(gnomon: Path, score_file: Path, genotypes: Path) -> tuple[Decimal, int
     return Decimal(person[f"{name}_SUM"]), variants
 
 
+def complete_call_set(gnomon: Path, work: Path, score_file: Path, sites: list[list[str]], calls: dict) -> list[str]:
+    """What is wrong with how a complete call set on GRCh37 is refused with a panel. It leaves out the
+    sites with two reference copies, and GRCh38 has another base at some of them."""
+    vcf, panel, out = (work / name for name in ("complete.vcf", "complete_panel.vcf", "complete_scored"))
+    head = "##fileformat=VCFv4.2\n" + "".join(f"##contig=<ID={number}>\n" for number in range(1, 23))
+    columns = "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO"
+    autosomes = [site for site in sites if site[1] not in CHROMOSOMES]
+    with open(vcf, "w") as lines:
+        lines.write(f'{head}##pgsAbsentGenotypes=HomRef\n##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+                    f"{columns}\tFORMAT\tperson\n")
+        for vid, code, position, ref, alt, *_ in autosomes:
+            if alt in (calls[vid] or ""):
+                lines.write(f"{code}\t{position}\t{vid}\t{ref}\t{alt}\t.\tPASS\t.\tGT\t{int(ref not in calls[vid])}/1\n")
+    vid, _, _, ref, alt, place, _ = next(site for site in autosomes if ":" in site[5] and site[6] == "+")
+    chromosome, position = place.split(":")
+    panel.write_text(f"{head}{columns}\n{chromosome}\t{position}\t{vid}\t{ref}\t{alt}\t.\tPASS\t.\n")
+    run = subprocess.run([gnomon, "score", score_file, vcf, "--panel", panel, "--out", out], capture_output=True, text=True)
+    wrong = []
+    if run.returncode == 0 or "--build GRCh37" not in run.stderr:
+        wrong.append(f"complete.vcf: exit {run.returncode}, not refused with the way out: {run.stderr[-500:]}")
+    if Path(f"{out}.sscore").exists() or list(work.glob("gnomon_score_cache/complete.*.gnomon_cache/g-*/genotypes.bim")):
+        wrong.append("complete.vcf: refused, but a score or a conversion is left")
+    return wrong
+
+
 def main() -> None:
     gnomon = require_binary("gnomon", "cargo build --release", (REPO_ROOT / "target" / "release" / "gnomon",))
     work = OUTPUT_DIR / "known_answers"
@@ -160,6 +184,8 @@ def main() -> None:
             print(name, "losses:", lost or "none")
             if lost != LOSSES.get(name, {}):
                 wrong.append(f"{name}: losses {lost}, expected {LOSSES.get(name, {})}")
+        if man:
+            wrong += complete_call_set(gnomon, work, score_files[0], sites, calls)
     if wrong:
         sys.exit("\n".join(wrong))
 

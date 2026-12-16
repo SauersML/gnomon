@@ -1,5 +1,5 @@
 """study.py machinery: checkpoint resume, the fit pool, digest suppression and the
-LOGO provenance gate. MSI only (python tests/test_study_machinery.py, or pytest)."""
+LOGO provenance gate. Cluster only (python tests/test_study_machinery.py, or pytest)."""
 from __future__ import annotations
 
 import json
@@ -921,7 +921,7 @@ def test_batch_job_is_one_c3d_spot_task_running_the_wdl_command(tmp_path):
     bucket = "gs://aou-train-work-p"
     inputs = dict(sources=f"{bucket}/workflows/r/study-sources.tar", config=f"{bucket}/workflows/r/config.json",
                   wheelhouse_archive=f"{bucket}/artifacts/wheelhouse-abc.tar",
-                  scorer_archive=f"{bucket}/artifacts/gnomon-score-1.tar.gz",
+                  scorer_archive=f"{bucket}/artifacts/gnomon-1.tar.gz",
                   score_files=[f"{bucket}/cache/k/PGS000001.sscore", f"{bucket}/cache/k/PGS000002.sscore"],
                   score_weights=[f"{bucket}/scoring-files/PGS000003_hmPOS_GRCh38.txt.gz"],
                   ancestry_predictions="gs://vwb-aou-datasets-controlled/aux/ancestry.tsv",

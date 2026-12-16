@@ -64,12 +64,19 @@ def download_and_extract(url: str, dest_dir: Path):
     filename = Path(url.split('?')[0].split('/')[-1])
     outpath = dest_dir / filename
     print(f"[SCRIPT] Downloading {filename}...", flush=True)
-    try:
-        with requests.get(url, stream=True, timeout=120) as r:
-            r.raise_for_status()
-            with open(outpath, 'wb') as f: shutil.copyfileobj(r.raw, f)
-    except Exception as e:
-        print(f"❌ FAILED to download {url}: {e}", flush=True); sys.exit(1)
+    # The PGS Catalog's server can refuse connections for a minute or two.
+    for wait in (5, 15, 30, 60, None):
+        try:
+            with requests.get(url, stream=True, timeout=120) as r:
+                r.raise_for_status()
+                with open(outpath, 'wb') as f: shutil.copyfileobj(r.raw, f)
+            break
+        except Exception as e:
+            missing = isinstance(e, requests.HTTPError) and e.response.status_code < 500
+            if wait is None or missing:
+                print(f"❌ FAILED to download {url}: {e}", flush=True); sys.exit(1)
+            print(f"[SCRIPT] {filename}: {e}. Trying again in {wait} s", flush=True)
+            time.sleep(wait)
 
     if outpath.suffix == '.zip':
         with zipfile.ZipFile(outpath, 'r') as z: z.extractall(dest_dir)

@@ -95,14 +95,32 @@ jobs:
             ${{ runner.os }}-cargo-release-
 
       - name: Build gnomon and its pinned converter
+        id: build
         run: cargo +nightly build --release --bin gnomon --bin convert_genome
 
       - name: Add binaries to PATH (prefer local build)
         run: |
           echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
 
+      # The PGS Catalog's server often refuses GitHub's machines. A score file is downloaded once
+      # and kept, also by a run that then fails for want of another.
+      - name: Restore the score files of earlier runs
+        uses: actions/cache/restore@v4
+        with:
+          path: examples/misc/convert_score_output/**/PGS*_hmPOS_*.txt
+          key: pgs-scores-${{ hashFiles('examples/misc/convert_score.py') }}-${{ github.run_id }}
+          restore-keys: pgs-scores-${{ hashFiles('examples/misc/convert_score.py') }}-
+
       - name: Run convert_score example
         run: python examples/misc/convert_score.py
 
       - name: Check consumer files with known answers
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python tests/array_known_answers.py
+
+      - name: Keep the score files for later runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: examples/misc/convert_score_output/**/PGS*_hmPOS_*.txt
+          key: pgs-scores-${{ hashFiles('examples/misc/convert_score.py') }}-${{ github.run_id }}
