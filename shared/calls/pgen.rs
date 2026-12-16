@@ -338,7 +338,9 @@ impl CallSource for PgenCalls {
                 self.decode(rows, &records, &mut digits, people, |decoding, row, digits| {
                     self.dosages(decoding, row, digits)
                 })?;
+                let largest = |row: &[i32]| row.iter().fold(0, |most, &digits| most.max(digits));
                 Calls::Dosed {
+                    largest: digits.par_chunks(people).map(largest).collect(),
                     digits,
                     units: vec![DOSAGE_UNIT; taken],
                 }
@@ -412,8 +414,8 @@ mod tests {
                             assert!((people..4 * stride).all(|padding| code(padding) == 0));
                             (0..people).map(|person| [Some(0), None, Some(1 << 14), Some(2 << 14)][code(person)]).collect()
                         }
-                        Calls::Dosed { digits, units } => {
-                            assert_eq!(units[row], Unit::Binary(14));
+                        Calls::Dosed { digits, units, largest } => {
+                            assert_eq!((units[row], largest[row]), (Unit::Binary(14), 2 << 14));
                             let digits = &digits[row * people..][..people];
                             digits.iter().map(|&digits| (digits != i32::MIN).then_some(digits)).collect()
                         }
