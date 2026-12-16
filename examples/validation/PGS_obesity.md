@@ -37,7 +37,7 @@ Now we can run the scores. It should be faster to run them all at once instead o
 ./gnomon/target/release/gnomon score "PGS004378, PGS003897, PGS005199, PGS005198, PGS003400, PGS005235, PGS005203, PGS004150" arrays
 ```
 
-This should take 23 minutes to run, and output a file called:
+This outputs a file called:
 ```
 arrays.sscore
 ```
