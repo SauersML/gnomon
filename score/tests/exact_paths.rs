@@ -1019,6 +1019,7 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         None,
         None,
         Some(&plink_report),
+        None,
     )?;
     assert_eq!(fs::read_to_string(&plink_report)?, expected, "PLINK");
     let vcf_report = dir.path().join("vcf_region.tsv");
@@ -1028,8 +1029,57 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         None,
         Some(&regions),
         Some(&vcf_report),
+        None,
     )
     .map_err(|error| error as Box<dyn Error>)?;
     assert_eq!(fs::read_to_string(&vcf_report)?, expected, "VCF");
+    Ok(())
+}
+
+#[test]
+fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let score = dir.path().join("score.txt");
+    fs::write(
+        &score,
+        "#pgs_id=S\n#HmPOS_build=GRCh38\nhm_chr\thm_pos\teffect_allele\tother_allele\teffect_weight\n1\t100\tG\tA\t0.5\n",
+    )?;
+    // Chromosome 1 of GRCh38 ends before 249,000,000.
+    let cohort = dir.path().join("cohort");
+    fs::write(cohort.with_extension("bim"), "1 a 0 100 G A\n1 b 0 249000000 G A\n")?;
+    fs::write(cohort.with_extension("fam"), "P P 0 0 0 -9\n")?;
+    fs::write(cohort.with_extension("bed"), [0x6c, 0x1b, 0x01, 0b10, 0b10])?;
+    let vcf = dir.path().join("cohort.vcf");
+    fs::write(
+        &vcf,
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=249250621>\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP\n\
+         chr1\t100\ta\tA\tG\t.\t.\t.\tGT\t0/1\n",
+    )?;
+    let scores = std::slice::from_ref(&score);
+    let plink = |build| -> Result<Vec<u32>, String> {
+        gnomon::prepare::prepare_for_computation_with_blocks(
+            std::slice::from_ref(&cohort), scores, None, None, None, None, None, build,
+        )
+        .map(|prep| prep.score_variant_counts)
+        .map_err(|error| error.to_string())
+    };
+    let native = |build| -> Result<Vec<u32>, String> {
+        gnomon::score::native_vcf::score_vcf_streaming_reporting(&vcf, scores, None, None, None, build)
+            .map(|result| result.score_variant_counts)
+            .map_err(|error| error.to_string())
+    };
+    use gnomon::adapt_plink2::GenomeBuild::{Grch37, Grch38};
+    for (build, why) in [(None, "1:249000000"), (Some(Grch37), "(--build)")] {
+        let error = plink(build).unwrap_err();
+        assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
+    }
+    for (build, why) in [(None, "contig lengths"), (Some(Grch37), "(--build)")] {
+        let error = native(build).unwrap_err();
+        assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
+    }
+    // What the user states for the genotypes stands over what they show.
+    assert_eq!((plink(Some(Grch38))?, native(Some(Grch38))?), (vec![1], vec![1]));
     Ok(())
 }

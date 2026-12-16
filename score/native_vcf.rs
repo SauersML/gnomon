@@ -7,7 +7,8 @@ use crate::score::prepare::EffectOnlyMatches;
 use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side};
 use crate::score::types::{GenomicRegion, parse_chromosome_label};
 use crate::score::unmatched::{Line, Unmatched, alleles_seen, same_variant, write_report};
-use crate::score::weights::Weights;
+use crate::adapt_plink2::GenomeBuild;
+use crate::score::weights::{self, StatedBuilds, Weights};
 use crate::shared::files::open_variant_source;
 use ahash::{AHashMap, AHashSet};
 use libdeflater::Decompressor;
@@ -150,6 +151,10 @@ struct ScoreRules {
     most_weights: usize,
     /// With `--unmatched-report`, the weights the rules leave out as they load; `None` without it.
     unmatched: Option<Vec<LoadDrop>>,
+    /// The genome builds the score files say they are on.
+    builds: StatedBuilds,
+    /// How many weights each score has.
+    totals: Vec<u64>,
 }
 
 /// A weight the rules leave out as they load, because its score's region does not hold its row or
@@ -322,6 +327,8 @@ impl ScoreRulesBuilder {
             most_per_score,
             most_weights,
             unmatched,
+            builds: StatedBuilds::default(),
+            totals: Vec::new(),
         }
     }
 }
@@ -343,21 +350,24 @@ pub fn score_vcf_streaming(
     keep: Option<&Path>,
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
-    score_vcf_streaming_reporting(input_path, score_files, keep, score_regions, None)
+    score_vcf_streaming_reporting(input_path, score_files, keep, score_regions, None, None)
 }
 
 /// [`score_vcf_streaming`], writing the report of the score rows' weights it does not score to
 /// `unmatched_report` when one is given (`--unmatched-report`), before a run that matched no
-/// variant refuses.
+/// variant refuses. `genome_build` is what the user states for the genotypes (`--build`); without
+/// it, the header's contig lengths tell their build.
 pub fn score_vcf_streaming_reporting(
     input_path: &Path,
     score_files: &[PathBuf],
     keep: Option<&Path>,
     score_regions: Option<&std::collections::HashMap<String, GenomicRegion>>,
     unmatched_report: Option<&Path>,
+    genome_build: Option<GenomeBuild>,
 ) -> Result<NativeVcfScoreResult, Box<dyn Error + Send + Sync>> {
-    let (score_names, rules_by_key) =
+    let (score_names, mut rules_by_key) =
         load_score_rules(score_files, score_regions, unmatched_report.is_some())?;
+    rules_by_key.builds.settle(genome_build)?;
     let source = open_variant_source(input_path)?;
     let mut result =
         stream::score_source(source, input_path, keep, score_names, &rules_by_key, MemoryBudget::default)?;
@@ -367,6 +377,7 @@ pub fn score_vcf_streaming_reporting(
             .map_err(|err| format!("Could not write the unmatched report '{}': {err}", path.display()))?;
         eprintln!("> Unmatched score rows written to {}", path.display());
     }
+    weights::report_matched(&result.score_names, &rules_by_key.totals, result.score_variant_counts.iter());
     require_overlap(result, input_path)
 }
 
@@ -3021,7 +3032,12 @@ fn load_score_rules(
         let (effect, other) = &weights.pairs()[weight.pair as usize];
         rules.push_drop(weight.key, (effect, other), weight.column as usize, *reason);
     }
-    Ok((weights.names, rules.finish()))
+    let rules = ScoreRules {
+        totals: weights.totals(),
+        builds: weights.builds,
+        ..rules.finish()
+    };
+    Ok((weights.names, rules))
 }
 
 #[derive(Debug, Clone, Copy)]

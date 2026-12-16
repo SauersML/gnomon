@@ -83,6 +83,11 @@ N, or a PGS Catalog flag says that its weight is not additive (`is_dominant`,
 `is_recessive`) or not for one variant (`is_interaction`, `is_haplotype`,
 `is_diplotype`). A weight that is not a finite number stops the run.
 
+A PGS Catalog file says which genome build its positions are on. The run stops when the
+genotypes are on another one, which `--build`, the contig lengths of a VCF or BCF header,
+or a `.bim` position past the end of a chromosome shows. `--build` wins over the other
+two. For each score the run prints how many of its weights matched a variant.
+
 #### Reference panels
 
 `--panel PANEL.vcf` places each SNV call of a DTC file or a single-sample VCF or BCF on

@@ -12,6 +12,7 @@ use super::{
     decode_vcf_line, grown_bytes, inflate_bgzf_block, is_bgzf_header, is_skippable_record,
     native_result, resolve_keep_indices,
 };
+use crate::assembly::build_with_lengths;
 use crate::score::pipeline::{MemoryBudget, format_bytes, thread_stack_bytes};
 use crate::score::types::parse_chromosome_label;
 use crate::shared::files::{VariantCompression, VariantFormat, VariantSource};
@@ -300,6 +301,12 @@ pub(super) fn score_source(
     }
     .warned(input_path);
     bytes.consume(header_len);
+    let lengths = header.contigs().iter().filter_map(|(name, contig)| {
+        Some((parse_chromosome_label(name).ok()?, u32::try_from(contig.length()?).ok()?))
+    });
+    if let Some(build) = build_with_lengths(lengths) {
+        rules_by_key.builds.check(build, "by the contig lengths of the header")?;
+    }
     let (layout, format_name) = match format {
         VariantFormat::Vcf => (Layout::Vcf, "VCF"),
         VariantFormat::Bcf => (Layout::Bcf(&header), "BCF"),

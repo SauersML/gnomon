@@ -7,6 +7,8 @@
 //! A row that cannot be scored is left out on its own, counted by reason. A weight that is not a
 //! finite number, or a table's position that is not a number, fails the run.
 
+use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::chromosome_length;
 use crate::score::types::{GenomicRegion, parse_chromosome_label};
 use crate::score::unmatched::Unmatched;
 use ahash::AHashMap;
@@ -45,6 +47,7 @@ pub(crate) struct Weights {
     pub(crate) left_out: Vec<(Weight, Unmatched)>,
     /// The scores whose region holds none of their weights.
     pub(crate) empty_regions: Vec<String>,
+    pub(crate) builds: StatedBuilds,
     files: Vec<PathBuf>,
     pairs: Pairs,
     skipped: Skipped,
@@ -93,7 +96,10 @@ impl Weights {
         let mut all = Self::default();
         let blocks = || tables.iter().flat_map(|(_, table)| &table.blocks);
         all.weights.reserve_exact(blocks().map(|block| block.weights.len()).sum());
-        for (_, table) in tables {
+        for (path, table) in tables {
+            if let Some(build) = table.build {
+                all.builds.0.entry(build).or_insert_with(|| path.clone());
+            }
             let columns: Vec<u32> = table.names.iter().map(|name| columns[name.as_str()]).collect();
             for block in table.blocks {
                 let pairs: Vec<u32> =
@@ -147,6 +153,80 @@ impl Weights {
             eprintln!("> Warning: score '{name}' has no weights within the requested region.");
         }
     }
+
+    /// How many weights each score has.
+    pub(crate) fn totals(&self) -> Vec<u64> {
+        let mut totals = vec![0; self.names.len()];
+        for weight in &self.weights {
+            totals[weight.column as usize] += 1;
+        }
+        totals
+    }
+}
+
+/// Tells the user how many variants each score was matched to, of its `totals` weights: every score
+/// of a few, and of many those with the smallest share.
+pub(crate) fn report_matched<'a>(names: &[String], totals: &[u64], counts: impl Iterator<Item = &'a u32>) {
+    const SHOWN: usize = 10;
+    let share = |count: u32, total: u64| f64::from(count) / total.max(1) as f64;
+    let mut scores: Vec<_> = names.iter().zip(totals).zip(counts).collect();
+    if scores.len() > SHOWN {
+        scores.sort_by(|((_, a), i), ((_, b), j)| share(**i, **a).total_cmp(&share(**j, **b)));
+        scores.truncate(SHOWN);
+        eprintln!("> The {SHOWN} of {} scores with the smallest share of their weights matched:", names.len());
+    }
+    for ((name, total), count) in scores {
+        eprintln!("> Score '{name}': {count} of {total} weights matched ({:.1}%).", 100.0 * share(*count, *total));
+    }
+}
+
+/// The genome builds score files say their positions are on, each with the first file that says so.
+#[derive(Debug, Default)]
+pub(crate) struct StatedBuilds(BTreeMap<u8, PathBuf>);
+
+impl StatedBuilds {
+    /// Refuses a file on another build than the user states for the genotypes. The statement
+    /// stands: what the genotypes themselves show is not held against the files after it.
+    pub(crate) fn settle(&mut self, stated: Option<GenomeBuild>) -> Result<(), String> {
+        let Some(stated) = stated else {
+            return Ok(());
+        };
+        let build = match stated {
+            GenomeBuild::Grch37 => 37,
+            GenomeBuild::Grch38 => 38,
+        };
+        self.check(build, "--build")?;
+        self.0.clear();
+        Ok(())
+    }
+
+    /// Refuses a file on another build than `genotypes`, which `source` tells.
+    pub(crate) fn check(&self, genotypes: u8, source: &str) -> Result<(), String> {
+        self.0.iter().find(|(build, _)| **build != genotypes).map_or(Ok(()), |(build, path)| {
+            Err(contradiction(*build, path, &format!("the genotypes are on {} ({source})", build_name(genotypes))))
+        })
+    }
+
+    /// Refuses a file whose build has no such position as `key`, one of the genotypes'.
+    pub(crate) fn check_position(&self, key: (u8, u32)) -> Result<(), String> {
+        let past_end = |build: u8| chromosome_length(build, key.0).is_some_and(|length| key.1 > length);
+        self.0.iter().find(|(build, _)| past_end(**build)).map_or(Ok(()), |(build, path)| {
+            let why = format!("the genotypes have a variant at {}:{}, past the end of that chromosome there", key.0, key.1);
+            Err(contradiction(*build, path, &why))
+        })
+    }
+}
+
+fn build_name(build: u8) -> String {
+    if build == 36 { "NCBI36".to_string() } else { format!("GRCh{build}") }
+}
+
+fn contradiction(build: u8, path: &Path, why: &str) -> String {
+    format!(
+        "Score file '{}' is on {}, but {why}. Use the score's file for the genotypes' build: the PGS Catalog has one for GRCh37 and one for GRCh38. If the genotypes' build is not what it seems, state it with --build.",
+        path.display(),
+        build_name(build),
+    )
 }
 
 /// Allele pairs, each held once: a file of SNVs names a dozen.
@@ -189,6 +269,8 @@ impl Skipped {
 /// One file's scores, with its rows in blocks in file order.
 struct Table {
     names: Vec<String>,
+    /// The genome build the file says its positions are on.
+    build: Option<u8>,
     blocks: Vec<Block>,
 }
 
@@ -372,7 +454,7 @@ fn read_table(
         .collect();
     parsed.sort_by_key(|(first_line, _)| *first_line);
     let blocks = parsed.into_iter().map(|(_, block)| block).collect::<Result<_, _>>()?;
-    Ok(Some(Table { names, blocks }))
+    Ok(Some(Table { names, build: harmonized_build.or(original_build), blocks }))
 }
 
 /// The number of a genome build a PGS Catalog header names.
@@ -672,6 +754,29 @@ mod tests {
         assert_eq!(rows(&same), ["1:200 A G PGS_T 0.7", "1:900 A G PGS_T 0.5"]);
         let original = read("s.txt", &text.replace("#HmPOS_build=GRCh38\n", "")).unwrap();
         assert_eq!(rows(&original), ["1:100 A G PGS_T 0.5", "1:200 A G PGS_T 0.7"]);
+    }
+
+    #[test]
+    fn a_file_on_another_build_than_the_genotypes_is_refused() {
+        let columns = "chr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\thm_chr\thm_pos";
+        let text = catalog(columns, "1\t100\tA\tG\t0.5\t1\t900\n");
+        // Its positions are the harmonized ones, on GRCh38.
+        let mut lifted = read("s.txt", &text).unwrap().builds;
+        assert_eq!(lifted.check(38, "header"), Ok(()));
+        assert!(lifted.check(37, "header").unwrap_err().contains("is on GRCh38, but the genotypes are on GRCh37 (header)"));
+        // Chromosome 1 ends at 248,956,422 in GRCh38 and at 249,250,621 in GRCh37.
+        assert_eq!(lifted.check_position((1, 248_956_422)), Ok(()));
+        assert!(lifted.check_position((1, 248_956_423)).unwrap_err().contains("1:248956423"));
+        let mut original = read("s.txt", &text.replace("#HmPOS_build=GRCh38\n", "")).unwrap().builds;
+        assert_eq!(original.check_position((1, 248_956_423)), Ok(()));
+        assert!(original.check_position((17, 83_257_441)).unwrap_err().contains("is on GRCh37"));
+
+        assert!(original.settle(Some(GenomeBuild::Grch38)).is_err());
+        assert_eq!(lifted.settle(Some(GenomeBuild::Grch38)), Ok(()));
+        assert_eq!(lifted.check_position((1, 248_956_423)), Ok(()));
+        let unstated = read("s.tsv", "variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n").unwrap();
+        assert_eq!(unstated.builds.check(37, "header"), Ok(()));
+        assert_eq!(unstated.totals(), [1]);
     }
 
     #[test]

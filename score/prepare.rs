@@ -8,6 +8,7 @@
 // blueprint." It now uses a low-memory, high-throughput streaming merge-join
 // algorithm to handle genome-scale data.
 
+use crate::adapt_plink2::GenomeBuild;
 use crate::pipeline_error::PipelineError;
 use crate::score::cells::{ExactPlan, PlanError};
 use crate::score::io::{TextSource, open_plink_text_source, open_text_source};
@@ -18,7 +19,7 @@ use crate::score::types::{
 };
 use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
 use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
-use crate::score::weights::Weights;
+use crate::score::weights::{self, Weights};
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -1095,6 +1096,8 @@ pub enum PrepError {
     /// to variants in the genotype data.
     NoOverlappingVariants(MergeDiagnosticInfo),
     GenomeBuildMismatch,
+    /// A score file is on another genome build than the genotypes.
+    OtherBuild(String),
     DisjointChromosomes,
     AmbiguousReconciliation(String),
     /// `--blocks` names a partition the run cannot use.
@@ -1116,13 +1119,16 @@ pub fn prepare_for_computation(
         None,
         None,
         None,
+        None,
     )
 }
 
 /// [`prepare_for_computation`], expanding every score over `blocks` when one is
 /// given (`--blocks`); `blocks_max` is the `--blocks-max` limit. With `unmatched_report`
 /// (`--unmatched-report`), the score weights the plan does not score are written there, and a
-/// saved plan, which does not hold them, is compiled again.
+/// saved plan, which does not hold them, is compiled again. `genome_build` is what the user states
+/// for the genotypes (`--build`).
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_for_computation_with_blocks(
     fileset_prefixes: &[PathBuf],
     score_files: &[PathBuf],
@@ -1131,10 +1137,18 @@ pub fn prepare_for_computation_with_blocks(
     blocks: Option<&blocks::BlockPartition>,
     blocks_max: Option<usize>,
     unmatched_report: Option<&Path>,
+    genome_build: Option<GenomeBuild>,
 ) -> Result<PreparationResult, PrepError> {
     let filesets = build_fileset_paths(fileset_prefixes)?;
-    let weights = Weights::read(score_files, score_regions, unmatched_report.is_some()).map_err(PrepError::Parse)?;
+    let mut weights =
+        Weights::read(score_files, score_regions, unmatched_report.is_some()).map_err(PrepError::Parse)?;
     weights.report();
+    weights.builds.settle(genome_build).map_err(PrepError::OtherBuild)?;
+    // Each score's own column comes before those of its blocks.
+    let report_matched = |counts: &[u32]| {
+        let own = counts.iter().step_by(blocks.map_or(1, |partition| partition.columns_per_score()));
+        weights::report_matched(&weights.names, &weights.totals(), own);
+    };
     // The plan cache only saves time. A plan that cannot be hashed, read, trusted or
     // held within this machine's memory budget is compiled again instead.
     let cache =
@@ -1160,6 +1174,7 @@ pub fn prepare_for_computation_with_blocks(
                     let base_scores = plan.names.len() / partition.columns_per_score();
                     partition.check_block_budget(blocks_max, base_scores, iids.len())?;
                 }
+                report_matched(&plan.counts);
                 return assemble_preparation(
                     plan,
                     &filesets,
@@ -1187,6 +1202,7 @@ pub fn prepare_for_computation_with_blocks(
         BimRowOrder::Streamed,
         unmatched_report,
     )?;
+    report_matched(&prep.score_variant_counts);
     if clean && let Some(cache) = &cache {
         // Rehash after compilation so a changed source cannot be published
         // under the digest taken before the compiler opened its readers. A
@@ -1289,6 +1305,12 @@ fn prepare_for_computation_with_retry(
     // them, are joined as slices. Anything else walks the stream.
     let plain_rows = if streaming_join_forced() { None } else { bim_rows.plain_records() };
     if let Some(bim) = plain_rows {
+        if let Some(error) = bim
+            .iter()
+            .find_map(|run| run.par_iter().find_map_first(|row| weights.builds.check_position(row.key).err()))
+        {
+            return Err(PrepError::OtherBuild(error));
+        }
         join_sorted_slices(&bim, &scores, &mut outputs, &mut effect_only_matches)?;
         if outputs.required_bim_indices.is_empty() {
             // Only a join that matched nothing reports what it walked past, so
@@ -1321,7 +1343,11 @@ fn prepare_for_computation_with_retry(
             outputs.sort_rows_by_bim_index()?;
         }
     } else {
-        let mut bim_iter = bim_rows.by_ref().peekable();
+        let on_build = |row: KeyedBimRecord| match weights.builds.check_position(row.key) {
+            Ok(()) => Ok(row),
+            Err(error) => Err(PrepError::OtherBuild(error)),
+        };
+        let mut bim_iter = bim_rows.by_ref().map(|row| row.and_then(on_build)).peekable();
         join_streams(
             &mut bim_iter,
             &scores,
@@ -3360,7 +3386,7 @@ impl Display for PrepError {
                     "\nTIP: Please check for inconsistencies between your files."
                 )
             }
-            PrepError::AmbiguousReconciliation(s) => write!(f, "{s}"),
+            PrepError::AmbiguousReconciliation(s) | PrepError::OtherBuild(s) => write!(f, "{s}"),
             PrepError::Blocks(s) => write!(f, "--blocks: {s}"),
             PrepError::Invariant(s) => write!(f, "Internal invariant violation: {s}"),
         }

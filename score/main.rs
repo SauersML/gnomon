@@ -217,6 +217,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
     if let Some(report) = args.unmatched_report.as_deref() {
         ensure_output_absent(report)?;
     }
+    let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
     let blocks = match args.blocks.as_deref() {
         Some(arg) => Some(BlockPartition::parse_arg(arg).map_err(|e| format!("--blocks: {e}"))?),
         None => None,
@@ -290,6 +291,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
                 Some(&score_regions_map)
             },
             args.unmatched_report.as_deref(),
+            genome_build,
         )?;
         eprintln!(
             "> Native VCF scoring complete in {:.2?}. Found {} individuals to score and {} overlapping score variants across {} score(s).",
@@ -352,7 +354,6 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         },
         conversion_dir.as_deref(),
     )?;
-    let genome_build = args.build.as_deref().map(GenomeBuild::parse).transpose()?;
 
     let fileset_prefixes = resolve_filesets(&effective_input_path)?;
     // A converted input's default results and downloads keep their place in its cache
@@ -395,6 +396,7 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         blocks.as_ref(),
         args.blocks_max,
         args.unmatched_report.as_deref(),
+        genome_build,
     )?;
     let memory_budget = MemoryBudget::default();
     pipeline::preflight_memory(&prep_result, memory_budget)?;
@@ -585,6 +587,7 @@ fn run_preparation_phase(
     blocks: Option<&BlockPartition>,
     blocks_max: Option<usize>,
     unmatched_report: Option<&Path>,
+    genome_build: Option<GenomeBuild>,
 ) -> Result<Arc<PreparationResult>, Box<dyn Error + Send + Sync>> {
     if fileset_prefixes.len() > 1 {
         eprintln!(
@@ -606,6 +609,7 @@ fn run_preparation_phase(
         blocks,
         blocks_max,
         unmatched_report,
+        genome_build,
     )
     .map_err(|e| Box::new(e) as Box<dyn Error + Send + Sync>)?;
 

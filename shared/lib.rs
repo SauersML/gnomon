@@ -20,6 +20,7 @@ pub mod pipeline_error;
 /// The stderr logger the command-line programs install, so library warnings print.
 pub mod logging;
 
+pub(crate) mod assembly;
 pub(crate) mod genotype_table;
 
 pub mod files;
