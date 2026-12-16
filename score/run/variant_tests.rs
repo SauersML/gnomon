@@ -567,8 +567,8 @@ fn a_directory_of_parts_scores_as_one_file() {
     assert!(refused.contains("does not list the samples"), "{refused}");
 }
 
-/// The account of matched rows takes a row's weight as its file gives it, also of a recessive row on
-/// MT, which adds nothing to anybody.
+/// The account of matched rows takes a row's weight as its file gives it, though a dominant one is
+/// held as two halves. On MT a recessive row counts the one copy there is.
 #[test]
 fn a_row_has_its_whole_weight_in_the_account() {
     let dir = tempfile::tempdir().unwrap();
@@ -580,7 +580,7 @@ fn a_row_has_its_whole_weight_in_the_account() {
     std::fs::write(&table, format!("#pgs_id=P\n{columns}\n{rows}")).unwrap();
     let mut source = VariantCalls::open(&cohort).unwrap();
     let scored = score(&mut source, &ScoreFiles::new(&[table]), &Options::default()).unwrap();
-    assert_eq!(numbers(&scored), (vec![2], vec![0], vec![2.0]));
+    assert_eq!(numbers(&scored), (vec![2], vec![0], vec![6.0]));
     let rows = |count, weight| vec![Rows { count, weight }];
     assert_eq!(scored.coverage, Coverage { all: rows(4, 17.0), matched: rows(2, 6.0) });
 }

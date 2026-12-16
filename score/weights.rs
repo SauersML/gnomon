@@ -63,8 +63,6 @@ pub(crate) enum Factor {
     HalfCopies,
     /// Half of `min(d, 2 - d)`, which is 1 where a person's two alleles differ and 0 where they don't.
     Unlike,
-    /// 0: of a recessive row on Y or MT, where nobody has two copies.
-    Nothing,
 }
 
 /// How many copies of its effect allele a row needs. As in `plink2 --score`, a dominant row counts
@@ -301,7 +299,6 @@ impl Weight {
     /// `plink2 --score` counts them.
     pub(crate) fn per_copy(&self) -> (i64, i16) {
         match (self.factor, self.chromosome) {
-            (Factor::Nothing, _) => (0, 0),
             (Factor::HalfCopies | Factor::Unlike, _) | (Factor::Copies, 24 | 26) => half(self.digits, self.exponent),
             (Factor::Copies, _) => (self.digits, self.exponent),
         }
@@ -785,9 +782,8 @@ impl Reader<'_> {
                     )
                 })?;
                 let (factor, unlike) = match (inheritance, key.0) {
-                    // Y and MT have one copy to count.
-                    (Inheritance::Additive, _) | (Inheritance::Dominant, 24 | 26) => (Factor::Copies, None),
-                    (Inheritance::Recessive, 24 | 26) => (Factor::Nothing, None),
+                    // With the one copy of Y and MT the three are the same.
+                    (Inheritance::Additive, _) | (_, 24 | 26) => (Factor::Copies, None),
                     (Inheritance::Dominant, _) => (Factor::HalfCopies, Some(digits)),
                     (Inheritance::Recessive, _) => (Factor::HalfCopies, Some(-digits)),
                 };
@@ -1160,7 +1156,7 @@ mod tests {
                 (5, Factor::Copies, (5, 0)),
                 // Of two written copies.
                 (3, Factor::Copies, (15, -2)),
-                (4, Factor::Nothing, (0, 0)),
+                (4, Factor::Copies, (15, -2)),
             ]
         );
         let error = read("A\tG\t2\t1\t1\tTRUE\tTRUE\n").unwrap_err();

@@ -121,10 +121,6 @@ impl VariantFile {
         self.object.path()
     }
 
-    pub(crate) fn format(&self) -> VariantFormat {
-        self.format
-    }
-
     /// Whether the header lists the FORMAT field `key`.
     pub(crate) fn lists_format(&self, key: &str) -> bool {
         self.header.formats().contains_key(key)
@@ -471,7 +467,7 @@ pub(crate) mod tests {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).expect("write");
             let mut file = VariantFile::open(&path).expect("open");
-            assert_eq!(file.format(), VariantFormat::Vcf, "{name}");
+            assert_eq!(file.format, VariantFormat::Vcf, "{name}");
             file.scan();
             assert_eq!(rest(&mut file), records(&text), "{name}");
         }
