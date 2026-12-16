@@ -13,23 +13,19 @@
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use gnomon::adapt_plink2::GenomeBuild;
-use gnomon::calibrate::data::{detect_link_function, load_prediction_data, load_training_data};
-use gnomon::calibrate::estimate::{train_model, train_survival_model};
+use gnomon::calibrate::estimate::train_model;
 use gnomon::calibrate::model::{
     LatentLaw, ModelConfig, ModelFamily, PcSmoothConfig, SmoothConfig, SurvivalModelConfig,
     SurvivalTimeWiggleConfig, TrainedModel,
 };
 use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
-use gnomon::calibrate::survival_data::{
-    has_survival_columns, load_survival_prediction_data, load_survival_training_data,
-};
+use gnomon::calibrate::table::{has_survival_columns, load_prediction_table, load_training_table};
 use gnomon::map::LdWindow;
 use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
 use gnomon::score::genotype_convert::{InputFormat, detect_input_format, ensure_plink_format};
 use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
 use gnomon::terms::{Sex, infer_sex_to_tsv, infer_sex_to_tsv_at};
-use ndarray::ArrayView1;
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -286,14 +282,21 @@ enum LatentLawArg {
 
 #[derive(Args)]
 struct TrainArgs {
-    /// Tab-separated table with phenotype, score, sex and PC1, PC2, ... columns. A survival table has
-    /// age_entry, age_exit, event_target and event_competing in place of phenotype
+    /// TSV, CSV or Parquet table with phenotype, score, sex and PC1, PC2, ... columns. A survival table
+    /// has age_entry, age_exit, event_target and event_competing in place of phenotype. A weights
+    /// column weights the rows
     #[arg(value_name = "TABLE")]
     table: String,
 
     /// Number of leading principal components to use
     #[arg(long, value_name = "N")]
     num_pcs: usize,
+
+    /// Further columns that the risk and the score's effect may depend on, such as age. Numbers get
+    /// a smooth, a 0/1 column a linear effect, and text one effect per label. `infer` needs the same
+    /// columns
+    #[arg(long, value_name = "COLUMN,...", value_delimiter = ',')]
+    covariates: Vec<String>,
 
     /// Write PREFIX.model.json [default: model.json in the working directory]
     #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
@@ -349,8 +352,8 @@ struct SurvivalArgs {
 
 #[derive(Args)]
 struct InferArgs {
-    /// Tab-separated table with sample_id, score, sex and PC1, PC2, ... columns, and entry and
-    /// exit ages for a survival model
+    /// TSV, CSV or Parquet table with sample_id, score, sex, PC1, PC2, ... and the model's covariates,
+    /// and age_entry and age_exit for a survival model
     #[arg(value_name = "TABLE")]
     table: String,
 
@@ -543,60 +546,44 @@ fn run_train(args: TrainArgs) -> CliResult {
         LatentLawArg::Empirical => LatentLaw::Empirical,
         LatentLawArg::StandardNormal => LatentLaw::StandardNormal,
     };
-    let pgs_basis_config = SmoothConfig {
-        num_centers: args.pgs_centers,
-    };
-    let model = if survival {
-        let bundle = load_survival_training_data(&args.table, args.num_pcs)?;
+    let table = load_training_table(&args.table, survival, args.num_pcs, &args.covariates)?;
+    if !table.ignored.is_empty() {
         eprintln!(
-            "Training a survival model on {} samples with {} PCs",
-            bundle.data.age_entry.len(),
-            bundle.data.pcs.ncols()
+            "Not used: {}. Name a column with --covariates to use it.",
+            table.ignored.join(", ")
         );
-        let options = args.survival;
-        let time_wiggle = options
-            .survival_time_wiggle
-            .then(|| SurvivalTimeWiggleConfig {
-                num_knots: options.survival_time_wiggle_knots,
-                degree: options.survival_time_wiggle_degree,
-                penalty_order: options.survival_time_wiggle_penalty_order,
-                double_penalty: options.survival_time_wiggle_double_penalty.then_some(true),
-            });
-        let config = ModelConfig {
-            model_family: ModelFamily::Survival,
-            pgs_basis_config,
-            pgs_range: range(bundle.data.pgs.view()),
-            pcs: PcSmoothConfig::for_pcs(bundle.data.pcs.ncols()),
-            latent_law,
-            survival: Some(SurvivalModelConfig {
-                baseline_knots: options.survival_baseline_knots,
-                baseline_degree: options.survival_baseline_degree,
-                time_wiggle,
-            }),
-        };
-        let model = train_survival_model(&bundle, &config)?;
-        if let Some(obstacle) = model.absolute_risk_obstacle() {
-            eprintln!("Warning: this model predicts net risk only, not absolute risk: {obstacle}");
-        }
-        model
-    } else {
-        let data = load_training_data(&args.table, args.num_pcs)?;
-        let link = detect_link_function(data.y.view())?;
-        eprintln!(
-            "Training a model with link {link:?} on {} samples with {} PCs",
-            data.y.len(),
-            data.pcs.ncols()
-        );
-        let config = ModelConfig {
-            model_family: ModelFamily::Gam(link),
-            latent_law,
-            pgs_basis_config,
-            pcs: PcSmoothConfig::for_pcs(args.num_pcs),
-            pgs_range: range(data.p.view()),
-            ..Default::default()
-        };
-        train_model(&data, &config)?
+    }
+    for role in table.covariate_roles() {
+        eprintln!("Covariate {role}");
+    }
+    eprintln!("Training on {} samples with {} PCs: {:?}", table.rows(), table.num_pcs, table.family);
+    let options = args.survival;
+    let time_wiggle = options
+        .survival_time_wiggle
+        .then_some(SurvivalTimeWiggleConfig {
+            num_knots: options.survival_time_wiggle_knots,
+            degree: options.survival_time_wiggle_degree,
+            penalty_order: options.survival_time_wiggle_penalty_order,
+            double_penalty: options.survival_time_wiggle_double_penalty.then_some(true),
+        });
+    let config = ModelConfig {
+        model_family: table.family.clone(),
+        pgs_basis_config: SmoothConfig {
+            num_centers: args.pgs_centers,
+        },
+        pcs: PcSmoothConfig::for_pcs(table.num_pcs),
+        covariates: table.covariates.clone(),
+        latent_law,
+        survival: SurvivalModelConfig {
+            baseline_knots: options.survival_baseline_knots,
+            baseline_degree: options.survival_baseline_degree,
+            time_wiggle,
+        },
     };
+    let model = train_model(&table, &config)?;
+    if survival && let Some(obstacle) = model.absolute_risk_obstacle() {
+        eprintln!("Warning: this model predicts net risk only, not absolute risk: {obstacle}");
+    }
     let path = output.to_str().ok_or("--out is not valid Unicode")?;
     model.save(path)?;
     println!("{path}");
@@ -606,37 +593,17 @@ fn run_train(args: TrainArgs) -> CliResult {
 fn run_infer(args: InferArgs) -> CliResult {
     let output = calibration_output(args.out.as_deref(), "predictions.tsv")?;
     let model = TrainedModel::load(&args.model)?;
-    let num_pcs = model.config.pcs.num_pcs;
+    let table = load_prediction_table(&args.table, &model)?;
+    eprintln!("Predicting {} samples", table.sample_ids.len());
     match &model.config.model_family {
         ModelFamily::Gam(link) => {
-            let data = load_prediction_data(&args.table, num_pcs)?;
-            eprintln!("Predicting {} samples from {num_pcs} PCs", data.p.len());
-            let p = model.predict_detailed(data.p.view(), data.sex.view(), data.pcs.view())?;
+            let prediction = model.predict(&table)?;
             write_atomically(&output, |writer| {
-                write_predictions(
-                    writer,
-                    &data.sample_ids,
-                    p.signed_dist.as_ref(),
-                    &p.eta,
-                    &p.mean,
-                    p.se_eta.as_ref(),
-                    *link,
-                )
+                write_predictions(writer, &table.sample_ids, &prediction, *link)
             })?;
         }
         ModelFamily::Survival => {
-            let data = load_survival_prediction_data(&args.table, num_pcs)?;
-            eprintln!(
-                "Predicting {} samples from {num_pcs} PCs",
-                data.age_entry.len()
-            );
-            let prediction = model.predict_survival(
-                data.age_entry.view(),
-                data.age_exit.view(),
-                data.pgs.view(),
-                data.sex.view(),
-                data.pcs.view(),
-            )?;
+            let prediction = model.predict_survival(&table)?;
             if let Some(obstacle) = model.absolute_risk_obstacle() {
                 eprintln!(
                     "Warning: absolute_risk is NA, and the other risks are net of the competing event: \
@@ -644,19 +611,12 @@ fn run_infer(args: InferArgs) -> CliResult {
                 );
             }
             write_atomically(&output, |writer| {
-                write_survival_predictions(writer, &data, &prediction)
+                write_survival_predictions(writer, &table, &prediction)
             })?;
         }
     }
     println!("{}", output.display());
     Ok(())
-}
-
-fn range(data: ArrayView1<f64>) -> (f64, f64) {
-    data.iter()
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &value| {
-            (low.min(value), high.max(value))
-        })
 }
 
 #[cfg(test)]
