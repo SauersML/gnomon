@@ -13,7 +13,7 @@
 use crate::assembly::chromosome_length;
 use crate::adapt_plink2::GenomeBuild;
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
-use crate::score::unmatched::Unmatched;
+use crate::score::unmatched::{Rows, Unmatched};
 use ahash::AHashMap;
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
@@ -73,8 +73,8 @@ pub(crate) struct Weights {
     pub(crate) groups: Vec<RangeInclusive<u8>>,
     /// How many weights each chromosome has.
     by_chromosome: Vec<u64>,
-    /// How many weights each score has.
-    pub(crate) totals: Vec<u64>,
+    /// All the rows of each score within its region.
+    pub(crate) rows: Vec<Rows>,
     /// For `--unmatched-report`, the weights left out here that have a position.
     pub(crate) left_out: Vec<(Weight, Unmatched)>,
     /// The scores whose region holds none of their weights.
@@ -127,7 +127,7 @@ impl Weights {
         let names: Vec<String> = owners.into_iter().map(|(name, _)| name.clone()).collect();
         let columns: AHashMap<&str, u32> = names.iter().map(String::as_str).zip(0..).collect();
 
-        let mut all = Self { totals: vec![0; names.len()], ..Self::default() };
+        let mut all = Self { rows: vec![Rows::default(); names.len()], ..Self::default() };
         for (path, table) in &mut tables {
             if let Some(build) = table.build {
                 all.builds.0.entry(build).or_insert_with(|| path.clone());
@@ -142,8 +142,10 @@ impl Weights {
                 for (reason, (count, examples)) in std::mem::take(&mut block.skipped.0) {
                     all.skipped.add(reason, count, &examples);
                 }
-                for (&column, total) in columns.iter().zip(&block.totals) {
-                    all.totals[column as usize] += total;
+                for (&column, rows) in columns.iter().zip(&block.rows) {
+                    let all = &mut all.rows[column as usize];
+                    all.count += rows.count;
+                    all.weight += rows.weight;
                 }
             }
         }
@@ -158,8 +160,8 @@ impl Weights {
             all.empty_regions = all
                 .names
                 .iter()
-                .zip(&all.totals)
-                .filter(|(name, total)| **total == 0 && regions.contains_key(*name))
+                .zip(&all.rows)
+                .filter(|(name, rows)| rows.count == 0 && regions.contains_key(*name))
                 .map(|(name, _)| name.clone())
                 .collect();
         }
@@ -287,22 +289,6 @@ fn groups(by_chromosome: &[u64], most: u64) -> Vec<RangeInclusive<u8>> {
     groups
 }
 
-/// Tells the user how many variants each score was matched to, of its `totals` weights: every score
-/// of a few, and of many those with the smallest share.
-pub(crate) fn report_matched<'a>(names: &[String], totals: &[u64], counts: impl Iterator<Item = &'a u32>) {
-    const SHOWN: usize = 10;
-    let share = |count: u32, total: u64| f64::from(count) / total.max(1) as f64;
-    let mut scores: Vec<_> = names.iter().zip(totals).zip(counts).collect();
-    if scores.len() > SHOWN {
-        scores.sort_by(|((_, a), i), ((_, b), j)| share(**i, **a).total_cmp(&share(**j, **b)));
-        scores.truncate(SHOWN);
-        eprintln!("> The {SHOWN} of {} scores with the smallest share of their weights matched:", names.len());
-    }
-    for ((name, total), count) in scores {
-        eprintln!("> Score '{name}': {count} of {total} weights matched ({:.1}%).", 100.0 * share(*count, *total));
-    }
-}
-
 /// The genome builds score files say their positions are on, each with the first file that says so.
 #[derive(Debug, Default)]
 pub(crate) struct StatedBuilds(BTreeMap<u8, PathBuf>);
@@ -407,8 +393,8 @@ struct Table {
 #[derive(Default)]
 struct Block {
     weights: Vec<Weight>,
-    /// How many weights each of the file's scores has here.
-    totals: Vec<u64>,
+    /// All the rows each of the file's scores has here, within its region.
+    rows: Vec<Rows>,
     left_out: Vec<(Weight, Unmatched)>,
     pairs: Pairs,
     skipped: Skipped,
@@ -670,7 +656,7 @@ impl Reader<'_> {
             let before = memchr::memchr_iter(b'\n', &bytes[..error.valid_up_to()]).count() as u64;
             format!("Score file '{}' line {}: not UTF-8 text.", self.path.display(), first_line + before)
         })?;
-        let mut block = Block { totals: vec![0; self.regions.len()], ..Block::default() };
+        let mut block = Block { rows: vec![Rows::default(); self.regions.len()], ..Block::default() };
         let mut fields = Vec::new();
         for (line_number, line) in (first_line..).zip(text.split('\n')) {
             if line.starts_with('#') || line.trim().is_empty() {
@@ -727,14 +713,15 @@ impl Reader<'_> {
                     )
                 })?;
                 let weight = Weight { key, pair, column, value };
-                let why = if unknown_other {
-                    Unmatched::NoOtherAllele
-                } else if region.is_some_and(|region| !region.contains(key)) {
+                let why = if region.is_some_and(|region| !region.contains(key)) {
                     Unmatched::OutsideRegion
                 } else {
-                    block.weights.push(weight);
-                    block.totals[column as usize] += 1;
-                    continue;
+                    block.rows[column as usize].add(value);
+                    if !unknown_other {
+                        block.weights.push(weight);
+                        continue;
+                    }
+                    Unmatched::NoOtherAllele
                 };
                 if self.keep_left_out {
                     block.left_out.push((weight, why));
@@ -988,7 +975,7 @@ mod tests {
         for (most, groups) in [(8, vec![0..=22, 23..=255]), (4, vec![0..=1, 2..=2, 3..=255]), (0, vec![0..=1, 2..=2, 3..=22, 23..=255])] {
             let (again, some) = read(most);
             assert_eq!((again, &some.groups, some.held.is_some()), (rows.clone(), &groups, false), "{most}");
-            assert_eq!((&some.totals, some.chromosomes().collect::<Vec<_>>()), (&all.totals, vec![1, 2, 3, 23]));
+            assert_eq!((&some.rows, some.chromosomes().collect::<Vec<_>>()), (&all.rows, vec![1, 2, 3, 23]));
         }
 
         // A row added between the readings, with a known score and alleles.
@@ -1019,7 +1006,7 @@ mod tests {
         assert_eq!(lifted.check_position((1, 248_956_423)), Ok(()));
         let unstated = read("s.tsv", "variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n").unwrap();
         assert_eq!(unstated.builds.check(37, "header"), Ok(()));
-        assert_eq!(unstated.totals, [1]);
+        assert_eq!(unstated.rows, [Rows { count: 1, weight: 1.0 }]);
     }
 
     #[test]

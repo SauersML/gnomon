@@ -42,7 +42,8 @@ awk '{print $2}' arrays.fam | head -n 256 > keep.txt
 
 By default the results land beside the genotypes as `<genotypes>_<score stem>.sscore`
 (`arrays_score.sscore` for the first run above), or in the working directory for
-`gs://` and `https://` inputs. gnomon refuses to overwrite an existing `.sscore`.
+`gs://` and `https://` inputs. gnomon refuses to overwrite an existing `.sscore`. Beside it,
+under the same name, goes `.matched.tsv` (see [Matched score rows](#matched-score-rows)).
 
 `--out PREFIX` writes the results to `PREFIX.sscore` instead. Everything else the run
 keeps goes into `gnomon_score_cache/` under PREFIX's directory: downloaded PGS Catalog
@@ -91,8 +92,17 @@ others, and the `.sscore` header then has a line for each such score,
 A PGS Catalog file says which genome build its positions are on. The run stops when the
 genotypes are on another one. `--build` says so, or else the conversion of a consumer file
 or of a `--panel` input (always to GRCh38 without `--build`), the contig lengths of a VCF or
-BCF header, or a `.bim` position past the end of a chromosome. For each score the run prints
-how many of its weights matched a variant.
+BCF header, or a `.bim` position past the end of a chromosome.
+
+#### Sites with one allele
+
+A file whose people all carry one allele at a site may leave the other unnamed: `0` in a
+`.bim`, an ALT of `.` in a VCF, BCF or `.pvar`. Such a site is scored like any other when
+the allele it holds is one of the score row's two. A person's copies of it are known, and
+they have none of the other. Alleles are taken as written, so an A/T or C/G site counts as
+it would with both alleles named. When the score's other allele goes on from the one the
+file holds, as C>CA does from C, the site does not say whether anyone carries it, and the
+row does not match.
 
 #### Reference panels
 
@@ -138,6 +148,21 @@ engine computes every partial with the arithmetic it uses for the unsplit score.
 cost is `people x scores x (blocks + 2)` accumulator cells; more than 500 blocks
 needs `--blocks-max <n>` to proceed. Without `--blocks` nothing changes.
 
+#### Matched score rows
+
+A row of a score matches when the genotypes hold its alleles at its position. A row that does
+not match adds nothing to the score and is not in `_MISSING_PCT`, which is about the people's
+calls at the variants found. So every run writes `<results>.matched.tsv`:
+
+```
+#score	rows_matched	rows_unmatched	unmatched_weight_share
+S1	812	188	0.123400
+```
+
+The share is that of the score's total absolute weight. The run also prints it for the five
+scores that lose most. Rows outside a score's region are in neither count, nor are the rows
+that the normalization drops with a warning.
+
 #### Unmatched score rows
 
 `--unmatched-report PATH` writes each weight of a score row that adds no variant to its
@@ -168,10 +193,12 @@ a position or an additive weight, are in that warning instead.
 that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by rounding
 alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong, and the
 person counts as missing there, as with `GP` values that add up to more than 1. Without a
-`GT`, or with a `GT` of `.`, the limit is two copies. A person whose `GT` has more than two
-alleles counts as missing: a score is defined for one or two copies. A warning gives the
-number of such doses. When each ALT has a record of its own, a weight on an ALT reads that
-record alone.
+`GT` the limit is two copies. A `GT` of `.` beside a `DS` stands for two copies on
+chromosomes 1 to 22 and for one on X, Y and MT, where plink2 writes men's missing calls
+like that; write a woman's there as `./.`. A person whose `GT` has more than two alleles
+counts as missing: a score is defined for one or two copies. A warning gives the number of
+such doses. When each ALT has a record of its own, a weight on an ALT reads that record
+alone.
 
 Two values stop the run, because they say that the whole file counts in another way: a
 `DS` above 1 beside a `GT` of one allele (men's dosages on X written from 0 to 2), and a

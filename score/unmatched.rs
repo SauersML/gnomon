@@ -1,4 +1,7 @@
-//! The per-row account of the score rows that add no variant to their score (#2383).
+//! The account of a score's rows the genotypes hold and of those they do not (#2383).
+//!
+//! Every run writes a [`Coverage`]: for each score, how many of its rows matched, how many did not,
+//! and the share of its absolute weight these hold.
 //!
 //! `--unmatched-report PATH` writes a line for each weight of a score row that adds no variant to
 //! its score: the score, the row's variant and alleles as its score file writes them,
@@ -27,6 +30,84 @@ use crate::score::types::chromosome_label;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
+
+/// Rows of a score, and the sum of their absolute weights.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Rows {
+    pub count: u64,
+    pub weight: f64,
+}
+
+impl Rows {
+    pub(crate) fn add(&mut self, weight: f64) {
+        self.count += 1;
+        self.weight += weight.abs();
+    }
+}
+
+/// For each score, all its rows and those naming an allele the genotypes hold. A row outside the
+/// score's region is in neither.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Coverage {
+    pub all: Vec<Rows>,
+    pub matched: Vec<Rows>,
+}
+
+impl Coverage {
+    /// How many scores a run prints the account of; its file holds them all.
+    const PRINTED: usize = 5;
+
+    pub(crate) fn new(scores: usize) -> Self {
+        Self {
+            all: vec![Rows::default(); scores],
+            matched: vec![Rows::default(); scores],
+        }
+    }
+
+    /// The share of `score`'s absolute weight that its unmatched rows hold. The two sums round
+    /// apart, so the counts say when it is nothing or all.
+    fn unmatched_share(&self, score: usize) -> f64 {
+        let (all, matched) = (self.all[score], self.matched[score]);
+        if matched.count == all.count {
+            0.0
+        } else if matched.count == 0 {
+            1.0
+        } else if all.weight == 0.0 {
+            0.0
+        } else {
+            (1.0 - matched.weight / all.weight).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Writes the account of the scores `names` to `path`, and prints that of the scores that
+    /// lose the largest shares.
+    pub fn report<'n>(&self, path: &Path, names: impl Iterator<Item = &'n String>) -> io::Result<()> {
+        let mut scores: Vec<(&String, u64, u64, f64)> = names
+            .enumerate()
+            .map(|(score, name)| {
+                let matched = self.matched[score].count;
+                (name, matched, self.all[score].count - matched, self.unmatched_share(score))
+            })
+            .collect();
+        crate::output::write_atomically(path, |writer| {
+            writeln!(writer, "#score\trows_matched\trows_unmatched\tunmatched_weight_share")?;
+            for (name, matched, unmatched, share) in &scores {
+                writeln!(writer, "{name}\t{matched}\t{unmatched}\t{share:.6}")?;
+            }
+            Ok(())
+        })?;
+        scores.sort_by(|a, b| b.3.total_cmp(&a.3));
+        for (name, matched, unmatched, share) in scores.iter().take(Self::PRINTED) {
+            eprintln!(
+                "> Score '{name}': the genotypes hold {matched} of its {} rows; the other {unmatched} have {:.1}% of its absolute weight.",
+                matched + unmatched,
+                share * 100.0
+            );
+        }
+        eprintln!("> Matched and unmatched rows of {} score(s) written to {}", scores.len(), path.display());
+        Ok(())
+    }
+}
 
 /// Why a weight of a score row adds no variant to its score.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -218,6 +299,28 @@ pub(crate) fn write_report<'a>(path: &Path, lines: impl Iterator<Item = Line<'a>
 mod tests {
     use super::*;
     use crate::score::site::Site;
+
+    #[test]
+    fn a_score_that_loses_no_row_or_every_row_loses_no_weight_or_all_of_it() {
+        let rows = |weights: &[f64]| {
+            let mut rows = Rows::default();
+            weights.iter().for_each(|&weight| rows.add(weight));
+            rows
+        };
+        let share = |all: &[f64], matched: &[f64]| {
+            Coverage {
+                all: vec![rows(all)],
+                matched: vec![rows(matched)],
+            }
+            .unmatched_share(0)
+        };
+        // These three weights sum to another f64 in the other order.
+        assert_eq!(share(&[0.1, 0.2, 0.3], &[0.3, 0.2, 0.1]), 0.0);
+        assert_eq!(share(&[0.1, 0.2, 0.3], &[]), 1.0);
+        assert_eq!(share(&[0.0, 0.0], &[0.0]), 0.0);
+        assert_eq!(share(&[-3.0, 1.0], &[1.0]), 0.75);
+        assert_eq!(share(&[], &[]), 0.0);
+    }
 
     #[test]
     fn a_joined_record_its_split_records_and_a_bim_row_see_the_same_alleles() {

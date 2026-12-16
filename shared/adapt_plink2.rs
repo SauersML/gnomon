@@ -907,9 +907,13 @@ fn trim_text(text: &str) -> (&str, bool) {
 }
 
 /// The ALT alleles of a `.pvar` ALT field, in order: its comma-separated parts but
-/// the empty ones and `.`. A field holds no whitespace, so no part needs trimming.
+/// the empty ones and `.`, or one `.` when it names none, so that the calls of people
+/// who all carry the REF still make a row. A field holds no whitespace, so no part
+/// needs trimming.
 pub(crate) fn alt_alleles(alt: &str) -> impl Iterator<Item = &str> {
-    alt.split(',').filter(|a| !a.is_empty() && *a != ".")
+    let named = alt.split(',').filter(|a| !a.is_empty() && *a != ".");
+    let unnamed = named.clone().next().is_none().then_some(".");
+    named.chain(unnamed)
 }
 
 /// The columns of one `.pvar` data line that a plan or a virtual `.bim` row
@@ -4752,7 +4756,8 @@ mod tests {
                 .split(',')
                 .map(|a| a.trim())
                 .filter(|a| !a.is_empty() && *a != ".")
-                .count();
+                .count()
+                .max(1);
             for alt_ord in 1..=alt_count as u16 {
                 out_to_in.push((in_idx, alt_ord));
             }

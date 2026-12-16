@@ -1416,12 +1416,12 @@ mod tests {
                 samples.clear();
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt_index = 1 + draws.below(3);
+            let alt = ScoredAlt::new(draws.below(3), 3, 1);
 
             let mut codes = Vec::new();
-            let fast = vcf_gt_calls(&samples, alt_index, 3, kept, &mut codes);
+            let fast = vcf_gt_calls(&samples, alt, kept, &mut codes);
             let mut visits: Visits = Vec::new();
-            let text = for_each_vcf_dosage_best(&samples, alt_index, 3, kept, |_, dosage| {
+            let text = for_each_vcf_dosage_best(&samples, alt, kept, |_, dosage| {
                 visits.push(dosage.map(|d| (d.alt_dosage, d.ref_dosage)));
                 Ok(())
             });
@@ -1436,7 +1436,7 @@ mod tests {
                             })
                         })
                         .collect();
-                    assert_eq!(decoded, visits, "{samples:?} kept {kept:?} ALT {alt_index}");
+                    assert_eq!(decoded, visits, "{samples:?} kept {kept:?} ALT {}", alt.index);
                     calls += 1;
                 }
                 Ok(false) => other_layouts += 1,
@@ -1477,14 +1477,14 @@ mod tests {
                 });
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt_index = 1 + draws.below(3);
+            let alt = ScoredAlt::new(draws.below(3), 3, 1);
 
             let mut codes = Vec::new();
-            let fast = vcf_gt_calls(&samples, alt_index, 3, kept, &mut codes)
+            let fast = vcf_gt_calls(&samples, alt, kept, &mut codes)
                 .unwrap_or_else(|err| panic!("{samples:?}: {err}"));
             assert!(fast, "{samples:?} decodes as hard calls");
             let mut visits: Visits = Vec::new();
-            for_each_vcf_dosage_best(&samples, alt_index, 3, kept, |_, dosage| {
+            for_each_vcf_dosage_best(&samples, alt, kept, |_, dosage| {
                 visits.push(dosage.map(|d| (d.alt_dosage, d.ref_dosage)));
                 Ok(())
             })
@@ -1497,7 +1497,7 @@ mod tests {
                     })
                 })
                 .collect();
-            assert_eq!(decoded, visits, "{samples:?} kept {kept:?} ALT {alt_index}");
+            assert_eq!(decoded, visits, "{samples:?} kept {kept:?} ALT {}", alt.index);
         }
     }
 
@@ -1529,13 +1529,13 @@ mod tests {
                 samples.push('\t');
             }
             let kept = kept_sets[draws.below(kept_sets.len())];
-            let alt_index = 1 + draws.below(alt_count);
-            let ref_effect_error = || asks_for_ref(alt_index).then(|| String::from("REF-effect rule"));
+            let alt = ScoredAlt::new(draws.below(alt_count), alt_count, [1, 23][draws.below(2)]);
+            let ref_effect_error = || asks_for_ref(alt.index).then(|| String::from("REF-effect rule"));
 
             let mut fast_dosages = Doses::default();
-            let fast = vcf_gt_ds_dosages(&samples, alt_index, alt_count, kept, &ref_effect_error, &mut fast_dosages);
+            let fast = vcf_gt_ds_dosages(&samples, alt, kept, &ref_effect_error, &mut fast_dosages);
             let mut visits: Vec<[Dose; 2]> = Vec::new();
-            let text = for_each_vcf_dosage_best(&samples, alt_index, alt_count, kept, |_, dosage| {
+            let text = for_each_vcf_dosage_best(&samples, alt, kept, |_, dosage| {
                 let pair = dosage_pair(dosage, &ref_effect_error)?;
                 visits.push(pair);
                 Ok(())

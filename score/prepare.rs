@@ -11,16 +11,19 @@
 use crate::pipeline_error::PipelineError;
 use crate::score::cells::{ExactPlan, PlanError};
 use crate::score::io::{TextSource, open_plink_text_source, open_text_source};
-use crate::score::site::{RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side};
+use crate::score::site::{
+    RowMatch, Site, SiteAllele, UNSEEN, names_no_single_other_allele, row_side, unseen_alleles,
+};
 use crate::score::types::{
     BimRowIndex, FilesetBoundary, GenomicRegion, GroupedComplexRule, PersonSubset, PipelineKind,
     PreparationResult, ScoreColumnIndex, ScoreFiles, ScoreInfo, chromosome_label, parse_chromosome_label,
 };
 use crate::score::types::{OriginalPersonIndex, OutputPersonIndex};
-use crate::score::unmatched::{Unmatched, UnmatchedRows, alleles_seen, same_variant};
-use crate::score::weights::{self, Weight, Weights};
+use crate::score::unmatched::{Coverage, Rows, Unmatched, UnmatchedRows, alleles_seen, same_variant};
+use crate::score::weights::{Weight, Weights};
 use ahash::{AHashMap, AHashSet};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -413,6 +416,8 @@ struct JoinOutputs<'a> {
     baseline_missing_sum_by_score: Vec<f64>,
     baseline_errors: Vec<f64>,
     counts: VariantCounts<'a>,
+    /// For each score, its rows that name an allele of the genotypes.
+    matched: Vec<Rows>,
     final_complex_rules: Vec<GroupedComplexRule>,
     /// The entries of the row being reconciled, reused across loci.
     row_entries: Vec<(ScoreColumnIndex, SimpleScoreAssignment)>,
@@ -442,6 +447,7 @@ impl<'a> JoinOutputs<'a> {
             baseline_missing_sum_by_score,
             baseline_errors,
             counts: VariantCounts::new(num_scores, blocks)?,
+            matched: vec![Rows::default(); num_scores],
             final_complex_rules: Vec::new(),
             row_entries: Vec::new(),
             row_keys: blocks.map(|_| Vec::new()),
@@ -544,6 +550,7 @@ impl<'a> JoinOutputs<'a> {
                     assignment.missing_correction,
                 );
                 self.counts.add(score.score_column_index, block);
+                self.matched[score.score_column_index.0].add(score.weight);
             }
             return Ok(());
         }
@@ -565,6 +572,7 @@ impl<'a> JoinOutputs<'a> {
                 };
                 apply_simple_score_assignment(&mut assignment, score.weight, !effect_is_ref);
                 self.row_entries.push((score.score_column_index, assignment));
+                self.matched[score.score_column_index.0].add(score.weight);
             }
             if !self.row_entries.is_empty() {
                 // Duplicate score lines stay separate entries, each one parsed weight, so the
@@ -611,7 +619,10 @@ impl<'a> JoinOutputs<'a> {
                         site.unread_error(&chromosome, key.1, effect, other, ".bim rows")
                     )));
                 }
-                RowMatch::Scores(allele) => scored.push((allele, score)),
+                RowMatch::Scores(allele) => {
+                    self.matched[score.score_column_index.0].add(score.weight);
+                    scored.push((allele, score));
+                }
             }
         }
         if scored.is_empty() {
@@ -622,11 +633,16 @@ impl<'a> JoinOutputs<'a> {
         // own row alone when one row measures the variant and the pair does not name the site's
         // REF. Otherwise it is resolved per person from the site's rows: several rows of a variant
         // are measurements that must agree, and the site's REF dose is the ploidy less every
-        // ALT's copies.
+        // ALT's copies. So is a variant whose genotypes are another's too, which the plan, holding
+        // one row for them, would count as one missing call.
         scored.sort_by_key(|(allele, score)| (allele.variant(), score.score_column_index));
         let mut simple: Vec<Vec<(ScoreColumnIndex, SimpleScoreAssignment)>> =
             vec![Vec::new(); bim_group.len()];
         let mut complex = Vec::new();
+        let shared = |row: usize| {
+            let index = bim_group[row].bim_row_index;
+            bim_group.iter().filter(|other| other.bim_row_index == index).count() > 1
+        };
         for group in scored.chunk_by(|(a, x), (b, y)| {
             (a.variant(), x.score_column_index) == (b.variant(), y.score_column_index)
         }) {
@@ -635,7 +651,7 @@ impl<'a> JoinOutputs<'a> {
             let whole_site = group.iter().any(|(allele, _)| site.reads_whole_site(*allele));
             let mut rows = (0..bim_group.len()).filter(|&row| site.row_variants()[row] == variant);
             match (rows.next(), rows.next()) {
-                (Some(row), None) if !whole_site => {
+                (Some(row), None) if !whole_site && !shared(row) => {
                     for (allele, score) in group {
                         let mut assignment = SimpleScoreAssignment {
                             dosage_weight: 0.0,
@@ -670,8 +686,10 @@ impl<'a> JoinOutputs<'a> {
             });
         }
         // Every row of a site resolved per person is spooled for the complex pass.
-        for (bim, mut entries) in bim_group.iter().zip(simple) {
-            if entries.is_empty() && !has_complex {
+        for (row, mut entries) in simple.into_iter().enumerate() {
+            let bim = &bim_group[row];
+            let repeated = row > 0 && bim_group[row - 1].bim_row_index == bim.bim_row_index;
+            if repeated || (entries.is_empty() && !has_complex) {
                 continue;
             }
             entries.sort_by_key(|&(column, _)| column);
@@ -703,20 +721,18 @@ impl<'a> JoinOutputs<'a> {
 
 /// Reports a `.bim` row on a contig gnomon cannot key, once a contig, or fails with any other error.
 fn skip_bim_row(error: PrepError, seen_invalid_chrs: &mut AHashSet<String>) -> Result<(), PrepError> {
-    let PrepError::Parse(msg) = error else {
+    let Some(contig) = unkeyable_contig(&error) else {
         return Err(error);
     };
-    if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-        && seen_invalid_chrs.insert(chr_name.to_string())
-    {
-        eprintln!("Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'.");
+    if seen_invalid_chrs.insert(contig.to_string()) {
+        eprintln!("Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{contig}'.");
     }
     Ok(())
 }
 
 /// The merge-join over `.bim` rows streamed in key order, one group of weights after another.
-/// Unparsable rows are reported as the join meets them, and what it walks past is kept for the
-/// diagnostics of a join that matches nothing.
+/// Rows on contigs gnomon cannot key are reported as the join meets them, and what it walks past is
+/// kept for the diagnostics of a join that matches nothing.
 fn join_streams<B>(
     bim_iter: &mut std::iter::Peekable<B>,
     weights: &Weights,
@@ -817,13 +833,10 @@ fn join_locus(
         several = scores.weights.iter().map(|weight| scores.record(weight)).collect::<Vec<_>>();
         &several
     };
+    let bim_group = &name_unseen_alleles(bim_group, score_group);
     outputs.report_locus(key, bim_group, score_group);
-    if !score_group.iter().any(|record| names_no_single_other_allele(record.other_allele)) {
-        return outputs.reconcile_locus(key, bim_group, score_group);
-    }
-    let mut resolved = score_group.to_vec();
-    resolve_effect_only_records(key, bim_group, &mut resolved, effect_only_matches);
-    outputs.reconcile_locus(key, bim_group, &resolved)
+    let score_group = &resolve_effect_only_records(key, bim_group, score_group, effect_only_matches);
+    outputs.reconcile_locus(key, bim_group, score_group)
 }
 
 /// The merge-join over rows already in memory, each side sorted by key with no row
@@ -899,18 +912,56 @@ fn join_sorted_rows(
     Ok(s)
 }
 
-/// A record that names no single other allele becomes the pair of the one allele of its site
-/// that its effect allele names, or is counted and dropped. Records naming their other allele go
-/// on unchanged.
-fn resolve_effect_only_records<'a>(
+/// `bim_group` with each row holding one allele alone as the rows it stands for beside
+/// `score_group` ([`unseen_alleles`]), which share its genotypes and so its index.
+fn name_unseen_alleles<'g>(
+    bim_group: &'g [KeyedBimRecord],
+    score_group: &[ScoreRecord],
+) -> Cow<'g, [KeyedBimRecord]> {
+    let unseen = |allele: &Allele| allele.as_str() == UNSEEN;
+    if !bim_group.iter().any(|row| unseen(&row.allele1) || unseen(&row.allele2)) {
+        return Cow::Borrowed(bim_group);
+    }
+    let mut rows = Vec::with_capacity(bim_group.len());
+    for row in bim_group {
+        let known = match (unseen(&row.allele1), unseen(&row.allele2)) {
+            (true, false) => &row.allele2,
+            (false, true) => &row.allele1,
+            _ => {
+                rows.push(row.clone());
+                continue;
+            }
+        };
+        let named = score_group.iter().map(|record| (record.effect_allele, record.other_allele));
+        for allele in unseen_alleles(known.as_str(), named) {
+            let mut named = row.clone();
+            if unseen(&row.allele1) {
+                named.allele1 = Allele::new(allele);
+            } else {
+                named.allele2 = Allele::new(allele);
+            }
+            rows.push(named);
+        }
+    }
+    Cow::Owned(rows)
+}
+
+/// `score_group` with each record that names no single other allele as the pair of the one allele
+/// of its site that its effect allele names, or counted and dropped.
+fn resolve_effect_only_records<'s, 'a>(
     key: VariantKey,
     bim_group: &'a [KeyedBimRecord],
-    score_group: &mut Vec<ScoreRecord<'a>>,
+    score_group: &'s [ScoreRecord<'a>],
     effect_only_matches: &mut EffectOnlyMatches,
-) {
+) -> Cow<'s, [ScoreRecord<'a>]> {
+    let effect_only = |record: &ScoreRecord| names_no_single_other_allele(record.other_allele);
+    if !score_group.iter().any(effect_only) {
+        return Cow::Borrowed(score_group);
+    }
     let site = bim_site(bim_group);
-    score_group.retain_mut(|record| {
-        if !names_no_single_other_allele(record.other_allele) {
+    let mut resolved = score_group.to_vec();
+    resolved.retain_mut(|record| {
+        if !effect_only(&*record) {
             return true;
         }
         let decision = site.match_row(record.effect_allele, record.other_allele);
@@ -925,6 +976,7 @@ fn resolve_effect_only_records<'a>(
         };
         true
     });
+    Cow::Owned(resolved)
 }
 
 /// How many leading `items` satisfy `before`, given that it holds for the first item
@@ -1174,11 +1226,6 @@ pub fn prepare_for_computation_with_blocks(
     let mut weights = Weights::read(score_files, unmatched_report.is_some()).map_err(PrepError::Parse)?;
     weights.report();
     weights.builds.settle(score_files.genome_build).map_err(PrepError::OtherBuild)?;
-    // Each score's own column comes before those of its blocks.
-    let report_matched = |counts: &[u32]| {
-        let own = counts.iter().step_by(blocks.map_or(1, |partition| partition.columns_per_score()));
-        weights::report_matched(&weights.names, &weights.totals, own);
-    };
     // The plan cache only saves time. A plan that cannot be hashed, read, trusted or
     // held within this machine's memory budget is compiled again instead.
     let cache =
@@ -1204,7 +1251,6 @@ pub fn prepare_for_computation_with_blocks(
                     let base_scores = plan.names.len() / partition.columns_per_score();
                     partition.check_block_budget(blocks_max, base_scores, iids.len())?;
                 }
-                report_matched(&plan.counts);
                 let mut prep =
                     assemble_preparation(plan, &filesets, subset, iids, output_to_fam, total_people)?;
                 prep.joint_rows = weights.joint_rows;
@@ -1228,7 +1274,6 @@ pub fn prepare_for_computation_with_blocks(
         BimRowOrder::Streamed,
         unmatched_report,
     )?;
-    report_matched(&prep.score_variant_counts);
     prep.joint_rows = weights.joint_rows;
     if clean && let Some(cache) = &cache {
         // Rehash after compilation so a changed source cannot be published
@@ -1419,6 +1464,7 @@ fn prepare_for_computation_with_retry(
         mut baseline_missing_sum_by_score,
         baseline_errors,
         counts,
+        matched,
         final_complex_rules,
         row_keys,
         report,
@@ -1529,6 +1575,10 @@ fn prepare_for_computation_with_retry(
         complex: final_complex_rules,
         names: score_names,
         counts: counts.columns,
+        coverage: Coverage {
+            all: weights.rows.clone(),
+            matched,
+        },
         flags: required_is_complex,
         total_variants: total_variants_in_bim,
         starts: bim_boundaries
@@ -1654,7 +1704,7 @@ fn assemble_preparation(
         )
     };
 
-    Ok(PreparationResult::new(
+    let mut prep = PreparationResult::new(
         exact,
         plan.columns,
         plan.offsets,
@@ -1676,7 +1726,9 @@ fn assemble_preparation(
         spool_dense_map,
         spool_bytes_per_variant,
         pipeline_kind,
-    ))
+    );
+    prep.coverage = plan.coverage;
+    Ok(prep)
 }
 
 // ========================================================================================
@@ -1779,6 +1831,7 @@ fn build_spool_maps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::score::weights;
 
     #[test]
     fn flipped_allele_baseline_retains_small_contributions_after_cancellation() {
@@ -1870,9 +1923,38 @@ mod tests {
         std::fs::remove_file(prefixes[1].with_extension("bim")).unwrap();
         let mut rows = BimIterator::new(&filesets).unwrap();
         assert!(rows.next().unwrap().is_ok());
-        // Passing it over would leave its variants out of every score.
         let error = rows.next().unwrap().unwrap_err();
         assert!(error.to_string().contains("b.bim"), "{error}");
+    }
+
+    #[test]
+    fn a_bim_row_that_cannot_be_read_ends_the_run_wherever_it_sits() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("a");
+        let weights = dir.path().join("w.tsv");
+        std::fs::write(&weights, "variant_id\teffect_allele\tother_allele\tS\n1:200\tA\tG\t1\n").unwrap();
+        let prepare = |rows: &[&str]| {
+            write_bim_fileset(&prefix, rows, 1);
+            prepare_for_computation(std::slice::from_ref(&prefix), std::slice::from_ref(&weights), None, None)
+        };
+        let good = ["1 a 0 100 A G\n", "1 b 0 200 A G\n", "1 c 0 300 A G\n"];
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let rows = order.map(|row| good[row]);
+            for (bad, problem) in [("1 bad 0 2e2 A G\n", "variant 'bad'"), ("1 bad 0 200 A\n", "has 5 fields")] {
+                for at in 0..=rows.len() {
+                    let mut rows = rows.to_vec();
+                    rows.insert(at, bad);
+                    let error = prepare(&rows).unwrap_err().to_string();
+                    assert!(error.contains(problem) && error.contains("a.bim"), "{rows:?}: {error}");
+                }
+            }
+            // PLINK leaves out a variant at a negative position.
+            let mut rows = rows.to_vec();
+            rows.insert(1, "1 out 0 -200 A G\n");
+            let prep = prepare(&rows).unwrap();
+            assert_eq!(prep.score_variant_counts, [1]);
+            assert_eq!(prep.total_variants_in_bim, 4);
+        }
     }
 
     #[test]
@@ -2880,14 +2962,13 @@ fn map_pipeline_error(err: PipelineError, path: PathBuf) -> PrepError {
     }
 }
 
-/// Extracts the malformed chromosome name from a `PrepError::Parse` message.
-fn extract_chr_from_parse_error(msg: &str) -> Option<&str> {
-    if let Some(rest) = msg.strip_prefix("Invalid chromosome format '")
-        && let Some(end_pos) = rest.find('\'')
-    {
-        return Some(&rest[..end_pos]);
-    }
-    None
+/// The chromosome label an error says gnomon cannot key.
+fn unkeyable_contig(error: &PrepError) -> Option<&str> {
+    let PrepError::Parse(message) = error else {
+        return None;
+    };
+    let (contig, _) = message.strip_prefix("Invalid chromosome format '")?.split_once('\'')?;
+    Some(contig)
 }
 
 fn parse_key(chr_str: &str, pos_str: &str) -> Result<(u8, u32), PrepError> {
@@ -3039,8 +3120,7 @@ impl<'i, 'a> BimRows<'i, 'a> {
         }
     }
 
-    /// Reads every row. Unparsable rows are reported and skipped exactly as the
-    /// streaming join reports and skips them.
+    /// Reads every row, skipping or refusing one it cannot key as the streaming join does.
     fn sorted(
         rows: &mut BimIterator<'a>,
         seen_invalid_bim_chrs: &mut AHashSet<String>,
@@ -3056,10 +3136,8 @@ impl<'i, 'a> BimRows<'i, 'a> {
         Ok(Self::Sorted(records.into_iter()))
     }
 
-    /// Rows parsed whole. Rows in key order are yielded as they are. Otherwise
-    /// the unparsable rows are reported and every row is sorted by key, as
-    /// `sorted` does, without reading the files again, and a row error that is
-    /// not a parse error ends the run, as it ends `sorted`.
+    /// Rows parsed whole. Rows in key order are yielded as they are. Otherwise every row is
+    /// sorted by key, as `sorted` does, without reading the files again.
     fn parsed(
         blocks: Vec<Vec<KeyedBimRecord>>,
         errors: Vec<(usize, PrepError)>,

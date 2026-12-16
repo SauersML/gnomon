@@ -320,6 +320,8 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
             score_regions_ref,
             args.emit_components,
         )?;
+        let matched_path = output_path.with_extension("matched.tsv");
+        native_result.coverage.report(&matched_path, native_result.score_names.iter())?;
 
         eprintln!(
             "\nSuccess! Total execution time: {:.2?}",
@@ -450,6 +452,12 @@ fn run_gnomon_impl(args: Args) -> Result<(), Box<dyn Error + Send + Sync>> {
         args.emit_components,
         block_columns.as_deref(),
     )?;
+    // With --blocks, a score's blocks follow it.
+    let names = prep_result
+        .score_names
+        .iter()
+        .step_by(blocks.as_ref().map_or(1, BlockPartition::columns_per_score));
+    prep_result.coverage.report(&output_path.with_extension("matched.tsv"), names)?;
     if let (Some(partition), Some(sidecar)) = (&blocks, sidecar_path.as_deref()) {
         gnomon::output::write_atomically(sidecar, |writer| partition.write_sidecar(writer))?;
         eprintln!("> Block intervals written to {}", sidecar.display());

@@ -30,6 +30,11 @@
 //! - No reading, as for a probe and its strand complement: the rows are separate measurements, no
 //!   REF is the site's, and a score row counts its effect allele on its own variant's rows.
 //!
+//! One allele alone. Where nobody carries a second allele, a row may leave it unnamed: `0` in a
+//! `.bim`, an ALT of `.` in a VCF, BCF or `.pvar`. Such a row stands for one row for each allele the
+//! score rows at its position put beside the one it holds ([`unseen_alleles`]), so a person's calls
+//! count as they do on a row that names both. Alleles are taken as written here as everywhere.
+//!
 //! Score rows. A row naming its other allele names the variant whose trimmed alleles are its own
 //! two, trimmed, on the side its effect allele is on; two variants carrying them (C>CA and CA>C)
 //! are two variants the row cannot tell apart, and it is refused. A row naming none (".") or
@@ -61,6 +66,52 @@ pub(crate) fn trimmed<'a>(reference: &'a str, alternate: &'a str) -> (&'a str, &
             _ => return (reference, alternate),
         }
     }
+}
+
+/// The text of an allele that nobody carries and a row leaves unnamed.
+pub(crate) const UNSEEN: &str = ".";
+
+/// The alleles a row holding `known` alone stands for beside it: each allele that `rows`, the
+/// (effect, other) alleles of the score rows at its position, put there, once, or [`UNSEEN`] when
+/// they put none.
+pub(crate) fn unseen_alleles<'r>(
+    known: &'r str,
+    rows: impl Iterator<Item = (&'r str, &'r str)> + Clone,
+) -> impl Iterator<Item = &'r str> {
+    let named = rows.filter_map(move |(effect, other)| unseen_allele(known, effect, other));
+    let earlier = named.clone();
+    let mut distinct = named
+        .enumerate()
+        .filter(move |&(index, allele)| earlier.clone().take(index).all(|other| other != allele))
+        .map(|(_, allele)| allele)
+        .peekable();
+    let unnamed = distinct.peek().is_none().then_some(UNSEEN);
+    distinct.chain(unnamed)
+}
+
+/// The allele a score row puts beside `known`: the other of its two when one is `known`, or, when
+/// it names no single other allele, a candidate beside its effect allele. `None` when neither is
+/// `known`, and when the other goes on from it: two copies of C at a position say nothing about an
+/// insertion C>CA there.
+fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allele: &'r str) -> Option<&'r str> {
+    let differs = |allele: &&str| !allele.starts_with(known);
+    if names_no_single_other_allele(other_allele) {
+        let mut candidates = other_allele.split('/').filter(|&allele| allele != UNSEEN);
+        return if effect_allele == known {
+            candidates.find(differs)
+        } else {
+            candidates.any(|allele| allele == known).then_some(effect_allele).filter(differs)
+        };
+    }
+    let (effect, other) = trimmed(effect_allele, other_allele);
+    let unseen = if effect == known {
+        other
+    } else if other == known {
+        effect
+    } else {
+        return None;
+    };
+    Some(unseen).filter(differs)
 }
 
 /// Which side of the variant with `reference` and `alternate` a score row names: `Some(true)` the
@@ -450,6 +501,27 @@ mod tests {
         assert_eq!(trimmed("AT", "AT"), ("A", "A"));
         assert_eq!(trimmed("CA", "C"), ("CA", "C"));
         assert_eq!(trimmed("é", "aé"), ("é", "aé"));
+    }
+
+    #[test]
+    fn a_row_holding_one_allele_stands_for_each_allele_score_rows_put_beside_it() {
+        let beside = |known: &'static str, rows: &[(&'static str, &'static str)]| {
+            unseen_alleles(known, rows.iter().copied()).collect::<Vec<_>>()
+        };
+        // Whichever side the score counts, and once however many rows name it.
+        assert_eq!(beside("A", &[("A", "G"), ("G", "A"), ("T", "A"), ("AT", "GT")]), ["G", "T"]);
+        // Neither allele is the known one, or the other goes on from it.
+        assert_eq!(beside("A", &[("C", "T"), ("A", "AT"), ("AT", "A")]), [UNSEEN]);
+        // Two copies of CA rule out the deletion CA>C but not the insertion CA>CAT.
+        assert_eq!(beside("CA", &[("C", "CA"), ("CA", "CAT")]), ["C"]);
+        // A row naming no single other allele: its effect allele is the known one, or a candidate is.
+        assert_eq!(beside("A", &[("A", "C/G")]), ["C"]);
+        assert_eq!(beside("A", &[("G", "A/C")]), ["G"]);
+        assert_eq!(beside("A", &[("A", ".")]), [UNSEEN]);
+        assert_eq!(beside("A", &[("G", "."), ("G", "C/T")]), [UNSEEN]);
+        assert_eq!(row_side("A", ".", "A", UNSEEN), Some(true));
+        assert_eq!(row_side("G", ".", "A", UNSEEN), None);
+        assert_eq!(beside(UNSEEN, &[("A", "G"), ("A", ".")]), [UNSEEN]);
     }
 
     #[test]

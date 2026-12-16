@@ -6,6 +6,7 @@
 
 use crate::adapt_plink2::GenomeBuild;
 use crate::score::cells::ExactPlan;
+use crate::score::unmatched::Coverage;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
@@ -242,6 +243,8 @@ pub struct PreparationResult {
     pub score_variant_counts: Vec<u32>,
     /// The scores that lack their joint rows.
     pub joint_rows: Vec<JointRows>,
+    /// How many rows of each score, before `--blocks` splits it, the genotypes hold.
+    pub coverage: Coverage,
     /// The exact subset of individuals to be processed.
     pub person_subset: PersonSubset,
     /// The list of Individual IDs (IIDs) for the individuals being scored, in the
@@ -306,6 +309,7 @@ impl PreparationResult {
             score_names,
             score_variant_counts,
             joint_rows: Vec::new(),
+            coverage: Coverage::default(),
             person_subset,
             final_person_iids,
             num_people_to_score,
