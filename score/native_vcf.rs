@@ -584,6 +584,13 @@ impl<'a> RecordAccumulator<'a> {
         self.totals.apply(self.rules_by_key);
     }
 
+    /// Gives back the queues of the batches applied so far.
+    fn release(&mut self) {
+        self.totals.unapplied = Vec::new();
+        self.totals.unapplied_runs = Vec::new();
+        self.totals.unapplied_weights = Vec::new();
+    }
+
     /// What the accumulator holds between batches besides [`RecordAccumulator::bytes`]: the
     /// records taken at a position not yet decided and those waiting inside blocks, the buffers of
     /// its queues, which keep their size once emptied, and with `--unmatched-report`, the alleles seen kept so far.
@@ -3061,11 +3068,14 @@ fn decode_vcf_line(
         });
     }
     let mut record = noodles_vcf::Record::default();
-    let fit = VcfReader::new(line)
+    let mut fit = VcfReader::new(line)
         .read_record(&mut record)
         .map_err(Into::into)
         .and_then(|_| decode_scored_record(&record, inside, context, decoded, share));
     share.give(read);
+    if let Ok(Fit::Beyond { need, .. }) = &mut fit {
+        *need = need.saturating_add(read);
+    }
     fit
 }
 
@@ -7222,7 +7232,8 @@ pub(crate) mod tests {
     }
 
     /// A gVCF's block that starts index windows ahead of a scored position inside it is found
-    /// through the index, in a file whose last block, damaged here, is then not read.
+    /// through the index, also when a shorter one starts and ends inside it, in a file whose last
+    /// block, damaged here, is then not read.
     #[test]
     fn an_index_leads_to_the_blocks_around_scored_positions() {
         use crate::reader::index::tests::{index_bcf, index_vcf};
@@ -7240,6 +7251,10 @@ pub(crate) mod tests {
         for block in 0..3_000 {
             let end = start + [20, 900, 40_000, 3, 200_000][block % 5];
             text.push_str(&format!("chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0\n"));
+            if end - start >= 40_000 {
+                let (start, end) = (start + 100, start + 200);
+                text.push_str(&format!("chr1\t{start}\t.\tA\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0\n"));
+            }
             if matches!(block % 700, 2 | 304) {
                 score.push_str(&format!("1:{end}\tG\tA\t1\n"));
                 hidden.push_str(&format!("S\t1:{end}\tG\tA\tin_reference_block\t.\n"));

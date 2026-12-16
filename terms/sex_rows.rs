@@ -130,6 +130,8 @@ impl Selection {
                 return Ok(());
             };
             let mut rows: [Vec<&[u8]>; LocusClass::ALL.len()] = Default::default();
+            // A batch holds every row of its positions, in the order of the files, so this counts as
+            // `number_rows` did over all rows.
             let mut ahead = 0;
             for (row, calls) in bytes.chunks_exact(*stride).enumerate() {
                 let position = batch.pos[row];

@@ -44,7 +44,7 @@ pub struct VariantCalls {
     files: Vec<(PathBuf, Option<Marks>)>,
     /// Whether every row is hard calls, by the GT where a record has one.
     hard: bool,
-    /// Whether the first file's header lists DS or GP.
+    /// Whether a file's header lists DS or GP.
     dosages: bool,
 }
 
@@ -331,7 +331,7 @@ impl<'p> PartReader<'p> {
         let Pass { people, everyone, hard, dosages, .. } = *self.pass;
         let dosed = !hard && columns.dosed();
         if dosed && !dosages {
-            return Err("it has a DS or a GP, which the header of the first file does not list; add its ##FORMAT line".to_string());
+            return Err("it has a DS or a GP, which no header lists; add its ##FORMAT line".to_string());
         }
         let Part { calls, beyond, without_data, .. } = &mut self.part;
         let site = || format!("{}:{pos}", self.label);
@@ -1083,7 +1083,8 @@ fn nearest_call(copies: f64) -> u8 {
 impl VariantCalls {
     /// Opens the VCF or BCF file at `path`, local or remote, or those that the directory or the
     /// prefix `path` holds, which must list the same people in the same order. The rows count what
-    /// scores do.
+    /// scores do. Every header is read now, so files of other people are refused before the first
+    /// is read through, and the unit is one for all of them.
     pub fn open(path: &Path) -> Result<Self, PipelineError> {
         let (first, others) = VariantFile::open_parts(path).map_err(|err| failed(path, err))?;
         let samples: Vec<Sample> = first
@@ -1097,12 +1098,26 @@ impl VariantCalls {
         if samples.is_empty() {
             return Err(failed(first.path(), "it lists no people"));
         }
+        let names: Vec<String> = samples.iter().map(|sample| sample.iid.clone()).collect();
+        let dosed = |file: &VariantFile| file.lists_format("DS") || file.lists_format("GP");
+        let mut dosages = dosed(&first);
+        let listed: Vec<Result<bool, PipelineError>> = others
+            .par_iter()
+            .map(|path| {
+                let file = VariantFile::open(path).map_err(|err| failed(path, err))?;
+                check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
+                Ok(dosed(&file))
+            })
+            .collect();
+        for listed in listed {
+            dosages |= listed?;
+        }
         let files = std::iter::once(first.path().to_path_buf()).chain(others);
         Ok(Self {
             samples,
             files: files.map(|path| (path, None)).collect(),
             hard: false,
-            dosages: first.lists_format("DS") || first.lists_format("GP"),
+            dosages,
         })
     }
 
@@ -1619,9 +1634,18 @@ mod tests {
                 assert!(err.contains("1:300") && err.contains(UNLISTED), "{err}");
             }
         }
-        // The unit is told from the header, so a DS that it does not list is refused.
-        let path = dir.path().join("unlisted.vcf");
+        // A chromosome of calls alone goes before one of dosages.
         let unlisted: String = header.lines().filter(|line| !line.contains("ID=DS") && !line.contains("ID=GP")).map(|line| format!("{line}\n")).collect();
+        let mixed = dir.path().join("mixed");
+        std::fs::create_dir(&mixed).expect("create a directory");
+        std::fs::write(mixed.join("chr1.vcf"), format!("{unlisted}{}\n", calls_alone[0].0)).expect("write");
+        std::fs::write(mixed.join("chr2.vcf"), format!("{header}{}\n", dosed[0].0)).expect("write");
+        let mut source = VariantCalls::open(&mixed).expect("open");
+        assert_eq!(source.unit(), Unit::Decimal(9));
+        let rows = counted(&mut source, 1 << 20).expect("read");
+        assert_eq!(rows.iter().map(|row| &row.3).collect::<Vec<_>>(), [&calls_alone[0].1[0].1, &dosed[0].1[0].1]);
+        // The unit is told from the headers, so a DS that none lists is refused.
+        let path = dir.path().join("unlisted.vcf");
         std::fs::write(&path, unlisted + dosed[0].0 + "\n").expect("write");
         let mut source = VariantCalls::open(&path).expect("open");
         assert_eq!(source.unit(), Unit::Decimal(0));
