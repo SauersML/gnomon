@@ -216,7 +216,24 @@ fn ensure_reference_genome(build: &str) -> Result<PathBuf, Box<dyn Error + Send 
     eprintln!("> Reference genome not found locally.");
     eprintln!("> Downloading {} reference (~900MB)...", build);
 
-    // Try each source until one works
+    // Runs that start together each download into a directory of their own.
+    sweep_abandoned_staging(&cache_dir, &host_key(), process_alive, STAGING_ABANDONED_AFTER);
+    let staging = create_staging_dir(&cache_dir, Path::new("g-reference"))?;
+    let published = download_reference(sources, &staging.join(canonical_filename), &ref_path, &fai_path);
+    let _ = fs::remove_dir_all(&staging);
+    published?;
+    eprintln!("> Reference genome cached at: {}", ref_path.display());
+    Ok(ref_path)
+}
+
+/// Downloads the first of `sources` that works to `temp_path` and publishes it as `ref_path`, with
+/// its index as `fai_path` when the source has one.
+fn download_reference(
+    sources: &[(&str, Option<&str>)],
+    temp_path: &Path,
+    ref_path: &Path,
+    fai_path: &Path,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let mut last_error = String::new();
     for (i, (fasta_url, fai_url)) in sources.iter().enumerate() {
         eprintln!("> Trying source {}/{}: {}", i + 1, sources.len(), fasta_url);
@@ -224,50 +241,24 @@ fn ensure_reference_genome(build: &str) -> Result<PathBuf, Box<dyn Error + Send 
         // Download .fai index first if available (small file, fast)
         if let Some(fai_url) = fai_url {
             eprintln!("> Downloading index file...");
-            if let Err(e) = download_file(fai_url, &fai_path) {
+            if let Err(e) = download_file(fai_url, fai_path) {
                 eprintln!("> Warning: Failed to download index: {}", e);
                 // Continue anyway - we'll try to create the index later
             }
         }
 
-        // Download FASTA to temp file
-        let temp_path = if fasta_url.ends_with(".gz") {
-            cache_dir.join(format!("{}.gz.tmp", canonical_filename))
-        } else {
-            cache_dir.join(format!("{}.tmp", canonical_filename))
-        };
-
-        match download_with_progress(fasta_url, &temp_path) {
-            Ok(()) => {
-                // Decompress if needed
-                if fasta_url.ends_with(".gz") {
-                    eprintln!("> Decompressing reference genome...");
-                    match decompress_gz(&temp_path, &ref_path) {
-                        Ok(()) => {
-                            let _ = fs::remove_file(&temp_path);
-                            mark_reference_complete(&ref_path)?;
-                            eprintln!("> Reference genome cached at: {}", ref_path.display());
-                            return Ok(ref_path);
-                        }
-                        Err(e) => {
-                            let _ = fs::remove_file(&temp_path);
-                            let _ = fs::remove_file(&fai_path);
-                            last_error = format!("Decompression failed: {}", e);
-                            eprintln!("> {}. Trying next source...", last_error);
-                            continue;
-                        }
-                    }
-                } else {
-                    // Just rename the temp file
-                    fs::rename(&temp_path, &ref_path)?;
-                    mark_reference_complete(&ref_path)?;
-                    eprintln!("> Reference genome cached at: {}", ref_path.display());
-                    return Ok(ref_path);
-                }
+        let published = download_with_progress(fasta_url, temp_path).and_then(|()| {
+            if fasta_url.ends_with(".gz") {
+                eprintln!("> Decompressing reference genome...");
+                decompress_gz(temp_path, ref_path)
+            } else {
+                Ok(fs::rename(temp_path, ref_path)?)
             }
+        });
+        match published {
+            Ok(()) => return Ok(mark_reference_complete(ref_path)?),
             Err(e) => {
-                let _ = fs::remove_file(&temp_path);
-                let _ = fs::remove_file(&fai_path);
+                let _ = fs::remove_file(fai_path);
                 last_error = e.to_string();
                 eprintln!("> Source failed: {}. Trying next...", last_error);
             }
@@ -349,10 +340,7 @@ fn download_with_progress(url: &str, dest: &Path) -> Result<(), Box<dyn Error + 
 
     let mut reader = response.into_reader();
 
-    // Write to a temporary file first, then rename
-    let temp_path = dest.with_extension("tmp");
-    let file = File::create(&temp_path)?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = BufWriter::new(File::create(dest)?);
 
     let mut buffer = [0u8; 65536]; // 64KB buffer
     let mut downloaded: u64 = 0;
@@ -377,18 +365,12 @@ fn download_with_progress(url: &str, dest: &Path) -> Result<(), Box<dyn Error + 
     }
 
     writer.flush()?;
-    drop(writer);
     if let Some(total) = content_length
         && downloaded != total
     {
-        let _ = fs::remove_file(&temp_path);
         return Err(format!("Download of {url} ended after {downloaded} of {total} bytes").into());
     }
     eprintln!("\r> Download complete.          ");
-
-    // Atomic rename
-    fs::rename(&temp_path, dest)?;
-
     Ok(())
 }
 
@@ -503,28 +485,31 @@ pub fn default_output_prefix(input_path: &Path) -> Option<PathBuf> {
 /// File recording the conversion parameters a cache was produced under.
 const CACHE_PARAMS_FILE: &str = "conversion_params.txt";
 
-/// Fingerprint of the conversion parameters that change the cached output.
-///
-/// The mtime check alone is unsafe: re-running the same input with a different
-/// genome build, strand-harmonization panel, or reference produces different
-/// genotypes, but the source file is untouched, so a stale cache would be
-/// silently reused. Including these in a fingerprint forces re-conversion when
-/// any of them changes. `build` is resolved through the same `GRCh38` default the
-/// conversion uses, so `None` and an explicit `GRCh38` share a cache.
+/// Fingerprint of the conversion parameters that change the cached output: a conversion of the same
+/// input for another build, or with another panel or reference, holds other genotypes. A panel or
+/// reference that was replaced under its old name is another one. `build` is resolved through the
+/// same `GRCh38` default the conversion uses, so `None` and an explicit `GRCh38` share a cache.
 fn cache_params_fingerprint(
     build: Option<&str>,
     panel: Option<&Path>,
     reference: Option<&Path>,
 ) -> String {
     let assembly = build.unwrap_or("GRCh38");
-    let panel = panel.map(|p| p.display().to_string()).unwrap_or_default();
-    let reference = reference
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    // convert_genome 0.3.5 replaced the panel's per-allele strand rescue with one
-    // decision per site, so a v1 panel conversion can hold calls on the wrong allele.
-    let version = if panel.is_empty() { "v1" } else { "v2" };
-    format!("{version}\nbuild={assembly}\npanel={panel}\nreference={reference}\n")
+    let named = |path: Option<&Path>| match path {
+        Some(path) => match file_identity(path) {
+            Some((len, modified)) => format!("{} {len} {modified}", path.display()),
+            None => path.display().to_string(),
+        },
+        None => String::new(),
+    };
+    format!("v1\nbuild={assembly}\npanel={}\nreference={}\n", named(panel), named(reference))
+}
+
+/// A file's size and modification time in nanoseconds, which tell it from an edited one.
+fn file_identity(path: &Path) -> Option<(u64, u128)> {
+    let metadata = fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some((metadata.len(), modified.as_nanos()))
 }
 
 /// Staging directory names tried before giving up. A collision needs another
@@ -545,11 +530,7 @@ fn generation_dir(cache_dir: &Path, source_path: &Path, fingerprint: &str) -> Pa
     let mut hasher = Sha256::new();
     hasher.update((fingerprint.len() as u64).to_le_bytes());
     hasher.update(fingerprint.as_bytes());
-    let identity = fs::metadata(source_path).ok().and_then(|metadata| {
-        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-        Some((metadata.len(), modified.as_nanos()))
-    });
-    let prefix = match identity {
+    let prefix = match file_identity(source_path) {
         Some((len, modified_nanos)) => {
             hasher.update(len.to_le_bytes());
             hasher.update(modified_nanos.to_le_bytes());
@@ -1127,10 +1108,6 @@ pub fn ensure_plink_format_in(
                 "> Conversion complete. Cache stored at '{}'",
                 generation.display()
             );
-            eprintln!(
-                "> Note: Using raw genotyped data. Missing variants will be mean-imputed during scoring."
-            );
-
             Ok(cache_prefix)
         }
     }
@@ -1512,6 +1489,22 @@ mod tests {
             first,
             generation_dir(&cache_dir, &source, "v1\nbuild=GRCh38\n")
         );
+    }
+
+    #[test]
+    fn a_panel_or_reference_replaced_under_its_name_is_another_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("panel.vcf");
+        fs::write(&file, b"one").expect("write");
+        let fingerprints = || [(Some(&*file), None), (None, Some(&*file))]
+            .map(|(panel, reference)| cache_params_fingerprint(None, panel, reference));
+        let before = fingerprints();
+        assert_eq!(before, fingerprints());
+        assert_ne!(before[0], before[1]);
+        fs::write(&file, b"another").expect("write");
+        let after = fingerprints();
+        assert!(before[0] != after[0] && before[1] != after[1]);
+        assert_eq!(cache_params_fingerprint(None, None, None), "v1\nbuild=GRCh38\npanel=\nreference=\n");
     }
 
     #[test]
