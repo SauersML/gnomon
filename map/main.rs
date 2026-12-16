@@ -3857,10 +3857,13 @@ mod tests {
 /// budget must never make a fit fail where the source cannot honour it.
 #[cfg(test)]
 mod ld_marker_budget_tests {
-    use super::{LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, effective_marker_budget, run};
+    use super::{
+        LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, effective_marker_budget, prefixed_path,
+        run, run_project,
+    };
     use crate::adapt_plink2::GenomeBuild;
     use crate::map::fit::{LdWindow, VariantBlockSource};
-    use crate::map::io::{GenotypeDataset, SelectionPlan, fit_artifact_path};
+    use crate::map::io::{GenotypeDataset, SelectionPlan};
     use crate::map::variant_filter::{VariantFilter, VariantKey};
     use std::fmt::Write as _;
     use std::fs;
