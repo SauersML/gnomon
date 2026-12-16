@@ -179,7 +179,7 @@ where
             .on_stage_bytes(self.stage, processed_bytes, total_bytes);
     }
 
-    pub fn finish(self) {
+    pub fn finish(&self) {
         self.observer.on_stage_finish(self.stage);
     }
 }
