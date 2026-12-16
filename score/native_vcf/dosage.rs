@@ -153,11 +153,12 @@ pub(super) fn diploid_reference(alt: Dose) -> Option<Dose> {
 }
 
 /// The REF dosage that the ALT dosages `values` leave of `ploidy` copies. It is zero when they pass
-/// the ploidy by no more than their rounding: half a unit of the last written place of each. The
-/// last place is the last nonzero one, and at least the second, because writers drop trailing
-/// zeros: `2` and `1` are not a rounding of two copies. A total of 1e-6 is always allowed, for
-/// values that were single-precision floats. `None` when they pass the ploidy by more: something is
-/// wrong with the values, so none of them is a dose. Everything is a whole number at one scale.
+/// the ploidy by no more than their rounding: half a unit of the last written place of each, and
+/// nothing for a value of zero, which was not rounded up. The last place is the last nonzero one,
+/// and at least the second, because writers drop trailing zeros: `2` and `1` are not a rounding of
+/// two copies. A total of 1e-6 is always allowed, for values that were single-precision floats.
+/// `None` when they pass the ploidy by more: something is wrong with the values, so none of them is
+/// a dose. Everything is a whole number at one scale.
 pub(crate) fn reference_dosage(values: &[Dose], ploidy: Dose) -> Result<Option<Dose>, DecodeError> {
     const TOO_LONG: &str = "DS dosages are too long to add exactly";
     fn sum(mut doses: impl Iterator<Item = Dose>, places: u8) -> Result<i128, &'static str> {
@@ -168,7 +169,7 @@ pub(crate) fn reference_dosage(values: &[Dose], ploidy: Dose) -> Result<Option<D
     if remainder < 0 {
         // Half a unit is five of the place after it.
         let finest = places.max(6) + 1;
-        let half_units = values.iter().map(|value| {
+        let half_units = values.iter().filter(|value| value.digits != 0).map(|value| {
             let Dose { mut digits, mut places } = *value;
             while places > 2 && digits % 10 == 0 {
                 (digits, places) = (digits / 10, places - 1);
@@ -388,7 +389,11 @@ mod tests {
         assert_eq!(reference(&["0.67", "0.67", "0.67"], 2), Some(d(0, 2)));
         assert_eq!(reference(&["0.505", "0.496"], 1), Some(d(0, 3)));
         assert_eq!(reference(&["1.51", "0.48"], 2), Some(d(1, 2)));
-        let beyond: [(&[&str], u8); 7] = [
+        assert_eq!(reference(&["1.51", "0.50", "0.00"], 2), Some(d(0, 2)));
+        let beyond: [(&[&str], u8); 9] = [
+            // An ALT of zero copies explains no excess.
+            (&["2.01", "0", "0"], 2),
+            (&["1.52", "0.50", "0", "0"], 2),
             (&["1.51", "0.496"], 2),
             (&["1.52", "0.50"], 2),
             (&["1.505", "0.497"], 2),

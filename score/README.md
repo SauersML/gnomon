@@ -144,6 +144,13 @@ give the same file, and so does a `.bed` wherever its alleles read as the REF th
 declare (a `.bim` declares none). Rows the score normalization drops (no position, an
 unsupported contig, a malformed line) are named with their lines in its warning instead.
 
+#### VCF and BCF dosages
+
+A REF effect allele has the copies that a person's ALT dosages (`DS`) leave of the
+ploidy. Dosages that pass the ploidy by rounding alone, such as 1.51 and 0.50, leave
+none. Ones that pass it by more are wrong, and the person counts as missing there. When
+each ALT has a record of its own, a weight on an ALT reads that record alone.
+
 #### Example:
 ```
 ./target/release/gnomon score ./ci_workdir/PGS004696_hmPOS_GRCh38.txt ./ci_workdir/gnomon_native_data
