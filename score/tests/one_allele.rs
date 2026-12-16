@@ -394,6 +394,8 @@ fn a_consumer_file_scores_as_the_same_persons_plink_and_vcf_files() {
             command.arg("--panel").arg(panel);
         }
         assert_success(&command.output().unwrap());
-        assert_eq!(fs::read_to_string(with_suffix(&out, "sscore")).unwrap(), want, "{name}");
+        // The converter names the person after the file.
+        let want = want.replace("P1\t", &format!("{name}\t"));
+        assert_eq!(fs::read_to_string(with_suffix(&out, "sscore")).unwrap(), want);
     }
 }
