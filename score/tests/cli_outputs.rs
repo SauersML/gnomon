@@ -888,6 +888,27 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
     assert_success(&output);
     let messages = String::from_utf8(output.stderr)?;
     assert!(messages.contains("does not tell the sample's sex") && !messages.contains("Inferred"), "{messages}");
+
+    // Heterozygous calls on X that failed a filter make him a woman, unless they are missing.
+    let mut noisy = String::new();
+    for line in sample.split_inclusive('\n') {
+        noisy.push_str(line);
+        if let Some(position) = line.strip_prefix("X\t").and_then(|rest| rest.split('\t').next()) {
+            let position = position.parse::<u32>()? + 25_000;
+            noisy.push_str(&format!("X\t{position}\t.\tA\tG\t50\tq10\t.\tGT\t0/1\n"));
+        }
+    }
+    fs::write(dir.path().join("noisy.vcf"), noisy)?;
+    for (out, options, sex) in [("without", &[option][..], "1"), ("with", &[], "2")] {
+        let arguments = ["S.tsv", "noisy.vcf", "--build", "GRCh38", "--panel", "panel.vcf", "--reference", "genome.fa", "--out", out];
+        let arguments: Vec<_> = arguments.iter().chain(options).map(OsStr::new).collect();
+        let output = run("score", dir.path(), &arguments);
+        assert_success(&output);
+        let messages = String::from_utf8(output.stderr)?;
+        let conversion = messages.split("Cache stored at '").nth(1).and_then(|after| after.split('\'').next()).ok_or("no conversion")?;
+        let fam = fs::read_to_string(dir.path().join(conversion).join("genotypes.fam"))?;
+        assert_eq!(fam.split_whitespace().nth(4), Some(sex), "{out} the failed calls: {fam}");
+    }
     Ok(())
 }
 

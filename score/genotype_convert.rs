@@ -442,7 +442,7 @@ fn cache_params_fingerprint(
         None => String::new(),
     };
     format!(
-        "v8\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
+        "v9\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
         named(panel),
         named(reference)
     )
@@ -908,7 +908,7 @@ pub fn ensure_plink_format(
             let sample_sex = match sex {
                 Some(sex) => sex,
                 // Without --build the positions say which build the input is in.
-                None => match infer_first_sample_sex(input_path, build) {
+                None => match infer_first_sample_sex(input_path, build, set_failed_calls_missing) {
                     Ok(Some(sex)) if sex != Sex::Unknown => {
                         eprintln!("> Inferred the sample's sex from the input; the converted .fam has it.");
                         sex
