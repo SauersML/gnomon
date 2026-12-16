@@ -3,7 +3,6 @@
 use super::bgzf::{self, HEADER_LEN, MAX_DATA_LEN};
 use super::index::Place;
 use super::object::{Object, RangeReader, join_near};
-use crate::files::ReadMetrics;
 use flate2::read::MultiGzDecoder;
 use libdeflater::Decompressor;
 use rayon::prelude::*;
@@ -79,7 +78,6 @@ pub(crate) struct InflatedStream {
     /// What the gzip decoder a stream fell back to holds: the compressed bytes it was handed and
     /// its own buffers, within a source read.
     fallback: usize,
-    metrics: Arc<ReadMetrics>,
 }
 
 enum Input {
@@ -126,7 +124,6 @@ impl InflatedStream {
     /// is asked for is fetched until [`Self::read_ahead`].
     pub(crate) fn whole(object: Arc<Object>) -> io::Result<Self> {
         let mut source = RangeReader::whole(object);
-        let metrics = source.metrics();
         let mut compressed = Bytes::default();
         let mut source_done = false;
         while compressed.len < 2 && !source_done {
@@ -159,11 +156,7 @@ impl InflatedStream {
                 source,
             }
         };
-        Ok(Self {
-            input,
-            fallback: 0,
-            metrics,
-        })
+        Ok(Self { input, fallback: 0 })
     }
 
     /// The `stretches` of the BGZF `object`, which ascend with no two in one block, fetched ahead
@@ -177,7 +170,6 @@ impl InflatedStream {
         }));
         let source = RangeReader::planned(object, ranges);
         Self {
-            metrics: source.metrics(),
             input: Input::Blocks(Blocks {
                 compressed: Bytes::default(),
                 next: 0,
@@ -208,11 +200,6 @@ impl InflatedStream {
     /// Whether the file is BGZF as far as it has been read.
     pub(crate) fn is_bgzf(&self) -> bool {
         matches!(self.input, Input::Blocks(_))
-    }
-
-    /// Counts the bytes of the file read, out of all that will be.
-    pub(crate) fn metrics(&self) -> Arc<ReadMetrics> {
-        Arc::clone(&self.metrics)
     }
 
     /// The compressed bytes held, and those the buffer that holds them may.

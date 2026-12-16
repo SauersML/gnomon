@@ -42,12 +42,12 @@ pub(crate) struct VariantFile {
     format: VariantFormat,
     header: noodles_vcf::Header,
     /// The file from where `text` ends.
-    pub(crate) stream: InflatedStream,
+    stream: InflatedStream,
     /// Inflated bytes read and not yet taken: at first, what the header's last block holds past
     /// the header.
-    pub(crate) text: Bytes,
+    text: Bytes,
     /// Whether the stream is exhausted.
-    pub(crate) at_end: bool,
+    at_end: bool,
 }
 
 impl VariantFile {
@@ -123,10 +123,6 @@ impl VariantFile {
 
     pub(crate) fn sample_names(&self) -> impl ExactSizeIterator<Item = &String> {
         self.header.sample_names().iter()
-    }
-
-    pub(crate) fn layout(&self) -> Layout<'_> {
-        layout_of(self.format, &self.header)
     }
 
     /// The file's header and the rest of it, which are borrowed apart: the records of a BCF are
@@ -251,9 +247,12 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::sync::Mutex;
 
-    /// A web server of `files` by path, which logs each request as its path and range. Without
-    /// `ranges` it sends every file whole.
-    fn serve(files: Vec<(&'static str, Vec<u8>)>, ranges: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+    /// A request's path, and the first and last byte of the range it asks for.
+    type Request = (String, Option<(usize, usize)>);
+
+    /// A web server of `files` by path, which logs each request. Without `ranges` it sends every
+    /// file whole.
+    fn serve(files: Vec<(&'static str, Vec<u8>)>, ranges: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = format!("http://{}", listener.local_addr().expect("address"));
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -277,7 +276,7 @@ mod tests {
                                 });
                             }
                         }
-                        log.lock().expect("log").push(format!("{path} {range:?}"));
+                        log.lock().expect("log").push((path.clone(), range));
                         let file = files.iter().find(|(name, _)| *name == path).map(|(_, bytes)| bytes);
                         let (head, body) = match (file, range) {
                             (None, _) => ("404 Not Found".to_string(), &[][..]),
@@ -339,7 +338,7 @@ mod tests {
         let block_len = 60_000;
         let file = bgzf::compress(text.as_bytes(), block_len);
         let index = index_vcf(&text, &file, block_len, None);
-        let len = file.len() as u64;
+        let len = file.len();
         let (address, requests) = serve(vec![("/calls.vcf.gz", file), ("/calls.vcf.gz.tbi", index)], true);
         let path = PathBuf::from(format!("{address}/calls.vcf.gz"));
         let mut remote = VariantFile::open(&path).expect("open");
@@ -352,7 +351,8 @@ mod tests {
         }
         let log = requests.lock().expect("log").clone();
         assert_eq!(log.len(), 6, "{log:?}");
-        assert_eq!(remote.stream.metrics().snapshot().1.map(|read| read * 10 < len), Some(true));
+        let asked: usize = log.iter().filter_map(|(_, range)| *range).skip(2).map(|(start, end)| end + 1 - start).sum();
+        assert!(asked * 10 < len, "{asked} of {len} bytes: {log:?}");
         // Every line read is a whole line of the file.
         let lines: std::collections::HashSet<&str> = records(&text).lines().collect();
         assert!(read.ends_with('\n') && read.lines().all(|line| lines.contains(line)));
@@ -383,7 +383,7 @@ mod tests {
                     ("small.vcf.gz", true) => assert_eq!(log.len(), 1, "{log:?}"),
                     // One asks for a range and is refused it, one streams.
                     (_, false) => assert_eq!(log.len(), 2, "{log:?}"),
-                    _ => assert!(log.iter().all(|request| !request.contains("None")), "{log:?}"),
+                    _ => assert!(log.iter().all(|(_, range)| range.is_some()), "{log:?}"),
                 }
             }
         }

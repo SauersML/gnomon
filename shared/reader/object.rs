@@ -5,7 +5,7 @@
 //! ranges a run needs are known, ahead of the reader and many at once. A web server that does
 //! not serve ranges sends the whole object as one stream.
 
-use crate::files::{OpenedObject, RangeAccess, ReadMetrics, open_object};
+use crate::files::{OpenedObject, RangeAccess, open_object};
 use crate::pipeline_error::PipelineError;
 use crate::range_fetch::{BedReadPlan, PlannedReader, fetch_whole_object, remote_limits};
 use rayon::prelude::*;
@@ -171,7 +171,6 @@ pub(crate) struct RangeReader {
     range: usize,
     at: u64,
     source: Source,
-    metrics: Arc<ReadMetrics>,
 }
 
 /// Where a [`RangeReader`]'s bytes come from.
@@ -205,15 +204,12 @@ impl RangeReader {
             RangeAccess::Streamed(open) => Source::Stream(open()),
             _ => Source::Direct,
         };
-        let total = ranges.iter().map(|range| range.end - range.start).sum();
-        let total = object.len.map(|_| total);
         Self {
             at: ranges.first().map_or(0, |range| range.start),
             object,
             ranges,
             range: 0,
             source,
-            metrics: Arc::new(ReadMetrics::new(total)),
         }
     }
 
@@ -243,11 +239,6 @@ impl RangeReader {
         &self.ranges
     }
 
-    /// Counts the bytes read, out of all its ranges hold.
-    pub(crate) fn metrics(&self) -> Arc<ReadMetrics> {
-        Arc::clone(&self.metrics)
-    }
-
     /// The most bytes fetched ahead that are held at once, with the stacks of the threads that
     /// fetch them.
     pub(crate) fn held_bytes(&self) -> usize {
@@ -273,9 +264,7 @@ impl Read for RangeReader {
     /// Fills `buf`, unless the ranges end first or the opening request gave the next bytes.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if let Source::Stream(stream) = &mut self.source {
-            let read = stream.read(buf)?;
-            self.metrics.record(read);
-            return Ok(read);
+            return stream.read(buf);
         }
         // The bytes the opening request gave are taken alone, not asked for again with more.
         let held = self.object.first.len() as u64;
@@ -326,7 +315,6 @@ impl Read for RangeReader {
                 }
             }
         }
-        self.metrics.record(read);
         Ok(read)
     }
 }
@@ -369,7 +357,6 @@ mod tests {
                 }
             }
             assert_eq!(reader.left(), Some(0));
-            assert_eq!(reader.metrics().snapshot(), (expected.len() as u64, Some(expected.len() as u64)));
             assert!(read == expected, "reads of {len} bytes");
         }
         assert_eq!(Object::read_whole(&path).expect("read whole"), bytes);
