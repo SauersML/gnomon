@@ -326,6 +326,28 @@ fn row<T, const W: usize>(rows: &[T], index: usize, stride: usize, first: usize)
         .expect("a padded row holds the whole column group")
 }
 
+/// Runs a block with the column count as a constant, so its loops compile to
+/// whole vectors.
+macro_rules! by_columns {
+    ($columns:expr, $W:ident => $body:block) => {
+        match $columns {
+            16 => {
+                const $W: usize = 16;
+                $body
+            }
+            32 => {
+                const $W: usize = 32;
+                $body
+            }
+            48 => {
+                const $W: usize = 48;
+                $body
+            }
+            other => unreachable!("a column group of {other}"),
+        }
+    };
+}
+
 /// One worker's buffers.
 struct Scratch<T> {
     words: Vec<u64>,
@@ -349,7 +371,6 @@ struct Product<'a> {
     slices: Vec<&'a [u8]>,
     codings: Vec<Coding>,
     n_samples: usize,
-    width: usize,
     /// Columns of a padded row.
     stride: usize,
     /// `(first column, columns)` of every table's column group.
@@ -390,7 +411,6 @@ impl<'a> Product<'a> {
             slices,
             codings: code_values.iter().map(Coding::new).collect(),
             n_samples,
-            width,
             stride,
             groups,
             leaves,
@@ -777,29 +797,6 @@ fn note_missing(mut absent: u32, index: usize, variant: usize, missing: &mut Vec
         missing.push((sample as u32, variant as u32));
     }
 }
-
-/// Runs a block with the column count as a constant, so its loops compile to
-/// whole vectors.
-macro_rules! by_columns {
-    ($columns:expr, $W:ident => $body:block) => {
-        match $columns {
-            16 => {
-                const $W: usize = 16;
-                $body
-            }
-            32 => {
-                const $W: usize = 32;
-                $body
-            }
-            48 => {
-                const $W: usize = 48;
-                $body
-            }
-            other => unreachable!("a column group of {other}"),
-        }
-    };
-}
-use by_columns;
 
 /// The vector instructions the kernels are compiled for. They decide speed
 /// alone: the kernels only add and multiply, in one order.
