@@ -150,7 +150,7 @@ def main() -> None:
                 got, want = score(gnomon, score_file, genotypes), expected_score(score_file, sites, calls)
                 if got[1] != want[1] or abs(got[0] - want[0]) > Decimal("1e-9"):
                     wrong.append(f"{name} {score_file.stem}: sum and variants {got}, expected {want}")
-            prefix = next(work.glob(f"{name}.gnomon_cache/g-*/genotypes.bim")).with_suffix("")
+            prefix = next(work.glob(f"gnomon_score_cache/{name}.*.gnomon_cache/g-*/genotypes.bim")).with_suffix("")
             lost = losses(prefix, sites, calls)
             print(name, "losses:", lost or "none")
             if lost != LOSSES.get(name, {}):
