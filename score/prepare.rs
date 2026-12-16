@@ -83,6 +83,8 @@ struct ScoreRecord<'a> {
     other_allele: &'a str,
     score_column_index: ScoreColumnIndex,
     weight: f64,
+    /// What a copy of the effect allele adds.
+    per_copy: f64,
 }
 
 /// Weights by position, and the allele pairs they name.
@@ -100,6 +102,7 @@ impl<'a> Scores<'a> {
             other_allele: other,
             score_column_index: ScoreColumnIndex(weight.column as usize),
             weight: weight.value(),
+            per_copy: weight_per_copy(weight.chromosome, weight.value()),
         }
     }
 
@@ -539,7 +542,7 @@ impl<'a> JoinOutputs<'a> {
                     dosage_weight: 0.0,
                     missing_correction: 0.0,
                 };
-                apply_simple_score_assignment(&mut assignment, score.weight_per_copy(), !effect_is_ref);
+                apply_simple_score_assignment(&mut assignment, score.per_copy, !effect_is_ref);
                 self.required_bim_indices.push(bim.bim_row_index);
                 self.required_is_complex.push(0);
                 self.push_row_key(key);
@@ -572,7 +575,7 @@ impl<'a> JoinOutputs<'a> {
                     dosage_weight: 0.0,
                     missing_correction: 0.0,
                 };
-                apply_simple_score_assignment(&mut assignment, score.weight_per_copy(), !effect_is_ref);
+                apply_simple_score_assignment(&mut assignment, score.per_copy, !effect_is_ref);
                 self.row_entries.push((score.score_column_index, assignment));
                 self.matched[score.score_column_index.0].add(score.weight);
             }
@@ -664,14 +667,14 @@ impl<'a> JoinOutputs<'a> {
                         // allele 2, or the REF of one whose REF is allele 1.
                         let alternate = matches!(allele, SiteAllele::Alternate(_));
                         let flipped = alternate == site.first_is_reference()[row];
-                        apply_simple_score_assignment(&mut assignment, score.weight_per_copy(), flipped);
+                        apply_simple_score_assignment(&mut assignment, score.per_copy, flipped);
                         simple[row].push((score.score_column_index, assignment));
                     }
                 }
                 _ => complex.extend(group.iter().map(|(_, score)| ScoreInfo {
                     effect_allele: score.effect_allele.to_string(),
                     other_allele: score.other_allele.to_string(),
-                    weight: score.weight_per_copy(),
+                    weight: score.per_copy,
                     score_column_index: score.score_column_index,
                 })),
             }
