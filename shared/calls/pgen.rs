@@ -393,11 +393,14 @@ mod tests {
             let told: Vec<_> = told.into_iter().map(|(chrom, pos, _, first, second, copies)| (chrom, pos, first, second, copies)).collect();
             assert_eq!(told, expected, "{budget}");
         }
+        let loci = [(Chrom::parse("2"), vec![100, 200, 300, 300, 300]), (Chrom::parse("1"), vec![50])];
+        assert_eq!(source.loci().expect("loci"), loci);
         let wanted: Positions = [(Chrom::parse("chr2"), 300), (Chrom::parse("3"), 50)].into_iter().collect();
         assert_eq!(read_rows(&mut source, Some(&wanted), 1 << 20).0.len(), 3);
     }
 
     /// Nobody carries the ALT that a record does not have, and a score of its REF needs the site.
+    /// `loci` leaves the row out, since sex inference counts variants.
     #[test]
     fn a_record_without_an_alt_is_a_row() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -411,6 +414,7 @@ mod tests {
             let mut source = PgenCalls::open(std::slice::from_ref(&prefix)).expect("open");
             let expected = ("1".to_string(), 50, 0, "A".to_string(), ".".to_string(), vec![Some(0), Some(0), Some(0), None]);
             assert_eq!(read_rows(&mut source, None, 1 << 20).0, [expected], "mode {}", pgen[2]);
+            assert!(source.loci().expect("loci").iter().all(|(_, positions)| positions.is_empty()));
         }
     }
 
