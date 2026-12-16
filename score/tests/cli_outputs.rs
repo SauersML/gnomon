@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -575,6 +576,40 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
 }
 
 /// `cohort.bed` is scored as named, although a directory `cohort` holds a fileset of other calls.
+/// Each part is shorter than what a reader takes from the disk at once.
+#[test]
+fn a_directory_named_like_a_file_is_scored_to_the_end_of_every_part() -> TestResult {
+    let tmp = tempdir()?;
+    let parts = tmp.path().join("cohort.vcf.gz");
+    fs::create_dir(&parts)?;
+    let mut table = String::from("variant_id\teffect_allele\tother_allele\tS\n");
+    for chromosome in [1, 2] {
+        let mut text = format!(
+            "##fileformat=VCFv4.2\n##contig=<ID={chromosome}>\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+             #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\n"
+        );
+        for site in 1..=20 {
+            text += &format!("{chromosome}\t{site}000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n");
+            table += &format!("{chromosome}:{site}000\tG\tA\t1\n");
+        }
+        let mut writer = noodles_bgzf::io::Writer::new(Vec::new());
+        writer.write_all(text.as_bytes())?;
+        fs::write(parts.join(format!("chr{chromosome}.vcf.gz")), writer.finish()?)?;
+    }
+    let weights = tmp.path().join("w.tsv");
+    fs::write(&weights, table)?;
+    let out = tmp.path().join("scored");
+    let options = ["--build", "38", "--emit-components", "--out"].map(OsStr::new);
+    let mut args = vec![weights.as_os_str(), parts.as_os_str()];
+    args.extend(options);
+    args.push(out.as_os_str());
+    assert_success(&run(SCORE_BIN, tmp.path(), &args));
+    let scores = fs::read_to_string(with_suffix(&out, "sscore"))?;
+    assert_eq!(scores.lines().last(), Some("P1\t40.0\t0"), "{scores}");
+    Ok(())
+}
+
 #[test]
 fn a_named_bed_is_scored_beside_a_directory_of_its_name() -> TestResult {
     let tmp = tempdir()?;
