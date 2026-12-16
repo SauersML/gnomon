@@ -120,8 +120,10 @@ calibrator needs.
 ./gnomon/target/release/gnomon score "PGS003725" arrays --blocks ld_blocks.bed
 ```
 
-`chrom` gives one block per chromosome (ids `b0001`-`b0022`, X = `b0023`, Y = `b0024`,
-XY = `b0025`, MT = `b0026`). A BED file gives one block per row in file order
+`chrom` gives one block per chromosome, with PLINK's number as its id (`b0001`-`b0022`,
+X = `b0023`, Y = `b0024`, MT = `b0026`). The pseudoautosomal part of X, which PLINK files call
+`25`, `XY`, `PAR1` or `PAR2`, counts as X everywhere, so `b0025` is always empty.
+A BED file gives one block per row in file order
 (`chrom start end [name]`, 0-based and half-open, so a variant on a boundary belongs
 to exactly one block; rows on one chromosome must not overlap). Block `b0000` holds
 the variants outside every block, so for every person and score the block partials
@@ -166,9 +168,14 @@ a position or an additive weight, are in that warning instead.
 that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by rounding
 alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong, and the
 person counts as missing there, as with `GP` values that add up to more than 1. Without a
-`GT` the limit is two copies. A person whose `GT` has more than two alleles counts as
-missing: a score is defined for one or two copies. A warning gives the number of such
-doses. When each ALT has a record of its own, a weight on an ALT reads that record alone.
+`GT`, or with a `GT` of `.`, the limit is two copies. A person whose `GT` has more than two
+alleles counts as missing: a score is defined for one or two copies. A warning gives the
+number of such doses. When each ALT has a record of its own, a weight on an ALT reads that
+record alone.
+
+Two values stop the run, because they say that the whole file counts in another way: a
+`DS` above 1 beside a `GT` of one allele (men's dosages on X written from 0 to 2), and a
+single `GP` above 1 (VCF 4.2 and older define `GP` as phred-scaled).
 
 #### Example:
 ```

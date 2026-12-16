@@ -193,9 +193,15 @@ pub(crate) fn reference_dosage(values: &[Dose], ploidy: Dose) -> Option<Dose> {
     })
 }
 
+/// Whether `value` is more than one, by more than its rounding.
+fn passes_one(value: Dose) -> bool {
+    reference_dosage(&[value], Dose::copies(1)).is_none()
+}
+
 /// The DS rules for one sample's values, in field order, each already read as a dose or `None` for a
 /// missing value. Without a stated ploidy the values may add up to two copies, and leave no REF
-/// dosage. A person of more than two copies has no dose.
+/// dosage. A person of more than two copies has no dose. One value above one copy for a person of one
+/// says that the whole file counts such people twice, so it is an error.
 pub(super) fn dosage_from_values<I>(
     values: I,
     alt_index: usize,
@@ -215,6 +221,9 @@ where
         let dosage = value?;
         if dosage.is_some_and(Dose::is_negative) {
             return Err("DS dosage must be nonnegative".into());
+        }
+        if ploidy == Some(1) && dosage.is_some_and(passes_one) {
+            return Err("A genotype of one allele has a DS of more than one copy, so the file seems to write men's dosages on X from 0 to 2. Halve them, or write those genotypes with two alleles.".into());
         }
         if offset + 1 == alt_index {
             alt_dosage = dosage;
@@ -246,7 +255,8 @@ where
 
 /// The GP rules for one sample's `actual_len` probabilities, in field order, each already read as a
 /// dose or `None` for a missing value. They may pass one in all as ALT dosages may pass the ploidy
-/// ([`reference_dosage`]). A person of more than two copies has no dose.
+/// ([`reference_dosage`]); a single one that does is no probability, so it is an error. A person of
+/// more than two copies has no dose.
 pub(super) fn gp_from_values<I>(
     actual_len: usize,
     parts: I,
@@ -294,6 +304,9 @@ where
         };
         if probability.is_negative() {
             return Err("GP probabilities must be nonnegative".into());
+        }
+        if passes_one(probability) {
+            return Err("A GP value is more than 1, so GP does not hold probabilities. VCF 4.2 and older define it as phred-scaled. Remove GP from the file to score its GT.".into());
         }
         probabilities.push(probability);
     }
@@ -438,6 +451,12 @@ mod tests {
         // Scores are defined for one or two copies.
         assert_eq!(read(&["0.5"], Some(3)), beyond);
         assert_eq!(read(&["."], Some(3)), None);
+        // One value above one copy tells the scale of a file; two that add up to more tell nothing.
+        let haploid = |texts: &[&str]| dosage_from_values(texts.iter().map(|text| parse_dose(text)), 1, texts.len(), Some(1));
+        assert!(haploid(&["1.4"]).is_err());
+        assert!(haploid(&["0.2", "1.4"]).is_err());
+        assert_eq!(haploid(&["1.000001"]).unwrap(), dosage(d(1, 0), Some(d(0, 6))));
+        assert_eq!(haploid(&["0.8", "0.6"]).unwrap(), beyond);
         let triploid = |texts: [&str; 4]| gp_from_values(4, texts.map(parse_dose).into_iter(), 1, 1, Some(3)).unwrap();
         assert_eq!(triploid(["0", "1", "0", "0"]), beyond);
         assert_eq!(triploid(["."; 4]), None);
@@ -455,13 +474,14 @@ mod tests {
             (["0", "0.001", "1"], d(2, 0), Some(d(1, 3))),
             (["1", "1e-40", "0"], d(0, 9), Some(d(2_000_000_000, 9))),
             (["0", "0.1", "1"], Dose::MISSING, None),
-            (["0.1", "1.2", "0.0"], Dose::MISSING, None),
+            (["0", "1.0000001", "0"], d(10_000_001, 7), Some(d(10_000_001, 7))),
         ] {
             let got = gp_from_values(3, texts.map(parse_dose).into_iter(), 1, 1, Some(2)).unwrap().unwrap();
             assert_eq!((got.alt_dosage, got.ref_dosage), (alternate, reference), "{texts:?}");
         }
-        let parts = ["-0.1", "0.2", "0.9"].map(parse_dose);
-        assert!(gp_from_values(3, parts.into_iter(), 1, 1, Some(2)).is_err());
+        for texts in [["-0.1", "0.2", "0.9"], ["0.1", "1.2", "0.0"], ["30", "0", "40"]] {
+            assert!(gp_from_values(3, texts.map(parse_dose).into_iter(), 1, 1, Some(2)).is_err(), "{texts:?}");
+        }
         let parts = ["0.1", ".", "0.9"].map(parse_dose);
         assert!(gp_from_values(3, parts.into_iter(), 1, 1, Some(2)).unwrap().is_none());
     }

@@ -21,7 +21,7 @@ use std::fmt;
 /// A chromosome, however a file spells it: with or without `chr`, in any case.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Chrom {
-    /// By number: X is 23, Y 24, XY 25 and MT 26, as PLINK numbers them.
+    /// By number: X is 23, Y 24 and MT 26. PLINK's 25, the pseudoautosomal part of X, is X.
     Number(u8),
     /// Any other sequence by its name, in capitals and without `chr`.
     Named(Box<str>),
@@ -53,7 +53,6 @@ impl fmt::Display for Chrom {
         match self {
             Self::Number(23) => f.write_str("X"),
             Self::Number(24) => f.write_str("Y"),
-            Self::Number(25) => f.write_str("XY"),
             Self::Number(26) => f.write_str("MT"),
             Self::Number(number) => write!(f, "{number}"),
             Self::Named(name) => f.write_str(name),
@@ -212,6 +211,7 @@ mod tests {
             (["chr7", "7", " 7"], "7"),
             (["chrX", "x", "23"], "X"),
             (["chrM", "MT", "26"], "MT"),
+            (["chrXY", "PAR2", "25"], "X"),
             (["chrUn_KI270302v1", "un_ki270302v1", "CHRUN_KI270302V1"], "UN_KI270302V1"),
         ] {
             let chrom = Chrom::parse(labels[0]);

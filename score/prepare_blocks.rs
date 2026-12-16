@@ -13,11 +13,12 @@
 
 use super::cache::{PlanWeights, VariantPlan};
 use super::{PrepError, VariantKey, accumulate_baseline};
-use crate::score::types::{GroupedComplexRule, ScoreInfo, parse_chromosome_label};
+use crate::score::types::{GroupedComplexRule, ScoreInfo, chromosome_label, parse_chromosome_label};
 use std::io::{self, Write};
 use std::path::Path;
 
-/// Chromosome codes with a chromosome block of their own under `--blocks chrom`.
+/// Chromosome codes with a chromosome block of their own under `--blocks chrom`. No variant has
+/// code 25, PLINK's pseudoautosomal part of X; its block keeps MT's id at 26.
 const CHROMOSOME_CODES: std::ops::RangeInclusive<u8> = 1..=26;
 
 /// Block id of a variant outside every block of the partition.
@@ -58,7 +59,7 @@ pub struct BlockPartition {
 }
 
 impl BlockPartition {
-    /// `chrom`: one block per chromosome, ids 1-22, X = 23, Y = 24, XY = 25, MT = 26.
+    /// `chrom`: one block per chromosome, ids 1-22, X = 23, Y = 24, MT = 26.
     pub fn chromosomes() -> Self {
         let blocks = CHROMOSOME_CODES
             .map(|code| Block {
@@ -322,16 +323,6 @@ impl BlockPartition {
 /// `b0000`, `b0001`, ...: the suffix a block adds to a score name.
 pub fn block_id(id: u32) -> String {
     format!("b{id:04}")
-}
-
-fn chromosome_label(code: u8) -> String {
-    match code {
-        23 => "X".to_string(),
-        24 => "Y".to_string(),
-        25 => "XY".to_string(),
-        26 => "MT".to_string(),
-        n => n.to_string(),
-    }
 }
 
 fn format_bytes(bytes: u128) -> String {

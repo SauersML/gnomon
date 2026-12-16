@@ -23,6 +23,7 @@
 //! its warning instead.
 
 use crate::score::site::{RowMatch, names_no_single_other_allele, trimmed};
+use crate::score::types::chromosome_label;
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -183,17 +184,6 @@ impl UnmatchedRows {
         };
         self.lines.sort_unstable_by(|a, b| line_of(a).cmp(&line_of(b)));
         write_report(path, self.lines.iter().map(line_of))
-    }
-}
-
-/// The chromosome's label as the report writes it.
-fn chromosome_label(code: u8) -> String {
-    match code {
-        23 => "X".to_string(),
-        24 => "Y".to_string(),
-        25 => "XY".to_string(),
-        26 => "MT".to_string(),
-        n => n.to_string(),
     }
 }
 
