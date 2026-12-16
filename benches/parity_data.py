@@ -425,13 +425,19 @@ def haploid(root):
 
 
 def insertions(root):
-    """One position with 40 insertions into the same repeat, in a .bim, which does not say which allele is REF."""
+    """One position with 40 insertions into the same repeat. A .bim does not say which allele is REF, so C and CA may be a
+    deletion too. Someone with CA twice then has two copies or none, and the row can only be left out."""
     sites = [Site("1", 5000, ["C", "C" + "A" * k], [(0, int(i == k)) for i in range(50)]) for k in range(1, 41)]
     sites.append(Site("1", 9000, ["A", "G"], [(i % 2, i % 3 == 0) for i in range(50)]))
-    write_bed(root + "/insertions", sites, ["S%03d" % i for i in range(50)], [1] * 50)
+    people = ["S%03d" % i for i in range(50)]
+    write_bed(root + "/insertions", sites, people, [1] * 50)
+    write(root + "/insertions.vcf", vcf_text(sites, ["1"], people))
     native_scores(root + "/insertions.tsv", [("1:5000", "CA", "C"), ("1:9000", "G", "A")], ["INS"], [["0.3"], ["0.7"]])
-    write(root + "/insertions.expected", "#IID\tINS_AVG\tINS_MISSING_PCT\n" + "".join(
-        "S%03d\t%r\t0\n" % (i, (3 * (i == 1) + 7 * (i % 2 + (i % 3 == 0))) / 20.0) for i in range(50)))
+    for name, first, rows in [("insertions", 0, 1), ("inserted", 3, 2)]:  # without the row and with it
+        write(root + "/%s.expected" % name, "#IID\tINS_AVG\tINS_MISSING_PCT\n" + "".join(
+            "%s\t%r\t0\n" % (p, (first * (i == 1) + 7 * (i % 2 + (i % 3 == 0))) / (10.0 * rows)) for i, p in enumerate(people)))
+    write(root + "/insertions.unmatched", "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n"
+          "INS\t1:5000\tCA\tC\tseveral_alleles\t%s\n" % ",".join("C/C" + "A" * k for k in range(1, 41)))
 
     # An insertion and a deletion of the same base at one position: a score row for CA and C may mean either.
     people, copies = ["S%02d" % i for i in range(12)], [(i % 2, int(i % 4 == 1)) for i in range(12)]

@@ -165,10 +165,12 @@ def cases():
     add("score/fixed.pgen", "small", score("fixed.pgen", "people256.tsv"), truth="people256.expected")  # of fixed width
     for table in ["few", "clean"]:  # beside a .tbi, so only some of the file need be read
         add("score/indexed.vcf.gz/" + table, "small", score("indexed.vcf.gz", table + ".tsv"), truth=table + ".expected")
-    add("score/insertions.bed", "small", score("insertions.bed", "insertions.tsv"), truth="insertions.expected", limits=(30, 8))
-    for geno in ["either.bed", "either.vcf"]:  # a row that could mean two variants is left out, and reported
-        add("score/" + geno, "small", score(geno, "either.tsv", "--unmatched-report unmatched.tsv"),
-            extra={"unmatched": "unmatched.tsv"}, truth={"scores": "either.expected", "unmatched": "either.unmatched"})
+    for geno in ["insertions.vcf", "insertions.pgen"]:
+        add("score/" + geno, "small", score(geno, "insertions.tsv"), truth="inserted.expected", limits=(30, 8))
+    for geno, limits in [("insertions.bed", (30, 8)), ("either.bed", (None, 0)), ("either.vcf", (None, 0))]:
+        # A row that could mean two variants, or whose REF the file leaves open, is left out and reported.
+        add("score/" + geno, "small", score(geno, stem(geno) + ".tsv", "--unmatched-report unmatched.tsv"), limits=limits,
+            extra={"unmatched": "unmatched.tsv"}, truth={"scores": stem(geno) + ".expected", "unmatched": stem(geno) + ".unmatched"})
     add("score/split.bed/unmatched", "small", score("split.bed", "catalog", "--unmatched-report unmatched.tsv"),
         extra={"unmatched": "unmatched.tsv"}, like=score("split.bed", "catalog"))
     for blocks in ["chrom", "blocks.bed"]:
@@ -707,7 +709,8 @@ class Session(object):
             return
         steps = {"small": ["--vcf joined.vcf --update-sex sex.txt --split-par hg38 --make-pgen --out joined",
                            "--bfile people256 --make-pgen --out people256", "--bfile people256 --make-pgen --out beside",
-                           "--bfile people256 --make-pgen format=2 --out fixed", "--vcf phased.vcf --make-pgen --out phased"],
+                           "--bfile people256 --make-pgen format=2 --out fixed", "--vcf phased.vcf --make-pgen --out phased",
+                           "--vcf insertions.vcf --make-pgen --out insertions"],
                  "large": ["--bfile cohort --make-pgen --out cohort",
                            "--bfile cohort --keep tenth.txt --export vcf bgz --out tenth",
                            "--bfile cohort --keep tenth.txt --export bcf --out tenth",
