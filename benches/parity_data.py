@@ -142,23 +142,27 @@ def solve(matrix, right):
 
 def solve_shares(matrix, right):
     """The one x >= 0 with matrix·x >= right, and equal to it wherever x > 0 (Lawson and Hanson's method)."""
-    x, having = [0.0] * len(matrix), []
+    solved = lambda having: solve([[matrix[i][j] for j in having] for i in having], [right] * len(having))
+    having = list(range(len(matrix)))
+    found = solved(having)
+    while min(found) <= 0:  # some sites to start from, each with a share above 0
+        having = [i for i, f in zip(having, found) if f > 0]
+        found = solved(having)
     while True:
+        x = [0.0] * len(matrix)
+        for i, f in zip(having, found):
+            x[i] = f
         short = {i: right - sum(map(mul, line, x)) for i, line in enumerate(matrix) if i not in having}
         if not short or max(short.values()) <= 1e-10 * right:
             return x
         having.append(max(short, key=short.get))
-        while True:
-            found = solve([[matrix[i][j] for j in having] for i in having], [right] * len(having))
-            if min(found) > 0:
-                break
+        found = solved(having)
+        while min(found) <= 0:
             step = min(x[i] / (x[i] - f) for i, f in zip(having, found) if f <= 0)
             for i, f in zip(having, found):
                 x[i] += step * (f - x[i])
             having = [i for i, f in zip(having, found) if f > 0 or x[i] > 1e-15]
-        x = [0.0] * len(matrix)
-        for i, f in zip(having, found):
-            x[i] = f
+            found = solved(having)
 
 
 def ld_weights(sites, counts, near):
@@ -759,8 +763,8 @@ def small(root):
     # A fit takes chromosomes 1 to 22 of a file unless it is told otherwise.
     autosomal, everyone = [s for s in rows if s.chrom not in "XY"], range(n)
     fit_exactly(root + "/all-sites", autosomal, everyone, people)
-    fit_exactly(root + "/markers", [autosomal[i * len(autosomal) // 2000] for i in range(2000)], everyone, people)
-    fit_exactly(root + "/ld-sites", autosomal, everyone, people, lambda i, j: abs(i - j) <= 10)
+    spaced = [autosomal[i * len(autosomal) // 2000] for i in range(2000)]
+    fit_exactly(root + "/markers", spaced, everyone, people, lambda i, j: abs(i - j) <= 10)
     fit_exactly(root + "/everything", common, half, people, lambda i, j: abs(common[i].pos - common[j].pos) <= 50000)
     calibration(root, rng, 1200, 2)
 

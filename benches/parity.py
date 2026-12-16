@@ -202,11 +202,11 @@ def cases():
     # A screen must give what the people and sites give that pass it by counting.
     for name, flags, same in [
             ("screens", "--list sites.txt --maf 0.05 --geno 0.05 --mind 0.2", "--list screened.txt --keep present.txt"),
-            ("all-sites", "", None), ("ld", "--ld", None), ("ld-sites", "--ld --sites-window 21", None), ("markers", "--markers 2000", None),
+            ("all-sites", "", None), ("ld", "--ld", None), ("markers", "--markers 2000 --ld --sites-window 21", None),
             ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp-window 100000",
              "--keep half.txt --list half_screened.txt --ld --bp-window 100000")]:
         for what, then in [("fit", []), ("project", [("project", {"geno": "split.bed"}, "")])][:2 if "--ld" in flags else 1]:
-            exact = what == "fit" and name in ("all-sites", "ld-sites", "markers", "everything")
+            exact = what == "fit" and name in ("all-sites", "markers", "everything")
             add("%s/split.bed/%s" % (what, name), "small", [fit("split.bed", flags)] + then,
                 like=[fit("split.bed", same)] + then if same else None,
                 truth={"pcs": name + ".axes", "variance": name + ".variance"} if exact else None)
