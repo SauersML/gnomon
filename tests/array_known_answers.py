@@ -26,7 +26,12 @@ CHROMOSOMES = {"23": "X", "24": "Y", "25": "X", "26": "MT"}
 KINDS = {"23": "X", "24": "Y", "25": "PAR", "26": "MT"}
 
 # What each file still loses or gets wrong. A fix has to take its line out.
-LOSSES: dict[str, dict[str, int]] = {}
+# Two sites: SNP8-2289865, which GRCh38 has on an alternate contig alone, and one of the
+# pseudoautosomal region.
+MAN = {"autosome: het call missing": 1, "PAR: hom REF call missing": 1}
+WOMAN = {"autosome: hom REF call missing": 1, "PAR: het call missing": 1}
+LOSSES = {"man_ancestry": MAN, "man_23andme": MAN, "man_other_strand": MAN,
+          "woman_ancestry": WOMAN, "woman_23andme": WOMAN}
 
 
 def read_sites() -> list[list[str]]:
