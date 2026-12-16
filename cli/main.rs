@@ -331,14 +331,14 @@ struct CorrectabilityArgs {
 }
 
 fn fraction(text: &str, max: f64) -> Result<f64, String> {
-    text.parse()
+    text.parse::<f64>()
         .ok()
         .filter(|value| (0.0..=max).contains(value))
         .ok_or_else(|| format!("expected a number from 0 to {max}"))
 }
 
 fn odd_count(text: &str) -> Result<usize, String> {
-    text.parse()
+    text.parse::<usize>()
         .ok()
         .filter(|count| count % 2 == 1)
         .ok_or_else(|| "expected an odd number".to_string())
