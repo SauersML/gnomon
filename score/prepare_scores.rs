@@ -4,7 +4,7 @@
 //! order the streaming k-way merge yields them, with the same errors at the same
 //! places and the same count of malformed lines at every point of consumption.
 use super::{
-    Allele, KeyedScoreRecord, PrepError, RejectedScoreRows, VariantKey, is_unkeyable_contig,
+    Allele, KeyedScoreRecord, PrepError, RejectedScoreRows, VariantKey, unkeyable_contig,
     parse_key, parse_weight, unusable_weight_error,
 };
 use crate::score::types::ScoreColumnIndex;
@@ -275,7 +275,7 @@ impl ParsedScores {
         if let Some(position) = self
             .pending
             .iter()
-            .position(|error| !is_unkeyable_contig(error))
+            .position(|error| unkeyable_contig(error).is_none())
             && let Some(error) = self.pending.remove(position)
         {
             return Err(error);
@@ -461,7 +461,7 @@ fn parse_line(
     let pos_str = key_parts.next().unwrap_or("");
     let key = match parse_key(chr_str, pos_str) {
         Ok(key) => key,
-        Err(error) if is_unkeyable_contig(&error) => return Ok(LineOutcome::Rejected(error)),
+        Err(error) if unkeyable_contig(&error).is_some() => return Ok(LineOutcome::Rejected(error)),
         Err(PrepError::Parse(msg)) => {
             return Err(PrepError::Parse(format!(
                 "Score file '{}' line {line_number}: {msg}",

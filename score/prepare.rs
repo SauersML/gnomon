@@ -788,21 +788,20 @@ impl<'a> JoinOutputs<'a> {
     }
 }
 
-/// Reports a `.bim` row on a contig gnomon cannot key, once a contig, or fails with any other error.
-fn skip_bim_row(error: PrepError, seen_invalid_chrs: &mut AHashSet<String>) -> Result<(), PrepError> {
-    let PrepError::Parse(msg) = error else {
+/// Reports a row of a `file` file on a contig gnomon cannot key, once a contig, or fails with any
+/// other error.
+fn skip_unkeyable(error: PrepError, file: &str, seen: &mut AHashSet<String>) -> Result<(), PrepError> {
+    let Some(contig) = unkeyable_contig(&error) else {
         return Err(error);
     };
-    if let Some(chr_name) = extract_chr_from_parse_error(&msg)
-        && seen_invalid_chrs.insert(chr_name.to_string())
-    {
-        eprintln!("Warning: Skipping variant(s) in BIM file due to unparsable chromosome name: '{chr_name}'.");
+    if seen.insert(contig.to_string()) {
+        eprintln!("Warning: Skipping variant(s) in {file} file due to unparsable chromosome name: '{contig}'.");
     }
     Ok(())
 }
 
-/// The merge-join over rows streamed in key order. Unparsable rows are reported as
-/// the join meets them, and what it walks past is kept for the diagnostics of a
+/// The merge-join over rows streamed in key order. Rows on contigs gnomon cannot key are
+/// reported as the join meets them, and what it walks past is kept for the diagnostics of a
 /// join that matches nothing.
 fn join_streams<B, S>(
     bim_iter: &mut std::iter::Peekable<B>,
@@ -823,29 +822,17 @@ where
         let bim_key = match bim_iter.peek().unwrap() {
             Ok(rec) => rec.key,
             Err(_) => {
-                skip_bim_row(bim_iter.next().unwrap().unwrap_err(), seen_invalid_bim_chrs)?;
+                skip_unkeyable(bim_iter.next().unwrap().unwrap_err(), "BIM", seen_invalid_bim_chrs)?;
                 continue;
             }
         };
 
         let score_key = match score_iter.peek().unwrap() {
             Ok(rec) => rec.key,
-            Err(_) => match score_iter.next().unwrap().unwrap_err() {
-                PrepError::Parse(msg) => {
-                    // Only a row on a contig gnomon cannot key is skipped here; any
-                    // other unusable score row fails the run.
-                    let Some(chr_name) = extract_chr_from_parse_error(&msg) else {
-                        return Err(PrepError::Parse(msg));
-                    };
-                    if seen_invalid_score_chrs.insert(chr_name.to_string()) {
-                        eprintln!(
-                            "Warning: Skipping variant(s) in score file due to unparsable chromosome name: '{chr_name}'."
-                        );
-                    }
-                    continue;
-                }
-                e => return Err(e),
-            },
+            Err(_) => {
+                skip_unkeyable(score_iter.next().unwrap().unwrap_err(), "score", seen_invalid_score_chrs)?;
+                continue;
+            }
         };
 
         match bim_key.cmp(&score_key) {
@@ -885,14 +872,9 @@ where
                     outputs.report_absent(std::slice::from_ref(&record));
                 }
             }
-            Some(Err(PrepError::Parse(msg))) if extract_chr_from_parse_error(msg).is_some() => {
-                if let Some(Err(PrepError::Parse(msg))) = score_iter.next()
-                    && let Some(chr_name) = extract_chr_from_parse_error(&msg)
-                    && seen_invalid_score_chrs.insert(chr_name.to_string())
-                {
-                    eprintln!(
-                        "Warning: Skipping variant(s) in score file due to unparsable chromosome name: '{chr_name}'."
-                    );
+            Some(Err(error)) if unkeyable_contig(error).is_some() => {
+                if let Some(Err(error)) = score_iter.next() {
+                    skip_unkeyable(error, "score", seen_invalid_score_chrs)?;
                 }
             }
             _ => break,
@@ -904,7 +886,7 @@ where
                 diagnostics.add_bim_key(record.key);
                 diagnostics.total_bim_variants_processed += 1;
             }
-            Err(error) => skip_bim_row(error, seen_invalid_bim_chrs)?,
+            Err(error) => skip_unkeyable(error, "BIM", seen_invalid_bim_chrs)?,
         }
     }
     Ok(())
@@ -1617,7 +1599,7 @@ fn prepare_for_computation_with_retry(
         // the run; finish() below reads the rows beyond it the same way.
         if let Some(Err(_)) = score_iter.peek()
             && let Some(Err(error)) = score_iter.next()
-            && !is_unkeyable_contig(&error)
+            && unkeyable_contig(&error).is_none()
         {
             return Err(error);
         }
@@ -2143,6 +2125,36 @@ mod tests {
         assert!(rows.next().unwrap().is_ok());
         let error = rows.next().unwrap().unwrap_err();
         assert!(error.to_string().contains("b.bim"), "{error}");
+    }
+
+    #[test]
+    fn a_bim_row_that_cannot_be_read_ends_the_run_wherever_it_sits() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefix = dir.path().join("a");
+        let weights = dir.path().join("w.tsv");
+        std::fs::write(&weights, "variant_id\teffect_allele\tother_allele\tS\n1:200\tA\tG\t1\n").unwrap();
+        let prepare = |rows: &[&str]| {
+            write_bim_fileset(&prefix, rows, 1);
+            prepare_for_computation(std::slice::from_ref(&prefix), std::slice::from_ref(&weights), None, None)
+        };
+        let good = ["1 a 0 100 A G\n", "1 b 0 200 A G\n", "1 c 0 300 A G\n"];
+        for order in [[0, 1, 2], [2, 1, 0]] {
+            let rows = order.map(|row| good[row]);
+            for (bad, problem) in [("1 bad 0 2e2 A G\n", "variant 'bad'"), ("1 bad 0 200 A\n", "has 5 fields")] {
+                for at in 0..=rows.len() {
+                    let mut rows = rows.to_vec();
+                    rows.insert(at, bad);
+                    let error = prepare(&rows).unwrap_err().to_string();
+                    assert!(error.contains(problem) && error.contains("a.bim"), "{rows:?}: {error}");
+                }
+            }
+            // PLINK leaves out a variant at a negative position.
+            let mut rows = rows.to_vec();
+            rows.insert(1, "1 out 0 -200 A G\n");
+            let prep = prepare(&rows).unwrap();
+            assert_eq!(prep.score_variant_counts, [1]);
+            assert_eq!(prep.total_variants_in_bim, 4);
+        }
     }
 
     #[test]
@@ -3263,10 +3275,14 @@ fn map_pipeline_error(err: PipelineError, path: PathBuf) -> PrepError {
     }
 }
 
-/// Whether an error names a chromosome label gnomon cannot key. A score or .bim row
-/// on such a contig is skipped on its own, with one warning per name.
-fn is_unkeyable_contig(error: &PrepError) -> bool {
-    matches!(error, PrepError::Parse(msg) if extract_chr_from_parse_error(msg).is_some())
+/// The chromosome label an error says gnomon cannot key. A score or .bim row on such a contig is
+/// skipped on its own, with one warning per name.
+fn unkeyable_contig(error: &PrepError) -> Option<&str> {
+    let PrepError::Parse(message) = error else {
+        return None;
+    };
+    let (contig, _) = message.strip_prefix("Invalid chromosome format '")?.split_once('\'')?;
+    Some(contig)
 }
 
 /// Parses a non-empty weight field. Only a finite decimal is usable.
@@ -3340,16 +3356,6 @@ impl RejectedScoreRows {
             eprintln!(">   - {}: line {line}", path.display());
         }
     }
-}
-
-/// Extracts the malformed chromosome name from a `PrepError::Parse` message.
-fn extract_chr_from_parse_error(msg: &str) -> Option<&str> {
-    if let Some(rest) = msg.strip_prefix("Invalid chromosome format '")
-        && let Some(end_pos) = rest.find('\'')
-    {
-        return Some(&rest[..end_pos]);
-    }
-    None
 }
 
 fn parse_key(chr_str: &str, pos_str: &str) -> Result<(u8, u32), PrepError> {
@@ -3574,8 +3580,7 @@ impl<'i, 'a> BimRows<'i, 'a> {
         }
     }
 
-    /// Reads every row. Unparsable rows are reported and skipped exactly as the
-    /// streaming join reports and skips them.
+    /// Reads every row, skipping or refusing one it cannot key as the streaming join does.
     fn sorted(
         rows: &mut BimIterator<'a>,
         seen_invalid_bim_chrs: &mut AHashSet<String>,
@@ -3584,17 +3589,15 @@ impl<'i, 'a> BimRows<'i, 'a> {
         for result in rows {
             match result {
                 Ok(record) => records.push(record),
-                Err(error) => skip_bim_row(error, seen_invalid_bim_chrs)?,
+                Err(error) => skip_unkeyable(error, "BIM", seen_invalid_bim_chrs)?,
             }
         }
         records.par_sort_unstable_by_key(|record| (record.key, record.bim_row_index));
         Ok(Self::Sorted(records.into_iter()))
     }
 
-    /// Rows parsed whole. Rows in key order are yielded as they are. Otherwise
-    /// the unparsable rows are reported and every row is sorted by key, as
-    /// `sorted` does, without reading the files again, and a row error that is
-    /// not a parse error ends the run, as it ends `sorted`.
+    /// Rows parsed whole. Rows in key order are yielded as they are. Otherwise every row is
+    /// sorted by key, as `sorted` does, without reading the files again.
     fn parsed(
         blocks: Vec<Vec<KeyedBimRecord>>,
         errors: Vec<(usize, PrepError)>,
@@ -3622,7 +3625,7 @@ impl<'i, 'a> BimRows<'i, 'a> {
             boundaries[fileset].bim_path.display()
         );
         for (_, error) in errors {
-            skip_bim_row(error, seen_invalid_bim_chrs)?;
+            skip_unkeyable(error, "BIM", seen_invalid_bim_chrs)?;
         }
         let mut records = Vec::with_capacity(blocks.iter().map(Vec::len).sum());
         for block in blocks {
@@ -3935,7 +3938,7 @@ impl KWayMergeIterator {
             let pos_str = key_parts.next().unwrap_or("");
             let key = match parse_key(chr_str, pos_str) {
                 Ok(key) => key,
-                Err(error) if is_unkeyable_contig(&error) => {
+                Err(error) if unkeyable_contig(&error).is_some() => {
                     pending_errors.push_back(error);
                     continue;
                 }
@@ -4114,7 +4117,7 @@ impl ScoreRows {
                     .collect();
                 while let Some(item) = merge.next() {
                     if let Err(error) = item
-                        && !is_unkeyable_contig(&error)
+                        && unkeyable_contig(&error).is_none()
                     {
                         return Err(error);
                     }

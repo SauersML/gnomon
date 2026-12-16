@@ -243,8 +243,8 @@ fn parse_block(block: &[u8], first_row: u64, path: &Path) -> BlockRows {
     (records, errors)
 }
 
-/// Parses one `.bim` line, without its line ending. `None` for a line with fewer
-/// than six fields, which occupies a row but yields nothing.
+/// Parses one `.bim` line, without its line ending. `None` for a blank line and for a variant at a
+/// negative position, which PLINK leaves out: each takes a row and yields nothing.
 pub(super) fn parse_bim_row(
     line: &[u8],
     row: BimRowIndex,
@@ -287,14 +287,30 @@ pub(super) fn parse_bim_row(
             found += 1;
         }
     }
-    if found < fields.len() {
+    if found == 0 {
         return None;
+    }
+    if found < fields.len() {
+        return Some(Err(PrepError::Parse(format!(
+            "A row of BIM file '{}' has {found} fields and needs 6: {}",
+            path.display(),
+            text.trim()
+        ))));
     }
     // The virtual `.bim` rows of a `.pgen` carry each `.pvar` record's REF as allele 2.
     let reference_declared = path.extension().is_some_and(|extension| extension == "pvar");
     // PLINK 1 writes an allele nobody carries as `0`.
     let allele = |text: &str| Allele::new(if text == "0" { UNSEEN } else { text });
-    Some(parse_key(fields[0], fields[3]).map(|key| KeyedBimRecord {
+    let key = match parse_key(fields[0], fields[3]) {
+        Ok(key) => key,
+        Err(_) if fields[3].parse().is_ok_and(|position: i64| position < 0) => return None,
+        Err(PrepError::Parse(message)) => {
+            let message = format!("{message}, at variant '{}' of '{}'", fields[1], path.display());
+            return Some(Err(PrepError::Parse(message)));
+        }
+        Err(error) => return Some(Err(error)),
+    };
+    Some(Ok(KeyedBimRecord {
         key,
         bim_row_index: row,
         allele1: allele(fields[4]),
@@ -443,6 +459,7 @@ mod tests {
             Un_gl000220 rs7 0 9 A C\n\
             3 rs8 0 1e5 A C\n\
             4 rs9 0 10 \xff C\n\
+            4 rs9b 0 -10 A C\n\
             5\xc2\xa0rs10 0 11 A C T\n\
             MT rs11 0 12 A C";
         let second: &[u8] = b"22 rs12 0 13 A G\n\n\ny rs13 0 14 C T\n";
@@ -464,6 +481,8 @@ mod tests {
             .collect();
         assert!(expected.iter().any(|d| d.contains("Invalid UTF-8")));
         assert!(expected.iter().any(|d| d.contains("1e5")));
+        assert!(expected.iter().any(|d| d.contains("has 5 fields and needs 6: 1 short 0 300 A")));
+        assert!(!expected.iter().any(|d| d.contains("-10")));
 
         for block_bytes in [1, 7, 40, 1 << 20] {
             let parsed = parse_local_bims_within(&filesets, u64::MAX, block_bytes).unwrap();
