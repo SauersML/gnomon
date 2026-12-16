@@ -4193,7 +4193,10 @@ impl VcfLikeVariantBlockSource {
             return Ok(None);
         }
         let info = self.vcf_record.info();
-        let end = info.as_ref().split(';').find_map(|field| field.strip_prefix("END="));
+        let end = info
+            .as_ref()
+            .split(';')
+            .find_map(|field| field.strip_prefix("END="));
         Ok(end.and_then(|end| end.parse().ok()))
     }
 
@@ -4257,7 +4260,10 @@ pub(crate) fn is_unspecified(allele: &str) -> bool {
 }
 
 /// INFO's END.
-fn info_end(info: &impl vcf::variant::record::Info, header: &vcf::Header) -> io::Result<Option<u64>> {
+fn info_end(
+    info: &impl vcf::variant::record::Info,
+    header: &vcf::Header,
+) -> io::Result<Option<u64>> {
     use vcf::variant::record::info::field::Value;
     Ok(match info.get(header, "END").transpose()?.flatten() {
         Some(Value::Integer(end)) => u64::try_from(end).ok(),

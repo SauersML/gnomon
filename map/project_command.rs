@@ -557,7 +557,11 @@ impl<'a> RecordRounds<'a> {
                 continue;
             }
             // Records at one position settle together, and with a block that covers it.
-            let next = if rows.is_empty() { covered.start } else { rows.start };
+            let next = if rows.is_empty() {
+                covered.start
+            } else {
+                rows.start
+            };
             if rows != last && !block.contains(&next) && self.candidates.len() >= self.round {
                 self.release(false, add)?;
             }
@@ -642,7 +646,11 @@ impl<'a> RecordRounds<'a> {
             .check_build(self.model.genome_build(), self.stated_build)
             .map_err(refused)?;
         let conventions = *self.conventions.get_or_insert(evidence.conventions());
-        for found in resolve(std::mem::take(&mut self.candidates), conventions, self.model) {
+        for found in resolve(
+            std::mem::take(&mut self.candidates),
+            conventions,
+            self.model,
+        ) {
             let start = found.source as usize * self.people;
             self.dosages
                 .extend_from_slice(&self.held[start..start + self.people]);
@@ -1069,7 +1077,11 @@ mod tests {
         }
         let known = |at: usize| !calls[at].is_nan() && calls[at] != 0.0;
         fn turn<'a>(turned: bool, first: &'a str, second: &'a str) -> (&'a str, &'a str) {
-            if turned { (second, first) } else { (first, second) }
+            if turned {
+                (second, first)
+            } else {
+                (first, second)
+            }
         }
         for turned in [false, true] {
             let full = fixture.vcf("full.vcf", &calls, |at, first, second, own| {
@@ -1098,18 +1110,26 @@ mod tests {
                 Some(format!("{own}\n1\t{start}\t.\t{block}"))
             });
             let binary = blocks.with_extension("bcf");
-            let mut reader = noodles_vcf::io::Reader::new(fs::read(&blocks).map(std::io::Cursor::new).unwrap());
+            let mut reader =
+                noodles_vcf::io::Reader::new(fs::read(&blocks).map(std::io::Cursor::new).unwrap());
             let header = reader.read_header().unwrap();
             let mut writer = noodles_bcf::io::Writer::new(fs::File::create(&binary).unwrap());
             writer.write_header(&header).unwrap();
             for record in reader.records() {
-                writer.write_variant_record(&header, &record.unwrap()).unwrap();
+                writer
+                    .write_variant_record(&header, &record.unwrap())
+                    .unwrap();
             }
             writer.try_finish().unwrap();
             for path in [&blocks, &binary] {
                 let found = fixture.project(path).unwrap();
                 assert_close(&found.scores, &full.scores);
-                assert_eq!(found.quality, full.quality, "{} turned {turned}", path.display());
+                assert_eq!(
+                    found.quality,
+                    full.quality,
+                    "{} turned {turned}",
+                    path.display()
+                );
             }
         }
     }

@@ -480,7 +480,11 @@ impl ProjectionModel {
         if row == 0 || positions[row - 1] != positions[row] {
             return 0;
         }
-        let starts = self.meta.chromosomes.iter().map(|chromosome| chromosome.start);
+        let starts = self
+            .meta
+            .chromosomes
+            .iter()
+            .map(|chromosome| chromosome.start);
         let first = starts.filter(|&start| start <= row).max().unwrap_or(0);
         (first..row)
             .rev()
