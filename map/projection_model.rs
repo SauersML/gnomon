@@ -192,33 +192,6 @@ fn view<T: Copy>(bytes: &[u8]) -> &[T] {
     values
 }
 
-/// The name a chromosome goes by here, whatever the file calls it: without a
-/// `chr` prefix, in upper case, and with PLINK's numeric codes spelled out. The
-/// pseudoautosomal regions carry X coordinates, so they count as X.
-pub(crate) fn chromosome_name(label: &str) -> Cow<'_, str> {
-    let label = label.trim();
-    let bare = match label.get(..3) {
-        Some(prefix) if prefix.eq_ignore_ascii_case("chr") => &label[3..],
-        _ => label,
-    };
-    match bare {
-        "23" | "25" => return Cow::Borrowed("X"),
-        "24" => return Cow::Borrowed("Y"),
-        "26" => return Cow::Borrowed("MT"),
-        _ => {}
-    }
-    let upper = if bare.bytes().any(|byte| byte.is_ascii_lowercase()) {
-        Cow::Owned(bare.to_ascii_uppercase())
-    } else {
-        Cow::Borrowed(bare)
-    };
-    match upper.as_ref() {
-        "XY" | "PAR1" | "PAR2" => Cow::Borrowed("X"),
-        "M" => Cow::Borrowed("MT"),
-        _ => upper,
-    }
-}
-
 impl ProjectionModel {
     /// Lays out a fitted model in memory.
     pub fn from_fit(model: &HwePcaModel) -> Result<Self, DatasetOutputError> {
@@ -323,7 +296,7 @@ impl ProjectionModel {
         let mut names: Vec<String> = Vec::new();
         let mut order: Vec<(usize, u64, usize)> = Vec::with_capacity(keys.len());
         for (variant, key) in keys.iter().enumerate() {
-            let name = chromosome_name(&key.chromosome);
+            let name = Chrom::parse(&key.chromosome).to_string();
             let chromosome = match names.iter().rposition(|known| *known == name) {
                 Some(known) => known,
                 None => {
@@ -449,13 +422,23 @@ impl ProjectionModel {
         !self.meta.chromosomes.is_empty()
     }
 
-    /// The rows of a chromosome named as [`chromosome_name`] names it.
+    /// The rows of a chromosome named as [`Chrom`] names it.
     pub(crate) fn chromosome_rows(&self, name: &str) -> Range<usize> {
         self.meta
             .chromosomes
             .iter()
             .find(|chromosome| chromosome.name == name)
             .map_or(0..0, |chromosome| chromosome.start..chromosome.end)
+    }
+
+    /// Where the model's variants lie.
+    pub(crate) fn sites(&self) -> Positions {
+        let of_chromosome = |chromosome: &Chromosome| {
+            let chrom = Chrom::parse(&chromosome.name);
+            let positions = &self.positions()[chromosome.start..chromosome.end];
+            positions.iter().map(|&position| (chrom.clone(), position)).collect::<Vec<_>>()
+        };
+        self.meta.chromosomes.iter().flat_map(of_chromosome).collect()
     }
 
     pub(crate) fn positions(&self) -> &[u32] {

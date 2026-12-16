@@ -83,8 +83,9 @@ pub struct VariantCalls {
     /// Whether a position inside a block is given without a base from the genome too.
     unknown_bases: bool,
     progress: Arc<Progress>,
-    /// As in [`CallSource::in_blocks`] and [`CallSource::failed_filters`].
+    /// As in [`CallSource::in_blocks`], [`CallSource::highest`] and [`CallSource::failed_filters`].
     in_blocks: Positions,
+    highest: Vec<(Chrom, u32)>,
     failed_filters: FailedFilters,
 }
 
@@ -1321,6 +1322,7 @@ impl VariantCalls {
             unknown_bases: false,
             progress: Arc::new(Progress { read: AtomicU64::new(0), total }),
             in_blocks: Positions::default(),
+            highest: Vec::new(),
             failed_filters: FailedFilters::default(),
         })
     }
@@ -1407,6 +1409,8 @@ impl VariantCalls {
             before = before.saturating_add(file.end().block);
         }
         self.progress.read.store(self.progress.total.unwrap_or(0), Ordering::Relaxed);
+        self.highest = order.last.into_iter().collect();
+        self.highest.sort_unstable();
         Ok(())
     }
 
@@ -1684,6 +1688,10 @@ impl CallSource for VariantCalls {
         Some(&self.in_blocks)
     }
 
+    fn highest(&self) -> &[(Chrom, u32)] {
+        &self.highest
+    }
+
     fn failed_filters(&self) -> Option<&FailedFilters> {
         Some(&self.failed_filters)
     }
@@ -1879,6 +1887,9 @@ mod tests {
                 assert!(told(&mut source, Some(&wanted), 64).expect("read") == at(&rows, &wanted), "{name}, {step}");
             }
             assert!(told(&mut source, Some(&Positions::default()), 64).expect("read").is_empty(), "{name}");
+            told(&mut source, None, 1 << 20).expect("read");
+            let last = rows.chunk_by(|a, b| a.0 == b.0).filter_map(|run| run.last());
+            assert!(source.highest().iter().cloned().eq(last.map(|row| (Chrom::parse(&row.0), row.1))), "{name}");
         }
         assert_eq!(lines.len(), 12_000);
     }

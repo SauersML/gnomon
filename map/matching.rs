@@ -192,24 +192,6 @@ impl Evidence {
     }
 }
 
-/// The build that a file's contig lengths give.
-pub(crate) fn build_of_contigs<'a>(contigs: impl Iterator<Item = (&'a str, u64)>) -> Option<u32> {
-    let mut equal = [0; 2];
-    for (name, length) in contigs {
-        if let Ok(autosome @ 1..=22) = chromosome_name(name).parse::<usize>() {
-            for (equal, lengths) in equal.iter_mut().zip(&AUTOSOMES) {
-                *equal += usize::from(lengths[autosome - 1] == length);
-            }
-        }
-    }
-    match equal {
-        [0, 0] => None,
-        [_, 0] => Some(37),
-        [0, _] => Some(38),
-        _ => None,
-    }
-}
-
 /// 37 or 38, from any of their usual names.
 fn build_number(name: &str) -> Option<u32> {
     let name = name.to_ascii_lowercase();
@@ -359,11 +341,17 @@ impl<'m> Matcher<'m> {
         }
     }
 
-    /// The model rows at one position.
+    /// The model rows at the position of a record.
     pub fn locate(&mut self, label: &[u8], position: u64) -> Range<usize> {
+        let rows = self.rows_at(label, position);
+        self.visited.extend(rows.start as u32..rows.end as u32);
+        rows
+    }
+
+    /// The model rows at one position.
+    pub fn rows_at(&mut self, label: &[u8], position: u64) -> Range<usize> {
         if self.label != label {
-            let text = String::from_utf8_lossy(label);
-            let name = chromosome_name(&text);
+            let name = Chrom::parse(&String::from_utf8_lossy(label)).to_string();
             self.rows = self.model.chromosome_rows(&name);
             self.cursor = self.rows.start;
             self.autosome = name.parse::<usize>().ok().filter(|n| (1..=22).contains(n));
@@ -393,19 +381,11 @@ impl<'m> Matcher<'m> {
         while end < self.rows.end && at(end) == position {
             end += 1;
         }
-        self.visited.extend(low as u32..end as u32);
         low..end
     }
 
-    /// The model rows after `position`, the one last located, up to position `last`.
-    pub fn span(&self, position: u64, last: u64) -> Range<usize> {
-        let ahead = &self.model.positions()[self.cursor..self.rows.end];
-        let up_to = |end| self.cursor + ahead.partition_point(|&at| u64::from(at) <= end);
-        up_to(position)..up_to(last.max(position))
-    }
-
-    /// Offers a gVCF's block at the rows of its [`Self::span`], and calls `found` with
-    /// every SNP there. Its indels stay absent, as at the first position of a block.
+    /// Offers the calls of a gVCF's block at the rows of a position inside it, and calls
+    /// `found` with every SNP there. Indels stay absent, as at the block's own position.
     pub fn cover(&mut self, rows: Range<usize>, mut found: impl FnMut(usize, Fit)) {
         for row in rows {
             let (first, second) = self.model.alleles(row);
@@ -915,11 +895,6 @@ mod tests {
         let end_of_38 = evidence(&with(snps(400), &[key("chr3", 198_100_000, "A", "G")]));
         assert!(end_of_38.check_build(Some("GRCh37"), None).is_err());
         assert!(end_of_38.check_build(Some("GRCh38"), None).is_ok());
-
-        let contigs = |length| build_of_contigs([("chr1", length), ("chrX", 5)].into_iter());
-        assert_eq!(contigs(248_956_422), Some(38));
-        assert_eq!(contigs(249_250_621), Some(37));
-        assert_eq!(contigs(1_000), None);
     }
 
     /// The pieces that a long `.bim` is read in agree with reading it through.

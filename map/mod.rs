@@ -12,6 +12,7 @@ pub mod project;
 pub mod project_command;
 pub mod projection_model;
 pub mod variant_filter;
+pub mod vcf;
 pub use fit::{
     DEFAULT_BLOCK_WIDTH, DEFAULT_LD_WINDOW, DenseBlockSource, FitOptions, HwePcaError, HwePcaModel,
     HweScaler, LdConfig, LdWeights, LdWindow, VariantBlockSource,

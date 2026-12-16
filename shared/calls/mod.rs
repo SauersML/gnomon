@@ -234,7 +234,8 @@ pub trait CallSource {
 
     /// The highest position of any row on each chromosome, wanted or not, as the last
     /// [`for_each_batch`](Self::for_each_batch) found them: one past the end of a chromosome tells
-    /// that the files are of another build. Empty for files that do not list their rows by themselves.
+    /// that the files are of another build. Of a VCF or BCF they are those of the records that the pass
+    /// read, which an index may have led past others.
     fn highest(&self) -> &[(Chrom, u32)] {
         &[]
     }

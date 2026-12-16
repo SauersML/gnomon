@@ -2,9 +2,8 @@
 //! on the model's axes, and writes the coordinates with their precision.
 
 use super::io::{
-    GenotypeDataset, GenotypeIoError, PlinkIoError, ProjectionOutputPaths, VariantLines,
-    VcfLikeDataset, create_projection_matrix_sink_at, is_unspecified,
-    save_projection_output_manifest,
+    GenotypeDataset, GenotypeIoError, PlinkIoError, ProjectionOutputPaths, VariantIoError, VariantLines,
+    create_projection_matrix_sink_at, save_projection_output_manifest,
 };
 use super::main::MapDriverError;
 use super::matching::{
@@ -14,9 +13,12 @@ use super::matching::{
 use super::prefit;
 use super::project::{BLOCK, PEOPLE, Projection, Projector, Rows};
 use super::projection_model::{ProjectionModel, triangle};
+use super::vcf::{VcfLikeDataset, digits_per_copy, write_copies};
 use crate::adapt_plink2::GenomeBuild;
+use crate::calls::{CallSource, SiteBatch};
 use crate::memory::memory_bytes;
 use crate::output::{ensure_output_writable, write_atomically};
+use crate::pipeline_error::PipelineError;
 use crate::shared::files::BedSource;
 use rayon::prelude::*;
 use std::io::Write;
@@ -55,6 +57,13 @@ pub struct ProjectRequest {
 
 fn refused(message: impl Into<String>) -> MapDriverError {
     MapDriverError::InvalidState(message.into())
+}
+
+fn build_number(build: GenomeBuild) -> u32 {
+    match build {
+        GenomeBuild::Grch37 => 37,
+        GenomeBuild::Grch38 => 38,
+    }
 }
 
 fn load_model(
@@ -234,10 +243,7 @@ impl<'a> Genotypes<'a> {
         model: &'a ProjectionModel,
         build: Option<GenomeBuild>,
     ) -> Result<Self, MapDriverError> {
-        let stated_build = build.map(|build| match build {
-            GenomeBuild::Grch37 => 37,
-            GenomeBuild::Grch38 => 38,
-        });
+        let stated_build = build.map(build_number);
         let (people, k) = (dataset.n_samples(), model.components());
         let row_bytes = match dataset {
             GenotypeDataset::Variants(_) => 8 * people,
@@ -542,93 +548,78 @@ impl<'a> RecordRounds<'a> {
 
     fn run(&mut self, add: &mut dyn FnMut(&[Match], &Rows<'_>)) -> Result<(), MapDriverError> {
         let mut reports = Reports::new();
-        let failed = |error| MapDriverError::Dataset(GenotypeIoError::from(error));
-        let mut records = self.dataset.records().map_err(failed)?;
-        self.stated_build = self.stated_build.or(records.genome_build());
-        let mut last = 0..0;
-        let mut block = 0..0;
-        while let Some((chromosome, position)) = records.next_locus().map_err(failed)? {
-            let rows = self.matcher.locate(chromosome.as_bytes(), position);
-            if !rows.is_empty() {
-                reports.note(|| format!("{chromosome}:{position}"));
-            }
-            let covered = match records.block_end().map_err(failed)? {
-                Some(end) => self.matcher.span(position, end),
-                None => 0..0,
-            };
-            if rows.is_empty() && covered.is_empty() {
-                continue;
-            }
-            // Records at one position settle together, and with a block that covers it.
-            let next = if rows.is_empty() {
-                covered.start
-            } else {
-                rows.start
-            };
-            if rows != last && !block.contains(&next) && self.candidates.len() >= self.round {
-                self.release(false, add)?;
-            }
-            last = rows.clone();
-            let (reference, alternates) = records.alleles().map_err(failed)?;
-            if !covered.is_empty() {
-                let overlap = block.contains(&covered.start);
-                let end = if overlap { block.end } else { 0 };
-                block = covered.start..covered.end.max(end);
-                let source = (self.held.len() / self.people) as u64;
-                let before = self.candidates.len();
-                let candidates = &mut self.candidates;
-                self.matcher.cover(covered, |row, fit| {
-                    candidates.push(Candidate {
-                        row: row as u32,
-                        source,
-                        fit,
-                    });
-                });
-                if self.candidates.len() > before {
-                    let start = self.held.len();
-                    self.held.resize(start + self.people, f64::NAN);
-                    records
-                        .decode(None, &mut self.held[start..])
-                        .map_err(failed)?;
-                }
-            }
-            if rows.is_empty() {
-                continue;
-            }
-            let named: Vec<Option<&[u8]>> =
-                if alternates.iter().all(|allele| is_unspecified(allele)) {
-                    vec![None]
-                } else {
-                    alternates
-                        .iter()
-                        .map(|allele| Some(allele.as_bytes()))
-                        .collect()
-                };
-            for (index, &alternate) in named.iter().enumerate() {
-                let source = (self.held.len() / self.people) as u64;
-                let before = self.candidates.len();
-                let alleles = Alleles {
-                    first: Some(reference.as_bytes()),
-                    second: alternate,
-                };
-                let candidates = &mut self.candidates;
-                self.matcher.compare(rows.clone(), alleles, |row, fit| {
-                    candidates.push(Candidate {
-                        row: row as u32,
-                        source,
-                        fit,
-                    });
-                });
-                if self.candidates.len() > before {
-                    let start = self.held.len();
-                    self.held.resize(start + self.people, f64::NAN);
-                    records
-                        .decode(alternate.map(|_| index + 1), &mut self.held[start..])
-                        .map_err(failed)?;
-                }
-            }
+        let mut calls = self.dataset.calls().with_unknown_bases();
+        self.stated_build = self.stated_build.or(calls.build().map(build_number));
+        let digit = digits_per_copy(calls.unit());
+        let mut stopped = None;
+        let read = calls.for_each_batch(Some(&self.model.sites()), ROUND_BYTES, &mut |batch| {
+            reports.note(|| format!("{}:{}", batch.chrom, batch.pos[0]));
+            self.take(&batch, digit, add).map_err(|error| {
+                stopped = Some(error);
+                PipelineError::Io("the projection stopped".to_string())
+            })
+        });
+        if let Some(error) = stopped {
+            return Err(error);
+        }
+        read.map_err(|error| MapDriverError::Dataset(VariantIoError::from(error).into()))?;
+        // How far each chromosome reaches tells the build of a file whose header does not.
+        for (chrom, last) in calls.highest() {
+            self.matcher.rows_at(chrom.to_string().as_bytes(), u64::from(*last));
         }
         self.release(true, add)
+    }
+
+    /// Holds the rows of `batch` that may be variants of the model. The rows of one position settle
+    /// together.
+    fn take(
+        &mut self,
+        batch: &SiteBatch<'_>,
+        digit: f64,
+        add: &mut dyn FnMut(&[Match], &Rows<'_>),
+    ) -> Result<(), MapDriverError> {
+        let label = batch.chrom.to_string();
+        let mut start = 0;
+        for at_position in batch.pos.chunk_by(|a, b| a == b) {
+            if self.candidates.len() >= self.round {
+                self.release(false, add)?;
+            }
+            let (label, position) = (label.as_bytes(), u64::from(at_position[0]));
+            for row in start..start + at_position.len() {
+                let source = (self.held.len() / self.people) as u64;
+                let before = self.candidates.len();
+                let candidates = &mut self.candidates;
+                let found = |row: usize, fit| {
+                    candidates.push(Candidate {
+                        row: row as u32,
+                        source,
+                        fit,
+                    });
+                };
+                match batch.alleles.get(row) {
+                    // Inside a block, whose record does not say which base the reference has here.
+                    ("N", ".") => {
+                        let rows = self.matcher.rows_at(label, position);
+                        self.matcher.cover(rows, found);
+                    }
+                    (first, second) => {
+                        let rows = self.matcher.locate(label, position);
+                        let alleles = Alleles {
+                            first: Some(first.as_bytes()),
+                            second: (second != ".").then_some(second.as_bytes()),
+                        };
+                        self.matcher.compare(rows, alleles, found);
+                    }
+                }
+                if self.candidates.len() > before {
+                    let start = self.held.len();
+                    self.held.resize(start + self.people, f64::NAN);
+                    write_copies(batch, row, false, digit, &mut self.held[start..]);
+                }
+            }
+            start += at_position.len();
+        }
+        Ok(())
     }
 
     /// Projects what is held, as far as it fills blocks, or all of it at the end.

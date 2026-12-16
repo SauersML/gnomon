@@ -1,3 +1,4 @@
+use crate::calls::{Chrom, Positions};
 use crate::pipeline_error::PipelineError;
 use crate::shared::files::open_text_source;
 use serde::{Deserialize, Serialize};
@@ -15,9 +16,8 @@ pub struct VariantKey {
 
 impl VariantKey {
     pub fn new(chromosome: &str, position: u64) -> Self {
-        let chromosome = normalize_chromosome(chromosome);
         Self {
-            chromosome,
+            chromosome: Chrom::parse(chromosome).to_string(),
             position,
             alleles: None,
         }
@@ -29,9 +29,8 @@ impl VariantKey {
         ref_allele: &str,
         alt_allele: &str,
     ) -> Self {
-        let chromosome = normalize_chromosome(chromosome);
         Self {
-            chromosome,
+            chromosome: Chrom::parse(chromosome).to_string(),
             position,
             alleles: Some((normalize_allele(ref_allele), normalize_allele(alt_allele))),
         }
@@ -44,19 +43,6 @@ impl VariantKey {
 /// unequal and the variant would silently drop out of the projection overlap.
 fn normalize_allele(allele: &str) -> String {
     allele.trim().to_ascii_uppercase()
-}
-
-fn normalize_chromosome(chromosome: &str) -> String {
-    let normalized = chromosome.trim();
-    let normalized = if normalized
-        .get(..3)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("chr"))
-    {
-        &normalized[3..]
-    } else {
-        normalized
-    };
-    normalized.to_ascii_uppercase()
 }
 
 #[derive(Debug)]
@@ -207,6 +193,12 @@ impl VariantFilter {
         self.match_status(key).is_some()
     }
 
+    /// Where the variants lie.
+    pub(crate) fn positions(&self) -> Positions {
+        let position = |key: &VariantKey| Some((Chrom::parse(&key.chromosome), u32::try_from(key.position).ok()?));
+        self.unique.iter().filter_map(position).collect()
+    }
+
     pub fn requested_unique(&self) -> usize {
         self.unique.len()
     }
@@ -253,7 +245,9 @@ mod tests {
         assert_eq!(VariantKey::new(" 日本語 ", 1).chromosome, "日本語");
         assert_eq!(VariantKey::new(" éé ", 1).chromosome, "éé");
         assert_eq!(VariantKey::new(" ChR日本語 ", 1).chromosome, "日本語");
-        assert_eq!(VariantKey::new(" cHrX ", 1).chromosome, "X");
+        for x in [" cHrX ", "23", "chr25", "PAR1"] {
+            assert_eq!(VariantKey::new(x, 1).chromosome, "X");
+        }
     }
 
     #[test]
