@@ -241,18 +241,18 @@ pub(crate) fn check_same_samples(first: &[String], file: &VariantFile) -> io::Re
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use index::tests::index_vcf;
     use std::io::{BufRead, BufReader, Write};
     use std::sync::Mutex;
 
     /// A request's path, and the first and last byte of the range it asks for.
-    type Request = (String, Option<(usize, usize)>);
+    pub(crate) type Request = (String, Option<(usize, usize)>);
 
     /// A web server of `files` by path, which logs each request. Without `ranges` it sends every
     /// file whole.
-    fn serve(files: Vec<(&'static str, Vec<u8>)>, ranges: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
+    pub(crate) fn serve(files: Vec<(&'static str, Vec<u8>)>, ranges: bool) -> (String, Arc<Mutex<Vec<Request>>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let address = format!("http://{}", listener.local_addr().expect("address"));
         let requests = Arc::new(Mutex::new(Vec::new()));

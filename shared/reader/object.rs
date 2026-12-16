@@ -88,6 +88,27 @@ impl Object {
         !matches!(self.access, RangeAccess::Streamed(_))
     }
 
+    /// Whether the object is remote and its ranges can be read in any order.
+    pub(crate) fn is_remote(&self) -> bool {
+        matches!(self.access, RangeAccess::Ranged(_))
+    }
+
+    /// Whether the request that opened a remote object gave the `len` bytes at `offset`.
+    pub(crate) fn holds(&self, offset: u64, len: usize) -> bool {
+        offset.saturating_add(len as u64) <= self.first.len() as u64
+    }
+
+    /// A reader that fetches `ranges`, which ascend and are disjoint, of a remote object ahead of
+    /// its caller. `None` for another object, and when the opening request gave them all.
+    pub(crate) fn read_ahead(&self, mut ranges: Vec<Range<u64>>) -> Option<PlannedReader> {
+        let RangeAccess::Ranged(fetch) = &self.access else {
+            return None;
+        };
+        ranges.retain(|range| range.end > self.first.len() as u64);
+        let plan = BedReadPlan::over(ranges);
+        (!plan.is_empty()).then(|| PlannedReader::with_limits(plan, Arc::clone(fetch), remote_limits()))
+    }
+
     /// Fills `dst` from `offset`.
     pub(crate) fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         match &self.access {
@@ -215,19 +236,18 @@ impl RangeReader {
 
     /// Fetches what is left of a remote object's ranges ahead of the reader from here on.
     pub(crate) fn read_ahead(&mut self) {
-        let RangeAccess::Ranged(fetch) = &self.object.access else {
-            return;
-        };
         let held = self.object.first.len() as u64;
         let left = self.ranges[self.range.min(self.ranges.len())..]
             .iter()
             .enumerate()
             .map(|(index, range)| if index == 0 { self.at..range.end } else { range.clone() })
             .map(|range| range.start.max(held)..range.end)
-            .filter(|range| !range.is_empty());
-        let plan = BedReadPlan::over(left);
-        if matches!(self.source, Source::Direct) && !plan.is_empty() {
-            self.source = Source::Ahead(PlannedReader::with_limits(plan, Arc::clone(fetch), remote_limits()));
+            .filter(|range| !range.is_empty())
+            .collect();
+        if matches!(self.source, Source::Direct)
+            && let Some(reader) = self.object.read_ahead(left)
+        {
+            self.source = Source::Ahead(reader);
         }
     }
 
