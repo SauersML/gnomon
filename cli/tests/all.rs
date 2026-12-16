@@ -473,6 +473,21 @@ fn a_projection_prints_no_coordinate_of_the_only_person() -> TestResult {
     Ok(())
 }
 
+/// The table alone holds the call. A printed count of each sex would be the only person's.
+#[test]
+fn a_sex_call_is_written_and_not_printed() -> TestResult {
+    let tmp = tempdir()?;
+    let dir = tmp.path().join("inputs");
+    stage_consumer(&dir)?;
+    let output = gnomon(&dir, &["sex", "person.vcf", "--build", "38"], None);
+    assert_success(&output);
+    let printed = [output.stdout, output.stderr].concat();
+    let printed = String::from_utf8_lossy(&printed);
+    assert!(printed.contains(" of 1 samples"), "{printed}");
+    assert!(!printed.contains("male"), "{printed}");
+    Ok(())
+}
+
 #[test]
 fn a_failing_phase_lets_the_others_finish_and_names_itself() -> TestResult {
     let tmp = tempdir()?;

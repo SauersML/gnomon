@@ -839,11 +839,7 @@ pub fn ensure_plink_format(
                 Some(sex) => sex,
                 // Without --build the positions say which build the input is in.
                 None => match infer_first_sample_sex(input_path, build) {
-                    Ok(sex) => {
-                        let sex = sex.unwrap_or(Sex::Unknown);
-                        eprintln!("> Sex read from the input: {}", sex.label());
-                        sex
-                    }
+                    Ok(sex) => sex.unwrap_or(Sex::Unknown),
                     Err(err) => {
                         eprintln!("> Sex could not be read from the input, continuing with unknown: {err}");
                         Sex::Unknown

@@ -867,21 +867,15 @@ fn call_records(
         .collect()
 }
 
-/// How many samples were called each sex, and why when none was.
+/// How many samples were called, and why when none was. Not how many of each sex: in a file with
+/// one person that is their call, which belongs in the table alone.
 fn report_calls(records: &[SexInferenceRecord]) {
-    let count = |sex| {
-        records
-            .iter()
-            .filter(|record| record.call.sex == sex)
-            .count()
-    };
-    let unknown = count(Sex::Unknown);
-    eprintln!(
-        "Sex: {} male, {} female, {unknown} unknown",
-        count(Sex::Male),
-        count(Sex::Female)
-    );
-    if unknown == records.len() && !records.is_empty() {
+    let called = records
+        .iter()
+        .filter(|record| record.call.sex != Sex::Unknown)
+        .count();
+    eprintln!("Sex called for {called} of {} samples", records.len());
+    if called == 0 && !records.is_empty() {
         eprintln!(
             "Warning: no sample's sex could be read. That takes about a hundred X variants spread along the chromosome, outside the pseudoautosomal regions. For a man about ten Y variants do, unless no sample misses a call on them, because then missing calls may have been filled in."
         );
