@@ -5,7 +5,8 @@
 //! the REF at a site with several variants, and the copies of a variant whose score names that REF
 //! too, which wait for the whole site (`score/site.rs`). All three are one rule. A made row holds the
 //! copies of one allele for the people whose variants there are all called, by rows that agree, with
-//! at most two copies in all. Anybody else has a missing call in it.
+//! at most two copies in all. Anybody else has a missing call in it. A row that holds one allele
+//! alone fills in where no other row of the variant has a call.
 
 use crate::calls::{Calls, SiteBatch, Unit};
 use crate::score::native_vcf::dosage::{Dose, reference_dosage};
@@ -174,8 +175,8 @@ impl<'w> Join<'w> {
     ) -> Result<(), String> {
         let pairs = self.pairs;
         let declared = batch.declared[rows.clone()].iter().all(|&declared| declared);
-        // The rows as the site rule reads them, and the batch's row behind each: one that holds one
-        // allele alone stands for several.
+        // The rows as the site rule reads them, and for each, the batch's row and whether it holds one
+        // allele alone: such a row stands for several.
         let mut written: Vec<(usize, &str, &str)> = Vec::with_capacity(rows.len());
         let mut sources = Vec::with_capacity(rows.len());
         for row in rows {
@@ -184,16 +185,21 @@ impl<'w> Join<'w> {
                 let (effect, other) = &pairs[weight.pair as usize];
                 (&**effect, &**other)
             });
-            match batch.alleles.get(row) {
+            let one_allele = match batch.alleles.get(row) {
                 (UNSEEN, known) if known != UNSEEN => {
                     written.extend(unseen_alleles(known, named).map(|allele| (record, allele, known)));
+                    true
                 }
                 (known, UNSEEN) if known != UNSEEN => {
                     written.extend(unseen_alleles(known, named).map(|allele| (record, known, allele)));
+                    true
                 }
-                (first, second) => written.push((record, first, second)),
-            }
-            sources.resize(written.len(), row);
+                (first, second) => {
+                    written.push((record, first, second));
+                    false
+                }
+            };
+            sources.resize(written.len(), (row, one_allele));
         }
         let site = Site::new(&written, declared);
         let mut seen = None;
@@ -246,10 +252,14 @@ impl<'w> Join<'w> {
             ));
         }
 
-        // The rows of each variant, and whether a row's first allele is the variant's ALT.
-        let mut measured: Vec<Vec<(usize, bool)>> = vec![Vec::new(); site.variants().len()];
-        for ((row, &variant), first_is_reference) in sources.into_iter().zip(site.row_variants()).zip(site.first_is_reference()) {
-            measured[variant].push((row, !first_is_reference));
+        let mut measured: Vec<Vec<Measure>> = vec![Vec::new(); site.variants().len()];
+        for (((row, one_allele), &variant), first_is_reference) in
+            sources.into_iter().zip(site.row_variants()).zip(site.first_is_reference())
+        {
+            measured[variant].push(Measure { row, first: !first_is_reference, one_allele });
+        }
+        for rows in &mut measured {
+            rows.sort_by_key(|measure| measure.one_allele);
         }
         let text = |variant: usize| {
             let (reference, alternate) = site.variants()[variant].written;
@@ -286,7 +296,7 @@ impl<'w> Join<'w> {
                                 .get_or_insert_with(|| plan.make(Recipe::new(measured.clone(), Some(variant), position)));
                             (row, false)
                         }
-                        [(row, first_is_alternate)] => (row, first_is_alternate != of_reference),
+                        [Measure { row, first, .. }] => (row, first != of_reference),
                         _ => {
                             let rows = vec![measured[variant].clone()];
                             let row = *alone.get_or_insert_with(|| plan.make(Recipe::new(rows, Some(0), position)));
@@ -371,10 +381,20 @@ impl Plan {
     }
 }
 
+/// A row of the batch that measures a variant.
+#[derive(Clone, Copy)]
+struct Measure {
+    row: usize,
+    /// Whether its first allele is the variant's ALT.
+    first: bool,
+    /// Whether it holds one allele alone.
+    one_allele: bool,
+}
+
 /// A row to make: the copies of one allele, for the people whose `variants` are all called.
 struct Recipe {
-    /// For each variant, the batch's rows that measure it, and whether a row's first allele is its ALT.
-    variants: Vec<Vec<(usize, bool)>>,
+    /// The rows of each variant, those that hold one allele alone last.
+    variants: Vec<Vec<Measure>>,
     /// The variant whose ALT the row counts, or `None` for the REF.
     counted: Option<usize>,
     position: u32,
@@ -383,7 +403,7 @@ struct Recipe {
 }
 
 impl Recipe {
-    fn new(variants: Vec<Vec<(usize, bool)>>, counted: Option<usize>, position: u32) -> Self {
+    fn new(variants: Vec<Vec<Measure>>, counted: Option<usize>, position: u32) -> Self {
         Self { variants, counted, position, scored: Vec::new() }
     }
 
@@ -404,13 +424,15 @@ impl Recipe {
         let mut counted = (0u64, 0u64);
         for (variant, rows) in self.variants.iter().enumerate() {
             let (mut low, mut high, mut called) = (0u64, 0u64, 0u64);
-            for &(row, first) in rows {
+            for &Measure { row, first, one_allele } in rows {
                 let code = word(row);
                 let (row_low, row_high) = (code & LOW, code >> 1 & LOW);
                 let row_called = (!row_low | row_high) & LOW;
                 // Two copies less these: codes 0 and 3 change places.
                 let (row_low, row_high) = if first { (!row_high & LOW, !row_low & LOW) } else { (row_low, row_high) };
-                disagree |= called & row_called & (low ^ row_low | high ^ row_high);
+                if !one_allele {
+                    disagree |= called & row_called & (low ^ row_low | high ^ row_high);
+                }
                 let new = row_called & !called;
                 (low, high, called) = (low | new & row_low, high | new & row_high, called | row_called);
             }
@@ -432,9 +454,12 @@ impl Recipe {
     /// The dosage of a person whose dosage of a row `digits` gives, where `two` is two copies, and
     /// whether the person's rows disagree or the copies pass two by more than their rounding.
     fn dosage(&self, digits: impl Fn(usize) -> i32, two: i32, unit: Unit) -> (i32, bool) {
-        let copies = |rows: &[(usize, bool)]| {
+        let copies = |rows: &[Measure]| {
             let mut agreed = None;
-            for &(row, first) in rows {
+            for &Measure { row, first, one_allele } in rows {
+                if one_allele && agreed.is_some() {
+                    break;
+                }
                 let digits = digits(row);
                 if digits != i32::MIN {
                     let digits = if first { two - digits } else { digits };
@@ -768,6 +793,31 @@ mod tests {
                     [[(20.0, 0), (2.0, 0), (2.0, 0), (0.0, 0)], [(0.0, 1), (0.0, 1), (0.0, 1), (0.0, 0)]],
                     "{layout:?} {unit:?}"
                 );
+            }
+        }
+    }
+
+    /// An array's probe for an ALT that nobody carries, beside the ones that see a person's.
+    #[test]
+    fn a_row_of_one_allele_fills_in_where_no_other_has_a_call() {
+        let (weights, pairs) = weights_of(&[(7, "T", "C", 0, 1.0), (7, "C", "G", 1, 1.0)]);
+        // The people: one copy of T; T not called; G not called; no call.
+        let lone = vec![Some(0), Some(0), Some(0), None];
+        let of_t = vec![Some(1), None, Some(1), None];
+        let of_g = vec![Some(0), Some(1), None, None];
+        let twos = lone.iter().map(|copies| copies.map(|copies| 2 - copies)).collect();
+        for (first, declared) in [((0, "C", UNSEEN, lone), true), ((0, UNSEEN, "C", twos), false)] {
+            let site = vec![first, (1, "C", "T", of_t.clone()), (2, "C", "G", of_g.clone())];
+            for (one, unit) in [(None, Unit::Decimal(0)), (Some(1_000_000_000), NANO)] {
+                let batch = batch_of(&[(7, site.clone())], declared, one);
+                let mut join = Join::new(&weights, &pairs, 2, 4, false);
+                let joined = whole(&mut join, &batch, unit);
+                assert_eq!(
+                    scored(&batch, &joined, unit, 4, 2),
+                    [[(1.0, 0), (1.0, 0)], [(0.0, 0), (1.0, 0)], [(1.0, 0), (1.0, 0)], [(0.0, 1), (0.0, 1)]],
+                    "{unit:?}"
+                );
+                assert_eq!(join.found.conflicts.doses, 0);
             }
         }
     }
