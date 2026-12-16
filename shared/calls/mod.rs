@@ -130,7 +130,7 @@ pub struct SiteBatch<'a> {
     pub record: Vec<u32>,
     /// Whether each row's first allele is the REF, as VCF, BCF and `.pvar` declare it. A `.bim`
     /// declares none.
-    pub declared: bool,
+    pub declared: Vec<bool>,
     pub calls: Calls<'a>,
 }
 

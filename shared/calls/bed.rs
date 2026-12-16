@@ -257,7 +257,7 @@ impl CallSource for BedCalls {
                 pos: batch.iter().map(|row| row.pos).collect(),
                 alleles: named,
                 record: (0..len as u32).collect(),
-                declared: false,
+                declared: vec![false; len],
                 calls: Calls::Hard {
                     bytes: Cow::Borrowed(&calls[..]),
                     stride: self.stride,
@@ -508,6 +508,7 @@ mod tests {
                     panic!("a .bed holds hard calls");
                 };
                 assert!(!batch.is_empty() && batch.len() == batch.alleles.len() && batch.len() == batch.record.len());
+                assert_eq!(batch.declared, vec![false; batch.len()]);
                 assert_eq!(bytes.len(), batch.len() * stride);
                 let one_site = batch.pos.iter().all(|&pos| pos == batch.pos[0]);
                 assert!(bytes.len() <= budget.max(*stride) || one_site, "{} bytes", bytes.len());
