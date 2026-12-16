@@ -85,6 +85,7 @@ fn load_model(
 
 /// Projects everyone in a dataset, and returns the files written.
 pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, MapDriverError> {
+    crate::files::forget_remote_text();
     println!("=== Sample projection into PCA space ===");
     crate::parallel::init_global_thread_pool();
     let dataset = GenotypeDataset::open_to_project(&request.genotype_path, request.genome_build)?;
@@ -335,7 +336,15 @@ impl<'a> Genotypes<'a> {
                 let mut reading = start(self.conventions);
                 reading.run(&mut add)?;
                 let shown = reading.matcher.evidence.conventions();
-                if self.conventions.is_none() && reading.conventions != Some(shown) {
+                // How the blocks of a gVCF are read matters only to a file that has some.
+                let blocks = reading.matcher.evidence.covered > 0;
+                let read_by = |used: Conventions| {
+                    let blocks = used.always_swapped.filter(|_| blocks);
+                    (used.strand, used.swapped, blocks)
+                };
+                if self.conventions.is_none()
+                    && reading.conventions.map(read_by) != Some(read_by(shown))
+                {
                     // The first SNPs did not speak for the file. Start over, knowing.
                     projector.restart();
                     if let Some(census) = &mut census {
@@ -385,7 +394,7 @@ impl<'a> Genotypes<'a> {
                 "The genotypes read some SNPs on the other strand than the model, so A/T and C/G SNPs, which do not show their strand, are left out"
             ),
         }
-        if self.evidence.covered > 0 && conventions.swapped.is_none() {
+        if self.evidence.covered > 0 && conventions.always_swapped.is_none() {
             return Err(refused(
                 "the genotypes give reference calls in blocks, and the model lists the reference allele first at some variants and second at others, so those calls cannot be read; call genotypes at the model's positions, which `gnomon model-keys` lists",
             ));
@@ -404,14 +413,17 @@ impl<'a> Genotypes<'a> {
                 )),
             };
         }
-        // The dosage of the model's second allele in someone with two references.
+        // The dosage of the model's second allele in someone with two references. One
+        // listed variant that contradicts it speaks for others among the absent ones.
         let dosage = if census.first_is_reference {
-            conventions.swapped.map(|swapped| if swapped { 2.0 } else { 0.0 })
+            conventions.always_swapped.map(|swapped| if swapped { 2.0 } else { 0.0 })
         } else {
-            unlisted.map(|allele| 2.0 * allele as f64)
+            unlisted
+                .filter(|&allele| census.alleles[allele].observed == 0)
+                .map(|allele| 2.0 * allele as f64)
         }
         .ok_or_else(|| {
-            refused("--absent-is-reference: the genotypes do not show which allele of the model is the reference")
+            refused("--absent-is-reference: the genotypes do not show that the model lists the reference allele on the same side at every variant, so the absent ones cannot be read; call genotypes at the model's positions, which `gnomon model-keys` lists")
         })?;
         let mut visited = self.visited.iter().map(|&row| row as usize).peekable();
         let absent: Vec<_> = (0..total)
@@ -1197,12 +1209,68 @@ mod tests {
         }
     }
 
+    /// A model fitted on a fileset may list the reference second at a few variants. Where
+    /// a file names both alleles that is seen, and where it names none, as inside a gVCF's
+    /// blocks and at variants it leaves out, it is not. So one such variant is enough to
+    /// refuse the file, which would have been read backwards there.
+    #[test]
+    fn one_variant_listed_the_other_way_round_stops_reading_unnamed_references() {
+        let calls = cohort(1, VARIANTS, 2);
+        let turned = (50..VARIANTS).find(|&at| calls[at] == 2.0).unwrap();
+        let mut keys = snps(VARIANTS);
+        keys[turned] = key("1", keys[turned].position, "G", "A");
+        let fixture = Fixture::new(keys);
+        let full = |at: usize, own: &[f64]| diploid(at, "A", "G", own);
+        let every = fixture.vcf("full.vcf", &calls, |at, _, _, own| full(at, own));
+        let straight = fixture.bed("full.bed", &calls, &snps(VARIANTS));
+        assert_close(
+            &fixture.project(&every).unwrap().scores,
+            &fixture.project(&straight).unwrap().scores,
+        );
+        // One block for each run of variants at which they have two references.
+        let blocks = fixture.vcf("blocks.vcf", &calls, |at, _, _, own| {
+            if calls[at] != 0.0 {
+                return full(at, own);
+            }
+            let run = calls[at..].iter().take_while(|&&call| call == 0.0).count();
+            let end = fixture.keys[at + run - 1].position;
+            (at == 0 || calls[at - 1] != 0.0)
+                .then(|| format!("A\t<NON_REF>\t.\t.\tEND={end}\tGT\t0/0"))
+        });
+        let refusal = fixture
+            .project(&blocks)
+            .err()
+            .expect("a refusal")
+            .to_string();
+        assert!(refusal.contains("in blocks"), "{refusal}");
+        let sites = fixture.vcf("sites.vcf", &calls, |at, _, _, own| {
+            (calls[at] != 0.0).then(|| full(at, own)).flatten()
+        });
+        let listed: Vec<usize> = (0..VARIANTS).filter(|&at| calls[at] != 0.0).collect();
+        let rows: Vec<VariantKey> = listed
+            .iter()
+            .map(|&at| snps(VARIANTS)[at].clone())
+            .collect();
+        let written: Vec<f64> = listed.iter().map(|&at| calls[at]).collect();
+        for path in [&sites, &fixture.bed("sites.bed", &written, &rows)] {
+            let request = ProjectRequest {
+                absent_is_reference: true,
+                ..fixture.request(path)
+            };
+            let refusal = run_project(&request).err().expect("a refusal").to_string();
+            assert!(refusal.contains("on the same side"), "{refusal}");
+        }
+    }
+
     /// Someone may have no variant with two copies of one of its alleles. A file that has
     /// every variant of the model leaves none out, so it is not taken for one that does.
     #[test]
     fn a_file_with_every_variant_leaves_none_out() {
         let fixture = Fixture::new(snps(VARIANTS));
-        let calls: Vec<f64> = cohort(1, VARIANTS, 2).iter().map(|call| call.min(1.0)).collect();
+        let calls: Vec<f64> = cohort(1, VARIANTS, 2)
+            .iter()
+            .map(|call| call.min(1.0))
+            .collect();
         let others: Vec<f64> = calls.iter().map(|call| 2.0 - call).collect();
         for (name, calls) in [("no_second", &calls), ("no_first", &others)] {
             let bed = fixture.bed(&format!("{name}.bed"), calls, &fixture.keys);

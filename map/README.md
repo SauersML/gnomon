@@ -492,8 +492,12 @@ strand. Some records need the rest of the file to be read correctly:
   told apart by the allele order that 99% of the other records follow.
 * A `.bim` row with allele `0`, or a VCF record with ALT `.` or `<NON_REF>`, says
   that everyone called there has two copies of the allele it names. A gVCF's block
-  says the same of every SNP up to its END, by the allele order of the other records.
-  A call there with a depth or genotype quality of 0 (DP, MIN_DP, GQ or RGQ) is missing.
+  says the same of every SNP up to its END. Which allele the reference is there, the
+  other records show, and only if the model lists it on the same side at every one of
+  them. Otherwise the file is refused. A variant that the model lists the other way
+  round and that lies in a block does not show, so if all of those do, the file is
+  accepted and they are read backwards. A call in a block with a depth or genotype
+  quality of 0 (DP, MIN_DP, GQ or RGQ) is missing.
 * Joint calling can write `0/0` for someone the file has no reads for. In any record of a
   VCF or BCF, a call of the reference alone with a depth (DP) of 0 is missing, in a fit
   too, unless the person has a DS or GP there. The run says how many calls that were, and
@@ -510,8 +514,10 @@ contig lengths, the positions, `--build`, or alleles that do not fit. And files
 that list only variant sites: they leave out exactly the variants at which everyone
 in them has the reference allele, so the rest would misplace everyone, by an amount
 that depends on who is in the file. If every other model variant was genotyped and
-found to be reference, `--absent-is-reference` says so. Otherwise call genotypes at
-the model's positions, which `gnomon model-keys` lists.
+found to be reference, `--absent-is-reference` says so, for a model that lists the
+reference on the same side at every variant. The variants in the file have to agree
+on that, but nothing shows it for the absent ones. Otherwise call genotypes at the
+model's positions, which `gnomon model-keys` lists.
 
 **The model file.** The first use of a model writes `<model>.projection-model`
 beside it, with the variants sorted by position and everything projection needs in
