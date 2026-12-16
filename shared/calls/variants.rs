@@ -830,16 +830,19 @@ impl Columns for BcfColumns<'_> {
                 doses.digits[person] = dose;
                 continue;
             }
-            for (values, series) in [(&mut doses.ds, ds), (&mut doses.gp, gp)] {
-                values.clear();
-                let Some(series) = series else {
-                    continue;
-                };
-                for value in series.numbers(person).map_err(|err| err.to_string())? {
-                    values.push(value.map(|value| Dose::from_f32(value as f32)).transpose()?);
-                }
-            }
-            doses.count(person, |alt, most| gt.as_ref().map(|gt| series_call(gt, person, alt, most)).transpose())?;
+            doses.count(
+                person,
+                |alt, most| gt.as_ref().map(|gt| series_call(gt, person, alt, most)).transpose(),
+                |field, values| {
+                    let Some(series) = [ds, gp][field] else {
+                        return Ok(());
+                    };
+                    for value in series.numbers(person).map_err(|err| err.to_string())? {
+                        values.push(value.map(|value| Dose::from_f32(value as f32)).transpose()?);
+                    }
+                    Ok(())
+                },
+            )?;
         }
         Ok(doses.beyond)
     }
@@ -887,32 +890,48 @@ impl<'d> Doses<'d> {
 
     /// Reads the VCF `column` of `person`, whose GT, DS and GP are its fields of these numbers.
     fn read(&mut self, person: usize, column: &[u8], [gt, ds, gp]: [Option<usize>; 3]) -> Result<(), String> {
-        for (values, field) in [(&mut self.ds, ds), (&mut self.gp, gp)] {
-            values.clear();
-            let Some(field) = field else {
-                continue;
-            };
-            let field = column.split(|&byte| byte == b':').nth(field).unwrap_or(b".");
-            for value in text(field)?.split(',') {
-                values.push(Dose::parse(value)?);
-            }
-        }
-        self.count(person, |alt, most| gt.map(|gt| column_call(column, gt, alt, most)).transpose())
+        self.count(
+            person,
+            |alt, most| gt.map(|gt| column_call(column, gt, alt, most)).transpose(),
+            |field, values| {
+                let Some(field) = [ds, gp][field] else {
+                    return Ok(());
+                };
+                let field = column.split(|&byte| byte == b':').nth(field).unwrap_or(b".");
+                for value in text(field)?.split(',') {
+                    values.push(Dose::parse(value)?);
+                }
+                Ok(())
+            },
+        )
     }
 
-    /// Counts the copies of `person` by the values read, or else by their GT: `genotype` gives it for
-    /// an ALT by its number, given that of the record's last allele.
+    /// Counts the copies of `person` by their DS, or else by their GP, or else by their GT: `read` adds
+    /// the values of the DS, which is field 0, or of the GP, and `genotype` gives the GT for an ALT by
+    /// its number, given that of the record's last allele. The GP is not looked at where the DS counts,
+    /// as it is not for the people whose DS is read ahead of all else.
     fn count(
         &mut self,
         person: usize,
         genotype: impl Fn(usize, usize) -> Result<Option<Genotype>, String>,
+        read: impl Fn(usize, &mut Vec<Option<Dose>>) -> Result<(), String>,
     ) -> Result<(), String> {
         let Self { rule, people, digits, beyond, ds, gp } = self;
+        ds.clear();
+        read(0, ds)?;
+        let mut gp_is_read = false;
         for (row, alt) in digits.chunks_exact_mut(*people).zip(1..) {
             let genotype = genotype(alt, rule.alts.max(1))?;
             let [of_ds, of_gp] = genotype.map_or([None; 2], |call| rule.ploidies(call.alleles, call.missing));
             let given = match rule.by_ds(alt, ds, of_ds)? {
-                Given::Nothing => rule.by_gp(alt, gp, of_gp)?,
+                Given::Nothing => {
+                    if !gp_is_read {
+                        gp.clear();
+                        read(1, gp)?;
+                        gp_is_read = true;
+                    }
+                    rule.by_gp(alt, gp, of_gp)?
+                }
                 given => given,
             };
             row[person] = match (given, genotype.map_or(MISSING, Genotype::code)) {
@@ -1985,6 +2004,8 @@ mod tests {
             ]),
             // The second person's DS stands though they have no reads.
             ("1\t320\t.\tA\t.\t.\t.\t.\tGT:DS:DP\t0/0:0:7\t0/0:0:0\t0/0:.:0\t0/0:0.5:7\t./.:.:7", vec![(".", of([Some(0), Some(0), none, none, none]))]),
+            // The DS counts, whatever the GP beside it says, also where somebody has three alleles.
+            ("1\t330\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/1:0.5:-1,1,0\t0/0/1:.:.\t1/1:2:30,0,0\t0/0:0:.\t./.:.:0,1,0", vec![("G", of([Some(50), none, Some(200), Some(0), Some(100)]))]),
             ("X\t3000000\t.\tA\tG\t.\t.\t.\tGT:DS\t0:0.4\t1:1\t0/1:1.1\t.:0.5\t0/0:.", vec![("G", of([Some(80), Some(200), Some(110), Some(100), Some(0)]))]),
             // Nothing tells whether these count a man's copies to 1 or to 2.
             ("X\t3000100\t.\tA\tG\t.\t.\t.\tDS\t0\t1\t0.5\t2\t.", vec![("G", of([none; 5]))]),
