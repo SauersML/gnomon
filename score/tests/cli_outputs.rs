@@ -640,7 +640,7 @@ fn terms_without_out_refuses_a_read_only_input_directory_before_inference() -> T
     assert!(stderr.contains("sex.tsv"), "{stderr}");
     assert!(stderr.contains("--out PREFIX"), "{stderr}");
     assert!(
-        !stderr.contains("Inferred Genome Build"),
+        !stderr.contains("Genome build:"),
         "inference ran before refusing: {stderr}"
     );
     assert_eq!(snapshot(&inputs), before);

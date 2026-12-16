@@ -18,7 +18,7 @@ Two questions are answered separately, on variants outside the pseudoautosomal r
   probes have nothing to read.
 
 An answer needs a rate on one side of a gap, and enough variants that the other answer would
-produce that rate less than once in a thousand times. X variants within 100 kb count as one,
+produce that rate less than once in a thousand times. X variants within 10 kb count as one,
 because they are inherited together. The constants are at the top of
 [`sex_call.rs`](sex_call.rs).
 
