@@ -541,7 +541,7 @@ fn report_losses(conversion: &Path, missing: bool) -> Result<(), Box<dyn Error +
     }
     if records.calls_without_reads > 0 {
         eprintln!(
-            "> Warning: {} call(s) are missing because the file has no data for them: a DP of 0, or a GP of zeros alone.",
+            "> Warning: {} record(s) of the input have no call, because the file has no data for them: a DP of 0, or a GP of zeros alone.",
             records.calls_without_reads
         );
     }
