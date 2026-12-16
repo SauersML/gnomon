@@ -3,9 +3,7 @@ use super::blocklanczos::{
     orthonormalize,
 };
 use super::io::plink_standardized_code_values;
-use super::packed::{
-    Precision, SINGLE_PRODUCT_ERROR, covariance_product, gram_product, serves as packed_serves,
-};
+use super::packed::{covariance_product, gram_product, serves as packed_serves};
 use super::partitioned::{
     add_gram_lower, add_mul_rows_in_chunks, gram_rows, gram_rows_in_chunks, mul_rows,
     self_adjoint_eigen_seq,
@@ -46,10 +44,6 @@ pub const EIGENVALUE_EPSILON: f64 = 1.0e-9;
 /// matched 1,024's throughput while cutting the decode-buffer working set.
 pub const DEFAULT_BLOCK_WIDTH: usize = 512;
 const DENSE_EIGEN_FALLBACK_THRESHOLD: usize = 64;
-
-/// Genotypes below which every pass stays in double precision: a pass over so few
-/// is short either way, and the answer can as well be exact to roundoff.
-const COARSE_MIN_CALLS: usize = 1 << 24;
 
 /// Samples above which the dense reference is never selected, whatever the work
 /// estimate says: past this its n³ eigendecomposition is minutes to hours and
@@ -2385,13 +2379,6 @@ where
         self.n_samples
     }
 
-    /// The error of a single-precision packed product, for a problem large
-    /// enough that such a product saves time worth having.
-    fn coarse_error(&self) -> Option<f64> {
-        let calls = self.n_samples().saturating_mul(self.observed_variants);
-        (calls >= COARSE_MIN_CALLS).then_some(SINGLE_PRODUCT_ERROR)
-    }
-
     /// Counts one more pass and tells the progress display.
     fn begin_pass(&self, passes: &AtomicUsize, max_passes: usize) {
         let pass = passes.fetch_add(1, AtomicOrdering::Relaxed) + 1;
@@ -2431,7 +2418,6 @@ where
             out.rb_mut(),
             factor.as_mut().map(|factor| factor.rb_mut()),
             rhs,
-            Precision::Double,
         ) {
             return Ok(());
         }
@@ -2703,8 +2689,6 @@ where
 {
     inner: &'a StandardizedCovarianceOp<'b, S, P>,
     par: Par,
-    /// Whether the source's 2-bit codes serve the products.
-    packed: bool,
     pass: AtomicUsize,
     max_passes: usize,
 }
@@ -2733,28 +2717,6 @@ where
     ) -> Result<(), Self::Error> {
         self.inner.begin_pass(&self.pass, self.max_passes);
         self.inner.apply_with_factor(out, factor, q, self.par)
-    }
-
-    fn coarse_error(&self) -> Option<f64> {
-        self.packed.then(|| self.inner.coarse_error()).flatten()
-    }
-
-    fn apply_block_coarse(
-        &self,
-        mut out: MatMut<'_, f64>,
-        factor: Option<MatMut<'_, f64>>,
-        q: MatRef<'_, f64>,
-    ) -> Result<(), Self::Error> {
-        self.inner.begin_pass(&self.pass, self.max_passes);
-        out.fill(0.0);
-        if self
-            .inner
-            .try_apply_hardcall_packed(out, factor, q, Precision::Single)
-        {
-            Ok(())
-        } else {
-            Err(packed_view_lost())
-        }
     }
 }
 
@@ -2787,8 +2749,7 @@ where
     // is `p × b` a pass where the sample side's is `n × b`. At 500,000 samples
     // and 10,000 variants that is 23 MiB of basis in place of 1.1 GiB.
     let variants = operator.observed_variants;
-    let packed = operator.packed_gram_available();
-    if variants < n && packed {
+    if variants < n && operator.packed_gram_available() {
         return compute_variant_side_eigenpairs(operator, requested.min(variants), max_passes);
     }
 
@@ -2799,7 +2760,6 @@ where
     let block_operator = StreamingBlockOperator {
         inner: operator,
         par,
-        packed,
         pass: AtomicUsize::new(0),
         max_passes: params.max_passes,
     };
@@ -2922,35 +2882,6 @@ where
         _factor: Option<MatMut<'_, f64>>,
         q: MatRef<'_, f64>,
     ) -> Result<(), Self::Error> {
-        self.apply(out, q, Precision::Double)
-    }
-
-    fn coarse_error(&self) -> Option<f64> {
-        self.inner.coarse_error()
-    }
-
-    fn apply_block_coarse(
-        &self,
-        out: MatMut<'_, f64>,
-        _factor: Option<MatMut<'_, f64>>,
-        q: MatRef<'_, f64>,
-    ) -> Result<(), Self::Error> {
-        self.apply(out, q, Precision::Single)
-    }
-}
-
-impl<S, P> VariantSideBlockOperator<'_, '_, S, P>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
-{
-    fn apply(
-        &self,
-        out: MatMut<'_, f64>,
-        q: MatRef<'_, f64>,
-        precision: Precision,
-    ) -> Result<(), HwePcaError> {
         self.inner.begin_pass(&self.pass, self.max_passes);
         let mut image = self
             .image
@@ -2961,7 +2892,7 @@ where
         }
         if self
             .inner
-            .try_apply_gram_packed(image.as_mut(), Some(out), q, precision)
+            .try_apply_gram_packed(image.as_mut(), Some(out), q)
         {
             Ok(())
         } else {
@@ -3040,12 +2971,7 @@ where
     let mut vectors = Mat::<f64>::zeros(n, keep);
     let mut images = Mat::<f64>::zeros(variants, keep);
     for _ in 0..2 {
-        if !operator.try_apply_gram_packed(
-            vectors.as_mut(),
-            Some(images.as_mut()),
-            rhs.as_ref(),
-            Precision::Double,
-        ) {
+        if !operator.try_apply_gram_packed(vectors.as_mut(), Some(images.as_mut()), rhs.as_ref()) {
             return Err(packed_view_lost());
         }
         std::mem::swap(&mut rhs, &mut images);
@@ -3110,7 +3036,6 @@ where
         out: MatMut<'_, f64>,
         factor: Option<MatMut<'_, f64>>,
         rhs: MatRef<'_, f64>,
-        precision: Precision,
     ) -> bool {
         let mut guard = self
             .source
@@ -3138,7 +3063,6 @@ where
             rhs,
             out,
             factor,
-            precision,
             &progress,
         )
     }
@@ -3152,7 +3076,6 @@ where
         image: MatMut<'_, f64>,
         out: Option<MatMut<'_, f64>>,
         rhs: MatRef<'_, f64>,
-        precision: Precision,
     ) -> bool {
         let mut guard = self
             .source
@@ -3180,7 +3103,6 @@ where
             rhs,
             image,
             out,
-            precision,
             &progress,
         )
     }
@@ -6453,12 +6375,7 @@ mod tests {
             .expect("tile product");
 
         let mut actual = Mat::<f64>::zeros(N_SAMPLES, 5);
-        assert!(packed.try_apply_hardcall_packed(
-            actual.as_mut(),
-            None,
-            rhs.as_ref(),
-            Precision::Double
-        ));
+        assert!(packed.try_apply_hardcall_packed(actual.as_mut(), None, rhs.as_ref()));
         let mut max_diff = 0.0f64;
         for col in 0..rhs.ncols() {
             for row in 0..N_SAMPLES {
@@ -6518,12 +6435,7 @@ mod tests {
             .expect("tile product");
 
         let mut actual = Mat::<f64>::zeros(n_samples, 5);
-        assert!(packed.try_apply_hardcall_packed(
-            actual.as_mut(),
-            None,
-            rhs.as_ref(),
-            Precision::Double
-        ));
+        assert!(packed.try_apply_hardcall_packed(actual.as_mut(), None, rhs.as_ref()));
         let mut scale = 0.0f64;
         let mut max_diff = 0.0f64;
         for col in 0..rhs.ncols() {
@@ -6635,12 +6547,7 @@ mod tests {
             // accumulates, so the caller owns the zeroing either way.
             let mut packed_out = Mat::<f64>::zeros(N_SAMPLES, ncols);
             assert!(
-                packed.try_apply_hardcall_packed(
-                    packed_out.as_mut(),
-                    None,
-                    rhs.as_ref(),
-                    Precision::Double
-                ),
+                packed.try_apply_hardcall_packed(packed_out.as_mut(), None, rhs.as_ref()),
                 "packed kernel refused a {ncols}-column right-hand side"
             );
 
@@ -6743,8 +6650,7 @@ mod tests {
                             packed.try_apply_hardcall_packed(
                                 out.as_mut(),
                                 Some(factor.as_mut()),
-                                rhs.as_ref(),
-                                Precision::Double
+                                rhs.as_ref()
                             ),
                             "packed product refused {n_samples} rows"
                         );
@@ -6791,10 +6697,9 @@ mod tests {
     }
 
     /// Over several tiles of variants the packed product must match the decoded
-    /// one to roundoff, and in single precision to within the bound the block
-    /// solver plans its coarse passes with.
+    /// one to roundoff.
     #[test]
-    fn packed_products_span_tiles_and_single_precision_keeps_its_bound() {
+    fn packed_products_span_tiles() {
         const N_SAMPLES: usize = 2_107;
         const N_VARIANTS: usize = 2_125;
         const WIDTH: usize = 35;
@@ -6865,26 +6770,19 @@ mod tests {
                 .map(|col| column_norm(&decoded, col))
                 .fold(0.0f64, f64::max);
             let factor_norm = (norm * (N_SAMPLES - 1) as f64).sqrt();
-            for (precision, bound) in [
-                (Precision::Double, 1.0e-13),
-                (Precision::Single, SINGLE_PRODUCT_ERROR),
-            ] {
-                let mut image = Mat::<f64>::zeros(N_SAMPLES, WIDTH);
-                let mut factor = Mat::<f64>::zeros(observed, WIDTH);
-                assert!(packed.try_apply_hardcall_packed(
-                    image.as_mut(),
-                    Some(factor.as_mut()),
-                    rhs.as_ref(),
-                    precision
-                ));
-                let error = worst(&image, &decoded) / norm;
-                let factor_error = worst(&factor, &decoded_factor) / factor_norm;
-                assert!(
-                    error <= bound && factor_error <= bound,
-                    "{precision:?}: image off by {error:e}, factor by {factor_error:e}, \
-                     relative to the operator"
-                );
-            }
+            let mut image = Mat::<f64>::zeros(N_SAMPLES, WIDTH);
+            let mut factor = Mat::<f64>::zeros(observed, WIDTH);
+            assert!(packed.try_apply_hardcall_packed(
+                image.as_mut(),
+                Some(factor.as_mut()),
+                rhs.as_ref()
+            ));
+            let error = worst(&image, &decoded) / norm;
+            let factor_error = worst(&factor, &decoded_factor) / factor_norm;
+            assert!(
+                error <= 1.0e-13 && factor_error <= 1.0e-13,
+                "image off by {error:e}, factor by {factor_error:e}, relative to the operator"
+            );
             rhs = decoded;
         }
     }
@@ -6992,8 +6890,7 @@ mod tests {
                                 packed.try_apply_gram_packed(
                                     image.as_mut(),
                                     Some(out.as_mut()),
-                                    rhs.as_ref(),
-                                    Precision::Double
+                                    rhs.as_ref()
                                 ),
                                 "packed gram product refused {n_samples} rows"
                             );
