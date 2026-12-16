@@ -1680,14 +1680,6 @@ fn read_string_with_len<R: Read>(reader: &mut R, len: usize) -> Result<String, D
 /// `samples` is the retained sample set in dataset order — every sample unless
 /// `--keep` narrowed it — so the manifest's row order is exactly the row order
 /// of the model's sample scores.
-pub fn save_sample_manifest(
-    dataset: &GenotypeDataset,
-    samples: &[SampleRecord],
-) -> Result<PathBuf, DatasetOutputError> {
-    let manifest_path = dataset.output_path("samples.tsv");
-    save_sample_manifest_at(&manifest_path, samples)
-}
-
 pub fn save_sample_manifest_at(
     manifest_path: &Path,
     samples: &[SampleRecord],
@@ -1724,15 +1716,6 @@ pub fn save_sample_manifest_at(
 /// samples to recover them is both wasteful and a slightly different quantity.
 ///
 /// Rows follow `samples`, the fit's retained sample set in dataset order.
-pub fn save_fit_scores(
-    dataset: &GenotypeDataset,
-    model: &HwePcaModel,
-    samples: &[SampleRecord],
-) -> Result<(PathBuf, PathBuf), DatasetOutputError> {
-    let scores_path = dataset.output_path("hwe_scores.bin");
-    save_fit_scores_at(&scores_path, model, samples)
-}
-
 pub fn save_fit_scores_at(
     scores_path: &Path,
     model: &HwePcaModel,
@@ -1756,14 +1739,6 @@ pub fn save_fit_scores_at(
     let metadata_path = write_projection_matrix(scores_path, scores, "scores", &row_id_section)?;
 
     Ok((scores_path.to_path_buf(), metadata_path))
-}
-
-pub fn save_fit_summary(
-    dataset: &GenotypeDataset,
-    model: &HwePcaModel,
-) -> Result<PathBuf, DatasetOutputError> {
-    let summary_path = dataset.output_path("hwe_summary.tsv");
-    save_fit_summary_at(&summary_path, model)
 }
 
 pub fn save_fit_summary_at(

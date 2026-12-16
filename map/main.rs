@@ -7,9 +7,8 @@ use super::io::{
     DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
     ProjectionOutputPaths, SampleRecord, SelectionPlan, create_projection_matrix_sink,
     create_projection_matrix_sink_at, fit_artifact_path, load_hwe_model,
-    load_projection_model_from_path, save_fit_scores, save_fit_scores_at, save_fit_summary,
-    save_fit_summary_at, save_hwe_model, save_hwe_model_at, save_projection_output_manifest,
-    save_sample_manifest, save_sample_manifest_at,
+    load_projection_model_from_path, save_fit_scores_at, save_fit_summary_at, save_hwe_model_at,
+    save_projection_output_manifest, save_sample_manifest_at,
 };
 use super::prefit::{self, BuiltinModelError};
 use super::progress::{
@@ -274,10 +273,13 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
     let dataset = open_dataset(genotype_path, genome_build)?;
     // Refuse before any pass over the genotypes when the model could not be saved,
     // typically a default location beside read-only inputs.
-    let model_destination = output_prefix.map_or_else(
-        || dataset.output_path("hwe.json"),
-        |prefix| fit_artifact_path(prefix, "hwe.json"),
-    );
+    let artifact = |name: &str| {
+        output_prefix.map_or_else(
+            || dataset.output_path(name),
+            |prefix| fit_artifact_path(prefix, name),
+        )
+    };
+    let model_destination = artifact("hwe.json");
     crate::output::ensure_output_writable(&model_destination).map_err(MapDriverError::Io)?;
     println!(
         "Resolved genotype data file: {}",
@@ -689,40 +691,11 @@ fn run_fit(request: FitRequest<'_>) -> Result<(), MapDriverError> {
         )));
     }
 
-    let (model_path, manifest_path, summary_path, scores_path, scores_metadata_path) =
-        if let Some(prefix) = output_prefix {
-            let model_path = save_hwe_model_at(&fit_artifact_path(prefix, "hwe.json"), &model)?;
-            let manifest_path = save_sample_manifest_at(
-                &fit_artifact_path(prefix, "samples.tsv"),
-                retained_samples,
-            )?;
-            let summary_path =
-                save_fit_summary_at(&fit_artifact_path(prefix, "hwe_summary.tsv"), &model)?;
-            let (scores_path, metadata_path) = save_fit_scores_at(
-                &fit_artifact_path(prefix, "hwe_scores.bin"),
-                &model,
-                retained_samples,
-            )?;
-            (
-                model_path,
-                manifest_path,
-                summary_path,
-                scores_path,
-                metadata_path,
-            )
-        } else {
-            let model_path = save_hwe_model(&dataset, &model)?;
-            let manifest_path = save_sample_manifest(&dataset, retained_samples)?;
-            let summary_path = save_fit_summary(&dataset, &model)?;
-            let (scores_path, metadata_path) = save_fit_scores(&dataset, &model, retained_samples)?;
-            (
-                model_path,
-                manifest_path,
-                summary_path,
-                scores_path,
-                metadata_path,
-            )
-        };
+    let model_path = save_hwe_model_at(&model_destination, &model)?;
+    let manifest_path = save_sample_manifest_at(&artifact("samples.tsv"), retained_samples)?;
+    let summary_path = save_fit_summary_at(&artifact("hwe_summary.tsv"), &model)?;
+    let (scores_path, scores_metadata_path) =
+        save_fit_scores_at(&artifact("hwe_scores.bin"), &model, retained_samples)?;
 
     println!("Generated output artifacts:");
     println!("  • Model JSON      : {}", model_path.display());
