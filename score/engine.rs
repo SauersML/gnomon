@@ -208,6 +208,7 @@ struct Piece<const W: usize> {
     calls: Vec<u8>,
     tables: Tables<W>,
     walks: Vec<Walk>,
+    walk_lanes: Vec<WalkLane>,
     walk_blocks: Vec<WalkBlock<W>>,
     /// Instead of all those, the dosages of the piece's rows and of those made of them, and what
     /// they add.
@@ -255,11 +256,21 @@ struct Pass {
 struct Walk {
     slot: u32,
     usual: u8,
+    lanes: Range<usize>,
     blocks: Range<usize>,
 }
 
-/// What each call of a walked row adds to one block of lanes beyond the usual call, which the tally
-/// gives everyone.
+/// What each call of a walked row adds to a lane that is the row's only one in its block, beyond the
+/// usual call, which the tally gives everyone.
+struct WalkLane {
+    lane: u32,
+    score: u32,
+    /// How many variants of the score a missing call lacks.
+    counted: u32,
+    adds: [i64; 4],
+}
+
+/// The same for a block that has several lanes of the row.
 struct WalkBlock<const W: usize> {
     block: u32,
     /// How many variants of the lane's score a missing call lacks.
@@ -360,6 +371,7 @@ impl<const W: usize> Piece<W> {
             calls: Vec::new(),
             tables: Tables::new(columns.lanes()),
             walks: Vec::new(),
+            walk_lanes: Vec::new(),
             walk_blocks: Vec::new(),
             digits: Vec::new(),
             dose_terms: Vec::new(),
@@ -373,6 +385,7 @@ impl<const W: usize> Piece<W> {
         self.calls.capacity()
             + self.tables.room()
             + self.walks.capacity() * size_of::<Walk>()
+            + self.walk_lanes.capacity() * size_of::<WalkLane>()
             + self.walk_blocks.capacity() * size_of::<WalkBlock<W>>()
             + self.digits.capacity() * size_of::<i32>()
             + self.dose_terms.capacity() * size_of::<DoseTerm>()
@@ -440,6 +453,7 @@ impl<const W: usize> Piece<W> {
             }
         }
         self.walks.clear();
+        self.walk_lanes.clear();
         self.walk_blocks.clear();
         self.tables.clear();
         self.dose_terms.clear();
@@ -449,17 +463,18 @@ impl<const W: usize> Piece<W> {
         }
         let mut terms = Vec::new();
         let (mut walked, mut tabled): (Vec<(&[Term], usize)>, Vec<&[Term]>) = Default::default();
-        let mut blocks = 0;
+        let mut held = 0;
         for row in joined.terms.chunk_by(|a, b| a.row == b.row) {
             scorer.lane_terms(row, &mut terms);
             let reached = terms.chunk_by(in_one_block::<W>).count();
-            match self.usual_if_walked(row[0].row, reached, scorer) {
+            let alone = terms.chunk_by(in_one_block::<W>).filter(|near| near.len() == 1).count();
+            match self.usual_if_walked(row[0].row, alone, reached - alone, scorer) {
                 Some((usual, true)) => terms.iter().for_each(|term| {
                     self.tally.center(term, usual);
                 }),
                 Some((usual, false)) => {
                     walked.push((row, usual));
-                    blocks += reached;
+                    held += reached - alone;
                 }
                 None => {
                     self.tables.count(row[0].row, &terms);
@@ -467,11 +482,16 @@ impl<const W: usize> Piece<W> {
                 }
             }
         }
-        self.walk_blocks.reserve_exact(blocks);
+        self.walk_blocks.reserve_exact(held);
         for (row, usual) in walked {
             scorer.lane_terms(row, &mut terms);
-            let first = self.walk_blocks.len();
+            let (lanes, blocks) = (self.walk_lanes.len(), self.walk_blocks.len());
             for near in terms.chunk_by(in_one_block::<W>) {
+                if let [term] = near {
+                    let (counted, adds) = (u32::from(term.counts), self.tally.center(term, usual));
+                    self.walk_lanes.push(WalkLane { lane: term.lane, score: term.score, counted, adds });
+                    continue;
+                }
                 let block = near[0].lane / W as u32;
                 let mut held = WalkBlock { block, counted: [0; W], terms: [[0; W]; 4] };
                 for term in near {
@@ -483,7 +503,8 @@ impl<const W: usize> Piece<W> {
                 }
                 self.walk_blocks.push(held);
             }
-            self.walks.push(Walk { slot: row[0].row, usual: usual as u8, blocks: first..self.walk_blocks.len() });
+            let (lanes, blocks) = (lanes..self.walk_lanes.len(), blocks..self.walk_blocks.len());
+            self.walks.push(Walk { slot: row[0].row, usual: usual as u8, lanes, blocks });
         }
         self.tables.make_places();
         for row in tabled {
@@ -496,7 +517,7 @@ impl<const W: usize> Piece<W> {
             let at = self.walk_blocks.len();
             let counted = counted.map(|count| count as u32);
             self.walk_blocks.push(WalkBlock { block: block as u32, counted, terms: *terms });
-            self.walks.push(Walk { slot, usual: 0, blocks: at..at + 1 });
+            self.walks.push(Walk { slot, usual: 0, lanes: 0..0, blocks: at..at + 1 });
         });
     }
 
@@ -535,15 +556,16 @@ impl<const W: usize> Piece<W> {
         }
     }
 
-    /// The usual call of the row at `slot`, which has weights in `blocks` blocks, and whether everyone
-    /// has it; `None` where tables score the row faster than a walk.
-    fn usual_if_walked(&self, slot: u32, blocks: usize, scorer: &Scorer<'_, W>) -> Option<(usize, bool)> {
+    /// The usual call of the row at `slot`, which is `alone` in some blocks with one weight and has
+    /// several in `blocks` more, and whether everyone has it; `None` where tables score the row faster
+    /// than a walk.
+    fn usual_if_walked(&self, slot: u32, alone: usize, blocks: usize, scorer: &Scorer<'_, W>) -> Option<(usize, bool)> {
         let codes = sample_codes(&self.calls[slot as usize * scorer.row_bytes..][..scorer.row_bytes], scorer.people);
         let usual = (0..4).max_by_key(|&code| codes[code]).unwrap_or(0);
         let sampled: u64 = codes.iter().sum();
         let others = sampled - codes[usual];
         scorer
-            .walks(others as f64 / sampled as f64, blocks)
+            .walks(others as f64 / sampled as f64, alone, blocks)
             .then_some((usual, others == 0 && sampled == scorer.people as u64))
     }
 }
@@ -818,7 +840,7 @@ impl<const W: usize> Scorer<'_, W> {
     /// Whether a row is walked: whether visiting the `others` share of the people, whose calls are
     /// not the usual one, costs less than a table step for everyone in each block. The weights are
     /// a table step's and a visit's costs in steps of the narrowest kernel.
-    fn walks(&self, others: f64, blocks: usize) -> bool {
+    fn walks(&self, others: f64, alone: usize, blocks: usize) -> bool {
         match self.dispatch {
             Dispatch::Dense => false,
             Dispatch::Sparse => true,
@@ -826,9 +848,9 @@ impl<const W: usize> Scorer<'_, W> {
                 let people = self.people as f64;
                 let step = if W == 8 { 1.5 } else { 1.0 };
                 let tables = (people / GROUP_ROWS as f64 + 64.0 * (people / JOB_PEOPLE as f64).ceil()) * step;
-                let visit = 3.0 + blocks as f64 * if W == 8 { 2.0 } else { 1.2 };
+                let visit = 3.0 + 1.2 * alone as f64 + blocks as f64 * if W == 8 { 2.0 } else { 1.2 };
                 let visits = people / WORD_CALLS as f64 * 0.3 + people * others * visit;
-                visits < tables * blocks as f64
+                visits < tables * (alone + blocks) as f64
             }
         }
     }
@@ -912,12 +934,17 @@ impl<const W: usize> Scorer<'_, W> {
         let bytes = people.div_ceil(WORD_CALLS) * 8;
         for walk in &piece.walks {
             let row = &piece.calls[walk.slot as usize * self.row_bytes + first / 4..][..bytes];
+            let alone = &piece.walk_lanes[walk.lanes.clone()];
             let blocks = &piece.walk_blocks[walk.blocks.clone()];
             for_each_other(row, walk.usual, people, |at, code| {
                 let person = first + at;
                 let code = usize::from(code & 3);
                 // SAFETY: this job alone has these people while the walks of a piece run.
                 let lanes = unsafe { cells.person_lanes(person, 0..cells.stride) };
+                for WalkLane { lane, adds, .. } in alone {
+                    let lane = &mut lanes[*lane as usize];
+                    *lane = lane.wrapping_add(adds[code]);
+                }
                 for WalkBlock { block, terms, .. } in blocks {
                     let lanes = &mut lanes[*block as usize * W..];
                     match lanes.first_chunk_mut::<W>() {
@@ -933,13 +960,15 @@ impl<const W: usize> Scorer<'_, W> {
                 if code == 1 || walk.usual == 1 {
                     // SAFETY: as above.
                     let counts = unsafe { cells.person_counts(person, 0..cells.scores) };
+                    let mut lack = |score: u32, counted: u32| {
+                        let count = &mut counts[score as usize];
+                        // Everyone gains the usual call's count.
+                        *count = if code == 1 { count.wrapping_add(counted) } else { count.wrapping_sub(counted) };
+                    };
+                    alone.iter().for_each(|term| lack(term.score, term.counted));
                     for WalkBlock { block, counted, .. } in blocks {
                         let scores = &self.columns.lane_scores()[*block as usize * W..];
-                        for (&score, &counted) in scores.iter().zip(counted) {
-                            let count = &mut counts[score as usize];
-                            // Everyone gains the usual call's count.
-                            *count = if code == 1 { count.wrapping_add(counted) } else { count.wrapping_sub(counted) };
-                        }
+                        scores.iter().zip(counted).for_each(|(&score, &counted)| lack(score, counted));
                     }
                 }
             });
@@ -1086,9 +1115,11 @@ fn block_width(lanes: usize) -> usize {
 }
 
 /// What one weight takes in a piece when planned, at most: a block of a walk for each of its lanes, or
-/// a place in the tables. The list of walks may have room for twice as many.
+/// a lane alone, or a place in the tables. The lists of walks and of lanes may have room for twice as
+/// many.
 fn weight_cost<const W: usize>(columns: &Columns) -> usize {
-    let walked = columns.most_limbs() * size_of::<WalkBlock<W>>() + 2 * size_of::<Walk>();
+    let lane = size_of::<WalkBlock<W>>().max(2 * size_of::<WalkLane>());
+    let walked = columns.most_limbs() * lane + 2 * size_of::<Walk>();
     let tabled = columns.most_limbs() * (size_of::<u32>() + 5 * W * size_of::<i64>());
     walked.max(tabled) + 2 * size_of::<Term>()
 }
