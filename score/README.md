@@ -91,7 +91,8 @@ scores the others, and the `.sscore` header then has a line for each such score,
 
 Of `d` copies of the effect allele, a dominant row (`is_dominant`) counts `min(d, 1)` and a
 recessive one (`is_recessive`) `max(d - 1, 0)`, dosages too, as `plink2 --score` does with
-`dominant` and `recessive`. A man's one allele on X is two copies, so a recessive row counts
+`dominant` and `recessive` on chromosomes 1 to 22. plink2 refuses both on X, Y and MT, so the
+rule there is gnomon's own. A man's one allele on X is two copies, so a recessive row counts
 it. Y and MT have one copy to count: a dominant row counts it, and a recessive one never
 does.
 
