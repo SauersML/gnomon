@@ -1,45 +1,25 @@
 use std::collections::{HashMap, HashSet};
-use std::env;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::str;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
 
-use crate::bcf_genotypes::{Allele, GenotypeSeries, MalformedSamples};
 use crate::adapt_plink2::{
     GenomeBuild, VirtualPlink19, open_virtual_plink19_from_paths,
 };
 use crate::map::fit::{HwePcaModel, VariantBlockSource, for_each_packed_masked_code};
-use crate::map::matching::build_of_contigs;
 use crate::map::projection_model::{ProjectionModel, SourceIdentity, projection_file_path};
-use crate::map::vcf::{VcfLikeDataset, VcfLikeVariantBlockSource};
 use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
+use crate::map::vcf::{VcfLikeDataset, VcfLikeVariantBlockSource};
 use crate::pipeline_error::PipelineError;
-use crate::score::site::DATA_FIELDS;
 use crate::shared::files::{
-    BedSource, PGEN_NEEDS_BUILD, ReadMetrics, TextSource, VariantCompression, VariantFormat,
-    VariantSource, list_variant_paths, open_bed_source, open_text_source, open_variant_source,
+    BedSource, PGEN_NEEDS_BUILD, TextSource, open_bed_source, open_text_source,
 };
 use memmap2::{Mmap, MmapMut, MmapOptions};
-use noodles_bcf::Record as BcfRecord;
-use noodles_bcf::io::Reader as BcfReader;
-use noodles_bgzf::io::Reader as BgzfReader;
-use noodles_vcf::io::Reader as VcfReader;
-use noodles_vcf::{
-    self as vcf, Record as VcfRecord,
-    variant::record::AlternateBases,
-    variant::record::samples::{
-        keys::key,
-        series::{self, Value as SeriesValue, value::Array as SeriesArray},
-    },
-};
 use rayon::prelude::*;
 use serde::Serialize;
 use thiserror::Error;
@@ -3188,7 +3168,7 @@ fn is_remote_path(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::fs::File;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::path::Path;
     use tempfile::tempdir;
 

@@ -14,7 +14,8 @@
 //! - *Genome build.* Positions of another build hit model positions by chance,
 //!   with alleles that do not fit.
 
-use super::projection_model::{ProjectionModel, chromosome_name};
+use super::projection_model::ProjectionModel;
+use crate::calls::Chrom;
 use rayon::prelude::*;
 use std::ops::Range;
 

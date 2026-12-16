@@ -19,10 +19,10 @@
 use super::fit::HwePcaModel;
 use super::io::{DatasetOutputError, load_model_from_path};
 use super::variant_filter::VariantKey;
+use crate::calls::{Chrom, Positions};
 use crate::output::write_atomically;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Write;
 use std::ops::Range;

@@ -2,7 +2,7 @@
 //! on the model's axes, and writes the coordinates with their precision.
 
 use super::io::{
-    GenotypeDataset, GenotypeIoError, PlinkIoError, ProjectionOutputPaths, VariantIoError, VariantLines,
+    GenotypeDataset, PlinkIoError, ProjectionOutputPaths, VariantIoError, VariantLines,
     create_projection_matrix_sink_at, save_projection_output_manifest,
 };
 use super::main::MapDriverError;
