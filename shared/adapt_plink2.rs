@@ -69,10 +69,6 @@ pub struct VirtualPlink19 {
     fam_rows: Vec<FamRow>,
     n_samples: usize,
     n_variants: usize,
-    /// Shared with the decoder behind `bed`, so the counts a caller reads are
-    /// the ones the decode path is writing. `None` for mode 0x01, which *is* a
-    /// PLINK 1.9 `.bed`: it carries no dosages, so there is nothing to lose.
-    dosage: Option<Arc<DosageCoercionMeter>>,
 }
 
 /// Reopens a `.pvar` text stream. Boxed rather than a path so remote (`gs://`,
@@ -90,20 +86,6 @@ impl VirtualPlink19 {
 
     pub fn n_variants(&self) -> usize {
         self.n_variants
-    }
-
-    /// What presenting this fileset as PLINK 1.9 hard calls has cost so far.
-    ///
-    /// The counts accumulate as the virtual `.bed` is read, so exact totals
-    /// mean asking after the final pass; before that they describe the records
-    /// visited. A caller is not obliged to ask — the adapter warns on stderr by
-    /// itself, precisely because a consumer that never asks must still not be
-    /// left believing it fitted on dosages.
-    pub fn dosage_coercion_report(&self) -> DosageCoercionReport {
-        self.dosage
-            .as_ref()
-            .map(|meter| meter.report())
-            .unwrap_or_default()
     }
 
     /// A fresh forward pass over the virtual `.bim`.
@@ -242,42 +224,34 @@ pub(crate) fn open_virtual_plink19_with_local_pvar(
 
     let fam_rows = psam_info.fam_rows.clone();
 
-    let (bed_source, dosage): (Arc<dyn ByteRangeSource>, Option<Arc<DosageCoercionMeter>>) =
-        match header.mode {
-            PgenMode::Bed => {
-                if plan.out_variants != plan.in_variants {
-                    return Err(PipelineError::Io(
-                        "Mode 0x01 (.bed) cannot expand multiallelic variants; re-encode the input to mode 0x10/0x11"
-                            .into(),
-                    ));
-                }
-                let bed: Arc<dyn ByteRangeSource> = pgen.clone();
-                (bed, None)
+    let bed: Arc<dyn ByteRangeSource> = match header.mode {
+        PgenMode::Bed => {
+            if plan.out_variants != plan.in_variants {
+                return Err(PipelineError::Io(
+                    "Mode 0x01 (.bed) cannot expand multiallelic variants; re-encode the input to mode 0x10/0x11"
+                        .into(),
+                ));
             }
-            _ => {
-                let decoder = PgenDecoder::new(
-                    pgen.clone(),
-                    header,
-                    psam_info.n_samples,
-                    plan.in_variants,
-                    plan.alts_per_in.clone(),
-                )?;
-                // Taken before the decoder is moved into the block source: the
-                // decoder is the only writer, and this handle the only reader.
-                let meter = Arc::clone(&decoder.dosage_meter);
-                let bed: Arc<dyn ByteRangeSource> =
-                    Arc::new(VirtualBed::new(decoder, plan.clone(), psam_info.n_samples));
-                (bed, Some(meter))
-            }
-        };
+            pgen
+        }
+        _ => {
+            let decoder = PgenDecoder::new(
+                pgen,
+                header,
+                psam_info.n_samples,
+                plan.in_variants,
+                plan.alts_per_in.clone(),
+            )?;
+            Arc::new(VirtualBed::new(decoder, plan.clone(), psam_info.n_samples))
+        }
+    };
 
     Ok(VirtualPlink19 {
-        bed: bed_source,
+        bed,
         pvar,
         fam_rows,
         n_samples: psam_info.n_samples,
         n_variants: plan.out_variants,
-        dosage,
     })
 }
 

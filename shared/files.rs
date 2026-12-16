@@ -1233,12 +1233,6 @@ impl VariantSource {
     pub fn format(&self) -> VariantFormat {
         self.format
     }
-
-    /// Reads decompressed bytes from the concatenated variant streams into `buf`.
-    pub fn read_chunk(&mut self, buf: &mut [u8]) -> Result<usize, PipelineError> {
-        self.read_internal(buf)
-            .map_err(|e| PipelineError::Io(format!("Error reading variant stream: {e}")))
-    }
 }
 
 impl Read for VariantSource {
