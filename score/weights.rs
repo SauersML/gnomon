@@ -260,6 +260,17 @@ impl Weight {
         nearest_f64(self.digits, self.exponent)
     }
 
+    /// The digits and the exponent of what one copy of the effect allele adds. Everybody is written
+    /// with two copies on every chromosome; on Y and MT the two are one, as `plink2 --score` counts
+    /// them.
+    pub(crate) fn per_copy(&self) -> (i64, i16) {
+        match (self.chromosome, self.digits % 2) {
+            (24 | 26, 0) => (self.digits / 2, self.exponent),
+            (24 | 26, _) => (5 * self.digits, self.exponent - 1),
+            _ => (self.digits, self.exponent),
+        }
+    }
+
     /// This weight of a block, with the indices its pair and its column have among those of all files.
     fn placed(&self, pairs: &[u32], columns: &[u32]) -> Self {
         Self { pair: pairs[self.pair as usize], column: columns[self.column as usize], ..*self }
@@ -1088,6 +1099,14 @@ mod tests {
         let table = b"variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n";
         let weights = read_with(&[("a.txt", text.as_bytes()), ("b.tsv", table)], ScoreFiles::new(&[])).unwrap();
         assert_eq!(weights.names, ["S"]);
+    }
+
+    #[test]
+    fn a_copy_on_y_and_mt_has_half_of_the_weight() {
+        let table = "variant_id\teffect_allele\tother_allele\tA\nX:1\tA\tG\t0.3\nY:1\tA\tG\t-0.3\nMT:1\tA\tG\t40\n";
+        let weights = read("s.tsv", table).unwrap();
+        let per_copy: Vec<_> = weights.held.iter().flatten().map(|weight| (weight.chromosome, weight.per_copy())).collect();
+        assert_eq!(per_copy, [(23, (3, -1)), (24, (-15, -2)), (26, (2, 1))]);
     }
 
     #[test]

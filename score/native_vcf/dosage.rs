@@ -249,9 +249,12 @@ where
     let Some(reference) = reference else {
         return Ok(Some(DecodedAltDosage::BEYOND_PLOIDY));
     };
-    Ok(alt_dosage.map(|alt| DecodedAltDosage {
-        alt_dosage: Dose::at_most(copies, alt.units(), alt.places),
-        ref_dosage: (ploidy.is_some() && present.len() == alt_count).then_some(reference),
+    Ok(alt_dosage.map(|alt| {
+        DecodedAltDosage {
+            alt_dosage: Dose::at_most(copies, alt.units(), alt.places),
+            ref_dosage: (ploidy.is_some() && present.len() == alt_count).then_some(reference),
+        }
+        .as_two_copies(copies)
     }))
 }
 
@@ -330,10 +333,11 @@ where
         reference += probability.units() * copies(0);
         places = probability.places.max(places);
     }
-    Ok(Some(DecodedAltDosage {
+    let dosage = DecodedAltDosage {
         alt_dosage: Dose::at_most(ploidy, alternate, places),
         ref_dosage: Some(Dose::at_most(ploidy, reference, places)),
-    }))
+    };
+    Ok(Some(dosage.as_two_copies(ploidy)))
 }
 
 #[cfg(test)]
@@ -461,7 +465,7 @@ mod tests {
         let haploid = |texts: &[&str]| dosage_from_values(texts.iter().map(|text| parse_dose(text)), 1, texts.len(), Some(1));
         assert!(haploid(&["1.4"]).is_err());
         assert!(haploid(&["0.2", "1.4"]).is_err());
-        assert_eq!(haploid(&["1.000001"]).unwrap(), dosage(d(1, 0), Some(d(0, 6))));
+        assert_eq!(haploid(&["1.000001"]).unwrap(), dosage(d(2, 0), Some(d(0, 6))));
         assert_eq!(haploid(&["0.8", "0.6"]).unwrap(), beyond);
         let triploid = |texts: [&str; 4]| gp_from_values(4, texts.map(parse_dose).into_iter(), 1, 1, Some(3)).unwrap();
         assert_eq!(triploid(["0", "1", "0", "0"]), beyond);

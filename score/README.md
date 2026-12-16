@@ -193,6 +193,12 @@ give the same file, and so does a `.bed` wherever its alleles read as the REF th
 declare (a `.bim` declares none). Rows left out as the score files are read, for want of
 a position or an additive weight, are in that warning instead.
 
+#### X, Y and MT
+
+Every format counts copies as `plink2 --score` does by default. A call of one allele, such as
+`1` on a man's X, is two copies of it, as `1/1` is; a man's heterozygous calls on X stay one
+copy of each. Two copies on Y or MT count as one. The sex in a `.fam` or `.psam` is not used.
+
 #### VCF and BCF dosages
 
 `DS` and `GP` values are read to nine decimal places. A REF effect allele has the copies
@@ -201,7 +207,8 @@ alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong, a
 person counts as missing there, as with `GP` values that add up to more than 1. Without a
 `GT` the limit is two copies. A `GT` of `.` beside a `DS` stands for two copies on
 chromosomes 1 to 22 and for one on X, Y and MT, where plink2 writes men's missing calls
-like that; write a woman's there as `./.`. A person whose `GT` has more than two alleles
+like that; write a woman's there as `./.`. A `DS` beside one allele runs from 0 to 1 and
+counts twice; one on X, Y or MT without a `GT` stops the run, since its scale is unknown. A person whose `GT` has more than two alleles
 counts as missing: a score is defined for one or two copies. A warning gives the number of
 such doses. When each ALT has a record of its own, a weight on an ALT reads that record
 alone.

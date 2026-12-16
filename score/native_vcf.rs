@@ -8,7 +8,7 @@ use crate::score::prepare::EffectOnlyMatches;
 use crate::score::site::{
     RowMatch, Site, SiteAllele, names_no_single_other_allele, row_side, unseen_alleles,
 };
-use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
+use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label, weight_per_copy};
 use crate::score::unmatched::{Coverage, Line, Rows, Unmatched, alleles_seen, same_variant, write_report};
 use crate::score::weights::{StatedBuilds, Weights};
 use ahash::{AHashMap, AHashSet};
@@ -2232,8 +2232,8 @@ impl PendingPosition {
                 ));
             }
             for weight in rules_by_key.merged(run.0) {
-                let value = weight.digits as f64 * 10f64.powi(weight.exponent);
-                totals.coverage.matched[weight.score_index].add(value);
+                let per_copy = weight.digits as f64 * 10f64.powi(weight.exponent);
+                totals.coverage.matched[weight.score_index].add(per_copy / weight_per_copy(key.0, 1.0));
             }
             named.push((allele.variant(), run));
         }
@@ -3013,6 +3013,15 @@ impl ScoredAlt {
             missing_copies: if chromosome <= 22 { 2 } else { 1 },
         }
     }
+
+    /// Refuses a DS of a person whose copies no GT tells, on a chromosome of which not everybody has
+    /// two: it may run from 0 to 1 or to 2.
+    fn check_scale(self, ploidy: Option<u8>) -> Result<(), &'static str> {
+        if ploidy.is_none() && self.missing_copies == 1 {
+            return Err("A DS without a GT on X, Y or MT may count a man's copies from 0 to 1 or to 2. Add the GT.");
+        }
+        Ok(())
+    }
 }
 
 /// Keeps the record's REF and ALT alleles, its (REF, ALT) rows, for `PendingPosition`.
@@ -3190,10 +3199,11 @@ fn load_score_rules(
         for row in group.chunk_by(|a, b| (a.key(), a.pair) == (b.key(), b.pair)) {
             let applications_start = rules.applications.len();
             for weight in row {
+                let (digits, exponent) = weight.per_copy();
                 rules.push_application(ScoreApplication {
                     score_index: weight.column as usize,
-                    digits: weight.digits,
-                    exponent: weight.exponent.into(),
+                    digits,
+                    exponent: exponent.into(),
                 });
             }
             let (effect, other) = &weights.pairs()[row[0].pair as usize];
@@ -3231,12 +3241,25 @@ impl DecodedAltDosage {
     fn of_call([alt, reference]: [usize; 2], ploidy: usize) -> Option<Self> {
         match ploidy {
             0 => None,
-            1 | 2 => Some(Self {
-                alt_dosage: Dose::copies(alt as u8),
-                ref_dosage: Some(Dose::copies(reference as u8)),
-            }),
+            1 | 2 => Some(
+                Self {
+                    alt_dosage: Dose::copies(alt as u8),
+                    ref_dosage: Some(Dose::copies(reference as u8)),
+                }
+                .as_two_copies(ploidy as u8),
+            ),
             _ => Some(Self::BEYOND_PLOIDY),
         }
+    }
+
+    /// The dosage of a person of `ploidy` copies as one of two: a call of one allele, as on a man's
+    /// X, counts as two copies of it.
+    fn as_two_copies(self, ploidy: u8) -> Self {
+        if ploidy != 1 {
+            return self;
+        }
+        let double = |dose: Dose| Dose { digits: 2 * dose.digits, ..dose };
+        Self { alt_dosage: double(self.alt_dosage), ref_dosage: self.ref_dosage.map(double) }
     }
 }
 
@@ -3631,7 +3654,7 @@ fn bcf_gt_calls(
         codes.push(if missing || ploidy == 0 {
             MISSING_CALL
         } else {
-            alt | reference << 4
+            (alt | reference << 4) * (2 / ploidy)
         });
     }
     Ok(true)
@@ -4037,6 +4060,7 @@ impl<'r> BcfDosageFields<'r> {
             let values = ds.sample_values(sample).map(dose);
             let parsed = dosage_from_values(values, alt.index, alt.count, ds_ploidy)?;
             if parsed.is_some() {
+                alt.check_scale(ds_ploidy)?;
                 return Ok(parsed);
             }
         }
@@ -4287,6 +4311,7 @@ fn decode_vcf_sample(
     if let Some(value) = ds_field
         && let Some(parsed) = parse_vcf_dosage_field(value, alt.index, alt.count, ds_ploidy)?
     {
+        alt.check_scale(ds_ploidy)?;
         return Ok(Some(parsed));
     }
     if let Some(value) = gp_field
@@ -5127,7 +5152,7 @@ mod tests {
             ("G\tA", "GT:DS\t0/1:1\t1:1.9", "At X:100: A genotype of one allele has a DS of more than one copy"),
             ("G\tA", "GT:GP\t0/1:0,1,0\t0/1:30,0,40", "At X:100: A GP value is more than 1"),
             ("A\tG", "GT:DS\t0/1:1\t.:1.4", "At X:100: A genotype of one allele has a DS of more than one copy"),
-            ("A\tG", "DS\t1\t0.8", "At X:100: Cannot score a REF-effect rule of score 'S'"),
+            ("G\tA", "DS\t1\t0.8", "At X:100: A DS without a GT on X, Y or MT"),
         ] {
             std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\nX:100\t{allele}\t1\n"))
                 .expect("write score");
@@ -5140,25 +5165,32 @@ mod tests {
         }
     }
 
-    /// plink2 writes a man's dosage on X that is near no call as `.:0.8`, so a GT of "." has one copy
-    /// there. Beside a GP the number of values tells the copies.
+    /// A call of one allele counts as two copies of it, and the two copies of Y or MT as one. plink2
+    /// writes a man's dosage on X that is near no call as `.:0.8`, so a GT of "." has one allele
+    /// there. Beside a GP the number of values tells the alleles.
     #[test]
-    fn a_missing_genotype_of_one_allele_on_x_has_one_copy_beside_a_dosage() {
+    fn copies_on_x_y_and_mt_count_as_plink2_counts_them() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let header = "##fileformat=VCFv4.2\n##contig=<ID=X>\n\
+        let header = "##fileformat=VCFv4.2\n##contig=<ID=X>\n##contig=<ID=Y>\n##contig=<ID=MT>\n\
              ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
              ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"ALT dosage\">\n\
              ##FORMAT=<ID=GP,Number=G,Type=Float,Description=\"Genotype probabilities\">\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ts1\ts2\ts3\n";
         let score_path = dir.path().join("score.gnomon.tsv");
-        for (alleles, samples, sums) in [
-            ("G\tA", "GT:DS\t.:0.8\t1:1\t./.:0.8", [0.8, 1.0, 0.8]),
-            ("A\tG", "GT:DS\t.:0.8\t1:1\t./.:0.8", [0.2, 0.0, 1.2]),
-            ("A\tG", "GT:GP\t.:0.2,0.8\t1:0,1\t.:0.25,0.5,0.25", [0.2, 0.0, 1.0]),
+        for (chromosome, alleles, samples, sums) in [
+            ("X", "G\tA", "GT\t1\t0\t0/1", [2.0, 0.0, 1.0]),
+            ("X", "A\tG", "GT\t1\t0\t0/1", [0.0, 2.0, 1.0]),
+            ("X", "G\tA", "GT:DS\t.:0.8\t1:1\t./.:0.8", [1.6, 2.0, 0.8]),
+            ("X", "A\tG", "GT:DS\t.:0.8\t1:1\t./.:0.8", [0.4, 0.0, 1.2]),
+            ("X", "A\tG", "GT:GP\t.:0.2,0.8\t1:0,1\t.:0.25,0.5,0.25", [0.4, 0.0, 1.0]),
+            ("Y", "G\tA", "GT\t1\t0\t1/1", [1.0, 0.0, 1.0]),
+            ("Y", "A\tG", "GT:DS\t1:0.9\t0:0\t1/1:1.5", [0.1, 1.0, 0.25]),
+            ("MT", "G\tA", "GT\t1\t0/1\t0", [1.0, 0.5, 0.0]),
+            ("MT", "A\tG", "GT\t1\t0/1\t0", [0.0, 0.5, 1.0]),
         ] {
-            std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\nX:100\t{alleles}\t1\n"))
+            std::fs::write(&score_path, format!("variant_id\teffect_allele\tother_allele\tS\n{chromosome}:100\t{alleles}\t1\n"))
                 .expect("write score");
-            for path in cohort_files(dir.path(), &format!("{header}X\t100\t.\tA\tG\t.\tPASS\t.\t{samples}\n")) {
+            for path in cohort_files(dir.path(), &format!("{header}{chromosome}\t100\t.\tA\tG\t.\tPASS\t.\t{samples}\n")) {
                 let result = score_vcf_streaming(&path, std::slice::from_ref(&score_path), None, None)
                     .unwrap_or_else(|err| panic!("{samples:?}, {path:?}: {err}"));
                 for (sum, expected) in result.sums().iter().zip(sums) {
@@ -5494,7 +5526,7 @@ mod tests {
     }
 
     #[test]
-    fn native_vcf_ref_effect_haploid_gt_uses_observed_ploidy() {
+    fn a_ref_effect_counts_a_call_of_one_allele_as_two_copies() {
         let dir = tempfile::tempdir().expect("tempdir");
         let vcf_path = dir.path().join("cohort.vcf");
         let score_path = dir.path().join("score.gnomon.tsv");
@@ -5519,7 +5551,7 @@ mod tests {
         let result = score_vcf_streaming(&vcf_path, &[score_path], None, None).expect("score");
         assert_eq!(result.score_variant_counts, [1]);
         assert_eq!(result.missing_counts, [0, 0]);
-        assert_eq!(result.sums(), [2.0, 0.0]);
+        assert_eq!(result.sums(), [4.0, 0.0]);
     }
 
     fn bgzf_block(data: &[u8]) -> Vec<u8> {

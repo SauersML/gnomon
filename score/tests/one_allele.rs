@@ -266,12 +266,26 @@ fn a_mans_x_scores_alike_whether_or_not_the_allele_he_lacks_is_named() {
     ];
     let weights = "X:5000000\tA\tG\t1\nX:5000100\tT\tC\t10\nX:5000200\tA\tG\t100\n";
     assert_every_format_scores(&rows, 1, weights, &expected(3, &[("202.0", 0)]));
-    // A VCF counts a haploid call as the one copy it writes, named ALT or not.
     for unseen in [Unseen::Named, Unseen::Unnamed] {
         let dir = tempdir().unwrap();
         write_vcf(dir.path(), &rows, ["0", "?", "1"], unseen);
-        assert_eq!(score(dir.path(), "P.vcf", weights), expected(3, &[("101.0", 0)]));
+        assert_eq!(score(dir.path(), "P.vcf", weights), expected(3, &[("202.0", 0)]));
     }
+}
+
+/// `plink2 --score` counts two copies of an allele on Y or MT as one, and a heterozygous call as half.
+#[test]
+fn y_and_mt_count_once_in_every_format() {
+    let on = |chromosome, position, copies| Row { chromosome, ..row(position, "A", &["G"], copies) };
+    let rows = [
+        on("X", 50_000_000, &[Some(0), Some(2), Some(1), None]),
+        on("Y", 15_000_000, &[Some(0), Some(2), None, None]),
+        on("MT", 5_000, &[Some(0), Some(2), Some(1), None]),
+        on("MT", 5_100, &[Some(0), Some(2), Some(1), None]),
+    ];
+    let weights = "X:50000000\tG\tA\t1\nY:15000000\tG\tA\t10\nMT:5000\tG\tA\t100\nMT:5100\tA\tG\t1000\n";
+    let want = expected(4, &[("1000.0", 0), ("112.0", 0), ("551.0", 1), ("0.0", 4)]);
+    assert_every_format_scores(&rows, 1, weights, &want);
 }
 
 /// `len` made-up bases, the same on every run.

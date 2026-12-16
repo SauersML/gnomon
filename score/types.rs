@@ -91,6 +91,12 @@ pub fn chromosome_label(number: u8) -> String {
     }
 }
 
+/// What one copy of an allele adds to a score that gives it `weight`. Everybody is written with two
+/// copies on every chromosome; on Y and MT the two are one, as `plink2 --score` counts them.
+pub fn weight_per_copy(chromosome: u8, weight: f64) -> f64 {
+    if matches!(chromosome, 24 | 26) { weight / 2.0 } else { weight }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

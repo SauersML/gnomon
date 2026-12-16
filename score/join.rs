@@ -17,7 +17,7 @@ use crate::score::weights::Weight;
 use rayon::prelude::*;
 use std::ops::Range;
 
-/// A weight on one allele of a row: `digits * 10^exponent`, as [`Weight`] has it.
+/// What a copy of one allele of a row adds: `digits * 10^exponent`, as [`Weight::per_copy`] gives it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Term {
     /// A row of the batch, or, from the batch's length on, one of [`Joined::made`].
@@ -303,7 +303,7 @@ impl<'w> Join<'w> {
                             (row, of_reference)
                         }
                     };
-                    let Weight { digits, exponent, .. } = *weight;
+                    let (digits, exponent) = weight.per_copy();
                     plan.terms.push(Term { row: row as u32, column, digits, exponent, first, counts: index == 0 });
                 }
                 // A person's missing call is counted once a variant: by the REF's row, which misses
