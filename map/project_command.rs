@@ -62,13 +62,6 @@ fn refused(message: impl Into<String>) -> MapDriverError {
     MapDriverError::InvalidState(message.into())
 }
 
-fn build_number(build: GenomeBuild) -> u32 {
-    match build {
-        GenomeBuild::Grch37 => 37,
-        GenomeBuild::Grch38 => 38,
-    }
-}
-
 fn load_model(
     dataset: &GenotypeDataset,
     name: Option<&str>,
@@ -228,7 +221,7 @@ struct Genotypes<'a> {
     source: Source<'a>,
     /// Variants to read before projecting them.
     round: usize,
-    stated_build: Option<u32>,
+    stated_build: Option<GenomeBuild>,
     evidence: Evidence,
     /// `None` until a VCF has shown them.
     conventions: Option<Conventions>,
@@ -258,7 +251,6 @@ impl<'a> Genotypes<'a> {
         build: Option<GenomeBuild>,
         failed_missing: bool,
     ) -> Result<Self, MapDriverError> {
-        let stated_build = build.map(build_number);
         let (people, k) = (dataset.n_samples(), model.components());
         let row_bytes = match dataset {
             GenotypeDataset::Variants(_) => 8 * people,
@@ -282,7 +274,7 @@ impl<'a> Genotypes<'a> {
                     failed: Vec::new(),
                 },
             },
-            stated_build,
+            stated_build: build,
             evidence: Evidence::default(),
             conventions: None,
             visited: Vec::new(),
@@ -317,7 +309,7 @@ impl<'a> Genotypes<'a> {
                 )));
             }
             evidence
-                .check_build(model.genome_build(), stated_build)
+                .check_build(model.genome_build(), build, None)
                 .map_err(refused)?;
             let conventions = evidence.conventions();
             if let GenotypeDataset::Pgen(fileset) = dataset {
@@ -562,7 +554,9 @@ struct RecordRounds<'a> {
     matcher: Matcher<'a>,
     model: &'a ProjectionModel,
     round: usize,
-    stated_build: Option<u32>,
+    stated_build: Option<GenomeBuild>,
+    /// The build that the header tells.
+    header_build: Option<GenomeBuild>,
     failed_missing: bool,
     conventions: Option<Conventions>,
     people: usize,
@@ -580,7 +574,7 @@ impl<'a> RecordRounds<'a> {
         dataset: &'a VcfLikeDataset,
         model: &'a ProjectionModel,
         round: usize,
-        stated_build: Option<u32>,
+        stated_build: Option<GenomeBuild>,
         failed_missing: bool,
         conventions: Option<Conventions>,
     ) -> Self {
@@ -590,6 +584,7 @@ impl<'a> RecordRounds<'a> {
             model,
             round,
             stated_build,
+            header_build: None,
             failed_missing,
             conventions,
             people: dataset.n_samples(),
@@ -604,7 +599,7 @@ impl<'a> RecordRounds<'a> {
     fn run(&mut self, add: &mut dyn FnMut(&[Match], &Rows<'_>)) -> Result<(), MapDriverError> {
         let mut reports = Reports::new();
         let mut calls = self.dataset.calls().with_unknown_bases().failed_calls_missing(self.failed_missing);
-        self.stated_build = self.stated_build.or(calls.build().map(build_number));
+        self.header_build = calls.build();
         let digit = digits_per_copy(calls.unit());
         let mut stopped = None;
         let read = calls.for_each_batch(Some(&self.model.sites()), ROUND_BYTES, &mut |batch| {
@@ -698,7 +693,7 @@ impl<'a> RecordRounds<'a> {
             return Ok(());
         }
         evidence
-            .check_build(self.model.genome_build(), self.stated_build)
+            .check_build(self.model.genome_build(), self.stated_build, self.header_build)
             .map_err(refused)?;
         let conventions = *self.conventions.get_or_insert(evidence.conventions());
         for found in resolve(

@@ -15,6 +15,8 @@
 //!   with alleles that do not fit.
 
 use super::projection_model::ProjectionModel;
+use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::{Known, Reach, find_build};
 use crate::calls::Chrom;
 use rayon::prelude::*;
 use std::ops::Range;
@@ -27,23 +29,6 @@ const CONVENTION_PERCENT: usize = 99;
 /// dataset, and the share of them, in percent, that must fit.
 const BUILD_RECORDS: usize = 100;
 const BUILD_PERCENT: usize = 75;
-
-/// Lengths of chromosomes 1 to 22 in GRCh37 and in GRCh38.
-#[rustfmt::skip]
-const AUTOSOMES: [[u64; 22]; 2] = [
-    [
-        249_250_621, 243_199_373, 198_022_430, 191_154_276, 180_915_260, 171_115_067, 159_138_663,
-        146_364_022, 141_213_431, 135_534_747, 135_006_516, 133_851_895, 115_169_878, 107_349_540,
-        102_531_392, 90_354_753, 81_195_210, 78_077_248, 59_128_983, 63_025_520, 48_129_895,
-        51_304_566,
-    ],
-    [
-        248_956_422, 242_193_529, 198_295_559, 190_214_555, 181_538_259, 170_805_979, 159_345_973,
-        145_138_636, 138_394_717, 133_797_422, 135_086_622, 133_275_309, 114_364_328, 107_043_718,
-        101_991_189, 90_338_345, 83_257_441, 80_373_285, 58_617_616, 64_444_167, 46_709_983,
-        50_818_468,
-    ],
-];
 
 /// How a record's alleles relate to a model variant's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,8 +84,8 @@ pub(crate) struct Evidence {
     misfits: usize,
     /// Model SNPs inside a gVCF's blocks.
     pub covered: usize,
-    /// The last position on each autosome.
-    extents: [u64; 22],
+    /// The last position on each chromosome.
+    reach: Reach,
 }
 
 impl Evidence {
@@ -113,9 +98,7 @@ impl Evidence {
         self.orders[1] += other.orders[1];
         self.misfits += other.misfits;
         self.covered += other.covered;
-        for (extent, other) in self.extents.iter_mut().zip(other.extents) {
-            *extent = (*extent).max(other);
-        }
+        self.reach.merge(&other.reach);
     }
 
     fn count(&mut self, fit: Fit) {
@@ -172,29 +155,26 @@ impl Evidence {
         }
     }
 
-    /// The build whose chromosomes hold every position, when only one does.
-    fn build(&self) -> Option<u32> {
-        let fits = |lengths: &[u64; 22]| {
-            self.extents
-                .iter()
-                .zip(lengths)
-                .all(|(extent, length)| extent <= length)
-        };
-        match AUTOSOMES.each_ref().map(fits) {
-            [true, false] => Some(37),
-            [false, true] => Some(38),
-            _ => None,
-        }
-    }
-
-    /// Refuses a dataset on another genome build than the model.
-    pub fn check_build(&self, model: Option<&str>, stated: Option<u32>) -> Result<(), String> {
-        if let (Some(model), Some(data)) = (model.and_then(build_number), stated.or(self.build()))
-            && model != data
-        {
-            return Err(format!(
-                "the genotypes are on GRCh{data} and the model is on GRCh{model}. Convert the genotypes to GRCh{model} first; projecting them as they are would place every person wrongly"
-            ));
+    /// Refuses a dataset on another genome build than the model, by the one `stated` for it, by its
+    /// `header`, by its positions, or by its alleles at the model's.
+    pub fn check_build(
+        &self,
+        model: Option<&str>,
+        stated: Option<GenomeBuild>,
+        header: Option<GenomeBuild>,
+    ) -> Result<(), String> {
+        if let Some(model) = model.and_then(build_named) {
+            let known = find_build(stated.map(|build| (build, "--build")), header, &self.reach);
+            if let Some((data, source)) = known.build().filter(|(data, _)| *data != model) {
+                return Err(format!(
+                    "the genotypes are on {data} ({source}) and the model is on {model}. Convert the genotypes to {model} first; projecting them as they are would place every person wrongly"
+                ));
+            }
+            if let Known::Neither(why) | Known::AtOdds(why) = known {
+                return Err(format!(
+                    "the model is on {model}, and the build of the genotypes is not clear: {why}. Convert them to {model} first, or state their build with --build"
+                ));
+            }
         }
         let fitting = self.telling_snps();
         let seen = fitting + self.misfits;
@@ -208,13 +188,13 @@ impl Evidence {
     }
 }
 
-/// 37 or 38, from any of their usual names.
-fn build_number(name: &str) -> Option<u32> {
+/// The build that has any of these usual names.
+fn build_named(name: &str) -> Option<GenomeBuild> {
     let name = name.to_ascii_lowercase();
     if name.contains("38") {
-        Some(38)
+        Some(GenomeBuild::Grch38)
     } else if name.contains("37") || name.contains("hg19") {
-        Some(37)
+        Some(GenomeBuild::Grch37)
     } else {
         None
     }
@@ -342,7 +322,7 @@ pub(crate) struct Matcher<'m> {
     label: Vec<u8>,
     rows: Range<usize>,
     cursor: usize,
-    autosome: Option<usize>,
+    chromosome: Option<u8>,
     pub evidence: Evidence,
     /// Rows at whose position the dataset has a record, matching or not.
     pub visited: Vec<u32>,
@@ -355,7 +335,7 @@ impl<'m> Matcher<'m> {
             label: Vec::new(),
             rows: 0..0,
             cursor: 0,
-            autosome: None,
+            chromosome: None,
             evidence: Evidence::default(),
             visited: Vec::new(),
         }
@@ -371,16 +351,15 @@ impl<'m> Matcher<'m> {
     /// The model rows at one position.
     pub fn rows_at(&mut self, label: &[u8], position: u64) -> Range<usize> {
         if self.label != label {
-            let name = Chrom::parse(&String::from_utf8_lossy(label)).to_string();
-            self.rows = self.model.chromosome_rows(&name);
+            let chrom = Chrom::parse(&String::from_utf8_lossy(label));
+            self.rows = self.model.chromosome_rows(&chrom.to_string());
             self.cursor = self.rows.start;
-            self.autosome = name.parse::<usize>().ok().filter(|n| (1..=22).contains(n));
+            self.chromosome = chrom.number();
             self.label.clear();
             self.label.extend_from_slice(label);
         }
-        if let Some(autosome) = self.autosome {
-            let extent = &mut self.evidence.extents[autosome - 1];
-            *extent = (*extent).max(position);
+        if let Some(chromosome) = self.chromosome {
+            self.evidence.reach.add(chromosome, position);
         }
         let positions = self.model.positions();
         let at = |row: usize| u64::from(positions[row]);
@@ -902,23 +881,34 @@ mod tests {
         };
         // Positions that agree by chance, with alleles that do not.
         let mut rows = rewritten(400, "A", "C");
-        assert!(evidence(&rows[..99]).check_build(None, None).is_ok());
-        assert!(evidence(&rows).check_build(None, None).is_err());
+        assert!(evidence(&rows[..99]).check_build(None, None, None).is_ok());
+        assert!(evidence(&rows).check_build(None, None, None).is_err());
         rows[..300].clone_from_slice(&snps(400)[..300]);
-        assert!(evidence(&rows).check_build(None, None).is_ok());
+        assert!(evidence(&rows).check_build(None, None, None).is_ok());
 
         let same = evidence(&snps(400));
-        assert!(same.check_build(Some("GRCh38"), None).is_ok());
-        assert!(same.check_build(Some("GRCh38"), Some(38)).is_ok());
-        assert!(same.check_build(Some("hg38"), Some(37)).is_err());
+        let (grch37, grch38) = (Some(GenomeBuild::Grch37), Some(GenomeBuild::Grch38));
+        assert!(same.check_build(Some("GRCh38"), None, None).is_ok());
+        assert!(same.check_build(Some("GRCh38"), grch38, None).is_ok());
+        assert!(same.check_build(Some("hg38"), grch37, None).is_err());
+        assert!(same.check_build(Some("hg38"), None, grch37).is_err());
+        assert!(same.check_build(Some("hg38"), grch38, grch37).is_ok());
         // Chromosome 1 ends at 248,956,422 in GRCh38 and chromosome 3 at 198,022,430
         // in GRCh37.
         let end_of_37 = evidence(&with(snps(400), &[key("1", 249_000_000, "A", "G")]));
-        assert!(end_of_37.check_build(Some("GRCh38"), None).is_err());
-        assert!(end_of_37.check_build(Some("GRCh37"), None).is_ok());
+        assert!(end_of_37.check_build(Some("GRCh38"), None, None).is_err());
+        assert!(end_of_37.check_build(Some("GRCh37"), None, None).is_ok());
+        let refused = end_of_37.check_build(Some("GRCh38"), None, grch38).unwrap_err();
+        assert!(end_of_37.check_build(Some("GRCh38"), grch38, None).is_err());
+        assert!(refused.contains("on GRCh38 (by the contig lengths of the header), but 1:249000000"), "{refused}");
         let end_of_38 = evidence(&with(snps(400), &[key("chr3", 198_100_000, "A", "G")]));
-        assert!(end_of_38.check_build(Some("GRCh37"), None).is_err());
-        assert!(end_of_38.check_build(Some("GRCh38"), None).is_ok());
+        assert!(end_of_38.check_build(Some("GRCh37"), None, None).is_err());
+        assert!(end_of_38.check_build(Some("GRCh38"), None, None).is_ok());
+        // X tells it too, by any of its names.
+        for x in ["X", "chrX", "23", "25"] {
+            let end_of_38 = evidence(&with(snps(400), &[key(x, 155_900_000, "A", "G")]));
+            assert!(end_of_38.check_build(Some("GRCh37"), None, None).is_err(), "{x}");
+        }
     }
 
     /// The pieces that a long `.bim` is read in agree with reading it through.

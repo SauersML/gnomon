@@ -48,7 +48,7 @@ absolute weight in the unmatched rows.
 | `Auto_Valid`, `Auto_Het` | Autosomal calls read, and how many were heterozygous |
 | `X_NonPAR_Valid`, `X_NonPAR_Het` | The same on X outside the pseudoautosomal regions |
 | `Y_NonPAR_Valid`, `Y_PAR_Valid` | Y calls outside and inside the pseudoautosomal regions |
-| `Build` | `GRCh37` or `GRCh38`, the build whose pseudoautosomal boundaries were used |
+| `Build` | `GRCh37` or `GRCh38`, or `NA` when nothing tells which. Then only variants that both place alike count |
 
 ## `project`
 

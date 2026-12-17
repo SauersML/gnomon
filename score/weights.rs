@@ -10,9 +10,10 @@
 //! together fails the run: a score without them is another score. Such rows can be left out on
 //! request, and the output then says what is missing.
 
-use crate::assembly::{SharedSnps, is_past_end};
+use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::{Known, SharedSnps};
 use crate::score::exact::{WeightSpan, read_decimal};
-use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, chromosome_label, parse_chromosome_label};
+use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
 use crate::score::unmatched::{Rows, Unmatched};
 use ahash::AHashMap;
 use flate2::read::MultiGzDecoder;
@@ -364,44 +365,43 @@ struct FileBuild {
     scores: Vec<u32>,
 }
 
-/// A genome build of the genotypes, and what says so.
-pub(crate) type KnownBuild<'a> = Option<(u8, &'a str)>;
+/// The number by which score files name a build.
+fn number(build: GenomeBuild) -> u8 {
+    match build {
+        GenomeBuild::Grch37 => 37,
+        GenomeBuild::Grch38 => 38,
+    }
+}
 
 /// The genotypes and the scores have to be on one genome build. Nothing is taken for granted here: what
 /// the user, the headers, the positions and the alleles say must agree, and one of them has to tell.
 impl Weights {
-    /// Refuses files that say they are on two builds, or on another one than the genotypes are `known`
-    /// to be on.
-    pub(crate) fn check_stated_builds(&self, known: KnownBuild<'_>) -> Result<(), String> {
-        let mut stated = self.stated_builds();
-        if let Some((genotypes, source)) = known {
-            return stated.find(|(build, _)| *build != genotypes).map_or(Ok(()), |(build, path)| {
-                Err(contradiction(build, path, &format!("the genotypes are on {} ({source})", build_name(genotypes))))
-            });
-        }
-        let Some((first, _)) = stated.next() else {
-            return Ok(());
-        };
-        stated.find(|(build, _)| *build != first).map_or(Ok(()), |(build, path)| {
-            Err(contradiction(build, path, &format!("another score file is on {}", build_name(first))))
-        })
-    }
-
-    /// Refuses genotypes with a variant at `key` where the build they are `known` to be on, or that a
-    /// file states, has no such position. Whether it leaves them one of GRCh37 and GRCh38 otherwise.
-    pub(crate) fn check_position(&self, known: KnownBuild<'_>, key: (u8, u32)) -> Result<bool, String> {
-        let place = format!("{}:{}, past the end of that chromosome there", chromosome_label(key.0), key.1);
-        if let Some((build, source)) = known {
-            if is_past_end(build, key) {
+    /// Refuses files that say they are on two builds, or on another one than the `genotypes`, and
+    /// genotypes that are at odds with themselves.
+    pub(crate) fn check_builds(&self, genotypes: &Known<'_>) -> Result<(), String> {
+        let (known, why) = match genotypes {
+            Known::AtOdds(why) => {
                 return Err(format!(
-                    "The genotypes are on {} ({source}), but they have a variant at {place}. State the build they are on with --build, or take that variant out if its position is wrong.",
-                    build_name(build)
+                    "The build of the genotypes is not clear: {why}. State the right one with --build, or take that variant out if its position is wrong."
                 ));
             }
-        } else if let Some((build, path)) = self.stated_builds().find(|(build, _)| is_past_end(*build, key)) {
-            return Err(contradiction(build, path, &format!("the genotypes have a variant at {place}")));
+            Known::Neither(why) => (None, format!("the genotypes are on neither GRCh37 nor GRCh38: {why}")),
+            Known::Either => (None, String::new()),
+            Known::Named(build, source) => (Some(number(*build)), format!("the genotypes are on {build} ({source})")),
+            Known::Only(build, why) => (Some(number(*build)), format!("the genotypes are on {build} ({why})")),
+        };
+        // Positions speak against GRCh37 and GRCh38 alone, whose lengths are known.
+        let named = matches!(genotypes, Known::Named(..));
+        if *genotypes != Known::Either
+            && let Some((build, path)) = self.stated_builds().find(|(build, _)| Some(*build) != known && (named || *build != 36))
+        {
+            return Err(contradiction(build, path, &why));
         }
-        Ok(is_past_end(37, key) || is_past_end(38, key))
+        let mut stated = self.stated_builds();
+        let first = stated.next().map(|(build, _)| build);
+        stated.find(|(build, _)| Some(*build) != first).map_or(Ok(()), |(build, path)| {
+            Err(contradiction(build, path, &format!("another score file is on {}", first.map(build_name).unwrap_or_default())))
+        })
     }
 
     /// Refuses a score whose SNPs are not those of the genotypes at the same positions, by the `snps`
@@ -423,14 +423,14 @@ impl Weights {
         Ok(())
     }
 
-    /// Finds the build of genotypes that nothing told so far by their `snps` in each score, and refuses
+    /// Finds the build of `genotypes` that nothing told so far by their `snps` in each score, and refuses
     /// them where a file states its build and nothing shows that it is theirs. A file that states none
     /// gets a warning there.
-    pub(crate) fn settle_build(&self, told: bool, snps: &[SharedSnps]) -> Result<(), String> {
+    pub(crate) fn settle_build(&self, genotypes: &Known<'_>, snps: &[SharedSnps]) -> Result<(), String> {
+        let told = genotypes.build().map(|(build, _)| number(build));
         let shows = |file: &&FileBuild| file.scores.iter().any(|&score| snps[score as usize].one_build() == Some(true));
         if let Some((build, path)) = self.stated_builds().next()
-            // Positions tell GRCh37 from GRCh38, and neither from NCBI36.
-            && (!told || build == 36)
+            && told != Some(build)
         {
             let Some(shown) = self.builds.iter().filter(|file| file.build.is_some()).find(shows) else {
                 return Err(format!(
@@ -1158,36 +1158,42 @@ mod tests {
         let text = catalog(columns, "1\t100\tA\tG\t0.5\t1\t900\n");
         // Its positions are the harmonized ones, on GRCh38.
         let lifted = read("s.txt", &text).unwrap();
-        assert_eq!(lifted.check_stated_builds(Some((38, "header"))), Ok(()));
-        let error = lifted.check_stated_builds(Some((37, "header"))).unwrap_err();
-        assert!(error.contains("is on GRCh38, but the genotypes are on GRCh37 (header)"), "{error}");
-        // Chromosome 1 ends at 248,956,422 in GRCh38 and at 249,250,621 in GRCh37.
-        assert_eq!(lifted.check_position(None, (1, 248_956_422)), Ok(false));
-        assert!(lifted.check_position(None, (1, 248_956_423)).unwrap_err().contains("1:248956423"));
-        let original = read("s.txt", &text.replace("#HmPOS_build=GRCh38\n", "")).unwrap();
-        assert_eq!(original.check_position(None, (1, 248_956_423)), Ok(true));
-        assert!(original.check_position(None, (17, 83_257_441)).unwrap_err().contains("is on GRCh37"));
-        // What the user states is held to the same positions.
-        assert_eq!(lifted.check_position(Some((37, "--build")), (1, 248_956_423)), Ok(true));
-        let error = lifted.check_position(Some((38, "--build")), (1, 248_956_423)).unwrap_err();
-        assert!(error.contains("on GRCh38 (--build), but they have a variant at 1:248956423"), "{error}");
-
+        let (grch37, grch38) = (Known::Named(GenomeBuild::Grch37, "header"), Known::Named(GenomeBuild::Grch38, "header"));
+        let only_37 = Known::Only(GenomeBuild::Grch37, "1:248956423 is past the end".to_string());
+        let neither = Known::Neither("too far".to_string());
+        assert_eq!((lifted.check_builds(&grch38), lifted.check_builds(&Known::Either)), (Ok(()), Ok(())));
+        for (genotypes, why) in [
+            (&grch37, "is on GRCh38, but the genotypes are on GRCh37 (header)"),
+            (&only_37, "are on GRCh37 (1:248956423"),
+            (&neither, "neither GRCh37 nor GRCh38: too far"),
+            (&Known::AtOdds("said to be on GRCh38, but".to_string()), "not clear: said to be on GRCh38"),
+        ] {
+            let error = lifted.check_builds(genotypes).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
         let other = text.replace("PGS_T", "PGS_U").replace("#HmPOS_build=GRCh38\n", "");
+        let original = read("s.txt", &other).unwrap();
+        assert_eq!((original.check_builds(&grch37), original.check_builds(&only_37)), (Ok(()), Ok(())));
+        assert!(original.check_builds(&grch38).unwrap_err().contains("is on GRCh37, but the genotypes are on GRCh38 (header)"));
         let two = [("a.txt", text.as_bytes()), ("b.txt", other.as_bytes())];
-        let error = read_with(&two, ScoreFiles::new(&[])).unwrap().check_stated_builds(None).unwrap_err();
+        let error = read_with(&two, ScoreFiles::new(&[])).unwrap().check_builds(&Known::Either).unwrap_err();
         assert!(error.contains("b.txt' is on GRCh37, but another score file is on GRCh38"), "{error}");
 
         let snps = |same, other| [SharedSnps { same, other }];
         assert_eq!(lifted.check_alleles(&snps(3, 2)), Ok(()));
         assert!(lifted.check_alleles(&snps(3, 20)).unwrap_err().contains("at 23 positions where both have a SNP, 3 have"));
-        assert_eq!(lifted.settle_build(false, &snps(40, 1)), Ok(()));
-        assert_eq!(lifted.settle_build(true, &snps(1, 0)), Ok(()));
+        assert_eq!(lifted.settle_build(&Known::Either, &snps(40, 1)), Ok(()));
+        assert_eq!(lifted.settle_build(&grch38, &snps(1, 0)), Ok(()));
+        assert!(lifted.settle_build(&Known::Either, &snps(1, 0)).unwrap_err().contains("State theirs with --build"));
+        // Positions cannot speak against a build whose lengths are not known, and so not for it.
         let oldest = read("s.txt", &other.replace("hg19", "hg18")).unwrap();
-        assert!(oldest.settle_build(true, &snps(1, 0)).unwrap_err().contains("is on NCBI36"));
-        assert!(lifted.settle_build(false, &snps(1, 0)).unwrap_err().contains("State theirs with --build"));
+        assert_eq!((oldest.check_builds(&only_37), oldest.check_builds(&neither)), (Ok(()), Ok(())));
+        assert!(oldest.check_builds(&grch37).unwrap_err().contains("is on NCBI36"));
+        assert!(oldest.settle_build(&only_37, &snps(1, 0)).unwrap_err().contains("is on NCBI36"));
+        assert_eq!(oldest.settle_build(&only_37, &snps(40, 0)), Ok(()));
         let unstated = read("s.tsv", "variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n").unwrap();
-        assert_eq!(unstated.check_stated_builds(Some((37, "header"))), Ok(()));
-        assert_eq!(unstated.settle_build(false, &snps(1, 0)), Ok(()));
+        assert_eq!((unstated.check_builds(&grch37), unstated.check_builds(&neither)), (Ok(()), Ok(())));
+        assert_eq!(unstated.settle_build(&Known::Either, &snps(1, 0)), Ok(()));
         assert_eq!(unstated.rows, [Rows { count: 1, weight: 1.0 }]);
     }
 

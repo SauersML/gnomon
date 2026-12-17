@@ -1,7 +1,8 @@
 //! A run of `gnomon score`: the weights of its score files, met by the rows of a [`CallSource`] and
 //! added up for each person.
 
-use crate::calls::{Build, CallSource, Chrom};
+use crate::assembly::{Reach, find_build};
+use crate::calls::{CallSource, Chrom};
 use crate::filters::FailedFilters;
 use crate::keep::kept_people;
 use crate::pipeline_error::PipelineError;
@@ -13,7 +14,7 @@ use crate::score::exact::WeightSpan;
 use crate::score::join::{Counts, Found, Join};
 use crate::score::types::{JointRows, ScoreFiles};
 use crate::score::unmatched::Coverage;
-use crate::score::weights::{KnownBuild, Weights};
+use crate::score::weights::Weights;
 use ahash::AHashSet;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -90,15 +91,10 @@ pub fn score(
         return Err(format!("Several people of the genotypes have the IID '{iid}', and the results could not tell them apart.").into());
     }
 
-    let mut weights = Weights::read(files, unmatched_report.is_some())?;
+    let weights = Weights::read(files, unmatched_report.is_some())?;
     weights.report();
-    let known = files.genome_build.or(source.build().map(|build| (build, "by the contig lengths of the header")));
-    let known: KnownBuild<'_> = known.map(|(build, source)| match build {
-        Build::Grch37 => (37, source),
-        Build::Grch38 => (38, source),
-    });
-    weights.check_stated_builds(known)?;
-    let mut build_told = known.is_some();
+    let (stated, header, mut reach) = (files.genome_build, source.build(), Reach::default());
+    weights.check_builds(&find_build(stated, header, &reach))?;
 
     let scores = weights.names.len();
     if let Some(blocks) = blocks {
@@ -129,9 +125,10 @@ pub fn score(
             let (matched, mut here) = sums.add(source, &join, &settings)?;
             for (chrom, highest) in source.highest() {
                 if let Some(chromosome) = chrom.number() {
-                    build_told |= weights.check_position(known, (chromosome, *highest))?;
+                    reach.add(chromosome, u64::from(*highest));
                 }
             }
+            weights.check_builds(&find_build(stated, header, &reach))?;
             if let Some(filters) = source.failed_filters() {
                 failed_filters.merge(filters);
             }
@@ -165,7 +162,7 @@ pub fn score(
     if counts.variants.iter().all(|&variants| variants == 0) {
         return Err(why_nothing_matched(source, &weights)?.into());
     }
-    weights.settle_build(build_told, &counts.snps)?;
+    weights.settle_build(&find_build(stated, header, &reach), &counts.snps)?;
     Ok(Scored {
         people,
         columns,

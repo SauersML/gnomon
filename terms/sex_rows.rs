@@ -40,8 +40,11 @@ impl Region {
     }
 
     /// The counter a row at `position` feeds, or `None` for an X or Y row outside both the PAR
-    /// and the non-PAR.
-    fn class(self, build: GenomeBuild, position: u32) -> Option<LocusClass> {
+    /// and the non-PAR. Where the build is not known, that is one the row feeds in both.
+    fn class(self, build: Option<GenomeBuild>, position: u32) -> Option<LocusClass> {
+        let Some(build) = build else {
+            return self.class(Some(GenomeBuild::Grch37), position).filter(|_| !self.differs(position));
+        };
         let position = u64::from(position);
         match self {
             Self::Autosome => Some(LocusClass::Autosome),
@@ -52,22 +55,28 @@ impl Region {
             Self::XPar => LocusClass::of_x(build, position).filter(|&class| class == LocusClass::XPar),
         }
     }
+
+    /// Whether a row at `position` feeds one counter in GRCh37 and another, or none, in GRCh38.
+    fn differs(self, position: u32) -> bool {
+        self.class(Some(GenomeBuild::Grch37), position) != self.class(Some(GenomeBuild::Grch38), position)
+    }
 }
 
 /// The rows to count.
 pub(super) struct Selection {
-    build: GenomeBuild,
+    build: Option<GenomeBuild>,
     wanted: Positions,
     /// The sampled autosomal rows, each by its chromosome, its position and how many rows come
     /// ahead of it there.
     autosomes: HashSet<(Chrom, u32, u32)>,
     rows: usize,
+    left_out: usize,
     panel: Panel,
 }
 
 impl Selection {
     /// Selects of the rows at `loci`, which are in the order of the files.
-    pub(super) fn from_loci(loci: &[Locus], build: GenomeBuild) -> Result<Self, SexInferenceError> {
+    pub(super) fn from_loci(loci: &[Locus], build: Option<GenomeBuild>) -> Result<Self, SexInferenceError> {
         let mut wanted = Vec::new();
         let mut panel = Panel::default();
         let mut x_windows = HashSet::new();
@@ -98,6 +107,10 @@ impl Selection {
             }
         }
         panel.x_windows = x_windows.len() as u64;
+        let differ = |(chrom, positions): &Locus| {
+            Region::of(chrom).map_or(0, |region| positions.iter().filter(|&&position| region.differs(position)).count())
+        };
+        let left_out: usize = if build.is_none() { loci.iter().map(differ).sum() } else { 0 };
 
         let autosomal: Vec<&Locus> = loci.iter().filter(|run| Region::of(&run.0) == Some(Region::Autosome)).collect();
         let total: usize = autosomal.iter().map(|run| run.1.len()).sum();
@@ -122,6 +135,7 @@ impl Selection {
             wanted: wanted.into_iter().chain(sample).collect(),
             autosomes,
             rows,
+            left_out,
             panel,
         })
     }
@@ -129,6 +143,12 @@ impl Selection {
     /// How many rows are counted.
     pub(super) fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// How many X and Y rows are left out because the build is not known, and they count otherwise in
+    /// the one than in the other.
+    pub(super) fn left_out(&self) -> usize {
+        self.left_out
     }
 
     pub(super) fn panel(&self) -> &Panel {
