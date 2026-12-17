@@ -317,11 +317,11 @@ strand. Some records need the rest of the file to be read correctly:
   too, unless the person has a DS or GP there. A GP of zeros alone, which files made from
   Oxford's have for a person without data, makes such a call missing by itself. The run
   says how many calls that were, and of how many people.
-* Without a `DS`, a `GP` counts as the copies its probabilities expect, by their shares if
-  they add up to less than 1. The run says how many calls have a sum below 0.9. A value
-  above 1 stops the run, since VCF 4.2 and older define `GP` as phred-scaled. If the
-  header itself calls `GP` phred-scaled, it is not read: a person counts by their `DS`
-  or `GT`, and the run says so.
+* Without a `DS`, a `GP` counts as the copies its probabilities expect, by their shares of
+  their sum. The run says how many calls have a sum below 0.9 or, by more than rounding,
+  above 1. A single value above 1 stops the run, since VCF 4.2 and older define `GP` as
+  phred-scaled. If the header itself calls `GP` phred-scaled, it is not read: a person
+  counts by their `DS` or `GT`, and the run says so.
 * A haploid call, as of a man's X in a VCF, counts as the homozygous call a `.bed` has
   for it, in a fit too.
 * Someone with a third allele counts as having it in place of the reference, whether
