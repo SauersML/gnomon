@@ -1,4 +1,4 @@
-name: Interval coverage on more tables
+name: Interval coverage of the older release with 1,000 people
 
 # How often the 95 % intervals of a yes-or-no trait hold the true probability, on simulated tables, with
 # the published Linux files of two releases.
@@ -13,12 +13,13 @@ jobs:
   coverage:
     name: ${{ matrix.people }} people, seeds ${{ matrix.seeds }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {people: '64 0', seeds: '101 400', programs: 'new'}
+          - {people: '1000 2', seeds: '1 10', programs: 'old'}
+          - {people: '1000 2', seeds: '11 20', programs: 'old'}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v7
