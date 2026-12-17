@@ -91,10 +91,8 @@ pub(crate) enum Known<'a> {
     Only(GenomeBuild, String),
     /// Both have every position.
     Either,
-    /// Neither does.
+    /// Neither does, or not the one that is stated or that the header tells.
     Neither(String),
-    /// The build that is stated, or that the header tells, lacks a position.
-    AtOdds(String),
 }
 
 impl Known<'_> {
@@ -103,23 +101,24 @@ impl Known<'_> {
         match self {
             Self::Named(build, source) => Some((*build, *source)),
             Self::Only(build, why) => Some((*build, why.as_str())),
-            Self::Either | Self::Neither(_) | Self::AtOdds(_) => None,
+            Self::Either | Self::Neither(_) => None,
         }
     }
 }
 
 /// The build of a file, the same way for every use and format: the one stated for it, with who states
-/// it, or else the one that has the contig lengths of its `header`. Either has to have all its
-/// positions, and without them the positions alone tell it, if they do.
+/// it, or else the one with the contig lengths of its `header`, or the only one that has every position.
+/// A statement goes before a header, and neither before a position that its build does not have.
 pub(crate) fn find_build<'a>(
     stated: Option<(GenomeBuild, &'a str)>,
     header: Option<GenomeBuild>,
     reach: &Reach,
 ) -> Known<'a> {
-    if let Some((build, source)) = stated.or(header.map(|build| (build, "by the contig lengths of the header"))) {
+    let header = header.map(|build| (build, "by the contig lengths of the header"));
+    if let Some((build, source)) = stated.or(header) {
         return match reach.past_end(build) {
             None => Known::Named(build, source),
-            Some(why) => Known::AtOdds(format!("the genotypes are said to be on {build} ({source}), but {why}")),
+            Some(why) => Known::Neither(format!("{why}, their stated build ({source})")),
         };
     }
     match (reach.past_end(GenomeBuild::Grch37), reach.past_end(GenomeBuild::Grch38)) {
@@ -194,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_stated_stands_over_the_header_and_both_must_fit_the_positions() {
+    fn a_statement_goes_before_the_header_and_neither_before_the_positions() {
         let reach = |places: &[(u8, u64)]| {
             let mut reach = Reach::default();
             places.iter().for_each(|&(chromosome, position)| reach.add(chromosome, position));
@@ -207,8 +206,8 @@ mod tests {
         for x in [23, 25] {
             let on_38 = reach(&[(x, 155_500_000)]);
             assert!(matches!(find_build(None, None, &on_38), Known::Only(Grch38, why) if why.contains("X:155500000")));
-            assert!(matches!(find_build(None, Some(Grch37), &on_38), Known::AtOdds(why) if why.contains("header")));
-            assert!(matches!(find_build(Some((Grch37, "--build")), None, &on_38), Known::AtOdds(why) if why.contains("--build")));
+            assert!(matches!(find_build(None, Some(Grch37), &on_38), Known::Neither(why) if why.contains("header")));
+            assert!(matches!(find_build(Some((Grch37, "--build")), None, &on_38), Known::Neither(why) if why.contains("--build")));
             assert_eq!(find_build(Some((Grch38, "--build")), Some(Grch37), &on_38), Known::Named(Grch38, "--build"));
         }
         // Only GRCh37 has this one on Y, so no build has both.

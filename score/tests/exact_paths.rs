@@ -1068,7 +1068,7 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
     // What the user states stands over the header, and has to agree with the positions.
     assert_eq!(variants(Some(Grch38))?, vec![1]);
     let error = plink(Some(Grch38)).unwrap_err();
-    assert!(error.contains("on GRCh38 (--build), but 1:249000000 is past the end"), "{error}");
+    assert!(error.contains("said to be on: 1:249000000") && error.contains("(--build)"), "{error}");
 
     // Both builds have these positions, and one shared SNP is no evidence. So nothing tells the build of
     // either file, and it has to be stated.

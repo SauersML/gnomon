@@ -170,9 +170,9 @@ impl Evidence {
                     "the genotypes are on {data} ({source}) and the model is on {model}. Convert the genotypes to {model} first; projecting them as they are would place every person wrongly"
                 ));
             }
-            if let Known::Neither(why) | Known::AtOdds(why) = known {
+            if let Known::Neither(why) = known {
                 return Err(format!(
-                    "the model is on {model}, and the build of the genotypes is not clear: {why}. Convert them to {model} first, or state their build with --build"
+                    "the model is on {model}, and the genotypes fit no build: {why}. Convert them to {model} first, or state their right build with --build"
                 ));
             }
         }
@@ -899,8 +899,9 @@ mod tests {
         assert!(end_of_37.check_build(Some("GRCh38"), None, None).is_err());
         assert!(end_of_37.check_build(Some("GRCh37"), None, None).is_ok());
         let refused = end_of_37.check_build(Some("GRCh38"), None, grch38).unwrap_err();
+        assert!(refused.contains("1:249000000") && refused.contains("header"), "{refused}");
         assert!(end_of_37.check_build(Some("GRCh38"), grch38, None).is_err());
-        assert!(refused.contains("on GRCh38 (by the contig lengths of the header), but 1:249000000"), "{refused}");
+        assert!(end_of_37.check_build(Some("GRCh37"), grch37, grch38).is_ok());
         let end_of_38 = evidence(&with(snps(400), &[key("chr3", 198_100_000, "A", "G")]));
         assert!(end_of_38.check_build(Some("GRCh37"), None, None).is_err());
         assert!(end_of_38.check_build(Some("GRCh38"), None, None).is_ok());

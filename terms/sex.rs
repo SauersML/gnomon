@@ -28,7 +28,7 @@ pub enum SexInferenceError {
     )]
     NoAutosomes,
     #[error(
-        "the positions fit no genome build: {0}. Lift the file over, or pass --build 37 or --build 38 to use that build's pseudoautosomal boundaries"
+        "the positions fit no genome build: {0}. If the header or --build names the wrong build, state the right one with --build 37 or --build 38. If not, lift the file over to one of them"
     )]
     NoBuild(String),
 }
@@ -198,7 +198,7 @@ fn infer(
 }
 
 /// The build `stated` with --build, or else the one that the `header` and the positions tell. `None`
-/// where both builds have every position. Positions that no build has are refused.
+/// where both builds have every position. Positions that this build, or both, do not have are refused.
 fn settle_build(
     stated: Option<GenomeBuild>,
     header: Option<GenomeBuild>,
@@ -221,12 +221,7 @@ fn settle_build(
             Ok(Some(build))
         }
         Known::Either => Ok(None),
-        // The boundaries of a build can serve a file that is on none of the two.
-        Known::AtOdds(why) if stated.is_some() => {
-            eprintln!("Warning: --build may be wrong: {why}.");
-            Ok(stated)
-        }
-        Known::Neither(why) | Known::AtOdds(why) => Err(SexInferenceError::NoBuild(why)),
+        Known::Neither(why) => Err(SexInferenceError::NoBuild(why)),
     }
 }
 
@@ -343,13 +338,19 @@ mod tests {
 
     /// chrY of T2T-CHM13 is 62,460,029 bp long and its chrX 154,259,566.
     #[test]
-    fn positions_that_no_build_has_are_refused_until_a_build_is_given() {
+    fn positions_that_no_build_has_are_refused_whatever_is_stated() {
+        let (grch37, grch38) = (Some(GenomeBuild::Grch37), Some(GenomeBuild::Grch38));
         for rows in [&[("Y", 62_000_000)][..], &[("X", 156_040_896)], &[("X", 155_500_000), ("Y", 58_000_000)]] {
-            let runs = loci(rows);
-            let refused = settle_build(None, None, &runs).expect_err("no build").to_string();
-            assert!(refused.contains("--build 37"), "{refused}");
-            assert_eq!(settle_build(Some(GenomeBuild::Grch37), None, &runs).unwrap(), Some(GenomeBuild::Grch37));
+            for stated in [None, grch37, grch38] {
+                let refused = settle_build(stated, None, &loci(rows)).expect_err("no build").to_string();
+                assert!(refused.contains("lift the file over"), "{stated:?}: {refused}");
+            }
         }
+        // A wrong header is put right by --build, and a wrong --build is not taken.
+        let on_38 = loci(&[("X", 155_500_000)]);
+        assert!(settle_build(None, grch37, &on_38).is_err());
+        assert_eq!(settle_build(grch38, grch37, &on_38).unwrap(), grch38);
+        assert!(settle_build(grch37, grch38, &on_38).is_err());
     }
 
     /// Where the build is not known, a row counts only if both builds have it in the same region.
