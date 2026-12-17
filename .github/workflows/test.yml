@@ -67,7 +67,8 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # All repositories of the account share the machines. The tests alone took up to 33 minutes.
+    timeout-minutes: ${{ inputs.full && 120 || 45 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
