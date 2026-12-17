@@ -460,34 +460,36 @@ impl<'w> Join<'w> {
     }
 }
 
-/// Whether the SNP that a score `row` names is one of those `written` at its position. `None` where
-/// that says nothing of the genome build: one side has no SNP there, or an allele it does not name, or
-/// the two are each other's on the other strand.
+/// Whether the SNP that a score `row` names is one of the site `written` at its position, which holds
+/// both of its alleles then: the REF and an ALT, or two ALTs. `None` where that says nothing of the
+/// genome build: one side has no SNP there, or an allele it does not name, or the site holds the two
+/// alleles of the other strand.
 fn same_snp<'a>(row: (&str, &str), written: impl Iterator<Item = (&'a str, &'a str)>) -> Option<bool> {
-    let snp = |(a, b): (&str, &str)| match (a.as_bytes(), b.as_bytes()) {
-        (&[a @ (b'A' | b'C' | b'G' | b'T')], &[b @ (b'A' | b'C' | b'G' | b'T')]) if a != b => Some((a.min(b), a.max(b))),
-        _ => None,
+    // One bit for each base, in an order that puts A opposite T and C opposite G.
+    let base = |allele: &str| match allele.as_bytes() {
+        b"A" => 0b0001u8,
+        b"C" => 0b0010,
+        b"G" => 0b0100,
+        b"T" => 0b1000,
+        _ => 0,
     };
+    let snp = |(a, b): (&str, &str)| (base(a) != 0 && base(b) != 0 && a != b).then(|| base(a) | base(b));
     let row = snp(row)?;
-    let across = match row {
-        (b'A', b'G') => (b'C', b'T'),
-        (b'C', b'T') => (b'A', b'G'),
-        (b'A', b'C') => (b'G', b'T'),
-        (b'G', b'T') => (b'A', b'C'),
-        palindrome => palindrome,
-    };
-    let (mut seen, mut open) = (false, false);
+    let across = row.reverse_bits() >> 4;
+    let (mut site, mut open) = (0, false);
     for alleles in written {
         match snp(alleles) {
-            Some(other) if other == row => return Some(true),
-            Some(other) => {
-                seen = true;
-                open |= other == across;
-            }
+            Some(bases) => site |= bases,
             None => open |= alleles.0 == UNSEEN || alleles.1 == UNSEEN,
         }
     }
-    (seen && !open).then_some(false)
+    if site & row == row {
+        Some(true)
+    } else if site == 0 || open || site & across == across {
+        None
+    } else {
+        Some(false)
+    }
 }
 
 /// Records the weights in `range`, at positions where the genotypes have no variant, in `unmatched`.
@@ -1102,8 +1104,11 @@ mod tests {
             (&[("C", "A")][..], Some(true)),
             (&[("A", "G")], Some(false)),
             (&[("A", "G"), ("A", "C")], Some(true)),
+            // Two ALTs of one site.
+            (&[("G", "A"), ("G", "C")], Some(true)),
             // The other strand, an allele the file does not name, and other kinds of variants.
             (&[("T", "G")], None),
+            (&[("C", "T"), ("C", "G")], None),
             (&[("A", UNSEEN)], None),
             (&[("A", UNSEEN), ("A", "G")], None),
             (&[("A", "AC")], None),
