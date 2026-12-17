@@ -19,9 +19,7 @@ pub(crate) mod records;
 pub(crate) mod stream;
 
 use crate::assembly::build_with_lengths;
-use crate::files::{
-    has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths, refuse_cut_bgzf,
-};
+use crate::files::{has_variant_extension, is_gcs_path, list_variant_paths, refuse_cut_bgzf};
 use crate::pipeline_error::PipelineError;
 use crate::score::types::parse_chromosome_label;
 use crate::variant_header::{HeaderRead, read_bcf_header, read_vcf_header};
@@ -78,7 +76,7 @@ impl VariantFile {
         if !path.is_dir() && (!is_gcs_path(path) || has_variant_extension(path)) {
             let object = Object::open(path);
             // Cloud Storage holds no object of a name that is a prefix of others.
-            if !(is_gcs_path(path) && object.as_ref().is_err_and(is_not_found_error)) {
+            if !(is_gcs_path(path) && matches!(object, Err(PipelineError::NotFound(_)))) {
                 return Ok((Self::read(object?)?, Vec::new()));
             }
         }
