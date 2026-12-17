@@ -31,7 +31,7 @@ use crate::filters::FailedFilters;
 use crate::reader::object::Object;
 use crate::reader::stream::{Bytes, InflatedStream};
 use crate::reader::{BLOCKS_PER_WORKER, VariantFile};
-use crate::terms::{Sex, infer_first_sample_sex};
+use crate::terms::{Sex, SexInferenceError, infer_first_sample_sex};
 
 /// Where each reference genome can be downloaded, the most reliable first.
 const GRCH37_SOURCES: &[&str] = &[
@@ -532,6 +532,14 @@ fn is_generation_valid(generation: &Path, fingerprint: &str) -> bool {
 #[derive(serde::Deserialize)]
 struct ConversionReport {
     statistics: ConvertedRecords,
+    sample: ConvertedSample,
+}
+
+/// What it says of the person.
+#[derive(serde::Deserialize)]
+struct ConvertedSample {
+    /// `male`, `female` or `indeterminate`.
+    sex: String,
 }
 
 /// What it counts of a file's records.
@@ -546,10 +554,11 @@ struct ConvertedRecords {
 }
 
 /// Says what a conversion left out, from its report: the records that it could not read, the calls
-/// that the file has no data for and, of a VCF or BCF, how many records failed a filter.
-fn report_losses(conversion: &Path, missing: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
+/// that the file has no data for and, of a VCF or BCF, how many records failed a filter. Unless the sex
+/// was `stated`, it also says whether the input told it, but not which it is.
+fn report_conversion(conversion: &Path, missing: bool, stated: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
     let path = conversion.join("genotypes_report.json");
-    let ConversionReport { statistics: records } = fs::read(&path)
+    let ConversionReport { statistics: records, sample } = fs::read(&path)
         .map_err(|err| err.to_string())
         .and_then(|report| serde_json::from_slice(&report).map_err(|err| err.to_string()))
         .map_err(|reason| format!("The conversion report '{}' cannot be read: {reason}", path.display()))?;
@@ -564,6 +573,16 @@ fn report_losses(conversion: &Path, missing: bool) -> Result<(), Box<dyn Error +
         );
     }
     records.failed.report("converted", missing);
+    if stated {
+        return Ok(());
+    }
+    if sample.sex == "indeterminate" {
+        eprintln!(
+            "> Warning: the input does not tell the sample's sex, and the converted .fam says unknown. Calls on X and Y count as they are written, even those that one sex cannot have: heterozygous ones on a man's X, and any on a woman's Y. Scores without weights on X and Y are the same. To state the sex, use `gnomon score --inferred-sex`."
+        );
+    } else {
+        eprintln!("> Inferred the sample's sex from the input; the converted .fam has it.");
+    }
     Ok(())
 }
 
@@ -891,7 +910,7 @@ pub fn ensure_plink_format(
                     "> Using cached PLINK conversion from '{}'",
                     generation.display()
                 );
-                report_losses(&generation, set_failed_calls_missing)?;
+                report_conversion(&generation, set_failed_calls_missing, sex.is_some())?;
                 return Ok(cache_prefix);
             }
 
@@ -909,18 +928,10 @@ pub fn ensure_plink_format(
                 Some(sex) => sex,
                 // Without --build the positions say which build the input is in.
                 None => match infer_first_sample_sex(input_path, build, set_failed_calls_missing) {
-                    Ok(Some(sex)) if sex != Sex::Unknown => {
-                        eprintln!("> Inferred the sample's sex from the input; the converted .fam has it.");
-                        sex
-                    }
-                    Ok(_) => {
-                        eprintln!("> The input does not tell the sample's sex, and the converted .fam says unknown. --inferred-sex states it.");
-                        Sex::Unknown
-                    }
-                    Err(err) => {
-                        eprintln!("> Sex could not be read from the input, continuing with unknown: {err}");
-                        Sex::Unknown
-                    }
+                    Ok(sex) => sex.unwrap_or(Sex::Unknown),
+                    // Such a file does not tell the sex. Any other error is one of the file or of reading it.
+                    Err(SexInferenceError::NoAutosomes) => Sex::Unknown,
+                    Err(err) => return Err(format!("The sample's sex could not be read from '{}': {err}", input_path.display()).into()),
                 },
             };
 
@@ -967,7 +978,7 @@ pub fn ensure_plink_format(
                 "> Conversion complete. Cache stored at '{}'",
                 generation.display()
             );
-            report_losses(&generation, set_failed_calls_missing)?;
+            report_conversion(&generation, set_failed_calls_missing, sex.is_some())?;
 
             Ok(cache_prefix)
         }
@@ -983,7 +994,7 @@ pub fn ensure_plink_format(
                     "> Using cached PLINK conversion from '{}'",
                     generation.display()
                 );
-                report_losses(&generation, false)?;
+                report_conversion(&generation, false, sex.is_some())?;
                 return Ok(cache_prefix);
             }
 
@@ -1056,7 +1067,7 @@ pub fn ensure_plink_format(
                 "> Conversion complete. Cache stored at '{}'",
                 generation.display()
             );
-            report_losses(&generation, false)?;
+            report_conversion(&generation, false, sex.is_some())?;
             Ok(cache_prefix)
         }
     }
@@ -1080,6 +1091,21 @@ mod tests {
         fs::write(&path, &compressed[..compressed.len() - EOF_BLOCK.len()]).unwrap();
         let refused = ensure_plink_format(&path, &ConvertOptions::default()).unwrap_err().to_string();
         assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
+    }
+
+    /// Positions that exist in GRCh38 alone on X and in GRCh37 alone on Y: the sex cannot be read, and the
+    /// file is of no build, so its conversion ends there and does not go on with an unknown sex.
+    #[test]
+    fn a_sex_that_cannot_be_read_ends_a_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.vcf");
+        let text = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tperson\n\
+                    1\t1000\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n\
+                    X\t155900000\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\n\
+                    Y\t59000000\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\n";
+        fs::write(&path, text).unwrap();
+        let refused = ensure_plink_format(&path, &ConvertOptions::default()).unwrap_err().to_string();
+        assert!(refused.contains("sample.vcf") && refused.contains("disagree on the genome build"), "{refused}");
     }
 
     /// Converting writes one genome, so a two-sample VCF or BCF must fail loudly
