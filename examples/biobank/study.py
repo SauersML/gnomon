@@ -714,7 +714,7 @@ class Study:
         shutil.rmtree(raw, ignore_errors=True)
         raw.mkdir(parents=True)
         command = [str(self.inputs["scorer"]), "score", str(self.inputs[f"weights_{pgs}"]),
-                   self.config["data"]["genotype_prefix"] + ".bed", "--out", str(raw / pgs)]
+                   self.config["data"]["genotype_prefix"] + ".bed", "--build", "38", "--out", str(raw / pgs)]
         with (directory / "score.log").open("wb") as log:
             started = time.monotonic()
             subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True, cwd=raw,
