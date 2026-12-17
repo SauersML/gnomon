@@ -222,7 +222,8 @@ Lanczos: every pass advances every requested component at once.
   solver already holds. They are kept under the Krylov basis budget; a basis
   whose products would not fit falls back to one more traversal.
 * **Each axis is judged by its own residual.** The solver goes on until every axis
-  asked for solves `Cu = θu` to 1e-6 of its variance. Where the passes left cannot
+  asked for solves `Cu = θu` to 1e-6 of its variance, or to 1e-9 in a cohort small
+  enough to have its covariance formed in memory. Where the passes left cannot
   bring the next one there, even at four times the rate measured, it ends as soon
   as every axis does to 1%.
 

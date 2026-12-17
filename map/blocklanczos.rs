@@ -32,8 +32,8 @@
 //!
 //! ```text
 //!   Z          = C·Q_j                       (one genome pass)
-//!   for i ≤ j:   H_ij ← Q_iᵀ Z ; Z ← Z − Q_i H_ij     (twice, accumulating H)
-//!   Q_{j+1} B_j = qr(Z)
+//!   for i ≤ j:   H_ij ← Q_iᵀ Z ; Z ← Z − Q_i H_ij
+//!   Q_{j+1} B_j = qr(Z)                      (both lines twice, accumulating H and B)
 //! ```
 //!
 //! so that, for the arithmetic that *actually ran*,
@@ -142,12 +142,16 @@ const RITZ_SCALE_FLOOR: f64 = 1.0e-12;
 /// axes the data does not tell apart.
 pub const CLUSTER_GAP: f64 = 1e-3;
 
+/// Relative residual up to which a Ritz pair counts as determined, given that its
+/// eigenvalue stands clear of the next one.
+const DETERMINED_RESIDUAL: f64 = 1e-6;
+
 /// Relative residual up to which a Ritz pair is a direction that carries the variance
 /// reported for it: some eigenvalue lies within that part of the value. A run with a
 /// pair above it has not computed what was asked for.
 pub const BASIS_RESIDUAL: f64 = 1e-2;
 
-/// Columns orthogonalized as one panel in [`orthonormalize`].
+/// Columns orthogonalized as one panel in [`gram_schmidt`].
 ///
 /// Everything *across* panels is `matmul`; only the `p × p` interior of a panel
 /// runs scalar. Widening the panel moves work out of GEMM and back into scalar
@@ -155,6 +159,10 @@ pub const BASIS_RESIDUAL: f64 = 1e-2;
 /// columns. Eight is near the minimum of that trade for the block widths this
 /// solver uses (16–64) and sample counts in the hundreds of thousands.
 const ORTHO_PANEL: usize = 8;
+
+/// Length that a new unit column must keep when it is made orthogonal to the basis
+/// once more. One that keeps less was rounding error along the basis.
+const KEPT_LENGTH: f64 = 0.1;
 
 /// Passes over which a residual's rate is measured before the solver may conclude
 /// that the passes left cannot bring it to its target.
@@ -276,7 +284,7 @@ impl BlockKrylovParams {
             block_width,
             min_passes: 2,
             max_passes: Self::DEFAULT_MAX_PASSES,
-            residual_tol: 1e-6,
+            residual_tol: DETERMINED_RESIDUAL,
             basis_budget_bytes,
             seed: 0x243F_6A88_85A3_08D3,
         }
@@ -294,15 +302,15 @@ pub struct BlockKrylovOutcome {
     pub passes: usize,
     /// Whether every returned pair is within [`BASIS_RESIDUAL`].
     pub converged: bool,
-    /// Leading pairs that are determined one by one: at the tolerance, and at least
-    /// [`CLUSTER_GAP`] clear of the next. The pairs behind them are a basis of a space
+    /// Leading pairs that are determined one by one: within [`DETERMINED_RESIDUAL`], and
+    /// at least [`CLUSTER_GAP`] clear of the next. The pairs behind them are a basis of a space
     /// they share, any rotation of which would do as well.
     pub determined: usize,
     /// Worst relative Ritz residual over the returned pairs.
     pub max_relative_residual: f64,
     /// `(θ_k − θ_{k+1}) / θ_k` at the requested boundary, if it was observed.
     pub boundary_gap: Option<f64>,
-    /// Times the basis was restarted, under the memory budget or once it was spent.
+    /// Times the basis was restarted under its memory budget.
     pub restarts: usize,
     /// `Xᵀ · vectors`, one column per returned vector, for an operator that
     /// reports [`BlockOperator::factor_rows`].
@@ -376,7 +384,7 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
     let mut best: Option<BlockKrylovOutcome> = None;
 
     let mut start = random_start_block(n, width, params.seed);
-    orthonormalize(start.as_mut(), None);
+    orthonormalize(start.as_mut());
     let factor_rows = op.factor_rows();
 
     'restart: loop {
@@ -456,59 +464,25 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 retained.push(image);
             }
 
-            // Scale reference for the exhaustion test, taken before anything is
-            // subtracted: a Krylov space is exhausted when `C Q_j` lands
-            // entirely inside the space already retained, which is a statement
-            // about how much of `Z` *survives* the projection relative to how
-            // much arrived — not about `Z`'s absolute size, which carries the
-            // operator's units.
-            let image_norm = frobenius_norm(z.as_ref());
-
-            // Two rounds of block Gram–Schmidt against the whole retained
-            // basis, keeping every coefficient. One round loses orthogonality
-            // on a clustered spectrum, and the basis is what the Ritz vectors
-            // are expressed in. This subsumes the three-term recurrence: the
-            // rounds against `Q_j` and `Q_{j−1}` compute `A_j` and `B_{j−1}ᵀ`
-            // from the vectors instead of assuming them, which is both cheaper
-            // (two fewer products) and what makes `H` describe the executed
-            // arithmetic.
+            // The new block extends the basis that the Ritz vectors are expressed in,
+            // so what it takes to write `C·Q_j` in that basis is all kept: this
+            // subsumes the three-term recurrence, computing `A_j` and `B_{j−1}ᵀ` from
+            // the vectors instead of assuming them, which is what makes `H` describe
+            // the executed arithmetic.
+            let (along, beta, rank) = extend_basis(&blocks, z.as_mut());
             let col_base = depth * width;
-            for _ in 0..2 {
-                for (i, retained) in blocks.iter().enumerate() {
-                    let mut coeff = Mat::<f64>::zeros(width, width);
-                    gram_rows(coeff.as_mut(), retained.as_ref(), z.as_ref());
-                    mul_rows(
-                        z.as_mut(),
-                        Accum::Add,
-                        retained.as_ref(),
-                        coeff.as_ref(),
-                        -1.0,
-                    );
-                    let row_base = i * width;
-                    for c in 0..width {
-                        for r in 0..width {
-                            h[(row_base + r, col_base + c)] += coeff[(r, c)];
-                        }
-                    }
-                }
-            }
-            let residual_norm = frobenius_norm(z.as_ref());
-
-            // Q_{j+1} B_j = qr(Z). The new block extends the Krylov basis that
-            // the Ritz vectors are expressed in, so it must be retained.
-            let mut beta = Mat::<f64>::zeros(width, width);
-            let rank = orthonormalize(z.as_mut(), Some(beta.as_mut()));
+            let beta_row = col_base + width;
+            h.as_mut()
+                .submatrix_mut(0, col_base, beta_row, width)
+                .copy_from(along.as_ref());
             // `B_j` couples block `j` to block `j+1`. It is outside the window
             // the *current* Rayleigh–Ritz sees — that is exactly why it carries
             // the residual — and becomes an interior entry at the next step, so
             // it is written now and only while there is a block row to hold it.
-            let beta_row = (depth + 1) * width;
-            if beta_row + width <= max_dim {
-                for c in 0..width {
-                    for r in 0..width {
-                        h[(beta_row + r, col_base + c)] = beta[(r, c)];
-                    }
-                }
+            if beta_row < max_dim {
+                h.as_mut()
+                    .submatrix_mut(beta_row, col_base, width, width)
+                    .copy_from(beta.as_ref());
             }
             blocks.push(z);
 
@@ -551,7 +525,7 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 .collect();
             let max_relative = relative.iter().copied().fold(0.0f64, f64::max);
             let targets = residual_targets(&theta[..measured], output, params.residual_tol);
-            let determined = determined_pairs(&theta[..measured], &residuals, &targets, output);
+            let determined = determined_pairs(&theta[..measured], &residuals, output);
             let settled = relative.iter().all(|residual| *residual <= BASIS_RESIDUAL);
             let finished = residuals
                 .iter()
@@ -564,22 +538,9 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
 
             let enough_passes = passes >= params.min_passes;
 
-            // A fully exhausted Krylov space is a *complete* answer, not a
-            // failure: the basis already spans an invariant subspace, so no
-            // further pass can add information. Partial rank deficiency is not
-            // exhaustion — the surviving columns still carry the recurrence,
-            // and the collapsed ones only make the residual estimate
-            // conservative (‖Q v‖ ≤ ‖v‖ when Q has zero columns), so the
-            // residual test remains the authority on convergence.
-            let exhausted = rank == 0
-                || residual_norm <= f64::EPSILON * 64.0 * (dim as f64).sqrt() * image_norm;
-            // ...and it stays the authority when the space is spent. Exhaustion
-            // is complete only in exact arithmetic; on a rank-deficient operator
-            // (fewer variants than samples) the basis covers the range with
-            // rounding error still in it, and the Ritz pairs it certified were
-            // 1e-8 off in the eigenvalues with a residual of 7e-5. A residual
-            // above tolerance is not finished, exhausted or not.
-            let complete = finished && (enough_passes || exhausted);
+            // Nothing of the new block lies outside the basis, which then spans all that
+            // the operator reaches: the pairs are as exact as they get.
+            let spent = rank == 0;
             // The passes left would end with the same axes determined and the same
             // space behind them, only later.
             let remaining = params.max_passes.saturating_sub(passes);
@@ -599,7 +560,7 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 boundary_gap,
             };
 
-            if complete || at_rest {
+            if spent || at_rest || (finished && enough_passes) {
                 // The trailing block would seed the next pass; the vectors are
                 // combinations of the blocks before it.
                 blocks.truncate(depth + 1);
@@ -611,23 +572,6 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                     n,
                     restarts,
                 ));
-            }
-
-            if exhausted {
-                // No further pass can add a direction to this basis, so the
-                // only way forward is a fresh one: restart from the lifted Ritz
-                // block, which starts inside the range and refines the pairs
-                // the way subspace iteration does. The pass ceiling still
-                // bounds the work; at the ceiling the outcome is reported as
-                // it is, unconverged.
-                let (outcome, retained) = finish(&blocks, images.as_deref(), &current, width, n, restarts);
-                if passes >= params.max_passes {
-                    return Ok(outcome);
-                }
-                best = Some(outcome);
-                start = restart_block(&retained, n, width, params.seed, restarts);
-                restarts += 1;
-                continue 'restart;
             }
 
             stage = Some(current);
@@ -756,14 +700,15 @@ fn residual_targets(theta: &[f64], output: usize, tolerance: f64) -> Vec<f64> {
     targets
 }
 
-/// How many leading pairs are at their target and clear of the next one, wherever
+/// How many leading pairs are determined, the next one clear of them wherever
 /// between its value and its residual above it that one ends up.
-fn determined_pairs(theta: &[f64], residuals: &[f64], targets: &[f64], output: usize) -> usize {
+fn determined_pairs(theta: &[f64], residuals: &[f64], output: usize) -> usize {
     (0..output)
         .take_while(|&at| {
             let next = theta.get(at + 1).zip(residuals.get(at + 1));
             let highest = next.map_or(0.0, |(value, residual)| value + residual);
-            residuals[at] <= targets[at] && theta[at] * (1.0 - CLUSTER_GAP) > highest
+            let accurate = DETERMINED_RESIDUAL * theta[at].abs().max(RITZ_SCALE_FLOOR);
+            residuals[at] <= accurate && theta[at] * (1.0 - CLUSTER_GAP) > highest
         })
         .count()
 }
@@ -858,7 +803,7 @@ fn restart_block(
             }
         }
     }
-    orthonormalize(block.as_mut(), None);
+    orthonormalize(block.as_mut());
     block
 }
 
@@ -879,8 +824,55 @@ fn remove_constant_direction(mut block: MatMut<'_, f64>) {
     }
 }
 
-/// Block Gram–Schmidt QR: writes the upper-triangular factor into `r` when
-/// requested and returns the numerical rank.
+/// Extends the orthonormal basis `blocks` by what `z` adds to it.
+///
+/// Returns `(along, beta, rank)`. `z` becomes `Q`, orthonormal and orthogonal to the
+/// basis, and what it was is `blocks · along + Q · beta`. `rank` counts the columns of
+/// `Q` that are not 0: a direction that has nothing outside the basis is one.
+///
+/// Everything is done twice, projection and normalization both (Barlow and
+/// Smoktunowicz, "Reorthogonalized block classical Gram–Schmidt", 2013). What a
+/// projection leaves carries rounding error of the size of what arrived, and where little
+/// is left, normalizing makes that error large. That is the rule and not the exception
+/// once leading pairs have converged, or once the basis fills the space, as it does
+/// within a few passes over a cohort of a few hundred. The second round starts from unit
+/// columns. One that is new stays about as long, and is orthogonal to rounding. One that
+/// was rounding error along the basis keeps next to nothing, and goes.
+fn extend_basis(blocks: &[Mat<f64>], mut z: MatMut<'_, f64>) -> (Mat<f64>, Mat<f64>, usize) {
+    let width = z.ncols();
+    let mut along = Mat::<f64>::zeros(blocks.len() * width, width);
+    let mut beta = Mat::<f64>::identity(width, width);
+    let mut rank = 0;
+    for shortest in [0.0, KEPT_LENGTH] {
+        let mut taken = Mat::<f64>::zeros(blocks.len() * width, width);
+        for (at, retained) in blocks.iter().enumerate() {
+            let mut part = Mat::<f64>::zeros(width, width);
+            gram_rows(part.as_mut(), retained.as_ref(), z.rb());
+            mul_rows(z.rb_mut(), Accum::Add, retained.as_ref(), part.as_ref(), -1.0);
+            taken
+                .as_mut()
+                .subrows_mut(at * width, width)
+                .copy_from(part.as_ref());
+        }
+        let (r, kept) = gram_schmidt(z.rb_mut(), shortest);
+        rank = kept;
+        // The columns of this round are `z = Q·r`, those of the one before `z·beta`.
+        matmul(along.as_mut(), Accum::Add, taken.as_ref(), beta.as_ref(), 1.0, Par::Seq);
+        let mut product = Mat::<f64>::zeros(width, width);
+        matmul(product.as_mut(), Accum::Replace, r.as_ref(), beta.as_ref(), 1.0, Par::Seq);
+        beta = product;
+    }
+    (along, beta, rank)
+}
+
+/// Makes the columns of `block` orthonormal. Returns the upper-triangular `R` with
+/// `block = Q·R`, and the rank: a column that depends on those before it becomes 0.
+pub(crate) fn orthonormalize(block: MatMut<'_, f64>) -> (Mat<f64>, usize) {
+    let (_, r, rank) = extend_basis(&[], block);
+    (r, rank)
+}
+
+/// One round of block Gram–Schmidt: writes `Q` over `block` and returns `R` and the rank.
 ///
 /// Why blocked rather than the textbook column loop: `n` is the sample count,
 /// 100k–500k in a real fit, and a scalar modified Gram–Schmidt sweeps the whole
@@ -888,35 +880,16 @@ fn remove_constant_direction(mut block: MatMut<'_, f64>) {
 /// serial scalar loads with no parallelism — at `n = 500k` and `b = 60`, tens of
 /// gigabytes of memory traffic, which can rival the genome pass this function
 /// exists to protect. So columns are processed in narrow panels: everything
-/// *across* panels is two `matmul` calls per round, and only the `p × p`
-/// interior of a panel stays scalar.
+/// *across* panels is two `matmul` calls, and only the `p × p` interior of a panel
+/// stays scalar.
 ///
-/// Across panels the scheme is BCGS2 — block classical Gram–Schmidt applied
-/// twice — which is the form with an `O(ε)` orthogonality bound; a single sweep
-/// does not have one, and the regime a converging Krylov space enters is
-/// exactly the near-rank-deficient one where that matters.
-///
-/// Three properties callers depend on, none of which the blocking may lose:
-///
-/// * `Z = Q R` for the returned `R`. `R` *is* the `B_j` of the recurrence, and
-///   the residual certificate is stated in terms of it.
-/// * Reorthogonalization, above.
-/// * Rank deficiency reported rather than normalized away: a collapsed column
-///   is how an exhausted Krylov space announces itself, and normalizing noise
-///   would hand the basis a direction that means nothing.
-///
-/// The collapse threshold is relative to the block's own largest column. `Z` is
-/// `C·Q` and carries the operator's units, so a fixed absolute threshold
-/// quietly changes meaning when the covariance is rescaled.
-pub(crate) fn orthonormalize(mut block: MatMut<'_, f64>, mut r: Option<MatMut<'_, f64>>) -> usize {
+/// A column collapses when `shortest` or less of it is left, or no more than rounding
+/// error of the block's largest one. It becomes 0 and its length stays in `R`:
+/// normalizing it would hand the basis a direction that means nothing.
+fn gram_schmidt(mut block: MatMut<'_, f64>, shortest: f64) -> (Mat<f64>, usize) {
     let n = block.nrows();
     let width = block.ncols();
-    if let Some(r) = r.as_mut() {
-        r.fill(0.0);
-    }
-    if n == 0 || width == 0 {
-        return 0;
-    }
+    let mut r = Mat::<f64>::zeros(width, width);
 
     let mut scale = 0.0f64;
     for col in 0..width {
@@ -927,7 +900,7 @@ pub(crate) fn orthonormalize(mut block: MatMut<'_, f64>, mut r: Option<MatMut<'_
         }
         scale = scale.max(square.sqrt());
     }
-    let drop_tol = f64::EPSILON * 64.0 * (n as f64).sqrt() * scale;
+    let drop_tol = shortest.max(f64::EPSILON * 64.0 * (n as f64).sqrt() * scale);
 
     let mut rank = 0usize;
     let mut start = 0usize;
@@ -936,42 +909,30 @@ pub(crate) fn orthonormalize(mut block: MatMut<'_, f64>, mut r: Option<MatMut<'_
 
         if start > 0 {
             let mut coeff = Mat::<f64>::zeros(start, panel);
-            for _ in 0..2 {
-                let (done, current) = block.rb_mut().split_at_col_mut(start);
-                let done = done.into_const();
-                let mut current = current.subcols_mut(0, panel);
-                gram_rows(coeff.as_mut(), done, current.rb());
-                mul_rows(current.rb_mut(), Accum::Add, done, coeff.as_ref(), -1.0);
-                if let Some(r) = r.as_mut() {
-                    for c in 0..panel {
-                        for p in 0..start {
-                            r[(p, start + c)] += coeff[(p, c)];
-                        }
-                    }
-                }
-            }
+            let (done, current) = block.rb_mut().split_at_col_mut(start);
+            let done = done.into_const();
+            let mut current = current.subcols_mut(0, panel);
+            gram_rows(coeff.as_mut(), done, current.rb());
+            mul_rows(current.rb_mut(), Accum::Add, done, coeff.as_ref(), -1.0);
+            r.as_mut()
+                .submatrix_mut(0, start, start, panel)
+                .copy_from(coeff.as_ref());
         }
 
         // Interior of the panel: the finished columns to its left are already
         // orthonormal and are not revisited, so this is plain MGS over at most
-        // `ORTHO_PANEL` columns, twice for the same reason as above.
+        // `ORTHO_PANEL` columns.
         for col in start..(start + panel) {
-            for _ in 0..2 {
-                for prev in start..col {
-                    let mut dot = 0.0;
-                    for row in 0..n {
-                        dot += block[(row, prev)] * block[(row, col)];
-                    }
-                    if dot != 0.0 {
-                        for row in 0..n {
-                            let shift = dot * block[(row, prev)];
-                            block[(row, col)] -= shift;
-                        }
-                        if let Some(r) = r.as_mut() {
-                            r[(prev, col)] += dot;
-                        }
-                    }
+            for prev in start..col {
+                let mut dot = 0.0;
+                for row in 0..n {
+                    dot += block[(row, prev)] * block[(row, col)];
                 }
+                for row in 0..n {
+                    let shift = dot * block[(row, prev)];
+                    block[(row, col)] -= shift;
+                }
+                r[(prev, col)] = dot;
             }
 
             let mut norm_square = 0.0;
@@ -979,39 +940,21 @@ pub(crate) fn orthonormalize(mut block: MatMut<'_, f64>, mut r: Option<MatMut<'_
                 norm_square += block[(row, col)] * block[(row, col)];
             }
             let norm = norm_square.sqrt();
-            if let Some(r) = r.as_mut() {
-                r[(col, col)] = norm;
-            }
+            r[(col, col)] = norm;
 
             // A NaN column collapses rather than being normalized into one.
-            if norm.is_nan() || norm <= drop_tol {
-                for row in 0..n {
-                    block[(row, col)] = 0.0;
-                }
-                continue;
-            }
-
-            let inv = norm.recip();
+            let collapsed = norm.is_nan() || norm <= drop_tol;
+            let scale = if collapsed { 0.0 } else { norm.recip() };
             for row in 0..n {
-                block[(row, col)] *= inv;
+                block[(row, col)] = if collapsed { 0.0 } else { block[(row, col)] * scale };
             }
-            rank += 1;
+            rank += usize::from(!collapsed);
         }
 
         start += panel;
     }
 
-    rank
-}
-
-fn frobenius_norm(mat: MatRef<'_, f64>) -> f64 {
-    let mut total = 0.0;
-    for col in 0..mat.ncols() {
-        for row in 0..mat.nrows() {
-            total += mat[(row, col)] * mat[(row, col)];
-        }
-    }
-    total.sqrt()
+    (r, rank)
 }
 
 fn copy_into(dst: &mut Mat<f64>, src: MatRef<'_, f64>, rows: usize, cols: usize) {
@@ -1102,9 +1045,8 @@ fn dense_eigen_desc<E>(mat: MatRef<'_, f64>) -> Result<(Vec<f64>, Mat<f64>), Blo
 /// run and a certificate about an idealized one.
 ///
 /// One assumption survives — the orthonormality of `[K | Q_{j+1}]` — and that is
-/// what the two rounds of reorthogonalization exist to hold at `O(ε)`. Columns
-/// dropped by a rank-deficient QR only make the result conservative: `‖Q v‖ ≤
-/// ‖v‖` when `Q` has zero columns.
+/// what the two rounds of [`extend_basis`] exist to hold at `O(ε)`. A column they
+/// drop was rounding error of its block.
 ///
 /// Everything here is projected-size, a few hundred square, so the certificate
 /// costs no genotype I/O.
@@ -1782,6 +1724,62 @@ mod tests {
         }
     }
 
+    /// The basis fills the whole space within a few passes, and little of the last block
+    /// is new: the answer has to be as exact there as anywhere.
+    #[test]
+    fn a_cohort_smaller_than_the_search_space_is_solved_to_rounding() {
+        for (n, k) in [(12, 3), (50, 10), (60, 40), (200, 20), (200, 40), (300, 20)] {
+            let mut spectrum = vec![30.0, 12.0, 8.0, 5.0];
+            spectrum.extend((4..n).map(|i| 1.6 - 1.2 * (i - 4) as f64 / (n - 4) as f64));
+            let op = reflected(spectrum.clone(), 43);
+            let mut params = BlockKrylovParams::auto(k, n, 1 << 30);
+            params.residual_tol = 1e-9;
+            let outcome = block_krylov_eigen(&op, k, params).expect("solver runs");
+            let residual = measured_relative_residual(&op, &outcome);
+            let passes = outcome.passes;
+
+            assert!(residual <= 2e-9, "{n}, {k}: residual {residual:.1e} in {passes} passes");
+            assert_eq!(outcome.determined, k, "{n}, {k}: {passes} passes");
+            assert_values_match(&outcome.values, &spectrum, 1e-9);
+            let mut overlap = Mat::<f64>::zeros(k, k);
+            gram_rows(overlap.as_mut(), outcome.vectors.as_ref(), outcome.vectors.as_ref());
+            let apart = (overlap - Mat::<f64>::identity(k, k)).as_ref().norm_l2();
+            assert!(apart <= 1e-12, "{n}, {k}: off orthonormal by {apart:.1e}");
+        }
+    }
+
+    /// A block that is almost inside the basis: what it adds is orthogonal to rounding,
+    /// and the block is written out in full.
+    #[test]
+    fn a_block_almost_inside_the_basis_extends_it_exactly() {
+        let (n, width) = (40, 10);
+        let mut inside = random_start_block(n, width, 3);
+        orthonormalize(inside.as_mut());
+        let fresh = random_start_block(n, width, 4);
+        let mixed = random_start_block(width, width, 5);
+        let mut z = Mat::<f64>::zeros(n, width);
+        mul_rows(z.as_mut(), Accum::Replace, inside.as_ref(), mixed.as_ref(), 1.0);
+        // Three columns have a part in 1e12 of something new, the others nothing.
+        for col in 0..3 {
+            for row in 0..n {
+                z[(row, col)] += 1e-12 * fresh[(row, col)];
+            }
+        }
+        let image = z.clone();
+        let blocks = [inside];
+        let (along, beta, rank) = extend_basis(&blocks, z.as_mut());
+        assert!(rank >= 3, "rank {rank}");
+
+        let mut shared = Mat::<f64>::zeros(width, width);
+        gram_rows(shared.as_mut(), blocks[0].as_ref(), z.as_ref());
+        let along_basis = shared.as_ref().norm_l2();
+        assert!(along_basis <= 1e-13, "{along_basis:.1e} along the basis");
+        let mut rebuilt = Mat::<f64>::zeros(n, width);
+        mul_rows(rebuilt.as_mut(), Accum::Replace, blocks[0].as_ref(), along.as_ref(), 1.0);
+        mul_rows(rebuilt.as_mut(), Accum::Add, z.as_ref(), beta.as_ref(), 1.0);
+        assert!((rebuilt - image).as_ref().norm_l2() <= 1e-13);
+    }
+
     #[test]
     fn an_exhausted_krylov_space_is_a_complete_answer() {
         // Numerical rank loss: the operator's range is four-dimensional, so the
@@ -1835,7 +1833,7 @@ mod tests {
         // subspace directly against the operator's exact eigenvectors.
         let mut overlap = Mat::<f64>::zeros(k, k);
         gram_rows(overlap.as_mut(), op.exact_basis(k).as_ref(), u.as_ref());
-        let shared = frobenius_norm(overlap.as_ref()).powi(2) / k as f64;
+        let shared = overlap.as_ref().norm_l2().powi(2) / k as f64;
         assert!(
             1.0 - shared < 1e-8,
             "recovered subspace differs from the exact one by {}",
@@ -1861,8 +1859,7 @@ mod tests {
         }
         let original = block.clone();
 
-        let mut r = Mat::<f64>::zeros(width, width);
-        let rank = orthonormalize(block.as_mut(), Some(r.as_mut()));
+        let (r, rank) = orthonormalize(block.as_mut());
         assert_eq!(rank, width - 2, "both duplicates must be reported as collapsed");
 
         for col in [5usize, 13] {
@@ -1919,10 +1916,7 @@ mod tests {
     #[test]
     fn a_gap_counts_only_where_it_stays_open() {
         let theta = [100.0, 80.0, 40.0, 39.9];
-        let count = |residuals: [f64; 4]| {
-            let targets = residual_targets(&theta, 3, 1e-6);
-            determined_pairs(&theta, &residuals, &targets, 3)
-        };
+        let count = |residuals: [f64; 4]| determined_pairs(&theta, &residuals, 3);
         assert_eq!(count([0.0; 4]), 3);
         // 40 stands 0.25% clear of 39.9, unless that one can still rise by 0.07.
         assert_eq!(count([0.0, 0.0, 0.0, 0.05]), 3);
@@ -1931,9 +1925,8 @@ mod tests {
         assert_eq!(count([0.0, 1e-3, 0.0, 0.0]), 1);
 
         // Nothing behind the last pair: it is compared with 0.
-        let targets = residual_targets(&theta[..3], 3, 1e-6);
-        assert_eq!(targets.len(), 3);
-        assert_eq!(determined_pairs(&theta[..3], &[0.0; 3], &targets, 3), 3);
+        assert_eq!(residual_targets(&theta[..3], 3, 1e-6).len(), 3);
+        assert_eq!(determined_pairs(&theta[..3], &[0.0; 3], 3), 3);
         // A gap that is closed already cannot open again, so nobody waits for it.
         assert_eq!(residual_targets(&[5.0, 4.999], 1, 1e-6)[1], f64::INFINITY);
     }

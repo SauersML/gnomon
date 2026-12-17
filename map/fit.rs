@@ -1539,7 +1539,12 @@ impl HwePcaModel {
                     n_variants_hint,
                     ld_weights_arc.clone(),
                 )?;
-                let params = solver_params(target_components, n_samples, options.max_passes);
+                // A pass over a covariance in memory costs next to nothing, so it goes on
+                // to where a fit and the projection of its own samples agree to 1e-8.
+                let params = BlockKrylovParams {
+                    residual_tol: 1.0e-9,
+                    ..solver_params(target_components, n_samples, options.max_passes)
+                };
                 let decomposition = compute_sample_side_eigenpairs(
                     &FormedCovariance(covariance),
                     target_components,
@@ -2532,8 +2537,8 @@ where
             *value *= factor;
         });
     }
-    let mut r = Mat::<f64>::zeros(keep, keep);
-    if orthonormalize(vectors.as_mut(), Some(r.as_mut())) < keep {
+    let (r, rank) = orthonormalize(vectors.as_mut());
+    if rank < keep {
         return Err(HwePcaError::Eigen(
             "the variant-side lift collapsed a component".into(),
         ));
