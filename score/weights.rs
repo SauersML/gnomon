@@ -10,10 +10,9 @@
 //! together fails the run: a score without them is another score. Such rows can be left out on
 //! request, and the output then says what is missing.
 
-use crate::assembly::chromosome_length;
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::{SharedSnps, is_past_end};
 use crate::score::exact::{WeightSpan, read_decimal};
-use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
+use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, chromosome_label, parse_chromosome_label};
 use crate::score::unmatched::{Rows, Unmatched};
 use ahash::AHashMap;
 use flate2::read::MultiGzDecoder;
@@ -109,7 +108,7 @@ pub(crate) struct Weights {
     pub(crate) left_out: Vec<(Weight, Unmatched)>,
     /// The scores whose region holds none of their weights.
     pub(crate) empty_regions: Vec<String>,
-    pub(crate) builds: StatedBuilds,
+    builds: Vec<FileBuild>,
     /// The scores that lack their joint rows.
     pub(crate) joint_rows: Vec<JointRows>,
     files: Vec<PathBuf>,
@@ -166,11 +165,9 @@ impl Weights {
             ..Self::default()
         };
         for (path, table) in &mut tables {
-            if let Some(build) = table.build {
-                all.builds.0.entry(build).or_insert_with(|| path.clone());
-            }
             all.joint_rows.extend(table.joint_rows.take());
             let columns: Vec<u32> = table.names.iter().map(|name| columns[name.as_str()]).collect();
+            all.builds.push(FileBuild { path: path.clone(), build: table.build, scores: columns.clone() });
             for block in &mut table.blocks {
                 let pairs: Vec<u32> =
                     block.pairs.pairs.iter().map(|(effect, other)| all.pairs.id(effect, other)).collect();
@@ -359,51 +356,109 @@ fn groups(by_chromosome: &[u64], most: u64) -> Vec<RangeInclusive<u8>> {
     groups
 }
 
-/// The genome builds score files say their positions are on, each with the first file that says so.
-#[derive(Debug, Default)]
-pub(crate) struct StatedBuilds(BTreeMap<u8, PathBuf>);
+/// A score file, the genome build it says its positions are on, and its scores.
+#[derive(Debug)]
+struct FileBuild {
+    path: PathBuf,
+    build: Option<u8>,
+    scores: Vec<u32>,
+}
 
-impl StatedBuilds {
-    /// Refuses a file on another build than the genotypes are known to be on, and by what. This
-    /// stands: what the genotypes themselves show is not held against the files after it.
-    pub(crate) fn settle(&mut self, known: Option<(GenomeBuild, &str)>) -> Result<(), String> {
-        let Some((known, source)) = known else {
+/// A genome build of the genotypes, and what says so.
+pub(crate) type KnownBuild<'a> = Option<(u8, &'a str)>;
+
+/// The genotypes and the scores have to be on one genome build. Nothing is taken for granted here: what
+/// the user, the headers, the positions and the alleles say must agree, and one of them has to tell.
+impl Weights {
+    /// Refuses files that say they are on two builds, or on another one than the genotypes are `known`
+    /// to be on.
+    pub(crate) fn check_stated_builds(&self, known: KnownBuild<'_>) -> Result<(), String> {
+        let mut stated = self.stated_builds();
+        if let Some((genotypes, source)) = known {
+            return stated.find(|(build, _)| *build != genotypes).map_or(Ok(()), |(build, path)| {
+                Err(contradiction(build, path, &format!("the genotypes are on {} ({source})", build_name(genotypes))))
+            });
+        }
+        let Some((first, _)) = stated.next() else {
             return Ok(());
         };
-        let build = match known {
-            GenomeBuild::Grch37 => 37,
-            GenomeBuild::Grch38 => 38,
-        };
-        self.check(build, source)?;
-        self.0.clear();
+        stated.find(|(build, _)| *build != first).map_or(Ok(()), |(build, path)| {
+            Err(contradiction(build, path, &format!("another score file is on {}", build_name(first))))
+        })
+    }
+
+    /// Refuses genotypes with a variant at `key` where the build they are `known` to be on, or that a
+    /// file states, has no such position. Whether it leaves them one of GRCh37 and GRCh38 otherwise.
+    pub(crate) fn check_position(&self, known: KnownBuild<'_>, key: (u8, u32)) -> Result<bool, String> {
+        let place = format!("{}:{}, past the end of that chromosome there", chromosome_label(key.0), key.1);
+        if let Some((build, source)) = known {
+            if is_past_end(build, key) {
+                return Err(format!(
+                    "The genotypes are on {} ({source}), but they have a variant at {place}. State the build they are on with --build, or take that variant out if its position is wrong.",
+                    build_name(build)
+                ));
+            }
+        } else if let Some((build, path)) = self.stated_builds().find(|(build, _)| is_past_end(*build, key)) {
+            return Err(contradiction(build, path, &format!("the genotypes have a variant at {place}")));
+        }
+        Ok(is_past_end(37, key) || is_past_end(38, key))
+    }
+
+    /// Refuses a score whose SNPs are not those of the genotypes at the same positions, by the `snps`
+    /// of each score.
+    pub(crate) fn check_alleles(&self, snps: &[SharedSnps]) -> Result<(), String> {
+        for file in &self.builds {
+            for &score in &file.scores {
+                let shared @ SharedSnps { same, other } = snps[score as usize];
+                if shared.one_build() == Some(false) {
+                    return Err(format!(
+                        "Score '{}' of '{}' and the genotypes are on different genome builds: at {} positions where both have a SNP, {same} have the same two alleles. {OTHER_FILE}",
+                        self.names[score as usize],
+                        file.path.display(),
+                        same + other
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Warns that the header of the genotypes does not tell the build that a file states.
-    pub(crate) fn warn_of_silent_header(&self) {
-        if let Some((&build, path)) = self.0.first_key_value() {
+    /// Finds the build of genotypes that nothing told so far by their `snps` in each score, and refuses
+    /// them where a file states its build and nothing shows that it is theirs. A file that states none
+    /// gets a warning there.
+    pub(crate) fn settle_build(&self, told: bool, snps: &[SharedSnps]) -> Result<(), String> {
+        let shows = |file: &&FileBuild| file.scores.iter().any(|&score| snps[score as usize].one_build() == Some(true));
+        if let Some((build, path)) = self.stated_builds().next()
+            // Positions tell GRCh37 from GRCh38, and neither from NCBI36.
+            && (!told || build == 36)
+        {
+            let Some(shown) = self.builds.iter().filter(|file| file.build.is_some()).find(shows) else {
+                return Err(format!(
+                    "Nothing shows which genome build the genotypes are on, and score file '{}' is on {}. State theirs with --build 37 or --build 38.",
+                    path.display(),
+                    build_name(build)
+                ));
+            };
             eprintln!(
-                "Warning: the header of the genotypes has no contig lengths that tell their genome build, and score file '{}' is on {}. If they are on another build, the scores are wrong. State it with --build.",
-                path.display(),
-                build_name(build)
+                "> The genotypes are on {}: their alleles are those of '{}' at the positions they share.",
+                build_name(build),
+                shown.path.display()
             );
         }
+        let mut open = self.builds.iter().filter(|file| file.build.is_none() && !shows(file));
+        if let Some(first) = open.next() {
+            eprintln!(
+                "> Warning: {} score file(s) do not say their genome build and share too few SNPs with the genotypes to show that it is theirs (first: {}). A line '#genome_build=GRCh38' at the top of a file says it.",
+                1 + open.count(),
+                first.path.display()
+            );
+        }
+        Ok(())
     }
 
-    /// Refuses a file on another build than `genotypes`, which `source` tells.
-    pub(crate) fn check(&self, genotypes: u8, source: &str) -> Result<(), String> {
-        self.0.iter().find(|(build, _)| **build != genotypes).map_or(Ok(()), |(build, path)| {
-            Err(contradiction(*build, path, &format!("the genotypes are on {} ({source})", build_name(genotypes))))
-        })
-    }
-
-    /// Refuses a file whose build has no such position as `key`, one of the genotypes'.
-    pub(crate) fn check_position(&self, key: (u8, u32)) -> Result<(), String> {
-        let past_end = |build: u8| chromosome_length(build, key.0).is_some_and(|length| key.1 > length);
-        self.0.iter().find(|(build, _)| past_end(**build)).map_or(Ok(()), |(build, path)| {
-            let why = format!("the genotypes have a variant at {}:{}, past the end of that chromosome there", key.0, key.1);
-            Err(contradiction(*build, path, &why))
-        })
+    /// The builds that files state, each with its file.
+    fn stated_builds(&self) -> impl Iterator<Item = (u8, &Path)> {
+        self.builds.iter().filter_map(|file| Some((file.build?, &*file.path)))
     }
 }
 
@@ -411,9 +466,12 @@ fn build_name(build: u8) -> String {
     if build == 36 { "NCBI36".to_string() } else { format!("GRCh{build}") }
 }
 
+/// What helps where a score is not on the genotypes' build.
+const OTHER_FILE: &str = "Use the score's file for the genotypes' build: the PGS Catalog has one for GRCh37 and one for GRCh38.";
+
 fn contradiction(build: u8, path: &Path, why: &str) -> String {
     format!(
-        "Score file '{}' is on {}, but {why}. Use the score's file for the genotypes' build: the PGS Catalog has one for GRCh37 and one for GRCh38. If the genotypes' build is not what it seems, state it with --build.",
+        "Score file '{}' is on {}, but {why}. {OTHER_FILE} If the genotypes' build is not what it seems, state it with --build.",
         path.display(),
         build_name(build),
     )
@@ -1099,21 +1157,37 @@ mod tests {
         let columns = "chr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\thm_chr\thm_pos";
         let text = catalog(columns, "1\t100\tA\tG\t0.5\t1\t900\n");
         // Its positions are the harmonized ones, on GRCh38.
-        let mut lifted = read("s.txt", &text).unwrap().builds;
-        assert_eq!(lifted.check(38, "header"), Ok(()));
-        assert!(lifted.check(37, "header").unwrap_err().contains("is on GRCh38, but the genotypes are on GRCh37 (header)"));
+        let lifted = read("s.txt", &text).unwrap();
+        assert_eq!(lifted.check_stated_builds(Some((38, "header"))), Ok(()));
+        let error = lifted.check_stated_builds(Some((37, "header"))).unwrap_err();
+        assert!(error.contains("is on GRCh38, but the genotypes are on GRCh37 (header)"), "{error}");
         // Chromosome 1 ends at 248,956,422 in GRCh38 and at 249,250,621 in GRCh37.
-        assert_eq!(lifted.check_position((1, 248_956_422)), Ok(()));
-        assert!(lifted.check_position((1, 248_956_423)).unwrap_err().contains("1:248956423"));
-        let mut original = read("s.txt", &text.replace("#HmPOS_build=GRCh38\n", "")).unwrap().builds;
-        assert_eq!(original.check_position((1, 248_956_423)), Ok(()));
-        assert!(original.check_position((17, 83_257_441)).unwrap_err().contains("is on GRCh37"));
+        assert_eq!(lifted.check_position(None, (1, 248_956_422)), Ok(false));
+        assert!(lifted.check_position(None, (1, 248_956_423)).unwrap_err().contains("1:248956423"));
+        let original = read("s.txt", &text.replace("#HmPOS_build=GRCh38\n", "")).unwrap();
+        assert_eq!(original.check_position(None, (1, 248_956_423)), Ok(true));
+        assert!(original.check_position(None, (17, 83_257_441)).unwrap_err().contains("is on GRCh37"));
+        // What the user states is held to the same positions.
+        assert_eq!(lifted.check_position(Some((37, "--build")), (1, 248_956_423)), Ok(true));
+        let error = lifted.check_position(Some((38, "--build")), (1, 248_956_423)).unwrap_err();
+        assert!(error.contains("on GRCh38 (--build), but they have a variant at 1:248956423"), "{error}");
 
-        assert!(original.settle(Some((GenomeBuild::Grch38, "--build"))).unwrap_err().contains("are on GRCh38 (--build)"));
-        assert_eq!(lifted.settle(Some((GenomeBuild::Grch38, "--build"))), Ok(()));
-        assert_eq!(lifted.check_position((1, 248_956_423)), Ok(()));
+        let other = text.replace("PGS_T", "PGS_U").replace("#HmPOS_build=GRCh38\n", "");
+        let two = [("a.txt", text.as_bytes()), ("b.txt", other.as_bytes())];
+        let error = read_with(&two, ScoreFiles::new(&[])).unwrap().check_stated_builds(None).unwrap_err();
+        assert!(error.contains("b.txt' is on GRCh37, but another score file is on GRCh38"), "{error}");
+
+        let snps = |same, other| [SharedSnps { same, other }];
+        assert_eq!(lifted.check_alleles(&snps(3, 2)), Ok(()));
+        assert!(lifted.check_alleles(&snps(3, 20)).unwrap_err().contains("at 23 positions where both have a SNP, 3 have"));
+        assert_eq!(lifted.settle_build(false, &snps(40, 1)), Ok(()));
+        assert_eq!(lifted.settle_build(true, &snps(1, 0)), Ok(()));
+        let oldest = read("s.txt", &other.replace("hg19", "hg18")).unwrap();
+        assert!(oldest.settle_build(true, &snps(1, 0)).unwrap_err().contains("is on NCBI36"));
+        assert!(lifted.settle_build(false, &snps(1, 0)).unwrap_err().contains("State theirs with --build"));
         let unstated = read("s.tsv", "variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n").unwrap();
-        assert_eq!(unstated.builds.check(37, "header"), Ok(()));
+        assert_eq!(unstated.check_stated_builds(Some((37, "header"))), Ok(()));
+        assert_eq!(unstated.settle_build(false, &snps(1, 0)), Ok(()));
         assert_eq!(unstated.rows, [Rows { count: 1, weight: 1.0 }]);
     }
 

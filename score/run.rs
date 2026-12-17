@@ -1,7 +1,7 @@
 //! A run of `gnomon score`: the weights of its score files, met by the rows of a [`CallSource`] and
 //! added up for each person.
 
-use crate::calls::{CallSource, Chrom};
+use crate::calls::{Build, CallSource, Chrom};
 use crate::filters::FailedFilters;
 use crate::keep::kept_people;
 use crate::pipeline_error::PipelineError;
@@ -13,7 +13,7 @@ use crate::score::exact::WeightSpan;
 use crate::score::join::{Counts, Found, Join};
 use crate::score::types::{JointRows, ScoreFiles};
 use crate::score::unmatched::Coverage;
-use crate::score::weights::Weights;
+use crate::score::weights::{KnownBuild, Weights};
 use ahash::AHashSet;
 use std::collections::BTreeSet;
 use std::error::Error;
@@ -92,11 +92,13 @@ pub fn score(
 
     let mut weights = Weights::read(files, unmatched_report.is_some())?;
     weights.report();
-    let build = files.genome_build.or(source.build().map(|build| (build, "by the contig lengths of the header")));
-    if build.is_none() && source.has_header() {
-        weights.builds.warn_of_silent_header();
-    }
-    weights.builds.settle(build)?;
+    let known = files.genome_build.or(source.build().map(|build| (build, "by the contig lengths of the header")));
+    let known: KnownBuild<'_> = known.map(|(build, source)| match build {
+        Build::Grch37 => (37, source),
+        Build::Grch38 => (38, source),
+    });
+    weights.check_stated_builds(known)?;
+    let mut build_told = known.is_some();
 
     let scores = weights.names.len();
     if let Some(blocks) = blocks {
@@ -127,7 +129,7 @@ pub fn score(
             let (matched, mut here) = sums.add(source, &join, &settings)?;
             for (chrom, highest) in source.highest() {
                 if let Some(chromosome) = chrom.number() {
-                    weights.builds.check_position((chromosome, *highest))?;
+                    build_told |= weights.check_position(known, (chromosome, *highest))?;
                 }
             }
             if let Some(filters) = source.failed_filters() {
@@ -159,9 +161,11 @@ pub fn score(
         report.write(path, &weights.names).map_err(|error| format!("Could not write '{}': {error}", path.display()))?;
         eprintln!("> Unmatched score rows written to {}", path.display());
     }
+    weights.check_alleles(&counts.snps)?;
     if counts.variants.iter().all(|&variants| variants == 0) {
         return Err(why_nothing_matched(source, &weights)?.into());
     }
+    weights.settle_build(build_told, &counts.snps)?;
     Ok(Scored {
         people,
         columns,
