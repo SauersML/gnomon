@@ -155,10 +155,12 @@ predicted beside them.
 `absolute_risk` is `NA`, never the net risk, when the model has no fit of the
 competing event: no training row had one, or gam refused that fit (the target event's
 model stays, and the bundle keeps gam's reason). `train` and `infer` both say which.
-The competing fit costs about as much as the target one; code `event_competing` as 0
-to train for net risk only. It is also `NA` in a single row where a cumulative hazard
-falls over the age window or the integral does not settle; prediction warns with the
-count and the first such row.
+The competing fit can take far longer than the target one: on a simulated table of
+20,000 people with 221 competing events the target event took under two minutes and
+the competing one had not ended after 75. Code `event_competing` as 0 to train for net
+risk only. `absolute_risk` is also `NA` in a single row where a cumulative hazard falls
+over the age window or the integral does not settle; prediction warns with the count
+and the first such row.
 
 Every risk of a row is `NA` when its age window leaves the ages of training, from the
 lowest `age_entry` to the highest `age_exit` of the rows with positive weight. Nobody was

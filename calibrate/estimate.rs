@@ -393,6 +393,9 @@ fn fit_survival(
     let competing = if !has_competing_event {
         CompetingFit::None
     } else {
+        log::warn!(
+            "the target event is fitted; now the competing one, for the absolute risk. This can take hours or not end: with {COMPETING_EVENT_COLUMN} coded as 0 in every row, training stops after the target event"
+        );
         match fit_cause(COMPETING_EVENT_COLUMN) {
             Ok(payload) => CompetingFit::Fitted(payload),
             Err(error) => CompetingFit::Refused(error.to_string()),
