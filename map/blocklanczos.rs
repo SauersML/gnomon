@@ -1944,8 +1944,8 @@ mod tests {
         let falling_by = |factor: f64| -> Vec<Vec<f64>> {
             (0..6).map(|pass| vec![1e-9, 1e-2 * factor.powi(pass)]).collect()
         };
-        // A tenth a pass needs one more, 14 percent some fifty.
-        assert!(!out_of_reach(&falling_by(0.1), &targets, 1));
+        // Falling to a fifth each pass it needs one more; by 14 percent, some fifty.
+        assert!(!out_of_reach(&falling_by(0.2), &targets, 1));
         assert!(out_of_reach(&falling_by(0.86), &targets, 10));
         assert!(!out_of_reach(&falling_by(0.86), &targets, 20));
         // Standing still, too few passes to tell, and nothing left to reach.
