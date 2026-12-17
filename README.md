@@ -67,6 +67,28 @@ Every command that writes files takes `--out PREFIX`, which leaves the input dir
 untouched and lets concurrent runs share inputs. [`cli/README.md`](cli/README.md) lists the
 commands, and [`cli/OUTPUTS.md`](cli/OUTPUTS.md) describes every file and column.
 
+## Speed and memory
+
+| Task | Genotypes (`.bed`) | gnomon | plink2 |
+|---|---|--:|--:|
+| One score | 500,000 people, 20,000 variants | 4.2–4.5 s, 0.4 GB | 10.7–19.4 s, 1.1 GB |
+| 100 scores | the same | 17.4–17.7 s, 1.2 GB | 32–35 s, 2.2 GB |
+| Four principal components | the same | 16.7–18.2 s, 2.8 GB | 141–181 s, 41 GB |
+| Four principal components | 50,000 of these people | 12.2–14.6 s, 2.7 GB | 22–35 s, 4.3 GB |
+| A score of 1,000,000 rows | one person, 10,000,000 variants | 0.8 s, 0.2 GB | 2.9–3.0 s, 0.8 GB |
+| 5,000 scores, about 14 million weights | 3,000 people, 500,000 variants | 9.2–9.6 s, 1.0 GB | not measured |
+| One score | one person, 42,500 variants | 0.12 s, 25 MB | 0.07 s, 20 MB |
+
+plink2 is better on small files such as the last one. It also needs less memory for one or 100
+scores of 50,000 people: 0.1 to 0.3 GB, where gnomon takes 0.2 to 0.4 GB.
+
+How it was measured: 15 threads of an AMD EPYC 7763 that other programs were using too, gnomon and
+plink2 v2.0.0-a.7.4 in turn on the same processors, the median of four runs (two for the 5,000
+scores in one of the measurements). A range spans two such measurements, of commits `e302797f` and
+`f3eb8ce5`; the last row and the memory for 50,000 people come from the second alone. plink2 ran
+`--score` and `--pca approx allele-wts 4`. The genotypes are made up. `python3 benches/parity.py
+--size huge` and `--size large` make them again, repeat this, and check the results.
+
 ## Why gnomon?
 
 Wiktionary gives this etymology:
