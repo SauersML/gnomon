@@ -1,0 +1,25 @@
+name: Interval coverage with a steep score
+
+# How often the 95 % intervals of a yes-or-no trait hold the true probability when the risk rises steeply
+# with the score, with the published Linux files of two releases.
+on:
+  push:
+    branches: [swarm/survival-tables]
+
+permissions:
+  contents: read
+
+jobs:
+  coverage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 115
+    steps:
+      - name: Get the script alone
+        uses: actions/checkout@v4
+      - name: Train and count
+        run: |
+          MINUTES=90 TMPDIR=$RUNNER_TEMP bash steep_coverage.sh 2>&1 | tee "$RUNNER_TEMP/log.txt"
+          grep -qx 'coverage: exit 0' "$RUNNER_TEMP/log.txt"
+      - name: Criterion and smoothing strengths of both programs
+        if: ${{ !cancelled() }}
+        run: python3 model_strengths.py "$RUNNER_TEMP/coverage/fits"
