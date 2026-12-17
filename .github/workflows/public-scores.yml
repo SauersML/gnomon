@@ -1,0 +1,27 @@
+name: Public scores with two releases
+
+# Scores the 3,202 people of the 1000 Genomes files with 100 scores of the PGS Catalog, with the published
+# Linux files of two releases, and prints how far the results are apart.
+on:
+  push:
+    branches: [swarm/survival-tables]
+
+permissions:
+  contents: read
+
+jobs:
+  scores:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - name: Score and compare
+        run: |
+          df -h
+          D=$RUNNER_TEMP
+          if mountpoint -q /mnt && [ "$(df --output=avail /mnt | tail -1)" -gt "$(df --output=avail "$D" | tail -1)" ]; then
+            D=/mnt/work; sudo mkdir -p $D; sudo chown "$USER" $D
+          fi
+          TMPDIR=$D bash public_scores.sh 2>&1 | tee "$RUNNER_TEMP/log.txt"
+          df -h "$D"
+          grep -qx 'table: exit 0' "$RUNNER_TEMP/log.txt"
