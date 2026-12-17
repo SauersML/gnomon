@@ -58,15 +58,16 @@ impl PcSmoothConfig {
     }
 
     /// [`Self::for_pcs`], with more centers for a continuous phenotype's mean and spread:
-    /// `5k + 10`, at most 45. On simulated tables of 2,000 and 8,000 people with a curved
+    /// `5k + 10`, at most 45 and at most one per six people. On simulated tables of 2,000 and 8,000 people with a curved
     /// PC effect that takes the error of the mean from 0.109 to 0.030 at 2 PCs and from
     /// 0.106 to 0.052 at 6, and twice as many centers gain nothing. At 16 PCs no count tried
     /// met both aims: 45 is the largest tried that keeps the error on straight effects within
-    /// 5 % of `for_pcs`, and 90 would lower it on curved ones by another fifth.
-    pub fn for_model(family: &ModelFamily, num_pcs: usize) -> Self {
+    /// 5 % of `for_pcs`, and 90 would lower it on curved ones by another fifth. Without the
+    /// limit by people, 10 of 32 simulated tables of 60 people were refused that `for_pcs` trains.
+    pub fn for_model(family: &ModelFamily, num_pcs: usize, people: usize) -> Self {
         let mut pcs = Self::for_pcs(num_pcs);
         if matches!(family, ModelFamily::Gam(LinkFunction::Identity)) {
-            pcs.context_centers = pcs.context_centers.max((5 * num_pcs + 10).min(45));
+            pcs.context_centers = pcs.context_centers.max((5 * num_pcs + 10).min(45).min(people / 6));
         }
         pcs
     }
