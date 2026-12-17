@@ -720,29 +720,20 @@ impl<'a> Product<'a> {
 }
 
 /// The vector instructions the kernels are compiled for. They decide speed
-/// alone: the kernels only add and multiply, in one order.
+/// alone: the kernels only add and multiply, in one order. A copy for AVX-512
+/// was no faster than the one for AVX2 on a processor that has both.
 #[derive(Clone, Copy)]
 enum Level {
     Portable,
     #[cfg(target_arch = "x86_64")]
     Avx2,
-    #[cfg(target_arch = "x86_64")]
-    Avx512,
 }
 
 impl Level {
     fn detect() -> Self {
         #[cfg(target_arch = "x86_64")]
-        {
-            if std::arch::is_x86_feature_detected!("avx512f")
-                && std::arch::is_x86_feature_detected!("avx512bw")
-                && std::arch::is_x86_feature_detected!("avx512vl")
-            {
-                return Self::Avx512;
-            }
-            if std::arch::is_x86_feature_detected!("avx2") {
-                return Self::Avx2;
-            }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return Self::Avx2;
         }
         Self::Portable
     }
@@ -762,11 +753,6 @@ impl Level {
             #[cfg(target_arch = "x86_64")]
             Self::Avx2 => unsafe {
                 project_leaf_avx2(product, members, leaf, q, partial, scratch);
-            },
-            // SAFETY: `detect` saw these instructions on this CPU.
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx512 => unsafe {
-                project_leaf_avx512(product, members, leaf, q, partial, scratch);
             },
         }
     }
@@ -791,55 +777,41 @@ impl Level {
             Self::Avx2 => unsafe {
                 scatter_leaf_avx2(product, members, first_image, leaf, images, sums, scratch);
             },
-            // SAFETY: `detect` saw these instructions on this CPU.
-            #[cfg(target_arch = "x86_64")]
-            Self::Avx512 => unsafe {
-                scatter_leaf_avx512(product, members, first_image, leaf, images, sums, scratch);
-            },
         }
     }
 }
 
-macro_rules! compiled_for {
-    ($features:tt, $project:ident, $scatter:ident) => {
-        /// # Safety
-        /// The CPU must support the enabled features.
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = $features)]
-        unsafe fn $project(
-            product: &Product<'_>,
-            members: Range<usize>,
-            leaf: usize,
-            q: &[f64],
-            partial: &mut [f64],
-            scratch: &mut Scratch,
-        ) {
-            product.project_leaf(members, leaf, q, partial, scratch);
-        }
-
-        /// # Safety
-        /// The CPU must support the enabled features.
-        #[cfg(target_arch = "x86_64")]
-        #[target_feature(enable = $features)]
-        unsafe fn $scatter(
-            product: &Product<'_>,
-            members: Range<usize>,
-            first_image: usize,
-            leaf: usize,
-            images: &Images,
-            sums: &mut [[f64; COLUMNS]],
-            scratch: &mut Scratch,
-        ) {
-            product.scatter_leaf(members, first_image, leaf, images, sums, scratch);
-        }
-    };
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn project_leaf_avx2(
+    product: &Product<'_>,
+    members: Range<usize>,
+    leaf: usize,
+    q: &[f64],
+    partial: &mut [f64],
+    scratch: &mut Scratch,
+) {
+    product.project_leaf(members, leaf, q, partial, scratch);
 }
-compiled_for!("avx2", project_leaf_avx2, scatter_leaf_avx2);
-compiled_for!(
-    "avx512f,avx512bw,avx512vl",
-    project_leaf_avx512,
-    scatter_leaf_avx512
-);
+
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scatter_leaf_avx2(
+    product: &Product<'_>,
+    members: Range<usize>,
+    first_image: usize,
+    leaf: usize,
+    images: &Images,
+    sums: &mut [[f64; COLUMNS]],
+    scratch: &mut Scratch,
+) {
+    product.scatter_leaf(members, first_image, leaf, images, sums, scratch);
+}
 
 /// The calling worker's buffers. Nothing that holds them waits on rayon, so a
 /// worker cannot be asked for them twice.

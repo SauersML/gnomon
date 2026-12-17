@@ -62,8 +62,9 @@ const ESTIMATED_KRYLOV_PASSES: f64 = 16.0;
 pub const DEFAULT_LD_WINDOW: usize = 51;
 const DEFAULT_LD_RIDGE: f64 = 1.0e-3;
 const MIN_LD_WEIGHT: f64 = 1.0e-6;
-/// How far below full coverage a marker without a share may lie, for rounding.
-const LD_COVER_TOLERANCE: f64 = 1.0e-10;
+/// How far, for rounding, a share may lie below zero, and the coverage of a marker
+/// without one below full.
+const LD_SHARE_TOLERANCE: f64 = 1.0e-10;
 
 /// Raised when the LD windows and the stream disagree about what variant an index
 /// names; see [`LdWindows`] for how a filter between them pulls them apart.
@@ -3080,6 +3081,11 @@ where
 /// conversion, pairing and solving of a chunk each fan out across threads
 /// while the raw-code ring stays bounded by the pair span plus one chunk.
 const LD_PUSH_CHUNK: usize = 128;
+/// Centres are solved once this many are ready, or the last marker is there, so that
+/// every thread has many groups of windows to solve and none waits long for the last.
+const LD_SOLVE_CHUNK: usize = 4096;
+/// Neighbouring windows solved from one matrix.
+const LD_WINDOWS_TOGETHER: usize = 16;
 
 /// One variant's genotypes in the form the pair kernels consume.
 enum LdVariantCodes {
@@ -3560,9 +3566,9 @@ fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
     (numerator / denominator).max(0.0).min(1.0)
 }
 
-/// Weights the markers of one window by their shares of its independent signal, and
-/// writes the weight of every centre that has this window: `weights[t]` is the centre
-/// at row `first_center + t`.
+/// Weights the markers of each window by their shares of its independent signal, and
+/// writes the weights of its centres. `windows` holds neighbouring ones in order, each
+/// with the first of the centres that have it, whose weights follow each other.
 ///
 /// With r² off the diagonal of `R` and the ridged 1 on it, the shares are the one
 /// `x ≥ 0` that covers every marker, `R·x ≥ 1`, and none more than once that has a
@@ -3571,64 +3577,98 @@ fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
 /// `R·x = 1` alone would give it a negative share and its neighbours too much: with
 /// r² = 0.7 between a marker and two that are independent, −18, 13.7 and 13.7.
 ///
-/// `fill_pairs` writes the strictly lower triangle into a zeroed matrix.
-///
 /// Missing calls make each r² an estimate over different people, and together those
 /// need not form a positive definite system, which is what makes the shares unique.
 /// The ridge then grows tenfold until they do. That ends: no r² exceeds 1, so a ridge
-/// of `size` is enough. The right-hand side grows with the diagonal, so that a marker
-/// linked to none of the others keeps its weight.
-fn solve_ld_system(
-    size: usize,
-    first_center: usize,
-    weights: &mut [f64],
+/// of the window's size is enough. The right-hand side grows with the diagonal, so that
+/// a marker linked to none of the others keeps its weight.
+///
+/// Neighbours hold nearly the same markers. One factorization of all the markers in
+/// `windows` shows that every window is positive definite, as each is a part of it, and
+/// each starts from the markers that had a share in the last one. Where a window starts
+/// decides how soon it is solved, not its shares.
+///
+/// `pair_row(i)` is the first marker that `i` is paired with, and the r² of `i` with
+/// that one and all others before `i`.
+fn solve_ld_windows<'a>(
+    windows: &mut [(usize, &Range<usize>, &mut [f64])],
     ridge: f64,
-    fill_pairs: impl Fn(MatMut<'_, f64>),
+    pair_row: impl Fn(usize) -> (usize, &'a [f64]),
 ) {
-    let mut pairs = Mat::<f64>::zeros(size, size);
-    fill_pairs(pairs.as_mut());
-
-    let mut sharing: Vec<usize> = (0..size).collect();
-    let mut grown = ridge;
-    let mut solved = loop {
-        match solve_shares(pairs.as_ref(), &sharing, grown, ridge) {
-            Some(solved) => break solved,
-            None => grown *= 10.0,
-        }
+    let (Some((_, first, _)), Some((_, last, _))) = (windows.first(), windows.last()) else {
+        return;
     };
-    let full = (1.0 + grown) / (1.0 + ridge);
+    let (start, size) = (first.start, last.end - first.start);
+    let mut pairs = vec![0.0; size * size];
+    for i in 0..size {
+        let (partner, r2) = pair_row(start + i);
+        let near = partner.max(start);
+        for (j, &r2) in (near - start..i).zip(&r2[near - partner..]) {
+            pairs[i * size + j] = r2;
+            pairs[j * size + i] = r2;
+        }
+    }
 
-    // Kim and Park's block pivoting: every marker on the wrong side changes it at once,
-    // and only the last of them where that has stopped helping, so that it ends.
-    let mut shares = vec![0.0; size];
+    let mut has_share = vec![true; size];
+    let definite = solve_shares(&pairs, 0..size, ridge, ridge, &mut has_share).is_some();
+    for (centre, window, weights) in windows {
+        let first_centre = *centre - window.start;
+        let window = window.start - start..window.end - start;
+        let mut grown = ridge;
+        if !definite {
+            let all: Vec<usize> = window.clone().collect();
+            while solve_shared(&pairs, size, &all, grown, ridge).is_none() {
+                grown *= 10.0;
+            }
+        }
+        let shares = solve_shares(&pairs, window, grown, ridge, &mut has_share)
+            .expect("a part of a positive definite system is one");
+        for (weight, share) in weights.iter_mut().zip(&shares[first_centre..]) {
+            *weight = share.max(0.0).sqrt().max(MIN_LD_WEIGHT);
+        }
+    }
+}
+
+/// The shares of the markers in `window`, with the ridge `grown`. `has_share` says which
+/// markers the search starts from, and afterwards which have a share. `None` where those
+/// it starts from have no positive definite system. `pairs` holds the r² of all pairs by
+/// rows as long as `has_share`.
+///
+/// Kim and Park's block pivoting: every marker on the wrong side changes it at once, and
+/// only the last of them where that has stopped helping, so that it ends.
+fn solve_shares(
+    pairs: &[f64],
+    window: Range<usize>,
+    grown: f64,
+    ridge: f64,
+    has_share: &mut [bool],
+) -> Option<Vec<f64>> {
+    let stride = has_share.len();
+    let full = (1.0 + grown) / (1.0 + ridge);
+    let mut shares = vec![0.0; window.len()];
     let (mut fewest, mut patience) = (usize::MAX, 3);
     loop {
+        let sharing: Vec<usize> = window.clone().filter(|&marker| has_share[marker]).collect();
+        let solved = solve_shared(pairs, stride, &sharing, grown, ridge)?;
         shares.fill(0.0);
         for (&marker, &share) in sharing.iter().zip(&solved) {
-            shares[marker] = share;
+            shares[marker - window.start] = share;
         }
-        let mut has_share = vec![false; size];
-        for &marker in &sharing {
-            has_share[marker] = true;
-        }
-        let covered = |marker: usize| -> f64 {
-            sharing
+        let is_wrong = |&marker: &usize| {
+            if has_share[marker] {
+                return shares[marker - window.start] < -LD_SHARE_TOLERANCE * full;
+            }
+            let r2 = &pairs[marker * stride..][..stride];
+            let covered: f64 = sharing
                 .iter()
                 .zip(&solved)
-                .map(|(&other, share)| pairs[(marker.max(other), marker.min(other))] * share)
-                .sum()
+                .map(|(&other, share)| r2[other] * share)
+                .sum();
+            covered < full * (1.0 - LD_SHARE_TOLERANCE)
         };
-        let mut wrong: Vec<usize> = (0..size)
-            .filter(|&marker| {
-                if has_share[marker] {
-                    shares[marker] < 0.0
-                } else {
-                    covered(marker) < full * (1.0 - LD_COVER_TOLERANCE)
-                }
-            })
-            .collect();
+        let mut wrong: Vec<usize> = window.clone().filter(is_wrong).collect();
         if wrong.is_empty() {
-            break;
+            return Some(shares);
         }
         if wrong.len() < fewest {
             (fewest, patience) = (wrong.len(), 3);
@@ -3637,41 +3677,37 @@ fn solve_ld_system(
         } else {
             wrong.drain(..wrong.len() - 1);
         }
-        for &marker in &wrong {
+        for marker in wrong {
             has_share[marker] = !has_share[marker];
         }
-        sharing = (0..size).filter(|&marker| has_share[marker]).collect();
-        solved = solve_shares(pairs.as_ref(), &sharing, grown, ridge)
-            .expect("a part of a positive definite system is one");
-    }
-
-    for (weight, share) in weights.iter_mut().zip(&shares[first_center..]) {
-        *weight = share.sqrt().max(MIN_LD_WEIGHT);
     }
 }
 
-/// The shares of the markers `sharing` when the others have none, or `None` where
-/// their system is not positive definite with the ridge `grown`. `pairs` holds r² below
-/// its diagonal.
+/// The shares of the markers `sharing` when no other has one, or `None` where their
+/// system is not positive definite.
 ///
 /// The factorization and both triangular solves run sequentially, whatever the fit's
-/// parallelism. Windows are already solved concurrently, a task each, and a parallel
-/// factorization nested faer's scheduler inside that one: on a 562k-marker array a
-/// third of the stage's cycles went to threads coordinating with nothing to do. It also
-/// tied the weights to the thread count, because a blocked Cholesky splits its trailing
-/// updates by `Par`. Solved sequentially, every window runs the same arithmetic however
-/// many threads the fit has.
-fn solve_shares(
-    pairs: MatRef<'_, f64>,
+/// parallelism. Windows are already solved concurrently, and a parallel factorization
+/// nested faer's scheduler inside that one: on a 562k-marker array a third of the
+/// stage's cycles went to threads coordinating with nothing to do. It also tied the
+/// weights to the thread count, because a blocked Cholesky splits its trailing updates
+/// by `Par`. Solved sequentially, every window runs the same arithmetic however many
+/// threads the fit has.
+fn solve_shared(
+    pairs: &[f64],
+    stride: usize,
     sharing: &[usize],
     grown: f64,
     ridge: f64,
 ) -> Option<Vec<f64>> {
+    if sharing.is_empty() {
+        return Some(Vec::new());
+    }
     let (size, par) = (sharing.len(), Par::Seq);
     let mut factor = Mat::<f64>::from_fn(size, size, |i, j| match i.cmp(&j) {
         Ordering::Less => 0.0,
         Ordering::Equal => 1.0 + grown,
-        Ordering::Greater => pairs[(sharing[i], sharing[j])],
+        Ordering::Greater => pairs[sharing[j] * stride + sharing[i]],
     });
     let mut memory = MemBuffer::new(llt_factor::cholesky_in_place_scratch::<f64>(
         size,
@@ -3705,7 +3741,7 @@ fn solve_shares(
 /// complete-pairs statistics computed exactly once, when the later of the two
 /// arrives, and reduced to its r² estimate there. A window's system is then
 /// assembled from those cached estimates instead of from a fresh traversal of
-/// the cohort, and factored once for every centre it is the window of.
+/// the cohort, and solved once for every centre it is the window of.
 struct LdWeightStream {
     n_samples: usize,
     windows: LdWindows,
@@ -3863,7 +3899,7 @@ impl LdWeightStream {
         }
     }
 
-    /// Solves every centre whose window is now complete.
+    /// Solves every centre whose window is now complete, once there are enough of them.
     fn solve_ready<P: FitProgressObserver>(
         &mut self,
         progress: &StageProgressHandle<P>,
@@ -3871,6 +3907,9 @@ impl LdWeightStream {
     ) {
         let next = self.next_weight;
         let ready_end = self.windows.ready_end(next, self.pushed);
+        if ready_end - next < LD_SOLVE_CHUNK && self.pushed < self.windows.len() {
+            return;
+        }
         let ridge = self.windows.ridge;
         let rows = &self.rows;
         let rows_base = self.rows_base;
@@ -3888,22 +3927,16 @@ impl LdWeightStream {
             centre += run.len();
         }
 
-        let solve_group = |(centre, window, weights): (usize, &Range<usize>, &mut [f64])| {
-            let first_center = centre - window.start;
-            solve_ld_system(window.len(), first_center, weights, ridge, |mut factor| {
-                for i in 1..window.len() {
-                    let row = &rows[window.start + i - rows_base];
-                    let r2 = &row.r2[window.start - row.first_partner..];
-                    for (j, &r2) in r2.iter().enumerate() {
-                        factor[(i, j)] = r2;
-                    }
-                }
+        let solve = |windows: &mut [(usize, &Range<usize>, &mut [f64])]| {
+            solve_ld_windows(windows, ridge, |marker| {
+                let row = &rows[marker - rows_base];
+                (row.first_partner, &row.r2)
             });
         };
         if parallel {
-            groups.into_par_iter().for_each(solve_group);
+            groups.par_chunks_mut(LD_WINDOWS_TOGETHER).for_each(solve);
         } else {
-            groups.into_iter().for_each(solve_group);
+            groups.chunks_mut(LD_WINDOWS_TOGETHER).for_each(solve);
         }
         progress.increment(ready_end - next);
         self.next_weight = ready_end;
@@ -4276,20 +4309,26 @@ mod tests {
     use std::path::Path;
     use std::sync::Arc;
 
+    /// The weights of all markers of one window by themselves. `system` holds its r².
+    fn window_weights(system: &Mat<f64>, ridge: f64) -> Vec<f64> {
+        let size = system.nrows();
+        let rows: Vec<Vec<f64>> = (0..size)
+            .map(|i| (0..i).map(|j| system[(i, j)]).collect())
+            .collect();
+        let mut weights = vec![0.0; size];
+        solve_ld_windows(&mut [(0, &(0..size), weights.as_mut_slice())], ridge, |i| {
+            (0, &rows[i])
+        });
+        weights
+    }
+
     /// The weight of the marker at row `center`, once the whole window's are checked
     /// against the definition: shares `x ≥ 0` with `R·x ≥ 1`, and `R·x = 1` at every
     /// marker that has one. A positive definite `R` allows no other. `system` holds the
     /// window's r² on both sides of its diagonal.
     fn reference_weight(mut system: Mat<f64>, center: usize, ridge: f64) -> f64 {
         let size = system.nrows();
-        let mut weights = vec![0.0; size];
-        solve_ld_system(size, 0, &mut weights, ridge, |mut lower| {
-            for i in 0..size {
-                for j in 0..i {
-                    lower[(i, j)] = system[(i, j)];
-                }
-            }
-        });
+        let weights = window_weights(&system, ridge);
         let mut grown = ridge;
         loop {
             for i in 0..size {
@@ -4887,18 +4926,10 @@ mod tests {
         // Without a share of its own, these are as if it were not there.
         let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
         for (r2, neighbours) in [(0.7, 2), (0.3, 5)] {
-            let mut weights = vec![0.0f64; neighbours + 1];
-            solve_ld_system(
-                neighbours + 1,
-                0,
-                &mut weights,
-                DEFAULT_LD_RIDGE,
-                |mut lower| {
-                    for row in 1..=neighbours {
-                        lower[(row, 0)] = r2;
-                    }
-                },
-            );
+            let system = Mat::<f64>::from_fn(neighbours + 1, neighbours + 1, |i, j| {
+                if i.min(j) == 0 { r2 } else { 0.0 }
+            });
+            let weights = window_weights(&system, DEFAULT_LD_RIDGE);
             assert_eq!(weights[0], MIN_LD_WEIGHT);
             for &weight in &weights[1..] {
                 assert!((weight - unlinked).abs() < 1.0e-12, "{weights:?}");
@@ -4925,6 +4956,78 @@ mod tests {
             }
             assert!(size < 60 || without > 10, "only {without} without a share");
         }
+    }
+
+    /// To the bit, whether all, none or some of them are positive definite.
+    #[test]
+    fn windows_solved_together_get_the_weights_each_gets_alone() {
+        const MARKERS: usize = 150;
+        const REACH: usize = 9;
+        // No window crosses this marker, so some of those solved together share none.
+        const GAP: usize = 75;
+        let place = |i: usize| i as f64 * 0.9 + ((i * i * 7) % 11) as f64 * 0.3;
+        let field = |i: usize, j: usize| (-(place(i) - place(j)).powi(2) / 8.0).exp();
+        // Without a positive definite system unless the ridge grows.
+        let broken = |i: usize, j: usize| match i.abs_diff(j) {
+            1 => 0.9,
+            2 => [0.2, 0.55, 0.35][i.min(j) % 3],
+            _ => 0.0,
+        };
+        // Only some of the windows solved together are without one.
+        let mixed = |i: usize, j: usize| {
+            if i.max(j) < 36 {
+                broken(i, j)
+            } else {
+                field(i, j)
+            }
+        };
+        let r2s: [&dyn Fn(usize, usize) -> f64; 3] = [&field, &broken, &mixed];
+        let mut without = 0;
+        for (r2, needs_more) in r2s.into_iter().zip([0, MARKERS, 36]) {
+            let run = |i: usize| if i < GAP { 0..GAP } else { GAP..MARKERS };
+            let ranges: Vec<Range<usize>> = (0..MARKERS)
+                .map(|i| i.saturating_sub(REACH).max(run(i).start)..(i + REACH + 1).min(run(i).end))
+                .collect();
+            let rows: Vec<(usize, Vec<f64>)> = (0..MARKERS)
+                .map(|i| {
+                    let first = i.saturating_sub(2 * REACH).max(run(i).start);
+                    (first, (first..i).map(|j| r2(i, j)).collect())
+                })
+                .collect();
+            let mut together = vec![0.0; MARKERS];
+            let mut windows: Vec<(usize, &Range<usize>, &mut [f64])> = ranges
+                .iter()
+                .zip(together.chunks_mut(1))
+                .enumerate()
+                .map(|(centre, (range, weight))| (centre, range, weight))
+                .collect();
+            for windows in windows.chunks_mut(LD_WINDOWS_TOGETHER) {
+                solve_ld_windows(windows, DEFAULT_LD_RIDGE, |i| (rows[i].0, &rows[i].1));
+            }
+            for (centre, range) in ranges.iter().enumerate() {
+                let system = Mat::<f64>::from_fn(range.len(), range.len(), |i, j| {
+                    let ridged = 1.0 + DEFAULT_LD_RIDGE;
+                    if i == j {
+                        ridged
+                    } else {
+                        r2(range.start + i, range.start + j)
+                    }
+                });
+                let definite = FaerLlt::new(system.as_ref(), Side::Lower).is_ok();
+                assert!(definite || centre < needs_more + REACH, "{centre}");
+                assert!(!definite || centre + REACH >= needs_more, "{centre}");
+                let alone = reference_weight(system, centre - range.start, DEFAULT_LD_RIDGE);
+                assert_eq!(together[centre].to_bits(), alone.to_bits(), "{centre}");
+            }
+            without += together
+                .iter()
+                .filter(|&&weight| weight == MIN_LD_WEIGHT)
+                .count();
+        }
+        assert!(
+            without > 0,
+            "every marker has a share, so none was ever exchanged"
+        );
     }
 
     #[test]
