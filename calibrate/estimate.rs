@@ -348,20 +348,30 @@ fn fit_survival(
             format!("Surv({AGE_ENTRY_COLUMN}, {AGE_EXIT_COLUMN}, {event}) ~ {context}{time_wiggle}");
         fit_payload(formula, data, fit_config.clone(), predictor_count(config))
     };
-    let saved = fit_cause(EVENT_COLUMN)?;
     let has_competing_event = column(data, COMPETING_EVENT_COLUMN)
         .iter()
         .zip(column(data, WEIGHT_COLUMN))
         .any(|(&event, &weight)| event == 1.0 && weight > 0.0);
+    // One fit leaves most of a machine's cores idle, so the two events are fitted side by side on
+    // gam's pool, each fanning out as it would alone. Neither sees the other's results.
+    let top_level = gam::parallel::at_top_level();
+    let (saved, competing) = gam::parallel::fan_out(|| {
+        rayon::join(
+            || gam::parallel::with_top_level(top_level, || fit_cause(EVENT_COLUMN)),
+            || {
+                has_competing_event.then(|| {
+                    gam::parallel::with_top_level(top_level, || fit_cause(COMPETING_EVENT_COLUMN))
+                })
+            },
+        )
+    });
     // The target event's model stands on its own: without the competing one it still gives net risk,
     // and it keeps the reason why there is no absolute risk.
-    let competing = if !has_competing_event {
-        CompetingFit::None
-    } else {
-        match fit_cause(COMPETING_EVENT_COLUMN) {
-            Ok(payload) => CompetingFit::Fitted(payload),
-            Err(error) => CompetingFit::Refused(error.to_string()),
-        }
+    let saved = saved?;
+    let competing = match competing {
+        None => CompetingFit::None,
+        Some(Ok(payload)) => CompetingFit::Fitted(payload),
+        Some(Err(error)) => CompetingFit::Refused(error.to_string()),
     };
     Ok((saved, competing))
 }
