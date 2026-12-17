@@ -1065,8 +1065,10 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
         let error = variants(build).unwrap_err();
         assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
     }
-    // What the user states for the genotypes stands over what they show.
-    assert_eq!((plink(Some(Grch38))?, variants(Some(Grch38))?), (vec![1], vec![1]));
+    // What the user states goes before the header, and not before a position.
+    assert_eq!(variants(Some(Grch38))?, vec![1]);
+    let error = plink(Some(Grch38)).unwrap_err();
+    assert!(error.contains("1:249000000") && error.contains("--build"), "{error}");
 
     // Both builds have these positions, and nothing else tells the build of either file.
     fs::write(cohort.with_extension("bim"), "1 a 0 100 G A\n1 b 0 200 G A\n")?;
