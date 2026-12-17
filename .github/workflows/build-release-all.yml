@@ -2,10 +2,10 @@ name: Build and Release All
 
 # One run tests a commit in full, builds it for every platform, publishes it as a prerelease and
 # installs that prerelease on every platform. A green run is what a build needs to become the
-# default download. Started by hand for a commit that is to be released, and once a night.
+# default download. Started by hand for a commit that is to be released, and once a week.
 on:
   schedule:
-    - cron: '23 8 * * *'
+    - cron: '23 8 * * 1'
   workflow_dispatch:
 
 env:
@@ -23,7 +23,7 @@ permissions:
   contents: write
 
 jobs:
-  # At night a commit that already had its run is left alone.
+  # The weekly run leaves a commit alone that already had its run.
   moved:
     name: Look for an earlier run
     runs-on: ubuntu-latest
