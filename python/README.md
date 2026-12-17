@@ -11,6 +11,9 @@ binary.
 pip install gnomon-pgs
 ```
 
+There are wheels for Linux and macOS, on x86-64 and on ARM. Those for x86-64 need a
+processor with AVX2. Elsewhere `pip` builds from source, which needs nightly Rust.
+
 ## API
 
 ```python

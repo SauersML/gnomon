@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "gnomon-pgs"
-version = "0.2.0"
+version = "0.3.0"
 description = "Python bindings for SauersML/gnomon, an engine for polygenic scores."
 readme = "README.md"
 license = "AGPL-3.0-or-later"
