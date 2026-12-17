@@ -189,6 +189,13 @@ struct Rows {
 }
 
 impl Rows {
+    /// Lets go of every row and keeps the memory, which the next ones then need not ask for again.
+    fn clear(&mut self) {
+        self.codes.clear();
+        self.digits.clear();
+        self.dosed = false;
+    }
+
     /// Moves the codes, of `people` a row, to the end of the dosages.
     fn dose(&mut self, people: usize) {
         for row in self.codes.chunks_exact(people.div_ceil(4)) {
@@ -1708,9 +1715,9 @@ impl Held {
             pos: std::mem::take(&mut self.pos),
             alleles: std::mem::take(&mut self.alleles),
             record: std::mem::take(&mut self.record),
-            calls: if std::mem::take(&mut self.calls.dosed) {
+            calls: if self.calls.dosed {
                 Calls::Dosed {
-                    digits: std::mem::take(&mut self.calls.digits),
+                    digits: Cow::Borrowed(&self.calls.digits),
                 }
             } else {
                 Calls::Hard {
@@ -1719,7 +1726,7 @@ impl Held {
                 }
             },
         })?;
-        self.calls.codes.clear();
+        self.calls.clear();
         Ok(())
     }
 }
@@ -2664,6 +2671,10 @@ mod tests {
         held.push(&codes, 0, 6);
         assert!(held.dosed && held.codes.is_empty());
         assert_eq!(held.digits, [&of_codes[..], &digits, &of_codes].concat());
+        // The next batch starts with neither the dosages of this one nor its kind of calls.
+        held.clear();
+        held.push(&codes, 0, 6);
+        assert!(!held.dosed && held.codes == codes.codes && held.digits.is_empty());
     }
 
     /// The quick reading of a BCF's float is the one by its shortest decimal, wherever it gives one.

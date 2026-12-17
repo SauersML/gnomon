@@ -309,7 +309,7 @@ impl CallSource for PgenCalls {
             let record = self.filesets[row.fileset as usize].header.record_len(row.record);
             calls + record.map_or(self.stride, |len| len as usize)
         };
-        let mut codes = Vec::new();
+        let (mut codes, mut digits) = (Vec::new(), Vec::new());
         let mut rest = &found.rows[..];
         while !rest.is_empty() {
             let (taken, dosages) = next_batch(rest, budget, dosed, len);
@@ -317,11 +317,13 @@ impl CallSource for PgenCalls {
             rest = tail;
             self.fetch(rows, &records)?;
             let calls = if dosages {
-                let mut digits = vec![0i32; taken * people];
+                digits.resize(taken * people, 0);
                 self.decode(rows, &records, &mut digits, people, |decoding, row, digits| {
                     self.dosages(decoding, row, digits)
                 })?;
-                Calls::Dosed { digits }
+                Calls::Dosed {
+                    digits: Cow::Borrowed(&digits[..]),
+                }
             } else {
                 codes.resize(taken * self.stride, 0);
                 self.decode(rows, &records, &mut codes, self.stride, |decoding, row, codes| {
