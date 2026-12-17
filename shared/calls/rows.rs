@@ -183,10 +183,9 @@ impl Table {
                 (chrom, pos, first, second, fields.filter.map_or("", filters::failed))
             }
         };
-        let ignored = matches!(self, Self::Bim) && pos.parse::<i64>().is_ok_and(|pos| pos < 0);
         let pos = match pos.parse::<u32>() {
             Ok(pos) => Some(pos),
-            Err(_) if ignored => None,
+            Err(_) if matches!(self, Self::Bim) && pos.parse::<i64>().is_ok_and(|pos| pos < 0) => None,
             Err(_) => return Err(format!("'{pos}' is not a position")),
         };
         Ok(Some(Listed {
@@ -197,6 +196,28 @@ impl Table {
             failed,
         }))
     }
+}
+
+/// The chromosome and the position on a `.bim` line, or `None` for one that [`Table::read`] has to
+/// judge: any that is not six columns of ASCII with one space or tab between them.
+fn place(line: &[u8]) -> Option<(&[u8], u32)> {
+    let mut fields = line.split(u8::is_ascii_whitespace);
+    let mut next = || fields.next().filter(|field| !field.is_empty());
+    let [chrom, _, _, pos, _, _] = [next()?, next()?, next()?, next()?, next()?, next()?];
+    let pos = std::str::from_utf8(pos).ok()?.parse().ok()?;
+    line.is_ascii().then_some((chrom, pos))
+}
+
+/// Whether `pos` is among the ascending `wanted`. `near` is where the search before it ended: rows
+/// mostly ascend, so the next one's place is close by.
+fn holds(wanted: &[u32], near: &mut usize, pos: u32) -> bool {
+    if *near > 0 && wanted[*near - 1] >= pos {
+        *near = 0;
+    }
+    let ahead = &wanted[*near..];
+    let close = ahead.iter().take(8).position(|&held| held >= pos);
+    *near += close.unwrap_or_else(|| ahead.partition_point(|&held| held < pos));
+    wanted.get(*near) == Some(&pos)
 }
 
 /// What one part of a table holds.
@@ -224,8 +245,19 @@ impl Part {
         let mut label = String::new();
         let mut number = 0u32;
         let mut positions: &[u32] = &[];
+        let mut near = 0;
         for line in text.split_inclusive(|&byte| byte == b'\n') {
             part.lines += 1;
+            // Most rows of a whole genome have no weight, and end here.
+            if let (Table::Bim, Keep::At(_), Some((_, highest))) = (table, keep, part.chroms.get_mut(number as usize))
+                && let Some((chrom, pos)) = place(line)
+                && chrom == label.as_bytes()
+                && !holds(positions, &mut near, pos)
+            {
+                *highest = pos.max(*highest);
+                part.records += 1;
+                continue;
+            }
             let listed = match table.read(line) {
                 Ok(Some(listed)) => listed,
                 Ok(None) => continue,
@@ -252,7 +284,7 @@ impl Part {
             if part.chroms.is_empty() || listed.chrom != label {
                 let named = Chrom::parse(listed.chrom);
                 match keep {
-                    Keep::At(wanted) => positions = wanted.on(&named),
+                    Keep::At(wanted) => (positions, near) = (wanted.on(&named), 0),
                     Keep::Loci => extend(&mut part.loci, &Chrom::of_locus(listed.chrom), &[]),
                     Keep::All => {}
                 }
@@ -267,7 +299,7 @@ impl Part {
             let highest = &mut part.chroms[number as usize].1;
             *highest = pos.max(*highest);
             match keep {
-                Keep::At(_) if positions.binary_search(&pos).is_err() => continue,
+                Keep::At(_) if !holds(positions, &mut near, pos) => continue,
                 Keep::Loci => {
                     let rows = part.alts.last().map_or(1, |&alts| usize::from(alts));
                     let (_, held) = part.loci.last_mut().expect("the row's chromosome has a run");
@@ -453,4 +485,46 @@ pub(super) fn for_each_text(
         text.consume(whole);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pass for some positions keeps the rows that a pass for all has there, in whatever order they
+    /// come and however their lines are written, and refuses the lines that one refuses.
+    #[test]
+    fn a_pass_for_some_positions_keeps_what_a_pass_for_all_has_there() {
+        let wanted: Positions = (0..40u8).map(|at| (Chrom::Number(1 + at % 2), 7 * u32::from(at) % 50)).collect();
+        let mut text = String::new();
+        for index in 0..600u32 {
+            // Ascending, then anywhere, then descending.
+            let pos = [index / 4, index * 37 % 50, (600 - index) / 4][index as usize / 200];
+            let label = ["1", "chr1", "2", "3"][index as usize / 23 % 4];
+            text += &match index % 9 {
+                0 => format!("{label}  v{index}\t0 {pos} A\tG\n"),
+                1 => format!("\t{label}\t\u{e9}{index}\t0\t{pos}\tA\tG\r\n"),
+                2 => format!("{label}\tv{index}\t0\t-{}\tA\tG\n", pos + 1),
+                3 => "\n".to_string(),
+                _ => format!("{label}\tv{index}\t0\t{pos}\tA\t{}\n", ["0", "CT"][index as usize % 2]),
+            };
+        }
+        let told = |part: &Part| -> Vec<(Chrom, u32, u32, String)> {
+            let alleles = |row: &Row| part.alleles[row.alleles..][..(row.lengths.0 + row.lengths.1) as usize].to_string();
+            part.rows.iter().map(|row| (part.chroms[row.chrom as usize].0.clone(), row.pos, row.record, alleles(row))).collect()
+        };
+        let all = Part::read(text.as_bytes(), Table::Bim, Keep::All);
+        let some = Part::read(text.as_bytes(), Table::Bim, Keep::At(&wanted));
+        assert_eq!((all.lines, all.records, &all.chroms), (some.lines, some.records, &some.chroms));
+        let mut expected = told(&all);
+        expected.retain(|(chrom, pos, ..)| wanted.on(chrom).contains(pos));
+        assert!(expected.len() > 100 && expected.len() < all.rows.len());
+        assert_eq!(told(&some), expected);
+
+        for bad in [&b"1\tv\t0\t3\tA\n"[..], b"1\tv\t0\tx\tA\tG\n", b"1\t\xff\t0\t3\tA\tG\n"] {
+            let text = [&b"1\tv\t0\t3\tA\tG\n"[..], bad].concat();
+            let part = Part::read(&text, Table::Bim, Keep::At(&wanted));
+            assert_eq!(part.bad.map(|(line, _)| line), Some(2), "{}", String::from_utf8_lossy(bad));
+        }
+    }
 }
