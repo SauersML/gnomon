@@ -103,7 +103,11 @@ fn build_table<const W: usize>(terms: &[RowTerms<W>], table: &mut [[i64; W]; 256
 fn extend_table<const W: usize, const DONE: usize>(terms: &RowTerms<W>, table: &mut [[i64; W]; 256]) {
     for code in (0..4).rev() {
         for entry in 0..DONE {
-            table[code * DONE + entry] = plus(table[entry], &terms[code]);
+            let mut sum = table[entry];
+            for lane in 0..W {
+                sum[lane] = sum[lane].wrapping_add(terms[code][lane]);
+            }
+            table[code * DONE + entry] = sum;
         }
     }
 }
@@ -148,11 +152,24 @@ fn look_up<const W: usize, const G: usize>(tables: &[[i64; W]], keys: &[u8], sum
     }
 }
 
-/// `a + b` lane by lane, as one vector, so that a sum stays in registers whatever the optimizer makes
-/// of the loop around it.
+/// `a + b` lane by lane: whole vectors at the widths blocks take, so that a sum stays in one
+/// register whatever the optimizer makes of the loop around it.
 #[inline(always)]
-pub(crate) fn plus<const W: usize>(a: [i64; W], b: &[i64; W]) -> [i64; W] {
-    (Simd::from_array(a) + Simd::from_array(*b)).to_array()
+fn plus<const W: usize>(mut a: [i64; W], b: &[i64; W]) -> [i64; W] {
+    if W % 8 == 0 {
+        for (a, b) in a.as_chunks_mut::<8>().0.iter_mut().zip(b.as_chunks::<8>().0) {
+            *a = (Simd::from_array(*a) + Simd::from_array(*b)).to_array();
+        }
+    } else if W % 4 == 0 {
+        for (a, b) in a.as_chunks_mut::<4>().0.iter_mut().zip(b.as_chunks::<4>().0) {
+            *a = (Simd::from_array(*a) + Simd::from_array(*b)).to_array();
+        }
+    } else {
+        for lane in 0..W {
+            a[lane] = a[lane].wrapping_add(b[lane]);
+        }
+    }
+    a
 }
 
 /// A packed lane's sum and its count of missing calls, which holds the low `count_bits` bits.
