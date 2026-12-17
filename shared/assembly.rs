@@ -80,6 +80,14 @@ impl Reach {
         let (chromosome, (last, _)) = chromosomes.find(|(_, (last, lengths))| **last > u64::from(length(build, *lengths)))?;
         Some(format!("{}:{last} is past the end of that chromosome in {build}", Chrom::Number(chromosome)))
     }
+
+    /// What helps where [`find_build`] gives none for these positions, in a use that takes genotypes on
+    /// `target`. Stating a build helps only if it has every position.
+    pub(crate) fn way_out(&self, target: &str) -> String {
+        let fits = [GenomeBuild::Grch37, GenomeBuild::Grch38].into_iter().find(|build| self.past_end(*build).is_none());
+        let state = fits.map(|build| format!("If they are on {build}, pass --build {build}. ")).unwrap_or_default();
+        format!("{state}If a position named here is wrong, correct it or take that variant out. Otherwise convert the genotypes to {target} first")
+    }
 }
 
 /// What is known of the build that the positions of a file are on.

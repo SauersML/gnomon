@@ -172,7 +172,8 @@ impl Evidence {
             }
             if let Known::Neither(why) | Known::AtOdds(why) = known {
                 return Err(format!(
-                    "the model is on {model}, and the build of the genotypes is not clear: {why}. Convert them to {model} first, or state their build with --build"
+                    "the model is on {model}, and the build of the genotypes is not clear: {why}. {}",
+                    self.reach.way_out(&model.to_string())
                 ));
             }
         }
@@ -899,8 +900,16 @@ mod tests {
         assert!(end_of_37.check_build(Some("GRCh38"), None, None).is_err());
         assert!(end_of_37.check_build(Some("GRCh37"), None, None).is_ok());
         let refused = end_of_37.check_build(Some("GRCh38"), None, grch38).unwrap_err();
-        assert!(end_of_37.check_build(Some("GRCh38"), grch38, None).is_err());
         assert!(refused.contains("on GRCh38 (by the contig lengths of the header), but 1:249000000"), "{refused}");
+        assert!(refused.contains("pass --build GRCh37"), "{refused}");
+        assert!(end_of_37.check_build(Some("GRCh38"), grch38, None).is_err());
+        // No build has this one, so stating one is no way out.
+        let nowhere = evidence(&with(snps(400), &[key("1", 250_000_000, "A", "G")]));
+        for (stated, header) in [(None, None), (grch38, None), (None, grch38)] {
+            let refused = nowhere.check_build(Some("GRCh38"), stated, header).unwrap_err();
+            assert!(refused.contains("1:250000000") && refused.contains("take that variant out"), "{refused}");
+            assert!(!refused.contains("pass --build"), "{refused}");
+        }
         let end_of_38 = evidence(&with(snps(400), &[key("chr3", 198_100_000, "A", "G")]));
         assert!(end_of_38.check_build(Some("GRCh37"), None, None).is_err());
         assert!(end_of_38.check_build(Some("GRCh38"), None, None).is_ok());
