@@ -364,7 +364,7 @@ fn calls_that_failed_a_filter_count_or_are_missing() {
         let open = || VariantCalls::open(&path).unwrap().with_reference(&genome).unwrap();
         for (source, missing, sums) in [
             (open(), [0, 0], [221_061.0, 222_222.0]),
-            (open().failed_calls_missing(), [4, 4], [11.0, 22.0]),
+            (open().failed_calls_missing(true), [4, 4], [11.0, 22.0]),
         ] {
             let scored = scores(source, table, &Options::default()).unwrap();
             assert_eq!(numbers(&scored), (vec![6], missing.to_vec(), sums.to_vec()), "{path:?}");

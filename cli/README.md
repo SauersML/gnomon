@@ -27,15 +27,19 @@ every file and column. More on each step:
   leaves the input's directory alone. Without it, outputs go beside the genotypes, or to
   the working directory for remote genotypes and for `train` and `infer`.
 - **`--build 37|38`** names the genome build. PLINK 2 (`.pgen`) input needs it.
-- **Consumer DNA text files** (23andMe, AncestryDNA) are converted to a PLINK fileset, which
-  `score`, `project`, `sex` and `all` share and keep in `<GENOTYPES>.gnomon_cache`, or in
-  `gnomon_score_cache` beside `PREFIX`.
+- **Consumer DNA text files** (23andMe, AncestryDNA) end in `.txt` or `.csv`, or in `.txt.gz` or
+  `.csv.gz`. A `.zip` is read too when it holds one such file. They are converted to a PLINK
+  fileset, which `score`, `project`, `sex` and `all` share and keep in `<GENOTYPES>.gnomon_cache`,
+  or in `gnomon_score_cache` beside `PREFIX`.
 - **Standard output** carries results only: the path of the command's main file (one line for
   each phase of `all`), or the JSON of `model-keys` and `correctability`. Progress and errors go to
   standard error.
 - **`--absent-is-reference`**, for `project` and `all`, says that everyone has the reference allele
   at the model's variants that the genotypes lack. A file that lists only variant sites is not
   projected without it.
+- **`--set-failed-calls-missing`**, for `score`, `project`, `sex` and `all`, leaves the calls of VCF,
+  BCF and `.pvar` records missing [that failed a filter](../score/README.md#records-that-failed-a-filter).
+  Without it they count, and the run says how many there were.
 - **Exit status** is 0 for success, 1 when the run failed, and 2 when the command line is
   wrong. A failed `all` still finishes the other phases, and names those that failed.
 - **`gnomon --version`** prints the version and the release the binary came from.

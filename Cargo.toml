@@ -36,7 +36,7 @@ name = "convert_genome"
 path = "cli/convert_genome.rs"
 
 [dependencies]
-gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "b9eb391be3b7918a17e0433998addce0732646af" }
+gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "6c3e7312b4a0735cf11f2e074a4b52df21fdc50e" }
 ahash = "0.8.12"
 clap = { version = "4.5.48", features = ["derive"] }
 memmap2 = "0.9.8"
@@ -73,10 +73,11 @@ serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
 sysinfo = "0.30.12"
 
 # Built-in model download and caching
-ureq = "2.10"
+ureq = { version = "2.10", features = ["proxy-from-env"] }
 sha2 = "0.10"
 hex = "0.4"
 zstd = "0.13"
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 dirs = "6.0"
 
 convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "c0b34ed34a354030270fb9f2bf745caf3f235e06" }
@@ -111,11 +112,10 @@ unreachable_code = "deny"
 
 [dev-dependencies]
 # Only to build a dominated-plateau refusal in calibrate's error-mapping test; same rev as gam.
-gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "b9eb391be3b7918a17e0433998addce0732646af" }
+gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "6c3e7312b4a0735cf11f2e074a4b52df21fdc50e" }
 rand = "0.10.0"
 tempfile = "3.21"
 reqwest = { version = "0.12.8", default-features = false, features = ["blocking", "rustls-tls"] }
-zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 noodles-bgzf = "0.43.0"
 
 [[test]]

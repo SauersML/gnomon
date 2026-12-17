@@ -1,7 +1,7 @@
 # Sex inference
 
 ```
-gnomon sex GENOTYPES [--build 37|38] [--out PREFIX]
+gnomon sex GENOTYPES [--build 37|38] [--out PREFIX] [--set-failed-calls-missing]
 ```
 
 Reads each sample's sex from its X and Y genotypes and writes `PREFIX.sex.tsv`
@@ -65,11 +65,13 @@ XXY, a lost Y, two mixed samples, or a long homozygous X.
 - **Calls without a read.** Joint calling may write `0/0` for a person without a single read. A call
   of the reference allele alone with a depth (DP) of 0 is missing, by the same rule as
   [in a score](../score/README.md), and the run says how many there are.
+- **Records that failed a filter.** Their calls count, and the run says how many there are.
+  `--set-failed-calls-missing` leaves them missing, [as in a score](../score/README.md#records-that-failed-a-filter).
 - **Damaged files.** Refused: a file that ends early, a VCF or BCF record without one call for each
   sample or with a call of an allele that it does not list, and a `.bed` or `.pgen` that does not fit
   its other files.
 
 ## Library
 
-`terms::infer_sex_to_tsv` writes the table at its default path, `infer_sex_to_tsv_at` at a given
-one, and `infer_first_sample_sex` returns the first sample's `Sex`.
+`terms::infer_sex_to_tsv` writes the table, and `infer_first_sample_sex` returns the first sample's
+`Sex`.

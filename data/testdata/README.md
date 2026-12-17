@@ -26,3 +26,11 @@ Regenerate from the chrX/Y SNP VCF and its .psam (`xysnp` on the cluster):
       | bcftools view -Oz -o xy_sex.vcf.gz
     plink2 --vcf xy_sex.vcf.gz --update-sex sex.txt --make-pgen --out xy_sex
     plink2 --pfile xy_sex --make-bed --out xy_sex
+
+`pca.{bed,bim,fam}`: 240 made-up people in four groups, 2,000 variants, no missing
+call. `pca.eigenvec` and `pca.eigenval` are the exact components PLINK v2.0.0-a.7.4LM
+finds in them; `components_are_those_of_plink2` in `map/fit.rs` holds both
+solvers of a fit against them. Regenerate with
+
+    python3 scripts/gen_pca_fixture.py pca
+    plink2 --bfile pca --pca 3 --out pca

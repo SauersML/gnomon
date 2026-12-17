@@ -1518,8 +1518,8 @@ impl VariantCalls {
     }
 
     /// The same rows, with every call missing in those of records that failed a filter.
-    pub fn failed_calls_missing(self) -> Self {
-        Self { failed_missing: true, ..self }
+    pub fn failed_calls_missing(self, missing: bool) -> Self {
+        Self { failed_missing: missing, ..self }
     }
 
     /// The same rows, and those inside a gVCF's blocks with the bases of the genome in the FASTA file
@@ -2326,7 +2326,10 @@ mod tests {
                 let expected = records.iter().flat_map(|(_, dosages, calls)| calls.as_ref().filter(|_| hard).unwrap_or(dosages));
                 assert_eq!(given, expected.map(|row| row.to_vec()).collect::<Vec<_>>(), "{}, calls alone: {hard}", path.display());
                 let said = source.said.lock().expect("no pass failed").clone();
-                assert!(said.len() == 1 && said[0].starts_with("11 call(s) of 5 person(s) at 6 site(s)"), "{said:?}");
+                // Only dosages come from the GP at 1:700, which adds up to a half.
+                let short = (!hard).then_some("1 call(s) at 1 site(s) have a GP that adds up to less than 0.9");
+                let notes: Vec<&str> = short.into_iter().chain(["20 call(s) of 5 person(s) at 11 site(s) are missing"]).collect();
+                assert!(said.len() == notes.len() && said.iter().zip(notes).all(|(said, note)| said.starts_with(note)), "{said:?}");
             }
         }
         // Whose calls they are is told once each, whichever part of the file has them.
@@ -2572,7 +2575,7 @@ mod tests {
                 assert_eq!(calls(&mut source), [&passed[..], &others].concat(), "{}", path.display());
                 assert_eq!(source.failed_filters(), Some(&failed));
                 let missing = others.map(|(position, _)| (position, none.to_vec()));
-                let mut source = open().failed_calls_missing();
+                let mut source = open().failed_calls_missing(true);
                 assert_eq!(calls(&mut source), [&passed[..], &missing].concat(), "{}", path.display());
                 assert_eq!(source.failed_filters(), Some(&failed));
             }

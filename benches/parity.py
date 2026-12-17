@@ -10,9 +10,11 @@
     python3 benches/parity.py --list               the cases
     python3 benches/parity.py --compare A.sscore B.sscore    two outputs you already have
 
-Scores must equal the exact answers that parity_data.py works out, and agree with plink2. Other
+Scores must equal the exact answers that parity_data.py works out, and agree with plink2. So must the PCs
+of some small fits, with --ld and --markers too, as far as the solver promises. Other
 results are held to plink2, to what the data was made from, or to another run that must give the same:
-another format, one thread, one person alone. Nothing excuses a case. The exit code is 1 if one fails.
+another format, one thread, one person alone. Projections must be the least squares over the calls of
+each person, worked out again here from the model file. Nothing excuses a case. The exit code is 1 if one fails.
 A case is "right" only if something independent checked it. One that nothing checks has only "ran".
 
 With --old, the report also has that version's time and memory, and names the results that changed. A
@@ -24,15 +26,17 @@ new, old, and so on. The report has the processor type, the median and every sin
 When you change the command line or an output file, change COMMANDS or OUTPUTS in the same commit, and
 put the old form in OLD_WORDS or OLD_OUTPUTS. An input that must be refused is a case with
 refuses=True. Needs Python 3.6 or later and nothing else; plink2 is downloaded on Linux when it is not
-on PATH.
+on PATH, and so are three score files of the PGS Catalog. Without them their cases have "not run".
 """
 import argparse
 import array
 import filecmp
 import gzip
 import hashlib
+import itertools
 import json
 import math
+import operator
 import os
 import platform
 import re
@@ -43,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import zipfile
 
 import parity_data
@@ -68,21 +73,23 @@ OLD_WORDS = {"sex": "terms --sex", "--sites-window": "--sites_window", "--bp-win
 OUTPUTS = {
     "score": {"scores": "out.sscore"},
     "fit": {"pcs": "{stem}.hwe_scores.bin", "variance": "{stem}.hwe_summary.tsv"},
-    "project": {"pcs": "{stem}.projection_scores.bin"},
+    "project": {"pcs": "{stem}.projection_scores.bin", "quality": "{stem}.projection_scores.quality.tsv"},
     "terms": {"sex": "out.sex.tsv"},
-    "all": {"scores": "out.sscore", "pcs": "out.projection_scores.bin", "sex": "out.sex.tsv"},
+    "all": {"scores": "out.sscore", "pcs": "out.projection_scores.bin", "quality": "out.projection_scores.quality.tsv", "sex": "out.sex.tsv"},
     "infer": {"predictions": "predictions.tsv"},
 }
-OLD_OUTPUTS = {}
+OLD_OUTPUTS = {command: {kind: path for kind, path in OUTPUTS[command].items() if kind != "quality"} for command in ("project", "all")}
 
 # Largest difference from the old version that is not a change, relative to the largest magnitude in the column.
-TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "variance": 1e-6, "sex": 1e-9,
+TOLERANCE = {"scores": 0.0, "unmatched": 0.0, "blocks": 0.0, "pcs": 1e-6, "quality": 6e-5, "variance": 1e-6, "sex": 1e-9,
              "predictions": 1e-4}
 PERCENT_TOLERANCE = 2e-7  # of a percentage, which is worked out and printed in single precision
 ALONE_TOLERANCE = 1e-12  # for PCs, with other people in the file or in another format
+LEAST_SQUARES_TOLERANCE = 1e-9  # for projected PCs, against the least squares worked out here
 PLINK2_TOLERANCE = 2e-5  # plink2 prints six significant digits
 DOSAGE_TOLERANCE = 5e-4  # and stores dosages in steps of 1/16384
 MODEL_TOLERANCE = 0.5  # typical error of a prediction, as a share of how much the true risks vary
+AXIS_TOLERANCE = 1e-8  # share of a PC's variance off the true axis; the solver stops at a residual of 1e-6
 PCA_TOLERANCE = 1e-3  # share of a PC's variance outside the space of plink2's PCs; plink2's solver is approximate
 
 # ------------------------------------------------------------------ the cases
@@ -108,12 +115,16 @@ class Case(object):
 def cases():
     out = []
 
-    def add(*args, **kwargs):
-        out.append(Case(*args, **kwargs))
+    def add(name, size, *args, **kwargs):
+        assert all((case.name, case.size) != (name, size) for case in out), name
+        out.append(Case(name, size, *args, **kwargs))
 
     def score(geno, table, flags=""):
         return [("score", {"geno": geno, "score": table}, flags)]
 
+    # As the PGS Catalog serves them: one that names no build of its own, one with indels, one with X.
+    for name in sorted(REAL):
+        add("score/%s.bed" % name, "small", score(name + ".bed", name + ".txt.gz"), truth=name + ".expected")
     formats = ["split.bed", "joined.pgen", "joined.vcf", "joined_bgz.vcf.gz", "joined_gz.vcf.gz", "joined.bcf",
                "split.vcf", "shuffled.bed", "beds"]
     joined = "--pfile joined"
@@ -124,11 +135,16 @@ def cases():
         other = "joined.vcf" if geno == "split.bed" else "split.bed"
         for name, flags in [("catalog", ""), ("catalog-keep-sums", "--keep half.txt --emit-components")]:
             add("score/%s/%s" % (geno, name), "small", score(geno, "catalog", flags), like=score(other, "catalog", flags))
-        add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"},
-            refuses="not position-sorted" if geno == "shuffled.bed" else None)
-    add("score/dosage.vcf/clean", "small", score("dosage.vcf", "clean.tsv"),
-        plink2=("--vcf dosage.vcf dosage=DS", "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
-    add("score/known.bed", "small", score("known.bed", "known_scores"), truth="known.expected", says=["calls they need disagree"])
+        add("terms/%s" % geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"})
+    for kind in ["vcf", "bcf"]:
+        add("score/dosage.%s/clean" % kind, "small", score("dosage." + kind, "clean.tsv"),
+            plink2=("--%s dosage.%s dosage=DS" % (kind, kind), "clean.tsv", "", DOSAGE_TOLERANCE), truth="dosage.expected")
+    add("score/limits.vcf", "small", score("limits.vcf", "limits.tsv"), truth="limits.expected", says=["more than two alleles"])
+    add("score/men.vcf", "small", score("men.vcf", "x_site.tsv"), refuses="from 0 to 2", says=["X:5000000"])
+    add("score/phred.vcf", "small", score("phred.vcf", "x_site.tsv"), refuses="phred-scaled", says=["X:5000000"])
+    add("score/named_phred.vcf", "small", score("named_phred.vcf", "x_site.tsv"), truth="named_phred.expected", says=["calls GP phred-scaled"])
+    add("score/par.bed", "small", score("par.bed", "par.tsv"), truth="par.expected")
+    add("score/known.bed", "small", score("known.bed", "known_scores"), truth="known.expected", says=["disagree"])
     add("score/folder.bed", "small", score("folder.bed", "known_scores"), truth="known.expected")  # beside folder/, with other calls
     for geno in ["haploid.vcf", "haploid.bed", "haploid_ds.vcf", "haploid_ds_only.vcf"]:
         add("score/" + geno, "small", score(geno, "haploid.tsv"), truth=stem(geno) + ".expected",
@@ -192,6 +208,11 @@ def cases():
         if geno != "vcfs":  # score reads one VCF, not a folder of them
             add("all/%s" % geno, "small", projected(geno)[:1] + [("all", {"geno": geno, "score": "clean.tsv"}, "")],
                 like=projected(geno), truth={"scores": "clean.expected", "sex": "sex.txt"})
+    for geno, told in [("unread.vcf", "has no data for them"), ("joined_phred.vcf", "GP is not read")]:  # the calls of joined.vcf, written in other ways
+        add("score/" + geno, "small", score(geno, "clean.tsv"), truth="clean.expected", says=[told])
+        add("terms/" + geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"})
+        for what, steps in [("fit", lambda geno: [fit(geno, listed)]), ("project", projected)]:
+            add("%s/%s" % (what, geno), "small", steps(geno), like=steps("joined.vcf"))
     add("fit/split.bed/one-thread", "small", [fit("split.bed")], like=[fit("split.bed")], threads=1)
     # A screen must give what the people and sites give that pass it by counting.
     for name, flags, same in [
@@ -200,8 +221,10 @@ def cases():
             ("everything", "--keep half.txt --list sites.txt --maf 0.02 --ld --bp-window 100000",
              "--keep half.txt --list half_screened.txt --ld --bp-window 100000")]:
         for what, then in [("fit", []), ("project", [("project", {"geno": "split.bed"}, "")])][:2 if "--ld" in flags else 1]:
+            exact = what == "fit" and name in ("all-sites", "ld-sites", "markers", "everything")
             add("%s/split.bed/%s" % (what, name), "small", [fit("split.bed", flags)] + then,
-                like=[fit("split.bed", same)] + then if same else None)
+                like=[fit("split.bed", same)] + then if same else None,
+                truth={"pcs": name + ".axes", "variance": name + ".variance"} if exact else None)
 
     # The last fit is on 100 markers, where one person lacks more calls than people do on average.
     project = lambda geno: ("project", {"geno": geno}, "")
@@ -333,6 +356,27 @@ PLINK2_URL = "https://s3.amazonaws.com/plink2-assets/alpha7/plink2_linux_avx2_20
 PLINK2_SHA256 = "08c552f0a1a8f87bd4674580d188540e934b7fefaaa7d42ed9b1b31a7a0f167e"
 
 
+REAL_URL = "https://ftp.ebi.ac.uk/pub/databases/spot/pgs/scores/%s/ScoringFiles/Harmonized/%s_hmPOS_GRCh38.txt.gz"
+REAL = {"PGS000001": "27ce4c57928a9dc40ddb982c899012d66b88d2d3fcae8f84aecdc48279f5615e",
+        "PGS000004": "68d7894cec4ddc5294c3b24294aae021b8187350ba589ea8acde8ba88d33c191",
+        "PGS000662": "ea9528852aaaf4ec9cefb1772e823e8d438836ca5570b784f505139c32333a5b"}
+
+
+def fetch(url, checksum):
+    """A file from the net, kept once it is here. None if it cannot be had, or is another one by now."""
+    path = os.path.join(cache_dir(), checksum[:12] + "-" + url.rsplit("/", 1)[1])
+    if not os.path.exists(path):
+        print("+ fetch " + url, flush=True)
+        if subprocess.call(["curl", "-fsSL", "--retry", "3", "--max-time", "300", "-o", path + ".part", url]) != 0:
+            return None
+        with open(path + ".part", "rb") as data:
+            if hashlib.sha256(data.read()).hexdigest() != checksum:
+                print("%s does not match its recorded checksum" % url)
+                return None
+        os.rename(path + ".part", path)
+    return path
+
+
 def find_plink2(given):
     if given == "none":
         return None
@@ -343,11 +387,9 @@ def find_plink2(given):
         return None
     path = os.path.join(cache_dir(), "plink2-" + PLINK2_SHA256[:12])
     if not os.path.exists(path):
-        archive = path + ".zip"
-        sh(["curl", "-fsSL", "-o", archive, PLINK2_URL])
-        with open(archive, "rb") as data:
-            if hashlib.sha256(data.read()).hexdigest() != PLINK2_SHA256:
-                sys.exit("the plink2 download does not match its recorded checksum")
+        archive = fetch(PLINK2_URL, PLINK2_SHA256)
+        if archive is None:
+            sys.exit("no plink2: give its path with --plink2, or --plink2 none")
         with zipfile.ZipFile(archive) as z, open(path + ".part", "wb") as out:
             out.write(z.read("plink2"))
         os.chmod(path + ".part", 0o755)
@@ -517,7 +559,7 @@ def distance(a, b):
 
 def is_exact(name):
     name = name.lstrip("#")
-    return name in ("FID", "IID", "sample_id", "Sex") or name.endswith(("_CT", "_Valid", "_Het")) or "MISSING" in name
+    return name in ("FID", "IID", "sample_id", "Sex", "variants_used", "model_variants") or name.endswith(("_CT", "_Valid", "_Het")) or "MISSING" in name
 
 
 def compare(kind, old, new, tolerance):
@@ -616,10 +658,107 @@ def self_check():
         vector = table_file(pc, [["p", "%r" % (0.5 / 0.3125 ** 0.5)], ["q", "%r" % (-0.25 / 0.3125 ** 0.5)]])
         right = [["p", "0.5"], ["q", "-0.25"]]
         for check, head, against in [(compare_truth, score, table_file(score, right)), (lambda a, b: compare_plink2(a, b, PLINK2_TOLERANCE), score, plink2),
-                                     (lambda a, b: compare_pca(a, b, PCA_TOLERANCE), pc, vector)]:
+                                     (lambda a, b: compare_pca(a, b, PCA_TOLERANCE), pc, vector), (TRUTH["pcs"], pc, vector)]:
             assert check(table_file(head, right), against)[1] is None, (head, right)
             for rows in [right[:1], [["p", "0.6"], right[1]]] + [[["p", x], y] for x in ("NaN", "inf") for y in (right[1], ["q", x])]:
                 assert check(table_file(head, rows), against)[1], (head, rows)
+
+        # Two variants with loadings 0.6 and 0.8. p has 2 and 0 copies: 2 * 0.6 - 2 * 0.8. q has 2 and no call: 2 * 0.6 / 0.36.
+        model, people = os.path.join(folder, "two"), ["p", "q"]
+        sites = [parity_data.Site("1", pos, ["A", "C"], calls) for pos, calls in [(5, [(1, 1), (1, 1)]), (9, [(0, 0), None])]]
+        parity_data.write_bed(model, sites, people, [1, 2])
+        with open(model + ".hwe.json", "w") as out:
+            json.dump({"loadings": {"nrows": 2, "ncols": 1, "data": [0.6, 0.8]}, "scaler": {"frequencies": [0.5, 0.5], "scales": [0.5, 0.5]},
+                       "variant_keys": [{"chromosome": "1", "position": s.pos, "alleles": s.alleles} for s in sites]}, out)
+        head, right = ["IID", "variants_used", "model_variants", "noise_factor"], [["p", "2", "2", "1.0000"], ["q", "1", "2", "1.6667"]]
+        for x, last, wrong in [("%r" % (1.2 / 0.36), right[1], []), ("1.2", right[1], ["pcs"]), ("NaN", right[1], ["pcs"]),
+                               ("%r" % (1.2 / 0.36), ["q", "2", "2", "1.6667"], ["quality"]), ("%r" % (1.2 / 0.36), ["q", "1", "2", "1.0000"], ["quality"])]:
+            found = compare_projection({"pcs": table_file(pc, [["p", "-0.4"], ["q", x]]), "quality": table_file(head, [right[0], last])},
+                                       model + ".hwe.json", model + ".bed")
+            assert [kind for kind in sorted(found) if found[kind][1]] == wrong, (x, last, found)
+        # A model from a .bed may name the alleles the other way round than a VCF does.
+        with open(model + ".vcf", "w") as out:
+            out.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tq\n1\t5\t.\tC\tA\t.\t.\t.\tGT:DS\t0/0:0.5\n"
+                      "1\t9\t.\tA\tC\t.\t.\t.\tGT:DS\t./.:.\n")
+        keys = [{"chromosome": "1", "position": s.pos, "alleles": s.alleles} for s in sites]
+        assert copies(model + ".vcf", keys) == [("q", [1.5, None])]
+
+
+def copies(genotypes, keys):
+    """[(person, their copies of the second allele of each variant of a model, None where missing)], from a .bed, where
+    50 stand for a large cohort, or from the DS of the one person of a VCF."""
+    where = {(key["chromosome"], key["position"]) + tuple(key["alleles"]): i for i, key in enumerate(keys)}
+    if not genotypes.endswith(".bed"):
+        found = [None] * len(keys)
+        for line in as_text(genotypes):
+            if line.startswith("#CHROM"):
+                person = line.split("\t")[-1]
+            elif line[0] != "#":
+                fields = line.split("\t")
+                dosage = fields[9].split(":")[1]
+                for alleles, swapped in [((fields[3], fields[4]), False), ((fields[4], fields[3]), True)]:
+                    i = where.get((fields[0], int(fields[1])) + alleles)
+                    if i is not None and dosage != ".":
+                        found[i] = 2.0 - float(dosage) if swapped else float(dosage)
+        return [(person, found)]
+    people = [line.split()[1] for line in as_text(stem(genotypes) + ".fam")]
+    width = (len(people) + 3) // 4
+    chosen = range(0, len(people), 1 if len(people) < 1000 else len(people) // 50)
+    found = [[None] * len(keys) for _ in chosen]
+    with open(genotypes, "rb") as bed:
+        for row, line in enumerate(as_text(stem(genotypes) + ".bim")):
+            chrom, _, _, pos, a1, a2 = line.split("\t")
+            for alleles, count in [((a2, a1), (2, None, 1, 0)), ((a1, a2), (0, None, 1, 2))]:
+                i = where.get((chrom, int(pos)) + alleles)
+                if i is not None:
+                    bed.seek(3 + row * width)
+                    packed = bed.read(width)
+                    for calls, p in zip(found, chosen):
+                        calls[i] = count[packed[p >> 2] >> 2 * (p & 3) & 3]
+    return [(people[p], calls) for p, calls in zip(chosen, found)]
+
+
+def inverse(matrix):
+    """Of a positive definite matrix, so no rows need changing places."""
+    rows = [list(row) + [float(i == j) for j in range(len(matrix))] for i, row in enumerate(matrix)]
+    for i in range(len(rows)):
+        rows[i] = [x / rows[i][i] for x in rows[i]]
+        rows = [row if j == i else [x - row[i] * y for x, y in zip(row, rows[i])] for j, row in enumerate(rows)]
+    return [row[len(rows):] for row in rows]
+
+
+def least_squares(model, genotypes):
+    """What a projection must write: for each person the coordinates that fit their own calls best, and how much
+    larger the standard error is than with a call for every variant, in the coordinate where that is most."""
+    with open(model) as text:
+        fit = json.load(text)
+    n, k = fit["loadings"]["nrows"], fit["loadings"]["ncols"]
+    loadings = [fit["loadings"]["data"][n * c:n * (c + 1)] for c in range(k)]
+    weights = (fit.get("ld") or {}).get("weights") or [1.0] * n
+    means = [2.0 * p for p in fit["scaler"]["frequencies"]]
+    factors = [weight / scale if scale > 0.0 else 0.0 for weight, scale in zip(weights, fit["scaler"]["scales"])]
+    products = [[list(map(operator.mul, a, b)) for b in loadings] for a in loadings]
+    spread = lambda called: inverse([[sum(itertools.compress(product, called)) for product in row] for row in products])
+    best = spread([True] * n)
+    pcs, quality = ["\t".join(["#IID"] + ["PC%d" % (c + 1) for c in range(k)])], ["IID\tvariants_used\tmodel_variants\tnoise_factor"]
+    for person, calls in copies(genotypes, fit["variant_keys"]):
+        called = [count is not None for count in calls]
+        values = [(count - mean) * factor if count is not None else 0.0 for count, mean, factor in zip(calls, means, factors)]
+        sums = [sum(map(operator.mul, values, column)) for column in loadings]
+        own = spread(called)
+        pcs.append("\t".join([person] + [repr(sum(map(operator.mul, row, sums))) for row in own]))
+        quality.append("%s\t%d\t%d\t%r" % (person, sum(called), n, max(own[c][c] / best[c][c] for c in range(k)) ** 0.5))
+    return {"pcs": pcs, "quality": quality}
+
+
+def compare_projection(paths, model, genotypes):
+    """{kind of output: (largest difference, what is wrong)}. The signs count too: the model has settled them."""
+    found = {}
+    for kind, lines in least_squares(model, genotypes).items():
+        people = {line.split("\t")[0] for line in lines[1:]}
+        found[kind] = compare("scores", lines, only(kind, people, as_text(paths[kind])),
+                              LEAST_SQUARES_TOLERANCE if kind == "pcs" else TOLERANCE[kind])
+    return found
 
 
 def averages(sscore):
@@ -676,7 +815,12 @@ def compare_lines(table, expected):
     return compare("unmatched", as_text(expected), as_text(table), 0.0)
 
 
-TRUTH = {"scores": compare_truth, "sex": compare_sex, "predictions": compare_model, "unmatched": compare_lines}
+def compare_variance(summary, expected):
+    return compare("variance", as_text(expected), as_text(summary), TOLERANCE["variance"])
+
+
+TRUTH = {"scores": compare_truth, "sex": compare_sex, "predictions": compare_model, "unmatched": compare_lines,
+         "pcs": lambda pcs, axes: compare_pca(pcs, axes, AXIS_TOLERANCE, each=True), "variance": compare_variance}
 
 
 def compare_plink2(sscore, plink, tolerance):
@@ -704,23 +848,23 @@ def compare_plink2(sscore, plink, tolerance):
     return worst, where if worst > tolerance else None
 
 
-def compare_pca(pcs, eigenvectors, tolerance):
-    """The share of each PC that plink2's PCs do not span. Its eigenvectors are orthonormal."""
+def compare_pca(pcs, eigenvectors, tolerance, each=False):
+    """The share of each PC that the reference's PCs do not span, or with each, its own. Those are orthonormal."""
     ours = {l[0]: list(map(float, l[1:])) for l in (t.split("\t") for t in as_text(pcs)) if l[0] != "#IID"}
     rows = [l.split("\t") for l in as_text(eigenvectors)]
     first = rows[0].index("PC1")
     theirs = {r[rows[0].index("IID") if "IID" in rows[0] else 0]: list(map(float, r[first:])) for r in rows[1:]}
     if set(ours) != set(theirs):
-        return 1.0, "other people than plink2: %d against %d" % (len(ours), len(theirs))
+        return 1.0, "other people than the reference: %d against %d" % (len(ours), len(theirs))
     people, outside = sorted(ours), []
     for c in range(len(ours[people[0]])):
         column = [ours[p][c] for p in people]
         if not all(map(math.isfinite, column)) or not any(column):
             return 1.0, "PC%d is zero for everybody, or not a number for somebody" % (c + 1)
-        inside = sum(sum(x * theirs[p][k] for x, p in zip(column, people)) ** 2 for k in range(len(rows[1]) - first))
+        inside = sum(sum(x * theirs[p][k] for x, p in zip(column, people)) ** 2 for k in ([c] if each else range(len(rows[1]) - first)))
         outside.append(max(0.0, 1.0 - inside / sum(x * x for x in column)))
     worst = max(outside)
-    return worst, "%.2g of PC%d lies outside plink2's PCs" % (worst, outside.index(worst) + 1) if worst > tolerance else None
+    return worst, "%.2g of PC%d lies outside the reference's PCs" % (worst, outside.index(worst) + 1) if worst > tolerance else None
 
 
 # ------------------------------------------------------------------ the whole comparison
@@ -742,6 +886,10 @@ class Session(object):
                 start = time.time()
                 sh([sys.executable, os.path.join(HERE, "parity_data.py"), size, root])
                 self.convert(size, root)
+                for name, checksum in sorted(REAL.items()) if size == "small" else []:
+                    source = fetch(REAL_URL % (name, name), checksum)
+                    if source:
+                        parity_data.real(root, name, source)
                 for base, _, names in os.walk(root):
                     for name in names:
                         os.chmod(os.path.join(base, name), 0o444)
@@ -884,7 +1032,7 @@ def one_case(session, case, programs):
     genotype = case.steps[-1][1].get("geno", "")
     data = session.data_for(case.size)
     if genotype and not os.path.exists(os.path.join(data, genotype)):
-        return dict(row, status="NOT RUN", detail="no plink2 to write " + genotype)
+        return dict(row, status="NOT RUN", detail="no %s: plink2 or a score file is missing" % genotype)
     if case.limits[1] and platform.system() != "Linux":
         return dict(row, status="NOT RUN", detail="it can take all memory, and only Linux lets us cap it")
     results, places = {}, {}
@@ -939,13 +1087,22 @@ def one_case(session, case, programs):
             check, kind = (compare_pca, "pcs") if case.plink2[1] is None else (compare_plink2, "scores")
             checks["plink2"] = check(ours[kind], path, case.plink2[3]) if result["code"] == 0 \
                 else (1.0, "plink2 failed: " + result["log"])
-        alone = set(ours) - set(case.truth) - set(case.like and expected_outputs("new", Case("", case.size, case.like)) or ()) \
-            - {case.plink2 and session.plink2 and ("scores" if case.plink2[1] else "pcs")}
+        alone = set(ours) - set(case.truth)
+        if case.steps[-1][0] in ("project", "all"):
+            alone -= {"pcs", "quality"}
+            fitted = expected_outputs("new", Case("", case.size, [("fit", {"geno": genotype}, "")]))["pcs"]
+            # Every format holds the same calls as the .bed.
+            calls = genotype if genotype.endswith(".bed") or genotype == "person.vcf.gz" else {"small": "split.bed", "large": "cohort.bed"}[case.size]
+            for kind, found in compare_projection(ours, os.path.join(places["new"], fitted.replace("hwe_scores.bin", "hwe.json")),
+                                                  os.path.join(data, calls)).items():
+                checks["the least squares, " + kind] = found
+        alone -= set(case.like and expected_outputs("new", Case("", case.size, case.like)) or ()) \
+            | {case.plink2 and session.plink2 and ("scores" if case.plink2[1] else "pcs")}
         changed = {}
         if "old" in row and row["old"]["code"] == 0:
             for kind in ours:
                 wrong = compare(kind, as_text(paths["old"][kind]), as_text(ours[kind]), TOLERANCE[kind])[1] \
-                    if kind in paths["old"] else "the old version does not write it"
+                    if kind in paths["old"] else "not looked for in the old version"
                 changed.update({kind: wrong} if wrong else {})
             row["change"] = "; ".join("%s: %s" % pair for pair in sorted(changed.items()))
         row.update(status="CHANGED" if alone & set(changed) else "right" if set(ours) - alone or case.says else "ran",
@@ -1047,9 +1204,12 @@ def main():
         session = Session(options, work)
         rows = []
         for case in chosen:
-            row = one_case(session, case, programs)
+            try:
+                row = one_case(session, case, programs)
+            except Exception:  # a fault of a check here; the other cases and all times still count
+                row = {"case": case.name, "size": case.size, "failed": True, "status": "BROKEN", "detail": traceback.format_exc()[-300:]}
             rows.append(row)
-            times = ["%s %.2f s" % (w, row[w]["wall"]) for w in PROGRAMS if w in row]
+            times = ["%s %s s" % (w, " ".join("%.2f" % x for x in row[w]["walls"])) for w in PROGRAMS if w in row]
             print("%-11s %-45s %s  %s" % (row["status"], case.name, "  ".join(times), (row.get("detail") or "")[:200]), flush=True)
             if options.json:
                 with open(options.json, "w") as out:
