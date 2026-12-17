@@ -1,6 +1,7 @@
 //! A run of `gnomon score`: the weights of its score files, met by the rows of a [`CallSource`] and
 //! added up for each person.
 
+use crate::assembly::{Reach, find_build};
 use crate::calls::{CallSource, Chrom};
 use crate::filters::FailedFilters;
 use crate::keep::kept_people;
@@ -90,13 +91,10 @@ pub fn score(
         return Err(format!("Several people of the genotypes have the IID '{iid}', and the results could not tell them apart.").into());
     }
 
-    let mut weights = Weights::read(files, unmatched_report.is_some())?;
+    let weights = Weights::read(files, unmatched_report.is_some())?;
     weights.report();
-    let build = files.genome_build.or(source.build().map(|build| (build, "by the contig lengths of the header")));
-    if build.is_none() && source.has_header() {
-        weights.builds.warn_of_silent_header();
-    }
-    weights.builds.settle(build)?;
+    let (stated, header, mut reach) = (files.genome_build, source.build(), Reach::default());
+    weights.builds.check(&find_build(stated, header, &reach))?;
 
     let scores = weights.names.len();
     if let Some(blocks) = blocks {
@@ -127,9 +125,10 @@ pub fn score(
             let (matched, mut here) = sums.add(source, &join, &settings)?;
             for (chrom, highest) in source.highest() {
                 if let Some(chromosome) = chrom.number() {
-                    weights.builds.check_position((chromosome, *highest))?;
+                    reach.add(chromosome, u64::from(*highest));
                 }
             }
+            weights.builds.check(&find_build(stated, header, &reach))?;
             if let Some(filters) = source.failed_filters() {
                 failed_filters.merge(filters);
             }
@@ -142,6 +141,7 @@ pub fn score(
         Ok::<_, Box<dyn Error + Send + Sync>>(started.expect("the chromosomes are in one group at least").1)
     })?;
     let Sums { cells, missing, .. } = sums;
+    weights.builds.warn_unless_known(&find_build(stated, header, &reach));
 
     found.effect_only.report();
     found.conflicts.report();
