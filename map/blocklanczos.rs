@@ -522,8 +522,8 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             // An eigenvalue within rounding of 0 has no direction of its own, so an
             // operator of lower rank than `k` has only that many pairs to return.
             let rounding = f64::EPSILON * dim as f64 * theta[0].abs();
-            let rank = theta.iter().take_while(|value| **value > rounding).count();
-            let output = k.min(rank.max(1));
+            let positive = theta.iter().take_while(|value| **value > rounding).count();
+            let output = k.min(positive.max(1));
             // Guard band: what is carried across a restart. The block width is
             // the natural size — it is exactly what a restart block holds, so
             // carrying this much means a restart needs no random padding at all
