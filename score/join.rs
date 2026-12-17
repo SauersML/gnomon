@@ -16,7 +16,7 @@ use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{
-    RowMatch, Site, SiteAllele, UNSEEN, match_lone_row, names_no_alternate, names_no_single_other_allele,
+    RowMatch, Site, SiteAllele, UNSEEN, match_lone_row, names_no_alternate, names_no_single_other_allele, trimmed,
     unseen_alleles,
 };
 use crate::score::unmatched::{EffectOnlyMatches, Rows, Unmatched, UnmatchedRows, alleles_seen};
@@ -460,10 +460,10 @@ impl<'w> Join<'w> {
     }
 }
 
-/// Whether the SNP that a score `row` names is one of the site `written` at its position, which holds
-/// both of its alleles then: the REF and an ALT, or two ALTs. `None` where that says nothing of the
-/// genome build: one side has no SNP there, or an allele it does not name, or the site holds the two
-/// alleles of the other strand.
+/// Whether the SNP that a score `row` names is one of the site `written` at its position, all trimmed as
+/// for the score. The site holds both of the row's alleles then: the REF and an ALT, or two ALTs. `None`
+/// where that says nothing of the genome build: one side has no SNP there, or an allele it does not name,
+/// or the site holds the two alleles of the other strand.
 fn same_snp<'a>(row: (&str, &str), written: impl Iterator<Item = (&'a str, &'a str)>) -> Option<bool> {
     // One bit for each base, in an order that puts A opposite T and C opposite G.
     let base = |allele: &str| match allele.as_bytes() {
@@ -473,7 +473,10 @@ fn same_snp<'a>(row: (&str, &str), written: impl Iterator<Item = (&'a str, &'a s
         b"T" => 0b1000,
         _ => 0,
     };
-    let snp = |(a, b): (&str, &str)| (base(a) != 0 && base(b) != 0 && a != b).then(|| base(a) | base(b));
+    let snp = |(a, b): (&str, &str)| {
+        let (a, b) = trimmed(a, b);
+        (base(a) != 0 && base(b) != 0 && a != b).then(|| base(a) | base(b))
+    };
     let row = snp(row)?;
     let across = row.reverse_bits() >> 4;
     let (mut site, mut open) = (0, false);
@@ -1104,6 +1107,8 @@ mod tests {
             (&[("C", "A")][..], Some(true)),
             (&[("A", "G")], Some(false)),
             (&[("A", "G"), ("A", "C")], Some(true)),
+            // A SNP that a record with a longer REF writes out.
+            (&[("CTG", "ATG"), ("CTG", "C")], Some(true)),
             // Two ALTs of one site.
             (&[("G", "A"), ("G", "C")], Some(true)),
             // The other strand, an allele the file does not name, and other kinds of variants.
@@ -1196,5 +1201,29 @@ mod tests {
             assert_eq!((read.digits, read.places), dose, "{digits}");
         }
         assert!((0..=2 << 14).all(|digits| written(digits, Unit::Binary(14)).places <= 5));
+    }
+
+    /// A row that is scored never speaks for another genome build, however the site writes its alleles.
+    #[test]
+    fn a_scored_row_is_no_evidence_of_another_build() {
+        let alleles = ["A", "C", "G", "T", "CA", "GA", "CAA", UNSEEN];
+        let pairs: Vec<(&str, &str)> =
+            alleles.iter().flat_map(|&a| alleles.map(|b| (a, b))).filter(|(a, b)| a != b).collect();
+        let mut scored = 0;
+        for &(effect, other) in &pairs {
+            for &one in &pairs {
+                for &two in &pairs {
+                    for declared in [false, true] {
+                        let site = Site::new(&[(0, one.0, one.1), (1, two.0, two.1)], declared);
+                        if let RowMatch::Scores(_) = site.match_row(effect, other) {
+                            scored += 1;
+                            let same = same_snp((effect, other), [one, two].into_iter());
+                            assert_ne!(same, Some(false), "{effect} {other} at {one:?} {two:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(scored > 1_000, "{scored}");
     }
 }
