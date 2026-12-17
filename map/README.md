@@ -332,8 +332,8 @@ strand. Some records need the rest of the file to be read correctly:
   variant twice holds it twice, and its rows take the records of that variant in turn.
 
 **What is refused.** Genotypes on another genome build than the model, by the
-contig lengths, the positions, `--build`, or alleles that do not fit. Also genotypes
-whose positions fit no build, or not the one that `--build` or their header names. And files
+contig lengths, the positions, `--build`, or alleles that do not fit. Also genotypes whose
+positions fit no build, or not the one that `--build` or their header tells. And files
 that list only variant sites: they leave out exactly the variants at which everyone
 in them has the reference allele, so the rest would misplace everyone, by an amount
 that depends on who is in the file. If every other model variant was genotyped and

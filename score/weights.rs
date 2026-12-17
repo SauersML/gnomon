@@ -372,6 +372,11 @@ impl StatedBuilds {
             Known::Named(build, source) => (Some(*build), true, format!("the genotypes are on {build} ({source})")),
             Known::Only(build, why) => (Some(*build), false, format!("the genotypes are on {build} ({why})")),
             Known::Neither(why) => (None, false, format!("the genotypes fit no build: {why}")),
+            Known::AtOdds(why) => {
+                return Err(format!(
+                    "The build of the genotypes is not clear: {why}. State the right one with --build, or take that variant out if its position is wrong."
+                ));
+            }
         };
         let known = known.map(|build| if build == GenomeBuild::Grch37 { 37 } else { 38 });
         let other = self.0.iter().find(|(build, _)| Some(**build) != known && (named || **build != 36));
@@ -1091,6 +1096,8 @@ mod tests {
         assert_eq!(lifted.check(&Known::Either), Ok(()));
         let neither = Known::Neither("too far".to_string());
         assert!(lifted.check(&neither).unwrap_err().contains("fit no build: too far"));
+        let at_odds = Known::AtOdds("said to be on GRCh38, but".to_string());
+        assert!(lifted.check(&at_odds).unwrap_err().contains("not clear: said to be on GRCh38"));
         let original = read("s.txt", &text.replace("#HmPOS_build=GRCh38\n", "")).unwrap().builds;
         assert_eq!((original.check(&grch37), original.check(&only_37)), (Ok(()), Ok(())));
         assert!(original.check(&grch38).unwrap_err().contains("is on GRCh37, but the genotypes are on GRCh38 (header)"));
