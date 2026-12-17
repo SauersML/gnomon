@@ -24,7 +24,10 @@ pub(super) fn of_file(path: &Path, err: PipelineError) -> PipelineError {
 
 fn message(err: PipelineError) -> String {
     match err {
-        PipelineError::Compute(message) | PipelineError::Io(message) | PipelineError::Producer(message) => message,
+        PipelineError::Compute(message)
+        | PipelineError::Io(message)
+        | PipelineError::NotFound(message)
+        | PipelineError::Producer(message) => message,
     }
 }
 

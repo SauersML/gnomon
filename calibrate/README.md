@@ -17,8 +17,7 @@ marginal-slope kernels, persistence, prediction, and shared math types) live in
 the separate solver engine repository and are imported by this crate. The
 marginal-slope models train through gam's formula route (`fit_formula_to_payload`),
 the path gam's CLI and gamfit use, so the saved model is the one those tools save
-for the same fit. The Gaussian location-scale model is requested directly,
-because the formula route refuses a link wiggle on a non-binomial family; its
+for the same fit. The Gaussian location-scale model is requested directly; its
 saved model is gam's own location-scale assembly
 (`assemble_location_scale_payload`).
 
@@ -105,12 +104,16 @@ log σ(x)  = f_score^σ(score) + c^σ(x)
 
 `f_score` is a Duchon smooth of the score (gam's default kernel, `--pgs-centers`
 centers) and `c` the context skeleton above;
-both channels share the same terms, and gam's cubic triple-penalty link wiggle
-lets the mean flex away from a strict additive form. gam's formula route
-refuses `linkwiggle()` for a non-binomial family, so the fit is a direct
-`GaussianLocationScaleFitRequest`, over the terms gam's term builder makes from the
-saved formula text, so the fitted model is exactly the one the text describes. gam standardizes the response for the fit; the saved model
-records that scale and the link wiggle, so prediction reproduces both.
+both channels share the same terms. The mean is a sum of these terms: a trait whose
+mean levels off or jumps in the score, sex and the components together is
+followed only as far as such a sum can. In simulated tables of 500 to 8,000 people
+with a noise of 0.5, the predicted mean of the worst tenth of the people was off by
+0.2 to 0.3 where the true mean levels off at both ends, and by 0.6 to 0.7 where it
+jumps. The fit is a direct
+`GaussianLocationScaleFitRequest` over the terms gam's term builder makes from the
+saved formula text, so the fitted model is exactly the one the text describes.
+gam standardizes the response for the fit; the saved model records that scale,
+so prediction reproduces it.
 
 ### Survival path — Survival marginal-slope
 
@@ -240,7 +243,7 @@ Engine-owned modules live in the separate `gam` workspace (`gam-models`:
 order and with their saved labels, and gam's predictor evaluates the saved model:
 
 - **Identity** — evaluates `μ(x)` and `log σ(x)` from the mean and noise
-  term collections, applies the stored link wiggle, and reports `μ` and `σ`.
+  term collections and reports `μ` and `σ`.
 - **Binary** — evaluates `q(x)` and `b(x)`, solves the anchor on the saved
   latent law, applies the stored deviation blocks, and averages `Φ(·)` over
   the coefficient posterior.

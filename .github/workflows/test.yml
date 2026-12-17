@@ -1,9 +1,11 @@
 name: Rust Test CI
 
+# A push to main and a pull request run the Rust tests on Linux, in one job. With `full` the run
+# also covers what a release needs; Build and Release All asks for that.
 on:
   push:
     branches: [main]
-    paths:
+    paths: &code
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -16,13 +18,9 @@ on:
       - 'benches/**'
       - 'data/testdata/**'
       - 'shared/**'
-      - 'shared/**/*.rs'
       - 'score/**'
-      - 'score/tests/**'
       - 'calibrate/**'
       - 'map/**'
-      - 'map/**/*.rs'
-      - 'map/*.rs'
       # Documentation-only changes do not need the Rust suite. Negative
       # patterns are applied in order, so this trims markdown out of the
       # directory globs above without narrowing them for source.
@@ -30,68 +28,45 @@ on:
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened]
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - '.cargo/**'
-      - '.config/nextest.toml'
-      - '.github/workflows/test.yml'
-      - 'cli/**'
-      - 'terms/**'
-      - 'tests/**'
-      - 'benches/**'
-      - 'data/testdata/**'
-      - 'shared/**'
-      - 'shared/**/*.rs'
-      - 'score/**'
-      - 'score/tests/**'
-      - 'calibrate/**'
-      - 'map/**'
-      - 'map/**/*.rs'
-      - 'map/*.rs'
-      # Documentation-only changes do not need the Rust suite. Negative
-      # patterns are applied in order, so this trims markdown out of the
-      # directory globs above without narrowing them for source.
-      - '!**/*.md'
-  workflow_dispatch:  # Manual trigger
+    paths: *code
+  workflow_call:
+    inputs:
+      full:
+        type: boolean
+        required: true
+  workflow_dispatch:
+    inputs:
+      full:
+        description: 'Also Windows, Apple silicon, the Python extension, the parity harness and consumer files'
+        type: boolean
+        default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  # Never cancel a run in progress. main receives pushes more often than the
-  # build takes, so cancelling on push meant no run on main ever finished.
-  # GitHub keeps one run in progress and replaces the pending run with the
-  # newest push, so each finished run tests the newest commit at its start.
-  cancel-in-progress: false
+  # A newer push replaces the run of an older one. A full run is never replaced.
+  group: rust-tests-${{ inputs.full && github.run_id || github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
   CARGO_REGISTRIES_CRATES_IO_PROTOCOL: sparse
-  # Artifacts run on different hosted CPUs. Native code generation can emit
-  # instructions unavailable on the runner that receives the executable.
+  # The cached build runs on different hosted CPUs. Native code generation can emit
+  # instructions unavailable on the runner that restores it.
   RUSTFLAGS: '-C target-cpu=x86-64'
   # ubuntu-latest is 4 vCPU / 16 GB and this crate graph is heavy -- burn, polars,
   # arrow, faer, noodles. The release profile compounds it: lto = "fat" with
-  # codegen-units = 1 hands the linker every crate at once as a single unit, which is
-  # where both the memory and the hours go.
-  #
-  # Capping rustc parallelism alone was not enough and traded one death for another:
-  # exit 137 (the runner's OOM killer) became exit 143 (SIGTERM) at 2h13m. The suite has
-  # not actually run since 2026-08-20 either way.
-  #
-  # Thin LTO with 16 codegen units is the lever that matters -- it is what makes the
-  # link fit in the runner at all. These are CI-only environment overrides: Cargo.toml
-  # keeps fat LTO, so released binaries are unaffected. Benchmark numbers taken from
-  # THIS workflow are thin-LTO numbers and not comparable to a release build; a CI that
-  # never finishes produces no numbers to compare anyway.
+  # codegen-units = 1 hands the linker every crate at once as a single unit, which the
+  # runner's memory does not hold. Thin LTO with 16 codegen units fits. Cargo.toml keeps
+  # fat LTO, so released binaries are unaffected, and times taken here are not
+  # comparable to a release build.
   CARGO_BUILD_JOBS: 3
   CARGO_PROFILE_RELEASE_LTO: thin
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
 
 jobs:
-  build_and_test:
+  linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -129,108 +104,88 @@ jobs:
             ${{ runner.os }}-cargo-release-portable-${{ steps.cache_meta.outputs.deps_hash }}-W${{ steps.cache_meta.outputs.week }}-
             ${{ runner.os }}-cargo-release-portable-${{ steps.cache_meta.outputs.deps_hash }}-
             ${{ runner.os }}-cargo-release-portable-
-            ${{ runner.os }}-cargo-release-${{ steps.cache_meta.outputs.deps_hash }}-
-            ${{ runner.os }}-cargo-release-
-
-      # -------------------- PREWARM EVERYTHING (so artifacts are complete) --------------------
-      - name: Cargo fetch (prepopulate deps cache)
-        run: cargo +nightly fetch
 
       - name: Install cargo-nextest
         run: |
           curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
 
-      - name: Build and archive release tests
-        run: |
-          cargo +nightly nextest archive --profile ci --release --archive-file rust-tests-release.tar.zst
+      - name: Run the tests
+        run: cargo +nightly nextest run --profile ci --release
 
-      - name: Build the gnomon binary
-        run: cargo +nightly build --release --bin gnomon
+      # The rest of this job runs only with `full`. Each part runs even if one before it
+      # failed, so one run names everything that is broken.
 
       # Publish to PyPI is the only other workflow that compiles the `python`
       # feature, so a break in the bindings would otherwise first show at release.
       - name: Check the Python extension crate
+        if: ${{ !cancelled() && inputs.full }}
         run: cargo +nightly check -p gnomon-python
-      # ----------------------------------------------------------------------------------------
 
-      # -------------------- EXPORT: GATHER ONLY ESSENTIAL METADATA --------------------
-      - name: Compute safe artifact names (always)
-        id: naming
-        if: always()
-        shell: bash
+      - name: Build gnomon and its pinned converter
+        id: build
+        if: ${{ !cancelled() && inputs.full }}
         run: |
-          SAFE_REF="$(printf '%s' "${GITHUB_REF_NAME:-unknown}" | tr -c 'A-Za-z0-9_.-' '-')"
-          SHORT_SHA="$(printf '%.12s' "${GITHUB_SHA}")"
-          echo "safe_ref=$SAFE_REF" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          cargo +nightly build --release --bin gnomon --bin convert_genome
+          echo "$GITHUB_WORKSPACE/target/release" >> "$GITHUB_PATH"
 
-      - name: Collect build metadata (always)
-        if: always()
-        shell: bash
-        run: |
-          mkdir -p export
-          {
-            echo "branch=${GITHUB_REF_NAME}"
-            echo "branch_sanitized=${{ steps.naming.outputs.safe_ref }}"
-            echo "commit=${GITHUB_SHA}"
-            echo "short_commit=${{ steps.naming.outputs.short_sha }}"
-            echo "week=${{ steps.cache_meta.outputs.week }}"
-            echo "deps_hash=${{ steps.cache_meta.outputs.deps_hash }}"
-            echo ""
-            echo "--- rustc ---"
-            (rustc +nightly -Vv || true)
-            echo ""
-            echo "--- cargo ---"
-            (cargo +nightly -Vv || true)
-            echo ""
-            echo "--- host uname ---"
-            (uname -a || true)
-          } > export/build-meta.txt
-
-      - name: Upload artifact – build metadata (always)
-        if: always()
-        uses: actions/upload-artifact@v4
+      # The PGS Catalog's server often refuses GitHub's machines. The harness keeps each file once it has it.
+      - name: Cache the downloads of the parity harness
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache@v4
         with:
-          name: build-meta-${{ steps.naming.outputs.safe_ref }}-${{ steps.naming.outputs.short_sha }}
-          path: export/build-meta.txt
-          retention-days: 30
+          path: ~/.cache/gnomon-parity
+          key: parity-downloads-${{ github.run_id }}
+          restore-keys: parity-downloads-
 
-      - name: Prepare executable artifacts
-        shell: bash
-        run: |
-          rm -rf build-output
-          mkdir -p build-output/target/release
-          cp target/release/gnomon build-output/target/release/
+      # Every input format of synthetic data through every command, against exact answers and plink2.
+      # Left out until gam can fit them: train/binary takes over five minutes (#2405), and train/survival
+      # does not converge on a small table.
+      - name: Run the parity harness
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 20
+        run: python3 benches/parity.py --size small --new target/release/gnomon --only '^(?!train/(binary|survival)$)'
 
-      - name: Cleanup workspace leftovers (always)
-        if: always()
-        run: |
-          rm -rf export
-          du -sh build-output || true
-
-
-      - name: Upload build artifacts for all downstream jobs
-        uses: actions/upload-artifact@v4
+      - name: Set up Python for the consumer files
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/setup-python@v7
         with:
-          name: build-output
-          path: build-output
-          retention-days: 1
-          if-no-files-found: error
+          python-version: '3.13'
 
-      - name: Upload test build artifacts for parallel runs
-        uses: actions/upload-artifact@v4
+      - name: Test the examples
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          python -m pip install pytest
+          python -m pytest -q examples/tests
+
+      # A score file is downloaded once and kept, also by a run that then fails for want of another.
+      - name: Restore the score files of earlier runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache/restore@v4
         with:
-          name: rust-test-build
-          path: rust-tests-release.tar.zst
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
+          path: examples/misc/convert_score_output/**/PGS*_hmPOS_*.txt
+          key: pgs-scores-${{ hashFiles('examples/misc/convert_score.py') }}-${{ github.run_id }}
+          restore-keys: pgs-scores-${{ hashFiles('examples/misc/convert_score.py') }}-
 
-  # Otherwise nothing compiles gnomon for Windows until the release build, after
-  # a push has landed. An item used only under cfg(unix) is dead code there, and
-  # #![deny(dead_code)] fails the crate (mapped_span, fixed in b4a92da1). A check
-  # catches that without codegen or linking.
+      - name: Convert consumer genomes and score them
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python examples/misc/convert_score.py
+
+      - name: Check consumer files with known answers
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python tests/array_known_answers.py
+
+      - name: Keep the score files for later runs
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: examples/misc/convert_score_output/**/PGS*_hmPOS_*.txt
+          key: pgs-scores-${{ hashFiles('examples/misc/convert_score.py') }}-${{ github.run_id }}
+
+  # An item used only under cfg(unix) is dead code on Windows, and #![deny(dead_code)]
+  # fails the crate (mapped_span, fixed in b4a92da1). A check finds that without codegen
+  # or linking.
   windows_check:
+    if: ${{ inputs.full }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -253,8 +208,9 @@ jobs:
   # does: the fused multiply-add in score/kernel.rs and the four-lane SIMD path
   # in map/fit.rs. Release legs build but run no tests, so the library suite
   # runs here on Apple silicon, which also covers the not(target_os = "linux")
-  # fallbacks macOS users get. calibrate stays in its own Linux partition.
+  # fallbacks macOS users get. calibrate runs on Linux only.
   macos_arm_tests:
+    if: ${{ inputs.full }}
     runs-on: macos-15
     timeout-minutes: 60
     env:
@@ -282,68 +238,3 @@ jobs:
         run: |
           cargo +nightly nextest run --profile ci --release --lib \
             --filter-expr 'not test(calibrate::)'
-
-  rust_tests:
-    needs: build_and_test
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - suite: core
-            filter_expr: "not test(calibrate::) and not test(map::) and not (test(score::) or binary(=score))"
-          - suite: score
-            filter_expr: "test(score::) or binary(=score)"
-          - suite: calibrate
-            filter_expr: "test(calibrate::)"
-          - suite: map
-            filter_expr: "test(map::)"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
-
-      - name: Download test build artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: rust-test-build
-          path: .
-
-      - name: Install cargo-nextest
-        run: |
-          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
-
-      - name: Run nextest
-        id: nextest
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo +nightly nextest run --profile ci \
-            --archive-file rust-tests-release.tar.zst \
-            --workspace-remap "$GITHUB_WORKSPACE" --extract-to "$GITHUB_WORKSPACE" \
-            --filter-expr "${{ matrix.filter_expr }}" \
-            2>&1 | tee cargo-test.log
-
-  # Every input format of synthetic data through every command, against exact answers and plink2.
-  parity:
-    needs: build_and_test
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-output
-          path: .
-      # The PGS Catalog's server often refuses GitHub's machines. The harness keeps each file once it has it.
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/gnomon-parity
-          key: parity-downloads-${{ github.run_id }}
-          restore-keys: parity-downloads-
-      - run: chmod +x target/release/gnomon
-      # Left out until gam can fit them: train/binary takes over five minutes (#2405), and train/survival
-      # does not converge on a small table.
-      - run: python3 benches/parity.py --size small --new target/release/gnomon --only '^(?!train/(binary|survival)$)'

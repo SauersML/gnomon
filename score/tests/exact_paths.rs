@@ -1065,18 +1065,61 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
         let error = variants(build).unwrap_err();
         assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
     }
-    // What the user states for the genotypes stands over what they show.
-    assert_eq!((plink(Some(Grch38))?, variants(Some(Grch38))?), (vec![1], vec![1]));
+    // What the user states stands over the header, and has to agree with the positions.
+    assert_eq!(variants(Some(Grch38))?, vec![1]);
+    let error = plink(Some(Grch38)).unwrap_err();
+    assert!(error.contains("on GRCh38 (--build), but 1:249000000 is past the end"), "{error}");
+    assert!(error.contains("pass --build GRCh37"), "{error}");
+    // No build has this position, so stating one is no way out.
+    fs::write(cohort.with_extension("bim"), "1 a 0 100 G A\n1 b 0 250000000 G A\n")?;
+    for build in [None, Some(Grch37), Some(Grch38)] {
+        let Err(error) = plink(build) else { panic!("scored on {build:?}") };
+        assert_eq!(error.contains("take that variant out"), build != Some(Grch37), "{error}");
+        assert!(!error.contains("pass --build"), "{error}");
+    }
 
-    // Both builds have these positions. A header could tell the build, and a .bim never does.
+    // Both builds have these positions, and one shared SNP is no evidence. So nothing tells the build of
+    // either file, and it has to be stated.
     fs::write(cohort.with_extension("bim"), "1 a 0 100 G A\n1 b 0 200 G A\n")?;
     fs::write(&vcf, fs::read_to_string(&vcf)?.replace(",length=249250621", ""))?;
-    for (input, warned) in [(&*vcf, true), (&*cohort, false)] {
-        let out = dir.path().join(format!("warned_{warned}"));
-        let output = command("score").args([&*score, input, Path::new("--out"), &out]).output()?;
-        assert_success(&output);
-        let said = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(said.contains("no contig lengths") && said.contains("is on GRCh38"), warned, "{said}");
+    for error in [plink(None).unwrap_err(), variants(None).unwrap_err()] {
+        assert!(error.contains("Nothing shows which genome build") && error.contains("--build 38"), "{error}");
     }
+    assert_eq!((plink(Some(Grch38))?, variants(Some(Grch38))?), (vec![1], vec![1]));
+    Ok(())
+}
+
+/// Thirty SNPs at the same positions. With the alleles of the score they are on its build. When five
+/// have them, as happens by chance, they are on another one, whatever the user states.
+#[test]
+fn the_alleles_at_shared_positions_tell_the_build() -> TestResult {
+    use gnomon::adapt_plink2::GenomeBuild::Grch38;
+    let dir = tempfile::tempdir()?;
+    let score = dir.path().join("score.txt");
+    let rows: String = (1..=30).map(|snp| format!("1\t{}\tG\tA\t0.5\n", 100 * snp)).collect();
+    fs::write(
+        &score,
+        format!("#pgs_id=S\n#HmPOS_build=GRCh38\nhm_chr\thm_pos\teffect_allele\tother_allele\teffect_weight\n{rows}"),
+    )?;
+    let run = |same: usize, others: &str, build: Option<_>| -> Result<Vec<u32>, String> {
+        let alleles = |snp: usize| if snp <= same { "G A" } else { others };
+        let cohort = dir.path().join("cohort");
+        let bim: String = (1..=30).map(|snp| format!("1 v{snp} 0 {} {}\n", 100 * snp, alleles(snp))).collect();
+        fs::write(cohort.with_extension("bim"), bim).unwrap();
+        fs::write(cohort.with_extension("fam"), "P P 0 0 0 -9\n").unwrap();
+        fs::write(cohort.with_extension("bed"), [&[0x6c, 0x1b, 0x01][..], &[0b10; 30]].concat()).unwrap();
+        let scores = ScoreFiles {
+            genome_build: build.map(|build| (build, "--build")),
+            ..ScoreFiles::new(std::slice::from_ref(&score))
+        };
+        score_filesets(&[cohort], &scores, &Options::default()).map(|scored| scored.variants)
+    };
+    assert_eq!((run(30, "", None)?, run(30, "", Some(Grch38))?), (vec![30], vec![30]));
+    for build in [None, Some(Grch38)] {
+        let error = run(5, "G T", build).unwrap_err();
+        assert!(error.contains("on different genome builds: at 30 positions where both have a SNP, 5 have"), "{error}");
+    }
+    // The other strand says nothing of the build, and no row matches.
+    assert!(run(0, "C T", None).unwrap_err().contains("No row of the score files names a variant"));
     Ok(())
 }

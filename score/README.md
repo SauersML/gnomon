@@ -44,11 +44,10 @@ awk '{print $2}' arrays.fam | head -n 256 > keep.txt
 #### Genome builds
 
 A score named by its PGS ID is downloaded for GRCh38. Without `--panel`, a VCF or BCF is
-scored at the positions it has, so its build has to be the score's. gnomon compares the
-contig lengths in its header with the build the score file states and refuses two that
-differ; a header without lengths gets a warning. `--build` states the build of the
-genotypes where the header is wrong or silent. With `--panel PANEL.vcf`, a file of one
-person on GRCh37 is moved to GRCh38 first.
+scored at the positions it has, and so is a PLINK fileset, so its build has to be the
+score's. gnomon finds it from the genotypes themselves and refuses two builds that differ, and
+genotypes whose build nothing shows. `--build` states it there, or where a header is wrong.
+With `--panel PANEL.vcf`, a file of one person on GRCh37 is moved to GRCh38 first.
 
 #### Choosing where outputs go
 
@@ -104,12 +103,22 @@ recessive one (`is_recessive`) `max(d - 1, 0)`, dosages too, as `plink2 --score`
 rule there is gnomon's own: where a person has one allele, every row counts it alike. A
 man's allele on X is two copies, and one on Y or MT is one.
 
-A PGS Catalog file says which genome build its positions are on. The run stops when the
-genotypes are on another one. `--build` says so, or else the conversion of a consumer file
-or of a `--panel` input (always to GRCh38 without `--build`), the contig lengths of a VCF or
-BCF header, or a `.bim` position past the end of a chromosome. A header without contig
-lengths gets a warning. A score named by its PGS ID is downloaded for GRCh38. For a file of one
-person on GRCh37, `--panel PANEL.vcf` moves the calls there.
+A PGS Catalog file says which genome build its positions are on, and so does any score file
+with a line `#genome_build=GRCh38` or `#genome_build=GRCh37` at its top. The genotypes have to
+be on the same one. What tells theirs is, in this order:
+
+1. `--build`, or the conversion of a consumer file or of a `--panel` input (always to GRCh38
+   without `--build`).
+2. The contig lengths in the header of a VCF or BCF.
+3. A position past the end of its chromosome in one of the two builds.
+4. The alleles at the positions where both have a SNP. On one build nearly all are the same, and
+   on two at most half are. About twenty SNPs decide.
+
+The run stops when these are at odds with each other or with the score file, `--build`
+included, and when none of them tells the build. A score file that states no build is scored,
+and gets a warning when its alleles leave the matter open. A score named by its PGS ID is
+downloaded for GRCh38. For a file of one person on GRCh37, `--panel PANEL.vcf` moves the calls
+there.
 
 #### Sites with one allele
 
@@ -128,10 +137,10 @@ of an allele that is not named is missing.
 Joint calling can write `0/0` for someone the file has no reads for. Such a call is missing:
 one of the reference allele alone with a depth (DP) of 0, in any record of a VCF or BCF, and
 in one that names no other allele also with a MIN_DP, GQ or RGQ of 0. A person with a dosage
-of their own there (DS or GP), as imputation gives, keeps their call. A GP of zeros alone
-is no dosage, and `0/0` beside it is missing too: files made from Oxford's have it for a
-person without data. The run says how many calls are missing for this, of how many people,
-and where. plink2 counts those without reads as reference.
+of their own there (DS or GP), as imputation gives, keeps their call. Beside a GP of
+zeros alone, and no DS, any call is missing, as in plink2: files made from Oxford's have
+it for a person without data. The run says how many calls are missing for this, of how
+many people, and where. plink2 counts those without reads as reference.
 
 A gVCF writes a stretch without variants as one record, a block, with the reference's base
 at the first position alone. `--reference GENOME.fa`, the genome the file was called on,
@@ -157,8 +166,9 @@ only once complemented, is left missing, so an A/C call at a site the panel know
 is never scored as A/G. Indels and sites the panel lacks pass through as called. The
 conversion reads a reference genome: `--reference PATH`, or a download without it.
 `--inferred-sex` states the person's sex, for a DTC file also without a panel; otherwise it is
-inferred from the file. A PLINK fileset is scored with the alleles it has. gnomon refuses
-these options where they would do nothing.
+inferred from the file. Where the file does not tell it, the run says so, and calls on X and
+Y count as they are written, even those that one sex cannot have. A PLINK fileset is scored
+with the alleles it has. gnomon refuses these options where they would do nothing.
 
 Two header lines of an input VCF or BCF change this. `##pgsStrandFlipPrior=<p>` gives the
 probability that a site is reported on the other strand. From 0.01, a call that fits only

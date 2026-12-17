@@ -502,6 +502,9 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
     for (options, out) in [(&model[..], "all/x"), (&stated[..], "stated/x")] {
         let progress = run(&["all", "w.tsv", "genome.txt"], options, out);
         assert_eq!(progress.matches("> Converting ").count(), 1, "{progress}");
+        // A run says that his calls tell the sex, and not which.
+        assert_eq!(progress.contains("Inferred the sample's sex"), out == "all/x", "{progress}");
+        assert!(out == "stated/x" || !progress.contains("male"), "{progress}");
     }
     // A stated sex goes before what his calls show.
     let is_woman = |out: &str| -> Result<bool, Box<dyn Error>> {
@@ -510,6 +513,20 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
     };
     assert!(is_woman("stated")? && !is_woman("all")?);
     run(&["score", "w.tsv", "genome.txt"], &[], "score/x");
+    // Without X and Y nothing tells his sex. A run says so, also when it takes the stored conversion.
+    let calls = fs::read_to_string(dir.join("genome.txt"))?;
+    let autosomes = calls.split_inclusive('\n').filter(|line| !line.contains("\tX\t") && !line.contains("\tY\t"));
+    fs::write(dir.join("autosomes.txt"), autosomes.collect::<String>())?;
+    for (out, converted) in [("untold/first", 1), ("untold/second", 0)] {
+        let progress = run(&["score", "w.tsv", "autosomes.txt"], &[], out);
+        assert_eq!(progress.matches("> Converting ").count(), converted, "{progress}");
+        assert!(progress.contains("does not tell the sample's sex") && !progress.contains("Inferred"), "{progress}");
+    }
+    let sums = |out: &str| -> Result<Vec<String>, std::io::Error> {
+        let table = fs::read_to_string(dir.join(out))?;
+        Ok(table.lines().last().unwrap_or_default().split('\t').skip(1).map(String::from).collect())
+    };
+    assert_eq!(sums("untold/first.sscore")?, sums("score/x.sscore")?);
     run(&["project", "genome.txt"], &model, "project/x");
     run(&["sex", "genome.txt"], &[], "sex/x");
     run(&["project", "person.vcf"], &model, "vcf/x");

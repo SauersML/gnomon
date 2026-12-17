@@ -7,7 +7,7 @@ use gnomon::files::{gcs_billing_project_from_env, get_shared_runtime, load_adc_c
 use gnomon::output::{parse_out_prefix, prefixed_path};
 use gnomon::pipeline_error::PipelineError;
 use gnomon::score::blocks::BlockPartition;
-use gnomon::score::filesets::{genotype_table, named_table, strip_fileset_extension};
+use gnomon::score::filesets::{genotype_table, strip_fileset_extension};
 use gnomon::score::genotype_convert::{
     ConvertOptions, InputFormat, ensure_plink_format, require_input_format, without_format_extension,
 };
@@ -431,10 +431,11 @@ fn open_filesets(tables: &[PathBuf], failed_missing: bool) -> Result<Box<dyn Cal
 ///   4) gs://bucket/dir/ or .../*  -> every fileset under it
 fn resolve_filesets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
     // --- GCS handling first ---
-    if let Some(s) = path.to_str() {
-        if is_gcs_uri_str(s) {
-            return resolve_gcs_filesets(s);
-        }
+    if let Some(s) = path.to_str()
+        && s.starts_with("gs://")
+        && (s.ends_with('/') || s.ends_with("/*"))
+    {
+        return list_gcs_filesets(s);
     }
 
     if !path.is_dir() {
@@ -516,10 +517,6 @@ fn collect_fileset_members(
         .collect())
 }
 
-fn is_gcs_uri_str(s: &str) -> bool {
-    s.starts_with("gs://")
-}
-
 fn split_gcs_uri_dir_and_leaf(raw: &str) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
     let without = raw.trim_start_matches("gs://");
     let mut it = without.splitn(2, '/');
@@ -531,20 +528,12 @@ fn split_gcs_uri_dir_and_leaf(raw: &str) -> Result<(String, String), Box<dyn Err
     Ok((bucket.to_string(), object.to_string()))
 }
 
-/// Robust GCS resolver that supports: exact triad prefix, *.bed in a "directory",
-/// trailing slash, and star suffix.
-fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
+/// Every fileset under `uri`, which ends with a slash, or with a star after it.
+fn list_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
     use google_cloud_auth::credentials::{Credentials, anonymous::Builder as AnonymousCredentials};
     use google_cloud_storage::client::StorageControl;
 
-    let wants_dir_scan = uri.ends_with("/*") || uri.ends_with('/');
-    let normalized = if uri.ends_with("/*") {
-        &uri[..uri.len() - 1]
-    } else {
-        uri
-    };
-
-    let (bucket, object) = split_gcs_uri_dir_and_leaf(normalized)?;
+    let (bucket, scan_prefix) = split_gcs_uri_dir_and_leaf(uri.trim_end_matches('*'))?;
 
     let runtime = get_shared_runtime().map_err(|e| format!("{e}"))?;
     let user_project = gcs_billing_project_from_env();
@@ -595,28 +584,6 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
         Ok((resp.objects, next))
     };
 
-    let try_head = |control: &StorageControl,
-                    object_name: &str|
-     -> Result<
-        google_cloud_storage::model::Object,
-        Box<dyn Error + Send + Sync>,
-    > {
-        let req = control
-            .get_object()
-            .set_bucket(format!("projects/_/buckets/{bucket}"))
-            .set_object(object_name.to_string());
-        runtime
-            .block_on(req.send())
-            .map_err(|e| {
-                let msg = e.to_string();
-                if user_project.is_none() && msg.to_lowercase().contains("requester pays") {
-                    format!("This is a Requester Pays bucket. Set GOOGLE_PROJECT (or `gcloud config set project ...`) and re-run. Original error while fetching metadata for gs://{bucket}/{object_name}: {msg}").into()
-                } else {
-                    format!("Failed to fetch metadata for gs://{bucket}/{object_name}: {msg}").into()
-                }
-            })
-    };
-
     let control = match make_control(None) {
         Ok(control) => control,
         Err(e) => {
@@ -646,45 +613,6 @@ fn resolve_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send 
                 }
             }
         }
-    };
-
-    if !wants_dir_scan && !object.ends_with('/') {
-        let triad_prefix = strip_fileset_extension(&object);
-        let named = named_table(&object);
-
-        // Probe PLINK 1.9 first, then PLINK 2, or only the one a member names. A HEAD per
-        // member is cheap and avoids a bucket listing, which requester-pays buckets charge for.
-        let mut last_err = None;
-        for triple in [["bed", "bim", "fam"], ["pgen", "pvar", "psam"]] {
-            if named.is_some_and(|table| table != triple[0]) {
-                continue;
-            }
-            let mut ok = true;
-            for ext in triple {
-                let name = format!("{triad_prefix}.{ext}");
-                if let Err(e) = try_head(&control, &name) {
-                    last_err = Some(e);
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                return Ok(vec![PathBuf::from(format!("gs://{bucket}/{triad_prefix}.{}", triple[0]))]);
-            }
-        }
-        return Err(last_err.unwrap_or_else(|| {
-            format!(
-                "gs://{bucket}/{triad_prefix} is not a complete PLINK fileset \
-                 (.bed/.bim/.fam or .pgen/.pvar/.psam)"
-            )
-            .into()
-        }));
-    }
-
-    let scan_prefix = if object.is_empty() || object.ends_with('/') {
-        object.clone()
-    } else {
-        format!("{object}/")
     };
 
     let mut page_token: Option<String> = None;

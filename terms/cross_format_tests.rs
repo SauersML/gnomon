@@ -470,6 +470,14 @@ fn a_grch38_panel_whose_last_x_probe_is_under_155_7_mb_is_read_as_grch38() {
     let het = column(&table, "X_NonPAR_Het");
     assert!(het[..4].iter().all(|count| count == "0"), "{het:?}");
 
+    let refused = infer_sex_to_tsv(&stage.join("in.bed"), Some(GenomeBuild::Grch37), false, None).unwrap_err();
+    assert!(refused.to_string().contains("X:155300000"), "{refused}");
+
+    // Without that probe both builds have every position. Stated as GRCh37 the tail is X outside the
+    // PAR, and with no build stated it counts nowhere.
+    panel.retain(|fields| fields[1] != "155300000");
+    let stage = dir.path().join("either_build");
+    stage_vcf(&stage, &vcf_text(&header, &panel));
     let as_grch37 = infer_as(&stage, "bed", Some(GenomeBuild::Grch37));
     let het = column(&as_grch37, "X_NonPAR_Het");
     assert!(
@@ -478,6 +486,11 @@ fn a_grch38_panel_whose_last_x_probe_is_under_155_7_mb_is_read_as_grch38() {
             .all(|count| *count == PAR1_TAIL_ROWS.to_string()),
         "{het:?}"
     );
+    let unknown = infer_as(&stage, "bed", None);
+    assert!(column(&unknown, "Build").iter().all(|build| build == "NA"), "{unknown}");
+    let het = column(&unknown, "X_NonPAR_Het");
+    assert!(het[..4].iter().all(|count| count == "0"), "{het:?}");
+    assert_recorded_sex(&unknown, "unknown build");
 }
 
 /// Female chrY calls that no genotyper should have made, such as no-calls filled

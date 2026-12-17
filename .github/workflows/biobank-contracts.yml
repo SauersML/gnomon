@@ -2,12 +2,7 @@ name: Biobank study contracts
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - 'examples/biobank/**'
-      - 'sims/ancestry_calibration/**'
-      - '.github/workflows/biobank-contracts.yml'
+  workflow_call:
   pull_request:
     paths:
       - 'examples/biobank/**'

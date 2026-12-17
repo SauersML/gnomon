@@ -177,7 +177,7 @@ impl SiteBatch<'_> {
         let Self { chrom, pos, alleles, record, declared, calls } = self;
         let calls = match calls {
             Calls::Hard { bytes, stride } => Calls::Hard { bytes: Cow::Owned(bytes.into_owned()), stride },
-            Calls::Dosed { digits } => Calls::Dosed { digits },
+            Calls::Dosed { digits } => Calls::Dosed { digits: Cow::Owned(digits.into_owned()) },
         };
         SiteBatch { chrom, pos, alleles, record, declared, calls }
     }
@@ -192,7 +192,7 @@ pub enum Calls<'a> {
     Hard { bytes: Cow<'a, [u8]>, stride: usize },
     /// Copies of the second allele: each person's count of the source's unit, from 0 to exactly two
     /// copies, or `i32::MIN` for a missing dosage. A source cuts what rounding put above that.
-    Dosed { digits: Vec<i32> },
+    Dosed { digits: Cow<'a, [i32]> },
 }
 
 /// The part of a copy that the dosages of a source count.
@@ -225,11 +225,6 @@ pub trait CallSource {
 
     /// The genome build that the files' headers tell, if they do.
     fn build(&self) -> Option<Build>;
-
-    /// Whether the files have headers at all, which a `.bim` has not.
-    fn has_header(&self) -> bool {
-        true
-    }
 
     /// The unit of every dosage, or whole copies where the files hold hard calls alone.
     fn unit(&self) -> Unit;

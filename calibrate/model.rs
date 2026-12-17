@@ -375,8 +375,8 @@ impl TrainedModel {
                 false,
             )
             .map_err(ModelError::Predict)?;
-            let predictor = model.predictor().ok_or_else(|| {
-                ModelError::Predict("saved model could not construct a predictor".into())
+            let predictor = model.predictor().map_err(|error| {
+                ModelError::Predict(format!("could not build a predictor: {error}"))
             })?;
             let fit = fit_result_from_saved_model_for_prediction(&model).map_err(ModelError::Predict)?;
             let posterior = predictor
@@ -392,7 +392,6 @@ impl TrainedModel {
                 standard_deviation,
             })
         })
-        .map_err(ModelError::Predict)?
     }
 
     /// Each row's risk of the target event over its own `(age_entry, age_exit]`. A window that leaves
@@ -484,7 +483,6 @@ impl<'a> CauseHazard<'a> {
         };
         let prediction =
             on_gam_pool(|| predict_survival(request, SurvivalPredictionCovarianceMode::Conditional))
-                .map_err(ModelError::Predict)?
                 .map_err(|error| ModelError::Predict(error.to_string()))?;
         Ok(prediction.cumulative_hazard.column(0).to_owned())
     }

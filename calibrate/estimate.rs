@@ -2,11 +2,10 @@
 //!
 //! `train_model` fits the Bernoulli marginal-slope model (probit base link,
 //! score warp and link deviation on) for a binary phenotype through gam's
-//! formula route, and the Gaussian location-scale model with a link wiggle for a
-//! continuous one through a direct request, because the formula route refuses a
-//! link wiggle on a non-binomial family. For a survival table it fits the
-//! survival marginal-slope model of the target event, and of the competing event
-//! where the training rows hold one, through the formula route. In both
+//! formula route, and the Gaussian location-scale model for a continuous one
+//! through a direct request. For a survival table it fits the survival
+//! marginal-slope model of the target event, and of the competing event where
+//! the training rows hold one, through the formula route. In both
 //! marginal-slope fits the score enters as given: the marginal index is anchored
 //! on the law declared by `ModelConfig::latent_law`, by default the weighted
 //! empirical law of the training rows' scores, and no transform of the score is
@@ -30,16 +29,16 @@ use gam::families::custom_family::BlockwiseFitOptions;
 use gam::families::gamlss::{GaussianLocationScaleFitResult, GaussianLocationScaleTermSpec};
 use gam::inference::model::{FittedModelPayload, MODEL_PAYLOAD_VERSION};
 use gam::inference::model_payload_builders::{
-    LocationScaleInputs, LocationScaleResponse, LocationScaleWiggle, SavedModelSourceMetadata,
+    LocationScaleInputs, LocationScaleResponse, SavedModelSourceMetadata,
     assemble_location_scale_payload, fit_formula_to_payload,
 };
-use gam::model_types::{BlockRole, EstimationError as GamEstimationError};
+use gam::model_types::EstimationError as GamEstimationError;
 use gam::solver::fit_orchestration::{
-    FitConfig, FitFailure, FitRequest, FitResult, GaussianLocationScaleFitRequest, LinkWiggleConfig,
-    WorkflowError, fit_model,
+    FitConfig, FitFailure, FitRequest, FitResult, GaussianLocationScaleFitRequest, WorkflowError,
+    fit_model,
 };
 use gam::terms::smooth::{SpatialLengthScaleOptimizationOptions, freeze_term_collection_from_design};
-use gam::types::{LinkFunction, WigglePenaltyConfig};
+use gam::types::LinkFunction;
 
 use ndarray::{Array1, s};
 
@@ -191,7 +190,6 @@ pub fn train_model(
                 .then(|| followed_ages(&table.data)),
         })
     })
-    .map_err(EstimationError::Gam)?
 }
 
 /// The covariates' terms, by the kinds the training table found.
@@ -220,10 +218,8 @@ fn fit_binary(
 }
 
 /// Identity link: the Gaussian location-scale fit. The mean and the log scale
-/// share the score / sex / PC terms, and gam's cubic triple-penalty link wiggle
-/// lets the conditional mean flex away from a strict additive form. gam's
-/// formula route refuses a link wiggle on a non-binomial family, so the request
-/// is built directly; the saved payload is still gam's own location-scale
+/// share the score / sex / PC terms. There is no link wiggle: with one, gam refuses
+/// even tables that need none. The saved payload is gam's own location-scale
 /// assembly, and it records the response scale the fit standardized by.
 fn fit_gaussian_location_scale(
     data: &EncodedDataset,
@@ -242,7 +238,7 @@ fn fit_gaussian_location_scale(
             mean_offset: Array1::zeros(n),
             log_sigma_offset: Array1::zeros(n),
         },
-        wiggle: Some(cubic_link_wiggle()),
+        wiggle: None,
         options: BlockwiseFitOptions::default(),
         // No term has a length scale, so gam's kappa search has nothing to search.
         kappa_options: SpatialLengthScaleOptimizationOptions::default(),
@@ -260,41 +256,25 @@ fn assemble_gaussian_location_scale(
     config: &ModelConfig,
     data: &EncodedDataset,
 ) -> Result<FittedModelPayload, EstimationError> {
-    let wiggle = match (result.wiggle_knots, result.wiggle_degree, result.beta_link_wiggle) {
-        (Some(knots), Some(degree), Some(beta_link_wiggle)) => LocationScaleWiggle {
-            knots: knots.to_vec(),
-            degree,
-            beta_link_wiggle,
-        },
-        _ => {
-            return Err(EstimationError::Gam(
-                "the Gaussian location-scale fit returned no link wiggle".into(),
-            ));
-        }
-    };
     let block = result.fit;
     let resolved_termspec =
         freeze_term_collection_from_design(&block.meanspec_resolved, &block.mean_design)?;
     let resolved_termspec_noise =
         freeze_term_collection_from_design(&block.noisespec_resolved, &block.noise_design)?;
-    let beta_noise = block
-        .fit
-        .block_by_role(BlockRole::Scale)
-        .map(|scale| scale.beta.to_vec());
     let rhs = gaussian_rhs(&config.pgs_basis_config, &config.pcs, &terms_of(data, config));
     let mut saved = assemble_location_scale_payload(
         LocationScaleInputs {
-            formula: format!("{PHENOTYPE_COLUMN} ~ {rhs} + linkwiggle()"),
+            formula: format!("{PHENOTYPE_COLUMN} ~ {rhs}"),
             data_schema: data.schema.clone(),
             noise_formula: rhs,
             resolved_termspec,
             resolved_termspec_noise,
             fit_result: block.fit,
-            beta_noise,
-            wiggle: Some(wiggle),
+            wiggle: None,
         },
         LocationScaleResponse::Gaussian {
             response_scale: result.response_scale,
+            sigma_floor: result.sigma_floor,
             base_link: None,
         },
         SavedModelSourceMetadata {
@@ -307,20 +287,6 @@ fn assemble_gaussian_location_scale(
     .map_err(EstimationError::Gam)?;
     record_training_metadata(&mut saved, data, predictor_count(config));
     Ok(saved)
-}
-
-/// gam's cubic triple-penalty link wiggle, its default for `linkwiggle()`. The
-/// direct location-scale request has no default and takes the configuration
-/// explicitly; the wiggle lets the Gaussian mean flex away from an additive form,
-/// as `linkwiggle()` does in the saved formula.
-fn cubic_link_wiggle() -> LinkWiggleConfig {
-    let penalty = WigglePenaltyConfig::cubic_triple_operator_default();
-    LinkWiggleConfig {
-        degree: penalty.degree,
-        num_internal_knots: penalty.num_internal_knots,
-        penalty_orders: penalty.penalty_orders,
-        double_penalty: penalty.double_penalty,
-    }
 }
 
 /// The lowest entry and the highest exit age of the rows with positive weight.
