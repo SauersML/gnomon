@@ -1257,12 +1257,9 @@ pub fn save_fit_summary_at(
     // JSON to answer. A fit that stopped short of its tolerance is otherwise
     // indistinguishable here from one that did not.
     if let Some(diagnostics) = model.fit_diagnostics() {
-        writeln!(writer, "solver\t{:?}", diagnostics.solver)?;
         writeln!(writer, "converged\t{}", diagnostics.converged)?;
-        writeln!(writer, "genome_passes\t{}", diagnostics.passes)?;
+        writeln!(writer, "solver_passes\t{}", diagnostics.passes)?;
         writeln!(writer, "restarts\t{}", diagnostics.restarts)?;
-        // Absent rather than zero when a route does not measure a quantity:
-        // printing 0.0 for an unmeasured residual reads as perfect convergence.
         if let Some(residual) = diagnostics.max_relative_residual {
             writeln!(writer, "max_relative_residual\t{residual}")?;
         }

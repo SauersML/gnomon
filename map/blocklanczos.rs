@@ -119,6 +119,11 @@
 //! columns, reporting through [`BlockKrylovOutcome::truncation_splits_cluster`]
 //! that the requested truncation cuts an eigenspace in half.
 //!
+//! That report must not depend on how far the solver got. A Ritz value only grows
+//! towards its eigenvalue, so `θ_{k+1}` read too early makes the gap look wider than
+//! it is. Its own residual bounds how far it can still move, and the solver goes on
+//! until the gap is on one side of [`CLUSTER_GAP`] either way.
+//!
 //! # Boundaries no pass can resolve
 //!
 //! Some clusters are not worth splitting. Ask for ten components of a cohort
@@ -147,6 +152,10 @@ const MAX_PROJECTED_DIM: usize = 1024;
 /// the HWE scaler uses; kept local so this module stays self-contained and
 /// testable against a dense operator with no genotype machinery in scope.
 const RITZ_SCALE_FLOOR: f64 = 1.0e-12;
+
+/// Two neighbouring eigenvalues closer than this part of the larger one count as a
+/// cluster, whose axes the data does not tell apart.
+pub const CLUSTER_GAP: f64 = 1e-3;
 
 /// Columns orthogonalized as one panel in [`orthonormalize`].
 ///
@@ -308,7 +317,7 @@ impl BlockKrylovParams {
             residual_tol: 1e-6,
             mev_tol: 1e-6,
             basis_budget_bytes,
-            cluster_gap: 1e-3,
+            cluster_gap: CLUSTER_GAP,
             stop_when_unresolvable: true,
             seed: 0x243F_6A88_85A3_08D3,
         }
@@ -324,7 +333,8 @@ pub struct BlockKrylovOutcome {
     pub vectors: Mat<f64>,
     /// Operator applications performed, i.e. genome passes.
     pub passes: usize,
-    /// Whether both stopping criteria were met.
+    /// Whether both stopping criteria were met, and the boundary gap is known to be on
+    /// the side of `cluster_gap` it was measured on.
     pub converged: bool,
     /// Worst relative Ritz residual over the *certified* pairs — the returned
     /// ones, plus any straddling cluster they were certified with.
@@ -588,7 +598,11 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             let (theta, s) = dense_eigen_desc(t.as_ref())?;
 
             let available = theta.len();
-            let output = k.min(available);
+            // An eigenvalue within rounding of 0 has no direction of its own, so an
+            // operator of lower rank than `k` has only that many pairs to return.
+            let rounding = f64::EPSILON * dim as f64 * theta[0].abs();
+            let rank = theta.iter().take_while(|value| **value > rounding).count();
+            let output = k.min(rank.max(1));
             // Guard band: what is carried across a restart. The block width is
             // the natural size — it is exactly what a restart block holds, so
             // carrying this much means a restart needs no random padding at all
@@ -606,17 +620,23 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 None
             };
 
-            // Residuals from the projection alone — no extra genome pass.
+            // Residuals from the projection alone — no extra genome pass. The pair
+            // behind the boundary has one too, for the gap.
+            let measured = certified.max(available.min(output + 1));
             let residuals =
-                ritz_residuals(window, &theta, beta.as_ref(), s.as_ref(), certified, width);
+                ritz_residuals(window, &theta, beta.as_ref(), s.as_ref(), measured, width);
             let relative: Vec<f64> = residuals
                 .iter()
                 .enumerate()
                 .map(|(idx, residual)| residual / theta[idx].abs().max(RITZ_SCALE_FLOOR))
                 .collect();
-            let max_relative = relative
+            let max_relative = relative[..certified]
                 .iter()
                 .fold(0.0f64, |worst, value| worst.max(*value));
+            let gap_is_open = boundary_gap.is_some_and(|gap| {
+                let can_still_close = residuals[output] / theta[output - 1].abs();
+                gap >= params.cluster_gap && gap - can_still_close < params.cluster_gap
+            });
             boundary_history.push((boundary_gap, relative[output - 1]));
 
             let mut coefficients = Mat::<f64>::zeros(dim, guard);
@@ -669,7 +689,7 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             copy_into(&mut carried, coefficients.as_ref(), dim, certified);
             previous = PreviousTop::Coefficients { s: carried, dim };
 
-            let residual_ok = max_relative <= params.residual_tol;
+            let residual_ok = max_relative <= params.residual_tol && !gap_is_open;
             let subspace_ok = subspace_delta <= params.mev_tol;
             let enough_passes = passes >= params.min_passes;
             let converged = residual_ok && subspace_ok && enough_passes;
@@ -2079,6 +2099,46 @@ mod tests {
             outcome.passes, outcome.max_relative_residual
         );
         assert!(outcome.passes < params.max_passes);
+    }
+
+    /// Whatever the gap behind the last axis, a converged run is on the right side of
+    /// `cluster_gap`, here with a flat bulk behind the boundary.
+    #[test]
+    fn a_converged_run_knows_which_side_its_gap_is_on() {
+        let n = 200;
+        for (planted, apart) in [(4e-4, false), (9e-4, false), (1.1e-3, true), (3e-3, true)] {
+            let mut spectrum = vec![9.0, 8.0, 7.0, 5.0];
+            let behind = 5.0 * (1.0 - planted);
+            let rest = n - spectrum.len();
+            spectrum.extend((0..rest).map(|i| behind - 1.5 * i as f64 / rest as f64));
+            let op = reflected(spectrum, 37);
+            let params = BlockKrylovParams::auto(4, n, 1 << 30);
+            let outcome = block_krylov_eigen(&op, 4, params).expect("solver runs");
+            assert!(outcome.converged || !apart, "gap {planted}: {} passes", outcome.passes);
+            assert_eq!(
+                outcome.truncation_splits_cluster, !apart,
+                "gap {planted} measured as {:?}",
+                outcome.boundary_gap
+            );
+        }
+    }
+
+    /// Three axes, and ten asked for: three come back, in place of seven directions of
+    /// rounding error that no pass would settle.
+    #[test]
+    fn an_operator_of_low_rank_returns_as_many_pairs_as_it_has() {
+        for n in [12, 300] {
+            let mut spectrum = vec![0.0; n];
+            spectrum[..3].copy_from_slice(&[5e4, 4e2, 3.0]);
+            let op = reflected(spectrum.clone(), 5);
+            let params = BlockKrylovParams::auto(10, n, 1 << 30);
+            let outcome = block_krylov_eigen(&op, 10, params).expect("solver runs");
+            assert!(outcome.converged, "{} passes", outcome.passes);
+            assert!(!outcome.truncation_splits_cluster);
+            assert_eq!(outcome.values.len(), 3, "{:?}", outcome.values);
+            assert_eq!(outcome.vectors.ncols(), 3);
+            assert_values_match(&outcome.values, &spectrum, 1e-9);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use super::blocklanczos::{
-    BlockKrylovError, BlockKrylovOutcome, BlockKrylovParams, BlockOperator, block_krylov_eigen,
-    orthonormalize,
+    BlockKrylovError, BlockKrylovOutcome, BlockKrylovParams, BlockOperator, CLUSTER_GAP,
+    block_krylov_eigen, orthonormalize,
 };
 use super::packed::{covariance_product, gram_product, serves as packed_serves};
 use super::partitioned::{
@@ -41,23 +41,11 @@ pub const EIGENVALUE_EPSILON: f64 = 1.0e-9;
 /// Largest streamed variant tile. On 250k-sample PLINK microarray data, 512
 /// matched 1,024's throughput while cutting the decode-buffer working set.
 pub const DEFAULT_BLOCK_WIDTH: usize = 512;
-const DENSE_EIGEN_FALLBACK_THRESHOLD: usize = 64;
-
-/// Samples above which the dense reference is never selected, whatever the work
-/// estimate says: past this its n³ eigendecomposition is minutes to hours and
-/// its n×n allocation is hundreds of megabytes duplicating data the streaming
-/// path never materializes at all.
-const DENSE_REFERENCE_MAX_SAMPLES: usize = 4_096;
-/// Flops per n³ for a symmetric eigendecomposition (tridiagonalization plus the
-/// QR sweep, with eigenvectors). Order-of-magnitude is all this needs to be.
-const DENSE_EIGEN_FLOPS_PER_CUBE: f64 = 10.0;
 /// Genome passes a converged block-Krylov solve typically needs, measured on a
 /// 32,768-variant structured panel at k = 20 (block width 30): 13 passes at
-/// 389 samples, 18 at 600, 23 at 1,000 (#2358). Four, the earlier guess, put
-/// the crossover at 389 samples where the dense route measured 1.4x faster and
-/// stayed faster to 1,000 (3.4 s against 5.1 s); sixteen places it near the
-/// measured one. The count grows with k and with the sample count, so this is
-/// a middle, not a law; the fit diagnostics record the passes each fit took.
+/// 389 samples, 18 at 600, 23 at 1,000 (#2358). The count grows with k and with the
+/// sample count, so this is a middle, not a law; the fit diagnostics record the
+/// passes each fit took.
 const ESTIMATED_KRYLOV_PASSES: f64 = 16.0;
 pub const DEFAULT_LD_WINDOW: usize = 51;
 const DEFAULT_LD_RIDGE: f64 = 1.0e-3;
@@ -70,12 +58,6 @@ const LD_SHARE_TOLERANCE: f64 = 1.0e-9;
 /// names; see [`LdWindows`] for how a filter between them pulls them apart.
 const LD_RANGE_LIST_MISMATCH: &str = "LD windows were computed from a different variant list than the fit streamed: the window \
      ranges must be built from the retained, post-filter variants, in stream order";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CovarianceComputationMode {
-    Dense,
-    Partial,
-}
 
 /// One memory pool for the whole fit, cut into named shares.
 ///
@@ -107,7 +89,7 @@ enum CovarianceComputationMode {
 /// runs, and a plan that re-measured would hand one fit different budgets at
 /// different moments.
 struct FitMemoryPlan {
-    /// Dense n×n covariance. Only the small-problem reference path spends it.
+    /// The n×n covariance, where forming it is less work; see [`forms_covariance`].
     gram_bytes: usize,
     /// The genotypes of a VCF or BCF, which is read again on every pass where
     /// they do not fit. They buy speed and nothing else.
@@ -198,84 +180,22 @@ fn streaming_tile_budget_bytes() -> usize {
     fit_memory_plan().streaming_tile_bytes
 }
 
-fn gram_matrix_size_bytes(n: usize) -> Option<usize> {
-    n.checked_mul(n)?.checked_mul(core::mem::size_of::<f64>())
-}
-
-/// Chooses between forming the covariance and never forming it.
+/// Whether a fit forms the covariance in one pass over the genotypes and multiplies by
+/// that, or multiplies by the genotypes in every pass.
 ///
-/// The old question — "does 8n² fit in a fraction of RAM?" — is the wrong one.
-/// At 100k samples the Gram is 74.5 GiB, which "fits" a 128 GiB machine, and
-/// the fit then spends O(p·n²) forming it and O(n³) decomposing it: an
-/// allocation that succeeds and a computation that never finishes.
-///
-/// Dense is a *reference* path — the exact, direct solve that the iterative one
-/// is checked against — so it is chosen on estimated **work**:
-///
-/// * dense costs `p·n²/2` to accumulate the symmetric Gram plus ~`10n³` to
-///   eigendecompose it;
-/// * the block solver never forms `C` at all: each pass streams the genome
-///   through two GEMMs of width `b` (`Xᵀq`, then `X(Xᵀq)`), costing
-///   `passes·2·p·n·b`.
-///
-/// Those cross at a few hundred samples for biobank-scale `p`, which is why
-/// dense must stop being selected long before it stops fitting in memory.
-/// Memory feasibility remains necessary — it is simply no longer sufficient.
-fn covariance_computation_mode(
-    n_samples: usize,
-    n_variants_hint: usize,
-    components: usize,
-    gram_budget_bytes: usize,
-) -> CovarianceComputationMode {
-    let Some(gram_bytes) = gram_matrix_size_bytes(n_samples) else {
-        return CovarianceComputationMode::Partial;
-    };
-    if gram_bytes > gram_budget_bytes || n_samples > DENSE_REFERENCE_MAX_SAMPLES {
-        return CovarianceComputationMode::Partial;
-    }
-
-    // At this size the whole Gram is tens of kilobytes and its decomposition is
-    // microseconds. The flop model below is asymptotic and says nothing useful
-    // here — fixed per-pass overheads dominate both routes — so the direct
-    // solve simply wins, and small fits stay off the knife edge where a change
-    // of constant would flip them onto the iterative path.
-    if n_samples <= DENSE_EIGEN_FALLBACK_THRESHOLD {
-        return CovarianceComputationMode::Dense;
-    }
-
-    let n = n_samples as f64;
-    // The same oversampling rule the solver will actually use, asked rather
-    // than re-derived, so the estimate cannot drift away from the solver.
-    let block_width = BlockKrylovParams::auto(components, n_samples, krylov_basis_budget_bytes())
-        .block_width as f64;
-
-    // Both streaming work and Gram accumulation are linear in the variant
-    // count, so per-variant is the form in which `p` cancels.
-    let dense_accumulation_per_variant = 0.5 * n * n;
-    let streaming_per_variant = ESTIMATED_KRYLOV_PASSES * 2.0 * n * block_width;
-
-    if n_variants_hint == 0 {
-        // A source that will not say how many variants it has (a streaming VCF
-        // before it has been counted) leaves the O(n³) eigendecomposition
-        // unpriceable — but not the rest. Dropping that term can only flatter
-        // dense, so deciding on the p-free half alone is the most generous
-        // answer that is still honest.
-        return if dense_accumulation_per_variant <= streaming_per_variant {
-            CovarianceComputationMode::Dense
-        } else {
-            CovarianceComputationMode::Partial
-        };
-    }
-
-    let p = n_variants_hint as f64;
-    let dense_flops = p * dense_accumulation_per_variant + DENSE_EIGEN_FLOPS_PER_CUBE * n * n * n;
-    let streaming_flops = p * streaming_per_variant;
-
-    if dense_flops <= streaming_flops {
-        CovarianceComputationMode::Dense
-    } else {
-        CovarianceComputationMode::Partial
-    }
+/// The solver is the same, and so are its answers. What differs is the work for each
+/// variant: `n²/2` to add it to the covariance, or `2·n·b` for the two products with a
+/// block of `b` columns in each of the passes. The first is less up to 64 people for
+/// every column, 1,920 at k = 20.
+fn forms_covariance(n_samples: usize, components: usize, budget_bytes: usize) -> bool {
+    let fits = n_samples
+        .checked_mul(n_samples)
+        .and_then(|entries| entries.checked_mul(core::mem::size_of::<f64>()))
+        .is_some_and(|bytes| bytes <= budget_bytes);
+    // The width the solver will use, asked rather than derived again.
+    let width =
+        BlockKrylovParams::auto(components, n_samples, krylov_basis_budget_bytes()).block_width;
+    fits && 0.5 * n_samples as f64 <= ESTIMATED_KRYLOV_PASSES * 2.0 * width as f64
 }
 
 #[derive(Clone, Debug, Default)]
@@ -283,7 +203,8 @@ pub struct FitOptions {
     pub ld: Option<LdConfig>,
     /// Taken while deciding which variants the fit sees, from the same samples.
     pub(crate) variant_statistics: Option<VariantStatistics>,
-    /// Accept a fit whose eigensolver stopped short of its tolerance.
+    /// Accept a fit whose eigensolver stopped short of its tolerance, or whose last
+    /// axis the data does not tell from the next one.
     ///
     /// The default refuses, and the default is the honest answer: an
     /// unconverged subspace is not a slightly noisy PCA, it is a set of
@@ -1415,16 +1336,6 @@ impl VariantStatistics {
     }
 }
 
-/// Which route produced the eigenpairs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum FitSolver {
-    /// The covariance was formed and decomposed exactly.
-    Dense,
-    /// Adaptive randomized block Lanczos over the streaming operator.
-    BlockKrylov,
-}
-
 /// How the eigensolver terminated, recorded on the model and serialized with it.
 ///
 /// A fit that ran out of passes short of its tolerance used to leave a line on
@@ -1434,16 +1345,16 @@ pub enum FitSolver {
 /// no way to find out. Everything needed to judge the solve therefore travels
 /// with the solve.
 ///
-/// The measured quantities are `Option` because a route that does not measure
-/// one must say so. Reporting an unmeasured residual as `0.0` would read as
-/// "perfectly converged", which is the same lie in a different font.
+/// The measured quantities are `Option` because models from before a quantity was
+/// measured do not have it.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FitDiagnostics {
-    pub solver: FitSolver,
-    /// Whether every stopping criterion was met. `false` means the components
-    /// are the best estimate available, not a finished answer.
+    /// Whether every stopping criterion was met and the last axis stands apart from
+    /// the next one, by [`CLUSTER_GAP`] at least. `false` means the components are the
+    /// best estimate available, not a finished answer.
     pub converged: bool,
-    /// Passes over the genome, i.e. applications of the streaming operator.
+    /// Applications of the covariance: passes over the genome each, except where it
+    /// was formed in one.
     pub passes: usize,
     /// Worst relative Ritz residual `‖Cu − θu‖ / θ` over the returned pairs.
     #[serde(default)]
@@ -1460,23 +1371,6 @@ pub struct FitDiagnostics {
     pub restarts: usize,
 }
 
-impl FitDiagnostics {
-    /// The dense reference path decomposes the covariance directly: there is no
-    /// iteration to report, nothing left to converge, and exactly one traversal
-    /// of the genome behind the answer.
-    fn exact_dense() -> Self {
-        Self {
-            solver: FitSolver::Dense,
-            converged: true,
-            passes: 1,
-            max_relative_residual: None,
-            subspace_delta: None,
-            boundary_gap: None,
-            restarts: 0,
-        }
-    }
-}
-
 /// Gate between a solve's termination record and a model built on it.
 ///
 /// `converged: false` means the components are the best estimate available and
@@ -1488,36 +1382,47 @@ impl FitDiagnostics {
 ///
 /// `None` diagnostics are not a refusal: they come from the degenerate exits
 /// that return no eigenpairs at all, which the caller rejects on its own terms.
-fn require_converged(
-    diagnostics: Option<&FitDiagnostics>,
-    allow_unconverged: bool,
-) -> Result<(), HwePcaError> {
-    let Some(diagnostics) = diagnostics else {
+fn require_converged(pairs: &Eigenpairs, allow_unconverged: bool) -> Result<(), HwePcaError> {
+    let Some(diagnostics) = pairs.diagnostics.filter(|found| !found.converged) else {
         return Ok(());
     };
-
-    if diagnostics.converged || allow_unconverged {
+    let values = &pairs.values;
+    let stands_apart =
+        |count: &usize| values[count - 1] - values[*count] >= CLUSTER_GAP * values[count - 1];
+    let reason = match diagnostics.boundary_gap {
+        Some(gap) if gap < CLUSTER_GAP => {
+            let fewer = (1..values.len()).rev().find(stands_apart);
+            let fewer = fewer.map_or_else(String::new, |count| {
+                format!(" Component {count} does stand apart from the next.")
+            });
+            format!(
+                "component {} explains {:.3}% more variance than the one behind it, too little \
+                 to tell the two apart: which mixture of them it is would be chance.{fewer}",
+                values.len(),
+                100.0 * gap
+            )
+        }
+        _ => {
+            let describe = |value: Option<f64>| {
+                value.map_or_else(|| "unmeasured".into(), |value| format!("{value:.1e}"))
+            };
+            format!(
+                "the eigensolver stopped after {} covariance passes without reaching its \
+                 tolerance (worst relative residual {}, subspace change {}).",
+                diagnostics.passes,
+                describe(diagnostics.max_relative_residual),
+                describe(diagnostics.subspace_delta),
+            )
+        }
+    };
+    if allow_unconverged {
+        eprintln!("warning: {reason} The model records converged=false.");
         return Ok(());
     }
-
-    // A route that did not measure a quantity says so rather than printing a
-    // zero, for the same reason `FitDiagnostics` stores it as `Option`.
-    let describe = |value: Option<f64>| {
-        value.map_or_else(
-            || String::from("unmeasured"),
-            |value| format!("{value:.3e}"),
-        )
-    };
-
     Err(HwePcaError::Eigen(format!(
-        "PCA eigensolver stopped after {} covariance passes without reaching its tolerance \
-         (worst relative Ritz residual {}, subspace change {}); refusing to build a model on an \
-         unconverged subspace. Pass --allow-unconverged in the CLI or set \
-         FitOptions::allow_unconverged to accept the best available estimate, which is recorded \
-         as unconverged in the model's fit diagnostics.",
-        diagnostics.passes,
-        describe(diagnostics.max_relative_residual),
-        describe(diagnostics.subspace_delta),
+        "{reason} Ask for fewer components, or pass --allow-unconverged \
+         (FitOptions::allow_unconverged) for the best available estimate, which the model \
+         records as converged=false."
     )))
 }
 
@@ -1607,13 +1512,6 @@ impl HwePcaModel {
         let product_chunk = product_chunk_width(source.block_storage_samples());
         let ld_windows = options.ld_windows(n_variants_hint)?;
 
-        // Dense or matrix-free is a question about work, not about whether an
-        // n×n allocation happens to fit; see `covariance_computation_mode`.
-        let gram_budget = gram_matrix_budget_bytes();
-        let gram_bytes = gram_matrix_size_bytes(n_samples);
-        let gram_mode =
-            covariance_computation_mode(n_samples, n_variants_hint, target_components, gram_budget);
-
         // The LD pass comes first and takes every variant's statistics on the
         // way: the scaler and the variant count the fit needs next, which would
         // cost another traversal to compute again to the same bits.
@@ -1635,16 +1533,10 @@ impl HwePcaModel {
             .as_ref()
             .map(|ld| Arc::<[f64]>::from(ld.weights.as_slice()));
 
-        // Choose between dense and matrix-free paths
-        let (mut decomposition, statistics) = match gram_mode {
-            CovarianceComputationMode::Dense => {
-                // PATH A: Dense - the exact reference solve, for problems small
-                // enough that forming C is the cheaper way to get it.
-                //
-                // This path does not reuse the LD pass's: it recomputes the
-                // statistics inside the traversal it has to make anyway to
-                // accumulate the covariance, so there is no pass to save, and
-                // the fused loop stays a single self-contained pass.
+        let (mut decomposition, statistics) =
+            if forms_covariance(n_samples, target_components, gram_matrix_budget_bytes()) {
+                // The traversal that adds up the covariance takes the statistics on its
+                // way, so there is no pass to save by reusing the LD pass's.
                 let (statistics, covariance) = compute_stats_and_covariance_blockwise(
                     source,
                     block_capacity,
@@ -1653,26 +1545,14 @@ impl HwePcaModel {
                     n_variants_hint,
                     ld_weights_arc.clone(),
                 )?;
-
-                let (values, vectors) =
-                    leading_eigenpairs(covariance.as_ref(), 1.0, target_components)?;
-                let decomposition = Eigenpairs {
-                    values,
-                    vectors,
-                    diagnostics: Some(FitDiagnostics::exact_dense()),
-                    factor_products: None,
-                };
-
+                let params = solver_params(target_components, n_samples, options.max_passes);
+                let decomposition = compute_sample_side_eigenpairs(
+                    &FormedCovariance(covariance),
+                    target_components,
+                    params,
+                )?;
                 (decomposition, statistics)
-            }
-            CovarianceComputationMode::Partial => {
-                // PATH B: Matrix-free - For biobank-scale datasets
-                log::info!(
-                    "Using matrix-free eigensolver (forming the Gram matrix would take {} bytes \
-                     and O(p·n²) work)",
-                    gram_bytes.unwrap_or(usize::MAX)
-                );
-
+            } else {
                 // Statistics: reused from the LD pass or from the variant
                 // filters, computed in a pass of their own when there was neither.
                 let stats_progress = StageProgressHandle::new(
@@ -1728,8 +1608,7 @@ impl HwePcaModel {
                 progress.on_stage_finish(FitProgressStage::GramMatrix);
 
                 (decomposition_result?, statistics)
-            }
-        };
+            };
 
         let VariantStatistics {
             scaler,
@@ -1751,10 +1630,7 @@ impl HwePcaModel {
         // not find — it only spreads an unmeasured error into more numbers that
         // look finished. Stopping now also saves the work those numbers would
         // have cost.
-        require_converged(
-            decomposition.diagnostics.as_ref(),
-            options.allow_unconverged,
-        )?;
+        require_converged(&decomposition, options.allow_unconverged)?;
 
         // `B = Xᵀ·U`, the cross-product of each variant with the sample basis the
         // eigensolver returned, and the small `k×k` Gram `BᵀB`, which is
@@ -1766,8 +1642,8 @@ impl HwePcaModel {
         // a combination of blocks it applied, and each application formed that
         // block's `Xᵀ·Q_i` on the way to `C·Q_i`, so the same coefficients give
         // `Xᵀ·U` without reading a genotype: a pass here would stream the same
-        // standardized matrix to recompute it to roundoff. Only the dense route,
-        // or a basis whose images did not fit the Krylov budget, still costs a
+        // standardized matrix to recompute it to roundoff. Only a covariance that was
+        // formed, or a basis whose images did not fit the Krylov budget, still costs a
         // traversal, which forms `B` and — out of the same blocks — `BᵀB`.
         progress.on_stage_start(FitProgressStage::Loadings, variant_count);
         let mut loadings = match decomposition.factor_products.take() {
@@ -1820,11 +1696,10 @@ impl HwePcaModel {
         // Rayleigh-Ritz: diagonalize that restricted covariance and rotate the
         // basis onto its eigenvectors.
         //
-        // An iterative solve stops at *a* basis for the top subspace, not at the
-        // eigenvectors inside it; the dense route returns eigenvectors, but of a
-        // covariance accumulated in a different pass from this one. Either way
-        // `Uᵀ·C·U` is only approximately diagonal on arrival, and its
-        // off-diagonal mass is precisely the error. Rotating by its eigenvectors
+        // The solve stops at *a* basis for the top subspace, not at the
+        // eigenvectors inside it, so `Uᵀ·C·U` is only approximately diagonal on
+        // arrival, and its off-diagonal mass is precisely the error. Rotating by its
+        // eigenvectors
         // annihilates that mass against the genotypes `B` was formed from, so the
         // eigenvalues, singular values, scores and loadings assembled below all
         // describe one and the same matrix instead of three nearby ones.
@@ -2352,6 +2227,37 @@ where
     }
 }
 
+/// The covariance itself, for a cohort small enough that forming it was less work.
+struct FormedCovariance(Mat<f64>);
+
+impl BlockOperator for FormedCovariance {
+    type Error = HwePcaError;
+
+    fn dim(&self) -> usize {
+        self.0.nrows()
+    }
+
+    /// `factor_rows` is `None`, so the solver never hands this a factor.
+    fn apply_block(
+        &self,
+        out: MatMut<'_, f64>,
+        _factor: Option<MatMut<'_, f64>>,
+        q: MatRef<'_, f64>,
+    ) -> Result<(), Self::Error> {
+        mul_rows(out, Accum::Replace, self.0.as_ref(), q, 1.0);
+        Ok(())
+    }
+}
+
+/// What the solver is run with for `components` axes of an operator of dimension `dim`.
+fn solver_params(components: usize, dim: usize, max_passes: Option<usize>) -> BlockKrylovParams {
+    let mut params = BlockKrylovParams::auto(components, dim, krylov_basis_budget_bytes());
+    if let Some(max_passes) = max_passes {
+        params.max_passes = max_passes.max(params.min_passes);
+    }
+    params
+}
+
 fn compute_covariance_eigenpairs<S, P>(
     operator: &StandardizedCovarianceOp<'_, S, P>,
     par: Par,
@@ -2385,23 +2291,36 @@ where
         return compute_variant_side_eigenpairs(operator, requested.min(variants), max_passes);
     }
 
-    let mut params = BlockKrylovParams::auto(requested, n, krylov_basis_budget_bytes());
-    if let Some(max_passes) = max_passes {
-        params.max_passes = max_passes.max(params.min_passes);
-    }
+    let params = solver_params(requested, n, max_passes);
     let block_operator = StreamingBlockOperator {
         inner: operator,
         par,
         pass: AtomicUsize::new(0),
         max_passes: params.max_passes,
     };
+    compute_sample_side_eigenpairs(&block_operator, requested, params)
+}
 
-    let outcome =
-        block_krylov_eigen(&block_operator, requested, params).map_err(|err| match err {
-            BlockKrylovError::Operator(inner) => inner,
-            other => HwePcaError::Eigen(other.to_string()),
-        })?;
-    let diagnostics = krylov_diagnostics(&outcome);
+fn solve_blocks<Op: BlockOperator<Error = HwePcaError>>(
+    operator: &Op,
+    components: usize,
+    params: BlockKrylovParams,
+) -> Result<BlockKrylovOutcome, HwePcaError> {
+    block_krylov_eigen(operator, components, params).map_err(|err| match err {
+        BlockKrylovError::Operator(inner) => inner,
+        other => HwePcaError::Eigen(other.to_string()),
+    })
+}
+
+/// Top eigenpairs of a covariance whose blocks have a row for each sample.
+fn compute_sample_side_eigenpairs<Op: BlockOperator<Error = HwePcaError>>(
+    operator: &Op,
+    requested: usize,
+    params: BlockKrylovParams,
+) -> Result<Eigenpairs, HwePcaError> {
+    let n = operator.dim();
+    let outcome = solve_blocks(operator, requested, params)?;
+    let diagnostics = Some(krylov_diagnostics(&outcome));
 
     // Ritz values arrive in descending order, so the positive prefix is the
     // usable spectrum.
@@ -2454,29 +2373,17 @@ fn compensated_norm(values: &[f64]) -> f64 {
 }
 
 /// The whole termination record of a block-Krylov solve, carried out with the
-/// eigenpairs so that the serialized model can answer "did this converge?" long
-/// after the warning said here has scrolled off somebody's terminal.
-fn krylov_diagnostics(outcome: &BlockKrylovOutcome) -> Option<FitDiagnostics> {
-    if !outcome.converged {
-        // Said once here where the numbers are, and enforced by
-        // `require_converged` where the fit is assembled: unless the caller
-        // opted in, this subspace does not become a model at all.
-        eprintln!(
-            "warning: PCA eigensolver stopped after {} covariance passes without reaching its \
-             tolerance (worst relative Ritz residual {:.3e}, subspace change {:.3e}); the \
-             reported components are the best available estimate.",
-            outcome.passes, outcome.max_relative_residual, outcome.subspace_delta
-        );
-    }
-    Some(FitDiagnostics {
-        solver: FitSolver::BlockKrylov,
-        converged: outcome.converged,
+/// eigenpairs so that the serialized model can answer "did this converge?" for
+/// whoever reads it.
+fn krylov_diagnostics(outcome: &BlockKrylovOutcome) -> FitDiagnostics {
+    FitDiagnostics {
+        converged: outcome.converged && !outcome.truncation_splits_cluster,
         passes: outcome.passes,
         max_relative_residual: Some(outcome.max_relative_residual),
         subspace_delta: Some(outcome.subspace_delta),
         boundary_gap: outcome.boundary_gap,
         restarts: outcome.restarts,
-    })
+    }
 }
 
 /// The block solver's operator on the variant side, `XᵀX/(n−1)`, whose blocks
@@ -2565,10 +2472,7 @@ where
 {
     let n = operator.n_samples();
     let variants = operator.observed_variants;
-    let mut params = BlockKrylovParams::auto(requested, variants, krylov_basis_budget_bytes());
-    if let Some(max_passes) = max_passes {
-        params.max_passes = max_passes.max(params.min_passes);
-    }
+    let params = solver_params(requested, variants, max_passes);
     // The operator, and the sample image it holds, go before the lift.
     let outcome = {
         let block_operator = VariantSideBlockOperator {
@@ -2577,12 +2481,9 @@ where
             pass: AtomicUsize::new(0),
             max_passes: params.max_passes,
         };
-        block_krylov_eigen(&block_operator, requested, params).map_err(|err| match err {
-            BlockKrylovError::Operator(inner) => inner,
-            other => HwePcaError::Eigen(other.to_string()),
-        })?
+        solve_blocks(&block_operator, requested, params)?
     };
-    let diagnostics = krylov_diagnostics(&outcome);
+    let diagnostics = Some(krylov_diagnostics(&outcome));
 
     let positive = outcome
         .values
@@ -2957,6 +2858,7 @@ where
     for col in 0..n_samples {
         for row in col..n_samples {
             covariance[(row, col)] *= scale;
+            covariance[(col, row)] = covariance[(row, col)];
         }
     }
     progress.on_stage_start(FitProgressStage::GramMatrix, 0);
@@ -5366,7 +5268,6 @@ mod tests {
     #[test]
     fn unconverged_solve_is_refused_unless_explicitly_allowed() {
         let unconverged = FitDiagnostics {
-            solver: FitSolver::BlockKrylov,
             converged: false,
             passes: 24,
             max_relative_residual: Some(3.5e-2),
@@ -5375,7 +5276,13 @@ mod tests {
             restarts: 1,
         };
 
-        let err = require_converged(Some(&unconverged), false)
+        let pairs = |diagnostics| Eigenpairs {
+            values: vec![9.0, 5.0, 4.999, 4.998],
+            diagnostics,
+            ..Eigenpairs::none(4, None)
+        };
+
+        let err = require_converged(&pairs(Some(unconverged)), false)
             .expect_err("an unconverged subspace must not become a model by default");
         let message = err.to_string();
         assert!(
@@ -5387,15 +5294,27 @@ mod tests {
             "the refusal must carry the solve's own numbers; it said: {message}"
         );
 
-        require_converged(Some(&unconverged), true)
+        require_converged(&pairs(Some(unconverged)), true)
             .expect("the opt-in exists so that a best-effort fit can be accepted deliberately");
+
+        // A last axis that is one of several alike says so, and how many are not.
+        let joined = FitDiagnostics {
+            boundary_gap: Some(2.0e-4),
+            ..unconverged
+        };
+        let message = require_converged(&pairs(Some(joined)), false)
+            .expect_err("a last axis that could as well be the next one")
+            .to_string();
+        for part in ["component 4", "0.020%", "Component 1 does"] {
+            assert!(message.contains(part), "no {part:?} in: {message}");
+        }
 
         let converged = FitDiagnostics {
             converged: true,
             ..unconverged
         };
-        require_converged(Some(&converged), false).expect("a converged solve is a fit");
-        require_converged(None, false).expect("a route that records nothing is not a refusal");
+        require_converged(&pairs(Some(converged)), false).expect("a converged solve is a fit");
+        require_converged(&pairs(None), false).expect("no record is not a refusal");
 
         assert!(
             !FitOptions::default().allow_unconverged,
@@ -6599,43 +6518,116 @@ mod tests {
     }
 
     #[test]
-    fn dense_covariance_is_reserved_for_small_problems() {
+    fn the_covariance_is_formed_where_that_is_less_work() {
         let budget = gram_matrix_budget_bytes();
+        assert!(forms_covariance(12, 3, budget));
+        assert!(!forms_covariance(12, 3, 12 * 12 * 8 - 1));
+        assert!(forms_covariance(1_920, 20, usize::MAX));
+        assert!(!forms_covariance(1_921, 20, usize::MAX));
+        // It would fit into the memory of a large machine, and take hours to form.
+        assert!(!forms_covariance(100_000, 20, usize::MAX));
+    }
 
-        // The reference path is still chosen where it belongs: a handful of
-        // samples, where forming C outright is the cheaper way to get it and
-        // the exact solve is what the iterative path is checked against.
-        assert_eq!(
-            covariance_computation_mode(12, 40, 3, budget),
-            CovarianceComputationMode::Dense
-        );
+    /// Three populations of equal size, each with the same number of variants of its own:
+    /// two axes with the same eigenvalue, and nothing behind them.
+    fn three_populations(n_samples: usize) -> Vec<f64> {
+        (0..30)
+            .flat_map(|variant| (0..n_samples).map(move |sample| (variant, sample)))
+            .map(|(variant, sample)| f64::from(u8::from(sample % 3 == variant % 3)) * 2.0)
+            .collect()
+    }
 
-        // 100k samples is the case that motivated this: 8n² is 74.5 GiB, which
-        // "fits" a large machine, and forming it costs O(p·n²) followed by an
-        // O(n³) eigendecomposition. Fitting is not a reason to choose it.
-        assert_eq!(
-            covariance_computation_mode(100_000, 500_000, 20, usize::MAX),
-            CovarianceComputationMode::Partial
-        );
+    /// The first of two axes that are alike is refused and both together are not, whether
+    /// the covariance is formed or not.
+    #[test]
+    fn an_axis_like_the_next_one_is_refused_at_every_size() {
+        for (n_samples, formed) in [(6, true), (300, true), (900, false)] {
+            assert_eq!(forms_covariance(n_samples, 1, usize::MAX), formed);
+            let data = three_populations(n_samples);
+            let fit = |components: usize, allow_unconverged: bool| {
+                let mut source = DenseBlockSource::new(&data, n_samples, 30).expect("source");
+                let options = FitOptions {
+                    allow_unconverged,
+                    ..FitOptions::default()
+                };
+                HwePcaModel::fit_k_with_options_and_progress(
+                    &mut source,
+                    components,
+                    &options,
+                    &Arc::new(NoopFitProgress),
+                )
+            };
+            let refusal = fit(1, false)
+                .expect_err("one of two equal axes")
+                .to_string();
+            assert!(refusal.contains("component 1"), "{n_samples}: {refusal}");
+            let model = fit(1, true).expect("the best available estimate");
+            assert!(!model.fit_diagnostics().expect("diagnostics").converged);
 
-        // Even well inside the memory budget, dense loses on work long before
-        // it loses on bytes.
-        assert_eq!(
-            covariance_computation_mode(2_000, 500_000, 20, usize::MAX),
-            CovarianceComputationMode::Partial
-        );
+            // Five are asked for, and there are two.
+            for components in [2, 5] {
+                let model = fit(components, false).expect("both axes");
+                assert_eq!(model.components(), 2, "{n_samples}");
+                let [first, second] = [0, 1].map(|axis| model.explained_variance()[axis]);
+                assert!(
+                    (first / second - 1.0).abs() < 1.0e-9,
+                    "{first} and {second}"
+                );
+            }
+        }
+    }
 
-        // A source that cannot report its variant count is still decided on
-        // work, not waved through: the count cancels out of the accumulation
-        // comparison, so the answer does not depend on knowing it.
-        assert_eq!(
-            covariance_computation_mode(12, 0, 3, budget),
-            CovarianceComputationMode::Dense
-        );
-        assert_eq!(
-            covariance_computation_mode(4_000, 0, 20, usize::MAX),
-            CovarianceComputationMode::Partial
-        );
+    /// The same solve either way: as many passes, the same verdict, the same axes. Three
+    /// components stand apart in these people, and eight end in noise.
+    #[test]
+    fn forming_the_covariance_changes_no_answer() {
+        const N_SAMPLES: usize = 500;
+        const N_VARIANTS: usize = 700;
+        let noise = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
+        let data: Vec<f64> = noise
+            .iter()
+            .enumerate()
+            .map(|(index, &call)| {
+                let (variant, sample) = (index / N_SAMPLES, index % N_SAMPLES);
+                let own = sample % 4 == variant % 7;
+                if own && index % 5 < 4 { 2.0 } else { call }
+            })
+            .collect();
+        let mut source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
+        let progress = Arc::new(NoopFitProgress);
+        let (statistics, covariance) = compute_stats_and_covariance_blockwise(
+            &mut source,
+            64,
+            Par::Seq,
+            &progress,
+            N_VARIANTS,
+            None,
+        )
+        .expect("covariance");
+        let formed = FormedCovariance(covariance);
+        let operator = covariance_operator(&mut source, 64, statistics.scaler);
+        for components in [3, 8] {
+            let params = solver_params(components, N_SAMPLES, None);
+            let [a, b] = [
+                compute_sample_side_eigenpairs(&formed, components, params).expect("formed"),
+                compute_covariance_eigenpairs(&operator, Par::Seq, components, None)
+                    .expect("from the genotypes"),
+            ];
+            let [of_a, of_b] = [&a, &b].map(|pairs| pairs.diagnostics.expect("diagnostics"));
+            assert_eq!(of_a.passes, of_b.passes);
+            assert_eq!(of_a.converged, of_b.converged);
+            assert!(components > 3 || of_a.converged, "{of_a:?}");
+            for axis in 0..3 {
+                assert!((a.values[axis] / b.values[axis] - 1.0).abs() < 1.0e-12);
+                let product: f64 = (0..N_SAMPLES)
+                    .map(|row| a.vectors[(row, axis)] * b.vectors[(row, axis)])
+                    .sum();
+                assert!(
+                    (product.abs() - 1.0).abs() < 1.0e-10,
+                    "axis {axis}: {product}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -7065,27 +7057,16 @@ mod tests {
 
     /// `Xᵀ·U = V·Σ` and `VᵀV = I` on the matrix-free route.
     ///
-    /// The fits above are small enough to take the dense route, where `B = Xᵀ·U`
-    /// still comes from a loadings pass. The block solver instead hands `B` back
+    /// The fits above are small enough for their covariance to be formed, and
+    /// `B = Xᵀ·U` comes from a loadings pass there. Here the solver hands `B` back
     /// assembled from the images its own passes formed, so the same identities
-    /// are checked here against a product multiplied out from the genotypes.
+    /// are checked against a product multiplied out from the genotypes.
     #[test]
     fn matrix_free_loadings_are_the_variant_cross_products() {
-        const SAMPLES: usize = 300;
+        const SAMPLES: usize = 800;
         const VARIANTS: usize = 120;
         const COMPONENTS: usize = 3;
-        assert!(
-            matches!(
-                covariance_computation_mode(
-                    SAMPLES,
-                    VARIANTS,
-                    COMPONENTS,
-                    gram_matrix_budget_bytes()
-                ),
-                CovarianceComputationMode::Partial
-            ),
-            "this test is about the block solver's route"
-        );
+        assert!(!forms_covariance(SAMPLES, COMPONENTS, usize::MAX));
 
         let data = synthetic_genotypes(SAMPLES, VARIANTS);
         let mut source = DenseBlockSource::new(&data, SAMPLES, VARIANTS).expect("dense source");
@@ -7102,12 +7083,6 @@ mod tests {
             &Arc::new(NoopFitProgress),
         )
         .expect("fit succeeds");
-        assert!(matches!(
-            model
-                .fit_diagnostics()
-                .map(|diagnostics| &diagnostics.solver),
-            Some(FitSolver::BlockKrylov)
-        ));
         let components = model.components();
         assert!(components > 0);
 
@@ -7317,9 +7292,8 @@ mod tests {
         }
     }
 
-    /// PLINK 2's exact components of the same fileset are the answer both solvers must give:
-    /// three components of these people come from passes over the genotypes, six from the
-    /// dense solve. PLINK divides its matrix by the variants, a fit by the people less one,
+    /// PLINK 2's exact components of the same fileset are the answer, however many are
+    /// asked for. PLINK divides its matrix by the variants, a fit by the people less one,
     /// and PLINK prints six digits. A residual of 1e-6 of the eigenvalue, where a fit may
     /// stop, allows these axes a cosine of 1 - 4e-10.
     #[test]
@@ -7343,10 +7317,9 @@ mod tests {
         assert_eq!((vectors.len(), values.len()), (240, 3));
 
         let dataset = GenotypeDataset::open(&fixture, None).expect("the fileset");
-        for (components, solver) in [(3, FitSolver::BlockKrylov), (6, FitSolver::Dense)] {
+        for components in [3, 6] {
             let mut source = dataset.block_source().expect("its genotypes");
             let model = HwePcaModel::fit_k(&mut source, components).expect("a fit");
-            assert_eq!(model.fit_diagnostics().expect("diagnostics").solver, solver);
             let rescale = model.n_variants() as f64 / (model.n_samples() - 1) as f64;
             for axis in 0..3 {
                 let (mut product, mut plinks, mut ours) = (0.0, 0.0, 0.0);
@@ -7359,12 +7332,12 @@ mod tests {
                 let cosine = product.abs() / (plinks * ours).sqrt();
                 assert!(
                     cosine > 1.0 - 1.0e-9,
-                    "{solver:?}, axis {axis}: cosine {cosine} with PLINK's"
+                    "{components} components, axis {axis}: cosine {cosine} with PLINK's"
                 );
                 let (ours, plink) = (model.explained_variance()[axis], values[axis][0] * rescale);
                 assert!(
                     (ours / plink - 1.0).abs() < 1.0e-5,
-                    "{solver:?}, axis {axis}: eigenvalue {ours}, PLINK's {plink}"
+                    "{components} components, axis {axis}: eigenvalue {ours}, PLINK's {plink}"
                 );
             }
         }

@@ -104,7 +104,9 @@ Optional arguments:
   `--mind`, `--geno`, `--maf`. Their thresholds are inclusive.
 * `--out <PREFIX>` – Write `PREFIX.hwe.json` and the other artifacts there
   instead of beside the genotypes, so that several fits can share one input.
-* `--allow-unconverged` – Emit the solver's best available model when it stops
+* `--allow-unconverged` – Emit the solver's best available model when the last
+  axis asked for is not told apart from the next one (see
+  [Axes past the structure](#axes-past-the-structure)), or when the solver stops
   without converging: at its bounded pass budget, or sooner once its measured
   progress shows the requested boundary cannot resolve before that budget (see
   the eigensolver section below). This never labels the result converged:
@@ -146,9 +148,11 @@ sample has a call for and how much noisier that makes it. See
 2. Each variant is centered on its mean and divided by √(2p(1−p)). A missing call
    does not count towards the mean and is 0 afterwards.
 3. `--ld` multiplies each variant by its weight, estimated within its window.
-4. The leading axes are found. With up to 64 people, and up to 4,096 where it is
-   less work, the fit forms the covariance and decomposes it. Every other fit only
-   multiplies by the genotypes (see the eigensolver section).
+4. The leading axes are found (see the eigensolver section). The solver multiplies
+   by the covariance once a pass. In a small cohort, up to about 1,900 people for
+   twenty components, the fit forms the covariance in one pass over the genotypes;
+   every other fit only multiplies by the genotypes. The solver, its tests and its
+   answers are the same.
 5. Components beyond the rank of the data are dropped, and the driver reports how
    many are left.
 
@@ -233,7 +237,7 @@ Lanczos: every pass advances every requested component at once.
   `θ_k ≈ θ_{k+1}` the requested truncation cuts through a near-degenerate
   eigenspace and "the first exactly `k` PCs" is not a well-conditioned object.
   The solver widens its guard band rather than spending more passes on a
-  distinction the data does not support.
+  distinction the data does not support, and the fit is refused.
 * **A boundary no pass can resolve is recognised before the ceiling.** Ask for
   more components than the data has structure and the boundary lands in the
   noise bulk, whose top eigenvalues sit a few parts in ten thousand apart. The
@@ -253,10 +257,14 @@ Lanczos: every pass advances every requested component at once.
 A cohort of five populations has four axes of structure. Ask for twenty, and the
 other sixteen lie in a bulk of noise whose eigenvalues are almost equal, so the
 gap at the boundary is a tenth of a percent and no number of passes tells those
-axes apart. That is a property of the question. The fit is refused unless
-`--allow-unconverged` is given, and the model and the summary then record
-`converged=false`, the residual, the subspace change and the boundary gap. The
-four axes above the bulk are exact to roundoff either way.
+axes apart. That is a property of the question. A fit whose last axis explains less
+than 0.1% more variance than the next one is therefore refused, at every size of
+cohort, unless `--allow-unconverged` is given, and the model and the summary then
+record `converged=false`, the residual, the subspace change and the boundary gap.
+The message names the largest number of components whose last axis does stand apart.
+The four axes above the bulk are exact to roundoff either way. In a small cohort the
+eigenvalues of the noise lie further apart, so axes of noise can pass this test: it
+says that an axis is determined by the data, not that it is ancestry.
 
 `benches/parity.py` fits made-up cohorts and holds their axes to PLINK2's, and those of
 small ones, with `--ld` and `--markers` too, to exact ones worked out from the definition.
