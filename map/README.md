@@ -315,8 +315,8 @@ strand. Some records need the rest of the file to be read correctly:
 * Joint calling can write `0/0` for someone the file has no reads for. In any record of a
   VCF or BCF, a call of the reference alone with a depth (DP) of 0 is missing, in a fit
   too, unless the person has a DS or GP there. A GP of zeros alone, which files made from
-  Oxford's have for a person without data, makes such a call missing by itself. The run
-  says how many calls that were, and of how many people.
+  Oxford's have for a person without data, makes any call without a DS missing by itself.
+  The run says how many calls that were, and of how many people.
 * Without a `DS`, a `GP` counts as the copies its probabilities expect, by their shares of
   their sum. The run says how many calls have a sum below 0.9 or, by more than rounding,
   above 1. A single value above 1 stops the run, since VCF 4.2 and older define `GP` as

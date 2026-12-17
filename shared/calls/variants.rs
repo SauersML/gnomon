@@ -772,10 +772,10 @@ trait Columns {
     /// Fills in the dosages of its rows, of `people` each, by `rule`.
     fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<Odd, String>;
 
-    /// Finds everyone whose GT names the REF alone though the record has no data for them, as a 0 in one
-    /// of the first `asked` of the [`DATA_FIELDS`] says, or a GP of zeros alone, which is looked for if there
-    /// may be `zeros`. Someone with a DS or another GP is none of them: their call comes from more than
-    /// their own reads.
+    /// Finds everyone whose GT has alleles though the record has no data for them. A GP of zeros alone, which
+    /// is looked for if there may be `zeros`, says so of any GT, as in PLINK 2. A 0 in one of the first `asked`
+    /// of the [`DATA_FIELDS`] says so of a GT of the REF alone, unless the person has another GP: such a call
+    /// comes from more than their own reads. Someone with a DS is none of them.
     fn without_data(&self, people: usize, asked: usize, zeros: bool) -> Result<Vec<u32>, String>;
 }
 
@@ -849,10 +849,12 @@ impl Columns for VcfColumns<'_> {
         let lacks = |column: &[u8]| {
             let value = |field: usize| column.split(|&byte| byte == b':').nth(field).unwrap_or(b".");
             let given = |field: usize| value(field).iter().any(|byte| !matches!(byte, b'.' | b','));
-            let reference = alleles(value(gt)).split(|byte| matches!(byte, b'/' | b'|')).all(|allele| allele == b"0");
+            let genotype = || alleles(value(gt)).split(|byte| matches!(byte, b'/' | b'|'));
+            let called = || genotype().any(|allele| allele.first().is_some_and(u8::is_ascii_digit));
+            let reference = || genotype().all(|allele| allele == b"0");
             let no_genotype = || zeros.is_some_and(|gp| value(gp).split(|&byte| byte == b',').all(zero));
             let no_reads = || fields.iter().any(|&field| zero(value(field))) && !gp.is_some_and(given);
-            reference && !ds.is_some_and(given) && (no_genotype() || no_reads())
+            !ds.is_some_and(given) && ((no_genotype() && called()) || (reference() && no_reads()))
         };
         let mut found = Vec::new();
         if zeros == Some(0) || fields.contains(&0) {
@@ -953,8 +955,9 @@ impl Columns for BcfColumns<'_> {
             if !(no_genotype || no_reads()) || any(ds, |number| number.is_some()) {
                 continue;
             }
-            let mut alleles = gt.alleles(person).into_iter().flatten().peekable();
-            if alleles.peek().is_some() && alleles.all(|allele| matches!(allele, Ok(Some(0)))) {
+            let alleles = || gt.alleles(person).into_iter().flatten();
+            let called = alleles().any(|allele| matches!(allele, Ok(Some(_))));
+            if called && (no_genotype || alleles().all(|allele| matches!(allele, Ok(Some(0))))) {
                 found.push(person as u32);
             }
         }
@@ -2267,7 +2270,7 @@ mod tests {
     /// for every ALT, unless the person has a dosage. Where the record names an ALT the DP alone tells,
     /// and a missing DP tells nothing.
     #[test]
-    fn a_reference_call_without_reads_is_missing() {
+    fn a_call_without_data_is_missing() {
         let fields = "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Reads\">\n\
                       ##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"Quality\">\n\
                       ##FORMAT=<ID=MIN_DP,Number=1,Type=Integer,Description=\"Fewest reads\">\n\
@@ -2301,11 +2304,12 @@ mod tests {
                 vec![[none, zero, none, none, none]],
                 Some(vec![[none, zero, none, none, one]]),
             ),
-            // Zeros alone are the GP of someone without data, in files made from Oxford's.
-            ("1\t700\t.\tA\tG\t.\t.\t.\tGT:GP\t0/0:0,0,0\t./.:0,0,0\t0/1:0,0,0\t0/0:0.5,0,0\t0/0:.", vec![[none, none, one, zero, zero]], None),
+            // Zeros alone are the GP of someone without data, in files made from Oxford's. PLINK 2 has every
+            // call beside them missing.
+            ("1\t700\t.\tA\tG\t.\t.\t.\tGT:GP\t0/0:0,0,0\t./.:0,0,0\t0/1:0,0,0\t0/0:0.5,0,0\t0/0:.", vec![[none, none, none, zero, zero]], None),
             (
                 "1\t710\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/0:.:0,0,0\t0/0:0:0,0,0\t0/0:.:1,0,0\t0/0:.:0.000,0.000,0.000\t1/1:.:0,0,0",
-                vec![[none, zero, zero, none, two]],
+                vec![[none, zero, zero, none, none]],
                 None,
             ),
             ("1\t715\t.\tA\t.\t.\t.\t.\tGT:GP\t0/0:0\t0/0:1\t./.:0\t0/0:.\t0|0:0", vec![[zero, zero, none, zero, zero]], None),
@@ -2328,7 +2332,7 @@ mod tests {
                 let said = source.said.lock().expect("no pass failed").clone();
                 // Only dosages come from the GP at 1:700, which adds up to a half.
                 let short = (!hard).then_some("1 call(s) at 1 site(s) have a GP that adds up to less than 0.9");
-                let notes: Vec<&str> = short.into_iter().chain(["20 call(s) of 5 person(s) at 11 site(s) are missing"]).collect();
+                let notes: Vec<&str> = short.into_iter().chain(["22 call(s) of 5 person(s) at 11 site(s) are missing"]).collect();
                 assert!(said.len() == notes.len() && said.iter().zip(notes).all(|(said, note)| said.starts_with(note)), "{said:?}");
             }
         }

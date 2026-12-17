@@ -660,13 +660,13 @@ mod tests {
                 "1\t100\t.\tA\tG\t.\t.\t.\tGT:DP\t0/0:0\t0/0:3\t0/1:0\n1\t200\t.\tA\tG\t.\t.\t.\tGT:DS:DP\t0/0:0.25:0\t0/0:.:0\t1/1:.:4\n",
                 vec![&[nan, 0.0, 1.0], &[0.25, nan, 2.0]],
             ),
-            // A GP is not read beside a DS, so it may hold phred scores there. Zeros alone say nothing, and
-            // files made from Oxford's have 0/0 beside them for someone without data.
+            // A GP is not read beside a DS, so it may hold phred scores there. Zeros alone are
+            // someone without data, as files made from Oxford's have it, whatever the GT beside them.
             (
                 "probabilities_beside",
                 "1\t100\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/1:0.75:35,0.0014,40\t0/0:0:0,30,60\t0/1:.:0.25,0.25,0.5\n\
-                 1\t200\t.\tA\tG\t.\t.\t.\tGT:GP\t0/0:0,0,0\t0/1:0,0,0\t./.:0,0,0\n",
-                vec![&[0.75, 0.0, 1.25], &[nan, 1.0, nan]],
+                 1\t200\t.\tA\tG\t.\t.\t.\tGT:GP\t0/0:0,0,0\t0/1:0,0,0\t0/1:.\n",
+                vec![&[0.75, 0.0, 1.25], &[nan, nan, 1.0]],
             ),
             // A record without an ALT holds no variant.
             ("one_allele", "1\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\t0/0\t0/0\n1\t200\t.\tA\tG\t.\t.\t.\tGT\t./.\t0/1\t1|1\n", vec![&[nan, 1.0, 2.0]]),
