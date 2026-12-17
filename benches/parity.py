@@ -115,9 +115,9 @@ class Case(object):
 def cases():
     out = []
 
-    def add(name, *args, **kwargs):
-        assert all(case.name != name for case in out), name
-        out.append(Case(name, *args, **kwargs))
+    def add(name, size, *args, **kwargs):
+        assert all((case.name, case.size) != (name, size) for case in out), name
+        out.append(Case(name, size, *args, **kwargs))
 
     def score(geno, table, flags=""):
         return [("score", {"geno": geno, "score": table}, flags)]
