@@ -3583,11 +3583,10 @@ fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
 /// of the window's size is enough. The right-hand side grows with the diagonal, so that
 /// a marker linked to none of the others keeps its weight.
 ///
-/// Neighbours hold nearly the same markers, so most often they need the same ridge, and
-/// two factorizations show it: where the markers that every window holds have no positive
-/// definite system, no window has one, and where all markers together have one, every
-/// window has. Each window then starts from the markers that had a share in the last one,
-/// which decides how soon it is solved, not its shares.
+/// Neighbours hold nearly the same markers. One factorization of all the markers in
+/// `windows` shows that every window is positive definite, as each is a part of it, and
+/// each starts from the markers that had a share in the last one. Where a window starts
+/// decides how soon it is solved, not its shares.
 ///
 /// `pair_row(i)` is the first marker that `i` is paired with, and the r² of `i` with
 /// that one and all others before `i`.
@@ -3600,7 +3599,6 @@ fn solve_ld_windows<'a>(
         return;
     };
     let (start, size) = (first.start, last.end - first.start);
-    let (first_end, last_start) = (first.end, last.start);
     let mut pairs = vec![0.0; size * size];
     for i in 0..size {
         let (partner, r2) = pair_row(start + i);
@@ -3611,23 +3609,13 @@ fn solve_ld_windows<'a>(
         }
     }
 
-    let held_by_all: Vec<usize> = (last_start - start..first_end - start).collect();
     let mut has_share = vec![true; size];
-    let mut common = ridge;
-    let settled = loop {
-        if solve_shares(&pairs, 0..size, common, ridge, &mut has_share).is_some() {
-            break true;
-        }
-        if solve_shared(&pairs, size, &held_by_all, common, ridge).is_some() {
-            break false;
-        }
-        common *= 10.0;
-    };
+    let definite = solve_shares(&pairs, 0..size, ridge, ridge, &mut has_share).is_some();
     for (centre, window, weights) in windows {
         let first_centre = *centre - window.start;
         let window = window.start - start..window.end - start;
-        let mut grown = common;
-        if !settled {
+        let mut grown = ridge;
+        if !definite {
             let all: Vec<usize> = window.clone().collect();
             while solve_shared(&pairs, size, &all, grown, ridge).is_none() {
                 grown *= 10.0;
@@ -4970,7 +4958,7 @@ mod tests {
         }
     }
 
-    /// To the bit, whether the windows solved together need the same ridge or not.
+    /// To the bit, whether all, none or some of them are positive definite.
     #[test]
     fn windows_solved_together_get_the_weights_each_gets_alone() {
         const MARKERS: usize = 150;
