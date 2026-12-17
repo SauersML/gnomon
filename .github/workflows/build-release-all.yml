@@ -1,15 +1,11 @@
 name: Build and Release All
 
+# One run tests a commit in full, builds it for every platform, publishes it as a prerelease and
+# installs that prerelease on every platform. A green run is what a build needs to become the
+# default download. Started by hand for a commit that is to be released, and once a night.
 on:
-  push:
-    branches:
-      - main
-      - master
-    paths:
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - '**/*.rs'
-      - '.github/workflows/build-release-all.yml'
+  schedule:
+    - cron: '23 8 * * *'
   workflow_dispatch:
 
 env:
@@ -18,14 +14,8 @@ env:
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
 concurrency:
-  # One group per branch, and a build in progress is never cancelled: a
-  # push to main must not kill the in-flight release build for the
-  # previous commit, or a fast push cadence leaves no commit with a
-  # published release. GitHub keeps only the newest pending run in a group, so main
-  # has at most one release build running and one waiting, and the one
-  # waiting is always the newest commit. Grouping by SHA instead started
-  # a separate 7-leg build for every push, and those piled up without
-  # bound and starved every other workflow of runners.
+  # One run per branch at a time. A run in progress is never cancelled, and GitHub keeps
+  # only the newest of those that wait.
   group: build-release-all-${{ github.ref }}
   cancel-in-progress: false
 
@@ -33,8 +23,48 @@ permissions:
   contents: write
 
 jobs:
+  # At night a commit that already had its run is left alone.
+  moved:
+    name: Look for an earlier run
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    outputs:
+      build: ${{ steps.look.outputs.build }}
+    steps:
+      - id: look
+        run: |
+          earlier=0
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            earlier="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/build-release-all.yml/runs?head_sha=$GITHUB_SHA" \
+              --jq "[.workflow_runs[] | select(.id != $GITHUB_RUN_ID and .conclusion != \"cancelled\")] | length")"
+          fi
+          echo "earlier runs of $GITHUB_SHA: $earlier"
+          [ "$earlier" = 0 ] && build=true || build=false
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  tests:
+    name: Tests
+    needs: moved
+    if: ${{ needs.moved.outputs.build == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/test.yml
+    with:
+      full: true
+
+  biobank:
+    name: Biobank study
+    needs: moved
+    if: ${{ needs.moved.outputs.build == 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/biobank-contracts.yml
+
   build:
     name: Build ${{ matrix.target }}
+    needs: moved
+    if: ${{ needs.moved.outputs.build == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -226,7 +256,7 @@ jobs:
 
   release:
     name: Create Release
-    needs: build
+    needs: [build, tests, biobank]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -264,7 +294,16 @@ jobs:
           name: Release ${{ steps.tag.outputs.release_tag }}
           files: artifacts/**/*
           # install.sh gives new users the latest release, which a prerelease never is.
-          # Once this commit has passed the test suite and the parity harness:
+          # Once this whole run is green:
           #   gh release edit main-<sha> --prerelease=false --latest
           prerelease: true
           fail_on_unmatched_files: true
+
+  install:
+    name: Install
+    needs: release
+    permissions:
+      contents: read
+    uses: ./.github/workflows/verify-install.yml
+    with:
+      sha: ${{ github.sha }}

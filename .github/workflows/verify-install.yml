@@ -4,15 +4,16 @@ on:
   workflow_dispatch:
   pull_request:
     paths: ['install.sh', 'cli/tests/install.py', '.github/workflows/verify-install.yml']
-  workflow_run:
-    workflows: ["Build and Release All"]
-    types:
-      - completed
+  workflow_call:
+    inputs:
+      sha:
+        description: The commit whose release is installed
+        type: string
+        required: true
 
 jobs:
   verify:
     name: Verify on ${{ matrix.os }}
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -37,8 +38,8 @@ jobs:
 
       - name: Run Install Script
         env:
-          # After a release build, the release it made; otherwise the latest one.
-          GNOMON_INSTALL_MAIN_SHA: ${{ github.event.workflow_run.head_sha }}
+          # Within a release build, the release it made; otherwise the latest one.
+          GNOMON_INSTALL_MAIN_SHA: ${{ inputs.sha }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: ./install.sh
 
