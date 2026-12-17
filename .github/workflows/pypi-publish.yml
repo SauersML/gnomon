@@ -11,11 +11,12 @@ name: Publish to PyPI
 # Triggers:
 #   * push to main           — checks PyPI before building a new version.
 #   * push of a v* tag       — normal release path.
+#   * push to release/**     — builds and tests the same files, uploads nothing.
 #   * workflow_dispatch      — on-demand republish.
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'release/**']
     paths:
       - 'python/**'
       - 'shared/**'
@@ -99,6 +100,7 @@ jobs:
         run: |
           python -m pip install --no-deps python/dist/*.whl
           python -c "import gnomon, tomllib; assert gnomon.__version__ == tomllib.load(open('python/pyproject.toml', 'rb'))['project']['version']"
+          python python/tests/installed.py
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-linux-${{ matrix.platform.target }}
@@ -138,6 +140,7 @@ jobs:
         run: |
           python -m pip install --no-deps python/dist/*.whl
           python -c "import gnomon, tomllib; assert gnomon.__version__ == tomllib.load(open('python/pyproject.toml', 'rb'))['project']['version']"
+          python python/tests/installed.py
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-macos-${{ matrix.platform.target }}

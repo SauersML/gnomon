@@ -4415,7 +4415,7 @@ dependencies = [
 
 [[package]]
 name = "gnomon-pgs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ahash",
  "clap",
@@ -4464,7 +4464,7 @@ dependencies = [
 
 [[package]]
 name = "gnomon-python"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gnomon-pgs",
  "pyo3",
