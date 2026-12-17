@@ -94,8 +94,7 @@ pub fn score(
     let weights = Weights::read(files, unmatched_report.is_some())?;
     weights.report();
     let (stated, header, mut reach) = (files.genome_build, source.build(), Reach::default());
-    let said = stated.is_some() || header.is_some();
-    weights.check_builds(&find_build(stated, header, &reach), said)?;
+    weights.check_builds(&find_build(stated, header, &reach))?;
 
     let scores = weights.names.len();
     if let Some(blocks) = blocks {
@@ -129,7 +128,7 @@ pub fn score(
                     reach.add(chromosome, u64::from(*highest));
                 }
             }
-            weights.check_builds(&find_build(stated, header, &reach), said)?;
+            weights.check_builds(&find_build(stated, header, &reach))?;
             if let Some(filters) = source.failed_filters() {
                 failed_filters.merge(filters);
             }

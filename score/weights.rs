@@ -377,12 +377,12 @@ fn number(build: GenomeBuild) -> u8 {
 /// the user, the headers, the positions and the alleles say must agree, and one of them has to tell.
 impl Weights {
     /// Refuses files that say they are on two builds, or on another one than the `genotypes`, and
-    /// genotypes that are not on the build that is `said` of them, by the user or a header.
-    pub(crate) fn check_builds(&self, genotypes: &Known<'_>, said: bool) -> Result<(), String> {
+    /// genotypes that are at odds with themselves.
+    pub(crate) fn check_builds(&self, genotypes: &Known<'_>) -> Result<(), String> {
         let (known, why) = match genotypes {
-            Known::Neither(why) if said => {
+            Known::AtOdds(why) => {
                 return Err(format!(
-                    "The genotypes are not on the genome build that they are said to be on: {why}. State the right one with --build, or take that variant out if its position is wrong."
+                    "The build of the genotypes is not clear: {why}. State the right one with --build, or take that variant out if its position is wrong."
                 ));
             }
             Known::Neither(why) => (None, format!("the genotypes are on neither GRCh37 nor GRCh38: {why}")),
@@ -1161,22 +1161,22 @@ mod tests {
         let (grch37, grch38) = (Known::Named(GenomeBuild::Grch37, "header"), Known::Named(GenomeBuild::Grch38, "header"));
         let only_37 = Known::Only(GenomeBuild::Grch37, "1:248956423 is past the end".to_string());
         let neither = Known::Neither("too far".to_string());
-        assert_eq!((lifted.check_builds(&grch38, true), lifted.check_builds(&Known::Either, false)), (Ok(()), Ok(())));
-        for (genotypes, said, why) in [
-            (&grch37, true, "is on GRCh38, but the genotypes are on GRCh37 (header)"),
-            (&only_37, false, "are on GRCh37 (1:248956423"),
-            (&neither, false, "neither GRCh37 nor GRCh38: too far"),
-            (&neither, true, "said to be on: too far"),
+        assert_eq!((lifted.check_builds(&grch38), lifted.check_builds(&Known::Either)), (Ok(()), Ok(())));
+        for (genotypes, why) in [
+            (&grch37, "is on GRCh38, but the genotypes are on GRCh37 (header)"),
+            (&only_37, "are on GRCh37 (1:248956423"),
+            (&neither, "neither GRCh37 nor GRCh38: too far"),
+            (&Known::AtOdds("said to be on GRCh38, but".to_string()), "not clear: said to be on GRCh38"),
         ] {
-            let error = lifted.check_builds(genotypes, said).unwrap_err();
+            let error = lifted.check_builds(genotypes).unwrap_err();
             assert!(error.contains(why), "{error}");
         }
         let other = text.replace("PGS_T", "PGS_U").replace("#HmPOS_build=GRCh38\n", "");
         let original = read("s.txt", &other).unwrap();
-        assert_eq!((original.check_builds(&grch37, true), original.check_builds(&only_37, false)), (Ok(()), Ok(())));
-        assert!(original.check_builds(&grch38, true).unwrap_err().contains("is on GRCh37, but the genotypes are on GRCh38 (header)"));
+        assert_eq!((original.check_builds(&grch37), original.check_builds(&only_37)), (Ok(()), Ok(())));
+        assert!(original.check_builds(&grch38).unwrap_err().contains("is on GRCh37, but the genotypes are on GRCh38 (header)"));
         let two = [("a.txt", text.as_bytes()), ("b.txt", other.as_bytes())];
-        let error = read_with(&two, ScoreFiles::new(&[])).unwrap().check_builds(&Known::Either, false).unwrap_err();
+        let error = read_with(&two, ScoreFiles::new(&[])).unwrap().check_builds(&Known::Either).unwrap_err();
         assert!(error.contains("b.txt' is on GRCh37, but another score file is on GRCh38"), "{error}");
 
         let snps = |same, other| [SharedSnps { same, other }];
@@ -1187,13 +1187,12 @@ mod tests {
         assert!(lifted.settle_build(&Known::Either, &snps(1, 0)).unwrap_err().contains("State theirs with --build"));
         // Positions cannot speak against a build whose lengths are not known, and so not for it.
         let oldest = read("s.txt", &other.replace("hg19", "hg18")).unwrap();
-        assert_eq!((oldest.check_builds(&only_37, false), oldest.check_builds(&neither, false)), (Ok(()), Ok(())));
-        assert!(oldest.check_builds(&grch37, true).unwrap_err().contains("is on NCBI36"));
+        assert_eq!((oldest.check_builds(&only_37), oldest.check_builds(&neither)), (Ok(()), Ok(())));
+        assert!(oldest.check_builds(&grch37).unwrap_err().contains("is on NCBI36"));
         assert!(oldest.settle_build(&only_37, &snps(1, 0)).unwrap_err().contains("is on NCBI36"));
         assert_eq!(oldest.settle_build(&only_37, &snps(40, 0)), Ok(()));
         let unstated = read("s.tsv", "variant_id\teffect_allele\tother_allele\tS\n1:1\tA\tG\t1\n").unwrap();
-        assert_eq!((unstated.check_builds(&grch37, true), unstated.check_builds(&neither, false)), (Ok(()), Ok(())));
-        assert!(unstated.check_builds(&neither, true).is_err());
+        assert_eq!((unstated.check_builds(&grch37), unstated.check_builds(&neither)), (Ok(()), Ok(())));
         assert_eq!(unstated.settle_build(&Known::Either, &snps(1, 0)), Ok(()));
         assert_eq!(unstated.rows, [Rows { count: 1, weight: 1.0 }]);
     }

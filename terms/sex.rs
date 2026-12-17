@@ -28,7 +28,7 @@ pub enum SexInferenceError {
     )]
     NoAutosomes,
     #[error(
-        "the positions fit no genome build: {0}. If the header or --build names the wrong build, state the right one with --build 37 or --build 38. If not, lift the file over to one of them"
+        "the genome build is not clear: {0}. If the header or --build names the wrong one, state the right one with --build 37 or --build 38. If the file is on another build, lift the file over to one of these"
     )]
     NoBuild(String),
 }
@@ -221,7 +221,7 @@ fn settle_build(
             Ok(Some(build))
         }
         Known::Either => Ok(None),
-        Known::Neither(why) => Err(SexInferenceError::NoBuild(why)),
+        Known::Neither(why) | Known::AtOdds(why) => Err(SexInferenceError::NoBuild(why)),
     }
 }
 
