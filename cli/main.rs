@@ -289,7 +289,7 @@ struct FitArgs {
     #[arg(long, value_name = "N")]
     max_passes: Option<NonZeroUsize>,
 
-    /// Write the model even when the fit did not converge; its summary says so
+    /// Write the model even when a component could not be computed; its summary says so
     #[arg(long)]
     allow_unconverged: bool,
 }

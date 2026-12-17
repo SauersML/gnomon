@@ -45,10 +45,8 @@ pub enum MapCommand {
         /// the command makes thread control explicit instead of relying on a
         /// process environment variable that schedulers may not propagate.
         threads: Option<usize>,
-        /// Accept the solver's best available estimate when it stops without
-        /// converging: at its bounded pass limit, or sooner once the requested
-        /// boundary cannot resolve before it. Diagnostics still mark the
-        /// resulting model unconverged.
+        /// Accept the solver's best available estimate when some component is not
+        /// computed at the pass limit. The model still records that.
         allow_unconverged: bool,
         /// Ceiling on eigensolver genome passes; `None` takes the solver default.
         max_passes: Option<usize>,
@@ -586,6 +584,9 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
         );
         eprintln!("Note: dataset provides only {retained} positive principal components.");
     }
+    if let Some(determined) = model.fit_diagnostics().and_then(|found| found.determined) {
+        eprintln!("{}", describe_axes(determined, retained));
+    }
 
     if model.n_samples() != retained_samples.len() {
         return Err(MapDriverError::InvalidState(format!(
@@ -609,6 +610,22 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
     eprintln!("  • Score metadata  : {}", scores_metadata_path.display());
 
     Ok(model_path)
+}
+
+/// Which of a model's `components` the data determine one by one, for the console.
+fn describe_axes(determined: usize, components: usize) -> String {
+    let shared = "a basis of a space they share, and a small change of the data may mix them \
+                  differently";
+    match determined {
+        0 => format!("None of the {components} components is determined by itself: they are {shared}."),
+        _ if determined == components => {
+            format!("Each of the {components} components is determined by itself.")
+        }
+        _ => format!(
+            "The first {determined} of the {components} components are each determined by themselves. From component {} on they are {shared}.",
+            determined + 1
+        ),
+    }
 }
 
 /// Says how many variants a fit leaves out because they lie outside chromosomes 1 to 22,

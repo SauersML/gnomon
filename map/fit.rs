@@ -1,6 +1,6 @@
 use super::blocklanczos::{
-    BlockKrylovError, BlockKrylovOutcome, BlockKrylovParams, BlockOperator, CLUSTER_GAP,
-    block_krylov_eigen, orthonormalize,
+    BlockKrylovError, BlockKrylovOutcome, BlockKrylovParams, BlockOperator, block_krylov_eigen,
+    orthonormalize,
 };
 use super::packed::{covariance_product, gram_product, serves as packed_serves};
 use super::partitioned::{
@@ -203,21 +203,13 @@ pub struct FitOptions {
     pub ld: Option<LdConfig>,
     /// Taken while deciding which variants the fit sees, from the same samples.
     pub(crate) variant_statistics: Option<VariantStatistics>,
-    /// Accept a fit whose eigensolver stopped short of its tolerance, or whose last
-    /// axis the data does not tell from the next one.
+    /// Accept a fit with an axis that the eigensolver could not compute in its passes.
     ///
-    /// The default refuses, and the default is the honest answer: an
-    /// unconverged subspace is not a slightly noisy PCA, it is a set of
-    /// components wrong by an amount nobody measured. Every score, loading and
-    /// ancestry call derived from it inherits that error, and the artifact is
-    /// otherwise indistinguishable from a finished one — which is precisely the
-    /// failure [`FitDiagnostics`] exists to document rather than to excuse.
-    ///
-    /// A caller who genuinely wants the best available estimate — an
-    /// exploratory run, a deliberately short pass budget — opts in here. That
-    /// changes only whether the fit is refused: the diagnostics travel onto the
-    /// model either way, so a best-effort artifact still records
-    /// `converged: false` for whoever reads it later.
+    /// The default refuses: such an axis is a direction short of the variance it could
+    /// explain by an amount nobody measured, and every score and loading along it
+    /// inherits that. A caller who wants the best available estimate opts in here,
+    /// which changes only whether the fit is refused: the model records
+    /// `converged: false` either way.
     pub allow_unconverged: bool,
     /// Ceiling on eigensolver genome passes; `None` takes
     /// [`BlockKrylovParams::DEFAULT_MAX_PASSES`].
@@ -1374,22 +1366,23 @@ impl VariantStatistics {
 /// measured do not have it.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FitDiagnostics {
-    /// Whether every stopping criterion was met and the last axis stands apart from
-    /// the next one, by [`CLUSTER_GAP`] at least. `false` means the components are the
-    /// best estimate available, not a finished answer.
+    /// Whether every component was computed: the direction solves the eigenvalue
+    /// equation to 1% of its variance or better. In models from before `determined`
+    /// was recorded, to 1e-6 of it.
     pub converged: bool,
+    /// Leading components that are determined one by one: each solves the eigenvalue
+    /// equation to 1e-6 of its variance and explains at least 0.1% more than the next.
+    /// Those behind them are a basis of a space they share, which a small change of the
+    /// data may mix differently.
+    #[serde(default)]
+    pub determined: Option<usize>,
     /// Applications of the covariance: passes over the genome each, except where it
     /// was formed in one.
     pub passes: usize,
     /// Worst relative Ritz residual `‖Cu − θu‖ / θ` over the returned pairs.
     #[serde(default)]
     pub max_relative_residual: Option<f64>,
-    /// `1 − MEV` between the final two top-k Ritz subspaces.
-    #[serde(default)]
-    pub subspace_delta: Option<f64>,
-    /// `(θ_k − θ_{k+1}) / θ_k` at the requested boundary, when it was observed.
-    /// A small gap means PC k and PC k+1 are not individually identified, which
-    /// no amount of extra iteration fixes.
+    /// `(θ_k − θ_{k+1}) / θ_k` behind the last component, when it was observed.
     #[serde(default)]
     pub boundary_gap: Option<f64>,
     /// Times the Krylov basis was restarted under its memory budget.
@@ -1398,56 +1391,32 @@ pub struct FitDiagnostics {
 
 /// Gate between a solve's termination record and a model built on it.
 ///
-/// `converged: false` means the components are the best estimate available and
-/// not a finished answer, and there is no way to tell from the artifact by how
-/// much they are wrong — so by default they do not become an artifact.
-/// `allow_unconverged` is the deliberate exception for a caller who wants the
-/// estimate anyway; it suppresses only the refusal, never the record, and the
-/// model it permits still reports `converged: false` in its diagnostics.
+/// `converged: false` means that some component is the best estimate available and not
+/// a computed answer, and there is no way to tell from the artifact by how much it is
+/// wrong — so by default it does not become an artifact. `allow_unconverged` is the
+/// deliberate exception for a caller who wants the estimate anyway; it suppresses only
+/// the refusal, never the record.
 ///
 /// `None` diagnostics are not a refusal: they come from the degenerate exits
 /// that return no eigenpairs at all, which the caller rejects on its own terms.
-fn require_converged(pairs: &Eigenpairs, allow_unconverged: bool) -> Result<(), HwePcaError> {
-    let Some(diagnostics) = pairs.diagnostics.filter(|found| !found.converged) else {
+fn require_converged(
+    diagnostics: Option<&FitDiagnostics>,
+    allow_unconverged: bool,
+) -> Result<(), HwePcaError> {
+    let Some(short) = diagnostics.filter(|found| !found.converged && !allow_unconverged) else {
         return Ok(());
     };
-    let values = &pairs.values;
-    let stands_apart =
-        |count: &usize| values[count - 1] - values[*count] >= CLUSTER_GAP * values[count - 1];
-    let reason = match diagnostics.boundary_gap {
-        Some(gap) if gap < CLUSTER_GAP => {
-            let fewer = (1..values.len()).rev().find(stands_apart);
-            let fewer = fewer.map_or_else(String::new, |count| {
-                format!(" Component {count} does stand apart from the next.")
-            });
-            format!(
-                "component {} explains {:.3}% more variance than the one behind it, too little \
-                 to tell the two apart: which mixture of them it is would be chance.{fewer}",
-                values.len(),
-                100.0 * gap
-            )
-        }
-        _ => {
-            let describe = |value: Option<f64>| {
-                value.map_or_else(|| "unmeasured".into(), |value| format!("{value:.1e}"))
-            };
-            format!(
-                "the eigensolver stopped after {} covariance passes without reaching its \
-                 tolerance (worst relative residual {}, subspace change {}).",
-                diagnostics.passes,
-                describe(diagnostics.max_relative_residual),
-                describe(diagnostics.subspace_delta),
-            )
-        }
-    };
-    if allow_unconverged {
-        eprintln!("warning: {reason} The model records converged=false.");
-        return Ok(());
-    }
+    let residual = short.max_relative_residual.map_or_else(
+        || "unmeasured".into(),
+        |value| format!("{:.1}%", 100.0 * value),
+    );
     Err(HwePcaError::Eigen(format!(
-        "{reason} Ask for fewer components, or pass --allow-unconverged \
+        "the eigensolver used its {} passes and the last components are not computed yet: the \
+         residual of the worst is {residual} of its variance, and 1% is the most accepted. Allow \
+         more with --max-passes, ask for fewer components, or pass --allow-unconverged \
          (FitOptions::allow_unconverged) for the best available estimate, which the model \
-         records as converged=false."
+         records as converged=false.",
+        short.passes
     )))
 }
 
@@ -1655,7 +1624,10 @@ impl HwePcaModel {
         // not find — it only spreads an unmeasured error into more numbers that
         // look finished. Stopping now also saves the work those numbers would
         // have cost.
-        require_converged(&decomposition, options.allow_unconverged)?;
+        require_converged(
+            decomposition.diagnostics.as_ref(),
+            options.allow_unconverged,
+        )?;
 
         // `B = Xᵀ·U`, the cross-product of each variant with the sample basis the
         // eigensolver returned, and the small `k×k` Gram `BᵀB`, which is
@@ -1724,10 +1696,9 @@ impl HwePcaModel {
         // The solve stops at *a* basis for the top subspace, not at the
         // eigenvectors inside it, so `Uᵀ·C·U` is only approximately diagonal on
         // arrival, and its off-diagonal mass is precisely the error. Rotating by its
-        // eigenvectors
-        // annihilates that mass against the genotypes `B` was formed from, so the
-        // eigenvalues, singular values, scores and loadings assembled below all
-        // describe one and the same matrix instead of three nearby ones.
+        // eigenvectors annihilates that mass against the genotypes `B` was formed
+        // from, so the eigenvalues, singular values, scores and loadings assembled
+        // below all describe one and the same matrix instead of three nearby ones.
         let (eigenvalues, rotation) = leading_eigenpairs(
             restricted_gram.as_ref(),
             ((n_samples - 1) as f64).recip(),
@@ -2401,11 +2372,15 @@ fn compensated_norm(values: &[f64]) -> f64 {
 /// eigenpairs so that the serialized model can answer "did this converge?" for
 /// whoever reads it.
 fn krylov_diagnostics(outcome: &BlockKrylovOutcome) -> FitDiagnostics {
+    let determined = outcome.values[..outcome.determined]
+        .iter()
+        .take_while(|value| **value > EIGENVALUE_EPSILON)
+        .count();
     FitDiagnostics {
-        converged: outcome.converged && !outcome.truncation_splits_cluster,
+        converged: outcome.converged,
+        determined: Some(determined),
         passes: outcome.passes,
         max_relative_residual: Some(outcome.max_relative_residual),
-        subspace_delta: Some(outcome.subspace_delta),
         boundary_gap: outcome.boundary_gap,
         restarts: outcome.restarts,
     }
@@ -5308,52 +5283,28 @@ mod tests {
     fn unconverged_solve_is_refused_unless_explicitly_allowed() {
         let unconverged = FitDiagnostics {
             converged: false,
+            determined: Some(2),
             passes: 24,
             max_relative_residual: Some(3.5e-2),
-            subspace_delta: Some(1.1e-3),
             boundary_gap: None,
             restarts: 1,
         };
-
-        let pairs = |diagnostics| Eigenpairs {
-            values: vec![9.0, 5.0, 4.999, 4.998],
-            diagnostics,
-            ..Eigenpairs::none(4, None)
-        };
-
-        let err = require_converged(&pairs(Some(unconverged)), false)
-            .expect_err("an unconverged subspace must not become a model by default");
-        let message = err.to_string();
-        assert!(
-            message.contains("--allow-unconverged"),
-            "the refusal must name its opt-in; it said: {message}"
-        );
-        assert!(
-            message.contains("24"),
-            "the refusal must carry the solve's own numbers; it said: {message}"
-        );
-
-        require_converged(&pairs(Some(unconverged)), true)
+        let refusal = require_converged(Some(&unconverged), false)
+            .expect_err("a component that is not computed must not become a model by default")
+            .to_string();
+        for part in ["--allow-unconverged", "24 passes", "3.5%"] {
+            assert!(refusal.contains(part), "no {part:?} in: {refusal}");
+        }
+        require_converged(Some(&unconverged), true)
             .expect("the opt-in exists so that a best-effort fit can be accepted deliberately");
 
-        // A last axis that is one of several alike says so, and how many are not.
-        let joined = FitDiagnostics {
-            boundary_gap: Some(2.0e-4),
-            ..unconverged
-        };
-        let message = require_converged(&pairs(Some(joined)), false)
-            .expect_err("a last axis that could as well be the next one")
-            .to_string();
-        for part in ["component 4", "0.020%", "Component 1 does"] {
-            assert!(message.contains(part), "no {part:?} in: {message}");
-        }
-
+        // Components that are not determined one by one are no reason to refuse.
         let converged = FitDiagnostics {
             converged: true,
             ..unconverged
         };
-        require_converged(&pairs(Some(converged)), false).expect("a converged solve is a fit");
-        require_converged(&pairs(None), false).expect("no record is not a refusal");
+        require_converged(Some(&converged), false).expect("every component is computed");
+        require_converged(None, false).expect("no record is not a refusal");
 
         assert!(
             !FitOptions::default().allow_unconverged,
@@ -6576,48 +6527,44 @@ mod tests {
             .collect()
     }
 
-    /// The first of two axes that are alike is refused and both together are not, whether
-    /// the covariance is formed or not.
+    /// The first of two axes that are alike is given, and so are both, and the model says
+    /// that neither is determined, whether the covariance is formed or not.
     #[test]
-    fn an_axis_like_the_next_one_is_refused_at_every_size() {
+    fn axes_that_are_alike_are_given_and_marked_at_every_size() {
         for (n_samples, formed) in [(6, true), (300, true), (900, false)] {
             assert_eq!(forms_covariance(n_samples, 1, usize::MAX), formed);
             let data = three_populations(n_samples);
-            let fit = |components: usize, allow_unconverged: bool| {
+            // Five are asked for, and there are two.
+            for (requested, given) in [(1, 1), (2, 2), (5, 2)] {
                 let mut source = DenseBlockSource::new(&data, n_samples, 30).expect("source");
-                let options = FitOptions {
-                    allow_unconverged,
-                    ..FitOptions::default()
-                };
-                HwePcaModel::fit_k_with_options_and_progress(
+                let model = HwePcaModel::fit_k_with_options_and_progress(
                     &mut source,
-                    components,
-                    &options,
+                    requested,
+                    &FitOptions::default(),
                     &Arc::new(NoopFitProgress),
                 )
-            };
-            let refusal = fit(1, false)
-                .expect_err("one of two equal axes")
-                .to_string();
-            assert!(refusal.contains("component 1"), "{n_samples}: {refusal}");
-            let model = fit(1, true).expect("the best available estimate");
-            assert!(!model.fit_diagnostics().expect("diagnostics").converged);
-
-            // Five are asked for, and there are two.
-            for components in [2, 5] {
-                let model = fit(components, false).expect("both axes");
-                assert_eq!(model.components(), 2, "{n_samples}");
-                let [first, second] = [0, 1].map(|axis| model.explained_variance()[axis]);
+                .expect("a fit");
+                assert_eq!(model.components(), given, "{n_samples}");
+                let found = model.fit_diagnostics().expect("diagnostics");
+                assert_eq!(found.determined, Some(0), "{n_samples}: {found:?}");
                 assert!(
-                    (first / second - 1.0).abs() < 1.0e-9,
-                    "{first} and {second}"
+                    found
+                        .max_relative_residual
+                        .is_some_and(|worst| worst <= 1.0e-6)
                 );
+                let variances = model.explained_variance();
+                for variance in variances {
+                    assert!(
+                        (variance / variances[0] - 1.0).abs() < 1.0e-9,
+                        "{variances:?}"
+                    );
+                }
             }
         }
     }
 
-    /// The same solve either way: as many passes, the same verdict, the same axes. Three
-    /// components stand apart in these people, and eight end in noise.
+    /// The same solve either way: as many passes, the same verdict, the same axes. These
+    /// people have three axes, and eight end in noise.
     #[test]
     fn forming_the_covariance_changes_no_answer() {
         const N_SAMPLES: usize = 500;
@@ -6654,8 +6601,8 @@ mod tests {
             ];
             let [of_a, of_b] = [&a, &b].map(|pairs| pairs.diagnostics.expect("diagnostics"));
             assert_eq!(of_a.passes, of_b.passes);
-            assert_eq!(of_a.converged, of_b.converged);
-            assert!(components > 3 || of_a.converged, "{of_a:?}");
+            assert_eq!(of_a.determined, of_b.determined);
+            assert!(of_a.converged && of_b.converged, "{of_a:?}");
             for axis in 0..3 {
                 assert!((a.values[axis] / b.values[axis] - 1.0).abs() < 1.0e-12);
                 let product: f64 = (0..N_SAMPLES)
