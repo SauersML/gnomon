@@ -601,7 +601,7 @@ fn run_train(args: TrainArgs) -> CliResult {
         pgs_basis_config: SmoothConfig {
             num_centers: args.pgs_centers,
         },
-        pcs: PcSmoothConfig::for_pcs(table.num_pcs),
+        pcs: PcSmoothConfig::for_model(&table.family, table.num_pcs),
         covariates: table.covariates.clone(),
         latent_law,
         survival: SurvivalModelConfig {

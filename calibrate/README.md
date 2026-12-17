@@ -50,7 +50,9 @@ the Gaussian model's terms are gam's own term builder applied to that text.
 `PcSmoothConfig::for_pcs(k)` derives the joint smooth's center counts from
 `k`: `⌈3k/2⌉` in the context and `⌈5k/4⌉` in the slope (9 and 8 at `k = 6`,
 24 and 20 at `k = 16`), never fewer than `k + 2`, since gam needs more centers
-than the null space has columns. The smooth works for any `k`; the examples use
+than the null space has columns. A continuous phenotype's mean and spread get
+`5k + 10` centers, at most 45 (20 at `k = 2`, 40 at `k = 6`), where that is more:
+`PcSmoothConfig::for_model`. The smooth works for any `k`; the examples use
 6 PCs. A configuration with too few centers is refused before any fit.
 `--pgs-centers` (at least four) sizes the score smooth of the Gaussian model;
 the marginal-slope models do not smooth the score as a covariate, because the

@@ -105,6 +105,7 @@ pub(crate) fn gaussian_termspec(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calibrate::model::{LinkFunction, ModelFamily};
     use gam::data::DataSchema;
     use gam::terms::basis::{DuchonOperatorPenaltySpec, MaternLengthScale};
     use gam::terms::smooth::{SmoothBasisSpec, build_term_collection_design};
@@ -166,6 +167,15 @@ mod tests {
         assert_eq!(slope_formula(&pcs, &[]), "1 + s(PC1, PC2, PC3, bs=duchon, centers=5)");
         let sixteen = PcSmoothConfig::for_pcs(16);
         assert_eq!((sixteen.context_centers, sixteen.slope_centers), (24, 20));
+        let continuous = ModelFamily::Gam(LinkFunction::Identity);
+        for (num_pcs, centers) in [(2, 20), (6, 40), (7, 45), (30, 45), (31, 47), (50, 75)] {
+            let pcs = PcSmoothConfig::for_model(&continuous, num_pcs);
+            assert_eq!(pcs.context_centers, centers, "{num_pcs} PCs");
+            pcs.validate().expect("more centers than the affine null space has columns");
+        }
+        for family in [ModelFamily::Gam(LinkFunction::Probit), ModelFamily::Survival] {
+            assert_eq!(PcSmoothConfig::for_model(&family, 6), PcSmoothConfig::for_pcs(6));
+        }
         assert_eq!(context_formula(&PcSmoothConfig::for_pcs(0), &[]), "sex");
         assert_eq!(slope_formula(&PcSmoothConfig::for_pcs(0), &[]), "1");
         assert_eq!(score_smooth(&SmoothConfig { num_centers: 10 }), "s(score, bs=duchon, centers=10)");
@@ -209,7 +219,8 @@ mod tests {
             let pcs = PcSmoothConfig::for_pcs(num_pcs);
             pcs.validate().expect("the derived configuration is valid");
             let table = predictor_table(96, num_pcs);
-            for centers in [pcs.context_centers, pcs.slope_centers] {
+            let continuous = PcSmoothConfig::for_model(&ModelFamily::Gam(LinkFunction::Identity), num_pcs);
+            for centers in [pcs.context_centers, pcs.slope_centers, continuous.context_centers] {
                 let rhs = gaussian_rhs(
                     &SmoothConfig { num_centers: 5 },
                     &PcSmoothConfig { context_centers: centers, ..pcs },

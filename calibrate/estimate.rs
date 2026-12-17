@@ -445,7 +445,7 @@ mod tests {
         ModelConfig {
             model_family: table.family.clone(),
             pgs_basis_config: SmoothConfig { num_centers: 4 },
-            pcs: PcSmoothConfig::for_pcs(table.num_pcs),
+            pcs: PcSmoothConfig::for_model(&table.family, table.num_pcs),
             covariates: table.covariates.clone(),
             ..Default::default()
         }
