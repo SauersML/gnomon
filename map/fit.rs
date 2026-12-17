@@ -329,6 +329,27 @@ impl LdWindows {
         self.ranges.len()
     }
 
+    /// Refuses windows that cannot be weighted within `budget` bytes on `threads` threads,
+    /// as those of a whole genome with every variant cannot.
+    fn check_memory(&self, threads: usize, budget: usize) -> Result<(), HwePcaError> {
+        let widest = self.ranges.iter().map(Range::len).max().unwrap_or(0);
+        // Each thread holds a table and its factorization, beside the r² that wait for
+        // their windows to be complete.
+        let size = (widest + LD_WINDOWS_TOGETHER) as f64;
+        let bytes = 8.0 * size * (2.0 * size * threads as f64 + size + LD_SOLVE_CHUNK as f64);
+        if bytes <= budget as f64 {
+            return Ok(());
+        }
+        const GIB: f64 = (1u64 << 30) as f64;
+        Err(HwePcaError::TooLarge(format!(
+            "an LD window holds up to {widest} variants, and weighting those takes {:.1} GiB on \
+             {threads} threads, more than the {:.1} GiB this fit may use for it. A higher --maf, \
+             fewer --markers, a shorter --bp-window or fewer --threads need less.",
+            bytes / GIB,
+            budget as f64 / GIB
+        )))
+    }
+
     /// The earliest marker that some window pairs `marker` with. By symmetry the
     /// windows that hold `marker` are those of the markers in its own window, and
     /// the first of them starts earliest. Neither `marker` nor any later one is
@@ -371,7 +392,10 @@ impl FitOptions {
             ))?;
         let default = LdWindow::Sites(DEFAULT_LD_WINDOW);
         let window = config.window.as_ref().unwrap_or(&default);
-        LdWindows::new(keys, window, config.ridge.unwrap_or(DEFAULT_LD_RIDGE)).map(Some)
+        let windows = LdWindows::new(keys, window, config.ridge.unwrap_or(DEFAULT_LD_RIDGE))?;
+        // The solver's basis comes after the weights are done, so its share is free.
+        windows.check_memory(rayon::current_num_threads(), krylov_basis_budget_bytes())?;
+        Ok(Some(windows))
     }
 }
 
@@ -1181,6 +1205,7 @@ pub enum HwePcaError {
     InvalidInput(&'static str),
     Source(Box<dyn Error + Send + Sync + 'static>),
     Eigen(String),
+    TooLarge(String),
 }
 
 impl fmt::Display for HwePcaError {
@@ -1188,7 +1213,7 @@ impl fmt::Display for HwePcaError {
         match self {
             HwePcaError::InvalidInput(msg) => f.write_str(msg),
             HwePcaError::Source(err) => write!(f, "source error: {err}"),
-            HwePcaError::Eigen(msg) => f.write_str(msg),
+            HwePcaError::Eigen(msg) | HwePcaError::TooLarge(msg) => f.write_str(msg),
         }
     }
 }
@@ -5129,6 +5154,20 @@ mod tests {
             );
             assert_eq!(windows[centre][half], centre);
         }
+    }
+
+    #[test]
+    fn windows_too_large_for_memory_are_refused() {
+        let windows = ld_windows(&single_chromosome_keys(3_000), LdWindow::Sites(2_001));
+        windows
+            .check_memory(16, 4 << 30)
+            .expect("they take 1.1 GiB");
+        let refusal = windows
+            .check_memory(16, 1 << 30)
+            .expect_err("they do not fit in 1 GiB")
+            .to_string();
+        assert!(refusal.contains("2001 variants"), "{refusal}");
+        windows.check_memory(8, 1 << 30).expect("half the threads");
     }
 
     #[test]

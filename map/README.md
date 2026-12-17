@@ -116,17 +116,16 @@ Optional arguments:
   count is operationally required; without it, an unconverged fit is refused.
 * `--ld` – Enable linkage disequilibrium flattening. When present, LD weights
   use a 500 kbp window unless `--sites-window <SITES>` (odd number of variants)
-  or `--bp-window <BP>` (total genomic span in base pairs) is supplied. Without
-  `--markers`, a PLINK or PGEN fit also keeps at most 100,000 evenly spaced
-  markers. A streamed VCF/BCF cannot be thinned before it is read, so it keeps
-  every variant it streams, or every `--list` variant it matches. Every window
-  is clipped to its chromosome, and to the stretch of it over which positions
-  rise: a PLINK file has the pseudoautosomal part of X after the rest. The r² of
-  two markers is the one they have in the matrix the fit decomposes, where a
-  missing call is at the mean. A marker that is independent of its neighbours has
-  weight 1, and none has more; one that they cover without it takes the smallest
-  weight, 1e-6. The resulting weights are
-  stored inside `hwe.json` so projections can apply the same normalization.
+  or `--bp-window <BP>` (total genomic span in base pairs) is supplied. Every
+  window is clipped to its chromosome, and to the stretch of it over which
+  positions rise: a PLINK file has the pseudoautosomal part of X after the rest.
+  The r² of two markers is the one they have in the matrix the fit decomposes,
+  where a missing call is at the mean. A marker that is independent of its
+  neighbours has weight 1, and none has more; one that they cover without it takes
+  the smallest weight, 1e-6. The resulting weights are stored inside `hwe.json` so
+  projections can apply the same normalization. Windows too large for the memory of
+  the machine, as those of a whole genome with every variant are, are refused with
+  their size.
 
 ### `gnomon project`
 Places new samples on the axes of a fitted model: the `hwe.json` beside the
