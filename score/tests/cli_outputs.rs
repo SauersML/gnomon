@@ -765,13 +765,13 @@ fn score_says_which_filters_its_sites_failed() -> TestResult {
     Ok(())
 }
 
-/// A run says once how many calls have a GP that adds up to much less than 1, a record of two ALTs as
-/// one, and nothing of rounded ones, of zeros alone or of a GP beside a DS.
+/// A GP counts by its shares of what it adds up to. A run says once how many calls have one far from 1, a
+/// record of two ALTs as one, and nothing of rounded ones, of zeros alone or of a GP beside a DS.
 #[test]
-fn score_says_how_many_gps_add_up_to_too_little() -> TestResult {
+fn score_says_how_many_gps_are_far_from_adding_up_to_one() -> TestResult {
     let dir = tempdir()?;
     let score = dir.path().join("S.tsv");
-    let weights = "1:100\tG\tA\t1\n1:200\tG\tA\t10\n1:300\tG\tA\t100\n1:300\tT\tA\t1000\n1:400\tG\tA\t10000\n";
+    let weights = "1:100\tG\tA\t1\n1:200\tG\tA\t10\n1:300\tG\tA\t100\n1:300\tT\tA\t1000\n1:400\tG\tA\t10000\n1:500\tG\tA\t100000\n";
     fs::write(&score, format!("variant_id\teffect_allele\tother_allele\tS\n{weights}"))?;
     let header = "##fileformat=VCFv4.3\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
         ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"Dosage\">\n\
@@ -779,15 +779,16 @@ fn score_says_how_many_gps_add_up_to_too_little() -> TestResult {
         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP1\tP2\n";
     let sound = "1\t200\t.\tA\tG\t.\t.\t.\tGT:GP\t0/1:0,0.9,0\t0/0:1,0,0\n\
         1\t400\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/0:0:0.4,0.2,0.2\t0/1:1:0,0.5,0\n";
-    let short = "1\t100\t.\tA\tG\t.\t.\t.\tGT:GP\t0/1:0.4,0.2,0.2\t0/1:0,0,0\n\
-        1\t300\t.\tA\tG,T\t.\t.\t.\tGT:GP\t0/1:0.2,0.2,0,0,0,0\t1/2:.\n";
-    let warning = "> Warning: 2 call(s) at 2 site(s) have a GP that adds up to less than 0.9, and count by their shares of that sum. Examples: 1:100, 1:300";
-    let mut records: Vec<&str> = sound.lines().chain(short.lines()).collect();
+    let far = "1\t100\t.\tA\tG\t.\t.\t.\tGT:GP\t0/1:0.4,0.2,0.2\t0/1:0,0,0\n\
+        1\t300\t.\tA\tG,T\t.\t.\t.\tGT:GP\t0/1:0.2,0.2,0,0,0,0\t1/2:.\n\
+        1\t500\t.\tA\tG\t.\t.\t.\tGT:GP\t0/0:0.25,0.5,0.5\t0/1:.\n";
+    let warning = "> Warning: 3 call(s) at 3 site(s) have a GP that adds up to less than 0.9 or to more than 1, and count by their shares of that sum. Examples: 1:100, 1:300, 1:500";
+    let mut records: Vec<&str> = sound.lines().chain(far.lines()).collect();
     records.sort_unstable();
     let all = records.join("\n") + "\n";
     for (name, records, said, rows) in [
         ("sound", sound, None, "P1\t10.0\t0\nP2\t10000.0\t0\n"),
-        ("short", all.as_str(), Some(warning), "P1\t60.75\t0\nP2\t11101.0\t0\n"),
+        ("far", all.as_str(), Some(warning), "P1\t120060.75\t0\nP2\t111101.0\t0\n"),
     ] {
         let vcf = dir.path().join(format!("{name}.vcf"));
         fs::write(&vcf, format!("{header}{records}"))?;

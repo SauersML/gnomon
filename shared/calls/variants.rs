@@ -11,7 +11,7 @@
 //! position up to its END. A pass for some positions gives them there too, each as a row of one
 //! allele, the base that the genome holds. A position with a record of its own has only that.
 
-use super::dosage::{Dose, Given, Rule, fall_short, plain_decimal};
+use super::dosage::{Dose, Given, Rule, far_from_one, plain_decimal};
 use super::rows::{extend, failed};
 use super::{Alleles, Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::bcf_genotypes::{Cursor, GenotypeSeries, Series};
@@ -297,8 +297,8 @@ fn say_once(warning: String, said: &Mutex<Vec<String>>) {
 struct Missing {
     /// How many are left out as having more copies than their person.
     beyond: u64,
-    /// How many count by a GP that adds up to less than 0.9.
-    short: u64,
+    /// How many count by their shares of a GP that is far from adding up to one.
+    shares: u64,
     /// Whose are left out since the file has no data for them.
     without_data: Vec<u32>,
     /// The filters that the record failed.
@@ -329,7 +329,7 @@ struct Part {
     calls: Rows,
     /// As in [`Missing`], for the rows at wanted positions.
     beyond: LeftOut,
-    short: LeftOut,
+    shares: LeftOut,
     without_data: LeftOut,
     failed_filters: FailedFilters,
     blocks: Vec<Block>,
@@ -475,11 +475,11 @@ impl<'p> PartReader<'p> {
 
     /// Notes what the row added last, which is at `pos`, lacks, and the positions it covers.
     fn note(&mut self, pos: u32, wanted: bool, covers: Range<usize>, missing: Missing) {
-        let Part { runs, pos: rows, beyond, short, without_data, failed_filters, blocks, .. } = &mut self.part;
+        let Part { runs, pos: rows, beyond, shares, without_data, failed_filters, blocks, .. } = &mut self.part;
         if wanted {
             let chrom = &runs.last().expect("the record's chromosome has a run").chrom;
             beyond.add(missing.beyond, || format!("{chrom}:{pos}"));
-            short.add(missing.short, || format!("{chrom}:{pos}"));
+            shares.add(missing.shares, || format!("{chrom}:{pos}"));
             without_data.add_of(&missing.without_data, || format!("{chrom}:{pos}"));
             failed_filters.add(&missing.filters);
         }
@@ -536,7 +536,7 @@ impl<'p> PartReader<'p> {
             calls.digits.resize(start + rows * people, 0);
             let row = &mut calls.digits[start..];
             let odd = columns.doses(Rule::new(shape.alts, self.number, pos), people, row)?;
-            (missing.beyond, missing.short) = (odd.beyond, odd.short);
+            (missing.beyond, missing.shares) = (odd.beyond, odd.shares);
             missing.without_data = columns.without_data(people, asked, odd.zeros && several)?;
             if one_allele {
                 row.iter_mut().filter(|digits| **digits > 0).for_each(|digits| *digits = i32::MIN);
@@ -784,8 +784,8 @@ trait Columns {
 struct Odd {
     /// How many are missing for having more copies than their person.
     beyond: u64,
-    /// How many people count by a GP that adds up to less than 0.9.
-    short: u64,
+    /// How many people count by their shares of a GP that is far from adding up to one.
+    shares: u64,
     /// Whether a GP that was looked at holds zeros alone.
     zeros: bool,
 }
@@ -1024,7 +1024,7 @@ impl<'d> Doses<'d> {
                         odd.zeros |= !gp.is_empty() && gp.iter().all(|value| value.is_some_and(|value| value.digits == 0));
                     }
                     let given = rule.by_gp(alt, gp, of_gp)?;
-                    odd.short += u64::from(first && matches!(given, Given::Copies(_)) && fall_short(gp));
+                    odd.shares += u64::from(first && matches!(given, Given::Copies(_)) && far_from_one(gp));
                     given
                 }
                 given => given,
@@ -1637,7 +1637,7 @@ impl VariantCalls {
             budget,
             visit,
             beyond: LeftOut::default(),
-            short: LeftOut::default(),
+            shares: LeftOut::default(),
             without_data: LeftOut::default(),
             failed_filters: FailedFilters::default(),
             chrom: None,
@@ -1650,7 +1650,7 @@ impl VariantCalls {
         self.read(&pass, |part| giving.take(part))?;
         giving.inside_blocks(None)?;
         giving.beyond.warn("are missing because the dosages add up to more copies than the person has, the call has more than two alleles, or a DS on X, Y or MT has no GT beside it that tells whether it counts a man's copies to 1 or to 2 (add GT to the file)", &self.said);
-        giving.short.warn("have a GP that adds up to less than 0.9, and count by their shares of that sum", &self.said);
+        giving.shares.warn("have a GP that adds up to less than 0.9 or to more than 1, and count by their shares of that sum", &self.said);
         giving.without_data.warn("are missing because the file has no data for them: a DP of 0 or, where the record names no other allele, a MIN_DP, GQ or RGQ of 0", &self.said);
         giving.held.give(people.div_ceil(4), giving.visit)?;
         self.in_blocks = giving.in_blocks.into_iter().collect();
@@ -1736,7 +1736,7 @@ struct Giving<'v> {
     budget: usize,
     visit: &'v mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     beyond: LeftOut,
-    short: LeftOut,
+    shares: LeftOut,
     without_data: LeftOut,
     failed_filters: FailedFilters,
     /// The chromosome of the last record, and the blocks on it that cover more.
@@ -1774,7 +1774,7 @@ impl Giving<'_> {
             }
         }
         self.beyond.merge(part.beyond);
-        self.short.merge(part.short);
+        self.shares.merge(part.shares);
         self.without_data.merge(part.without_data);
         self.failed_filters.merge(&part.failed_filters);
         Ok(())
@@ -1808,7 +1808,7 @@ impl Giving<'_> {
                 };
                 let site = || format!("{chrom}:{position}");
                 self.beyond.add(block.missing.beyond, site);
-                self.short.add(block.missing.short, site);
+                self.shares.add(block.missing.shares, site);
                 self.without_data.add_of(&block.missing.without_data, site);
                 self.failed_filters.add(&block.missing.filters);
                 self.push(position, (base, "."), true, &block.calls, 0)?;

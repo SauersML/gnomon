@@ -253,9 +253,9 @@ has calls at, on Y and MT too; plink2's divides by their alleles.
 `DS` and `GP` values are read to nine decimal places. A REF effect allele has the copies
 that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by
 rounding alone, such as 1.51 and 0.50, leave none. Ones that pass it by more are wrong,
-and the person counts as missing there, as with `GP` values that add up to more than 1.
-Ones that add up to less count by their share of the sum, as in plink2, and the run says
-how many calls have a sum below 0.9.
+and the person counts as missing there. `GP` values count by their shares of their sum,
+as in plink2: 0.3,0.2,0.1 gives 0.667 copies of the ALT, and 0.1,0.5,0.5 gives 1.364.
+The run says how many calls have a sum below 0.9 or, by more than rounding, above 1.
 Without a `GT` the limit is two copies. A `GT` of `.` beside a `DS` stands for two
 copies on chromosomes 1 to 22 and for one on X, Y and MT, where plink2 writes men's
 missing calls like that; write a woman's there as `./.`. A `DS` beside one allele runs

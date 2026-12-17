@@ -130,10 +130,11 @@ pub(crate) fn pass(values: impl Iterator<Item = Dose> + Clone, ploidy: u8) -> bo
     2 * over > written_units.sum::<i128>().max(least)
 }
 
-/// Whether the probabilities `values` of a GP add up to less than 0.9, which their rounding does not
-/// explain.
-pub(crate) fn fall_short(values: &[Option<Dose>]) -> bool {
-    10 * values.iter().flatten().map(|value| value.units()).sum::<i128>() < 9 * COPY
+/// Whether the probabilities `values` of a GP add up to less than 0.9, or to more than one by more than
+/// their rounding.
+pub(crate) fn far_from_one(values: &[Option<Dose>]) -> bool {
+    let known = values.iter().copied().flatten();
+    10 * known.clone().map(Dose::units).sum::<i128>() < 9 * COPY || pass(known, 1)
 }
 
 /// What a field says of a person's copies of an ALT.
@@ -214,9 +215,9 @@ impl Rule {
     }
 
     /// What a GP of these `values` says of ALT number `alt`: its expected copies, given that one of the
-    /// genotypes is right. So each probability counts as its share of them all, as in PLINK 2, and zeros
-    /// alone say nothing. They may pass one in all as the values of a DS may pass the ploidy; a single
-    /// one that does is no probability, so it is an error.
+    /// genotypes is right. So each probability counts as its share of them all, as in PLINK 2, whatever
+    /// they add up to, and zeros alone say nothing. A single value above one is no probability, so it is
+    /// an error.
     pub(crate) fn by_gp(self, alt: usize, values: &[Option<Dose>], ploidy: Option<u8>) -> Result<Given, String> {
         // Without an ALT there is one genotype, and its probability says no more than GT does.
         if self.alts == 0 || matches!(values, [] | [None]) {
@@ -241,9 +242,6 @@ impl Rule {
         }
         if values.contains(&None) {
             return Ok(Given::Nothing);
-        }
-        if pass(known.clone(), 1) {
-            return Ok(Given::Beyond);
         }
         let total: i128 = known.clone().map(Dose::units).sum();
         if total == 0 {
@@ -421,16 +419,17 @@ mod tests {
             (&["0.1", "0.2", "0.7"], None, Copies(1_600_000_000)),
             (&["0.2", "0.8"], None, Copies(1_600_000_000)),
             (&["0.2", "0.8"], Some(1), Copies(1_600_000_000)),
-            // Probabilities may pass one in all by their rounding, or stay below it.
+            // Whatever they add up to, the shares count. PLINK 2 gives 0.6667 and 1.36365 for the first two.
+            (&["0.3", "0.2", "0.1"], Some(2), Copies(666_666_667)),
+            (&["0.1", "0.5", "0.5"], Some(2), Copies(1_363_636_364)),
             (&["0.335", "0.335", "0.331"], Some(2), Copies(996_003_996)),
             (&["0", "0.001", "1"], Some(2), Copies(1_999_000_999)),
-            (&["0.3", "0.2", "0.1"], Some(2), Copies(666_666_667)),
             (&["0.1", "0.2"], Some(1), Copies(1_333_333_333)),
             (&["0", "0", "0"], Some(2), Nothing),
             (&["0", "0.0"], None, Nothing),
             (&["1", "1e-40", "0"], Some(2), Copies(0)),
             (&["0", "1.0000001", "0"], Some(2), Copies(1_000_000_000)),
-            (&["0", "0.1", "1"], Some(2), Beyond),
+            (&["0", "0.1", "1"], Some(2), Copies(1_909_090_909)),
             (&["0", "1", "0", "0"], Some(3), Beyond),
             (&[".", ".", ".", "."], Some(3), Nothing),
             (&["0.1", ".", "0.9"], Some(2), Nothing),
