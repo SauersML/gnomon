@@ -129,10 +129,10 @@ of an allele that is not named is missing.
 Joint calling can write `0/0` for someone the file has no reads for. Such a call is missing:
 one of the reference allele alone with a depth (DP) of 0, in any record of a VCF or BCF, and
 in one that names no other allele also with a MIN_DP, GQ or RGQ of 0. A person with a dosage
-of their own there (DS or GP), as imputation gives, keeps their call. A GP of zeros alone
-is no dosage, and `0/0` beside it is missing too: files made from Oxford's have it for a
-person without data. The run says how many calls are missing for this, of how many people,
-and where. plink2 counts those without reads as reference.
+of their own there (DS or GP), as imputation gives, keeps their call. Beside a GP of
+zeros alone, and no DS, any call is missing, as in plink2: files made from Oxford's have
+it for a person without data. The run says how many calls are missing for this, of how
+many people, and where. plink2 counts those without reads as reference.
 
 A gVCF writes a stretch without variants as one record, a block, with the reference's base
 at the first position alone. `--reference GENOME.fa`, the genome the file was called on,

@@ -788,7 +788,7 @@ fn score_says_how_many_gps_are_far_from_adding_up_to_one() -> TestResult {
     let all = records.join("\n") + "\n";
     for (name, records, said, rows) in [
         ("sound", sound, None, "P1\t10.0\t0\nP2\t10000.0\t0\n"),
-        ("far", all.as_str(), Some(warning), "P1\t120060.75\t0\nP2\t111101.0\t0\n"),
+        ("far", all.as_str(), Some(warning), "P1\t120060.75\t0\nP2\t111100.0\t1\n"),
     ] {
         let vcf = dir.path().join(format!("{name}.vcf"));
         fs::write(&vcf, format!("{header}{records}"))?;
