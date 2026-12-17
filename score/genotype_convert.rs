@@ -1162,7 +1162,7 @@ mod tests {
                     Y\t59000000\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\n";
         fs::write(&path, text).unwrap();
         let refused = ensure_plink_format(&path, &ConvertOptions::default()).unwrap_err().to_string();
-        assert!(refused.contains("sample.vcf") && refused.contains("fit no genome build"), "{refused}");
+        assert!(refused.contains("sample.vcf") && refused.contains("the genome build is not clear"), "{refused}");
     }
 
     /// Converting writes one genome, so a two-sample VCF or BCF must fail loudly

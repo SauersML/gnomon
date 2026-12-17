@@ -75,10 +75,18 @@ impl Reach {
     }
 
     /// Says which position there is not in `build`, if there is one.
-    pub(crate) fn past_end(&self, build: GenomeBuild) -> Option<String> {
+    fn past_end(&self, build: GenomeBuild) -> Option<String> {
         let mut chromosomes = (1..).zip(self.0.iter().zip(LENGTHS));
         let (chromosome, (last, _)) = chromosomes.find(|(_, (last, lengths))| **last > u64::from(length(build, *lengths)))?;
         Some(format!("{}:{last} is past the end of that chromosome in {build}", Chrom::Number(chromosome)))
+    }
+
+    /// What helps where [`find_build`] gives none for these positions, in a use that takes genotypes on
+    /// `target`. Stating a build helps only if it has every position.
+    pub(crate) fn way_out(&self, target: &str) -> String {
+        let fits = [GenomeBuild::Grch37, GenomeBuild::Grch38].into_iter().find(|build| self.past_end(*build).is_none());
+        let state = fits.map(|build| format!("If they are on {build}, pass --build {build}. ")).unwrap_or_default();
+        format!("{state}If a position named here is wrong, correct it or take that variant out. Otherwise convert the genotypes to {target} first")
     }
 }
 
@@ -91,8 +99,10 @@ pub(crate) enum Known<'a> {
     Only(GenomeBuild, String),
     /// Both have every position.
     Either,
-    /// Neither does, or the header and the positions disagree.
+    /// Neither does.
     Neither(String),
+    /// The build that is stated, or that the header tells, lacks a position.
+    AtOdds(String),
 }
 
 impl Known<'_> {
@@ -101,25 +111,23 @@ impl Known<'_> {
         match self {
             Self::Named(build, source) => Some((*build, *source)),
             Self::Only(build, why) => Some((*build, why.as_str())),
-            Self::Either | Self::Neither(_) => None,
+            Self::Either | Self::Neither(_) | Self::AtOdds(_) => None,
         }
     }
 }
 
 /// The build of a file, the same way for every use and format: the one stated for it, with who states
-/// it, or else the one that has the contig lengths of its `header` and all its positions.
+/// it, or else the one that has the contig lengths of its `header`. Either has to have all its
+/// positions, and without them the positions alone tell it, if they do.
 pub(crate) fn find_build<'a>(
     stated: Option<(GenomeBuild, &'a str)>,
     header: Option<GenomeBuild>,
     reach: &Reach,
 ) -> Known<'a> {
-    if let Some((build, source)) = stated {
-        return Known::Named(build, source);
-    }
-    if let Some(build) = header {
+    if let Some((build, source)) = stated.or(header.map(|build| (build, "by the contig lengths of the header"))) {
         return match reach.past_end(build) {
-            None => Known::Named(build, "by the contig lengths of the header"),
-            Some(why) => Known::Neither(format!("the header has the contig lengths of {build}, but {why}")),
+            None => Known::Named(build, source),
+            Some(why) => Known::AtOdds(format!("the genotypes are said to be on {build} ({source}), but {why}")),
         };
     }
     match (reach.past_end(GenomeBuild::Grch37), reach.past_end(GenomeBuild::Grch38)) {
@@ -127,6 +135,36 @@ pub(crate) fn find_build<'a>(
         (None, Some(why)) => Known::Only(GenomeBuild::Grch37, why),
         (Some(why), None) => Known::Only(GenomeBuild::Grch38, why),
         (Some(one), Some(other)) => Known::Neither(format!("{one}, and {other}")),
+    }
+}
+
+/// The SNPs of one file at positions where another has a SNP too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedSnps {
+    /// Those with the same two alleles in both.
+    pub(crate) same: u64,
+    /// Those with other alleles, on either strand.
+    pub(crate) other: u64,
+}
+
+impl SharedSnps {
+    pub(crate) fn add(&mut self, same: bool) {
+        if same { self.same += 1 } else { self.other += 1 }
+    }
+
+    pub(crate) fn merge(&mut self, more: &Self) {
+        self.same += more.same;
+        self.other += more.other;
+    }
+
+    /// Whether the files are on one genome build, or `None` where so few SNPs leave it open. On one
+    /// build nearly all have the same alleles. On two, positions meet by chance, and so do alleles: at
+    /// most half are the same. So each SNP with the same alleles doubles the odds of one build, and
+    /// each other one, at up to one in sixteen on one build, divides them by eight. A million to one
+    /// decides, either way.
+    pub(crate) fn one_build(&self) -> Option<bool> {
+        let doublings = self.same as i64 - 3 * self.other as i64;
+        (doublings.abs() >= 20).then_some(doublings > 0)
     }
 }
 
@@ -164,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn what_is_stated_stands_and_the_header_must_fit_the_positions() {
+    fn what_is_stated_stands_over_the_header_and_both_must_fit_the_positions() {
         let reach = |places: &[(u8, u64)]| {
             let mut reach = Reach::default();
             places.iter().for_each(|&(chromosome, position)| reach.add(chromosome, position));
@@ -177,8 +215,9 @@ mod tests {
         for x in [23, 25] {
             let on_38 = reach(&[(x, 155_500_000)]);
             assert!(matches!(find_build(None, None, &on_38), Known::Only(Grch38, why) if why.contains("X:155500000")));
-            assert!(matches!(find_build(None, Some(Grch37), &on_38), Known::Neither(why) if why.contains("header")));
-            assert_eq!(find_build(Some((Grch37, "--build")), Some(Grch38), &on_38), Known::Named(Grch37, "--build"));
+            assert!(matches!(find_build(None, Some(Grch37), &on_38), Known::AtOdds(why) if why.contains("header")));
+            assert!(matches!(find_build(Some((Grch37, "--build")), None, &on_38), Known::AtOdds(why) if why.contains("--build")));
+            assert_eq!(find_build(Some((Grch38, "--build")), Some(Grch37), &on_38), Known::Named(Grch38, "--build"));
         }
         // Only GRCh37 has this one on Y, so no build has both.
         let mut both = reach(&[(24, 58_000_000)]);
@@ -187,5 +226,22 @@ mod tests {
         assert!(matches!(find_build(None, None, &both), Known::Neither(why) if why.contains("X:") && why.contains("Y:")));
         // Other sequences have no length here.
         assert_eq!(find_build(None, None, &reach(&[(0, 900_000_000), (26, 900_000_000)])), Known::Either);
+    }
+
+    #[test]
+    fn shared_snps_tell_one_build_from_two_once_there_are_enough() {
+        for (same, other, one_build) in [
+            (0, 0, None),
+            (19, 0, None),
+            (20, 0, Some(true)),
+            (0, 6, None),
+            (0, 7, Some(false)),
+            (22, 1, None),
+            (23, 1, Some(true)),
+            (1_000, 5, Some(true)),
+            (250, 750, Some(false)),
+        ] {
+            assert_eq!(SharedSnps { same, other }.one_build(), one_build, "{same} {other}");
+        }
     }
 }

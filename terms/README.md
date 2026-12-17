@@ -54,8 +54,8 @@ XXY, a lost Y, two mixed samples, or a long homozygous X.
 - **Genome build.** `--build` states it. Otherwise the contig lengths of a VCF or BCF header tell it,
   or a position on any chromosome that only one of GRCh37 and GRCh38 has. When both have every
   position, none is assumed: the X and Y variants that only one of them has in a pseudoautosomal
-  region are left out, and `Build` is `NA`. Positions that fit neither build, or not that of the
-  header, are refused.
+  region are left out, and `Build` is `NA`. `--build` goes before a header. Positions that fit
+  neither build, or not the one that is stated, are refused.
 - **Codes of the pseudoautosomal regions.** A row on `25`, `XY`, `PAR1` or `PAR2` is read at its
   position on X. One that lies outside those regions in this build is left out, with any X row there.
 - **No autosomes.** Refused, because both answers are relative to them. An even sample of
