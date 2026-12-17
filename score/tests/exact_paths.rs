@@ -1069,6 +1069,14 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
     assert_eq!(variants(Some(Grch38))?, vec![1]);
     let error = plink(Some(Grch38)).unwrap_err();
     assert!(error.contains("on GRCh38 (--build), but 1:249000000 is past the end"), "{error}");
+    assert!(error.contains("pass --build GRCh37"), "{error}");
+    // No build has this position, so stating one is no way out.
+    fs::write(cohort.with_extension("bim"), "1 a 0 100 G A\n1 b 0 250000000 G A\n")?;
+    for build in [None, Some(Grch37), Some(Grch38)] {
+        let Err(error) = plink(build) else { panic!("scored on {build:?}") };
+        assert_eq!(error.contains("take that variant out"), build != Some(Grch37), "{error}");
+        assert!(!error.contains("pass --build"), "{error}");
+    }
 
     // Both builds have these positions, and one shared SNP is no evidence. So nothing tells the build of
     // either file, and it has to be stated.
