@@ -427,13 +427,13 @@ impl<const W: usize> Piece<W> {
         self.sites.calls = if self.digits.is_empty() {
             Calls::Hard { bytes: std::mem::take(&mut self.calls).into(), stride: scorer.row_bytes }
         } else {
-            Calls::Dosed { digits: std::mem::take(&mut self.digits) }
+            Calls::Dosed { digits: std::mem::take(&mut self.digits).into() }
         };
         let joined = matches.rows(self.index, &self.sites, counts);
         let nothing = Calls::Hard { bytes: Default::default(), stride: 0 };
         match std::mem::replace(&mut self.sites.calls, nothing) {
             Calls::Hard { bytes, .. } => self.calls = bytes.into_owned(),
-            Calls::Dosed { digits } => self.digits = digits,
+            Calls::Dosed { digits } => self.digits = digits.into_owned(),
         }
         match &joined.made {
             Calls::Hard { bytes, .. } => {
@@ -1458,7 +1458,7 @@ mod tests {
                 declared: vec![true; rows.len()],
                 calls: match self.unit {
                     Unit::Decimal(0) => Calls::Hard { bytes: bytes.into(), stride },
-                    _ => Calls::Dosed { digits },
+                    _ => Calls::Dosed { digits: digits.into() },
                 },
             }
         }

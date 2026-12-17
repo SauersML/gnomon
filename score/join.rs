@@ -685,7 +685,7 @@ fn make(recipes: &[Recipe], calls: &Calls<'_>, people: usize, unit: Unit) -> (Ca
                     conflicts
                 })
                 .collect();
-            (Calls::Dosed { digits: made }, conflicts)
+            (Calls::Dosed { digits: made.into() }, conflicts)
         }
     }
 }
@@ -782,7 +782,7 @@ mod tests {
         }
         let calls = match one {
             None => Calls::Hard { bytes: Cow::Owned(bytes), stride },
-            Some(_) => Calls::Dosed { digits },
+            Some(_) => Calls::Dosed { digits: digits.into() },
         };
         SiteBatch { chrom: Chrom::parse("1"), declared: vec![declared; pos.len()], pos, alleles, record, calls }
     }

@@ -859,7 +859,7 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             assert_success(&output);
             let messages = String::from_utf8([output.stdout, output.stderr].concat())?;
             assert_eq!(messages.contains("Using cached PLINK conversion"), name == "stored", "{messages}");
-            assert_eq!(messages.contains("Inferred the sample's sex"), name == "converted", "{messages}");
+            assert_eq!(messages.contains("Inferred the sample's sex"), panel, "{messages}");
             if name == "converted" {
                 let after = messages.split("Cache stored at '").nth(1).ok_or("no conversion")?;
                 let conversion = after.split('\'').next().unwrap_or_default();
