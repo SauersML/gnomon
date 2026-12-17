@@ -27,9 +27,7 @@ pub enum SexInferenceError {
         "no variants on chromosomes 1 to 22: sex is read from the X and Y calls relative to the autosomes, so give a file, or a directory of per-chromosome files, that has some"
     )]
     NoAutosomes,
-    #[error(
-        "the genome build is not clear: {0}. If the header or --build names the wrong one, state the right one with --build 37 or --build 38. If the file is on another build, lift the file over to one of these"
-    )]
+    #[error("the genome build is not clear: {0}")]
     NoBuild(String),
 }
 
@@ -221,7 +219,9 @@ fn settle_build(
             Ok(Some(build))
         }
         Known::Either => Ok(None),
-        Known::Neither(why) | Known::AtOdds(why) => Err(SexInferenceError::NoBuild(why)),
+        Known::Neither(why) | Known::AtOdds(why) => {
+            Err(SexInferenceError::NoBuild(format!("{why}. {}", reach.way_out("GRCh37 or GRCh38"))))
+        }
     }
 }
 
@@ -343,14 +343,17 @@ mod tests {
         for rows in [&[("Y", 62_000_000)][..], &[("X", 156_040_896)], &[("X", 155_500_000), ("Y", 58_000_000)]] {
             for stated in [None, grch37, grch38] {
                 let refused = settle_build(stated, None, &loci(rows)).expect_err("no build").to_string();
-                assert!(refused.contains("lift the file over"), "{stated:?}: {refused}");
+                assert!(refused.contains("convert the genotypes to GRCh37 or GRCh38"), "{stated:?}: {refused}");
+                assert!(!refused.contains("pass --build"), "{stated:?}: {refused}");
             }
         }
         // A wrong header is put right by --build, and a wrong --build is not taken.
         let on_38 = loci(&[("X", 155_500_000)]);
-        assert!(settle_build(None, grch37, &on_38).is_err());
         assert_eq!(settle_build(grch38, grch37, &on_38).unwrap(), grch38);
-        assert!(settle_build(grch37, grch38, &on_38).is_err());
+        for (stated, header) in [(None, grch37), (grch37, None), (grch37, grch38)] {
+            let refused = settle_build(stated, header, &on_38).expect_err("another build").to_string();
+            assert!(refused.contains("pass --build GRCh38"), "{refused}");
+        }
     }
 
     /// Where the build is not known, a row counts only if both builds have it in the same region.
