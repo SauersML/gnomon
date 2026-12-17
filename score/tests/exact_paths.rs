@@ -1065,18 +1065,25 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
         let error = variants(build).unwrap_err();
         assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
     }
-    // What the user states for the genotypes stands over what they show.
-    assert_eq!((plink(Some(Grch38))?, variants(Some(Grch38))?), (vec![1], vec![1]));
+    // What the user states stands over the header, and has to agree with the positions.
+    assert_eq!(variants(Some(Grch38))?, vec![1]);
+    let error = plink(Some(Grch38)).unwrap_err();
+    assert!(error.contains("on GRCh38 (--build), but 1:249000000 is past the end"), "{error}");
 
-    // Both builds have these positions. A header could tell the build, and a .bim never does.
+    // Both builds have these positions, and nothing else tells the build of either file.
     fs::write(cohort.with_extension("bim"), "1 a 0 100 G A\n1 b 0 200 G A\n")?;
     fs::write(&vcf, fs::read_to_string(&vcf)?.replace(",length=249250621", ""))?;
-    for (input, warned) in [(&*vcf, true), (&*cohort, false)] {
-        let out = dir.path().join(format!("warned_{warned}"));
-        let output = command("score").args([&*score, input, Path::new("--out"), &out]).output()?;
+    for (name, input, build, warned) in [
+        ("vcf", &*vcf, &[][..], true),
+        ("bed", &*cohort, &[], true),
+        ("stated", &*cohort, &["--build", "38"], false),
+    ] {
+        let out = dir.path().join(name);
+        let output = command("score").args([&*score, input, Path::new("--out"), &out]).args(build).output()?;
         assert_success(&output);
         let said = String::from_utf8_lossy(&output.stderr);
-        assert_eq!(said.contains("no contig lengths") && said.contains("is on GRCh38"), warned, "{said}");
+        let told = said.contains("is on GRCh38, and nothing tells the genome build of the genotypes");
+        assert_eq!(told, warned, "{name}: {said}");
     }
     Ok(())
 }
