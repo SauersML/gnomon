@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, SystemTime};
@@ -529,17 +530,31 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
         assert!((ours - theirs).abs() < 1e-9, "{ours} against {theirs}");
     }
 
-    // Without --out and --model, the names follow the consumer file's.
-    fs::copy(dir.join("cohort.hwe.json"), dir.join("genome.hwe.json"))?;
-    let args = [&["all", "w.tsv", "genome.txt"][..], &convert].concat();
-    assert_success(&gnomon(&dir, &args, None));
-    for (named, under_prefix) in [
-        ("genome_w.sscore", "all/x.sscore"),
-        ("genome.sex.tsv", "all/x.sex.tsv"),
-        ("genome.projection_scores.bin", "all/x.projection_scores.bin"),
+    // Without --out and --model, the names follow the consumer file's, packed or not.
+    let text = fs::read(dir.join("genome.txt"))?;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+    gzip.write_all(&text)?;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("raw_data.txt", Default::default())?;
+    zip.write_all(&text)?;
+    for (name, bytes) in [
+        ("text/genome.txt", text),
+        ("gzip/genome.txt.gz", gzip.finish()?),
+        ("zip/genome.zip", zip.finish()?.into_inner()),
     ] {
-        let same = fs::read(dir.join(named))? == fs::read(dir.join(under_prefix))?;
-        assert!(same, "{named} and {under_prefix} differ");
+        let beside = dir.join(name).with_file_name("");
+        fs::create_dir(&beside)?;
+        fs::write(dir.join(name), bytes)?;
+        fs::copy(dir.join("cohort.hwe.json"), beside.join("genome.hwe.json"))?;
+        assert_success(&gnomon(&dir, &[&["all", "w.tsv", name][..], &convert].concat(), None));
+        for (named, under_prefix) in [
+            ("genome_w.sscore", "all/x.sscore"),
+            ("genome.sex.tsv", "all/x.sex.tsv"),
+            ("genome.projection_scores.bin", "all/x.projection_scores.bin"),
+        ] {
+            let same = fs::read(beside.join(named))? == fs::read(dir.join(under_prefix))?;
+            assert!(same, "{named} of {name} and {under_prefix} differ");
+        }
     }
     Ok(())
 }

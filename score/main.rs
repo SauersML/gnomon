@@ -8,7 +8,9 @@ use gnomon::output::{parse_out_prefix, prefixed_path};
 use gnomon::pipeline_error::PipelineError;
 use gnomon::score::blocks::BlockPartition;
 use gnomon::score::filesets::{genotype_table, named_table, strip_fileset_extension};
-use gnomon::score::genotype_convert::{ConvertOptions, InputFormat, detect_input_format, ensure_plink_format};
+use gnomon::score::genotype_convert::{
+    ConvertOptions, InputFormat, ensure_plink_format, require_input_format, without_format_extension,
+};
 use gnomon::score::run::{Options, score};
 use gnomon::score::types::{GenomicRegion, ScoreFiles};
 use gnomon::terms::Sex;
@@ -204,12 +206,7 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         )
         .into());
     }
-    let input_format = detect_input_format(&args.genotypes).ok_or_else(|| {
-        format!(
-            "Could not determine input format for '{}'. Expected PLINK (.bed/.bim/.fam), VCF (.vcf, .vcf.gz), BCF (.bcf), or DTC text (.txt).",
-            args.genotypes.display()
-        )
-    })?;
+    let input_format = require_input_format(&args.genotypes)?;
 
     args.inputs.refuse_unused(&args.genotypes, input_format)?;
     let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
@@ -378,19 +375,6 @@ fn default_output_path(genotypes: &Path, scores: &str) -> PathBuf {
         .map_or_else(|| OsString::from("gnomon_results"), OsString::from);
     name.push(format!("_{scores}.sscore"));
     local_dir(genotypes).join(name)
-}
-
-/// The path of a VCF, BCF or consumer file without the extension of its format.
-fn without_format_extension(path: &Path) -> PathBuf {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let lower = name.to_ascii_lowercase();
-    [".vcf.bgz", ".vcf.gz", ".bcf.bgz", ".bcf.gz", ".vcf", ".bcf", ".txt", ".csv"]
-        .iter()
-        .find(|extension| lower.ends_with(**extension) && lower.len() > extension.len())
-        .map_or_else(
-            || path.to_path_buf(),
-            |extension| path.with_file_name(&name[..name.len() - extension.len()]),
-        )
 }
 
 /// Where a run whose files are named after `prefix` keeps its caches.
@@ -789,6 +773,8 @@ mod tests {
             ("/data/person.vcf.gz", "/data/person_w.sscore"),
             ("/data/person.chr1.BCF", "/data/person.chr1_w.sscore"),
             ("genome.txt", "./genome_w.sscore"),
+            ("/data/genome.txt.gz", "/data/genome_w.sscore"),
+            ("/data/genome.zip", "/data/genome_w.sscore"),
             ("gs://bucket/person.vcf.bgz", "./person_w.sscore"),
             ("/data/.vcf", "/data/.vcf_w.sscore"),
             ("/data/arrays.chr22", "/data/arrays.chr22_w.sscore"),

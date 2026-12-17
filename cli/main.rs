@@ -23,7 +23,9 @@ use gnomon::calibrate::table::{has_survival_columns, load_prediction_table, load
 use gnomon::map::{LdWindow, ProjectRequest};
 use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
-use gnomon::score::genotype_convert::{ConvertOptions, InputFormat, detect_input_format, ensure_plink_format};
+use gnomon::score::genotype_convert::{
+    ConvertOptions, InputFormat, detect_input_format, ensure_plink_format, without_format_extension,
+};
 use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
 use gnomon::terms::{Sex, infer_sex_to_tsv};
 use std::error::Error;
@@ -141,7 +143,7 @@ impl GenotypeArgs {
         };
         let fileset = ensure_plink_format(&self.genotypes, &options).map_err(|err| err as Box<dyn Error>)?;
         let file = std::mem::replace(&mut self.genotypes, fileset);
-        self.out.get_or_insert(file.with_extension(""));
+        self.out.get_or_insert(without_format_extension(&file));
         // Without a stated build the positions were lifted to GRCh38.
         self.build.get_or_insert(GenomeBuild::Grch38);
         Ok(true)
@@ -174,7 +176,7 @@ impl ProjectArgs {
         panel: Option<&Path>,
         inferred_sex: Option<Sex>,
     ) -> CliResult {
-        let model = self.input.genotypes.with_extension("hwe.json");
+        let model = prefixed_path(&without_format_extension(&self.input.genotypes), "hwe.json");
         if self.input.convert_consumer_file(panel, inferred_sex)? {
             self.model
                 .get_or_insert_with(|| model.to_string_lossy().into_owned());

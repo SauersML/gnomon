@@ -73,10 +73,11 @@ serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
 sysinfo = "0.30.12"
 
 # Built-in model download and caching
-ureq = "2.10"
+ureq = { version = "2.10", features = ["proxy-from-env"] }
 sha2 = "0.10"
 hex = "0.4"
 zstd = "0.13"
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 dirs = "6.0"
 
 convert_genome = { version = "0.3.8", git = "https://github.com/SauersML/convert_genome", rev = "c0b34ed34a354030270fb9f2bf745caf3f235e06" }
@@ -115,7 +116,6 @@ gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", re
 rand = "0.10.0"
 tempfile = "3.21"
 reqwest = { version = "0.12.8", default-features = false, features = ["blocking", "rustls-tls"] }
-zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
 noodles-bgzf = "0.43.0"
 
 [[test]]

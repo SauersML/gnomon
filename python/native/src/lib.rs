@@ -187,7 +187,7 @@ fn infer_sex(
     let genome_build = parse_build(build.as_deref())?;
     let genotype_buf = PathBuf::from(genotype_path);
     let call = py
-        .detach(|| infer_first_sample_sex(&genotype_buf, genome_build))
+        .detach(|| infer_first_sample_sex(&genotype_buf, genome_build, false))
         .map_err(|err| PyRuntimeError::new_err(format!("gnomon infer_sex failed: {err}")))?;
 
     Ok(call.map(Sex::label))
