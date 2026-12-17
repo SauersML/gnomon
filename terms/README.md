@@ -51,9 +51,11 @@ XXY, a lost Y, two mixed samples, or a long homozygous X.
   contradict their X, the Y is ignored for the whole file.
 - **A single sample.** A file that lists only the sites where that one sample has a call cannot show
   that a Y is missing, so the X decides.
-- **Genome build.** Positions that exist in only one of GRCh37 and GRCh38 settle it. Otherwise GRCh38
-  or GRCh37 is assumed from the last X position, with a warning when that could change a call. A
-  position that exists in neither is refused; `--build` overrides.
+- **Genome build.** `--build` states it. Otherwise the contig lengths of a VCF or BCF header tell it,
+  or a position on any chromosome that only one of GRCh37 and GRCh38 has. When both have every
+  position, none is assumed: the X and Y variants that only one of them has in a pseudoautosomal
+  region are left out, and `Build` is `NA`. Positions that fit neither build, or not that of the
+  header, are refused.
 - **Codes of the pseudoautosomal regions.** A row on `25`, `XY`, `PAR1` or `PAR2` is read at its
   position on X. One that lies outside those regions in this build is left out, with any X row there.
 - **No autosomes.** Refused, because both answers are relative to them. An even sample of

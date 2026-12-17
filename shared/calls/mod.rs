@@ -226,11 +226,6 @@ pub trait CallSource {
     /// The genome build that the files' headers tell, if they do.
     fn build(&self) -> Option<Build>;
 
-    /// Whether the files have headers at all, which a `.bim` has not.
-    fn has_header(&self) -> bool {
-        true
-    }
-
     /// The unit of every dosage, or whole copies where the files hold hard calls alone.
     fn unit(&self) -> Unit;
 

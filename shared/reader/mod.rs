@@ -18,6 +18,7 @@ pub(crate) mod object;
 pub(crate) mod records;
 pub(crate) mod stream;
 
+use crate::adapt_plink2::GenomeBuild;
 use crate::assembly::build_with_lengths;
 use crate::files::{
     has_variant_extension, is_gcs_path, is_not_found_error, list_variant_paths, refuse_cut_bgzf,
@@ -153,8 +154,8 @@ impl VariantFile {
         self.header.contigs().iter().map(|(name, contig)| (name.as_str(), contig.length()))
     }
 
-    /// The genome build, 37 or 38, that has the lengths the header gives its sequences.
-    pub(crate) fn build(&self) -> Option<u8> {
+    /// The genome build that has the lengths the header gives its sequences.
+    pub(crate) fn build(&self) -> Option<GenomeBuild> {
         build_with_lengths(self.contigs().filter_map(|(name, length)| {
             Some((parse_chromosome_label(name).ok()?, u32::try_from(length?).ok()?))
         }))

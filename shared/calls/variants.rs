@@ -1482,15 +1482,14 @@ impl VariantCalls {
         }
         let names: Vec<String> = samples.iter().map(|sample| sample.iid.clone()).collect();
         let dosed = |file: &VariantFile| file.lists_format("DS") || (file.lists_format("GP") && !has_phred_gp(file.header()));
-        let build = |file: &VariantFile| file.build().map(|build| if build == 37 { Build::Grch37 } else { Build::Grch38 });
         let len = |file: &VariantFile| Some(file.end().block).filter(|len| *len < u64::MAX);
-        let (mut dosages, mut told, mut total) = (dosed(&first), build(&first), len(&first));
+        let (mut dosages, mut told, mut total) = (dosed(&first), first.build(), len(&first));
         let listed: Vec<Result<_, PipelineError>> = others
             .par_iter()
             .map(|path| {
                 let file = VariantFile::open(path).map_err(|err| failed(path, err))?;
                 check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
-                Ok((dosed(&file), build(&file), len(&file)))
+                Ok((dosed(&file), file.build(), len(&file)))
             })
             .collect();
         for (path, listed) in others.iter().zip(listed) {

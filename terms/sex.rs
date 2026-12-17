@@ -6,11 +6,12 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use thiserror::Error;
 
 use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::{Known, Reach, find_build};
 use crate::calls::{CallSource, Locus, open_hard_calls};
 use crate::map::io::derive_local_output_path;
 use crate::pipeline_error::PipelineError;
 use crate::terms::sex_call::{EvidenceCounts, Sex, SexCall, call_panel};
-use crate::terms::sex_rows::{Region, Selection};
+use crate::terms::sex_rows::Selection;
 
 #[derive(Debug, Error)]
 pub enum SexInferenceError {
@@ -27,13 +28,9 @@ pub enum SexInferenceError {
     )]
     NoAutosomes,
     #[error(
-        "the X and Y coordinates disagree on the genome build: X reaches {max_x}, past the end of GRCh37's chrX, while Y reaches {max_y}, past the end of GRCh38's chrY; pass --build 37 or --build 38"
+        "the positions fit no genome build: {0}. Lift the file over, or pass --build 37 or --build 38 to use that build's pseudoautosomal boundaries"
     )]
-    ConflictingBuildEvidence { max_x: u64, max_y: u64 },
-    #[error(
-        "position {position} on {chromosome} is past the end of that chromosome in both GRCh37 and GRCh38, so the genome build is neither; lift the file over, or pass --build 37 or --build 38 to use that build's pseudoautosomal boundaries"
-    )]
-    UnsupportedBuild { chromosome: char, position: u64 },
+    NoBuild(String),
 }
 
 /// One sample's sex call and the calls it was read from.
@@ -165,17 +162,23 @@ fn default_output(path: &Path) -> PathBuf {
     }
 }
 
-/// The build used, and one record per sample of `source`.
+/// The build, if it is known, and one record per sample of `source`.
 fn infer(
     source: &mut dyn CallSource,
     force_build: Option<GenomeBuild>,
     show_progress: bool,
-) -> Result<(GenomeBuild, Vec<SexInferenceRecord>), SexInferenceError> {
+) -> Result<(Option<GenomeBuild>, Vec<SexInferenceRecord>), SexInferenceError> {
     let (build, selection) = {
         let loci = source.loci()?;
-        let build = resolve_build(force_build, &loci)?;
+        let build = settle_build(force_build, source.build(), &loci)?;
         (build, Selection::from_loci(&loci, build)?)
     };
+    if build.is_none() {
+        eprintln!(
+            "Genome build: not known, since GRCh37 and GRCh38 both have every position. {} variants on X and Y are left out, because only one of them has them in a pseudoautosomal region; --build 37 or --build 38 counts them.",
+            selection.left_out()
+        );
+    }
     let mut progress = TermsProgress::new(selection.rows(), show_progress);
     let evidence = selection.count(source, |counted| progress.update(counted, selection.rows()))?;
     progress.finish();
@@ -194,46 +197,34 @@ fn infer(
     Ok((build, records))
 }
 
-/// The build `force_build` names, or the one the X and Y positions imply. A
-/// guess that some locus contests is warned about; coordinates that prove both
-/// builds are refused, since either choice would miscount someone's PAR calls.
-fn resolve_build(
-    force_build: Option<GenomeBuild>,
+/// The build `stated` with --build, or else the one that the `header` and the positions tell. `None`
+/// where both builds have every position. Positions that no build has are refused.
+fn settle_build(
+    stated: Option<GenomeBuild>,
+    header: Option<GenomeBuild>,
     loci: &[Locus],
-) -> Result<GenomeBuild, SexInferenceError> {
-    let evidence = infer_build(loci);
-    if let Some(build) = force_build {
-        if matches!(evidence, BuildEvidence::Proven(proven) if proven != build) {
-            eprintln!(
-                "Warning: some X or Y positions do not exist in {build}, the build given with --build; the file looks like the other build."
-            );
+) -> Result<Option<GenomeBuild>, SexInferenceError> {
+    let mut reach = Reach::default();
+    for (chrom, positions) in loci {
+        if let (Some(chromosome), Some(&last)) = (chrom.number(), positions.iter().max()) {
+            reach.add(chromosome, last.into());
         }
-        return Ok(build);
     }
-    match evidence {
-        BuildEvidence::Proven(build) => {
-            eprintln!("Genome build: {build}, from the X and Y positions");
-            Ok(build)
+    if let Some(why) = stated.and_then(|build| reach.past_end(build)) {
+        eprintln!("Warning: --build may be wrong: {why}.");
+    }
+    match find_build(stated.map(|build| (build, "by --build")), header, &reach) {
+        Known::Named(build, source) => {
+            eprintln!("Genome build: {build}, {source}");
+            Ok(Some(build))
         }
-        BuildEvidence::Guessed { build, contested } => {
-            eprintln!("Genome build: {build}, assumed");
-            if contested {
-                eprintln!(
-                    "Warning: no X or Y position proves the genome build, and some lie where the pseudoautosomal boundaries of GRCh37 and GRCh38 differ; pass --build 37 or --build 38 if {build} is wrong."
-                );
-            }
-            Ok(build)
+        // Which position tells it is not said: one on Y would tell a person's sex.
+        Known::Only(build, _) => {
+            eprintln!("Genome build: {build}, by how far the chromosomes reach");
+            Ok(Some(build))
         }
-        BuildEvidence::Neither {
-            chromosome,
-            position,
-        } => Err(SexInferenceError::UnsupportedBuild {
-            chromosome,
-            position,
-        }),
-        BuildEvidence::Conflict { max_x, max_y } => {
-            Err(SexInferenceError::ConflictingBuildEvidence { max_x, max_y })
-        }
+        Known::Either => Ok(None),
+        Known::Neither(why) => Err(SexInferenceError::NoBuild(why)),
     }
 }
 
@@ -255,8 +246,9 @@ fn report_calls(records: &[SexInferenceRecord]) {
 fn write_results(
     path: &Path,
     records: &[SexInferenceRecord],
-    build: GenomeBuild,
+    build: Option<GenomeBuild>,
 ) -> Result<(), SexInferenceError> {
+    let build = build.map_or("NA", GenomeBuild::name);
     crate::output::write_atomically(path, |writer| {
         writeln!(writer, "{}", SEX_TSV_HEADER)?;
         let metric = |value: Option<f64>| value.map_or("NA".to_string(), |v| format!("{v:.6}"));
@@ -292,112 +284,13 @@ fn write_results(
     Ok(())
 }
 
-/// What the sex-chromosome coordinates say about the genome build.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BuildEvidence {
-    /// A coordinate that exists in only one build settles it.
-    Proven(GenomeBuild),
-    /// No coordinate proves either build, so the last X position picks one.
-    /// `contested` is true when some X or Y locus would count as PAR under one
-    /// build and non-PAR under the other, so the guess can change a call.
-    Guessed { build: GenomeBuild, contested: bool },
-    /// The X coordinates prove GRCh38 and the Y coordinates prove GRCh37.
-    Conflict { max_x: u64, max_y: u64 },
-    /// A position that exists in neither build, as in T2T-CHM13.
-    Neither { chromosome: char, position: u64 },
-}
-
-impl BuildEvidence {
-    #[cfg(test)]
-    fn chosen(self) -> Option<GenomeBuild> {
-        match self {
-            Self::Proven(build) | Self::Guessed { build, .. } => Some(build),
-            Self::Conflict { .. } | Self::Neither { .. } => None,
-        }
-    }
-}
-
-/// GRCh37 chrX is 155,270,560 bp long, so an X position past it is GRCh38.
-const GRCH37_CHRX_LENGTH: u64 = 155_270_560;
-/// GRCh38 chrY is 57,227,415 bp long, so a Y position past it is GRCh37.
-const GRCH38_CHRY_LENGTH: u64 = 57_227_415;
-/// The longer chrX, GRCh38's, and the longer chrY, GRCh37's.
-const LONGEST_CHRX: u64 = 156_040_895;
-const LONGEST_CHRY: u64 = 59_373_566;
-/// True when `position` on X counts as PAR in one build and non-PAR in the
-/// other: PAR1 ends at 2,699,520 (GRCh37) or 2,781,479 (GRCh38), and PAR2
-/// starts at 154,931,044 (GRCh37) or 155,701,383 (GRCh38).
-fn x_par_assignment_differs(position: u64) -> bool {
-    (2_699_521..=2_781_479).contains(&position) || (154_931_044..=155_260_560).contains(&position)
-}
-
-/// The Y counterpart: PAR1 ends at 2,649,520 (GRCh37) or 2,781,479 (GRCh38),
-/// and PAR2 starts at 59,034,050 (GRCh37) or 56,887,903 (GRCh38).
-fn y_par_assignment_differs(position: u64) -> bool {
-    (2_649_521..=2_781_479).contains(&position) || (56_887_903..=57_217_415).contains(&position)
-}
-
-fn infer_build(loci: &[Locus]) -> BuildEvidence {
-    // Without a proof, an array whose last X probe sits near the end of the
-    // chromosome tells the builds apart by where that end is.
-    const GRCH38_THRESHOLD: u64 = 155_700_000;
-    const GRCH37_THRESHOLD: u64 = 154_900_000;
-
-    let mut max_x = None;
-    let mut max_y = None;
-    let mut contested = false;
-    for (chrom, positions) in loci {
-        let last = positions.iter().max().map(|&position| u64::from(position));
-        let mut differs = |differs: fn(u64) -> bool| {
-            contested |= positions.iter().any(|&position| differs(u64::from(position)));
-        };
-        match Region::of(chrom) {
-            Some(Region::X | Region::XPar) => {
-                max_x = max_x.max(last);
-                differs(x_par_assignment_differs);
-            }
-            Some(Region::Y) => {
-                max_y = max_y.max(last);
-                differs(y_par_assignment_differs);
-            }
-            Some(Region::Autosome) | None => {}
-        }
-    }
-
-    for (chromosome, max, longest) in [('X', max_x, LONGEST_CHRX), ('Y', max_y, LONGEST_CHRY)] {
-        if let Some(position) = max.filter(|&position| position > longest) {
-            return BuildEvidence::Neither {
-                chromosome,
-                position,
-            };
-        }
-    }
-    let proves_38 = max_x.is_some_and(|pos| pos > GRCH37_CHRX_LENGTH);
-    let proves_37 = max_y.is_some_and(|pos| pos > GRCH38_CHRY_LENGTH);
-    match (proves_38, proves_37) {
-        (true, true) => BuildEvidence::Conflict {
-            max_x: max_x.unwrap_or(0),
-            max_y: max_y.unwrap_or(0),
-        },
-        (true, false) => BuildEvidence::Proven(GenomeBuild::Grch38),
-        (false, true) => BuildEvidence::Proven(GenomeBuild::Grch37),
-        (false, false) => {
-            let build = match max_x {
-                Some(pos) if pos >= GRCH38_THRESHOLD => GenomeBuild::Grch38,
-                Some(pos) if pos >= GRCH37_THRESHOLD => GenomeBuild::Grch37,
-                _ => GenomeBuild::Grch38,
-            };
-            BuildEvidence::Guessed { build, contested }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::calls::Chrom;
     use crate::reader::bgzf::compress;
     use crate::terms::sex_call::{LocusClass, Panel, X_WINDOW};
+    use crate::terms::sex_rows::Region;
     use std::collections::HashSet;
     use std::fs::File;
     use std::io::BufWriter;
@@ -423,154 +316,99 @@ mod tests {
         }
     }
 
+    /// Real GRCh38 arrays (a GSA subset and array3200) end their X probes little past the end of
+    /// GRCh37's chrX, and were once read as GRCh37 by a threshold: their PAR1 tail counted as
+    /// non-PAR X, and every X row past 155.26 M was dropped as PAR2.
     #[test]
-    fn infer_build_detects_build_thresholds() {
-        let runs = loci(&[("chrX", 155_800_000)]);
-        assert_eq!(
-            infer_build(&runs),
-            BuildEvidence::Proven(GenomeBuild::Grch38)
-        );
-
-        let runs = loci(&[("X", 155_000_000)]);
-        assert_eq!(
-            infer_build(&runs),
-            BuildEvidence::Guessed {
-                build: GenomeBuild::Grch37,
-                contested: true
-            }
-        );
-
-        let runs = loci(&[("X", 154_910_000)]);
-        assert_eq!(
-            infer_build(&runs),
-            BuildEvidence::Guessed {
-                build: GenomeBuild::Grch37,
-                contested: false
-            }
-        );
-
-        assert_eq!(
-            infer_build(&[]),
-            BuildEvidence::Guessed {
-                build: GenomeBuild::Grch38,
-                contested: false
-            }
-        );
-    }
-
-    /// Real GRCh38 arrays (a GSA subset and array3200) end their X probes between
-    /// GRCh37's chrX length and the old 155.7 M threshold, and were read as
-    /// GRCh37: their PAR1 tail counted as non-PAR X, and every X row past
-    /// 155.26 M was dropped as PAR2. A position past GRCh37's chrX proves GRCh38.
-    #[test]
-    fn x_positions_past_grch37_chrx_prove_build38() {
+    fn the_build_is_the_one_that_has_every_position() {
+        let build = |rows: &[(&str, u32)]| settle_build(None, None, &loci(rows));
         for max_x in [155_270_561, 155_500_000, 155_683_512, 155_699_751] {
-            let runs = loci(&[
-                ("X", 2_750_000),
-                ("X", max_x),
-            ]);
-            assert_eq!(
-                infer_build(&runs),
-                BuildEvidence::Proven(GenomeBuild::Grch38),
-                "max X {max_x}"
-            );
+            assert_eq!(build(&[("X", 2_750_000), ("X", max_x)]).unwrap(), Some(GenomeBuild::Grch38), "max X {max_x}");
             for position in [2_750_000, max_x] {
-                assert_ne!(
-                    LocusClass::of_x(GenomeBuild::Grch37, u64::from(position)),
-                    LocusClass::of_x(GenomeBuild::Grch38, u64::from(position)),
-                    "{position} is PAR in one build only"
-                );
+                let classes = [GenomeBuild::Grch37, GenomeBuild::Grch38].map(|build| LocusClass::of_x(build, position.into()));
+                assert_ne!(classes[0], classes[1], "{position} is PAR in one build only");
             }
         }
-        let runs = loci(&[("X", 155_270_560)]);
-        assert_eq!(
-            infer_build(&runs),
-            BuildEvidence::Guessed {
-                build: GenomeBuild::Grch37,
-                contested: false
-            },
-            "the last GRCh37 base proves nothing, and is non-PAR in both builds"
-        );
-    }
-
-    #[test]
-    fn a_long_y_proves_build37_and_conflicts_with_a_long_x() {
-        let runs = loci(&[("Y", 58_000_000)]);
-        assert_eq!(
-            infer_build(&runs),
-            BuildEvidence::Proven(GenomeBuild::Grch37)
-        );
-
-        let runs = loci(&[
-            ("X", 155_500_000),
-            ("Y", 58_000_000),
-        ]);
-        assert_eq!(
-            infer_build(&runs),
-            BuildEvidence::Conflict {
-                max_x: 155_500_000,
-                max_y: 58_000_000
-            }
-        );
-        assert!(matches!(
-            resolve_build(None, &runs),
-            Err(SexInferenceError::ConflictingBuildEvidence {
-                max_x: 155_500_000,
-                max_y: 58_000_000
-            })
-        ));
-        assert_eq!(
-            resolve_build(Some(GenomeBuild::Grch37), &runs).unwrap(),
-            GenomeBuild::Grch37,
-            "--build overrides the evidence"
-        );
+        assert_eq!(build(&[("Y", 58_000_000)]).unwrap(), Some(GenomeBuild::Grch37));
+        // An autosome tells it as well, whatever X holds.
+        assert_eq!(build(&[("X", 155_000_000), ("17", 83_000_000)]).unwrap(), Some(GenomeBuild::Grch38));
+        assert_eq!(build(&[("X", 155_700_000), ("1", 1_000)]).unwrap(), Some(GenomeBuild::Grch38));
+        assert_eq!(build(&[("X", 155_270_560), ("1", 1_000)]).unwrap(), None);
+        // The header tells it where the positions cannot.
+        let on_x = loci(&[("X", 1_000_000)]);
+        assert_eq!(settle_build(None, Some(GenomeBuild::Grch37), &on_x).unwrap(), Some(GenomeBuild::Grch37));
     }
 
     /// chrY of T2T-CHM13 is 62,460,029 bp long and its chrX 154,259,566.
     #[test]
-    fn a_position_in_neither_build_is_refused_until_a_build_is_given() {
-        for (chromosome, position) in [("Y", 62_000_000), ("X", 156_040_896)] {
-            let runs = loci(&[(chromosome, position)]);
-            let err = resolve_build(None, &runs).expect_err("the build is neither");
-            assert!(err.to_string().contains("--build"), "{err}");
-            assert_eq!(
-                resolve_build(Some(GenomeBuild::Grch37), &runs).unwrap(),
-                GenomeBuild::Grch37
-            );
+    fn positions_that_no_build_has_are_refused_until_a_build_is_given() {
+        for rows in [&[("Y", 62_000_000)][..], &[("X", 156_040_896)], &[("X", 155_500_000), ("Y", 58_000_000)]] {
+            let runs = loci(rows);
+            let refused = settle_build(None, None, &runs).expect_err("no build").to_string();
+            assert!(refused.contains("--build 37"), "{refused}");
+            assert_eq!(settle_build(Some(GenomeBuild::Grch37), None, &runs).unwrap(), Some(GenomeBuild::Grch37));
         }
     }
 
+    /// Where the build is not known, a row counts only if both builds have it in the same region.
     #[test]
-    fn a_guess_is_contested_only_where_the_par_boundaries_differ() {
+    fn rows_that_the_builds_place_apart_are_left_out_of_an_unknown_build() {
         let runs = loci(&[
+            ("1", 1_000),
             ("X", 1_000_000),
+            ("X", 2_699_520),
+            ("X", 2_699_521),
+            ("X", 2_781_479),
+            ("X", 2_781_480),
+            ("X", 154_931_043),
+            ("X", 154_931_044),
+            ("25", 2_000_000),
+            ("Y", 2_649_521),
             ("Y", 10_000_000),
-        ]);
-        assert_eq!(
-            infer_build(&runs),
-            BuildEvidence::Guessed {
-                build: GenomeBuild::Grch38,
-                contested: false
-            }
-        );
-        for key in [
-            ("X", 2_700_000),
             ("Y", 57_000_000),
-        ] {
-            let runs = loci(&[("X", 1_000_000), key]);
-            assert_eq!(
-                infer_build(&runs),
-                BuildEvidence::Guessed {
-                    build: GenomeBuild::Grch38,
-                    contested: true
-                }
-            );
+        ]);
+        let unknown = Selection::from_loci(&runs, None).expect("rows");
+        assert_eq!((unknown.rows(), unknown.left_out()), (7, 5));
+        assert_eq!(*unknown.panel(), Panel { autosomes: 1, y_non_par: 1, x_windows: 2 });
+        for build in [GenomeBuild::Grch37, GenomeBuild::Grch38] {
+            let known = Selection::from_loci(&runs, Some(build)).expect("rows");
+            assert_eq!((known.rows(), known.left_out()), (12, 0), "{build}");
         }
     }
 
-    /// hg38 non-PAR X ends below the Build38 threshold, so with PAR2 coded apart
-    /// from X the build is only visible in the PAR-coded rows. Those rows count as
-    /// X PAR inside the PAR intervals and nowhere else, and neither does an X row beside one.
+    /// A fileset cut off where both builds still have every position gets the calls that it gets
+    /// with either build stated, from the rows that count in both, and says that its build is not known.
+    #[test]
+    fn a_file_of_an_unknown_build_is_called_without_a_guess() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let bed = write_sex_fixture(dir.path(), 64, 3)?;
+        let bim_path = bed.with_extension("bim");
+        let bim = std::fs::read_to_string(&bim_path)?;
+        let moved = bim.lines().map(|line| {
+            let mut fields: Vec<String> = line.split('\t').map(str::to_string).collect();
+            if fields[0] == "X" && fields[3].parse::<u32>().expect("position") > 155_270_560 {
+                fields[3] = "155270560".to_string();
+            }
+            fields.join("\t") + "\n"
+        });
+        std::fs::write(&bim_path, moved.collect::<String>())?;
+        let (build, records) = infer_path(&bed)?;
+        assert_eq!(build, None);
+        for stated in [GenomeBuild::Grch37, GenomeBuild::Grch38] {
+            let (_, with_build) = infer(&mut *open_hard_calls(&bed, false)?, Some(stated), false)?;
+            for (record, stated) in records.iter().zip(&with_build) {
+                assert_eq!(record.call.sex, stated.call.sex, "{}", record.individual_id);
+                assert!(record.counts.x_non_par_valid <= stated.counts.x_non_par_valid);
+            }
+        }
+        let table = dir.path().join("sex.tsv");
+        write_results(&table, &records, build)?;
+        assert!(std::fs::read_to_string(&table)?.lines().skip(1).all(|line| line.ends_with("\tNA")));
+        Ok(())
+    }
+
+    /// With PAR2 coded apart from X, the build may be visible in the PAR-coded rows alone. Those rows
+    /// count as X PAR inside the PAR intervals and nowhere else, and neither does an X row beside one.
     #[test]
     fn par_coded_rows_set_the_build_and_count_only_inside_the_par() {
         let keys = [
@@ -583,14 +421,14 @@ mod tests {
             ("PAR2", 155_800_000),
         ];
         let runs = loci(&keys);
-        assert_eq!(infer_build(&runs).chosen(), Some(GenomeBuild::Grch38));
+        assert_eq!(settle_build(None, None, &runs).unwrap(), Some(GenomeBuild::Grch38));
         // All but the two rows at the position of the `25` outside the PAR.
-        assert_eq!(Selection::from_loci(&runs, GenomeBuild::Grch38).expect("rows").rows(), 5);
+        assert_eq!(Selection::from_loci(&runs, Some(GenomeBuild::Grch38)).expect("rows").rows(), 5);
     }
 
     #[test]
     fn a_panel_without_autosomes_is_refused() {
-        let refusal = Selection::from_loci(&loci(&[("X", 3_000_000)]), GenomeBuild::Grch38).err();
+        let refusal = Selection::from_loci(&loci(&[("X", 3_000_000)]), Some(GenomeBuild::Grch38)).err();
         assert!(matches!(refusal, Some(SexInferenceError::NoAutosomes)));
     }
 
@@ -610,7 +448,7 @@ mod tests {
                 (Chrom::parse("X"), (0..x).map(|row| 3_000_000 + 1_000 * row).collect()),
                 y.clone(),
             ];
-            let selection = Selection::from_loci(&runs, GenomeBuild::Grch38).expect("rows");
+            let selection = Selection::from_loci(&runs, Some(GenomeBuild::Grch38)).expect("rows");
             let expected = Panel {
                 autosomes,
                 y_non_par: 2,
@@ -645,7 +483,7 @@ mod tests {
             record("F", Sex::Female, Some(2), Some(false), Some(0.75)),
             record("U", Sex::Unknown, None, None, None),
         ];
-        write_results(&path, &records, GenomeBuild::Grch38).unwrap();
+        write_results(&path, &records, Some(GenomeBuild::Grch38)).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!(
@@ -780,7 +618,8 @@ mod tests {
     /// The calls of `rows` counted one after another: those of X and Y, and of autosomal rows evenly
     /// spaced in the file, as many as X has outside the PAR but 2,000 to 20,000. Each sample is named
     /// by `initial` and its number.
-    fn expected(rows: &[Row], initial: &str, build: GenomeBuild) -> Vec<SexInferenceRecord> {
+    fn expected(rows: &[Row], initial: &str, build: Option<GenomeBuild>) -> Vec<SexInferenceRecord> {
+        let build = build.expect("positions that prove the build");
         let region = |row: &Row| Region::of(&Chrom::parse(&row.0));
         let class = |row: &Row| match region(row)? {
             Region::X => LocusClass::of_x(build, row.1.into()),
@@ -824,7 +663,7 @@ mod tests {
             .collect()
     }
 
-    fn infer_path(path: &Path) -> Result<(GenomeBuild, Vec<SexInferenceRecord>), SexInferenceError> {
+    fn infer_path(path: &Path) -> Result<(Option<GenomeBuild>, Vec<SexInferenceRecord>), SexInferenceError> {
         infer(&mut *open_hard_calls(path, false)?, None, false)
     }
 
@@ -834,7 +673,7 @@ mod tests {
         for (n_samples, missing_percent) in [(1, 3), (7, 3), (64, 0), (203, 20)] {
             let bed = write_sex_fixture(dir.path(), n_samples, missing_percent)?;
             let (build, records) = infer_path(&bed)?;
-            assert_eq!(build, GenomeBuild::Grch38);
+            assert_eq!(build, Some(GenomeBuild::Grch38));
             let expected = expected(&bed_rows(&bed, n_samples), "I", build);
             assert_eq!(records, expected, "{n_samples} samples, {missing_percent}% missing");
             let calls: HashSet<&str> =
@@ -948,7 +787,7 @@ mod tests {
                 let mut fields: Vec<&str> = line.split('\t').collect();
                 let position: u64 = fields[3].parse()?;
                 // plink --split-x: everything outside the non-PAR interval moves to the PAR code.
-                let class = LocusClass::of_x(expected.0, position);
+                let class = LocusClass::of_x(GenomeBuild::Grch38, position);
                 if fields[0] == "X" && class != Some(LocusClass::XNonPar) {
                     fields[0] = match par_label {
                         "PAR1/PAR2" if position < 100_000_000 => "PAR1",
@@ -1107,7 +946,7 @@ mod tests {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes)?;
             let (build, records) = infer_path(&path)?;
-            assert_eq!(build, GenomeBuild::Grch38, "{name}");
+            assert_eq!(build, Some(GenomeBuild::Grch38), "{name}");
             assert_eq!(records, expected(&vcf_rows(&text), "S", build), "{name}");
         }
         let (build, records) = infer_path(&dir.path().join("calls.bcf"))?;

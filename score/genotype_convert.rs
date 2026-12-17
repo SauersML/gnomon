@@ -11,9 +11,11 @@
 use convert_genome::conversion::{
     DEFAULT_MAX_PARSE_ERROR_RATIO, DEFAULT_MIN_BUILD_CONFIDENCE, DEFAULT_MIN_EMITTED_VARIANTS,
 };
+use convert_genome::dtc::{self, Allele, ReadError, parse_genotype};
 use convert_genome::input::InputFormat as ConvertInputFormat;
 use convert_genome::inference::UnclearBuild;
 use convert_genome::reference::ParBoundaries;
+use convert_genome::smart_reader::open_input;
 use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 
 use sha2::{Digest, Sha256};
@@ -27,6 +29,7 @@ use zip::ZipArchive;
 use zip::result::ZipError;
 
 use crate::adapt_plink2::GenomeBuild;
+use crate::calls::Chrom;
 use crate::filters::FailedFilters;
 use crate::reader::object::Object;
 use crate::reader::stream::{Bytes, InflatedStream};
@@ -442,7 +445,7 @@ fn cache_params_fingerprint(
         None => String::new(),
     };
     format!(
-        "v9\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
+        "v10\nbuild={build}\nsex={sex}\nfailed_calls_missing={set_failed_calls_missing}\npanel={}\nreference={}\n",
         named(panel),
         named(reference)
     )
@@ -555,7 +558,7 @@ struct ConvertedRecords {
 
 /// Says what a conversion left out, from its report: the records that it could not read, the calls
 /// that the file has no data for and, of a VCF or BCF, how many records failed a filter. Unless the sex
-/// was `stated`, it also says whether the input told it, but not which it is.
+/// was `stated`, it also says whether the calls tell it, and not what they tell.
 fn report_conversion(conversion: &Path, missing: bool, stated: bool) -> Result<(), Box<dyn Error + Send + Sync>> {
     let path = conversion.join("genotypes_report.json");
     let ConversionReport { statistics: records, sample } = fs::read(&path)
@@ -578,7 +581,7 @@ fn report_conversion(conversion: &Path, missing: bool, stated: bool) -> Result<(
     }
     if sample.sex == "indeterminate" {
         eprintln!(
-            "> Warning: the input does not tell the sample's sex, and the converted .fam says unknown. Calls on X and Y count as they are written, even those that one sex cannot have: heterozygous ones on a man's X, and any on a woman's Y. Scores without weights on X and Y are the same. To state the sex, use `gnomon score --inferred-sex`."
+            "> Warning: the input does not tell the sample's sex, and the converted .fam says unknown. Only weights on X and Y can feel it: calls there count as they are written, even a heterozygous one on a man's X, or one on a woman's Y. `gnomon score --inferred-sex` states the sex."
         );
     } else {
         eprintln!("> Inferred the sample's sex from the input; the converted .fam has it.");
@@ -837,6 +840,68 @@ fn unpack_consumer_file(archive: &Path, unpacked: &Path) -> Result<(), String> {
     copied.map(|_| ()).map_err(|err| damaged(err.into()))
 }
 
+/// The sex to convert the sample of `input` with: the one `stated`, or else the one that `infer` reads
+/// from its calls. [`report_conversion`] says whether they tell it.
+fn sample_sex(
+    input: &Path,
+    stated: Option<Sex>,
+    infer: impl FnOnce() -> Result<Sex, Box<dyn Error + Send + Sync>>,
+) -> Result<convert_genome::cli::Sex, String> {
+    let sex = stated.map_or_else(infer, Ok);
+    sex.map(to_convert_sex).map_err(|err| format!("The sex of the sample in '{}' could not be read: {err}", input.display()))
+}
+
+/// The sex that the calls of the first sample at `path` tell. Without autosomes they do not tell it.
+fn called_sex(path: &Path, build: Option<GenomeBuild>, failed_missing: bool) -> Result<Sex, SexInferenceError> {
+    match infer_first_sample_sex(path, build, failed_missing) {
+        Err(SexInferenceError::NoAutosomes) => Ok(Sex::Unknown),
+        sex => Ok(sex?.unwrap_or(Sex::Unknown)),
+    }
+}
+
+/// The sex that the calls of a consumer file tell, by the rules for every other input. They need no
+/// reference allele, only whether a person's two are alike, so the calls are read as a PLINK fileset
+/// of made-up alleles, which is written into the new directory `scratch` and removed again.
+fn consumer_sex(
+    input: &Path,
+    build: Option<GenomeBuild>,
+    scratch: &Path,
+) -> Result<Sex, Box<dyn Error + Send + Sync>> {
+    fs::create_dir(scratch)?;
+    let sex = (|| -> Result<Sex, Box<dyn Error + Send + Sync>> {
+        let calls = scratch.join("calls.bed");
+        let mut bim = BufWriter::new(File::create(calls.with_extension("bim"))?);
+        let mut bed = BufWriter::new(File::create(&calls)?);
+        fs::write(calls.with_extension("fam"), "0 sample 0 0 0 -9\n")?;
+        bed.write_all(&[0x6c, 0x1b, 0x01])?;
+        for record in dtc::Reader::new(open_input(input)?) {
+            let record = match record {
+                Ok(record) => record,
+                Err(error) if error.is_read_failure() => return Err(error.into()),
+                // The conversion counts the lines that it cannot read.
+                Err(_) => continue,
+            };
+            let label = record.chromosome.trim();
+            if Chrom::parse(label).number().is_none() {
+                continue;
+            }
+            let code = match &parse_genotype(&record.genotype)[..] {
+                [Allele::Missing] | [Allele::Missing, _] | [_, Allele::Missing] => 0b01,
+                [_] => 0b00,
+                [one, other] => if one == other { 0b00 } else { 0b10 },
+                _ => 0b01,
+            };
+            writeln!(bim, "{label}\t.\t0\t{}\tA\tG", record.position)?;
+            bed.write_all(&[code])?;
+        }
+        bim.flush()?;
+        bed.flush()?;
+        Ok(called_sex(&calls, build, false)?)
+    })();
+    fs::remove_dir_all(scratch)?;
+    sex
+}
+
 /// The number of samples a VCF or BCF header lists.
 fn variant_file_sample_count(path: &Path) -> Result<usize, Box<dyn Error + Send + Sync>> {
     Ok(VariantFile::open(path)?.sample_names().len())
@@ -924,16 +989,7 @@ pub fn ensure_plink_format(
             };
 
             let assembly = build_name.unwrap_or("GRCh38").to_string();
-            let sample_sex = match sex {
-                Some(sex) => sex,
-                // Without --build the positions say which build the input is in.
-                None => match infer_first_sample_sex(input_path, build, set_failed_calls_missing) {
-                    Ok(sex) => sex.unwrap_or(Sex::Unknown),
-                    // Such a file does not tell the sex. Any other error is one of the file or of reading it.
-                    Err(SexInferenceError::NoAutosomes) => Sex::Unknown,
-                    Err(err) => return Err(format!("The sample's sex could not be read from '{}': {err}", input_path.display()).into()),
-                },
-            };
+            let sample_sex = sample_sex(input_path, sex, || Ok(called_sex(input_path, build, set_failed_calls_missing)?))?;
 
             publish_generation(&generation, &cache_fingerprint, |staging| {
                 // With a panel the converter needs a reference, and downloads
@@ -954,7 +1010,7 @@ pub fn ensure_plink_format(
                     input_build: build_name.map(str::to_string),
                     include_reference_sites: true,
                     set_failed_calls_missing,
-                    sex: Some(to_convert_sex(sample_sex)),
+                    sex: Some(sample_sex),
                     par_boundaries: None,
                     standardize: false,
                     panel: panel.map(|p| p.to_path_buf()),
@@ -1020,11 +1076,13 @@ pub fn ensure_plink_format(
                 };
 
                 eprintln!("> Converting {} to PLINK format...", input_path.display());
+                let text = unpacked.as_deref().unwrap_or(input_path);
+                let sample_sex = sample_sex(input_path, sex, || consumer_sex(text, build, &staging.join("sex")))?;
 
                 // A man has two copies of the pseudoautosomal regions of X.
                 let par_boundaries = ParBoundaries::new(&assembly);
                 let config = ConversionConfig {
-                    input: unpacked.as_deref().unwrap_or(input_path).to_path_buf(),
+                    input: text.to_path_buf(),
                     input_format: ConvertInputFormat::Dtc,
                     input_origin: input_path.display().to_string(),
                     reference_fasta: Some(reference_path.clone()),
@@ -1039,8 +1097,7 @@ pub fn ensure_plink_format(
                     input_build: build_name.map(str::to_string),
                     include_reference_sites: true,
                     set_failed_calls_missing: false,
-                    // Where none is stated, the converter infers it from the file.
-                    sex: sex.map(to_convert_sex),
+                    sex: Some(sample_sex),
                     par_boundaries,
                     standardize: false,
                     panel: panel.map(|p| p.to_path_buf()),
@@ -1093,8 +1150,8 @@ mod tests {
         assert!(refused.contains("cut.vcf.gz' is truncated"), "{refused}");
     }
 
-    /// Positions that exist in GRCh38 alone on X and in GRCh37 alone on Y: the sex cannot be read, and the
-    /// file is of no build, so its conversion ends there and does not go on with an unknown sex.
+    /// X reaches past its end in GRCh37 and Y past its end in GRCh38, so the calls are on neither build.
+    /// The sex cannot be read then, and the conversion ends instead of going on with an unknown one.
     #[test]
     fn a_sex_that_cannot_be_read_ends_a_conversion() {
         let dir = tempfile::tempdir().unwrap();
@@ -1105,7 +1162,7 @@ mod tests {
                     Y\t59000000\t.\tA\tG\t.\tPASS\t.\tGT\t1/1\n";
         fs::write(&path, text).unwrap();
         let refused = ensure_plink_format(&path, &ConvertOptions::default()).unwrap_err().to_string();
-        assert!(refused.contains("sample.vcf") && refused.contains("disagree on the genome build"), "{refused}");
+        assert!(refused.contains("sample.vcf") && refused.contains("fit no genome build"), "{refused}");
     }
 
     /// Converting writes one genome, so a two-sample VCF or BCF must fail loudly
@@ -1713,6 +1770,39 @@ mod tests {
             })
             .collect();
         assert_eq!(converted, expected);
+        // Without a call on X or Y the sex is unknown.
+        let fam = fs::read_to_string(prefix.with_extension("fam")).expect("read .fam");
+        assert_eq!(fam.split_whitespace().nth(4), Some("0"));
+    }
+
+    /// A consumer file's sex follows the rules for every other input: calls of a woman, of a man, whose
+    /// X is written with one letter or two, and of a file with too few on X and Y to tell.
+    #[test]
+    fn a_consumer_file_tells_the_sex_that_its_calls_show() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = dir.path().join("genome.txt");
+        let sex = |on_x: &[&str], on_y: &str, sites: usize| {
+            let mut text = String::from("# rsid\tchromosome\tposition\tgenotype\n");
+            for index in 0..3_000 {
+                text += &format!("rs{index}\t1\t{}\t{}\n", 10_000 + 80_000 * index, ["AG", "CC", "TT"][index % 3]);
+            }
+            for index in 0..sites {
+                text += &format!("x{index}\tX\t{}\t{}\n", 3_000_000 + 500_000 * index, on_x[index % on_x.len()]);
+                // A tenth of the probes on Y fails in everybody.
+                let call = if index % 10 == 0 { "--" } else { on_y };
+                text += &format!("y{index}\tY\t{}\t{call}\n", 3_000_000 + 50_000 * index);
+            }
+            text += "m1\tMT\t73\tA\nnot a line\n";
+            fs::write(&input, text).expect("write");
+            let scratch = dir.path().join("sex");
+            let sex = consumer_sex(&input, Some(GenomeBuild::Grch37), &scratch).expect("calls");
+            assert!(!scratch.exists());
+            sex
+        };
+        assert_eq!(sex(&["AG", "CC", "II"], "--", 300), Sex::Female);
+        assert_eq!(sex(&["A", "C"], "G", 300), Sex::Male);
+        assert_eq!(sex(&["AA", "DD"], "GG", 300), Sex::Male);
+        assert_eq!(sex(&["AA", "CC"], "--", 2), Sex::Unknown);
     }
 
     #[test]

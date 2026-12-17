@@ -46,7 +46,8 @@ awk '{print $2}' arrays.fam | head -n 256 > keep.txt
 A score named by its PGS ID is downloaded for GRCh38. Without `--panel`, a VCF or BCF is
 scored at the positions it has, so its build has to be the score's. gnomon compares the
 contig lengths in its header with the build the score file states and refuses two that
-differ; a header without lengths gets a warning. `--build` states the build of the
+differ. Where neither the header nor a position tells the build, a run warns, for a
+PLINK 1 fileset too. `--build` states the build of the
 genotypes where the header is wrong or silent. With `--panel PANEL.vcf`, a file of one
 person on GRCh37 is moved to GRCh38 first.
 
@@ -107,8 +108,8 @@ man's allele on X is two copies, and one on Y or MT is one.
 A PGS Catalog file says which genome build its positions are on. The run stops when the
 genotypes are on another one. `--build` says so, or else the conversion of a consumer file
 or of a `--panel` input (always to GRCh38 without `--build`), the contig lengths of a VCF or
-BCF header, or a `.bim` position past the end of a chromosome. A header without contig
-lengths gets a warning. A score named by its PGS ID is downloaded for GRCh38. For a file of one
+BCF header, or a position past the end of a chromosome. When none of these tells the build,
+the run warns. A score named by its PGS ID is downloaded for GRCh38. For a file of one
 person on GRCh37, `--panel PANEL.vcf` moves the calls there.
 
 #### Sites with one allele

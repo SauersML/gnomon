@@ -502,7 +502,9 @@ fn all_reads_a_consumer_file_as_the_three_commands_do() -> TestResult {
     for (options, out) in [(&model[..], "all/x"), (&stated[..], "stated/x")] {
         let progress = run(&["all", "w.tsv", "genome.txt"], options, out);
         assert_eq!(progress.matches("> Converting ").count(), 1, "{progress}");
+        // A run says that his calls tell the sex, and not which.
         assert_eq!(progress.contains("Inferred the sample's sex"), out == "all/x", "{progress}");
+        assert!(out == "stated/x" || !progress.contains("male"), "{progress}");
     }
     // A stated sex goes before what his calls show.
     let is_woman = |out: &str| -> Result<bool, Box<dyn Error>> {
