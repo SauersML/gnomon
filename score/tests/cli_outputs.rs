@@ -869,13 +869,45 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
             assert!(!messages.to_lowercase().contains("male") && !messages.contains("1:100"), "{messages}");
             let line = messages.lines().find(|line| line.contains("failed a filter")).ok_or(messages.clone())?;
             assert!(line.contains("> 500 ") && line.contains("(q10 500)") && line.contains(said), "{out}: {line}");
-            let line = messages.lines().find(|line| line.contains("has no data for them")).ok_or(messages.clone())?;
-            // A conversion counts the records of its input.
+            // A conversion counts the records of its input, also where the sex check, which reads
+            // the file before it, has counted the calls.
             let one = if panel { "> Warning: 1 record(s) " } else { "> Warning: 1 call(s) " };
-            assert!(line.starts_with(one), "{out}: {line}");
+            let told = messages.lines().any(|line| line.starts_with(one) && line.contains("has no data for them"));
+            assert!(told, "{out}: {messages}");
             let scores = fs::read_to_string(dir.path().join(format!("{out}.sscore")))?;
             assert!(scores.ends_with(row), "{out}: {scores}");
         }
+    }
+
+    // One call on X tells nothing, and the run says so.
+    let sample = fs::read_to_string(dir.path().join("sample.vcf"))?;
+    let kept = |line: &&str| !line.starts_with("X\t") || line.starts_with("X\t3000000\t");
+    fs::write(dir.path().join("few.vcf"), sample.split_inclusive('\n').filter(kept).collect::<String>())?;
+    let arguments = ["S.tsv", "few.vcf", "--build", "GRCh38", "--panel", "panel.vcf", "--reference", "genome.fa"];
+    let output = run("score", dir.path(), &arguments.map(OsStr::new));
+    assert_success(&output);
+    let messages = String::from_utf8(output.stderr)?;
+    assert!(messages.contains("does not tell the sample's sex") && !messages.contains("Inferred"), "{messages}");
+
+    // Heterozygous calls on X that failed a filter make him a woman, unless they are missing.
+    let mut noisy = String::new();
+    for line in sample.split_inclusive('\n') {
+        noisy.push_str(line);
+        if let Some(position) = line.strip_prefix("X\t").and_then(|rest| rest.split('\t').next()) {
+            let position = position.parse::<u32>()? + 25_000;
+            noisy.push_str(&format!("X\t{position}\t.\tA\tG\t50\tq10\t.\tGT\t0/1\n"));
+        }
+    }
+    fs::write(dir.path().join("noisy.vcf"), noisy)?;
+    for (out, options, sex) in [("without", &[option][..], "1"), ("with", &[], "2")] {
+        let arguments = ["S.tsv", "noisy.vcf", "--build", "GRCh38", "--panel", "panel.vcf", "--reference", "genome.fa", "--out", out];
+        let arguments: Vec<_> = arguments.iter().chain(options).map(OsStr::new).collect();
+        let output = run("score", dir.path(), &arguments);
+        assert_success(&output);
+        let messages = String::from_utf8(output.stderr)?;
+        let conversion = messages.split("Cache stored at '").nth(1).and_then(|after| after.split('\'').next()).ok_or("no conversion")?;
+        let fam = fs::read_to_string(dir.path().join(conversion).join("genotypes.fam"))?;
+        assert_eq!(fam.split_whitespace().nth(4), Some(sex), "{out} the failed calls: {fam}");
     }
     Ok(())
 }

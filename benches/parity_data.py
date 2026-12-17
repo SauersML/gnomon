@@ -75,6 +75,29 @@ def vcf_text(sites, chroms, people, dosage=None):
     return "".join(out)
 
 
+def as_callers_write(root, sites, chroms, people):
+    """The calls of joined.vcf in two forms that say the same. unread.vcf has 0/0 where a call is missing, as joint calling
+    writes for people without reads, with a DP of 0 or a GP of zeros. The GP of phred.vcf is phred-scaled, as in DRAGEN's
+    files: 0 for the genotype that is right and more for the others."""
+    for name, says, right, others in [("unread", "Genotype probabilities", "1", "0"),
+                                      ("phred", "Phred-scaled posterior probabilities for genotypes", "0.0014", "40.5")]:
+        more = '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Reads">\n##FORMAT=<ID=GP,Number=G,Type=Float,Description="%s">\n' % says
+        out = [vcf_header(chroms, people, ["GT"]).replace("#CHROM", more + "#CHROM", 1)]
+        for s in sites:
+            count = len(s.alleles)
+            genotypes = {1: [(a,) for a in range(count)], 2: [(a, b) for b in range(count) for a in range(b + 1)]}
+            columns = [s.chrom, str(s.pos), s.id, s.alleles[0], ",".join(s.alleles[1:]), ".", "PASS", ".", "GT:DP:GP"]
+            for i, call in enumerate(s.calls):
+                if call is not None:
+                    columns.append("%s:30:%s" % (gt(call), ",".join(right if g == call else others for g in genotypes[len(call)])))
+                elif name == "phred":
+                    columns.append("./.:0:.")
+                else:
+                    columns.append("0/0:0:." if i % 2 else "0/0:30:" + ",".join(["0"] * len(genotypes[2])))
+            out.append("\t".join(columns) + "\n")
+        write("%s/%s.vcf" % (root, name), "".join(out))
+
+
 def typed_string(text):
     data = text.encode()
     head = bytes([len(data) << 4 | 7]) if len(data) < 15 else bytes([0xF7, 0x11, len(data)])
@@ -775,6 +798,7 @@ def small(root):
     carriers(root, 256, 400)
     phased(root)
     uncarried(root)
+    as_callers_write(root, sites, chroms, people)
 
     listed = biallelic[::2]
     half = [i for i in range(n) if i // POPULATIONS // 2 % 2]  # of both sexes
@@ -885,6 +909,33 @@ def interleave(low, high, n):
         wide[0::2], wide[1::2] = plane.translate(SPREAD[0]), plane.translate(SPREAD[1])
         out |= int.from_bytes(wide, "little") << shift
     return out.to_bytes(2 * ((n + 7) // 8), "little")[:(n + 3) // 4]
+
+
+def real(root, name, source):
+    """A score file as the PGS Catalog serves it, and 40 women called at its sites. Half of the sites have the
+    effect allele as REF, and some calls are missing."""
+    rng, people = random.Random(name), ["woman%d" % i for i in range(40)]
+    with open(source, "rb") as packed, open("%s/%s.txt.gz" % (root, name), "wb") as out:
+        out.write(packed.read())
+    with gzip.open(source, "rt", encoding="utf-8") as text:
+        head, *lines = [l.rstrip("\n").split("\t") for l in text if l[0] != "#"]
+    rows, sites = [dict(zip(head, l)) for l in lines], {}
+    for r in rows:
+        common = rng.random()
+        site = Site(r["hm_chr"], int(r["hm_pos"]), [r["effect_allele"], r["other_allele"]][::rng.choice([1, -1])], [
+            None if rng.random() < 0.02 else (int(rng.random() < common), int(rng.random() < common)) for _ in people])
+        assert set("".join(site.alleles)) <= set(BASES)
+        sites[site.id] = site
+    assert len(sites) == len(rows)
+    write_bed("%s/%s" % (root, name), sorted(sites.values(), key=lambda s: (int(s.chrom) if s.chrom.isdigit() else 23, s.pos)),
+              people, [2] * len(people))
+
+    def copies(site, allele, i):
+        call = sites[site].calls[i]
+        return None if call is None else 1000 * call.count(sites[site].alleles.index(allele))
+
+    exact_scores("%s/%s.expected" % (root, name), [("%s:%s" % (r["hm_chr"], r["hm_pos"]), r["effect_allele"], r["other_allele"])
+                                                   for r in rows], [name], [[r["effect_weight"]] for r in rows], people, copies)
 
 
 def cohort(prefix, rng, n, autosomal, sex_chromosomes=False, rare=lambda pos: False):
