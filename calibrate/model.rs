@@ -110,13 +110,14 @@ pub enum ModelFamily {
 }
 
 /// The law of the score that a marginal-slope fit anchors its marginal index
-/// on. The score is never transformed to reach either law.
+/// on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LatentLaw {
-    /// The weighted empirical law of the training rows' scores: the same rows,
-    /// weights and eligibility the outcome model is fitted on. It is pooled
-    /// over the context; its adequacy within a context stratum is a
-    /// diagnostic, not an assumption.
+    /// The weighted empirical law of the training rows' scores given the context:
+    /// the same rows, weights and eligibility the outcome model is fitted on.
+    /// Where gam's test finds that the score's mean or spread moves with sex, the
+    /// PCs or the covariates, the score enters standardized by both, fitted on
+    /// them; otherwise it enters as given. Its remaining shape is pooled.
     #[default]
     Empirical,
     /// An explicit declaration that the score is standard normal given the
@@ -129,7 +130,7 @@ impl LatentLaw {
     /// gam's `latent_measure` name for this law.
     pub fn latent_measure(self) -> &'static str {
         match self {
-            Self::Empirical => "global-empirical",
+            Self::Empirical => "conditional-location-scale",
             Self::StandardNormal => "standard-normal",
         }
     }

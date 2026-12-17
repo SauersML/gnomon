@@ -306,7 +306,8 @@ enum TrainFamily {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum LatentLawArg {
-    /// The weighted law of the training scores
+    /// The weighted law of the training scores, its mean and spread following sex, the PCs and the
+    /// covariates where they move with them
     Empirical,
     /// The scores are already standard normal given the PCs
     StandardNormal,

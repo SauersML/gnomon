@@ -6,11 +6,10 @@
 //! through a direct request. For a survival table it fits the survival
 //! marginal-slope model of the target event, and of the competing event where
 //! the training rows hold one, through the formula route. In both
-//! marginal-slope fits the score enters as given: the marginal index is anchored
-//! on the law declared by `ModelConfig::latent_law`, by default the weighted
-//! empirical law of the training rows' scores, and no transform of the score is
-//! fitted. gam assembles every saved payload, so prediction replays what the fit
-//! consumed.
+//! marginal-slope fits the marginal index is anchored on the law declared by
+//! `ModelConfig::latent_law`, by default the weighted empirical law of the
+//! training rows' scores given the context. gam assembles every saved payload,
+//! so prediction replays what the fit consumed.
 
 use crate::calibrate::construction::{
     AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, COMPETING_EVENT_COLUMN, EVENT_COLUMN, PHENOTYPE_COLUMN,
@@ -373,7 +372,7 @@ mod tests {
     use crate::calibrate::model::{PcSmoothConfig, Prediction, SmoothConfig, SurvivalModelConfig};
     use crate::calibrate::table::tests::{Columns, cells, train_on, write_tsv};
     use crate::calibrate::table::{PredictionTable, TableError, load_prediction_table};
-    use gam::families::bms::LatentMeasureKind;
+    use gam::families::bms::{LatentLawConsumed, LatentMeasureKind};
     use ndarray::ArrayView1;
 
     struct EngineTestLogger;
@@ -401,7 +400,8 @@ mod tests {
         });
     }
 
-    /// The saved latent law must be the law of the training scores as given.
+    /// The saved latent law must be the law of the training scores as given, which it is where their
+    /// mean and spread do not move with the context.
     /// gam stores the equal-mass compression of the weighted scores, standardized
     /// to weighted mean 0 and sd 1; with unit weights and no more rows than its
     /// 65-node grid, every row is its own node, so the nodes are exactly the
@@ -491,6 +491,38 @@ mod tests {
         }
         let one = to_predict(&loaded, &only(&columns, 17)).expect("one row");
         assert!((loaded.predict(&one).expect("predict one row").mean[0] - restored[17]).abs() < 1e-10);
+    }
+
+    /// A score whose mean differs between the sexes is anchored on its law given sex, not on the
+    /// pooled one, and the saved model replays that for a single row (#2370).
+    #[test]
+    fn a_score_that_moves_with_the_context_is_anchored_on_its_law_there() {
+        init_engine_test_logging();
+        let n = 64;
+        let score = |row: usize| 2.0 * (row % 2) as f64 + (row as f64 * 1.9).sin();
+        let signal = |row: usize| 0.5 * score(row) + 1.5 * (row as f64 * 2.3).sin();
+        let mut sorted: Vec<f64> = (0..n).map(signal).collect();
+        sorted.sort_by(f64::total_cmp);
+        let columns: Columns = vec![
+            ("phenotype", cells(n, |row| u8::from(signal(row) > sorted[n / 2]))),
+            ("score", cells(n, score)),
+            ("sex", cells(n, |row| row % 2)),
+        ];
+        let table = train_on(&columns, false, 0, &[]).expect("a training table");
+        let model = train_model(&table, &config_for(&table)).expect("train Bernoulli marginal-slope model");
+        let law = model.saved.latent_law_consumed.as_ref().expect("the law the fit consumed");
+        assert!(
+            matches!(law, LatentLawConsumed::ConditionalLocationScale { calibrated: true, .. }),
+            "{}",
+            law.label()
+        );
+        let directory = tempfile::tempdir().expect("model directory");
+        let loaded = saved_and_loaded(&model, &directory.path().join("model.json"));
+        let rows = to_predict(&loaded, &columns).expect("a prediction table");
+        let predicted = loaded.predict(&rows).expect("predict the training rows").mean;
+        assert!(predicted.iter().all(|risk| *risk > 0.0 && *risk < 1.0), "{predicted}");
+        let one = to_predict(&loaded, &only(&columns, 17)).expect("one row");
+        assert!((loaded.predict(&one).expect("predict one row").mean[0] - predicted[17]).abs() < 1e-10);
     }
 
     /// 48 rows with two PCs, so the joint PC smooth is fitted, saved and replayed.

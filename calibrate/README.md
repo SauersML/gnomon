@@ -76,20 +76,21 @@ score:
 Σ_k w_k Φ(η(x, u_k)) = Φ(q(x))
 ```
 
-The score enters as given; no transform of it is fitted. `ModelConfig::latent_law`
-(CLI `--latent-law`) declares its law:
+`ModelConfig::latent_law` (CLI `--latent-law`) declares the law of the score:
 
 - `empirical` (the default): the weighted empirical law of the training rows'
-  scores, the same rows, weights and eligibility the outcome model is fitted
-  on. gam compresses it to at most 65 equal-mass nodes and standardizes it to
-  mean 0 and sd 1. It is pooled over the context; whether it is adequate within
-  a context stratum is a diagnostic, not an assumption.
+  scores given the context, from the same rows, weights and eligibility the outcome
+  model is fitted on. gam tests whether the score's mean or spread moves with sex,
+  the PCs and the covariates, as a polygenic score's often does with ancestry. Where
+  it does, gam fits both and `z` above is `(score − m(x)) / √v(x)`; otherwise `z` is
+  the score as given. gam compresses the law of `z` to at most 65 equal-mass nodes
+  and standardizes it to mean 0 and sd 1. That law is pooled: a shape that changes
+  with the context, beyond mean and spread, is not followed.
 - `standard-normal`: an explicit declaration that the score is already standard
   normal given the context, the case in which the anchor has the closed form
-  `α = q·√(1 + b²)`. It is a declared special case, never the target of a
-  transform.
+  `α = q·√(1 + b²)`. The score then enters as given.
 
-The saved model persists the declared law and prediction replays it.
+The saved model persists the law, with `m` and `v`, and prediction replays it.
 
 ### Identity path — Gaussian location-scale (GAMLSS)
 
