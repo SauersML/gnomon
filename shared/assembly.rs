@@ -138,6 +138,36 @@ pub(crate) fn find_build<'a>(
     }
 }
 
+/// The SNPs of one file at positions where another has a SNP too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SharedSnps {
+    /// Those with the same two alleles in both.
+    pub(crate) same: u64,
+    /// Those with other alleles, on either strand.
+    pub(crate) other: u64,
+}
+
+impl SharedSnps {
+    pub(crate) fn add(&mut self, same: bool) {
+        if same { self.same += 1 } else { self.other += 1 }
+    }
+
+    pub(crate) fn merge(&mut self, more: &Self) {
+        self.same += more.same;
+        self.other += more.other;
+    }
+
+    /// Whether the files are on one genome build, or `None` where so few SNPs leave it open. On one
+    /// build nearly all have the same alleles. On two, positions meet by chance, and so do alleles: at
+    /// most half are the same. So each SNP with the same alleles doubles the odds of one build, and
+    /// each other one, at up to one in sixteen on one build, divides them by eight. A million to one
+    /// decides, either way.
+    pub(crate) fn one_build(&self) -> Option<bool> {
+        let doublings = self.same as i64 - 3 * self.other as i64;
+        (doublings.abs() >= 20).then_some(doublings > 0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -196,5 +226,22 @@ mod tests {
         assert!(matches!(find_build(None, None, &both), Known::Neither(why) if why.contains("X:") && why.contains("Y:")));
         // Other sequences have no length here.
         assert_eq!(find_build(None, None, &reach(&[(0, 900_000_000), (26, 900_000_000)])), Known::Either);
+    }
+
+    #[test]
+    fn shared_snps_tell_one_build_from_two_once_there_are_enough() {
+        for (same, other, one_build) in [
+            (0, 0, None),
+            (19, 0, None),
+            (20, 0, Some(true)),
+            (0, 6, None),
+            (0, 7, Some(false)),
+            (22, 1, None),
+            (23, 1, Some(true)),
+            (1_000, 5, Some(true)),
+            (250, 750, Some(false)),
+        ] {
+            assert_eq!(SharedSnps { same, other }.one_build(), one_build, "{same} {other}");
+        }
     }
 }

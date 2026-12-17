@@ -94,7 +94,7 @@ pub fn score(
     let weights = Weights::read(files, unmatched_report.is_some())?;
     weights.report();
     let (stated, header, mut reach) = (files.genome_build, source.build(), Reach::default());
-    weights.builds.check(&find_build(stated, header, &reach))?;
+    weights.check_builds(&find_build(stated, header, &reach), &reach)?;
 
     let scores = weights.names.len();
     if let Some(blocks) = blocks {
@@ -128,7 +128,7 @@ pub fn score(
                     reach.add(chromosome, u64::from(*highest));
                 }
             }
-            weights.builds.check(&find_build(stated, header, &reach))?;
+            weights.check_builds(&find_build(stated, header, &reach), &reach)?;
             if let Some(filters) = source.failed_filters() {
                 failed_filters.merge(filters);
             }
@@ -141,7 +141,6 @@ pub fn score(
         Ok::<_, Box<dyn Error + Send + Sync>>(started.expect("the chromosomes are in one group at least").1)
     })?;
     let Sums { cells, missing, .. } = sums;
-    weights.builds.warn_unless_known(&find_build(stated, header, &reach));
 
     found.effect_only.report();
     found.conflicts.report();
@@ -159,9 +158,11 @@ pub fn score(
         report.write(path, &weights.names).map_err(|error| format!("Could not write '{}': {error}", path.display()))?;
         eprintln!("> Unmatched score rows written to {}", path.display());
     }
+    weights.check_alleles(&counts.snps)?;
     if counts.variants.iter().all(|&variants| variants == 0) {
         return Err(why_nothing_matched(source, &weights)?.into());
     }
+    weights.settle_build(&find_build(stated, header, &reach), &counts.snps)?;
     Ok(Scored {
         people,
         columns,

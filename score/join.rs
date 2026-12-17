@@ -11,6 +11,7 @@
 //! Dominant and recessive rows count half of `min(d, 2 - d)` of the `d` copies beside half of the
 //! copies themselves ([`Factor::Unlike`]). The row that holds `min(d, 2 - d)` is a made one too.
 
+use crate::assembly::SharedSnps;
 use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
@@ -68,16 +69,23 @@ pub(crate) struct Counts {
     pub(crate) variants: Vec<u32>,
     /// For each score, its rows that name an allele of them.
     pub(crate) rows: Vec<Rows>,
+    /// For each score, its SNPs at positions where the genotypes have one.
+    pub(crate) snps: Vec<SharedSnps>,
 }
 
 impl Counts {
     pub(crate) fn new(scores: usize, columns: usize) -> Self {
-        Self { variants: vec![0; columns], rows: vec![Rows::default(); scores] }
+        Self {
+            variants: vec![0; columns],
+            rows: vec![Rows::default(); scores],
+            snps: vec![SharedSnps::default(); scores],
+        }
     }
 
     pub(crate) fn merge(&mut self, other: &Self) {
         self.variants.iter_mut().zip(&other.variants).for_each(|(all, variants)| *all += variants);
         self.rows.iter_mut().zip(&other.rows).for_each(|(all, rows)| all.merge(rows));
+        self.snps.iter_mut().zip(&other.snps).for_each(|(all, snps)| all.merge(snps));
     }
 }
 
@@ -246,16 +254,20 @@ impl<'w> Join<'w> {
             && weights.iter().all(|weight| weight.factor == Factor::Copies)
         {
             let start = plan.terms.len();
-            let mut decided: Option<(u32, RowMatch, bool)> = None;
+            let mut decided: Option<(u32, RowMatch, bool, Option<bool>)> = None;
             for weight in weights {
-                let (_, decision, effect_only) = match decided {
+                let (_, decision, effect_only, same_snp) = match decided {
                     Some(earlier @ (pair, ..)) if pair == weight.pair => earlier,
                     _ => {
                         let (effect, other) = &pairs[weight.pair as usize];
                         let decision = match_lone_row(effect, other, alleles);
-                        *decided.insert((weight.pair, decision, names_no_single_other_allele(other)))
+                        let same_snp = same_snp((effect, other), std::iter::once(alleles));
+                        *decided.insert((weight.pair, decision, names_no_single_other_allele(other), same_snp))
                     }
                 };
+                if let Some(same) = same_snp {
+                    counts.snps[weight.column as usize].add(same);
+                }
                 if effect_only {
                     found.effect_only.record(decision);
                 }
@@ -287,7 +299,7 @@ impl<'w> Join<'w> {
         // allele alone: such a row stands for several.
         let mut written: Vec<(usize, &str, &str)> = Vec::with_capacity(rows.len());
         let mut sources = Vec::with_capacity(rows.len());
-        for row in rows {
+        for row in rows.clone() {
             let record = batch.record[row] as usize;
             let named = weights.iter().map(|weight| {
                 let (effect, other) = &pairs[weight.pair as usize];
@@ -324,12 +336,12 @@ impl<'w> Join<'w> {
         };
 
         // The scores name few allele pairs at a position, however many scores there are.
-        let mut decisions: Vec<(u32, RowMatch)> = Vec::new();
+        let mut decisions: Vec<(u32, RowMatch, Option<bool>)> = Vec::new();
         let mut named: Vec<(SiteAllele, &Weight)> = Vec::new();
         for weight in weights {
             let (effect, other) = &pairs[weight.pair as usize];
-            let decision = match decisions.iter().find(|(pair, _)| *pair == weight.pair) {
-                Some(&(_, decision)) => decision,
+            let (decision, same_snp) = match decisions.iter().find(|(pair, ..)| *pair == weight.pair) {
+                Some(&(_, decision, same_snp)) => (decision, same_snp),
                 None => {
                     let decision = match (site.match_row(effect, other), site.listed_twice()) {
                         // A record that lists an ALT twice leaves its copies unknown, and so the REF's.
@@ -337,10 +349,15 @@ impl<'w> Join<'w> {
                         (RowMatch::Scores(allele), Some(twice)) if allele.variant() == twice => RowMatch::Several,
                         (decision, _) => decision,
                     };
-                    decisions.push((weight.pair, decision));
-                    decision
+                    // As the file names them: a row of one allele stands for whatever the scores put beside it.
+                    let same_snp = same_snp((effect, other), rows.clone().map(|row| batch.alleles.get(row)));
+                    decisions.push((weight.pair, decision, same_snp));
+                    (decision, same_snp)
                 }
             };
+            if let Some(same) = same_snp.filter(|_| weight.of_row()) {
+                counts.snps[weight.column as usize].add(same);
+            }
             if weight.of_row() && (decision == RowMatch::Several || names_no_single_other_allele(other)) {
                 found.effect_only.record(decision);
             }
@@ -441,6 +458,36 @@ impl<'w> Join<'w> {
             }
         }
     }
+}
+
+/// Whether the SNP that a score `row` names is one of those `written` at its position. `None` where
+/// that says nothing of the genome build: one side has no SNP there, or an allele it does not name, or
+/// the two are each other's on the other strand.
+fn same_snp<'a>(row: (&str, &str), written: impl Iterator<Item = (&'a str, &'a str)>) -> Option<bool> {
+    let snp = |(a, b): (&str, &str)| match (a.as_bytes(), b.as_bytes()) {
+        (&[a @ (b'A' | b'C' | b'G' | b'T')], &[b @ (b'A' | b'C' | b'G' | b'T')]) if a != b => Some((a.min(b), a.max(b))),
+        _ => None,
+    };
+    let row = snp(row)?;
+    let across = match row {
+        (b'A', b'G') => (b'C', b'T'),
+        (b'C', b'T') => (b'A', b'G'),
+        (b'A', b'C') => (b'G', b'T'),
+        (b'G', b'T') => (b'A', b'C'),
+        palindrome => palindrome,
+    };
+    let (mut seen, mut open) = (false, false);
+    for alleles in written {
+        match snp(alleles) {
+            Some(other) if other == row => return Some(true),
+            Some(other) => {
+                seen = true;
+                open |= other == across;
+            }
+            None => open |= alleles.0 == UNSEEN || alleles.1 == UNSEEN,
+        }
+    }
+    (seen && !open).then_some(false)
 }
 
 /// Records the weights in `range`, at positions where the genotypes have no variant, in `unmatched`.
@@ -1046,6 +1093,28 @@ mod tests {
                 "{parts:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_shared_snp_has_the_same_alleles_or_others_or_leaves_it_open() {
+        let row = ("A", "C");
+        for (written, same) in [
+            (&[("C", "A")][..], Some(true)),
+            (&[("A", "G")], Some(false)),
+            (&[("A", "G"), ("A", "C")], Some(true)),
+            // The other strand, an allele the file does not name, and other kinds of variants.
+            (&[("T", "G")], None),
+            (&[("A", UNSEEN)], None),
+            (&[("A", UNSEEN), ("A", "G")], None),
+            (&[("A", "AC")], None),
+            (&[("A", "<*>"), ("A", "T")], Some(false)),
+            (&[], None),
+        ] {
+            assert_eq!(same_snp(row, written.iter().copied()), same, "{written:?}");
+        }
+        assert_eq!(same_snp(("A", "."), [("A", "G")].into_iter()), None);
+        assert_eq!(same_snp(("AT", "A"), [("A", "G")].into_iter()), None);
+        assert_eq!(same_snp(("A", "T"), [("C", "G")].into_iter()), Some(false));
     }
 
     /// With blocks, a weight counts in its score's own column and in that of the block it lies in.

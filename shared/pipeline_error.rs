@@ -5,6 +5,8 @@ use std::error::Error;
 pub enum PipelineError {
     Compute(String),
     Io(String),
+    /// A server says that it has no such object, which no other failure of a request does.
+    NotFound(String),
     Producer(String),
 }
 
@@ -12,7 +14,7 @@ impl std::fmt::Display for PipelineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Compute(error) => write!(f, "{error}"),
-            Self::Io(error) => write!(f, "I/O error during pipeline execution: {error}"),
+            Self::Io(error) | Self::NotFound(error) => write!(f, "I/O error during pipeline execution: {error}"),
             Self::Producer(error) => write!(f, "The data producer thread failed: {error}"),
         }
     }

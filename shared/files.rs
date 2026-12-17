@@ -142,6 +142,7 @@ pub trait TextSource: Send {
 fn augment_pipeline_error(err: PipelineError, context: &str) -> PipelineError {
     match err {
         PipelineError::Io(msg) => PipelineError::Io(format!("{context}: {msg}")),
+        PipelineError::NotFound(msg) => PipelineError::NotFound(format!("{context}: {msg}")),
         PipelineError::Producer(msg) => PipelineError::Producer(format!("{context}: {msg}")),
         PipelineError::Compute(msg) => PipelineError::Compute(format!("{context}: {msg}")),
     }
@@ -499,7 +500,7 @@ pub(crate) fn open_object(path: &Path, first_len: usize) -> Result<OpenedObject,
     let (bucket, object) = parse_gcs_uri(uri)?;
     let remote = match RemoteByteRangeSource::new(&bucket, &object) {
         Ok(remote) => remote,
-        Err(err) if !is_not_found_error(&err) && should_attempt_http_fallback(&err) => {
+        Err(err) if should_attempt_http_fallback(&err) => {
             let opened = open_http_object(&gcs_http_fallback_url(&bucket, &object)?, first_len)
                 .map_err(|http_err| {
                     PipelineError::Io(format!("{http_err} (after Cloud Storage error: {err})"))
@@ -585,6 +586,9 @@ fn first_http_range(
         return Ok(FirstRange::Streams {
             len: HttpByteRangeSource::parse_content_length(response.headers().get(CONTENT_LENGTH)),
         });
+    }
+    if status == StatusCode::NOT_FOUND {
+        return Err((PipelineError::NotFound(format!("There is no {url}: HTTP {status}")), false));
     }
     if status != StatusCode::PARTIAL_CONTENT {
         return Err(failed(
@@ -1021,13 +1025,18 @@ fn normalize_gcs_prefix(object: &str) -> String {
     }
 }
 
-pub(crate) fn is_not_found_error(err: &PipelineError) -> bool {
-    match err {
-        PipelineError::Io(msg) => {
-            let lower = msg.to_lowercase();
-            lower.contains("not found") || lower.contains("no such object") || lower.contains("404")
-        }
-        _ => false,
+/// What a request to Cloud Storage failed with, of which `what` says what it was for.
+fn storage_error(what: &str, error: &google_cloud_storage::Error) -> PipelineError {
+    let missing = error.http_status_code() == Some(404)
+        || error.status().is_some_and(|status| status.code.name() == "NOT_FOUND");
+    if missing {
+        PipelineError::NotFound(format!("{what}: {error}"))
+    } else if gcs_billing_project_from_env().is_none() && error.to_string().to_lowercase().contains("requester pays") {
+        PipelineError::Io(format!(
+            "Requester Pays bucket requires a billing project. Set GOOGLE_PROJECT (or run `gcloud config set project ...`). {what}: {error}"
+        ))
+    } else {
+        PipelineError::Io(format!("{what}: {error}"))
     }
 }
 
@@ -1060,9 +1069,6 @@ fn create_remote_byte_source(
     match RemoteByteRangeSource::new(bucket, object) {
         Ok(remote) => Ok(Arc::new(remote)),
         Err(err) => {
-            if is_not_found_error(&err) {
-                return Err(err);
-            }
             if !should_attempt_http_fallback(&err) {
                 return Err(err);
             }
@@ -1079,35 +1085,13 @@ fn create_remote_byte_source(
                     let combined = format!("{http_err} (after Cloud Storage error: {err})");
                     match http_err {
                         PipelineError::Io(_) => Err(PipelineError::Io(combined)),
+                        PipelineError::NotFound(_) => Err(PipelineError::NotFound(combined)),
                         PipelineError::Producer(_) => Err(PipelineError::Producer(combined)),
                         PipelineError::Compute(_) => Err(PipelineError::Compute(combined)),
                     }
                 }
             }
         }
-    }
-}
-
-fn convert_list_error(
-    bucket: &str,
-    prefix: &str,
-    user_project: Option<String>,
-    err: google_cloud_storage::Error,
-) -> PipelineError {
-    let location = if prefix.is_empty() {
-        format!("gs://{bucket}")
-    } else {
-        format!("gs://{bucket}/{prefix}")
-    };
-    let msg = err.to_string();
-    if user_project.is_none() && msg.to_lowercase().contains("requester pays") {
-        PipelineError::Io(format!(
-            "Requester Pays bucket requires a billing project. Set GOOGLE_PROJECT (or run `gcloud config set project ...`). Original error while listing {location}: {msg}"
-        ))
-    } else {
-        PipelineError::Io(format!(
-            "Failed to list variant objects under {location}: {msg}"
-        ))
     }
 }
 
@@ -1157,10 +1141,12 @@ fn list_remote_variant_objects(bucket: &str, prefix: &str) -> Result<Vec<String>
     let anonymous = default_gcs_credentials_unusable();
     let (_, control, _) = shared_gcs_clients(&runtime, anonymous)?;
     let bucket_path = format!("projects/_/buckets/{bucket}");
-    let user_project = gcs_billing_project_from_env();
 
     let attempt = |control: &StorageControl| {
         fetch_variant_object_names(&runtime, control, &bucket_path, prefix)
+    };
+    let failed = |err: &google_cloud_storage::Error| {
+        storage_error(&format!("Failed to list variant objects under gs://{bucket}/{prefix}"), err)
     };
 
     match attempt(&control) {
@@ -1168,11 +1154,9 @@ fn list_remote_variant_objects(bucket: &str, prefix: &str) -> Result<Vec<String>
         Err(err) if !anonymous && RemoteByteRangeSource::is_authentication_error(&err) => {
             note_default_gcs_credentials_unusable();
             let (_, fallback_control, _) = shared_gcs_clients(&runtime, true)?;
-            attempt(&fallback_control).map_err(|retry_err| {
-                convert_list_error(bucket, prefix, user_project.clone(), retry_err)
-            })
+            attempt(&fallback_control).map_err(|err| failed(&err))
         }
-        Err(err) => Err(convert_list_error(bucket, prefix, user_project, err)),
+        Err(err) => Err(failed(&err)),
     }
 }
 
@@ -1198,7 +1182,7 @@ fn resolve_remote_variant_objects(path: &Path) -> Result<(String, Vec<String>), 
                 objects = vec![object.clone()];
             }
             Err(err) => {
-                if is_not_found_error(&err) {
+                if matches!(err, PipelineError::NotFound(_)) {
                     let prefix = normalize_gcs_prefix(&object);
                     objects = list_remote_variant_objects(&bucket, &prefix)?;
                     if objects.is_empty() {
@@ -1609,15 +1593,14 @@ impl RemoteByteRangeSource {
                 credentials = fallback_credentials;
                 Self::fetch_object_metadata(&runtime, &fallback_control, &bucket_path, object)
                     .map_err(|retry_err| {
-                        PipelineError::Io(format!(
-                            "Failed to fetch metadata for gs://{bucket}/{object} with anonymous credentials: {retry_err} (initial error: {err_msg})"
-                        ))
+                        let what = format!(
+                            "Failed to fetch metadata for gs://{bucket}/{object} with anonymous credentials (initial error: {err_msg})"
+                        );
+                        storage_error(&what, &retry_err)
                     })?
             }
             Err(err) => {
-                return Err(PipelineError::Io(format!(
-                    "Failed to fetch metadata for gs://{bucket}/{object}: {err}"
-                )));
+                return Err(storage_error(&format!("Failed to fetch metadata for gs://{bucket}/{object}"), &err));
             }
         };
         if metadata.size < 0 {
@@ -1972,6 +1955,9 @@ fn fetch_http_length(client: &Client, url: &str) -> Result<u64, PipelineError> {
     }
 
     let status = response.status();
+    if status == StatusCode::NOT_FOUND {
+        return Err(PipelineError::NotFound(format!("There is no {url}: HTTP {status}")));
+    }
     Err(PipelineError::Io(format!(
         "Failed to determine content length for {url}: HTTP {status}"
     )))
