@@ -114,8 +114,9 @@ class Case(object):
 def cases():
     out = []
 
-    def add(*args, **kwargs):
-        out.append(Case(*args, **kwargs))
+    def add(name, *args, **kwargs):
+        assert all(case.name != name for case in out), name
+        out.append(Case(name, *args, **kwargs))
 
     def score(geno, table, flags=""):
         return [("score", {"geno": geno, "score": table}, flags)]
@@ -203,7 +204,7 @@ def cases():
         if geno != "vcfs":  # score reads one VCF, not a folder of them
             add("all/%s" % geno, "small", projected(geno)[:1] + [("all", {"geno": geno, "score": "clean.tsv"}, "")],
                 like=projected(geno), truth={"scores": "clean.expected", "sex": "sex.txt"})
-    for geno, told in [("unread.vcf", "has no data for them"), ("phred.vcf", "GP is not read")]:  # the calls of joined.vcf, written in other ways
+    for geno, told in [("unread.vcf", "has no data for them"), ("joined_phred.vcf", "GP is not read")]:  # the calls of joined.vcf, written in other ways
         add("score/" + geno, "small", score(geno, "clean.tsv"), truth="clean.expected", says=[told])
         add("terms/" + geno, "small", [("terms", {"geno": geno}, "")], truth={"sex": "sex.txt"})
         for what, steps in [("fit", lambda geno: [fit(geno, listed)]), ("project", projected)]:
