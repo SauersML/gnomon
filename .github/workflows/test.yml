@@ -42,9 +42,10 @@ on:
         default: false
 
 concurrency:
-  # A newer push replaces the run of an older one. A full run is never replaced.
+  # A newer commit of a pull request replaces the run of the older one. A run on main goes to its end,
+  # so that main always gets a verdict however often it is pushed to; of those that wait, the newest stays.
   group: rust-tests-${{ inputs.full && github.run_id || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -108,6 +109,9 @@ jobs:
       - name: Install cargo-nextest
         run: |
           curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
+
+      - name: Compile the program and the tests
+        run: cargo +nightly nextest run --profile ci --release --no-run
 
       - name: Run the tests
         run: cargo +nightly nextest run --profile ci --release
