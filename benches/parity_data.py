@@ -153,69 +153,73 @@ def write_bed(prefix, rows, people, sexes):
 # ---------------------------------------------------------------- the exact PCs of a fit
 
 def solve(matrix, right):
-    """x with matrix·x = right for a symmetric matrix, or None where that is not positive definite."""
+    """x with matrix·x = right for a positive definite matrix."""
     lower, half, x = [], [], [0.0] * len(right)
     for i, line in enumerate(matrix):
         row = []
         for j in range(i):
             row.append((line[j] - sum(map(mul, row, lower[j]))) / lower[j][j])
-        rest = line[i] - sum(map(mul, row, row))
-        if rest <= 0:
-            return None
-        half.append((right[i] - sum(map(mul, row, half))) / math.sqrt(rest))
-        lower.append(row + [math.sqrt(rest)])
+        root = math.sqrt(line[i] - sum(map(mul, row, row)))
+        half.append((right[i] - sum(map(mul, row, half))) / root)
+        lower.append(row + [root])
     for i in reversed(range(len(x))):
         x[i] = (half[i] - sum(lower[j][i] * x[j] for j in range(i + 1, len(x)))) / lower[i][i]
     return x
 
 
-def solve_shares(matrix, right):
-    """The one x >= 0 with matrix·x >= right, and equal to it wherever x > 0 (Lawson and Hanson's method)."""
-    solved = lambda having: solve([[matrix[i][j] for j in having] for i in having], [right] * len(having))
-    having = list(range(len(matrix)))
-    found = solved(having)
-    while min(found) <= 0:  # some sites to start from, each with a share above 0
-        having = [i for i, f in zip(having, found) if f > 0]
-        found = solved(having)
+def solve_shares(matrix, most):
+    """The one x from 0 to most with matrix·x = 1 wherever x lies between, >= 1 where it is 0 and <= 1 where it is
+    most, for a positive definite matrix (Stark and Parker's method)."""
+    x, free = [0.0] * len(matrix), list(range(len(matrix)))
+
+    def found():
+        """What the free ones would be if they had no limits."""
+        fixed = [v if i not in free else 0.0 for i, v in enumerate(x)]
+        return solve([[matrix[i][j] for j in free] for i in free], [1 - sum(map(mul, matrix[i], fixed)) for i in free])
+
+    shares = found()
+    while not all(0 <= f <= most for f in shares):  # some to start from, all within the limits
+        for i, f in zip(free, shares):
+            x[i] = min(most, max(0.0, f))
+        free = [i for i, f in zip(free, shares) if 0 <= f <= most]
+        shares = found()
     while True:
-        x = [0.0] * len(matrix)
-        for i, f in zip(having, found):
+        for i, f in zip(free, shares):
             x[i] = f
-        short = {i: right - sum(map(mul, line, x)) for i, line in enumerate(matrix) if i not in having}
-        if not short or max(short.values()) <= 1e-10 * right:
+        short = {i: (1 - sum(map(mul, line, x))) * (1 if x[i] == 0 else -1) for i, line in enumerate(matrix) if i not in free}
+        if not short or max(short.values()) <= 1e-10:
             return x
-        having.append(max(short, key=short.get))
-        found = solved(having)
-        while min(found) <= 0:
-            step = min(x[i] / (x[i] - f) for i, f in zip(having, found) if f <= 0)
-            for i, f in zip(having, found):
-                x[i] += step * (f - x[i])
-            having = [i for i, f in zip(having, found) if f > 0 or x[i] > 1e-15]
-            found = solved(having)
+        free.append(max(short, key=short.get))
+        shares = found()
+        while not all(0 <= f <= most for f in shares):  # as far that way as the limits allow
+            step = min(((most if f > most else 0.0) - x[i]) / (f - x[i]) for i, f in zip(free, shares) if not 0 <= f <= most)
+            for i, f in zip(free, shares):
+                x[i] = min(most, max(0.0, x[i] + step * (f - x[i])))
+                if not 0 <= f <= most and min(x[i], most - x[i]) < 1e-14:
+                    x[i] = most if f > most else 0.0
+            free = [i for i in free if 0 < x[i] < most]
+            shares = found()
 
 
 def ld_weights(sites, counts, near):
     """What a fit with --ld multiplies each site by. near(i, j) says whether j is in the window of i.
 
-    R holds the r^2 of each pair among the people called at both, freed of its bias, and 1.001 on its
-    diagonal. A site's share of the independent signal around it is its x, where x >= 0 covers every site,
-    R x >= 1, and none with a share more than once. The multiplier is the root of that, 1e-6 at least. A
-    ridge ten times as large, as often as needed, makes R positive definite; the 1 then grows as the
-    diagonal does."""
-    ones = lambda bits: bin(bits).count("1")
-    masks = [[sum(1 << i for i, c in enumerate(row) if c is not None and c in wanted) for wanted in ((0, 1, 2), (1,), (2,))]
-             for row in counts]
-    known = {}
+    R holds the r^2 of each pair, freed of its bias, and 1.001 on its diagonal; a missing call is at the mean of
+    its site. A site's share of the independent signal around it is its x, from 0 to the 1 / 1.001 of a site that
+    is linked to none: one between is covered once, R x = 1, one without a share at least once, and one with a
+    whole share at most once. The multiplier is the root of that, 1e-6 at least."""
+    rows, n, known = [], len(counts[0]), {}
+    for row in counts:
+        called = [c for c in row if c is not None]
+        mean = sum(called) / len(called) if called else 0
+        line = [0.0 if c is None else c - mean for c in row]
+        length = math.sqrt(sum(map(mul, line, line)))
+        rows.append([v / length for v in line] if length else None)
 
     def r2(a, b):
         if (a, b) not in known:
-            (called_a, one_a, two_a), (called_b, one_b, two_b) = masks[a], masks[b]
-            n = ones(called_a & called_b)
-            a1, a2, b1, b2 = (ones(x) for x in (one_a & called_b, two_a & called_b, one_b & called_a, two_b & called_a))
-            both = ones(one_a & one_b) + 2 * (ones(one_a & two_b) + ones(two_a & one_b)) + 4 * ones(two_a & two_b)
-            spread = (n * (a1 + 4 * a2) - (a1 + 2 * a2) ** 2) * (n * (b1 + 4 * b2) - (b1 + 2 * b2) ** 2)
-            shared = (n * both - (a1 + 2 * a2) * (b1 + 2 * b2)) ** 2 / spread if spread else 0.0
-            known[a, b] = min(1.0, max(0.0, ((n - 1) * shared - 1) / (n - 2))) if n > 2 and spread else 0.0
+            linked = rows[a] and rows[b] and n > 2
+            known[a, b] = ((n - 1) * sum(map(mul, rows[a], rows[b])) ** 2 - 1) / (n - 2) if linked else 0.0
         return known[a, b]
 
     weights = []
@@ -226,13 +230,9 @@ def ld_weights(sites, counts, near):
             start -= 1
         while inside(end):
             end += 1
-        window, ridge = range(start, end), 1e-3
-        matrix = [[1 + ridge if a == b else r2(min(a, b), max(a, b)) for b in window] for a in window]
-        while solve(matrix, [1.0] * len(window)) is None:
-            ridge *= 10
-            for k, line in enumerate(matrix):
-                line[k] = 1 + ridge
-        weights.append(max(1e-6, math.sqrt(solve_shares(matrix, (1 + ridge) / 1.001)[i - start])))
+        window = range(start, end)
+        matrix = [[1.001 if a == b else r2(min(a, b), max(a, b)) for b in window] for a in window]
+        weights.append(max(1e-6, math.sqrt(solve_shares(matrix, 1 / 1.001)[i - start])))
     return weights
 
 

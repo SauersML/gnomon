@@ -119,9 +119,11 @@ Optional arguments:
   markers. A streamed VCF/BCF cannot be thinned before it is read, so it keeps
   every variant it streams, or every `--list` variant it matches. Every window
   is clipped to its chromosome, and to the stretch of it over which positions
-  rise: a PLINK file has the pseudoautosomal part of X after the rest. A marker
-  that is independent of its neighbours has weight 1, and none has more; one that
-  they cover without it takes the smallest weight, 1e-6. The resulting weights are
+  rise: a PLINK file has the pseudoautosomal part of X after the rest. The r² of
+  two markers is the one they have in the matrix the fit decomposes, where a
+  missing call is at the mean. A marker that is independent of its neighbours has
+  weight 1, and none has more; one that they cover without it takes the smallest
+  weight, 1e-6. The resulting weights are
   stored inside `hwe.json` so projections can apply the same normalization.
 
 ### `gnomon project`

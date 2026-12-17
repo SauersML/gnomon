@@ -11,7 +11,7 @@ use super::progress::{
     FitProgressObserver, FitProgressStage, NoopFitProgress, StageProgressHandle,
 };
 use super::variant_filter::{MatchKind, VariantKey};
-use core::cmp::{Ordering, min};
+use core::cmp::min;
 use core::fmt;
 use dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
@@ -29,7 +29,7 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::ops::Range;
 use std::simd::Simd;
-use std::simd::num::{SimdFloat, SimdUint};
+use std::simd::num::SimdFloat;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -62,9 +62,9 @@ const ESTIMATED_KRYLOV_PASSES: f64 = 16.0;
 pub const DEFAULT_LD_WINDOW: usize = 51;
 const DEFAULT_LD_RIDGE: f64 = 1.0e-3;
 const MIN_LD_WEIGHT: f64 = 1.0e-6;
-/// How far, for rounding, a share may lie below zero, and the coverage of a marker
-/// without one below full.
-const LD_SHARE_TOLERANCE: f64 = 1.0e-10;
+/// How far, for rounding, a share may lie outside its limits, and the coverage of a
+/// marker on the wrong side of 1.
+const LD_SHARE_TOLERANCE: f64 = 1.0e-9;
 
 /// Raised when the LD windows and the stream disagree about what variant an index
 /// names; see [`LdWindows`] for how a filter between them pulls them apart.
@@ -3055,8 +3055,7 @@ where
                 return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
             }
             statistics.push_block(block.as_ref(), par);
-            let frequencies = &statistics.scaler.frequencies[variants];
-            stream.push_block(block.as_ref(), frequencies, &ld_progress, par)
+            stream.push_block(block.as_ref(), &ld_progress, par)
         })?
     };
     if processed != windows.len() {
@@ -3093,11 +3092,10 @@ enum LdVariantCodes {
     Empty,
     /// Hard calls as three bitplanes over samples.
     HardCall(LdBitplanes),
-    /// Anything that is not exactly `0`, `1`, `2` or missing — imputed
-    /// dosages, typically. Values are zero where missing and shifted by the
-    /// variant's mean, which the correlation cannot see and the floating-point
-    /// sums can.
-    Dosage { values: Vec<f64>, present: Vec<u8> },
+    /// Anything that is not exactly `0`, `1`, `2` or missing, imputed dosages
+    /// typically: distances from the mean of the calls, 0 where one is missing, and
+    /// the sum of their squares.
+    Dosage { values: Vec<f64>, spread: f64 },
 }
 
 /// Bit `s` of each plane describes sample `s`: observed at all, observed as a
@@ -3222,20 +3220,24 @@ impl LdBitplanes {
         true
     }
 
-    /// Unpacks to the dosage representation, for pairing against a variant
-    /// that has one.
-    fn expand(&self, n_samples: usize) -> (Vec<f64>, Vec<u8>) {
-        let mut values = vec![0.0f64; n_samples];
-        let mut present = vec![0u8; n_samples];
-        for sample in 0..n_samples {
-            let word = sample / 64;
-            let bit = sample % 64;
-            let observed = (self.present[word] >> bit) & 1;
-            let genotype = ((self.het[word] >> bit) & 1) + 2 * ((self.alt[word] >> bit) & 1);
-            present[sample] = observed as u8;
-            values[sample] = (observed * genotype) as f64;
-        }
-        (values, present)
+    /// The sum of the calls' squared distances from their mean, exactly 0 where they
+    /// are all the same.
+    fn spread(&self) -> f64 {
+        let (sum, squares, calls) = self.moments();
+        squares - sum * sum / calls.max(1) as f64
+    }
+
+    /// Every sample's distance from the mean of the calls, 0 where one is missing.
+    fn centred(&self, n_samples: usize) -> Vec<f64> {
+        let (sum, _, calls) = self.moments();
+        let mean = sum / calls as f64;
+        let bit = |plane: &[u64], sample: usize| ((plane[sample / 64] >> (sample % 64)) & 1) as f64;
+        (0..n_samples)
+            .map(|sample| {
+                let call = bit(&self.het, sample) + 2.0 * bit(&self.alt, sample);
+                bit(&self.present, sample) * (call - mean)
+            })
+            .collect()
     }
 }
 
@@ -3265,7 +3267,7 @@ impl LdVariantCodes {
     }
 
     /// Re-encodes `column` in place, reusing whichever buffers the slot held.
-    fn fill(&mut self, column: &[f64], mean: f64) {
+    fn fill(&mut self, column: &[f64]) {
         let mut planes = match std::mem::replace(self, LdVariantCodes::Empty) {
             LdVariantCodes::HardCall(planes) => planes,
             LdVariantCodes::Dosage { .. } | LdVariantCodes::Empty => LdBitplanes::default(),
@@ -3275,318 +3277,188 @@ impl LdVariantCodes {
             return;
         }
 
-        let mut values = Vec::with_capacity(column.len());
-        let mut present = Vec::with_capacity(column.len());
-        for &value in column {
-            if value.is_finite() {
-                values.push(value - mean);
-                present.push(1u8);
-            } else {
-                values.push(0.0);
-                present.push(0u8);
-            }
+        let calls = || column.iter().copied().filter(|value| value.is_finite());
+        let mean = calls().sum::<f64>() / calls().count() as f64;
+        let distance = |&value: &f64| if value.is_finite() { value - mean } else { 0.0 };
+        let values: Vec<f64> = column.iter().map(distance).collect();
+        // Rounding of the mean must not make a marker without variation look like one with.
+        let first = calls().next();
+        let varies = calls().any(|value| Some(value) != first);
+        let spread = if varies { dot(&values, &values) } else { 0.0 };
+        *self = LdVariantCodes::Dosage { values, spread };
+    }
+
+    fn spread(&self) -> f64 {
+        match self {
+            LdVariantCodes::HardCall(planes) => planes.spread(),
+            LdVariantCodes::Dosage { spread, .. } => *spread,
+            LdVariantCodes::Empty => unreachable!("a slot is filled before it is paired"),
         }
-        *self = LdVariantCodes::Dosage { values, present };
     }
 }
 
-/// Complete-pairs statistics of one ordered pair `(i, j)`: every sum runs over
-/// exactly the samples where both markers are observed.
-#[derive(Clone, Copy, Debug, Default)]
-struct LdPairStats {
+/// Sums over the samples that two hard-call markers `i` and `j` both have a call for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LdPairSums {
     count: f64,
     sum_i: f64,
     sum_j: f64,
-    sq_i: f64,
-    sq_j: f64,
     cross: f64,
 }
 
 /// The pairs of one marker `i` with every earlier marker it is paired with:
-/// `r2[t]` is [`ld_pair_r2_estimate`] of the pair `(i, first_partner + t)`.
+/// `r2[t]` is [`ld_pair_r2`] of the pair `(i, first_partner + t)`.
 ///
 /// The estimate is a pure function of the pair, so every window that holds
-/// both markers reads the same number; caching it rather than the statistics
-/// it came from spares each window recomputing it.
+/// both markers reads the same number.
 struct LdPairRow {
     first_partner: usize,
     r2: Vec<f64>,
 }
 
-/// Complete-pairs statistics of two hard-call markers, from bit counts.
+/// [`LdPairSums`] of two hard-call markers, from bit counts.
 ///
 /// Restricting to the shared samples is one `AND` with the joint presence
 /// mask, after which every sum is a population count: the genotype is
-/// `het + 2·alt`, so its sum is `|het| + 2|alt|`, its sum of squares
-/// `|het| + 4|alt|`, and the cross-product breaks into the four het/alt
-/// intersections. All of it is exact integer arithmetic.
+/// `het + 2·alt`, so its sum is `|het| + 2|alt|`, and the cross-product breaks
+/// into the four het/alt intersections. All of it is exact integer arithmetic.
 ///
 /// A marker observed in every sample restricts nothing, so its partner's
 /// marginal counts are the partner's cohort totals and the kernel need not
 /// count them again. Every path produces the same integers.
-fn hard_call_pair_stats(i: &LdBitplanes, j: &LdBitplanes, n_samples: usize) -> LdPairStats {
-    let (shared, het_i, alt_i, het_j, alt_j, (het_het, het_alt, alt_alt)) =
-        match (i.is_complete(n_samples), j.is_complete(n_samples)) {
-            (true, true) => (
-                i.observed,
-                i.het_count,
-                i.alt_count,
-                j.het_count,
-                j.alt_count,
-                hard_call_cross_counts(i, j),
-            ),
-            (true, false) => {
-                let (het_i, alt_i) = hard_call_counts_within(i, &j.present);
-                (
-                    j.observed,
-                    het_i,
-                    alt_i,
-                    j.het_count,
-                    j.alt_count,
-                    hard_call_cross_counts(i, j),
-                )
-            }
-            (false, true) => {
-                let (het_j, alt_j) = hard_call_counts_within(j, &i.present);
-                (
-                    i.observed,
-                    i.het_count,
-                    i.alt_count,
-                    het_j,
-                    alt_j,
-                    hard_call_cross_counts(i, j),
-                )
-            }
-            (false, false) => return hard_call_pair_stats_masked(i, j),
-        };
-
-    LdPairStats {
-        count: shared as f64,
-        sum_i: (het_i + 2 * alt_i) as f64,
-        sum_j: (het_j + 2 * alt_j) as f64,
-        sq_i: (het_i + 4 * alt_i) as f64,
-        sq_j: (het_j + 4 * alt_j) as f64,
-        cross: (het_het + 2 * het_alt + 4 * alt_alt) as f64,
+fn hard_call_pair_sums(i: &LdBitplanes, j: &LdBitplanes, n_samples: usize) -> LdPairSums {
+    let whole = |planes: &LdBitplanes| planes.het_count + 2 * planes.alt_count;
+    let (count, sum_i, sum_j) = match (i.is_complete(n_samples), j.is_complete(n_samples)) {
+        (true, true) => (i.observed, whole(i), whole(j)),
+        (true, false) => (j.observed, hard_call_sum_within(i, &j.present), whole(j)),
+        (false, true) => (i.observed, whole(i), hard_call_sum_within(j, &i.present)),
+        (false, false) => {
+            let shared = i.present.iter().zip(&j.present);
+            (
+                shared.map(|(pi, pj)| (pi & pj).count_ones() as u64).sum(),
+                hard_call_sum_within(i, &j.present),
+                hard_call_sum_within(j, &i.present),
+            )
+        }
+    };
+    LdPairSums {
+        count: count as f64,
+        sum_i: sum_i as f64,
+        sum_j: sum_j as f64,
+        cross: hard_call_cross(i, j) as f64,
     }
 }
 
-/// The het/het, mixed and alt/alt intersection counts of two markers.
+/// `Σ g_i·g_j` of two hard-call markers.
 ///
 /// Each plane already lies inside its own marker's `present`, so every
 /// intersection lies inside the shared samples without masking.
-fn hard_call_cross_counts(i: &LdBitplanes, j: &LdBitplanes) -> (u64, u64, u64) {
+fn hard_call_cross(i: &LdBitplanes, j: &LdBitplanes) -> u64 {
     let mut het_het = 0u64;
     let mut het_alt = 0u64;
     let mut alt_alt = 0u64;
     for (((&hi, &ai), &hj), &aj) in i.het.iter().zip(&i.alt).zip(&j.het).zip(&j.alt) {
-        het_het += (hi & hj).count_ones() as u64;
-        het_alt += ((hi & aj) | (ai & hj)).count_ones() as u64;
-        alt_alt += (ai & aj).count_ones() as u64;
-    }
-    (het_het, het_alt, alt_alt)
-}
-
-/// `|het|` and `|alt|` of `planes` counted only over the samples in `mask`.
-fn hard_call_counts_within(planes: &LdBitplanes, mask: &[u64]) -> (u64, u64) {
-    let mut het = 0u64;
-    let mut alt = 0u64;
-    for ((&h, &a), &m) in planes.het.iter().zip(&planes.alt).zip(mask) {
-        het += (h & m).count_ones() as u64;
-        alt += (a & m).count_ones() as u64;
-    }
-    (het, alt)
-}
-
-/// [`hard_call_pair_stats`] for two markers that both have missing calls.
-fn hard_call_pair_stats_masked(i: &LdBitplanes, j: &LdBitplanes) -> LdPairStats {
-    let mut shared = 0u64;
-    let mut het_i = 0u64;
-    let mut alt_i = 0u64;
-    let mut het_j = 0u64;
-    let mut alt_j = 0u64;
-    let mut het_het = 0u64;
-    let mut het_alt = 0u64;
-    let mut alt_alt = 0u64;
-
-    for (((((&pi, &pj), &hi), &ai), &hj), &aj) in i
-        .present
-        .iter()
-        .zip(&j.present)
-        .zip(&i.het)
-        .zip(&i.alt)
-        .zip(&j.het)
-        .zip(&j.alt)
-    {
-        let both = pi & pj;
-        let hi = hi & both;
-        let ai = ai & both;
-        let hj = hj & both;
-        let aj = aj & both;
-        shared += both.count_ones() as u64;
-        het_i += hi.count_ones() as u64;
-        alt_i += ai.count_ones() as u64;
-        het_j += hj.count_ones() as u64;
-        alt_j += aj.count_ones() as u64;
         het_het += (hi & hj).count_ones() as u64;
         // `hi & aj` lives on i's het bits and `ai & hj` on i's alt bits, which
         // are disjoint, so one count covers both mixed terms.
         het_alt += ((hi & aj) | (ai & hj)).count_ones() as u64;
         alt_alt += (ai & aj).count_ones() as u64;
     }
-
-    LdPairStats {
-        count: shared as f64,
-        sum_i: (het_i + 2 * alt_i) as f64,
-        sum_j: (het_j + 2 * alt_j) as f64,
-        sq_i: (het_i + 4 * alt_i) as f64,
-        sq_j: (het_j + 4 * alt_j) as f64,
-        cross: (het_het + 2 * het_alt + 4 * alt_alt) as f64,
-    }
+    het_het + 2 * het_alt + 4 * alt_alt
 }
 
-/// Complete-pairs statistics of two dosage markers.
+/// `Σ g` of `planes` over the samples in `mask`.
+fn hard_call_sum_within(planes: &LdBitplanes, mask: &[u64]) -> u64 {
+    let mut het = 0u64;
+    let mut alt = 0u64;
+    for ((&h, &a), &m) in planes.het.iter().zip(&planes.alt).zip(mask) {
+        het += (h & m).count_ones() as u64;
+        alt += (a & m).count_ones() as u64;
+    }
+    het + 2 * alt
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let (a_chunks, a_rest) = a.as_chunks::<4>();
+    let (b_chunks, b_rest) = b.as_chunks::<4>();
+    let mut sum = Simd::<f64, 4>::splat(0.0);
+    for (x, y) in a_chunks.iter().zip(b_chunks) {
+        sum += Simd::from_array(*x) * Simd::from_array(*y);
+    }
+    sum.reduce_sum() + a_rest.iter().zip(b_rest).map(|(x, y)| x * y).sum::<f64>()
+}
+
+/// The unbiased estimate of the r² of two markers in the matrix the fit decomposes,
+/// where a missing call is at its marker's mean.
 ///
-/// Missing values are exactly zero, so multiplying by the *other* marker's
-/// presence is what restricts each sum to the shared samples.
-fn dosage_pair_stats(
-    values_i: &[f64],
-    present_i: &[u8],
-    values_j: &[f64],
-    present_j: &[u8],
-) -> LdPairStats {
-    const LANES: usize = 4;
-    let (vi_chunks, vi_rest) = values_i.as_chunks::<LANES>();
-    let (vj_chunks, vj_rest) = values_j.as_chunks::<LANES>();
-    let (pi_chunks, pi_rest) = present_i.as_chunks::<LANES>();
-    let (pj_chunks, pj_rest) = present_j.as_chunks::<LANES>();
-
-    let mut count = Simd::<f64, LANES>::splat(0.0);
-    let mut sum_i = count;
-    let mut sum_j = count;
-    let mut sq_i = count;
-    let mut sq_j = count;
-    let mut cross = count;
-
-    for (((vi, vj), pi), pj) in vi_chunks
-        .iter()
-        .zip(vj_chunks)
-        .zip(pi_chunks)
-        .zip(pj_chunks)
-    {
-        let vi = Simd::from_array(*vi);
-        let vj = Simd::from_array(*vj);
-        let pi = Simd::<u8, LANES>::from_array(*pi).cast::<f64>();
-        let pj = Simd::<u8, LANES>::from_array(*pj).cast::<f64>();
-        count += pi * pj;
-        sum_i += vi * pj;
-        sum_j += vj * pi;
-        sq_i += vi * vi * pj;
-        sq_j += vj * vj * pi;
-        cross += vi * vj;
+/// Each marker is a vector over the same people there, whatever calls it lacks. With
+/// `u` that vector at length 1, `r²` is the scalar product of `uuᵀ` and `vvᵀ`, and
+/// both have the same component `1/√(n−1)` along the identity on the vectors of mean
+/// 0. The estimate takes that component out, which leaves scalar products, so the
+/// table of any set of markers is positive semidefinite, with 1 on its diagonal.
+///
+/// Two unlinked markers have an estimate below 0 as often as above, and it stays
+/// there. Cut off at 0, the chance links of a marker with the thousand others in its
+/// window would add up to a real one.
+///
+/// A marker that does not vary is linked to none.
+fn ld_pair_r2(i: &LdVariantCodes, j: &LdVariantCodes, n_samples: usize) -> f64 {
+    let spread = i.spread() * j.spread();
+    if n_samples < 3 || spread == 0.0 {
+        return 0.0;
     }
-
-    let mut stats = LdPairStats {
-        count: count.reduce_sum(),
-        sum_i: sum_i.reduce_sum(),
-        sum_j: sum_j.reduce_sum(),
-        sq_i: sq_i.reduce_sum(),
-        sq_j: sq_j.reduce_sum(),
-        cross: cross.reduce_sum(),
-    };
-
-    for (((&vi, &vj), &pi), &pj) in vi_rest.iter().zip(vj_rest).zip(pi_rest).zip(pj_rest) {
-        let pi = pi as f64;
-        let pj = pj as f64;
-        stats.count += pi * pj;
-        stats.sum_i += vi * pj;
-        stats.sum_j += vj * pi;
-        stats.sq_i += vi * vi * pj;
-        stats.sq_j += vj * vj * pi;
-        stats.cross += vi * vj;
-    }
-
-    stats
-}
-
-fn ld_pair_stats(i: &LdVariantCodes, j: &LdVariantCodes, n_samples: usize) -> LdPairStats {
-    match (i, j) {
+    let cross = match (i, j) {
         (LdVariantCodes::HardCall(i), LdVariantCodes::HardCall(j)) => {
-            hard_call_pair_stats(i, j, n_samples)
+            let sums = hard_call_pair_sums(i, j, n_samples);
+            let [mean_i, mean_j] = [i, j].map(|planes| {
+                let (sum, _, calls) = planes.moments();
+                sum / calls as f64
+            });
+            sums.cross - mean_i * sums.sum_j - mean_j * sums.sum_i + sums.count * mean_i * mean_j
         }
-        (
-            LdVariantCodes::Dosage {
-                values: values_i,
-                present: present_i,
-            },
-            LdVariantCodes::Dosage {
-                values: values_j,
-                present: present_j,
-            },
-        ) => dosage_pair_stats(values_i, present_i, values_j, present_j),
-        (LdVariantCodes::HardCall(i), LdVariantCodes::Dosage { values, present }) => {
-            let (values_i, present_i) = i.expand(n_samples);
-            dosage_pair_stats(&values_i, &present_i, values, present)
+        (LdVariantCodes::Dosage { values: i, .. }, LdVariantCodes::Dosage { values: j, .. }) => {
+            dot(i, j)
         }
-        (LdVariantCodes::Dosage { values, present }, LdVariantCodes::HardCall(j)) => {
-            let (values_j, present_j) = j.expand(n_samples);
-            dosage_pair_stats(values, present, &values_j, &present_j)
+        (LdVariantCodes::HardCall(calls), LdVariantCodes::Dosage { values, .. })
+        | (LdVariantCodes::Dosage { values, .. }, LdVariantCodes::HardCall(calls)) => {
+            dot(&calls.centred(n_samples), values)
         }
         (LdVariantCodes::Empty, _) | (_, LdVariantCodes::Empty) => {
-            unreachable!("LD pair statistics requested for a variant slot that was never filled")
+            unreachable!("a slot is filled before it is paired")
         }
-    }
+    };
+    let n = n_samples as f64;
+    ((n - 1.0) * (cross * cross / spread) - 1.0) / (n - 2.0)
 }
 
-/// The unbiased squared-correlation estimate one pair contributes to its
-/// windows' systems, on the complete-pairs convention.
-fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
-    let count = stats.count;
-    if !(count.is_finite() && count > 2.0) {
-        return 0.0;
-    }
-
-    let cov = stats.cross - (stats.sum_i * stats.sum_j) / count;
-    let var_i = stats.sq_i - (stats.sum_i * stats.sum_i) / count;
-    let var_j = stats.sq_j - (stats.sum_j * stats.sum_j) / count;
-
-    if !cov.is_finite() || !var_i.is_finite() || !var_j.is_finite() {
-        return 0.0;
-    }
-    if var_i <= 0.0 || var_j <= 0.0 {
-        return 0.0;
-    }
-
-    let corr = (cov / (var_i * var_j).sqrt()).clamp(-1.0, 1.0);
-    if !corr.is_finite() {
-        return 0.0;
-    }
-
-    let numerator = (count - 1.0) * corr * corr - 1.0;
-    let denominator = count - 2.0;
-    (numerator / denominator).max(0.0).min(1.0)
+/// Where a marker's share of its window's independent signal lies: at 0, at that of a
+/// marker linked to no other, or between.
+#[derive(Clone, Copy, PartialEq)]
+enum Share {
+    Zero,
+    Part,
+    Whole,
 }
 
 /// Weights the markers of each window by their shares of its independent signal, and
 /// writes the weights of its centres. `windows` holds neighbouring ones in order, each
 /// with the first of the centres that have it, whose weights follow each other.
 ///
-/// With r² off the diagonal of `R` and the ridged 1 on it, the shares are the one
-/// `x ≥ 0` that covers every marker, `R·x ≥ 1`, and none more than once that has a
-/// share itself. No r² is negative, so no share exceeds 1. A marker that the others
-/// cover without it has none, and takes the smallest weight. The solution of
-/// `R·x = 1` alone would give it a negative share and its neighbours too much: with
-/// r² = 0.7 between a marker and two that are independent, −18, 13.7 and 13.7.
+/// With r² off the diagonal of `R` and the ridged 1 on it, a marker linked to no other
+/// has the share `1/(1 + ridge)`. The shares are the `x` from 0 to that which makes
+/// `x·R·x/2 − Σx` least: a marker with a share between the limits is covered once,
+/// `(R·x)_i = 1`, one without a share is covered by the others already, and gets the
+/// smallest weight, and one with a whole share is covered at most once. `R` is positive
+/// definite, see [`ld_pair_r2`], so there is exactly one such `x`.
 ///
-/// Missing calls make each r² an estimate over different people, and together those
-/// need not form a positive definite system, which is what makes the shares unique.
-/// The ridge then grows tenfold until they do. That ends: no r² exceeds 1, so a ridge
-/// of the window's size is enough. The right-hand side grows with the diagonal, so that
-/// a marker linked to none of the others keeps its weight.
+/// The solution of `R·x = 1` alone would give a marker that the others cover a negative
+/// share, and its neighbours too much: with r² = 0.7 between it and two that are
+/// independent, −18, 13.7 and 13.7. The upper limit follows from an r² never being
+/// negative. It only binds because the estimate of one can be, and without it a few
+/// people's worth of chance could lift a share a hundredfold.
 ///
-/// Neighbours hold nearly the same markers. One factorization of all the markers in
-/// `windows` shows that every window is positive definite, as each is a part of it, and
-/// each starts from the markers that had a share in the last one. Where a window starts
-/// decides how soon it is solved, not its shares.
+/// Neighbours hold nearly the same markers, so each window starts from where the shares
+/// of the last one lie. That decides how soon it is solved, not its shares.
 ///
 /// `pair_row(i)` is the first marker that `i` is paired with, and the r² of `i` with
 /// that one and all others before `i`.
@@ -3599,92 +3471,93 @@ fn solve_ld_windows<'a>(
         return;
     };
     let (start, size) = (first.start, last.end - first.start);
-    let mut pairs = vec![0.0; size * size];
+    let mut table = vec![0.0; size * size];
     for i in 0..size {
         let (partner, r2) = pair_row(start + i);
         let near = partner.max(start);
         for (j, &r2) in (near - start..i).zip(&r2[near - partner..]) {
-            pairs[i * size + j] = r2;
-            pairs[j * size + i] = r2;
+            table[i * size + j] = r2;
+            table[j * size + i] = r2;
         }
+        table[i * size + i] = 1.0 + ridge;
     }
 
-    let mut has_share = vec![true; size];
-    let definite = solve_shares(&pairs, 0..size, ridge, ridge, &mut has_share).is_some();
+    let mut places = vec![Share::Part; size];
     for (centre, window, weights) in windows {
         let first_centre = *centre - window.start;
         let window = window.start - start..window.end - start;
-        let mut grown = ridge;
-        if !definite {
-            let all: Vec<usize> = window.clone().collect();
-            while solve_shared(&pairs, size, &all, grown, ridge).is_none() {
-                grown *= 10.0;
-            }
-        }
-        let shares = solve_shares(&pairs, window, grown, ridge, &mut has_share)
-            .expect("a part of a positive definite system is one");
+        let shares = solve_shares(&table, window, ridge, &mut places);
         for (weight, share) in weights.iter_mut().zip(&shares[first_centre..]) {
-            *weight = share.max(0.0).sqrt().max(MIN_LD_WEIGHT);
+            *weight = share.sqrt().max(MIN_LD_WEIGHT);
         }
     }
 }
 
-/// The shares of the markers in `window`, with the ridge `grown`. `has_share` says which
-/// markers the search starts from, and afterwards which have a share. `None` where those
-/// it starts from have no positive definite system. `pairs` holds the r² of all pairs by
-/// rows as long as `has_share`.
+/// The shares of the markers in `window`. `places` says where the search starts from,
+/// and afterwards where the shares lie. `table` holds `R` by rows as long as `places`.
 ///
-/// Kim and Park's block pivoting: every marker on the wrong side changes it at once, and
-/// only the last of them where that has stopped helping, so that it ends.
-fn solve_shares(
-    pairs: &[f64],
-    window: Range<usize>,
-    grown: f64,
-    ridge: f64,
-    has_share: &mut [bool],
-) -> Option<Vec<f64>> {
-    let stride = has_share.len();
-    let full = (1.0 + grown) / (1.0 + ridge);
-    let mut shares = vec![0.0; window.len()];
+/// Kim and Park's block pivoting, with an upper limit too: every marker on the wrong
+/// side changes its place at once, and only the last of them where that has stopped
+/// helping, so that it ends.
+fn solve_shares(table: &[f64], window: Range<usize>, ridge: f64, places: &mut [Share]) -> Vec<f64> {
+    let stride = places.len();
+    let whole = 1.0 / (1.0 + ridge);
+    let row = |marker: usize| &table[marker * stride..][window.clone()];
     let (mut fewest, mut patience) = (usize::MAX, 3);
     loop {
-        let sharing: Vec<usize> = window.clone().filter(|&marker| has_share[marker]).collect();
-        let solved = solve_shared(pairs, stride, &sharing, grown, ridge)?;
-        shares.fill(0.0);
-        for (&marker, &share) in sharing.iter().zip(&solved) {
+        let mut shares: Vec<f64> = places[window.clone()]
+            .iter()
+            .map(|&place| if place == Share::Whole { whole } else { 0.0 })
+            .collect();
+        let part: Vec<usize> = window
+            .clone()
+            .filter(|&marker| places[marker] == Share::Part)
+            .collect();
+        let uncovered = |marker: &usize| 1.0 - dot(row(*marker), &shares);
+        let uncovered: Vec<f64> = part.iter().map(uncovered).collect();
+        for (&marker, share) in part
+            .iter()
+            .zip(solve_part(table, stride, &part, &uncovered))
+        {
             shares[marker - window.start] = share;
         }
-        let is_wrong = |&marker: &usize| {
-            if has_share[marker] {
-                return shares[marker - window.start] < -LD_SHARE_TOLERANCE * full;
+
+        let right_place = |marker: usize| {
+            let share = shares[marker - window.start];
+            let covered = || dot(row(marker), &shares);
+            match places[marker] {
+                Share::Part if share < -LD_SHARE_TOLERANCE => Share::Zero,
+                Share::Part if share > whole + LD_SHARE_TOLERANCE => Share::Whole,
+                Share::Zero if covered() < 1.0 - LD_SHARE_TOLERANCE => Share::Part,
+                Share::Whole if covered() > 1.0 + LD_SHARE_TOLERANCE => Share::Part,
+                place => place,
             }
-            let r2 = &pairs[marker * stride..][..stride];
-            let covered: f64 = sharing
-                .iter()
-                .zip(&solved)
-                .map(|(&other, share)| r2[other] * share)
-                .sum();
-            covered < full * (1.0 - LD_SHARE_TOLERANCE)
         };
-        let mut wrong: Vec<usize> = window.clone().filter(is_wrong).collect();
-        if wrong.is_empty() {
-            return Some(shares);
+        let mut moves: Vec<(usize, Share)> = window
+            .clone()
+            .map(|marker| (marker, right_place(marker)))
+            .filter(|&(marker, place)| place != places[marker])
+            .collect();
+        if moves.is_empty() {
+            for share in &mut shares {
+                *share = share.clamp(0.0, whole);
+            }
+            return shares;
         }
-        if wrong.len() < fewest {
-            (fewest, patience) = (wrong.len(), 3);
+        if moves.len() < fewest {
+            (fewest, patience) = (moves.len(), 3);
         } else if patience > 0 {
             patience -= 1;
         } else {
-            wrong.drain(..wrong.len() - 1);
+            moves.drain(..moves.len() - 1);
         }
-        for marker in wrong {
-            has_share[marker] = !has_share[marker];
+        for (marker, place) in moves {
+            places[marker] = place;
         }
     }
 }
 
-/// The shares of the markers `sharing` when no other has one, or `None` where their
-/// system is not positive definite.
+/// The shares of the markers `part` that cover what is `uncovered` of each.
 ///
 /// The factorization and both triangular solves run sequentially, whatever the fit's
 /// parallelism. Windows are already solved concurrently, and a parallel factorization
@@ -3693,21 +3566,17 @@ fn solve_shares(
 /// weights to the thread count, because a blocked Cholesky splits its trailing updates
 /// by `Par`. Solved sequentially, every window runs the same arithmetic however many
 /// threads the fit has.
-fn solve_shared(
-    pairs: &[f64],
-    stride: usize,
-    sharing: &[usize],
-    grown: f64,
-    ridge: f64,
-) -> Option<Vec<f64>> {
-    if sharing.is_empty() {
-        return Some(Vec::new());
+fn solve_part(table: &[f64], stride: usize, part: &[usize], uncovered: &[f64]) -> Vec<f64> {
+    if part.is_empty() {
+        return Vec::new();
     }
-    let (size, par) = (sharing.len(), Par::Seq);
-    let mut factor = Mat::<f64>::from_fn(size, size, |i, j| match i.cmp(&j) {
-        Ordering::Less => 0.0,
-        Ordering::Equal => 1.0 + grown,
-        Ordering::Greater => pairs[sharing[j] * stride + sharing[i]],
+    let (size, par) = (part.len(), Par::Seq);
+    let mut factor = Mat::<f64>::from_fn(size, size, |i, j| {
+        if i < j {
+            0.0
+        } else {
+            table[part[j] * stride + part[i]]
+        }
     });
     let mut memory = MemBuffer::new(llt_factor::cholesky_in_place_scratch::<f64>(
         size,
@@ -3721,9 +3590,9 @@ fn solve_shared(
         MemStack::new(&mut memory),
         Default::default(),
     )
-    .ok()?;
+    .expect("a table of r² estimates and a ridge is positive definite");
 
-    let mut shares = Mat::<f64>::from_fn(size, 1, |_, _| (1.0 + grown) / (1.0 + ridge));
+    let mut shares = Mat::<f64>::from_fn(size, 1, |i, _| uncovered[i]);
     let mut memory = MemBuffer::new(llt_solve::solve_in_place_scratch::<f64>(size, 1, par));
     llt_solve::solve_in_place_with_conj(
         factor.as_ref(),
@@ -3732,16 +3601,15 @@ fn solve_shared(
         par,
         MemStack::new(&mut memory),
     );
-    Some((0..size).map(|i| shares[(i, 0)]).collect())
+    (0..size).map(|i| shares[(i, 0)]).collect()
 }
 
 /// The streaming LD-weight pass.
 ///
-/// Every pair of markers that any window brings together has its
-/// complete-pairs statistics computed exactly once, when the later of the two
-/// arrives, and reduced to its r² estimate there. A window's system is then
-/// assembled from those cached estimates instead of from a fresh traversal of
-/// the cohort, and solved once for every centre it is the window of.
+/// Every pair of markers that any window brings together has its r² estimated exactly
+/// once, when the later of the two arrives. A window's table is then assembled from
+/// those estimates instead of from a fresh traversal of the cohort, and solved once for
+/// every centre it is the window of.
 struct LdWeightStream {
     n_samples: usize,
     windows: LdWindows,
@@ -3776,18 +3644,16 @@ impl LdWeightStream {
         }
     }
 
-    /// Streams the next `block.ncols()` raw genotype columns, whose allele
-    /// frequencies are `freqs`, and solves every centre they complete.
+    /// Streams the next `block.ncols()` raw genotype columns and solves every centre
+    /// they complete.
     fn push_block<P: FitProgressObserver>(
         &mut self,
         block: MatRef<'_, f64>,
-        freqs: &[f64],
         progress: &StageProgressHandle<P>,
         par: Par,
     ) -> Result<(), HwePcaError> {
         let filled = block.ncols();
         debug_assert_eq!(block.nrows(), self.n_samples);
-        debug_assert_eq!(freqs.len(), filled);
         if self.pushed + filled > self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
@@ -3806,20 +3672,11 @@ impl LdWeightStream {
                         .as_slice()
                 })
                 .collect();
-            let means = &freqs[chunk_start..chunk_end];
-            let encode = |(entry, (column, &freq)): (&mut LdVariantCodes, (&&[f64], &f64))| {
-                entry.fill(column, 2.0 * freq);
-            };
+            let encode = |(entry, column): (&mut LdVariantCodes, &&[f64])| entry.fill(column);
             if parallel {
-                entries
-                    .par_iter_mut()
-                    .zip(columns.par_iter().zip(means.par_iter()))
-                    .for_each(encode);
+                entries.par_iter_mut().zip(&columns).for_each(encode);
             } else {
-                entries
-                    .iter_mut()
-                    .zip(columns.iter().zip(means.iter()))
-                    .for_each(encode);
+                entries.iter_mut().zip(&columns).for_each(encode);
             }
             self.push_encoded(entries, progress, parallel)?;
             chunk_start = chunk_end;
@@ -3863,9 +3720,7 @@ impl LdWeightStream {
             let first_partner = windows.first_partner(k);
             let codes = &ring[k - ring_base];
             let r2 = (first_partner..k)
-                .map(|j| {
-                    ld_pair_r2_estimate(&ld_pair_stats(codes, &ring[j - ring_base], n_samples))
-                })
+                .map(|j| ld_pair_r2(codes, &ring[j - ring_base], n_samples))
                 .collect();
             LdPairRow { first_partner, r2 }
         };
@@ -4323,64 +4178,69 @@ mod tests {
     }
 
     /// The weight of the marker at row `center`, once the whole window's are checked
-    /// against the definition: shares `x ≥ 0` with `R·x ≥ 1`, and `R·x = 1` at every
-    /// marker that has one. A positive definite `R` allows no other. `system` holds the
-    /// window's r² on both sides of its diagonal.
+    /// against the definition: shares from 0 to that of an unlinked marker, `R·x = 1` at
+    /// every one between, at least 1 at those of 0 and at most 1 at the largest. A
+    /// positive definite `R` allows no other. `system` holds the window's r² on both
+    /// sides of its diagonal.
     fn reference_weight(mut system: Mat<f64>, center: usize, ridge: f64) -> f64 {
         let size = system.nrows();
         let weights = window_weights(&system, ridge);
-        let mut grown = ridge;
-        loop {
-            for i in 0..size {
-                system[(i, i)] = 1.0 + grown;
-            }
-            if FaerLlt::new(system.as_ref(), Side::Lower).is_ok() {
-                break;
-            }
-            grown *= 10.0;
-        }
-        let shares: Vec<f64> = weights
-            .iter()
-            .map(|&weight| {
-                if weight > MIN_LD_WEIGHT {
-                    weight * weight
-                } else {
-                    0.0
-                }
-            })
-            .collect();
         for i in 0..size {
+            system[(i, i)] = 1.0 + ridge;
+        }
+        assert!(FaerLlt::new(system.as_ref(), Side::Lower).is_ok());
+        let whole = 1.0 / (1.0 + ridge);
+        let share = |&weight: &f64| {
+            if weight > MIN_LD_WEIGHT {
+                weight * weight
+            } else {
+                0.0
+            }
+        };
+        let shares: Vec<f64> = weights.iter().map(share).collect();
+        for (i, &share) in shares.iter().enumerate() {
             let covered: f64 = (0..size).map(|j| system[(i, j)] * shares[j]).sum();
-            let covered = covered * (1.0 + ridge) / (1.0 + grown);
+            assert!(share <= whole + 1.0e-15, "marker {i} has the share {share}");
             assert!(
-                covered > 1.0 - 1.0e-9,
-                "marker {i} is covered {covered} times"
+                covered > 1.0 - 1.0e-8 || share > whole - 1.0e-15,
+                "marker {i} is covered {covered} times and could have more than {share}"
             );
             assert!(
-                shares[i] == 0.0 || covered < 1.0 + 1.0e-9,
-                "marker {i} is covered {covered} times and has a share"
+                covered < 1.0 + 1.0e-8 || share == 0.0,
+                "marker {i} is covered {covered} times and has the share {share}"
             );
         }
         weights[center]
     }
 
-    /// Naive complete-pairs LD weights for every variant of a raw genotype
-    /// matrix, straight from the definition.
-    ///
-    /// Shares nothing with the streaming pass: it standardizes the whole matrix
-    /// up front, takes each window from the config's ranges, gathers every
-    /// pair's jointly observed samples by hand and solves the dense system.
-    fn compute_reference_ld_weights(
-        data: &[f64],
-        n_samples: usize,
-        scaler: &HweScaler,
-        windows: &LdWindows,
-    ) -> Vec<f64> {
+    /// The r² of the markers in `window` from the definition: each column less the mean
+    /// of its calls, 0 where one is missing, and Pearson's r of those over all samples,
+    /// freed of its bias. Shares no code with the pass.
+    fn reference_system(data: &[f64], n_samples: usize, window: &Range<usize>) -> Mat<f64> {
+        let columns: Vec<Vec<f64>> = data[window.start * n_samples..window.end * n_samples]
+            .chunks(n_samples)
+            .map(|column| {
+                let calls: Vec<f64> = column.iter().copied().filter(|v| !v.is_nan()).collect();
+                let mean = calls.iter().sum::<f64>() / calls.len() as f64;
+                let distance = |v: &f64| if v.is_nan() { 0.0 } else { v - mean };
+                column.iter().map(distance).collect()
+            })
+            .collect();
+        let product = |i: usize, j: usize| -> f64 {
+            columns[i].iter().zip(&columns[j]).map(|(a, b)| a * b).sum()
+        };
+        let n = n_samples as f64;
+        Mat::from_fn(window.len(), window.len(), |i, j| {
+            let r2 = product(i, j).powi(2) / (product(i, i) * product(j, j));
+            ((n - 1.0) * r2 - 1.0) / (n - 2.0)
+        })
+    }
+
+    /// The weight of every marker of a raw genotype matrix, straight from the definition.
+    fn reference_ld_weights(data: &[f64], n_samples: usize, windows: &LdWindows) -> Vec<f64> {
         assert_eq!(windows.len() * n_samples, data.len());
-        let (standardized, observed) = standardize_with_mask(data, n_samples, scaler);
         let weight = |(centre, range): (usize, &Range<usize>)| {
-            let window: Vec<usize> = range.clone().collect();
-            let system = reference_complete_pairs_system(&standardized, &observed, &window);
+            let system = reference_system(data, n_samples, range);
             reference_weight(system, centre - range.start, windows.ridge)
         };
         windows.ranges.iter().enumerate().map(weight).collect()
@@ -4393,7 +4253,7 @@ mod tests {
         windows: &LdWindows,
         block_capacity: usize,
         par: Par,
-    ) -> (HweScaler, Vec<f64>) {
+    ) -> Vec<f64> {
         let n_variants = data.len() / n_samples;
         let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("dense source");
         let (statistics, weights) = compute_stats_and_ld_weights(
@@ -4406,13 +4266,12 @@ mod tests {
         )
         .expect("ld weights");
         assert_eq!(statistics.len(), n_variants);
-        (statistics.scaler, weights.weights)
+        weights.weights
     }
 
     fn assert_ld_weights_match_reference(data: &[f64], n_samples: usize, windows: &LdWindows) {
-        let (scaler, weights) =
-            ld_weights(data, n_samples, windows, data.len() / n_samples, Par::Seq);
-        let reference = compute_reference_ld_weights(data, n_samples, &scaler, windows);
+        let weights = ld_weights(data, n_samples, windows, data.len() / n_samples, Par::Seq);
+        let reference = reference_ld_weights(data, n_samples, windows);
         assert_eq!(weights.len(), reference.len());
         let max_diff = weights
             .iter()
@@ -4576,7 +4435,7 @@ mod tests {
                 .num_threads(threads)
                 .build()
                 .expect("thread pool")
-                .install(|| ld_weights(&data, n_samples, &config, 64, Par::rayon(threads)).1)
+                .install(|| ld_weights(&data, n_samples, &config, 64, Par::rayon(threads)))
         };
 
         let serial = weights_with(1);
@@ -4780,146 +4639,6 @@ mod tests {
         }
     }
 
-    /// Standardizes a raw genotype matrix the way the fit does, keeping the
-    /// presence mask alongside: missing calls standardize to exactly zero, which
-    /// is what lets a Gram carry pair-restricted cross-products.
-    fn standardize_with_mask(
-        data: &[f64],
-        n_samples: usize,
-        scaler: &HweScaler,
-    ) -> (Vec<Vec<f64>>, Vec<Vec<bool>>) {
-        let n_variants = data.len() / n_samples;
-        let mut values = Vec::with_capacity(n_variants);
-        let mut observed = Vec::with_capacity(n_variants);
-        for variant in 0..n_variants {
-            let mean = 2.0 * scaler.allele_frequencies()[variant];
-            let denom = scaler.variant_scales()[variant].max(HWE_SCALE_FLOOR);
-            let inv = if denom > 0.0 { denom.recip() } else { 0.0 };
-            let mut column = Vec::with_capacity(n_samples);
-            let mut mask = Vec::with_capacity(n_samples);
-            for sample in 0..n_samples {
-                let raw = data[variant * n_samples + sample];
-                if raw.is_finite() {
-                    column.push((raw - mean) * inv);
-                    mask.push(true);
-                } else {
-                    column.push(0.0);
-                    mask.push(false);
-                }
-            }
-            values.push(column);
-            observed.push(mask);
-        }
-        (values, observed)
-    }
-
-    /// Independent complete-pairs LD system for one window, its diagonal left 0.
-    ///
-    /// Deliberately shares no code with the streaming pass: it gathers each
-    /// pair's jointly observed samples by hand and computes that pair's Pearson
-    /// correlation from those samples alone, so it agrees with the production
-    /// statistics only if they are the complete-pairs statistics.
-    fn reference_complete_pairs_system(
-        standardized: &[Vec<f64>],
-        observed: &[Vec<bool>],
-        window: &[usize],
-    ) -> Mat<f64> {
-        let size = window.len();
-        let mut system = Mat::<f64>::zeros(size, size);
-        for i in 0..size {
-            for j in 0..i {
-                let values_i = &standardized[window[i]];
-                let values_j = &standardized[window[j]];
-                let mask_i = &observed[window[i]];
-                let mask_j = &observed[window[j]];
-                let shared: Vec<usize> = (0..values_i.len())
-                    .filter(|&sample| mask_i[sample] && mask_j[sample])
-                    .collect();
-                let count = shared.len() as f64;
-
-                let value = if count > 2.0 {
-                    let sum_i: f64 = shared.iter().map(|&s| values_i[s]).sum();
-                    let sum_j: f64 = shared.iter().map(|&s| values_j[s]).sum();
-                    let cross: f64 = shared.iter().map(|&s| values_i[s] * values_j[s]).sum();
-                    let square_i: f64 = shared.iter().map(|&s| values_i[s] * values_i[s]).sum();
-                    let square_j: f64 = shared.iter().map(|&s| values_j[s] * values_j[s]).sum();
-
-                    let cov = cross - sum_i * sum_j / count;
-                    let var_i = square_i - sum_i * sum_i / count;
-                    let var_j = square_j - sum_j * sum_j / count;
-
-                    if var_i <= 0.0 || var_j <= 0.0 {
-                        0.0
-                    } else {
-                        let corr = (cov / (var_i * var_j).sqrt()).clamp(-1.0, 1.0);
-                        let unbiased = ((count - 1.0) * corr * corr - 1.0) / (count - 2.0);
-                        unbiased.clamp(0.0, 1.0)
-                    }
-                } else {
-                    0.0
-                };
-
-                system[(i, j)] = value;
-                system[(j, i)] = value;
-            }
-        }
-        system
-    }
-
-    /// Runs the LD pass over `data` and checks every weight against the
-    /// complete-pairs reference, given the windows the streaming schedule
-    /// produces.
-    ///
-    /// `windows[c]` is the set of variant indices that variant `c`'s weight is
-    /// solved from. A window is clipped where the stream runs out — at the
-    /// start of the genome and, for the callers below, at its end — so the
-    /// leading variants are solved from short windows. That is the production
-    /// schedule, and pinning it here keeps this test about the *statistics*
-    /// rather than about the window geometry, which
-    /// `sites_window_reaches_its_full_width_mid_genome` covers on its own.
-    fn assert_ld_weights_match_complete_pairs(
-        data: &[f64],
-        n_samples: usize,
-        window_size: usize,
-        windows: &[&[usize]],
-    ) {
-        let n_variants = data.len() / n_samples;
-        assert_eq!(windows.len(), n_variants);
-
-        let config = ld_windows(
-            &single_chromosome_keys(n_variants),
-            LdWindow::Sites(window_size),
-        );
-        let (scaler, weights) = ld_weights(data, n_samples, &config, n_variants, Par::Seq);
-
-        let (standardized, observed) = standardize_with_mask(data, n_samples, &scaler);
-
-        for (variant, &window) in windows.iter().enumerate() {
-            let center = window
-                .iter()
-                .position(|&index| index == variant)
-                .expect("a variant's window must contain that variant");
-            let system = reference_complete_pairs_system(&standardized, &observed, window);
-            let expected = reference_weight(system, center, DEFAULT_LD_RIDGE);
-            assert!(
-                (weights[variant] - expected).abs() < 1.0e-9,
-                "variant {variant}: weight {} but complete-pairs reference is {expected}",
-                weights[variant]
-            );
-        }
-
-        // Agreement is only worth something if some pair actually correlated:
-        // a window whose off-diagonals are all zero solves to this baseline
-        // whatever convention produced them, and would pass vacuously.
-        let isolated = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
-        assert!(
-            weights
-                .iter()
-                .any(|weight| (weight - isolated).abs() > 1.0e-6),
-            "no pair in this dataset correlated, so the comparison proves nothing"
-        );
-    }
-
     #[test]
     fn a_marker_its_neighbours_cover_takes_the_floor_and_leaves_them_their_weight() {
         // Marker 0 has the same r² with each of some markers that are independent.
@@ -4958,32 +4677,23 @@ mod tests {
         }
     }
 
-    /// To the bit, whether all, none or some of them are positive definite.
+    /// To the bit, both for a smooth field and for the noise of unlinked markers in a few
+    /// people, where shares lie at both limits.
     #[test]
     fn windows_solved_together_get_the_weights_each_gets_alone() {
         const MARKERS: usize = 150;
         const REACH: usize = 9;
+        const PEOPLE: usize = 12;
         // No window crosses this marker, so some of those solved together share none.
         const GAP: usize = 75;
         let place = |i: usize| i as f64 * 0.9 + ((i * i * 7) % 11) as f64 * 0.3;
         let field = |i: usize, j: usize| (-(place(i) - place(j)).powi(2) / 8.0).exp();
-        // Without a positive definite system unless the ridge grows.
-        let broken = |i: usize, j: usize| match i.abs_diff(j) {
-            1 => 0.9,
-            2 => [0.2, 0.55, 0.35][i.min(j) % 3],
-            _ => 0.0,
-        };
-        // Only some of the windows solved together are without one.
-        let mixed = |i: usize, j: usize| {
-            if i.max(j) < 36 {
-                broken(i, j)
-            } else {
-                field(i, j)
-            }
-        };
-        let r2s: [&dyn Fn(usize, usize) -> f64; 3] = [&field, &broken, &mixed];
-        let mut without = 0;
-        for (r2, needs_more) in r2s.into_iter().zip([0, MARKERS, 36]) {
+        let calls = synthetic_genotypes(PEOPLE, MARKERS);
+        let estimates = reference_system(&calls, PEOPLE, &(0..MARKERS));
+        let noise = |i: usize, j: usize| estimates[(i, j)];
+        let r2s: [&dyn Fn(usize, usize) -> f64; 2] = [&field, &noise];
+        let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
+        for (r2, least_whole) in r2s.into_iter().zip([0, 20]) {
             let run = |i: usize| if i < GAP { 0..GAP } else { GAP..MARKERS };
             let ranges: Vec<Range<usize>> = (0..MARKERS)
                 .map(|i| i.saturating_sub(REACH).max(run(i).start)..(i + REACH + 1).min(run(i).end))
@@ -5006,52 +4716,39 @@ mod tests {
             }
             for (centre, range) in ranges.iter().enumerate() {
                 let system = Mat::<f64>::from_fn(range.len(), range.len(), |i, j| {
-                    let ridged = 1.0 + DEFAULT_LD_RIDGE;
-                    if i == j {
-                        ridged
-                    } else {
-                        r2(range.start + i, range.start + j)
-                    }
+                    r2(range.start + i, range.start + j)
                 });
-                let definite = FaerLlt::new(system.as_ref(), Side::Lower).is_ok();
-                assert!(definite || centre < needs_more + REACH, "{centre}");
-                assert!(!definite || centre + REACH >= needs_more, "{centre}");
                 let alone = reference_weight(system, centre - range.start, DEFAULT_LD_RIDGE);
                 assert_eq!(together[centre].to_bits(), alone.to_bits(), "{centre}");
             }
-            without += together
-                .iter()
-                .filter(|&&weight| weight == MIN_LD_WEIGHT)
-                .count();
+            let count = |wanted: f64| together.iter().filter(|&&weight| weight == wanted).count();
+            assert!(count(MIN_LD_WEIGHT) > 0, "no marker is without a share");
+            assert!(
+                count(unlinked) >= least_whole,
+                "only {} at the upper limit",
+                count(unlinked)
+            );
         }
-        assert!(
-            without > 0,
-            "every marker has a share, so none was ever exchanged"
-        );
     }
 
+    /// Four hundred people and three hundred unlinked markers in one window. Each pair's
+    /// r² is off by 1/n or so, and cut off at 0 those would add up to a fourth of a
+    /// marker's share.
     #[test]
-    fn a_window_without_a_positive_definite_system_is_still_weighted() {
-        // Marker 1 equals marker 0 over the first four people and marker 2 over
-        // the next four, and markers 0 and 2 are uncorrelated over the last
-        // four: r² of 1, 1 and 0, whose system has the eigenvalue 1 − √2.
-        // Marker 3 is uncorrelated with all of them.
-        const NAN: f64 = f64::NAN;
-        let data = [
-            [0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0],
-            [0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN],
-            [NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0, 1.0, 0.0, 1.0, 2.0],
-            [1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0],
-        ];
-        let windows = ld_windows(&single_chromosome_keys(4), LdWindow::BasePairs(1_000));
-        let weights = ld_weights(data.as_flattened(), 12, &windows, 4, Par::Seq).1;
-
-        // Its neighbours cover marker 1 twice over, and nothing covers them.
-        let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
-        assert_eq!(weights[1], MIN_LD_WEIGHT, "{weights:?}");
-        for marker in [0, 2, 3] {
-            assert!((weights[marker] - unlinked).abs() < 1.0e-9, "{weights:?}");
-        }
+    fn chance_links_do_not_add_up() {
+        const PEOPLE: usize = 400;
+        const MARKERS: usize = 300;
+        let data = synthetic_genotypes(PEOPLE, MARKERS);
+        let mean_weight = |system: &Mat<f64>| {
+            window_weights(system, DEFAULT_LD_RIDGE).iter().sum::<f64>() / MARKERS as f64
+        };
+        let estimates = reference_system(&data, PEOPLE, &(0..MARKERS));
+        let kept = mean_weight(&estimates);
+        let cut = mean_weight(&Mat::from_fn(MARKERS, MARKERS, |i, j| {
+            estimates[(i, j)].max(0.0)
+        }));
+        assert!(kept > 0.97, "{kept}");
+        assert!(cut < 0.9, "{cut}");
     }
 
     /// Serves a matrix once, then fails in the middle of the next traversal.
@@ -5118,60 +4815,64 @@ mod tests {
         );
     }
 
+    /// Every marker lacks calls of other people, and each window still has a positive
+    /// definite system at the ridge asked for, which `reference_weight` checks.
     #[test]
-    fn ld_weights_use_only_jointly_observed_samples() {
-        // Every marker is missing somewhere different, which is the whole
-        // point: under a shared missingness pattern, per-variant sums and
-        // pair-restricted sums coincide and nothing here could fail.
-        //
-        // Variants 0 and 1 carry the same genotypes on the six samples they
-        // share, so their complete-pairs correlation is exactly ±1 whatever
-        // their disjoint samples do. Statistics taken over each variant's own
-        // observations cannot see that: they scale an intersection
-        // cross-product by union-wide moments and report something smaller.
-        const N_SAMPLES: usize = 10;
-        let nan = f64::NAN;
-        let data: Vec<f64> = vec![
-            nan, nan, 0.0, 1.0, 2.0, 1.0, 0.0, 2.0, 1.0, 0.0, // variant 0
-            2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 2.0, nan, nan, // variant 1
-            1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, // variant 2
-            0.0, 1.0, 2.0, 2.0, nan, 0.0, 1.0, 1.0, 2.0, 0.0, // variant 3
+    fn ld_weights_take_missing_calls_at_the_mean() {
+        const NAN: f64 = f64::NAN;
+        const PEOPLE: usize = 12;
+        // Marker 1 equals marker 0 over the first four people and marker 2 over the next
+        // four, and markers 0 and 2 are uncorrelated over the last four. From the people
+        // two markers share, their r² are 1, 1 and 0, which no three markers can have: that
+        // system has the eigenvalue 1 − √2.
+        let contradictory = [
+            [0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0],
+            [0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN],
+            [NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0, 1.0, 0.0, 1.0, 2.0],
+            [1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0],
         ];
-        assert_eq!(data.len(), N_SAMPLES * 4);
-
-        // Correlations over different sets of people need not form a positive
-        // definite system. In this order of the markers all four do, so every
-        // weight is taken at the default ridge.
-        let windows: [&[usize]; 4] = [&[0, 1], &[0, 1, 2], &[1, 2, 3], &[2, 3]];
-        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 3, &windows);
+        // Markers 0 and 1 agree on the four people who have both, and marker 3 is a dosage.
+        let barely_overlapping = [
+            [0.0, 1.0, 2.0, 1.0, 2.0, 0.0, 1.0, 2.0, NAN, NAN, NAN, NAN],
+            [NAN, NAN, NAN, NAN, 2.0, 0.0, 1.0, 2.0, 2.0, 0.0, 1.0, 2.0],
+            [1.0, 0.0, 2.0, 1.0, 0.0, 2.0, 1.0, 0.0, 2.0, 1.0, 0.0, 2.0],
+            [0.5, 1.0, NAN, 1.5, 2.0, 0.0, 0.9, 2.0, NAN, NAN, 1.2, 0.1],
+        ];
+        for data in [&contradictory, &barely_overlapping] {
+            for sites in [3, 7] {
+                let windows = ld_windows(&single_chromosome_keys(4), LdWindow::Sites(sites));
+                assert_ld_weights_match_reference(data.as_flattened(), PEOPLE, &windows);
+            }
+        }
     }
 
+    /// A marker with one genotype, or with a dosage whose mean is rounded, is linked to
+    /// none, and neither is anything in two people.
     #[test]
-    fn ld_weights_survive_barely_overlapping_markers() {
-        // Variants 0 and 1 share only four samples out of twelve, and agree
-        // exactly on those four. Statistics taken over each variant's own
-        // observations describe two mostly disjoint sets of people and say
-        // nothing about the four who are in both; the correlation between the
-        // markers has to come from those four and nowhere else.
-        const N_SAMPLES: usize = 12;
-        let nan = f64::NAN;
-        let data: Vec<f64> = vec![
-            0.0, 1.0, 2.0, 1.0, 2.0, 0.0, 1.0, 2.0, nan, nan, nan, nan, // variant 0
-            nan, nan, nan, nan, 2.0, 0.0, 1.0, 2.0, 2.0, 0.0, 1.0, 2.0, // variant 1
-            1.0, 0.0, 2.0, 1.0, 0.0, 2.0, 1.0, 0.0, 2.0, 1.0, 0.0, 2.0, // variant 2
-        ];
-        assert_eq!(data.len(), N_SAMPLES * 3);
-
-        let windows: [&[usize]; 3] = [&[0, 1], &[0, 1, 2], &[1, 2]];
-        assert_ld_weights_match_complete_pairs(&data, N_SAMPLES, 3, &windows);
+    fn a_marker_without_variation_is_linked_to_none() {
+        let varied = [0.0, 1.0, 2.0, 1.0, 0.0, 2.0, 1.0];
+        let r2 = |a: &[f64], b: &[f64]| {
+            let [a, b] = [a, b].map(|column| {
+                let mut codes = LdVariantCodes::Empty;
+                codes.fill(column);
+                codes
+            });
+            ld_pair_r2(&a, &b, 7)
+        };
+        for constant in [0.0, 1.0, 2.0, 0.1, 1.7] {
+            assert_eq!(r2(&[constant; 7], &varied), 0.0, "{constant}");
+        }
+        assert!((r2(&varied, &varied) - 1.0).abs() < 1.0e-12);
+        let mut codes = LdVariantCodes::Empty;
+        codes.fill(&[0.0, 1.0]);
+        assert_eq!(ld_pair_r2(&codes, &codes, 2), 0.0);
     }
 
     #[test]
     fn hard_call_pair_kernels_count_the_same_integers() {
         // 131 samples leave a partial last word, so padding bits are in play.
-        // Complete markers skip the masking the general kernel does; every
-        // pairing of complete, sparsely missing and mostly missing markers has
-        // to come out as the same integers either way.
+        // Complete markers skip the masking; every pairing of complete, sparsely
+        // missing and mostly missing markers has to come out as counted one by one.
         const N_SAMPLES: usize = 131;
         let column = |seed: usize, missing_every: Option<usize>| -> Vec<f64> {
             (0..N_SAMPLES)
@@ -5201,22 +4902,31 @@ mod tests {
         assert!(planes[1].is_complete(N_SAMPLES));
         assert!(!planes[2].is_complete(N_SAMPLES));
 
-        let bits = |stats: LdPairStats| {
-            [
-                stats.count,
-                stats.sum_i,
-                stats.sum_j,
-                stats.sq_i,
-                stats.sq_j,
-                stats.cross,
-            ]
-            .map(f64::to_bits)
+        let calls = |planes: &LdBitplanes, sample: usize| {
+            let bit = |plane: &[u64]| ((plane[sample / 64] >> (sample % 64)) & 1) as f64;
+            (
+                bit(&planes.present),
+                bit(&planes.het) + 2.0 * bit(&planes.alt),
+            )
         };
         for (a, i) in planes.iter().enumerate() {
             for (b, j) in planes.iter().enumerate() {
+                let mut counted = LdPairSums {
+                    count: 0.0,
+                    sum_i: 0.0,
+                    sum_j: 0.0,
+                    cross: 0.0,
+                };
+                for sample in 0..N_SAMPLES {
+                    let ((has_i, call_i), (has_j, call_j)) = (calls(i, sample), calls(j, sample));
+                    counted.count += has_i * has_j;
+                    counted.sum_i += call_i * has_j;
+                    counted.sum_j += call_j * has_i;
+                    counted.cross += call_i * call_j;
+                }
                 assert_eq!(
-                    bits(hard_call_pair_stats(i, j, N_SAMPLES)),
-                    bits(hard_call_pair_stats_masked(i, j)),
+                    hard_call_pair_sums(i, j, N_SAMPLES),
+                    counted,
                     "markers {a} and {b}"
                 );
             }
@@ -5262,7 +4972,7 @@ mod tests {
         for par in [Par::Seq, Par::rayon(4)] {
             let mut source =
                 DenseBlockSource::new(&data, N_SAMPLES, n_variants).expect("dense source");
-            let (VariantStatistics { scaler, .. }, weights) = compute_stats_and_ld_weights(
+            let (_, weights) = compute_stats_and_ld_weights(
                 &mut source,
                 4,
                 config.clone(),
@@ -5275,10 +4985,7 @@ mod tests {
             let codes: Vec<LdVariantCodes> = (0..n_variants)
                 .map(|variant| {
                     let mut codes = LdVariantCodes::Empty;
-                    codes.fill(
-                        &data[variant * N_SAMPLES..(variant + 1) * N_SAMPLES],
-                        2.0 * scaler.allele_frequencies()[variant],
-                    );
+                    codes.fill(&data[variant * N_SAMPLES..(variant + 1) * N_SAMPLES]);
                     codes
                 })
                 .collect();
@@ -5288,12 +4995,8 @@ mod tests {
                 let mut system = Mat::<f64>::zeros(size, size);
                 for i in 0..size {
                     for j in 0..i {
-                        let stats = ld_pair_stats(
-                            &codes[range.start + i],
-                            &codes[range.start + j],
-                            N_SAMPLES,
-                        );
-                        let value = ld_pair_r2_estimate(&stats);
+                        let [a, b] = [i, j].map(|at| &codes[range.start + at]);
+                        let value = ld_pair_r2(a, b, N_SAMPLES);
                         system[(i, j)] = value;
                         system[(j, i)] = value;
                     }
