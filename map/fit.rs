@@ -3082,8 +3082,8 @@ where
 /// while the raw-code ring stays bounded by the pair span plus one chunk.
 const LD_PUSH_CHUNK: usize = 128;
 /// Centres are solved once this many are ready, or the last marker is there, so that
-/// every thread has several groups of windows to solve.
-const LD_SOLVE_CHUNK: usize = 1024;
+/// every thread has many groups of windows to solve and none waits long for the last.
+const LD_SOLVE_CHUNK: usize = 4096;
 /// Neighbouring windows solved from one matrix.
 const LD_WINDOWS_TOGETHER: usize = 16;
 
@@ -3583,10 +3583,11 @@ fn ld_pair_r2_estimate(stats: &LdPairStats) -> f64 {
 /// of the window's size is enough. The right-hand side grows with the diagonal, so that
 /// a marker linked to none of the others keeps its weight.
 ///
-/// Neighbours hold nearly the same markers. One factorization of all the markers in
-/// `windows` shows that every window is positive definite, as each is a part of it, and
-/// each starts from the markers that had a share in the last one. Where a window starts
-/// decides how soon it is solved, not its shares.
+/// Neighbours hold nearly the same markers, so most often they need the same ridge, and
+/// two factorizations show it: where the markers that every window holds have no positive
+/// definite system, no window has one, and where all markers together have one, every
+/// window has. Each window then starts from the markers that had a share in the last one,
+/// which decides how soon it is solved, not its shares.
 ///
 /// `pair_row(i)` is the first marker that `i` is paired with, and the r² of `i` with
 /// that one and all others before `i`.
@@ -3599,6 +3600,7 @@ fn solve_ld_windows<'a>(
         return;
     };
     let (start, size) = (first.start, last.end - first.start);
+    let (first_end, last_start) = (first.end, last.start);
     let mut pairs = vec![0.0; size * size];
     for i in 0..size {
         let (partner, r2) = pair_row(start + i);
@@ -3609,13 +3611,23 @@ fn solve_ld_windows<'a>(
         }
     }
 
+    let held_by_all: Vec<usize> = (last_start - start..first_end - start).collect();
     let mut has_share = vec![true; size];
-    let definite = solve_shares(&pairs, 0..size, ridge, ridge, &mut has_share).is_some();
+    let mut common = ridge;
+    let settled = loop {
+        if solve_shares(&pairs, 0..size, common, ridge, &mut has_share).is_some() {
+            break true;
+        }
+        if solve_shared(&pairs, size, &held_by_all, common, ridge).is_some() {
+            break false;
+        }
+        common *= 10.0;
+    };
     for (centre, window, weights) in windows {
         let first_centre = *centre - window.start;
         let window = window.start - start..window.end - start;
-        let mut grown = ridge;
-        if !definite {
+        let mut grown = common;
+        if !settled {
             let all: Vec<usize> = window.clone().collect();
             while solve_shared(&pairs, size, &all, grown, ridge).is_none() {
                 grown *= 10.0;
@@ -3700,6 +3712,9 @@ fn solve_shared(
     grown: f64,
     ridge: f64,
 ) -> Option<Vec<f64>> {
+    if sharing.is_empty() {
+        return Some(Vec::new());
+    }
     let (size, par) = (sharing.len(), Par::Seq);
     let mut factor = Mat::<f64>::from_fn(size, size, |i, j| match i.cmp(&j) {
         Ordering::Less => 0.0,
@@ -4955,36 +4970,41 @@ mod tests {
         }
     }
 
-    /// To the bit, whether or not their joint system is positive definite.
+    /// To the bit, whether the windows solved together need the same ridge or not.
     #[test]
     fn windows_solved_together_get_the_weights_each_gets_alone() {
         const MARKERS: usize = 150;
         const REACH: usize = 9;
+        // No window crosses this marker, so some of those solved together share none.
+        const GAP: usize = 75;
         let place = |i: usize| i as f64 * 0.9 + ((i * i * 7) % 11) as f64 * 0.3;
         let field = |i: usize, j: usize| (-(place(i) - place(j)).powi(2) / 8.0).exp();
+        // Without a positive definite system unless the ridge grows.
         let broken = |i: usize, j: usize| match i.abs_diff(j) {
             1 => 0.9,
             2 => [0.2, 0.55, 0.35][i.min(j) % 3],
             _ => 0.0,
         };
-        let r2s: [(&dyn Fn(usize, usize) -> f64, bool); 2] = [(&field, true), (&broken, false)];
-        for (r2, definite) in r2s {
-            let ridged = Mat::<f64>::from_fn(MARKERS, MARKERS, |i, j| {
-                if i == j {
-                    1.0 + DEFAULT_LD_RIDGE
-                } else {
-                    r2(i, j)
-                }
-            });
-            let factored = FaerLlt::new(ridged.as_ref(), Side::Lower);
-            assert_eq!(factored.is_ok(), definite);
-
-            let rows: Vec<(usize, Vec<f64>)> = (0..MARKERS)
-                .map(|i| (i.saturating_sub(2 * REACH), i))
-                .map(|(first, i)| (first, (first..i).map(|j| r2(i, j)).collect()))
-                .collect();
+        // Only some of the windows solved together are without one.
+        let mixed = |i: usize, j: usize| {
+            if i.max(j) < 36 {
+                broken(i, j)
+            } else {
+                field(i, j)
+            }
+        };
+        let r2s: [&dyn Fn(usize, usize) -> f64; 3] = [&field, &broken, &mixed];
+        let mut without = 0;
+        for (r2, needs_more) in r2s.into_iter().zip([0, MARKERS, 36]) {
+            let run = |i: usize| if i < GAP { 0..GAP } else { GAP..MARKERS };
             let ranges: Vec<Range<usize>> = (0..MARKERS)
-                .map(|i| i.saturating_sub(REACH)..(i + REACH + 1).min(MARKERS))
+                .map(|i| i.saturating_sub(REACH).max(run(i).start)..(i + REACH + 1).min(run(i).end))
+                .collect();
+            let rows: Vec<(usize, Vec<f64>)> = (0..MARKERS)
+                .map(|i| {
+                    let first = i.saturating_sub(2 * REACH).max(run(i).start);
+                    (first, (first..i).map(|j| r2(i, j)).collect())
+                })
                 .collect();
             let mut together = vec![0.0; MARKERS];
             let mut windows: Vec<(usize, &Range<usize>, &mut [f64])> = ranges
@@ -4998,18 +5018,28 @@ mod tests {
             }
             for (centre, range) in ranges.iter().enumerate() {
                 let system = Mat::<f64>::from_fn(range.len(), range.len(), |i, j| {
-                    r2(range.start + i, range.start + j)
+                    let ridged = 1.0 + DEFAULT_LD_RIDGE;
+                    if i == j {
+                        ridged
+                    } else {
+                        r2(range.start + i, range.start + j)
+                    }
                 });
+                let definite = FaerLlt::new(system.as_ref(), Side::Lower).is_ok();
+                assert!(definite || centre < needs_more + REACH, "{centre}");
+                assert!(!definite || centre + REACH >= needs_more, "{centre}");
                 let alone = reference_weight(system, centre - range.start, DEFAULT_LD_RIDGE);
                 assert_eq!(together[centre].to_bits(), alone.to_bits(), "{centre}");
             }
-            let without = together.iter().filter(|&&weight| weight == MIN_LD_WEIGHT);
-            let without = without.count();
-            assert!(
-                !definite || (10..MARKERS - 10).contains(&without),
-                "{without}"
-            );
+            without += together
+                .iter()
+                .filter(|&&weight| weight == MIN_LD_WEIGHT)
+                .count();
         }
+        assert!(
+            without > 0,
+            "every marker has a share, so none was ever exchanged"
+        );
     }
 
     #[test]
