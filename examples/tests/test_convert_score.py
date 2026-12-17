@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import gzip
 import io
-import subprocess
 from pathlib import Path
 from urllib.error import HTTPError
 
@@ -208,18 +207,3 @@ def test_parser_exposes_assembly_flag() -> None:
 
     custom_args = parser.parse_args(["--assembly", "GRCh38"])
     assert custom_args.assembly == "GRCh38"
-
-
-@pytest.mark.parametrize("binary", ["/bin/true", "/bin/false"])
-def test_parity_harness_rejects_missing_output_and_command_failure(tmp_path: Path, binary: str) -> None:
-    fixture = tmp_path / "fixture.vcf"
-    fixture.write_text("##fileformat=VCFv4.2\n", encoding="utf-8")
-    score = tmp_path / "score.tsv"
-    score.write_text("fixture", encoding="utf-8")
-    result = subprocess.run(
-        ["bash", str(convert_score.REPO_ROOT / "tests/gnomon_all_parity.sh"), binary,
-         str(fixture), str(score), "required-model", str(tmp_path / "results"), "37"],
-        capture_output=True, text=True, timeout=10,
-    )
-    assert result.returncode != 0
-    assert "PASS" not in result.stdout

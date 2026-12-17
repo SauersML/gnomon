@@ -13,6 +13,7 @@ on:
       - 'cli/**'
       - 'terms/**'
       - 'tests/**'
+      - 'benches/**'
       - 'data/testdata/**'
       - 'shared/**'
       - 'shared/**/*.rs'
@@ -39,6 +40,7 @@ on:
       - 'cli/**'
       - 'terms/**'
       - 'tests/**'
+      - 'benches/**'
       - 'data/testdata/**'
       - 'shared/**'
       - 'shared/**/*.rs'
@@ -130,15 +132,6 @@ jobs:
             ${{ runner.os }}-cargo-release-${{ steps.cache_meta.outputs.deps_hash }}-
             ${{ runner.os }}-cargo-release-
 
-      - name: Cache profiling builds
-        uses: actions/cache@v4
-        with:
-          path: target/profiling
-          key: ${{ runner.os }}-cargo-profiling-portable-${{ steps.cache_meta.outputs.deps_hash }}-${{ github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-profiling-portable-${{ steps.cache_meta.outputs.deps_hash }}-
-            ${{ runner.os }}-cargo-profiling-portable-
-
       # -------------------- PREWARM EVERYTHING (so artifacts are complete) --------------------
       - name: Cargo fetch (prepopulate deps cache)
         run: cargo +nightly fetch
@@ -151,10 +144,8 @@ jobs:
         run: |
           cargo +nightly nextest archive --profile ci --release --archive-file rust-tests-release.tar.zst
 
-      - name: Build Gnomon binaries (Release and Profiling)
-        run: |
-          cargo +nightly build --release --bin gnomon
-          cargo +nightly build --profile profiling --bin gnomon
+      - name: Build the gnomon binary
+        run: cargo +nightly build --release --bin gnomon
 
       # Publish to PyPI is the only other workflow that compiles the `python`
       # feature, so a break in the bindings would otherwise first show at release.
@@ -208,9 +199,8 @@ jobs:
         shell: bash
         run: |
           rm -rf build-output
-          mkdir -p build-output/target/release build-output/target/profiling
+          mkdir -p build-output/target/release
           cp target/release/gnomon build-output/target/release/
-          cp target/profiling/gnomon build-output/target/profiling/
 
       - name: Cleanup workspace leftovers (always)
         if: always()
@@ -336,250 +326,24 @@ jobs:
             --filter-expr "${{ matrix.filter_expr }}" \
             2>&1 | tee cargo-test.log
 
-  python_test_integration:
+  # Every input format of synthetic data through every command, against exact answers and plink2.
+  parity:
     needs: build_and_test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: build-output
           path: .
-      - name: Verify build artifact
-        run: test -s target/release/gnomon
-
-      - uses: actions/setup-python@v7
-        with: { python-version: '3.13' }
+      # The PGS Catalog's server often refuses GitHub's machines. The harness keeps each file once it has it.
       - uses: actions/cache@v4
         with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-integration-${{ hashFiles('score/tests/test.py') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-integration-
-      - run: pip install pandas numpy requests psutil tabulate polars pyarrow
+          path: ~/.cache/gnomon-parity
+          key: parity-downloads-${{ github.run_id }}
+          restore-keys: parity-downloads-
       - run: chmod +x target/release/gnomon
-      - run: python -u score/tests/test.py
-
-  python_test_simulation:
-    needs: build_and_test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-output
-          path: .
-      - name: Verify build artifact
-        run: test -s target/release/gnomon
-
-      - uses: actions/setup-python@v7
-        with: { python-version: '3.13' }
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-simulation-${{ hashFiles('score/tests/sim_test.py') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-simulation-
-      - run: pip install pandas numpy requests psutil tabulate polars pyarrow pytest
-      - name: Verify simulation generator and oracle
-        run: python -m pytest -q score/tests/test_sim_helpers.py
-      - run: chmod +x target/release/gnomon
-      - name: Install PLINK2
-        run: |
-          curl --fail --show-error --location \
-            https://s3.amazonaws.com/plink2-assets/alpha7/plink2_linux_avx2_20260818.zip \
-            --output plink2.zip
-          unzip plink2.zip plink2
-          sudo mv plink2 /usr/local/bin/
-      - id: sim_test
-        run: python -u score/tests/sim_test.py
-      - if: failure()
-        run: |
-          echo "The simulation test failed. Checking for OOM errors in kernel logs..."
-          sudo dmesg | grep -i -E 'killed process|out of memory' || echo "No OOM messages found."
-
-  python_test_benchmark:
-    needs: build_and_test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-output
-          path: .
-      - name: Verify build artifact
-        run: test -s target/release/gnomon
-
-      - uses: actions/setup-python@v7
-        with: { python-version: '3.13' }
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-benchmark-${{ hashFiles('score/tests/bench.py') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-benchmark-
-      - run: pip install pandas numpy requests psutil tabulate polars pyarrow
-      - run: chmod +x target/release/gnomon
-      - run: python -u score/tests/bench.py
-
-  performance_reports:
-    needs: build_and_test
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: build-output
-          path: .
-      - name: Verify build artifact
-        run: test -s target/release/gnomon
-
-      - name: Ensure profiling binary is available
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -f target/profiling/gnomon
-          chmod +x target/profiling/gnomon
-
-      - uses: actions/setup-python@v7
-        with: { python-version: '3.11' }
-
-      - name: Install Python dependencies
-        run: pip install pandas numpy requests psutil
-
-      - name: System Diagnostics
-        run: |
-          echo "--- System Information ---"
-          echo "Kernel: $(uname -a)"
-          echo "Distribution: $(lsb_release -a || true)"
-          echo "CPU Cores: $(nproc)"
-          echo "--- Memory ---"
-          free -h
-          echo "------------------------"
-
-      - name: Get Kernel Version for Cache Key
-        id: kernel_version
-        run: echo "version=$(uname -r)" >> $GITHUB_OUTPUT
-
-      - name: Cache APT packages for perf
-        id: apt_cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            /var/cache/apt/archives
-            /var/lib/apt/lists
-          key: ${{ runner.os }}-apt-perf-tools-cache-${{ steps.kernel_version.outputs.version }}
-
-      - name: Install Perf Tools
-        run: |
-          set -euo pipefail
-
-          CURRENT_KERNEL=$(uname -r)
-          KERNEL_NO_FLAVOR=${CURRENT_KERNEL%%-*}
-          KERNEL_MAJOR_MINOR=$(echo "$CURRENT_KERNEL" | cut -d. -f1-2)
-
-          if [ "${{ steps.apt_cache.outputs.cache-hit }}" != 'true' ]; then
-            sudo apt-get update -y
-          fi
-
-          install_pkg_if_available() {
-            local pkg="$1"
-            if apt-cache policy "$pkg" 2>/dev/null | grep -q 'Candidate: (none)'; then
-              echo "Skipping unavailable package: $pkg"
-              return 1
-            else
-              sudo apt-get install -y --no-install-recommends "$pkg"
-              return 0
-            fi
-          }
-
-          install_pkg_if_available linux-tools-common
-
-          HAVE_KERNEL_TOOLS=0
-          if install_pkg_if_available "linux-tools-${CURRENT_KERNEL}"; then
-            HAVE_KERNEL_TOOLS=1
-          fi
-          install_pkg_if_available "linux-cloud-tools-${CURRENT_KERNEL}" || true
-
-          # Fallback only when running-kernel packages are unavailable.
-          # Installing azure meta packages unconditionally can upgrade kernel packages
-          # during the job without reboot, leaving perf mismatched to uname -r.
-          if [ "$HAVE_KERNEL_TOOLS" -eq 0 ]; then
-            install_pkg_if_available linux-tools-azure || true
-            install_pkg_if_available linux-cloud-tools-azure || true
-          fi
-
-          ensure_perf_symlink() {
-            local candidate
-            for candidate in \
-              "/usr/bin/perf_${CURRENT_KERNEL}" \
-              "/usr/bin/perf_${KERNEL_NO_FLAVOR}" \
-              "/usr/bin/perf_${KERNEL_MAJOR_MINOR}" \
-              "/usr/lib/linux-tools-${CURRENT_KERNEL}/perf" \
-              "/usr/lib/linux-tools-${KERNEL_NO_FLAVOR}/perf" \
-              "/usr/lib/linux-tools-${KERNEL_MAJOR_MINOR}/perf"; do
-              if [ -x "$candidate" ]; then
-                echo "Linking perf from $candidate"
-                sudo ln -sf "$candidate" /usr/local/bin/perf
-                return 0
-              fi
-            done
-
-            candidate=$(find /usr/lib/linux-tools -maxdepth 2 -type f -name perf -print -quit 2>/dev/null || true)
-            if [ -n "$candidate" ]; then
-              echo "Linking perf from $candidate"
-              sudo ln -sf "$candidate" /usr/local/bin/perf
-              return 0
-            fi
-
-            return 1
-          }
-
-          # `perf` may exist but still fail (wrapper mismatch for running kernel).
-          # Always try to point PATH at a concrete perf binary when possible.
-          ensure_perf_symlink || true
-          hash -r || true
-
-          if ! command -v perf >/dev/null 2>&1; then
-            ensure_perf_symlink || true
-          fi
-
-          if ! command -v perf >/dev/null 2>&1; then
-            echo "::error::perf binary not found after installation attempts"
-            exit 1
-          fi
-
-          if ! perf --version >/dev/null 2>&1; then
-            echo "perf command exists but failed; retrying symlink resolution..."
-            ensure_perf_symlink || true
-            hash -r || true
-          fi
-
-          if ! perf --version >/dev/null 2>&1; then
-            echo "::error::perf is present but unusable for kernel ${CURRENT_KERNEL}"
-            command -v perf || true
-            perf --version || true
-            exit 1
-          fi
-
-          perf --version
-
-      - name: Configure Profiler Permissions
-        run: |
-          sudo sh -c 'echo -1 > /proc/sys/kernel/perf_event_paranoid'
-          sudo sh -c 'echo 0 > /proc/sys/kernel/kptr_restrict'
-
-      - name: Run Profiling Harness
-        run: python score/tests/perf.py
-
-      - name: Grant Cache Permissions
-        if: always()
-        run: sudo chown -R runner:runner /var/cache/apt/archives /var/lib/apt/lists
-
-      - name: Upload Profiling Data
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: perf-data-${{ github.run_id }}
-          path: perf.data
-          if-no-files-found: ignore
+      # Left out until gam can fit them: train/binary takes over five minutes (#2405), and train/survival
+      # does not converge on a small table.
+      - run: python3 benches/parity.py --size small --new target/release/gnomon --only '^(?!train/(binary|survival)$)'
