@@ -20,27 +20,50 @@ curl -sSfL --retry 5 -o a.pvar.zst "https://www.dropbox.com/s/ngbo2xm5ojw9koy/al
 curl -sSfL --retry 5 -o a.psam "https://www.dropbox.com/scl/fi/u5udzzaibgyvxzfnjcvjc/hg38_corrected.psam?rlkey=oecjnk4vmbhc8b1p202l0ih4x&dl=1" &
 cat > choose.py <<'PY'
 """The first hundred scores of the PGS Catalog, by the SHA-256 of their id, with a GRCh38 file, both alleles and additive weights."""
-import gzip, hashlib, io, time, urllib.request
+import concurrent.futures, gzip, hashlib, http.client, time, urllib.error, urllib.request
 base = "https://ftp.ebi.ac.uk/pub/databases/spot/pgs/"
 def fetch(url):
-    for wait in (5, 20, 60, 0):
+    """The whole file, None if the server has none. A cut transfer goes on where it stopped."""
+    got = b""
+    for wait in (2, 5, 10, 20, 40, 60, 60, 60, 60, 60, 60, 0):
+        headers = {"User-Agent": "python-urllib"}
+        if got:
+            headers["Range"] = "bytes=%d-" % len(got)
         try:
-            return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "python-urllib"}), timeout=120).read()
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as answer:
+                if answer.status != 206:
+                    got = b""
+                try:
+                    while True:
+                        piece = answer.read1(1 << 20)
+                        if not piece:
+                            break
+                        got += piece
+                finally:
+                    size = answer.headers.get("Content-Range", "").rpartition("/")[2] or answer.headers.get("Content-Length")
+            if size is None or len(got) == int(size):
+                return got
         except urllib.error.HTTPError as error:
             if error.code == 404:
                 return None
-            time.sleep(wait)
-        except OSError:
-            time.sleep(wait)
-    return None
+        except (OSError, http.client.HTTPException):
+            pass
+        time.sleep(wait)
+    raise SystemExit("not loaded: " + url)
 ids = [line for line in fetch(base + "pgs_scores_list.txt").decode().split() if line.startswith("PGS")]
 ids.sort(key=lambda name: hashlib.sha256(name.encode()).hexdigest())
 print(len(ids), "scores in the catalog")
 taken, passed, places = [], [], set()
-for name in ids:
+def files():
+    where = lambda name: base + "scores/%s/ScoringFiles/Harmonized/%s_hmPOS_GRCh38.txt.gz" % (name, name)
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for start in range(0, len(ids), 12):
+            some = ids[start:start + 12]
+            yield from zip(some, pool.map(fetch, map(where, some)))
+            print(start + len(some), "looked at,", len(taken), "taken", flush=True)
+for name, packed in files():
     if len(taken) == 100:
         break
-    packed = fetch(base + "scores/%s/ScoringFiles/Harmonized/%s_hmPOS_GRCh38.txt.gz" % (name, name))
     if packed is None:
         passed.append(name + " no file"); continue
     text = gzip.decompress(packed).decode("utf-8", "replace")
