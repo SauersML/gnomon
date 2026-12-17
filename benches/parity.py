@@ -47,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import zipfile
 
 import parity_data
@@ -669,6 +670,12 @@ def self_check():
             found = compare_projection({"pcs": table_file(pc, [["p", "-0.4"], ["q", x]]), "quality": table_file(head, [right[0], last])},
                                        model + ".hwe.json", model + ".bed")
             assert [kind for kind in sorted(found) if found[kind][1]] == wrong, (x, last, found)
+        # A model from a .bed may name the alleles the other way round than a VCF does.
+        with open(model + ".vcf", "w") as out:
+            out.write("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tq\n1\t5\t.\tC\tA\t.\t.\t.\tGT:DS\t0/0:0.5\n"
+                      "1\t9\t.\tA\tC\t.\t.\t.\tGT:DS\t./.:.\n")
+        keys = [{"chromosome": "1", "position": s.pos, "alleles": s.alleles} for s in sites]
+        assert copies(model + ".vcf", keys) == [("q", [1.5, None])]
 
 
 def copies(genotypes, keys):
@@ -682,10 +689,11 @@ def copies(genotypes, keys):
                 person = line.split("\t")[-1]
             elif line[0] != "#":
                 fields = line.split("\t")
-                i = where.get((fields[0], int(fields[1]), fields[3], fields[4]))
                 dosage = fields[9].split(":")[1]
-                if i is not None and dosage != ".":
-                    found[i] = float(dosage)
+                for alleles, swapped in [((fields[3], fields[4]), False), ((fields[4], fields[3]), True)]:
+                    i = where.get((fields[0], int(fields[1])) + alleles)
+                    if i is not None and dosage != ".":
+                        found[i] = 2.0 - float(dosage) if swapped else float(dosage)
         return [(person, found)]
     people = [line.split()[1] for line in as_text(stem(genotypes) + ".fam")]
     width = (len(people) + 3) // 4
@@ -1190,9 +1198,12 @@ def main():
         session = Session(options, work)
         rows = []
         for case in chosen:
-            row = one_case(session, case, programs)
+            try:
+                row = one_case(session, case, programs)
+            except Exception:  # a fault of a check here; the other cases and all times still count
+                row = {"case": case.name, "size": case.size, "failed": True, "status": "BROKEN", "detail": traceback.format_exc()[-300:]}
             rows.append(row)
-            times = ["%s %.2f s" % (w, row[w]["wall"]) for w in PROGRAMS if w in row]
+            times = ["%s %s s" % (w, " ".join("%.2f" % x for x in row[w]["walls"])) for w in PROGRAMS if w in row]
             print("%-11s %-45s %s  %s" % (row["status"], case.name, "  ".join(times), (row.get("detail") or "")[:200]), flush=True)
             if options.json:
                 with open(options.json, "w") as out:
