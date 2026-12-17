@@ -26,7 +26,7 @@ use gnomon::map::ProjectRequest;
 use gnomon::map::main as map_cli;
 use gnomon::output::{parse_out_prefix, prefixed_path};
 use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
-use gnomon::terms::{Sex, infer_first_sample_sex, infer_sex_to_tsv, infer_sex_to_tsv_at};
+use gnomon::terms::{Sex, infer_first_sample_sex, infer_sex_to_tsv};
 
 /// The genome build a caller names, as the CLI's `--build` reads it.
 fn parse_build(value: Option<&str>) -> PyResult<Option<GenomeBuild>> {
@@ -122,7 +122,7 @@ fn score(
 /// `<out>.projection_scores.bin`, or beside the genotypes when `out` is not given.
 /// Returns the path of that file.
 #[pyfunction]
-#[pyo3(signature = (genotype_path, build = None, model = None, output_manifest = None, out = None, absent_is_reference = false))]
+#[pyo3(signature = (genotype_path, build = None, model = None, output_manifest = None, out = None, absent_is_reference = false, set_failed_calls_missing = false))]
 fn project(
     py: Python<'_>,
     genotype_path: String,
@@ -131,6 +131,7 @@ fn project(
     output_manifest: Option<String>,
     out: Option<String>,
     absent_is_reference: bool,
+    set_failed_calls_missing: bool,
 ) -> PyResult<String> {
     let prefix = parse_out(out.as_deref())?;
     let command = map_cli::MapCommand::Project(ProjectRequest {
@@ -140,6 +141,7 @@ fn project(
         scores_path: prefix.map(|prefix| prefixed_path(&prefix, "projection_scores.bin")),
         output_manifest: output_manifest.map(PathBuf::from),
         absent_is_reference,
+        set_failed_calls_missing,
     });
     let scores = py
         .detach(|| map_cli::run(command))
@@ -150,29 +152,22 @@ fn project(
 
 /// Infer every sample's sex in-process, writing the sex table.
 ///
-/// Mirrors `gnomon sex <GENOTYPE_PATH> [--build 37|38] [--out PREFIX]`. Returns
-/// the path of the table: `<out>.sex.tsv`, or a file beside the genotypes when
-/// `out` is not given.
+/// Mirrors `gnomon sex <GENOTYPE_PATH> [flags]`. Returns the path of the table:
+/// `<out>.sex.tsv`, or a file beside the genotypes when `out` is not given.
 #[pyfunction]
-#[pyo3(signature = (genotype_path, build = None, out = None))]
+#[pyo3(signature = (genotype_path, build = None, out = None, set_failed_calls_missing = false))]
 fn sex(
     py: Python<'_>,
     genotype_path: String,
     build: Option<String>,
     out: Option<String>,
+    set_failed_calls_missing: bool,
 ) -> PyResult<String> {
     let genome_build = parse_build(build.as_deref())?;
-    let prefix = parse_out(out.as_deref())?;
+    let output = parse_out(out.as_deref())?.map(|prefix| prefixed_path(&prefix, "sex.tsv"));
     let genotype_buf = PathBuf::from(genotype_path);
     let table = py
-        .detach(|| match prefix {
-            Some(prefix) => infer_sex_to_tsv_at(
-                &genotype_buf,
-                genome_build,
-                &prefixed_path(&prefix, "sex.tsv"),
-            ),
-            None => infer_sex_to_tsv(&genotype_buf, genome_build),
-        })
+        .detach(|| infer_sex_to_tsv(&genotype_buf, genome_build, set_failed_calls_missing, output.as_deref()))
         .map_err(|err| PyRuntimeError::new_err(format!("gnomon sex failed: {err}")))?;
 
     Ok(table.display().to_string())
@@ -192,7 +187,7 @@ fn infer_sex(
     let genome_build = parse_build(build.as_deref())?;
     let genotype_buf = PathBuf::from(genotype_path);
     let call = py
-        .detach(|| infer_first_sample_sex(&genotype_buf, genome_build))
+        .detach(|| infer_first_sample_sex(&genotype_buf, genome_build, false))
         .map_err(|err| PyRuntimeError::new_err(format!("gnomon infer_sex failed: {err}")))?;
 
     Ok(call.map(Sex::label))

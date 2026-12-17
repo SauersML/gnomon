@@ -8,7 +8,9 @@ use gnomon::output::{parse_out_prefix, prefixed_path};
 use gnomon::pipeline_error::PipelineError;
 use gnomon::score::blocks::BlockPartition;
 use gnomon::score::filesets::{genotype_table, named_table, strip_fileset_extension};
-use gnomon::score::genotype_convert::{ConvertOptions, InputFormat, detect_input_format, ensure_plink_format};
+use gnomon::score::genotype_convert::{
+    ConvertOptions, InputFormat, ensure_plink_format, require_input_format, without_format_extension,
+};
 use gnomon::score::run::{Options, score};
 use gnomon::score::types::{GenomicRegion, ScoreFiles};
 use gnomon::terms::Sex;
@@ -48,8 +50,7 @@ pub struct ScoreInputs {
     pub inferred_sex: Option<Sex>,
 
     /// Leave the calls of VCF, BCF and .pvar records missing whose FILTER is neither PASS nor
-    /// missing. Without this they count, and the run says how many there were. For the scores
-    /// only: `gnomon all` projects the samples and calls their sex from these calls all the same
+    /// missing. Without this they count, and the run says how many there were
     #[arg(long)]
     pub set_failed_calls_missing: bool,
 
@@ -81,19 +82,22 @@ impl ScoreInputs {
                 "--inferred-sex is for a consumer (DTC) text file, or a VCF or BCF with --panel. It is not used for '{genotypes}': leave --inferred-sex out."
             ));
         }
-        // A fileset that cannot be found gets its own error later.
-        let has_filter = || match format {
-            InputFormat::Vcf | InputFormat::Bcf => true,
-            InputFormat::Plink => resolve_filesets(path).map_or(true, |tables| gnomon::files::is_pgen_path(&tables[0])),
-            InputFormat::Dtc => false,
-        };
-        if self.set_failed_calls_missing && !has_filter() {
-            return Err(format!(
-                "--set-failed-calls-missing needs a VCF, BCF or .pgen: '{genotypes}' has no FILTER."
-            ));
+        if self.set_failed_calls_missing {
+            refuse_without_filter(path, format)?;
         }
         Ok(())
     }
+}
+
+/// Refuses `--set-failed-calls-missing` for genotypes without a FILTER.
+pub fn refuse_without_filter(genotypes: &Path, format: InputFormat) -> Result<(), String> {
+    let has_filter = match format {
+        InputFormat::Vcf | InputFormat::Bcf => true,
+        // A fileset that cannot be found gets its own error later.
+        InputFormat::Plink => resolve_filesets(genotypes).map_or(true, |tables| gnomon::files::is_pgen_path(&tables[0])),
+        InputFormat::Dtc => false,
+    };
+    if has_filter { Ok(()) } else { Err(gnomon::filters::no_filter(genotypes)) }
 }
 
 #[derive(Args, Debug)]
@@ -202,12 +206,7 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         )
         .into());
     }
-    let input_format = detect_input_format(&args.genotypes).ok_or_else(|| {
-        format!(
-            "Could not determine input format for '{}'. Expected PLINK (.bed/.bim/.fam), VCF (.vcf, .vcf.gz), BCF (.bcf), or DTC text (.txt).",
-            args.genotypes.display()
-        )
-    })?;
+    let input_format = require_input_format(&args.genotypes)?;
 
     args.inputs.refuse_unused(&args.genotypes, input_format)?;
     let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
@@ -308,7 +307,7 @@ fn open_variants(args: &ScoreArgs) -> Result<Box<dyn CallSource>, PipelineError>
     if let Some(genome) = args.inputs.reference.as_deref() {
         source = source.with_reference(genome)?;
     }
-    Ok(Box::new(if args.inputs.set_failed_calls_missing { source.failed_calls_missing() } else { source }))
+    Ok(Box::new(source.failed_calls_missing(args.inputs.set_failed_calls_missing)))
 }
 
 /// The prefix of the PLINK fileset that the consumer file, or for --panel the VCF or BCF, of `args` is
@@ -378,19 +377,6 @@ fn default_output_path(genotypes: &Path, scores: &str) -> PathBuf {
     local_dir(genotypes).join(name)
 }
 
-/// The path of a VCF, BCF or consumer file without the extension of its format.
-fn without_format_extension(path: &Path) -> PathBuf {
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let lower = name.to_ascii_lowercase();
-    [".vcf.bgz", ".vcf.gz", ".bcf.bgz", ".bcf.gz", ".vcf", ".bcf", ".txt", ".csv"]
-        .iter()
-        .find(|extension| lower.ends_with(**extension) && lower.len() > extension.len())
-        .map_or_else(
-            || path.to_path_buf(),
-            |extension| path.with_file_name(&name[..name.len() - extension.len()]),
-        )
-}
-
 /// Where a run whose files are named after `prefix` keeps its caches.
 pub fn cache_dir_beside(prefix: &Path) -> PathBuf {
     local_dir(prefix).join("gnomon_score_cache")
@@ -433,8 +419,7 @@ fn open_filesets(tables: &[PathBuf], failed_missing: bool) -> Result<Box<dyn Cal
     if !gnomon::files::is_pgen_path(&tables[0]) {
         return Ok(Box::new(BedCalls::open(tables)?));
     }
-    let source = PgenCalls::open(tables)?;
-    Ok(Box::new(if failed_missing { source.failed_calls_missing() } else { source }))
+    Ok(Box::new(PgenCalls::open(tables)?.failed_calls_missing(failed_missing)))
 }
 
 /// The genotype tables, `.bed` or `.pgen`, of the PLINK filesets that `path` means, each checked
@@ -788,6 +773,8 @@ mod tests {
             ("/data/person.vcf.gz", "/data/person_w.sscore"),
             ("/data/person.chr1.BCF", "/data/person.chr1_w.sscore"),
             ("genome.txt", "./genome_w.sscore"),
+            ("/data/genome.txt.gz", "/data/genome_w.sscore"),
+            ("/data/genome.zip", "/data/genome_w.sscore"),
             ("gs://bucket/person.vcf.bgz", "./person_w.sscore"),
             ("/data/.vcf", "/data/.vcf_w.sscore"),
             ("/data/arrays.chr22", "/data/arrays.chr22_w.sscore"),

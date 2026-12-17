@@ -23,9 +23,11 @@ use gnomon::calibrate::table::{has_survival_columns, load_prediction_table, load
 use gnomon::map::{LdWindow, ProjectRequest};
 use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
-use gnomon::score::genotype_convert::{ConvertOptions, InputFormat, detect_input_format, ensure_plink_format};
+use gnomon::score::genotype_convert::{
+    ConvertOptions, InputFormat, detect_input_format, ensure_plink_format, without_format_extension,
+};
 use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
-use gnomon::terms::{Sex, infer_sex_to_tsv, infer_sex_to_tsv_at};
+use gnomon::terms::{Sex, infer_sex_to_tsv};
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -99,6 +101,11 @@ struct GenotypeArgs {
     /// Reference genome FASTA for consumer (DTC) text input [default: downloaded]
     #[arg(long, value_name = "FASTA")]
     reference: Option<PathBuf>,
+
+    /// Leave the calls of VCF, BCF and .pvar records missing whose FILTER is neither PASS nor
+    /// missing. Without this they count, and the run says how many there were
+    #[arg(long)]
+    set_failed_calls_missing: bool,
 }
 
 impl GenotypeArgs {
@@ -110,8 +117,12 @@ impl GenotypeArgs {
         panel: Option<&Path>,
         inferred_sex: Option<Sex>,
     ) -> Result<bool, Box<dyn Error>> {
+        let format = detect_input_format(&self.genotypes);
+        if self.set_failed_calls_missing && let Some(format) = format {
+            score_main::refuse_without_filter(&self.genotypes, format)?;
+        }
         let reference = self.reference.take();
-        if detect_input_format(&self.genotypes) != Some(InputFormat::Dtc) {
+        if format != Some(InputFormat::Dtc) {
             if reference.is_some() {
                 let genotypes = self.genotypes.display();
                 return Err(format!("--reference is for a consumer (DTC) text file, which '{genotypes}' is not: leave it out.").into());
@@ -132,7 +143,7 @@ impl GenotypeArgs {
         };
         let fileset = ensure_plink_format(&self.genotypes, &options).map_err(|err| err as Box<dyn Error>)?;
         let file = std::mem::replace(&mut self.genotypes, fileset);
-        self.out.get_or_insert(file.with_extension(""));
+        self.out.get_or_insert(without_format_extension(&file));
         // Without a stated build the positions were lifted to GRCh38.
         self.build.get_or_insert(GenomeBuild::Grch38);
         Ok(true)
@@ -165,7 +176,7 @@ impl ProjectArgs {
         panel: Option<&Path>,
         inferred_sex: Option<Sex>,
     ) -> CliResult {
-        let model = self.input.genotypes.with_extension("hwe.json");
+        let model = prefixed_path(&without_format_extension(&self.input.genotypes), "hwe.json");
         if self.input.convert_consumer_file(panel, inferred_sex)? {
             self.model
                 .get_or_insert_with(|| model.to_string_lossy().into_owned());
@@ -487,6 +498,7 @@ fn run_project(mut args: ProjectArgs) -> CliResult {
         scores_path: args.input.out.map(|prefix| prefixed_path(&prefix, "projection_scores.bin")),
         output_manifest: args.output_manifest,
         absent_is_reference: args.absent_is_reference,
+        set_failed_calls_missing: args.input.set_failed_calls_missing,
     }))?;
     println!("{}", scores.display());
     Ok(())
@@ -494,14 +506,8 @@ fn run_project(mut args: ProjectArgs) -> CliResult {
 
 fn run_sex(mut args: GenotypeArgs) -> CliResult {
     args.convert_consumer_file(None, None)?;
-    let table = match args.out {
-        Some(prefix) => infer_sex_to_tsv_at(
-            &args.genotypes,
-            args.build,
-            &prefixed_path(&prefix, "sex.tsv"),
-        )?,
-        None => infer_sex_to_tsv(&args.genotypes, args.build)?,
-    };
+    let output = args.out.map(|prefix| prefixed_path(&prefix, "sex.tsv"));
+    let table = infer_sex_to_tsv(&args.genotypes, args.build, args.set_failed_calls_missing, output.as_deref())?;
     println!("{}", table.display());
     Ok(())
 }

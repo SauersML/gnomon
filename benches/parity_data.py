@@ -75,24 +75,53 @@ def vcf_text(sites, chroms, people, dosage=None):
     return "".join(out)
 
 
+def as_callers_write(root, sites, chroms, people):
+    """The calls of joined.vcf in two forms that say the same. unread.vcf has 0/0 where a call is missing, as joint calling
+    writes for people without reads, with a DP of 0 or a GP of zeros. The GP of phred.vcf is phred-scaled, as in DRAGEN's
+    files: 0 for the genotype that is right and more for the others."""
+    for name, says, right, others in [("unread", "Genotype probabilities", "1", "0"),
+                                      ("phred", "Phred-scaled posterior probabilities for genotypes", "0.0014", "40.5")]:
+        more = '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Reads">\n##FORMAT=<ID=GP,Number=G,Type=Float,Description="%s">\n' % says
+        out = [vcf_header(chroms, people, ["GT"]).replace("#CHROM", more + "#CHROM", 1)]
+        for s in sites:
+            count = len(s.alleles)
+            genotypes = {1: [(a,) for a in range(count)], 2: [(a, b) for b in range(count) for a in range(b + 1)]}
+            columns = [s.chrom, str(s.pos), s.id, s.alleles[0], ",".join(s.alleles[1:]), ".", "PASS", ".", "GT:DP:GP"]
+            for i, call in enumerate(s.calls):
+                if call is not None:
+                    columns.append("%s:30:%s" % (gt(call), ",".join(right if g == call else others for g in genotypes[len(call)])))
+                elif name == "phred":
+                    columns.append("./.:0:.")
+                else:
+                    columns.append("0/0:0:." if i % 2 else "0/0:30:" + ",".join(["0"] * len(genotypes[2])))
+            out.append("\t".join(columns) + "\n")
+        write("%s/%s.vcf" % (root, name), "".join(out))
+
+
 def typed_string(text):
     data = text.encode()
     head = bytes([len(data) << 4 | 7]) if len(data) < 15 else bytes([0xF7, 0x11, len(data)])
     return head + data
 
 
-def bcf_bytes(sites, chroms, people):
-    header = vcf_header(chroms, people, ["GT"]).encode() + b"\0"
+def bcf_bytes(sites, chroms, people, dosage=None):
+    """dosage is as vcf_text takes it, for sites of one ALT."""
+    fields = ["GT"] if dosage is None else ["GT", "DS"]
+    header = vcf_header(chroms, people, fields).encode() + b"\0"
     out = [b"BCF\2\2", struct.pack("<I", len(header)), header]
     for s in sites:
         shared = struct.pack("<iiiIII", chroms.index(s.chrom), s.pos - 1, len(s.alleles[0]), 0x7F800001,
-                             len(s.alleles) << 16, 1 << 24 | len(people))
+                             len(s.alleles) << 16, len(fields) << 24 | len(people))
         shared += typed_string(s.id) + b"".join(map(typed_string, s.alleles)) + b"\x11\0"
         values = bytearray()
         for call in s.calls:
             pair = [0, 0] if call is None else [(a + 1) << 1 for a in call]
             values += bytes(pair if len(pair) == 2 else pair + [0x81])
         individual = b"\x11\1\x21" + bytes(values)  # GT is entry 1 of the string dictionary, after PASS
+        if dosage is not None:
+            doses = [dosage[s.id, i] for i in range(len(people))]
+            individual += b"\x11\2\x15" + b"".join(
+                struct.pack("<I", 0x7F800001) if d is None else struct.pack("<f", d / 1000.0) for d in doses)
         out.append(struct.pack("<II", len(shared), len(individual)) + shared + individual)
     return b"".join(out)
 
@@ -561,6 +590,41 @@ def haploid(root):
                      lambda site, _, i: dose((site, i)) if (site, i) in called else None)
 
 
+def limits(root):
+    """Scores worked out by hand, of people named after what is unusual about their dosages. A dosage above
+    two copies by more than its rounding is missing, and so is one of a person with three alleles. A GT of
+    "." states no ploidy, and one of a single allele is of two copies alike. Dosages count to nine decimals.
+    The files `men` and `phred` are on other scales. `named_phred` says so in its header, and its GT counts."""
+    def vcf(name, fields, people, records):
+        head = vcf_header(["1", "X"], people, fields)
+        if "GP" in fields:
+            head = head.replace("#CHROM", '##FORMAT=<ID=GP,Number=G,Type=Float,Description="Genotype posteriors">\n#CHROM')
+        write("%s/%s.vcf" % (root, name), head + "".join(
+            "%s\t%d\t.\t%s\t%s\t.\tPASS\t.\t%s\t%s\n" % (chrom, pos, ref, alt, ":".join(fields), "\t".join(calls.split()))
+            for chrom, pos, ref, alt, calls in records))
+
+    vcf("limits", ["GT", "DS"], ["plain", "above", "three", "rounded", "digits"], [
+        ("1", 1000, "A", "G", "0/1:0.9 0/1:2.5 0/1/1:0.9 0/1:2.000001 0/1:0.1234567894"),
+        ("1", 2000, "C", "T,G", "0/1:0.5,0.3 0/1:1.52,0.50 0/1/1:0.5,0.3 0/1:1.51,0.50 0/1:0.3333333333,0.3333333333"),
+        ("1", 3000, "A", "C", ".:1.4 .:2.4 1:0.7 0/1:1 0/1:0.0000000005")])
+    native_scores(root + "/limits.tsv", [("1:1000", "G", "A"), ("1:1000", "A", "G"), ("1:2000", "C", "T"), ("1:3000", "C", "A")],
+                  ["ALT", "REF"], [["1", ""], ["", "1"], ["", "2"], ["1", ""]])
+    write(root + "/limits.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\tREF_AVG\tREF_MISSING_PCT\n"
+          "plain\t1.15\t0\t1.75\t0\nabove\t0\t100\t0\t100\nthree\t1.4\t50\t0\t100\n"
+          "rounded\t1.5\t0\t0\t0\ndigits\t0.0617283945\t0\t2.2716049395\t0\n")
+    vcf("men", ["GT", "DS"], ["woman", "man"], [("X", 5000000, "A", "G", "0/1:1 1:1.9")])
+    vcf("phred", ["GT", "GP"], ["one", "two"], [("X", 5000000, "A", "G", "0/1:30,0,40 0/0:0,30,60")])
+    with open(root + "/phred.vcf") as made:
+        write(root + "/named_phred.vcf", made.read().replace("Genotype posteriors", "Phred-scaled genotype posteriors"))
+    write(root + "/named_phred.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\none\t1\t0\ntwo\t0\t0\n")
+    native_scores(root + "/x_site.tsv", [("X:5000000", "G", "A")], ["ALT"], [["1"]])
+
+    # PLINK's own chromosome for the pseudoautosomal part of X.
+    write_bed(root + "/par", [Site("25", 1000000, ["A", "G"], [(0, 0), (0, 1), (1, 1)])], ["ref", "het", "alt"], [2, 2, 2])
+    native_scores(root + "/par.tsv", [("X:1000000", "G", "A")], ["ALT"], [["1"]])
+    write(root + "/par.expected", "#IID\tALT_AVG\tALT_MISSING_PCT\nref\t0\t0\nhet\t1\t0\nalt\t2\t0\n")
+
+
 def insertions(root):
     """One position with 40 insertions into the same repeat. A .bim does not say which allele is REF, so C and CA may be a
     deletion too. Someone with CA twice then has two copies or none, and the row can only be left out."""
@@ -729,13 +793,16 @@ def small(root):
     dosages = {(s.id, i): None if call is None else min(2000, max(0, 1000 * sum(call) + noise.choice([0, 0, -70, 49, 131])))
                for s in biallelic for i, call in enumerate(s.calls)}
     write(root + "/dosage.vcf", vcf_text(biallelic, chroms[:3], people, dosages))
+    bgzf(root + "/dosage.bcf", bcf_bytes(biallelic, chroms[:3], people, dosages))
     small_scores(root, rng, sites, people, dosages)
     known(root)
+    limits(root)
     haploid(root)
     insertions(root)
     carriers(root, 256, 400)
     phased(root)
     uncarried(root)
+    as_callers_write(root, sites, chroms, people)
 
     listed = biallelic[::2]
     half = [i for i in range(n) if i // POPULATIONS // 2 % 2]  # of both sexes
@@ -846,6 +913,33 @@ def interleave(low, high, n):
         wide[0::2], wide[1::2] = plane.translate(SPREAD[0]), plane.translate(SPREAD[1])
         out |= int.from_bytes(wide, "little") << shift
     return out.to_bytes(2 * ((n + 7) // 8), "little")[:(n + 3) // 4]
+
+
+def real(root, name, source):
+    """A score file as the PGS Catalog serves it, and 40 women called at its sites. Half of the sites have the
+    effect allele as REF, and some calls are missing."""
+    rng, people = random.Random(name), ["woman%d" % i for i in range(40)]
+    with open(source, "rb") as packed, open("%s/%s.txt.gz" % (root, name), "wb") as out:
+        out.write(packed.read())
+    with gzip.open(source, "rt", encoding="utf-8") as text:
+        head, *lines = [l.rstrip("\n").split("\t") for l in text if l[0] != "#"]
+    rows, sites = [dict(zip(head, l)) for l in lines], {}
+    for r in rows:
+        common = rng.random()
+        site = Site(r["hm_chr"], int(r["hm_pos"]), [r["effect_allele"], r["other_allele"]][::rng.choice([1, -1])], [
+            None if rng.random() < 0.02 else (int(rng.random() < common), int(rng.random() < common)) for _ in people])
+        assert set("".join(site.alleles)) <= set(BASES)
+        sites[site.id] = site
+    assert len(sites) == len(rows)
+    write_bed("%s/%s" % (root, name), sorted(sites.values(), key=lambda s: (int(s.chrom) if s.chrom.isdigit() else 23, s.pos)),
+              people, [2] * len(people))
+
+    def copies(site, allele, i):
+        call = sites[site].calls[i]
+        return None if call is None else 1000 * call.count(sites[site].alleles.index(allele))
+
+    exact_scores("%s/%s.expected" % (root, name), [("%s:%s" % (r["hm_chr"], r["hm_pos"]), r["effect_allele"], r["other_allele"])
+                                                   for r in rows], [name], [[r["effect_weight"]] for r in rows], people, copies)
 
 
 def cohort(prefix, rng, n, autosomal, sex_chromosomes=False, rare=lambda pos: False):
