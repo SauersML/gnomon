@@ -872,7 +872,7 @@ impl Columns for VcfColumns<'_> {
         for first in (0..people).step_by(DOSED) {
             let columns = starts[first..].first_chunk::<DOSED>().filter(|_| usual);
             let read = columns.map_or(0, |starts| doses.set(first, doses_of_columns(self.columns, starts)));
-            for person in (first..people.min(first + DOSED)).filter(|person| read >> (person - first) & 1 == 0) {
+            for person in unread(read, first, people) {
                 let column = &self.columns[starts[person] as usize..starts[person + 1] as usize - 1];
                 match Some(column).filter(|_| usual).and_then(short_ds) {
                     Some(dose) => doses.digits[person] = dose,
@@ -955,31 +955,27 @@ impl Columns for BcfColumns<'_> {
         };
         let gt = gt.map(|gt| GenotypeSeries::of(gt, people)).transpose().map_err(|err| err.to_string())?;
         let mut doses = Doses::new(rule, people, digits);
-        let mut read = 0;
-        for person in 0..people {
-            if person % DOSED == 0 {
-                read = usual.map_or(0, |(alleles, dosages)| {
-                    let alleles = eight_from(alleles, person, [0; 2]);
-                    let dosages = eight_from(dosages, person, [0; 4]).map(f32::from_le_bytes);
-                    doses.set(person, doses_of_floats(alleles, dosages))
-                });
+        for first in (0..people).step_by(DOSED) {
+            let read = usual.map_or(0, |(alleles, dosages)| {
+                let alleles = eight_from(alleles, first, [0; 2]);
+                let dosages = eight_from(dosages, first, [0; 4]).map(f32::from_le_bytes);
+                doses.set(first, doses_of_floats(alleles, dosages))
+            });
+            for person in unread(read, first, people) {
+                doses.count(
+                    person,
+                    |alt, most| gt.as_ref().map(|gt| series_call(gt, person, alt, most)).transpose(),
+                    |field, values| {
+                        let Some(series) = [ds, gp][field] else {
+                            return Ok(());
+                        };
+                        for value in series.numbers(person).map_err(|err| err.to_string())? {
+                            values.push(value.map(|value| Dose::from_f32(value as f32)).transpose()?);
+                        }
+                        Ok(())
+                    },
+                )?;
             }
-            if read >> (person % DOSED) & 1 == 1 {
-                continue;
-            }
-            doses.count(
-                person,
-                |alt, most| gt.as_ref().map(|gt| series_call(gt, person, alt, most)).transpose(),
-                |field, values| {
-                    let Some(series) = [ds, gp][field] else {
-                        return Ok(());
-                    };
-                    for value in series.numbers(person).map_err(|err| err.to_string())? {
-                        values.push(value.map(|value| Dose::from_f32(value as f32)).transpose()?);
-                    }
-                    Ok(())
-                },
-            )?;
         }
         Ok(doses.odd)
     }
@@ -1100,6 +1096,18 @@ impl<'d> Doses<'d> {
         }
         Ok(())
     }
+}
+
+/// Those of the [`DOSED`] people from `first` on, as far as there are `people`, for whom `read` has no bit.
+#[inline]
+fn unread(read: u8, first: usize, people: usize) -> impl Iterator<Item = usize> {
+    let mut left = !u32::from(read) & ((1 << (people - first).min(DOSED)) - 1);
+    // Mostly there is nobody, which takes one look and not one for each person.
+    std::iter::from_fn(move || {
+        let place = left.trailing_zeros();
+        left &= left.wrapping_sub(1);
+        (place < u32::BITS).then(|| first + place as usize)
+    })
 }
 
 /// The values of the people from `first` on, with `none` for each that is past the last.
@@ -2201,6 +2209,20 @@ mod tests {
         let log = requests.lock().expect("log").clone();
         let ends = log.iter().filter(|(path, range)| path == "/calls.vcf.gz" && range.is_some_and(|(_, end)| end + 1 >= len)).count();
         assert_eq!(ends, 1, "{log:?}");
+    }
+
+    #[test]
+    fn whoever_is_not_read_among_eight_is_told() {
+        for (read, first, people, told) in [
+            (0xff, 0, 8, &[][..]),
+            (0xff, 16, 19, &[]),
+            (0b1111_1000, 16, 19, &[16, 17, 18]),
+            (0b0111_1010, 8, 100, &[8, 10, 15]),
+            (0, 0, 8, &[0, 1, 2, 3, 4, 5, 6, 7]),
+            (0, 40, 41, &[40]),
+        ] {
+            assert_eq!(unread(read, first, people).collect::<Vec<_>>(), told, "{read:b} from {first} of {people}");
+        }
     }
 
     /// Two positions of a large file take a small part of it once a pass has kept its places.
