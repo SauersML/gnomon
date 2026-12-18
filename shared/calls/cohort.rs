@@ -60,6 +60,17 @@ impl Cohort {
         Self { folder: folder.to_path_buf(), first, others, needed: None, unit, highest: Vec::new(), failed_filters: None }
     }
 
+    /// Whether the first kind, which has to be filesets, lists every chromosome that the others do. Says then
+    /// which files are not used.
+    pub(super) fn first_suffices(&mut self) -> Result<bool, PipelineError> {
+        self.first.1.loci()?;
+        let (needed, said) = self.choose()?;
+        if needed.is_empty() {
+            eprintln!("> {}: {said}.", self.folder.display());
+        }
+        Ok(needed.is_empty())
+    }
+
     /// Takes in what a pass over the first kind has found. The first such pass settles which filesets are read,
     /// and says so.
     fn begin(&mut self) -> Result<(), PipelineError> {

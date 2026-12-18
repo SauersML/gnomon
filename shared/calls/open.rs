@@ -81,27 +81,49 @@ impl Named {
         pgen: fn(PgenCalls) -> PgenCalls,
         variants: &dyn Fn(VariantCalls) -> Result<VariantCalls, PipelineError>,
     ) -> Result<Box<dyn CallSource>, PipelineError> {
-        let beds = move |prefixes: &[PathBuf]| -> Opened {
-            if failed_missing { Err(PipelineError::Compute(no_filter(&prefixes[0]))) } else { Ok(Box::new(BedCalls::open(prefixes)?)) }
-        };
-        let pgens = move |prefixes: &[PathBuf]| -> Opened {
-            Ok(Box::new(pgen(PgenCalls::open(prefixes)?).failed_calls_missing(failed_missing)))
-        };
         Ok(match self {
-            Self::Bed(prefixes) => beds(prefixes)?,
-            Self::Pgen(prefixes) => pgens(prefixes)?,
+            Self::Bed(prefixes) if failed_missing => return Err(PipelineError::Compute(no_filter(&prefixes[0]))),
+            Self::Bed(prefixes) => Box::new(BedCalls::open(prefixes)?),
+            Self::Pgen(prefixes) => Box::new(pgen(PgenCalls::open(prefixes)?).failed_calls_missing(failed_missing)),
             Self::Variants(path) => Box::new(variants(VariantCalls::open(path)?)?.failed_calls_missing(failed_missing)),
-            Self::Several { folder, kinds } => {
-                let others = kinds[1..].iter().filter_map(|kind| match kind {
-                    Self::Bed(prefixes) => Some(Filesets { members: BED, prefixes: prefixes.clone(), open: Box::new(beds) }),
-                    Self::Pgen(prefixes) => Some(Filesets { members: PGEN, prefixes: prefixes.clone(), open: Box::new(pgens) }),
-                    // Those come first.
-                    Self::Variants(_) | Self::Several { .. } => None,
-                });
-                let first = (kinds[0].files(), kinds[0].open(failed_missing, pgen, variants)?);
-                Box::new(Cohort::new(folder, first, others.collect()))
-            }
+            Self::Several { folder, kinds } => Box::new(Self::cohort(folder, kinds, failed_missing, pgen, variants)?),
         })
+    }
+
+    /// The cohort of a `folder` with files of several `kinds`.
+    fn cohort(
+        folder: &Path,
+        kinds: &[Self],
+        failed_missing: bool,
+        pgen: fn(PgenCalls) -> PgenCalls,
+        variants: &dyn Fn(VariantCalls) -> Result<VariantCalls, PipelineError>,
+    ) -> Result<Cohort, PipelineError> {
+        let filesets = |prefixes: &[PathBuf], members: [&'static str; 3], kind: fn(Vec<PathBuf>) -> Self| Filesets {
+            members,
+            prefixes: prefixes.to_vec(),
+            open: Box::new(move |some: &[PathBuf]| -> Opened { kind(some.to_vec()).open(failed_missing, pgen, &|calls| Ok(calls)) }),
+        };
+        let others = kinds[1..].iter().filter_map(|kind| match kind {
+            Self::Bed(prefixes) => Some(filesets(prefixes, BED, Self::Bed)),
+            Self::Pgen(prefixes) => Some(filesets(prefixes, PGEN, Self::Pgen)),
+            // Those come first.
+            Self::Variants(_) | Self::Several { .. } => None,
+        });
+        let first = (kinds[0].files(), kinds[0].open(failed_missing, pgen, variants)?);
+        Ok(Cohort::new(folder, first, others.collect()))
+    }
+
+    /// The one kind that gives every chromosome, which of several is the first if its filesets list all of them.
+    /// What a VCF beside filesets holds only a pass tells.
+    pub(crate) fn sole(&self) -> Result<Option<&Self>, PipelineError> {
+        match self {
+            Self::Several { folder, kinds } if !self.has_variant_files() => {
+                let mut cohort = Self::cohort(folder, kinds, false, PgenCalls::hard_calls, &|calls| Ok(calls))?;
+                Ok(cohort.first_suffices()?.then_some(&kinds[0]))
+            }
+            Self::Several { .. } => Ok(None),
+            one => Ok(Some(one)),
+        }
     }
 }
 

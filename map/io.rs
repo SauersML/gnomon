@@ -21,11 +21,11 @@ impl GenotypeDataset {
     pub fn open(path: &Path) -> Result<Self, PipelineError> {
         let directory = path.is_dir().then_some(path);
         let named = named(path)?;
-        Ok(match &named {
-            Named::Bed(prefixes) => Self::Fileset(FilesetDataset::of_beds(prefixes, directory)?),
-            Named::Pgen(prefixes) => Self::Fileset(FilesetDataset::of_pgens(prefixes, directory)?),
-            Named::Variants(path) => Self::Variants(VcfLikeDataset::open(path)?),
-            Named::Several { folder, .. } => Self::Variants(VcfLikeDataset::of(folder, named.open_dosages(false, None)?)),
+        Ok(match named.sole()? {
+            Some(Named::Bed(prefixes)) => Self::Fileset(FilesetDataset::of_beds(prefixes, directory)?),
+            Some(Named::Pgen(prefixes)) => Self::Fileset(FilesetDataset::of_pgens(prefixes, directory)?),
+            Some(Named::Variants(path)) => Self::Variants(VcfLikeDataset::open(path)?),
+            Some(Named::Several { .. }) | None => Self::Variants(VcfLikeDataset::of(path, named.open_dosages(false, None)?)),
         })
     }
 
