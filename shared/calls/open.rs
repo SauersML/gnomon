@@ -1,6 +1,6 @@
 //! Opens genotypes by the path that names them.
 
-use super::cohort::Cohort;
+use super::cohort::{Cohort, Filesets, Opened};
 use super::{BedCalls, CallSource, PgenCalls, VariantCalls};
 use crate::files::{has_variant_extension, is_gcs_path, is_remote_path, list_folder, open_object};
 use crate::filters::no_filter;
@@ -8,6 +8,10 @@ use crate::pipeline_error::PipelineError;
 use crate::reader::VariantFile;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// The extensions of a fileset's files with the calls, with the variants and with the people.
+const BED: [&str; 3] = ["bed", "bim", "fam"];
+const PGEN: [&str; 3] = ["pgen", "pvar", "psam"];
 
 /// What a path names.
 #[derive(Debug, PartialEq, Eq)]
@@ -51,20 +55,21 @@ impl Named {
         self.kinds().iter().any(|kind| !matches!(kind, Self::Variants(_)))
     }
 
-    /// Whether all of its records say which filters they failed.
+    /// Whether the records of its first kind say which filters they failed. PLINK 1 filesets after that refuse to
+    /// be opened without the calls that failed one, once a chromosome is needed from them.
     pub fn has_filter(&self) -> bool {
-        !self.kinds().iter().any(|kind| matches!(kind, Self::Bed(_)))
+        !matches!(self.kinds()[0], Self::Bed(_))
     }
 
     /// Opens its hard calls.
     pub fn open_hard_calls(&self) -> Result<Box<dyn CallSource>, PipelineError> {
-        self.open(false, &PgenCalls::hard_calls, &|calls| Ok(calls.hard_calls()))
+        self.open(false, PgenCalls::hard_calls, &|calls| Ok(calls.hard_calls()))
     }
 
     /// Opens its calls with the dosages they hold. Those inside the blocks of a gVCF take their bases from
     /// the genome at `reference`. The calls of records that failed a filter are missing when `failed_missing`.
     pub fn open_dosages(&self, failed_missing: bool, reference: Option<&Path>) -> Result<Box<dyn CallSource>, PipelineError> {
-        self.open(failed_missing, &|calls| calls, &|calls| match reference {
+        self.open(failed_missing, |calls| calls, &|calls| match reference {
             Some(genome) => calls.with_reference(genome),
             None => Ok(calls),
         })
@@ -73,19 +78,28 @@ impl Named {
     fn open(
         &self,
         failed_missing: bool,
-        pgen: &dyn Fn(PgenCalls) -> PgenCalls,
+        pgen: fn(PgenCalls) -> PgenCalls,
         variants: &dyn Fn(VariantCalls) -> Result<VariantCalls, PipelineError>,
     ) -> Result<Box<dyn CallSource>, PipelineError> {
+        let beds = move |prefixes: &[PathBuf]| -> Opened {
+            if failed_missing { Err(PipelineError::Compute(no_filter(&prefixes[0]))) } else { Ok(Box::new(BedCalls::open(prefixes)?)) }
+        };
+        let pgens = move |prefixes: &[PathBuf]| -> Opened {
+            Ok(Box::new(pgen(PgenCalls::open(prefixes)?).failed_calls_missing(failed_missing)))
+        };
         Ok(match self {
-            Self::Bed(prefixes) => Box::new(BedCalls::open(prefixes)?),
-            Self::Pgen(prefixes) => Box::new(pgen(PgenCalls::open(prefixes)?).failed_calls_missing(failed_missing)),
+            Self::Bed(prefixes) => beds(prefixes)?,
+            Self::Pgen(prefixes) => pgens(prefixes)?,
             Self::Variants(path) => Box::new(variants(VariantCalls::open(path)?)?.failed_calls_missing(failed_missing)),
             Self::Several { folder, kinds } => {
-                let mut opened = Vec::with_capacity(kinds.len());
-                for kind in kinds {
-                    opened.push((kind.files(), kind.open(failed_missing, pgen, variants)?));
-                }
-                Box::new(Cohort::new(folder, opened)?)
+                let others = kinds[1..].iter().filter_map(|kind| match kind {
+                    Self::Bed(prefixes) => Some(Filesets { members: BED, prefixes: prefixes.clone(), open: Box::new(beds) }),
+                    Self::Pgen(prefixes) => Some(Filesets { members: PGEN, prefixes: prefixes.clone(), open: Box::new(pgens) }),
+                    // Those come first.
+                    Self::Variants(_) | Self::Several { .. } => None,
+                });
+                let first = (kinds[0].files(), kinds[0].open(failed_missing, pgen, variants)?);
+                Box::new(Cohort::new(folder, first, others.collect()))
             }
         })
     }
@@ -94,26 +108,22 @@ impl Named {
 /// Opens the hard calls of the genotypes that `path` names. The calls of records that failed a filter are
 /// missing when `failed_missing`, which PLINK 1 filesets cannot say.
 pub fn open_hard_calls(path: &Path, failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
-    open(path, failed_missing, &PgenCalls::hard_calls, &|calls| Ok(calls.hard_calls()))
+    open(path, failed_missing, PgenCalls::hard_calls, &|calls| Ok(calls.hard_calls()))
 }
 
 /// Opens the genotypes at `path` as [`open_hard_calls`] does, but with the dosages they hold, and with the
 /// rows inside a gVCF's blocks also where no genome gives the base.
 pub(crate) fn open_to_project(path: &Path, failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
-    open(path, failed_missing, &|calls| calls, &|calls| Ok(calls.with_unknown_bases()))
+    open(path, failed_missing, |calls| calls, &|calls| Ok(calls.with_unknown_bases()))
 }
 
 fn open(
     path: &Path,
     failed_missing: bool,
-    pgen: &dyn Fn(PgenCalls) -> PgenCalls,
+    pgen: fn(PgenCalls) -> PgenCalls,
     variants: &dyn Fn(VariantCalls) -> Result<VariantCalls, PipelineError>,
 ) -> Result<Box<dyn CallSource>, PipelineError> {
-    let named = named(path)?;
-    if failed_missing && !named.has_filter() {
-        return Err(PipelineError::Compute(no_filter(path)));
-    }
-    named.open(failed_missing, pgen, variants)
+    named(path)?.open(failed_missing, pgen, variants)
 }
 
 /// What `path`, local or remote, names: a VCF or BCF file by its name, a PLINK 1 or PLINK 2 fileset by any
@@ -155,8 +165,8 @@ pub fn named(path: &Path) -> Result<Named, PipelineError> {
 /// `named`, which `path` names, unless a file of its filesets is not there.
 fn complete(path: &Path, named: Named, is_there: impl Fn(&Path) -> bool) -> Result<Named, PipelineError> {
     let (prefixes, members) = match &named {
-        Named::Bed(prefixes) => (prefixes, ["bed", "bim", "fam"]),
-        Named::Pgen(prefixes) => (prefixes, ["pgen", "pvar", "psam"]),
+        Named::Bed(prefixes) => (prefixes, BED),
+        Named::Pgen(prefixes) => (prefixes, PGEN),
         Named::Variants(_) | Named::Several { .. } => return Ok(named),
     };
     let files_of = |prefix: &PathBuf| members.map(|member| PathBuf::from(format!("{}.{member}", prefix.display())));
@@ -220,18 +230,16 @@ fn in_folder(
     }
     let of_variants = (!variants.is_empty()).then(|| Named::Variants(folder.to_path_buf()));
     let of_filesets = [(!beds.is_empty()).then_some(Named::Bed(beds)), (!pgens.is_empty()).then_some(Named::Pgen(pgens))];
-    let mut kinds = Vec::new();
-    for kind in std::iter::once(of_variants).chain(of_filesets).flatten() {
-        kinds.push(complete(folder, kind, |file| there.contains(file))?);
-    }
-    match kinds.len() {
-        0 => Err(PipelineError::Io(format!(
+    let mut kinds = std::iter::once(of_variants).chain(of_filesets).flatten();
+    let first = kinds.next().ok_or_else(|| {
+        PipelineError::Io(format!(
             "There is no VCF or BCF file and no PLINK fileset (.bed/.bim/.fam or .pgen/.pvar/.psam) in {}.",
             folder.display()
-        ))),
-        1 => Ok(kinds.remove(0)),
-        _ => Ok(Named::Several { folder: folder.to_path_buf(), kinds }),
-    }
+        ))
+    })?;
+    // What a fileset of the other kinds lacks is said when it is needed.
+    let mut kinds: Vec<Named> = std::iter::once(complete(folder, first, |file| there.contains(file))?).chain(kinds).collect();
+    Ok(if kinds.len() == 1 { kinds.remove(0) } else { Named::Several { folder: folder.to_path_buf(), kinds } })
 }
 
 #[cfg(test)]
@@ -258,7 +266,7 @@ mod tests {
 
         assert_eq!(of(at("a.chr2.bim")), beds(&["a.chr2"]));
         let refusal = open_hard_calls(&at("a.chr2.bim"), true).err().expect("a refusal").to_string();
-        assert!(refusal.starts_with("--set-failed-calls-missing needs") && refusal.contains("a.chr2.bim"), "{refusal}");
+        assert!(refusal.starts_with("--set-failed-calls-missing needs") && refusal.contains("a.chr2"), "{refusal}");
         assert_eq!(of(at("a.chr2")), beds(&["a.chr2"]));
         assert_eq!(of(at("both")), beds(&["both"]));
         assert_eq!(of(at("b.v1")), Named::Pgen(vec![at("b.v1")]));

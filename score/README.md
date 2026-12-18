@@ -11,7 +11,8 @@ gnomon score PGS003725 'gs://BUCKET/plink/*'     # all genotypes there, read wit
 Name one of the files, such as `cohort.pgen --build 38`, to choose yourself. A folder, here or in a
 bucket with the folders in it, is one cohort: each chromosome is read from the file that has it. Where
 one lies there twice, its VCF or BCF files go first, then its `.bed` and then its `.pgen` filesets, and the
-run says which it read. All of them must list the same people. Beside filesets a VCF without people, such
+run says which it read. All files that it reads must list the same people, in any order from one kind of
+files to the next; one that has no chromosome to give is named and left out. Beside filesets a VCF without people, such
 as a list of sites, does not count. Every command reads the same of a folder.
 For a bucket whose readers pay, set `GOOGLE_PROJECT` to the project that is billed.
 

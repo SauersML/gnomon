@@ -125,6 +125,11 @@ struct Listed<'l> {
 }
 
 impl Table {
+    /// What the file at `path` is by its name: a `.bim`, or a `.pvar` or VCF.
+    fn of(path: &Path) -> Self {
+        if path.extension().is_some_and(|end| end.eq_ignore_ascii_case("bim")) { Self::Bim } else { Self::pvar() }
+    }
+
     pub(super) fn pvar() -> Self {
         Self::Pvar(pvar::Layout::default(), false)
     }
@@ -445,14 +450,21 @@ impl Rows {
     }
 }
 
+/// The chromosomes of the variants that the `.bim` or `.pvar` at `path` lists.
+pub(super) fn chromosomes(path: &Path) -> Result<impl Iterator<Item = Chrom>, PipelineError> {
+    let mut rows = Rows::default();
+    rows.read(path, Table::of(path), 0, Keep::At(&Positions::default()))?;
+    Ok(rows.chroms.into_iter().map(|(chrom, _)| chrom))
+}
+
 /// The variants that the `.bim`, `.pvar` or VCF at `path` lists: a batch without calls for each chromosome.
 pub(crate) fn listed_variants(path: &Path) -> Result<Vec<SiteBatch<'static>>, PipelineError> {
-    let is_bim = path.extension().is_some_and(|end| end.eq_ignore_ascii_case("bim"));
+    let table = Table::of(path);
     let mut rows = Rows::default();
-    rows.read(path, if is_bim { Table::Bim } else { Table::pvar() }, 0, Keep::All)?;
+    rows.read(path, table, 0, Keep::All)?;
     rows.sort();
     let of_chromosomes = rows.rows.chunk_by(|a, b| a.chrom == b.chrom);
-    Ok(of_chromosomes.map(|listed| rows.batch(listed, !is_bim, Calls::Dosed { digits: Cow::Borrowed(&[]) })).collect())
+    Ok(of_chromosomes.map(|listed| rows.batch(listed, !matches!(table, Table::Bim), Calls::Dosed { digits: Cow::Borrowed(&[]) })).collect())
 }
 
 /// How many of `rows`, which are not empty, make the next batch, and whether its calls are

@@ -31,7 +31,7 @@ pub use crate::assembly::GenomeBuild as Build;
 use crate::filters::FailedFilters;
 use crate::pipeline_error::PipelineError;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -107,8 +107,8 @@ impl Positions {
     }
 
     /// Those that lie on none of `chroms`.
-    fn without(&self, chroms: &BTreeSet<Chrom>) -> Self {
-        let others = self.0.iter().filter(|(chrom, _)| !chroms.contains(chrom));
+    fn without(&self, chroms: &[(Chrom, u32)]) -> Self {
+        let others = self.0.iter().filter(|(chrom, _)| !chroms.iter().any(|(held, _)| held == *chrom));
         Self(others.map(|(chrom, positions)| (chrom.clone(), positions.clone())).collect())
     }
 }
