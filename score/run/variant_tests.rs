@@ -103,7 +103,7 @@ fn people_score_the_copies_that_their_records_give() {
         "1 400 C G,T GT 0/2 1/2",
         "1 500 A G GT 0/0 0/1",
     ];
-    let nobody = "S; 1:100 A G 1; 1:200 C T 10; 1:300 GG . 100; 1:400 C T 1000; 1:500 G A 0.5; 1:500 A C 10000";
+    let nobody = "S; 1:100 A G 1; 1:200 C T 10; 1:300 G . 100; 1:400 C T 1000; 1:500 G A 0.5; 1:500 A C 10000";
     // Three ALTs whose dosages pass two copies in all, by rounding or by more.
     let (g, t, c) = (
         "1 100 A G GT:DS 0/1:1.51 0/1:1.52 0/1:1.2 0/1:2 0/1:2.01",
