@@ -188,7 +188,9 @@ impl CallSource for BedCalls {
     }
 
     fn loci(&mut self) -> Result<Vec<Locus>, PipelineError> {
-        Ok(self.rows(Keep::Loci)?.loci)
+        let found = self.rows(Keep::Loci)?;
+        self.highest = found.chroms;
+        Ok(found.loci)
     }
 
     fn for_each_batch(

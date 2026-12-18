@@ -7,6 +7,7 @@
 //! at a position come in one batch, so a caller can settle a site from its batch alone.
 
 mod bed;
+mod cohort;
 pub(crate) mod dosage;
 mod fetched;
 mod numbered;
@@ -30,8 +31,9 @@ pub use crate::assembly::GenomeBuild as Build;
 use crate::filters::FailedFilters;
 use crate::pipeline_error::PipelineError;
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 /// A chromosome, however a file spells it: with or without `chr`, in any case.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -102,6 +104,12 @@ impl Positions {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Those that lie on none of `chroms`.
+    fn without(&self, chroms: &BTreeSet<Chrom>) -> Self {
+        let others = self.0.iter().filter(|(chrom, _)| !chroms.contains(chrom));
+        Self(others.map(|(chrom, positions)| (chrom.clone(), positions.clone())).collect())
     }
 }
 
@@ -223,7 +231,7 @@ pub struct Sample {
 }
 
 /// Genotypes that can be read as batches of whole sites.
-pub trait CallSource {
+pub trait CallSource: Send {
     /// The people of every row, in the order of its calls.
     fn samples(&self) -> &[Sample];
 
@@ -239,7 +247,8 @@ pub trait CallSource {
     /// Gives `visit` every row at a wanted position, or every row for `None`: one chromosome after
     /// another, positions ascending, and the rows of one position in the order of the files. The
     /// chromosomes of PLINK filesets come by number and then by name, whatever order they are kept
-    /// in, and those of VCF and BCF files as the files keep them. A batch holds about `budget`
+    /// in, those of VCF and BCF files as the files keep them, and those of a folder with several kinds of
+    /// files kind after kind. A batch holds about `budget`
     /// bytes at most, of calls and of the `.pgen` records they are read from, and more only where
     /// one position's rows take more.
     fn for_each_batch(
@@ -256,10 +265,10 @@ pub trait CallSource {
         None
     }
 
-    /// The highest position of any row on each chromosome, wanted or not, as the last
-    /// [`for_each_batch`](Self::for_each_batch) found them: one past the end of a chromosome tells
-    /// that the files are of another build. Of a VCF or BCF they are those of the records that the pass
-    /// read, which an index may have led past others.
+    /// The highest position of any row on each chromosome, wanted or not, as the last pass found them: one
+    /// past the end of a chromosome tells that the files are of another build. Of a VCF or BCF they are those
+    /// of the records that the pass read, which an index may have led past others, and 0 on a chromosome that
+    /// it was led past altogether.
     fn highest(&self) -> &[(Chrom, u32)] {
         &[]
     }
@@ -274,6 +283,12 @@ pub trait CallSource {
     /// the other shares. A source of other files drops its own.
     fn share_reading(&mut self, share: Share) {
         drop(share);
+    }
+
+    /// How far a pass over VCF or BCF files has come, also for another thread to look at. `None` for a source
+    /// of other files.
+    fn progress(&self) -> Option<Arc<Progress>> {
+        None
     }
 }
 

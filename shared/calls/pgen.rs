@@ -313,7 +313,9 @@ impl CallSource for PgenCalls {
     }
 
     fn loci(&mut self) -> Result<Vec<Locus>, PipelineError> {
-        Ok(self.rows(Keep::Loci)?.0.loci)
+        let (found, _) = self.rows(Keep::Loci)?;
+        self.highest = found.chroms;
+        Ok(found.loci)
     }
 
     fn for_each_batch(
