@@ -494,6 +494,8 @@ mod tests {
             ("/data/genome.txt.gz", "/data/genome_w.sscore"),
             ("/data/genome.zip", "/data/genome_w.sscore"),
             ("gs://bucket/person.vcf.bgz", "./person_w.sscore"),
+            ("gs://bucket/cohort/", "./cohort_w.sscore"),
+            ("gs://bucket/cohort/*", "./cohort_w.sscore"),
             ("/data/.vcf", "/data/.vcf_w.sscore"),
             ("/data/arrays.chr22", "/data/arrays.chr22_w.sscore"),
         ] {

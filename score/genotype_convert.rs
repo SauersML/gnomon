@@ -53,8 +53,10 @@ fn to_convert_sex(sex: Sex) -> convert_genome::cli::Sex {
 /// How the name of a consumer (DTC) text file ends. A ZIP archive of one such file is read too.
 const CONSUMER_TEXT: [&str; 4] = [".txt", ".csv", ".txt.gz", ".csv.gz"];
 
-/// The path of a VCF, BCF or consumer file without the extension of its format.
+/// The path of a VCF, BCF or consumer file without the extension of its format, or of a folder without the
+/// star that may follow it.
 pub fn without_format_extension(path: &Path) -> PathBuf {
+    let path = path.parent().filter(|_| path.ends_with("*")).unwrap_or(path);
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let lower = name.to_ascii_lowercase();
     [".vcf.bgz", ".vcf.gz", ".bcf.bgz", ".bcf.gz", ".vcf", ".bcf", ".zip"]
