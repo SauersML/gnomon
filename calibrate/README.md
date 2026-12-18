@@ -38,6 +38,13 @@ name may hold only letters, digits, `_` and `.`, and starts with a letter or `_`
 how each covariate enters, and refuses a column that mixes numbers and text. The same terms enter
 the slope of a marginal-slope model, so the score's effect may depend on them too.
 
+A prediction needs every covariate of its model, and its risk holds for the values given there. For a
+yes/no phenotype read from records, how long a person was observed is such a covariate: with `age` at the
+start and `years` of planned follow-up, the prediction at `years` = 10 is the risk of the event within
+ten years, deaths before it counted as no event. Give everybody the same `years` to compare people.
+Take the years planned, not those until the event or a death, which would give the answer away. Where
+people leave observation early for other reasons, use the survival model.
+
 `f` is one joint Duchon smooth over the leading `k` principal components
 (`s(PC1, …, PCk, bs=duchon, centers=m)`), never a smooth per component, and
 `γ_sex` is a penalized linear term. The kernel is gam's scale-free structural
