@@ -360,6 +360,14 @@ impl<'w> Join<'w> {
         }
         let site = Site::new(&written, declared);
         let whole = !sources.iter().any(|&(_, one_allele)| one_allele);
+        // Whether the genotypes themselves hold an allele. Beside one that stands alone, the site has all that
+        // the scores of the run put there.
+        let held = |allele: &str| {
+            written.iter().zip(&sources).any(|(&(_, first, second), &(row, one_allele))| {
+                let (first, second) = if one_allele { batch.alleles.get(row) } else { trimmed(first, second) };
+                allele == first || allele == second
+            })
+        };
         let mut seen = None;
         let mut leave_out = |unmatched: &mut Option<UnmatchedRows>, weight: &Weight, why: Unmatched| {
             if let Some(unmatched) = unmatched
@@ -381,7 +389,11 @@ impl<'w> Join<'w> {
             let (both, same_snp) = match decisions.iter().find(|(pair, ..)| *pair == weight.pair) {
                 Some(&(_, both, same_snp)) => (both, same_snp),
                 None => {
-                    let both = self.both(weight, |effect, other| site.scored(effect, other));
+                    // What a row without an other allele meets does not depend on another score's rows.
+                    let both = self.both(weight, |effect, other| match site.scored(effect, other) {
+                        RowMatch::Scores(_) if other == "." && !held(effect) => RowMatch::NoVariant,
+                        met => met,
+                    });
                     // As the file names them: a row of one allele stands for whatever the scores put beside it.
                     let same_snp = same_snp((effect, other), rows.clone().map(|row| batch.alleles.get(row)));
                     decisions.push((weight.pair, both, same_snp));

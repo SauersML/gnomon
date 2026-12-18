@@ -717,6 +717,109 @@ fn nobody_gets_copies_of_an_allele_that_the_genotypes_do_not_name() {
     assert_eq!([0, 1].map(|person| scored.sum(person, 0)), [110.0, 210.0]);
 }
 
+/// Every row of single bases at every kind of site with the REF C, in scores whose eight other rows are as
+/// written, half and half, or on the other strand. A person gets the copies that they have of the allele that
+/// the row names on the strand that counts, and none where that is open. In a file of their own, which leaves
+/// an ALT that they lack unnamed, they get the same. The copies are worked out here from the alleles.
+#[test]
+fn every_row_counts_the_copies_of_its_allele_on_the_strand_of_its_score() {
+    // The sites of two alleles come first.
+    const OF_TWO: usize = 4;
+    const SITES: [&[&str]; 7] =
+        [&["C", "T"], &["C", "G"], &["C", "A"], &["C", "CA"], &["C", "T", "G"], &["C", "T", "A"], &["C", "G", "A"]];
+    const PEOPLE: [[usize; 2]; 6] = [[0, 0], [0, 1], [1, 1], [0, 2], [1, 2], [2, 2]];
+    fn across(allele: &str) -> &str {
+        match allele {
+            "A" => "T",
+            "C" => "G",
+            "G" => "C",
+            "T" => "A",
+            none => none,
+        }
+    }
+    let alleles_of = |site: usize, person: usize| PEOPLE[person].map(|allele| allele.min(SITES[site].len() - 1));
+    let call = |site: usize, person: usize| alleles_of(site, person).map(|allele| allele.to_string()).join("/");
+    let place = |site: usize| 100 * (site + 1);
+    let beside = |people: usize| (0..8).map(move |row| format!("1 {} A G GT{}", 2000 + row, " 0/0".repeat(people)));
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: String, records: Vec<String>| {
+        let path = dir.path().join(name);
+        let records: Vec<&str> = records.iter().map(String::as_str).collect();
+        std::fs::write(&path, vcf(&records)).unwrap();
+        path
+    };
+    let records = (0..SITES.len()).map(|site| {
+        let calls: Vec<String> = (0..PEOPLE.len()).map(|person| call(site, person)).collect();
+        format!("1 {} C {} GT {}", place(site), SITES[site][1..].join(","), calls.join(" "))
+    });
+    let together = write("together.vcf".to_string(), records.chain(beside(PEOPLE.len())).collect());
+    let alone: Vec<PathBuf> = (0..PEOPLE.len())
+        .map(|person| {
+            let records = (0..OF_TWO).map(|site| {
+                let genotype = call(site, person);
+                let alternate = if genotype == "0/0" { "." } else { SITES[site][1] };
+                format!("1 {} C {alternate} GT {genotype}", place(site))
+            });
+            write(format!("{person}.vcf"), records.chain(beside(1)).collect())
+        })
+        .collect();
+
+    let bases = ["A", "C", "G", "T"];
+    let mut rows: Vec<(usize, &str, &str)> = Vec::new();
+    for site in 0..SITES.len() {
+        for effect in bases {
+            rows.push((site, effect, "."));
+            rows.extend(bases.into_iter().filter(|other| *other != effect).map(|other| (site, effect, other)));
+        }
+    }
+    let names: Vec<String> = (0..rows.len()).map(|row| format!("S{row}")).collect();
+    let column = |scored: &Scored, row: usize| scored.scores.iter().position(|name| *name == names[row]).unwrap();
+    for turned in [0, 4, 8] {
+        // Each row is a score of its own, beside the eight.
+        let mut table = vec![names.join(" ")];
+        for (row, &(site, effect, other)) in rows.iter().enumerate() {
+            let (before, after) = (" ".repeat(row), " ".repeat(rows.len() - 1 - row));
+            table.push(format!("1:{} {effect} {other} {before}1{after}", place(site)));
+        }
+        for row in 0..8 {
+            let alleles = if row < turned { "C T" } else { "G A" };
+            table.push(format!("1:{} {alleles}{}", 2000 + row, " 1".repeat(rows.len())));
+        }
+        let table = table.join("; ");
+        let all = scores_of(&together, &table).unwrap();
+        let own: Vec<Scored> = alone.iter().map(|path| scores_of(path, &table).unwrap()).collect();
+        for (row, &(site, effect, other)) in rows.iter().enumerate() {
+            let fits = |effect: &str, other: &str| {
+                let alternate = |allele: &str| SITES[site][1..].contains(&allele);
+                match other {
+                    "." => effect == "C" || alternate(effect),
+                    _ => (effect == "C" && alternate(other)) || (other == "C" && alternate(effect)),
+                }
+            };
+            let met = (fits(effect, other), fits(across(effect), across(other)));
+            // A row without an other allele does not show its strand by fitting on one alone.
+            let shows = other != ".";
+            let counted = match (met, turned) {
+                ((true, _), 0) | ((true, false), 4) => Some(effect),
+                ((_, true), 8) => Some(across(effect)),
+                ((true, false), _) if shows => Some(effect),
+                ((false, true), _) if shows => Some(across(effect)),
+                _ => None,
+            };
+            // Of a C>G in a score on both strands, the C is left out where the G is named, and else counts.
+            let open = !shows && met == (true, true) && turned == 4;
+            for (person, own) in own.iter().enumerate() {
+                let copies = alleles_of(site, person).iter().filter(|&&allele| Some(SITES[site][allele]) == counted).count() as f64;
+                let what = format!("C>{}, {effect} {other}, {turned} of 8 turned, person {person}", SITES[site][1..].join(","));
+                assert_eq!(all.sum(person, column(&all, row)), copies, "{what}");
+                if site < OF_TWO && met != (false, false) && !open {
+                    assert_eq!(own.sum(0, column(own, row)), copies, "{what}, alone");
+                }
+            }
+        }
+    }
+}
+
 /// Of `d` copies, `min(d, 1)` and `max(d - 1, 0)`, as plink2 counts them with `dominant` and
 /// `recessive`: of calls and of dosages, whichever allele the score counts.
 #[test]
