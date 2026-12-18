@@ -1927,6 +1927,8 @@ mod tests {
                 panic!("a source of hard calls gives nothing else");
             };
             assert!(batch.pos.is_sorted() && batch.len() * stride == bytes.len());
+            let goes_on = |last: &Told| last.0 == batch.chrom.to_string() && last.1 == batch.pos[0];
+            assert!(!rows.last().is_some_and(goes_on), "a site is in two batches");
             for (row, codes) in bytes.chunks_exact(*stride).enumerate() {
                 let (first, second) = batch.alleles.get(row);
                 let calls = (0..4 * stride).map(|person| codes[person / 4] >> (2 * (person % 4)) & 3);
