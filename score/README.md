@@ -142,6 +142,8 @@ not name an allele that nobody has: where the row's G is not among the alleles o
 can be that C on the other strand, or the G of a C>G variant that nobody here carries. In a score that is as
 written it is not turned. Where the score's other rows show no strand, or both, it counts only if it fits as
 written and is left out otherwise.
+The same holds for a row that lists candidates for its other allele, such as `A/C`, if the REF is among them on
+the strand on which the row does not fit. There its effect allele can be an ALT that nobody here carries.
 The exception is a PGS Catalog file whose missing other alleles the Catalog looked up at Ensembl
 (`hm_inferOtherAllele`, where `hm_source` is `ENSEMBL`). It finds the alleles known at the place beside the effect
 allele as written, on the strand of the genotypes:

@@ -237,10 +237,11 @@ pub(crate) fn on_other_strand(effect_allele: &str, other_allele: &str, looked_up
 
 /// How a score row meets a site as its file has it, and on the other strand.
 ///
-/// A row that names its other allele, or candidates for it, is on the strand on which its alleles fit. One
-/// that fits on both, as an A/T row does an A/T site, is on the strand of its score. So is a row that names
-/// no other allele, on whichever it fits: the genotypes need not name an allele that nobody has, so where a
-/// row's G is not at a site with a C, it can be the C on the other strand or the unseen G of a C>G.
+/// A row that names its other allele is on the strand on which its alleles fit. One that fits on both, as an
+/// A/T row does an A/T site, is on the strand of its score. So is a row that names no other allele, on
+/// whichever it fits: the genotypes need not name an allele that nobody has, so where a row's G is not at a
+/// site with a C, it can be the C on the other strand or the unseen G of a C>G. A row with candidates for its
+/// other allele can be that unseen G too if the site's REF is one of them, and shows its strand if it is not.
 ///
 /// Where the PGS Catalog looked up the other alleles, an effect allele that has one is known at the place as
 /// written. If it fits on the other strand alone, it is that or an allele that the genotypes do not have, and is
@@ -250,7 +251,10 @@ pub(crate) struct BothWays {
     pub(crate) written: RowMatch,
     /// `None` for a row that names more than single bases, which is not turned.
     turned: Option<RowMatch>,
-    names_other: bool,
+    /// Whether a fit as written alone shows that the row is as written.
+    shows_written: bool,
+    /// Whether a fit on the other strand alone shows that the row is on it.
+    shows_other: bool,
     /// Whether the PGS Catalog looked up the other allele, or found none.
     looked_up: bool,
 }
@@ -264,10 +268,16 @@ impl BothWays {
         looked_up: bool,
         meets: impl Fn(&str, &str) -> RowMatch,
     ) -> Self {
+        // Whether a row can be at the site with an effect allele that the genotypes do not name.
+        let unseen = |other: &str| {
+            let is_reference = |allele| matches!(meets(allele, "."), RowMatch::Scores(SiteAllele::Reference(_)));
+            other == "." || other.split(BETWEEN_CANDIDATES).any(is_reference)
+        };
         Self {
             written: meets(effect, other),
             turned: turned.map(|(effect, other)| meets(effect, other)),
-            names_other: other != ".",
+            shows_written: looked_up || turned.is_none_or(|(_, other)| !unseen(other)),
+            shows_other: if looked_up { other == "." } else { !unseen(other) },
             looked_up,
         }
     }
@@ -276,22 +286,12 @@ impl BothWays {
         self.written == RowMatch::NoVariant && self.turned.is_none_or(|turned| turned == RowMatch::NoVariant)
     }
 
-    /// Whether a fit as written alone shows that the row is as written.
-    fn shows_written(&self) -> bool {
-        self.names_other || self.looked_up
-    }
-
-    /// Whether a fit on the other strand alone shows that the row is on it.
-    fn shows_other(&self) -> bool {
-        self.names_other != self.looked_up
-    }
-
     /// The one strand on which the row fits, if it speaks for the strand of its score. At a site whose
     /// record names both alleles, as `whole` says, a row without an other allele does too.
     pub(crate) fn speaks_for(&self, whole: bool) -> Option<Strand> {
         match (self.written, self.turned?) {
-            (RowMatch::Scores(_), RowMatch::NoVariant) if whole || self.shows_written() => Some(Strand::Written),
-            (RowMatch::NoVariant, RowMatch::Scores(_)) if self.shows_other() || (whole && !self.looked_up) => {
+            (RowMatch::Scores(_), RowMatch::NoVariant) if whole || self.shows_written => Some(Strand::Written),
+            (RowMatch::NoVariant, RowMatch::Scores(_)) if self.shows_other || (whole && !self.looked_up) => {
                 Some(Strand::Other)
             }
             _ => None,
@@ -302,8 +302,8 @@ impl BothWays {
     pub(crate) fn follows(&self) -> bool {
         self.turned.is_some_and(|turned| match (self.written, turned) {
             (RowMatch::NoVariant, RowMatch::NoVariant) => false,
-            (RowMatch::NoVariant, _) => !self.shows_other(),
-            (_, RowMatch::NoVariant) => !self.shows_written(),
+            (RowMatch::NoVariant, _) => !self.shows_other,
+            (_, RowMatch::NoVariant) => !self.shows_written,
             _ => true,
         })
     }
@@ -314,9 +314,9 @@ impl BothWays {
             return self.written;
         };
         match (self.written, turned, strand) {
-            (RowMatch::NoVariant, turned, _) if self.shows_other() => turned,
-            (RowMatch::NoVariant, turned, Strand::Unknown) if self.names_other => turned,
-            (written, RowMatch::NoVariant, _) if self.shows_written() => written,
+            (RowMatch::NoVariant, turned, _) if self.shows_other => turned,
+            (RowMatch::NoVariant, turned, Strand::Unknown) if self.looked_up => turned,
+            (written, RowMatch::NoVariant, _) if self.shows_written => written,
             (written, RowMatch::NoVariant, Strand::Unknown | Strand::Unshown) => written,
             (_, _, Strand::Unknown) | (RowMatch::NoVariant, _, Strand::Unshown) => RowMatch::EitherStrand,
             (written, _, Strand::Written | Strand::Unshown) => written,

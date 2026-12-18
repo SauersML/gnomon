@@ -736,14 +736,15 @@ fn every_row_counts_the_copies_of_its_allele_on_the_strand_of_its_score() {
     const SITES: [&[&str]; 7] =
         [&["C", "T"], &["C", "G"], &["C", "A"], &["C", "CA"], &["C", "T", "G"], &["C", "T", "A"], &["C", "G", "A"]];
     const PEOPLE: [[usize; 2]; 6] = [[0, 0], [0, 1], [1, 1], [0, 2], [1, 2], [2, 2]];
-    fn across(allele: &str) -> &str {
-        match allele {
-            "A" => "T",
-            "C" => "G",
-            "G" => "C",
-            "T" => "A",
-            none => none,
-        }
+    fn across(alleles: &str) -> String {
+        let base = |base| match base {
+            'A' => 'T',
+            'C' => 'G',
+            'G' => 'C',
+            'T' => 'A',
+            mark => mark,
+        };
+        alleles.chars().map(base).collect()
     }
     let alleles_of = |site: usize, person: usize| PEOPLE[person].map(|allele| allele.min(SITES[site].len() - 1));
     let call = |site: usize, person: usize| alleles_of(site, person).map(|allele| allele.to_string()).join("/");
@@ -772,12 +773,13 @@ fn every_row_counts_the_copies_of_its_allele_on_the_strand_of_its_score() {
         })
         .collect();
 
-    let bases = ["A", "C", "G", "T"];
+    // No other allele, one, or candidates for it.
+    const OTHERS: [&str; 15] =
+        [".", "A", "C", "G", "T", "A/C", "A/G", "A/T", "C/G", "C/T", "G/T", "A/C/G", "A/C/T", "A/G/T", "C/G/T"];
     let mut rows: Vec<(usize, &str, &str)> = Vec::new();
     for site in 0..SITES.len() {
-        for effect in bases {
-            rows.push((site, effect, "."));
-            rows.extend(bases.into_iter().filter(|other| *other != effect).map(|other| (site, effect, other)));
+        for effect in ["A", "C", "G", "T"] {
+            rows.extend(OTHERS.into_iter().filter(|other| !other.contains(effect)).map(|other| (site, effect, other)));
         }
     }
     let names: Vec<String> = (0..rows.len()).map(|row| format!("S{row}")).collect();
@@ -801,21 +803,26 @@ fn every_row_counts_the_copies_of_its_allele_on_the_strand_of_its_score() {
                 let alternate = |allele: &str| SITES[site][1..].contains(&allele);
                 match other {
                     "." => effect == "C" || alternate(effect),
-                    _ => (effect == "C" && alternate(other)) || (other == "C" && alternate(effect)),
+                    _ => other.split('/').any(|other| {
+                        (effect == "C" && alternate(other)) || (other == "C" && alternate(effect))
+                    }),
                 }
             };
-            let met = (fits(effect, other), fits(across(effect), across(other)));
-            // A row without an other allele does not show its strand by fitting on one alone.
-            let shows = other != ".";
+            let (effect_across, other_across) = (across(effect), across(other));
+            let met = (fits(effect, other), fits(&effect_across, &other_across));
+            // Fitting on one strand alone shows a row's strand, unless its effect allele can be one that the
+            // record does not name on the other: without an other allele, or with the REF among candidates.
+            let unseen = |other: &str| other == "." || (other.contains('/') && other.contains('C'));
             let counted = match (met, turned) {
                 ((true, _), 0) | ((true, false), 4) => Some(effect),
-                ((_, true), 8) => Some(across(effect)),
-                ((true, false), _) if shows => Some(effect),
-                ((false, true), _) if shows => Some(across(effect)),
+                ((_, true), 8) => Some(effect_across.as_str()),
+                ((true, false), _) if !unseen(&other_across) => Some(effect),
+                ((false, true), _) if !unseen(other) => Some(effect_across.as_str()),
                 _ => None,
             };
-            // Of a C>G in a score on both strands, the C is left out where the G is named, and else counts.
-            let open = !shows && met == (true, true) && turned == 4;
+            // In a score on both strands, a row that can be read on both is left out. That depends on whether
+            // the record names the ALT: of a C>G for the C alone, of any for a C with candidates.
+            let open = turned == 4 && met.0 && unseen(&other_across) && (met.1 || other != ".");
             for (person, own) in own.iter().enumerate() {
                 let copies = alleles_of(site, person).iter().filter(|&&allele| Some(SITES[site][allele]) == counted).count() as f64;
                 let what = format!("C>{}, {effect} {other}, {turned} of 8 turned, person {person}", SITES[site][1..].join(","));
