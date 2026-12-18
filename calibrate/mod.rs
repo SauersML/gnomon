@@ -7,4 +7,5 @@ pub mod estimate;
 pub mod model;
 pub mod output;
 mod runtime;
+pub mod score_law;
 pub mod table;

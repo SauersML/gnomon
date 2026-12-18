@@ -6,8 +6,8 @@ artifact mapping, and stable `gnomon::calibrate::*` entrypoints.
 
 Training writes `model.json`, an atomic, versioned bundle containing the model
 configuration and gam's saved model: the fitted predictor, the feature schema
-and ranges, and, for a marginal-slope model, the latent law the fit anchored
-on; a survival bundle also holds the competing event's saved model. Phenotype and
+and ranges, and, for a marginal-slope model, the score's law given the context and the latent law the
+fit anchored on; a survival bundle also holds the competing event's saved model. Phenotype and
 sample weights are never prediction features. A bundle loads only in a gnomon with the
 same bundle version and the same gam model version; any other is refused by name and
 has to be trained again.
@@ -72,8 +72,9 @@ binary link is refused. With `z` the score, the model is
 P(Y=1 | x, z) = Φ(η(x, z)),   η(x, z) = α(x) + b(x)·z + b(x)·δ_h(z) + δ_w(α(x) + b(x)·z)
 ```
 
-where `q(x)` is the marginal index over the context formula, `b(x)` the slope
-over `1 + f(PC₁, …, PC_k)` and the covariates (its own smooths), `δ_h` the score-warp and `δ_w` the link-deviation
+where `z` is the score [in the units of its law](#the-score-in-the-units-of-its-law), `q(x)` the marginal
+index over the context formula, `b(x)` the slope over `1 + f(PC₁, …, PC_k)`, the score's spread and the
+covariates (its own smooths), `δ_h` the score-warp and `δ_w` the link-deviation
 cubic blocks (`linkwiggle()` on the slope and marginal formulas), and `α(x)` is
 defined by the anchoring equation on the declared law `{(u_k, w_k)}` of the
 score:
@@ -85,18 +86,35 @@ score:
 `ModelConfig::latent_law` (CLI `--latent-law`) declares the law of the score:
 
 - `empirical` (the default): the weighted empirical law of the training rows'
-  scores, from the same rows, weights and eligibility the outcome model is fitted
-  on. gam compresses it to at most 65 equal-mass nodes and standardizes it to mean 0
-  and sd 1. For a binary phenotype `z` is the score as given and the law is pooled
-  over the context, so where a score's mean or spread moves with ancestry, `q(x)` is
-  the risk at `x` averaged over all training scores, not over the scores found there.
-  The [survival path](#survival-path--survival-marginal-slope) takes the law given
-  the context.
+  scores in the units below, from the same rows, weights and eligibility the outcome
+  model is fitted on. gam compresses it to at most 65 equal-mass nodes and standardizes
+  it to mean 0 and sd 1.
 - `standard-normal`: an explicit declaration that the score is already standard
   normal given the context, the case in which the anchor has the closed form
   `α = q·√(1 + b²)`. The score then enters as given.
 
 The saved model persists the law, and prediction replays it.
+
+#### The score in the units of its law
+
+A polygenic score's mean and spread move with ancestry, so a point of it does not say the same of everybody.
+Under the empirical law a marginal-slope model, binary or survival, therefore reads
+
+```
+z = (score − m(x)) / s(x)
+```
+
+`m(x)` and `s(x)` are the mean and the standard deviation of the score given the context: a Gaussian location-scale
+model of the score over the terms of `c(x)`, fitted first and saved with the model
+([`score_law.rs`](score_law.rs)). `q(x)` is then the risk at `x` averaged over the scores found there.
+
+Whether a score's effect is the same for each of its points or for each standard deviation within an ancestry
+is not known beforehand: it depends on why the spread moves. So the slope has the spread as a penalized linear term,
+`b(x) = β₀ + β₁·(s(x)/s̄ − 1) + f(PC₁, …, PC_k) + …`. With `β₁ = 0` it is the same for each standard deviation, with
+`β₁ = β₀` for each point, and the data choose. The law of `z` is pooled: a shape that changes with the context, beyond
+mean and spread, is not followed.
+
+The intervals take `m(x)` and `s(x)` as known.
 
 ### Identity path — Gaussian location-scale (GAMLSS)
 
@@ -128,12 +146,6 @@ so prediction reproduces it.
 The outcome is `Surv(age_entry, age_exit, event_target)` on the context above,
 the slope formula is that of the binary path, and the score is the latent coordinate.
 The base link is probit.
-
-Under the empirical law gam tests whether the score's mean or spread moves with sex, the
-PCs and the covariates, as a polygenic score's often does with ancestry. Where it does,
-gam fits both and `z` is `(score − m(x)) / √v(x)`; otherwise `z` is the score as given.
-The law of `z` is pooled: a shape that changes with the context, beyond mean and
-spread, is not followed. The saved model holds `m` and `v` too.
 
 gam's I-spline time basis carries the baseline at gam's default degree and knot
 count unless `SurvivalModelConfig.baseline_knots` / `baseline_degree` (CLI

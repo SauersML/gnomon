@@ -10,6 +10,8 @@ use crate::calibrate::model::{PcSmoothConfig, SmoothConfig};
 use gam::data::{ColumnKindTag, SchemaColumn};
 
 pub(crate) const SCORE_COLUMN: &str = "score";
+/// The score's spread at a row's context ([`ScoreLaw`](crate::calibrate::score_law::ScoreLaw)), which no table names.
+pub(crate) const SPREAD_COLUMN: &str = "score_spread";
 pub(crate) const SEX_COLUMN: &str = "sex";
 pub(crate) const PHENOTYPE_COLUMN: &str = "phenotype";
 pub(crate) const WEIGHT_COLUMN: &str = "weights";

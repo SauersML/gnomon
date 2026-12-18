@@ -24,7 +24,7 @@ use thiserror::Error;
 
 use crate::calibrate::construction::{
     AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, COMPETING_EVENT_COLUMN, EVENT_COLUMN, PHENOTYPE_COLUMN,
-    SCORE_COLUMN, SEX_COLUMN, WEIGHT_COLUMN, pc_columns,
+    SCORE_COLUMN, SEX_COLUMN, SPREAD_COLUMN, WEIGHT_COLUMN, pc_columns,
 };
 use crate::calibrate::model::{ModelFamily, TrainedModel};
 
@@ -116,7 +116,7 @@ pub fn load_training_table(
     let mut names = vec![SCORE_COLUMN.to_string(), SEX_COLUMN.to_string()];
     names.extend(pc_columns(num_pcs));
     for name in covariates {
-        let has_a_role = [SAMPLE_ID_COLUMN, PHENOTYPE_COLUMN, WEIGHT_COLUMN]
+        let has_a_role = [SAMPLE_ID_COLUMN, PHENOTYPE_COLUMN, WEIGHT_COLUMN, SPREAD_COLUMN]
             .iter()
             .chain(&SURVIVAL_OUTCOMES)
             .any(|role| role == name);
@@ -191,7 +191,8 @@ pub fn load_prediction_table(path: &str, model: &TrainedModel) -> Result<Predict
     let path = Path::new(path);
     let present = column_names(path)?;
     check_spelling(&present, &model.config.covariates, false)?;
-    let mut schema = model.saved.data_schema.clone().ok_or_else(|| {
+    let trained_on = model.read_first();
+    let mut schema = trained_on.data_schema.clone().ok_or_else(|| {
         TableError::Refused("the model does not name its predictors; train it again".to_string())
     })?;
     let survival = matches!(model.config.model_family, ModelFamily::Survival);
@@ -213,7 +214,7 @@ pub fn load_prediction_table(path: &str, model: &TrainedModel) -> Result<Predict
     for (name, values) in measurements(&data, &model.config.covariates) {
         warn_of_plink_missing(name, values);
     }
-    let beyond = beyond_training(&data, model.saved.training_feature_ranges.as_deref().unwrap_or_default());
+    let beyond = beyond_training(&data, trained_on.training_feature_ranges.as_deref().unwrap_or_default());
     if !beyond.is_empty() {
         log::warn!(
             "some of the {} rows lie outside the training range, where the model only continues its \
@@ -339,7 +340,7 @@ fn check_spelling(
     Ok(())
 }
 
-fn number(name: &str) -> SchemaColumn {
+pub(super) fn number(name: &str) -> SchemaColumn {
     SchemaColumn { name: name.to_string(), kind: ColumnKindTag::Continuous, levels: Vec::new() }
 }
 

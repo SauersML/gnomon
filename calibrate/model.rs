@@ -9,10 +9,12 @@ use gam::predict::{
 
 use crate::calibrate::runtime::on_gam_pool;
 use crate::calibrate::construction::{AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN};
+use crate::calibrate::score_law::ScoreLaw;
 use crate::calibrate::table::{PredictionTable, column};
 use gam::data::EncodedDataset;
 use ndarray::{Array1, ArrayView1, Axis};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -155,13 +157,11 @@ pub struct ModelConfig {
 }
 
 impl ModelConfig {
-    /// gam's `latent_measure` name for the score's law in this model.
-    pub fn latent_measure(&self) -> &'static str {
-        match (self.latent_law, &self.model_family) {
-            (LatentLaw::StandardNormal, _) => "standard-normal",
-            (LatentLaw::Empirical, ModelFamily::Gam(_)) => "global-empirical",
-            (LatentLaw::Empirical, ModelFamily::Survival) => "conditional-location-scale",
-        }
+    /// Whether the model reads the score in the units of its law given the context. A score declared standard
+    /// normal is in them already, and a continuous phenotype's model smooths the score as given.
+    pub(super) fn has_score_law(&self) -> bool {
+        self.latent_law == LatentLaw::Empirical
+            && !matches!(self.model_family, ModelFamily::Gam(LinkFunction::Identity))
     }
 }
 
@@ -186,6 +186,8 @@ pub struct TrainedModel {
     /// gam's schema version for `saved` and `competing`, which do not carry it themselves.
     pub(super) gam_payload_version: u32,
     pub config: ModelConfig,
+    /// The score's law given the context, of a model that reads the score in its units.
+    pub score_law: Option<ScoreLaw>,
     pub saved: FittedModelPayload,
     /// The competing event's fit, which absolute risk needs beside `saved`, the target event's.
     pub competing: CompetingFit,
@@ -210,11 +212,11 @@ pub(super) fn check_fit(payload: &FittedModelPayload) -> Result<(), String> {
     model.validate_numeric_finiteness().map_err(|error| error.to_string())
 }
 
-/// Version 7 holds a survival model's training ages, the names of the user's covariates and the
-/// schema version of its gam models.
+/// Version 8 holds the score's law given the context beside a survival model's training ages, the names of
+/// the user's covariates and the schema version of its gam models.
 /// A bundle of another version, or holding gam models of another schema version, is refused at load:
 /// gam's fields have defaults, so it could otherwise be read with some of them silently absent.
-pub(super) const MODEL_BUNDLE_VERSION: u32 = 7;
+pub(super) const MODEL_BUNDLE_VERSION: u32 = 8;
 
 /// gam's prediction: the linear predictor at the fitted coefficients with its posterior SD, and the
 /// posterior mean on the response's scale.
@@ -287,7 +289,8 @@ impl TrainedModel {
             CompetingFit::Fitted(payload) => Some(payload),
             CompetingFit::None | CompetingFit::Refused(_) => None,
         };
-        for payload in std::iter::once(&self.saved).chain(competing) {
+        let law = self.score_law.as_ref().map(|law| &law.saved);
+        for payload in std::iter::once(&self.saved).chain(competing).chain(law) {
             check_fit(payload).map_err(ModelError::Serde)?;
         }
         Ok(())
@@ -359,10 +362,23 @@ impl TrainedModel {
         Ok(model)
     }
 
+    /// The gam model that was fitted to the training table as it was read: it names the predictors.
+    pub(super) fn read_first(&self) -> &FittedModelPayload {
+        self.score_law.as_ref().map_or(&self.saved, |law| &law.saved)
+    }
+
+    /// The table as the outcome's model reads it.
+    fn in_score_units<'t>(&self, table: &'t PredictionTable) -> Result<Cow<'t, EncodedDataset>, ModelError> {
+        match &self.score_law {
+            Some(law) => on_gam_pool(|| law.apply(&table.data)).map(Cow::Owned).map_err(ModelError::Predict),
+            None => Ok(Cow::Borrowed(&table.data)),
+        }
+    }
+
     /// Whether `table` was read for a model with these predictors and this kind of outcome.
     fn check(&self, table: &PredictionTable, survival: bool) -> Result<(), ModelError> {
         let columns = &table.data.headers;
-        let predictors = self.saved.training_headers.as_deref().unwrap_or_default();
+        let predictors = self.read_first().training_headers.as_deref().unwrap_or_default();
         let ages = columns.len().checked_sub(predictors.len());
         if matches!(self.config.model_family, ModelFamily::Survival) != survival
             || !columns.starts_with(predictors)
@@ -377,13 +393,14 @@ impl TrainedModel {
     /// differs from the response at the fitted coefficients where the inverse link is curved.
     pub fn predict(&self, table: &PredictionTable) -> Result<Prediction, ModelError> {
         self.check(table, false)?;
+        let data = self.in_score_units(table)?;
         on_gam_pool(|| {
             let model = FittedModel::from_payload(self.saved.clone());
-            let offset = Array1::<f64>::zeros(table.data.values.nrows());
+            let offset = Array1::<f64>::zeros(data.values.nrows());
             let input = build_predict_input_for_model(
                 &model,
-                table.data.values.view(),
-                &table.data.column_map(),
+                data.values.view(),
+                &data.column_map(),
                 model.payload().training_headers.as_ref(),
                 &offset,
                 &offset,
@@ -437,7 +454,8 @@ impl TrainedModel {
             rows.iter().copied().filter(|&row| ages[0][row] < first || ages[1][row] > last).collect();
         // Those rows are computed at the nearest training ages, so that they stop no other row.
         let [age_entry, age_exit] = ages.map(|ages| ages.mapv(|age| age.clamp(first, last)));
-        let target = CauseHazard::new(&self.saved, &table.data);
+        let data = self.in_score_units(table)?;
+        let target = CauseHazard::new(&self.saved, &data);
         let mut net_risk = net_risks(
             &target.cumulative(&rows, age_entry.view())?,
             &target.cumulative(&rows, age_exit.view())?,
@@ -445,7 +463,7 @@ impl TrainedModel {
         let mut absolute_risk = match &self.competing {
             CompetingFit::None | CompetingFit::Refused(_) => None,
             CompetingFit::Fitted(saved) => {
-                let competing = CauseHazard::new(saved, &table.data);
+                let competing = CauseHazard::new(saved, &data);
                 let mut absolute = absolute_risks(age_entry.view(), age_exit.view(), |rows, ages| {
                     Ok([target.cumulative(rows, ages)?, competing.cumulative(rows, ages)?])
                 })?;
