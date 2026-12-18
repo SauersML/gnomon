@@ -702,7 +702,7 @@ fn a_gvcf_gives_a_person_the_answer_of_their_calls() {
 #[test]
 fn adapt_gives_the_same_scores_from_a_panel_in_every_format() {
     let mut of_score = cohort();
-    of_score.retain(|site| site.chrom == "1" && site.alleles == ["G", "A"]);
+    of_score.retain(|site| matches!(site.chrom, "1" | "2") && site.alleles == ["G", "A"]);
     let beside = |site: &Site| Site { pos: site.pos + 1_000, alleles: vec!["C", "T"], ..site.clone() };
     let neighbours: Vec<Site> = of_score.iter().map(beside).collect();
     let panel: Vec<Site> = of_score.iter().cloned().zip(neighbours.iter().cloned()).flat_map(|(site, beside)| [site, beside]).collect();
@@ -724,6 +724,14 @@ fn adapt_gives_the_same_scores_from_a_panel_in_every_format() {
     std::fs::write(at("few.vcf"), few).expect("write a VCF");
     let mut genotypes = Vec::from(cohort_files(dir.path(), &many));
     genotypes.extend([write_pgen(dir.path(), "cohort", &many), write_bed(dir.path(), "cohort", &many)]);
+    // A folder whose files, by their names, come in another order than the chromosomes.
+    let folder = at("by_name");
+    std::fs::create_dir(&folder).expect("a folder");
+    for (name, other) in [("a.vcf", "1\t"), ("b.vcf", "2\t")] {
+        let part: String = many.lines().filter(|line| !line.starts_with(other)).map(|line| format!("{line}\n")).collect();
+        std::fs::write(folder.join(name), part).expect("write a VCF");
+    }
+    genotypes.push(folder);
     let files = Files { dir: tempdir().expect("a directory"), sites: &of_score, genotypes };
     let adapted = |genotypes: &Path| -> Result<Vec<String>, String> {
         let out = files.out(genotypes, "adapt");

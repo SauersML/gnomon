@@ -34,7 +34,6 @@ use faer::{Accum, Mat, MatRef, Par};
 use rayon::prelude::*;
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -109,11 +108,14 @@ pub fn adapt(files: &ScoreFiles, sites: &Path, source: Source<'_>, out: &Path) -
                 )
                 .into());
             }
+            // The files of a folder come in the order of their names, the table in that of the genome.
+            fit.table.sort_by_key(|(key, _)| *key);
             write_atomically(&made, |writer| {
                 if let Some(build) = &build {
                     writeln!(writer, "{BUILD}{build}")?;
                 }
-                write!(writer, "{COLUMNS}\n{}", fit.table)
+                writeln!(writer, "{COLUMNS}")?;
+                fit.table.iter().try_for_each(|(_, line)| writeln!(writer, "{line}"))
             })?;
             fit.write_missing(&prefixed_path(out, "missing.tsv"))?;
             fit.write_comparison(&prefixed_path(out, "adapted.tsv"), &scored)?;
@@ -125,6 +127,11 @@ pub fn adapt(files: &ScoreFiles, sites: &Path, source: Source<'_>, out: &Path) -
     let directory = prefixed_path(out, "scores");
     table.write_scores(&weights, held, &strands, &sites, build, &directory)?;
     Ok(directory)
+}
+
+/// A number of the reports, with four decimals; what rounds to zero has no sign.
+fn rounded(value: f64) -> String {
+    format!("{:.4}", (value * 1e4).round() / 1e4 + 0.0)
 }
 
 /// The people of the panel who have a population and no parent in it, part by part.
@@ -361,7 +368,7 @@ struct Fit<'a> {
     most: usize,
     snps: SharedSnps,
     /// The rows of the table of neighbours.
-    table: String,
+    table: Vec<((u8, u32), String)>,
     /// How many missing variants moved, and the report's line on each.
     moved: usize,
     lines: Vec<((u8, u32), String)>,
@@ -397,7 +404,7 @@ impl<'a> Fit<'a> {
             targets: Vec::new(),
             most: HELD,
             snps: SharedSnps::default(),
-            table: String::new(),
+            table: Vec::new(),
             moved: 0,
             lines: Vec::new(),
             without: nothing.clone(),
@@ -715,12 +722,11 @@ impl<'a> Fit<'a> {
                     let Neighbor { position, alleles: (reference, alternate), .. } = &self.neighbors[neighbor];
                     let weight = sign * coefficient;
                     if weight.abs() >= LEAST_WEIGHT {
-                        writeln!(
-                            self.table,
+                        let line = format!(
                             "{chromosome}:{}\t{allele}\t{other}\t{chromosome}:{position}\t{alternate}\t{reference}\t{weight:.5}",
                             target.position
-                        )
-                        .expect("a string takes any text");
+                        );
+                        self.table.push((key, line));
                     }
                 }
             }
@@ -749,7 +755,7 @@ impl<'a> Fit<'a> {
         correlations: impl Iterator<Item = Option<f64>>,
     ) -> String {
         let mut line = format!("{}:{position}\t{allele}\t{other}\t{found}", chromosome_label(chromosome));
-        correlations.for_each(|value| line += &value.map_or("\tNA".to_string(), |value| format!("\t{value:.4}")));
+        correlations.for_each(|value| line += &value.map_or("\tNA".to_string(), |value| format!("\t{}", rounded(value))));
         line
     }
 
@@ -814,7 +820,7 @@ impl<'a> Fit<'a> {
                 people.center(&mut full);
                 let spread = (full.iter().map(|full| full * full).sum::<f64>() / people.len() as f64).sqrt();
                 let correlations = compared.each_ref().map(|(kept, _)| people.correlations(kept, &full));
-                let shown = |value: f64| if value.is_finite() { format!("{value:.4}") } else { "NA".to_string() };
+                let shown = |value: f64| if value.is_finite() { rounded(value) } else { "NA".to_string() };
                 for (group, ancestry) in people.groups.iter().enumerate() {
                     writeln!(
                         writer,
