@@ -151,7 +151,7 @@ const DETERMINED_RESIDUAL: f64 = 1e-6;
 /// pair above it has not computed what was asked for.
 pub const BASIS_RESIDUAL: f64 = 1e-2;
 
-/// Columns orthogonalized as one panel in [`gram_schmidt`].
+/// Columns orthogonalized as one panel in [`orthonormalize_panels`].
 ///
 /// Everything *across* panels is `matmul`; only the `p × p` interior of a panel
 /// runs scalar. Widening the panel moves work out of GEMM and back into scalar
@@ -159,10 +159,6 @@ pub const BASIS_RESIDUAL: f64 = 1e-2;
 /// columns. Eight is near the minimum of that trade for the block widths this
 /// solver uses (16–64) and sample counts in the hundreds of thousands.
 const ORTHO_PANEL: usize = 8;
-
-/// Length that a new unit column must keep when it is made orthogonal to the basis
-/// once more. One that keeps less was rounding error along the basis.
-const KEPT_LENGTH: f64 = 0.1;
 
 /// Passes over which a residual's rate is measured before the solver may conclude
 /// that the passes left cannot bring it to its target.
@@ -469,7 +465,9 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             // subsumes the three-term recurrence, computing `A_j` and `B_{j−1}ᵀ` from
             // the vectors instead of assuming them, which is what makes `H` describe
             // the executed arithmetic.
-            let (along, beta, rank) = extend_basis(&blocks, z.as_mut());
+            let basis: Vec<_> = blocks.iter().map(|block| block.as_ref()).collect();
+            let (along, beta, rank) =
+                extend_basis(&basis, z.as_mut(), 0.0, orthonormalize_panels);
             let col_base = depth * width;
             let beta_row = col_base + width;
             h.as_mut()
@@ -824,10 +822,14 @@ fn remove_constant_direction(mut block: MatMut<'_, f64>) {
     }
 }
 
-/// Extends the orthonormal basis `blocks` by what `z` adds to it.
+/// Orthonormalizes the columns of a block, given the length up to which a column is
+/// rounding error. Returns `R` with `block = Q·R`, and the rank.
+type Normalize = fn(MatMut<'_, f64>, f64) -> (Mat<f64>, usize);
+
+/// Extends the orthonormal `basis` by what `z` adds to it.
 ///
 /// Returns `(along, beta, rank)`. `z` becomes `Q`, orthonormal and orthogonal to the
-/// basis, and what it was is `blocks · along + Q · beta`. `rank` counts the columns of
+/// basis, and what it was is `basis · along + Q · beta`. `rank` counts the columns of
 /// `Q` that are not 0: a direction that has nothing outside the basis is one.
 ///
 /// Everything is done twice, projection and normalization both (Barlow and
@@ -836,124 +838,138 @@ fn remove_constant_direction(mut block: MatMut<'_, f64>) {
 /// is left, normalizing makes that error large. That is the rule and not the exception
 /// once leading pairs have converged, or once the basis fills the space, as it does
 /// within a few passes over a cohort of a few hundred. The second round starts from unit
-/// columns. One that is new stays about as long, and is orthogonal to rounding. One that
-/// was rounding error along the basis keeps next to nothing, and goes.
-fn extend_basis(blocks: &[Mat<f64>], mut z: MatMut<'_, f64>) -> (Mat<f64>, Mat<f64>, usize) {
+/// columns, and leaves them orthogonal to rounding.
+///
+/// It holds for a `basis` that is orthonormal to rounding itself, so a block is finished
+/// panel by panel ([`orthonormalize_panels`]) through this same function. A panel projected
+/// on columns that have been through one round only would pick up their error times its own
+/// length: with an operator of rank 3, enough for a fourth axis.
+///
+/// A column is rounding error where no more is left than that of the largest that arrived,
+/// or than `noise`, if a caller has seen a larger one.
+fn extend_basis(
+    basis: &[MatRef<'_, f64>],
+    mut z: MatMut<'_, f64>,
+    mut noise: f64,
+    normalize: Normalize,
+) -> (Mat<f64>, Mat<f64>, usize) {
     let width = z.ncols();
-    let mut along = Mat::<f64>::zeros(blocks.len() * width, width);
+    let size = basis.iter().map(|part| part.ncols()).sum();
+    let mut along = Mat::<f64>::zeros(size, width);
     let mut beta = Mat::<f64>::identity(width, width);
     let mut rank = 0;
-    for shortest in [0.0, KEPT_LENGTH] {
-        let mut taken = Mat::<f64>::zeros(blocks.len() * width, width);
-        for (at, retained) in blocks.iter().enumerate() {
-            let mut part = Mat::<f64>::zeros(width, width);
-            gram_rows(part.as_mut(), retained.as_ref(), z.rb());
-            mul_rows(z.rb_mut(), Accum::Add, retained.as_ref(), part.as_ref(), -1.0);
+    for _ in 0..2 {
+        noise = noise.max(rounding_error(z.rb()));
+        let mut taken = Mat::<f64>::zeros(size, width);
+        let mut at = 0;
+        for part in basis {
+            let mut coeff = Mat::<f64>::zeros(part.ncols(), width);
+            gram_rows(coeff.as_mut(), *part, z.rb());
+            mul_rows(z.rb_mut(), Accum::Add, *part, coeff.as_ref(), -1.0);
             taken
                 .as_mut()
-                .subrows_mut(at * width, width)
-                .copy_from(part.as_ref());
+                .subrows_mut(at, part.ncols())
+                .copy_from(coeff.as_ref());
+            at += part.ncols();
         }
-        let (r, kept) = gram_schmidt(z.rb_mut(), shortest);
+        let (r, kept) = normalize(z.rb_mut(), noise);
         rank = kept;
         // The columns of this round are `z = Q·r`, those of the one before `z·beta`.
         matmul(along.as_mut(), Accum::Add, taken.as_ref(), beta.as_ref(), 1.0, Par::Seq);
         let mut product = Mat::<f64>::zeros(width, width);
         matmul(product.as_mut(), Accum::Replace, r.as_ref(), beta.as_ref(), 1.0, Par::Seq);
         beta = product;
+        // The columns have been scaled to length 1, and so has their error.
+        noise = 0.0;
     }
     (along, beta, rank)
+}
+
+/// Length up to which what is left of a column is rounding error, from the largest column
+/// it was computed with. An operator's image carries its units, so no fixed length would do.
+fn rounding_error(block: MatRef<'_, f64>) -> f64 {
+    let longest = (0..block.ncols())
+        .map(|col| (0..block.nrows()).map(|row| block[(row, col)].powi(2)).sum::<f64>())
+        .fold(0.0, f64::max)
+        .sqrt();
+    f64::EPSILON * 64.0 * (block.nrows() as f64).sqrt() * longest
 }
 
 /// Makes the columns of `block` orthonormal. Returns the upper-triangular `R` with
 /// `block = Q·R`, and the rank: a column that depends on those before it becomes 0.
 pub(crate) fn orthonormalize(block: MatMut<'_, f64>) -> (Mat<f64>, usize) {
-    let (_, r, rank) = extend_basis(&[], block);
-    (r, rank)
+    let noise = rounding_error(block.rb());
+    orthonormalize_panels(block, noise)
 }
 
-/// One round of block Gram–Schmidt: writes `Q` over `block` and returns `R` and the rank.
+/// [`orthonormalize`], given the length up to which a column is rounding error.
 ///
-/// Why blocked rather than the textbook column loop: `n` is the sample count,
+/// Why in panels rather than the textbook column loop: `n` is the sample count,
 /// 100k–500k in a real fit, and a scalar modified Gram–Schmidt sweeps the whole
 /// `n × b` block once per (column, earlier-column) pair. That is `O(n b²)` in
 /// serial scalar loads with no parallelism — at `n = 500k` and `b = 60`, tens of
 /// gigabytes of memory traffic, which can rival the genome pass this function
-/// exists to protect. So columns are processed in narrow panels: everything
-/// *across* panels is two `matmul` calls, and only the `p × p` interior of a panel
-/// stays scalar.
-///
-/// A column collapses when `shortest` or less of it is left, or no more than rounding
-/// error of the block's largest one. It becomes 0 and its length stays in `R`:
-/// normalizing it would hand the basis a direction that means nothing.
-fn gram_schmidt(mut block: MatMut<'_, f64>, shortest: f64) -> (Mat<f64>, usize) {
-    let n = block.nrows();
+/// exists to protect. So everything *across* panels is `matmul`, and only the `p × p`
+/// interior of a panel stays scalar.
+fn orthonormalize_panels(mut block: MatMut<'_, f64>, noise: f64) -> (Mat<f64>, usize) {
     let width = block.ncols();
     let mut r = Mat::<f64>::zeros(width, width);
+    let mut rank = 0;
+    for start in (0..width).step_by(ORTHO_PANEL) {
+        let panel = ORTHO_PANEL.min(width - start);
+        let (done, rest) = block.rb_mut().split_at_col_mut(start);
+        let (along, beta, kept) = extend_basis(
+            &[done.into_const()],
+            rest.subcols_mut(0, panel),
+            noise,
+            gram_schmidt,
+        );
+        r.as_mut()
+            .submatrix_mut(0, start, start, panel)
+            .copy_from(along.as_ref());
+        r.as_mut()
+            .submatrix_mut(start, start, panel, panel)
+            .copy_from(beta.as_ref());
+        rank += kept;
+    }
+    (r, rank)
+}
 
-    let mut scale = 0.0f64;
+/// One sweep of modified Gram–Schmidt over the columns of a panel.
+///
+/// A column of which `noise` or less is left becomes 0 and its length stays in `R`:
+/// normalizing it would hand the basis a direction that means nothing.
+fn gram_schmidt(mut panel: MatMut<'_, f64>, noise: f64) -> (Mat<f64>, usize) {
+    let (n, width) = (panel.nrows(), panel.ncols());
+    let mut r = Mat::<f64>::zeros(width, width);
+    let mut rank = 0;
     for col in 0..width {
+        for prev in 0..col {
+            let mut dot = 0.0;
+            for row in 0..n {
+                dot += panel[(row, prev)] * panel[(row, col)];
+            }
+            for row in 0..n {
+                let shift = dot * panel[(row, prev)];
+                panel[(row, col)] -= shift;
+            }
+            r[(prev, col)] = dot;
+        }
+
         let mut square = 0.0;
         for row in 0..n {
-            let value = block[(row, col)];
-            square += value * value;
+            square += panel[(row, col)] * panel[(row, col)];
         }
-        scale = scale.max(square.sqrt());
+        let length = square.sqrt();
+        r[(col, col)] = length;
+
+        // A NaN column collapses rather than being normalized into one.
+        let collapsed = length.is_nan() || length <= noise;
+        for row in 0..n {
+            panel[(row, col)] = if collapsed { 0.0 } else { panel[(row, col)] / length };
+        }
+        rank += usize::from(!collapsed);
     }
-    let drop_tol = shortest.max(f64::EPSILON * 64.0 * (n as f64).sqrt() * scale);
-
-    let mut rank = 0usize;
-    let mut start = 0usize;
-    while start < width {
-        let panel = ORTHO_PANEL.min(width - start);
-
-        if start > 0 {
-            let mut coeff = Mat::<f64>::zeros(start, panel);
-            let (done, current) = block.rb_mut().split_at_col_mut(start);
-            let done = done.into_const();
-            let mut current = current.subcols_mut(0, panel);
-            gram_rows(coeff.as_mut(), done, current.rb());
-            mul_rows(current.rb_mut(), Accum::Add, done, coeff.as_ref(), -1.0);
-            r.as_mut()
-                .submatrix_mut(0, start, start, panel)
-                .copy_from(coeff.as_ref());
-        }
-
-        // Interior of the panel: the finished columns to its left are already
-        // orthonormal and are not revisited, so this is plain MGS over at most
-        // `ORTHO_PANEL` columns.
-        for col in start..(start + panel) {
-            for prev in start..col {
-                let mut dot = 0.0;
-                for row in 0..n {
-                    dot += block[(row, prev)] * block[(row, col)];
-                }
-                for row in 0..n {
-                    let shift = dot * block[(row, prev)];
-                    block[(row, col)] -= shift;
-                }
-                r[(prev, col)] = dot;
-            }
-
-            let mut norm_square = 0.0;
-            for row in 0..n {
-                norm_square += block[(row, col)] * block[(row, col)];
-            }
-            let norm = norm_square.sqrt();
-            r[(col, col)] = norm;
-
-            // A NaN column collapses rather than being normalized into one.
-            let collapsed = norm.is_nan() || norm <= drop_tol;
-            let scale = if collapsed { 0.0 } else { norm.recip() };
-            for row in 0..n {
-                block[(row, col)] = if collapsed { 0.0 } else { block[(row, col)] * scale };
-            }
-            rank += usize::from(!collapsed);
-        }
-
-        start += panel;
-    }
-
     (r, rank)
 }
 
@@ -1766,18 +1782,38 @@ mod tests {
             }
         }
         let image = z.clone();
-        let blocks = [inside];
-        let (along, beta, rank) = extend_basis(&blocks, z.as_mut());
-        assert!(rank >= 3, "rank {rank}");
+        let (along, beta, rank) =
+            extend_basis(&[inside.as_ref()], z.as_mut(), 0.0, orthonormalize_panels);
+        assert_eq!(rank, 3);
 
         let mut shared = Mat::<f64>::zeros(width, width);
-        gram_rows(shared.as_mut(), blocks[0].as_ref(), z.as_ref());
+        gram_rows(shared.as_mut(), inside.as_ref(), z.as_ref());
         let along_basis = shared.as_ref().norm_l2();
         assert!(along_basis <= 1e-13, "{along_basis:.1e} along the basis");
         let mut rebuilt = Mat::<f64>::zeros(n, width);
-        mul_rows(rebuilt.as_mut(), Accum::Replace, blocks[0].as_ref(), along.as_ref(), 1.0);
+        mul_rows(rebuilt.as_mut(), Accum::Replace, inside.as_ref(), along.as_ref(), 1.0);
         mul_rows(rebuilt.as_mut(), Accum::Add, z.as_ref(), beta.as_ref(), 1.0);
         assert!((rebuilt - image).as_ref().norm_l2() <= 1e-13);
+    }
+
+    /// Eighteen columns in three panels, all of them mixtures of three directions whose
+    /// sizes lie four orders apart: three are found, and what is left of the other columns
+    /// stays out of the later panels.
+    #[test]
+    fn columns_of_low_rank_leave_nothing_for_the_panels_behind_them() {
+        let (n, width) = (300, 18);
+        let directions = random_start_block(n, 3, 6);
+        let shares = random_start_block(width, 3, 7);
+        let mixture = Mat::from_fn(3, width, |row, col| [5e4, 4e2, 3.0][row] * shares[(col, row)]);
+        let mut block = Mat::<f64>::zeros(n, width);
+        mul_rows(block.as_mut(), Accum::Replace, directions.as_ref(), mixture.as_ref(), 1.0);
+        let image = block.clone();
+        let (r, rank) = orthonormalize(block.as_mut());
+        assert_eq!(rank, 3);
+        let mut rebuilt = Mat::<f64>::zeros(n, width);
+        mul_rows(rebuilt.as_mut(), Accum::Replace, block.as_ref(), r.as_ref(), 1.0);
+        let off = (rebuilt - &image).as_ref().norm_l2() / image.as_ref().norm_l2();
+        assert!(off <= 1e-14, "{off:.1e} of the block is lost");
     }
 
     #[test]
