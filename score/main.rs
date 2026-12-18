@@ -2,7 +2,7 @@
 
 use clap::Args;
 use gnomon::assembly::GenomeBuild;
-use gnomon::calls::{BedCalls, CallSource, Named, PgenCalls, VariantCalls, named};
+use gnomon::calls::{BedCalls, CallSource, Named, PgenCalls, Share, VariantCalls, named};
 use gnomon::output::{parse_out_prefix, prefixed_path};
 use gnomon::pipeline_error::PipelineError;
 use gnomon::score::adapt::{Source, adapt};
@@ -233,8 +233,9 @@ fn fnv1a64_hex8(bytes: &[u8]) -> String {
     format!("{:08x}", (hash & 0xffff_ffff) as u32)
 }
 
-/// Runs `gnomon score`, and returns the path of the `.sscore` it wrote.
-pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+/// Runs `gnomon score`, and returns the path of the `.sscore` it wrote. A run beside others that read the
+/// same VCF or BCF has a `share` in one reading of it.
+pub fn run(args: ScoreArgs, share: Option<Share>) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     gnomon::text::forget_remote_text();
     // Initialize the Rayon global thread pool to use all available cores.
     // Routed through the shared, idempotent helper so that the multi-phase
@@ -311,6 +312,9 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
             Box::new(BedCalls::open(&[convert(&args)?])?)
         }
     };
+    if let Some(share) = share {
+        source.share_reading(share);
+    }
     let (resolved_score_files, score_regions_map) = resolve_score_files(
         &args.score,
         &score_arg_str,

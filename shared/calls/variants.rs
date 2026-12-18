@@ -12,8 +12,11 @@
 //! allele, the base that the genome holds. A position with a record of its own has only that.
 
 mod lanes;
+mod share;
 
+pub use self::share::Share;
 use self::lanes::{DOSED, codes_of_columns, codes_of_pairs, column_starts, doses_of_columns, doses_of_floats};
+use self::share::{Role, follow, read_for_all};
 use super::dosage::{Dose, Given, Rule, far_from_one, plain_decimal};
 use super::rows::{extend, failed};
 use super::{Alleles, Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
@@ -89,6 +92,8 @@ pub struct VariantCalls {
     reference: Option<Arc<Reference>>,
     /// Whether a position inside a block is given without a base from the genome too.
     unknown_bases: bool,
+    /// What the first pass shares with those of other sources.
+    share: Option<Share>,
     progress: Arc<Progress>,
     /// The warnings that a pass over these files has printed, which a later pass does not repeat.
     said: Arc<Mutex<Vec<String>>>,
@@ -171,14 +176,23 @@ enum Reads {
 
 /// What a pass reads of the records.
 struct Pass<'p> {
-    wanted: Option<&'p Positions>,
+    wanted: Option<Cow<'p, Positions>>,
     reads: Reads,
     people: usize,
     /// As in [`VariantCalls`].
     hard: bool,
     dosages: bool,
     failed_missing: bool,
-    reference: Option<&'p Reference>,
+    reference: Option<Arc<Reference>>,
+}
+
+impl Pass<'_> {
+    /// The same pass, which borrows nothing.
+    fn kept(&self) -> Pass<'static> {
+        let Self { reads, people, hard, dosages, failed_missing, .. } = *self;
+        let wanted = self.wanted.as_deref().map(|wanted| Cow::Owned(wanted.clone()));
+        Pass { wanted, reads, people, hard, dosages, failed_missing, reference: self.reference.clone() }
+    }
 }
 
 /// Bytes a row of codes takes: whole words, as whoever counts them all wants them.
@@ -462,7 +476,7 @@ impl<'p> PartReader<'p> {
     fn meets(&mut self, chrom: &str, pos: u32, offset: usize) -> Result<bool, String> {
         if self.part.runs.is_empty() || chrom != self.label {
             let named = Chrom::parse(chrom);
-            self.positions = self.pass.wanted.map_or(&[][..], |wanted| wanted.on(&named));
+            self.positions = self.pass.wanted.as_deref().map_or(&[][..], |wanted| wanted.on(&named));
             self.number = named.number().unwrap_or(0);
             if self.pass.reads == Reads::Loci {
                 extend(&mut self.part.loci, &Chrom::of_locus(chrom), &[]);
@@ -505,7 +519,7 @@ impl<'p> PartReader<'p> {
         let after = pos.saturating_add(first.len() as u32);
         let start = self.positions.partition_point(|&position| position < after);
         let count = self.positions[start..].partition_point(|&position| position <= last);
-        if let (Some(genome), Some(&base), 1..) = (self.pass.reference, first.as_bytes().first(), count) {
+        if let (Some(genome), Some(&base), 1..) = (self.pass.reference.as_deref(), first.as_bytes().first(), count) {
             genome.check(self.number, pos, base)?;
         }
         Ok(start..start + count)
@@ -1504,6 +1518,7 @@ impl VariantCalls {
             failed_missing: false,
             reference: None,
             unknown_bases: false,
+            share: None,
             said: Arc::default(),
             progress: Arc::new(Progress { read: AtomicU64::new(0), total }),
             in_blocks: Positions::default(),
@@ -1548,39 +1563,60 @@ impl VariantCalls {
         mut take: impl FnMut(Part) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let names: Vec<String> = self.samples.iter().map(|sample| sample.iid.clone()).collect();
+        // Later passes go by what the first has shown, and mostly read less.
+        let share = self.share.take();
         let mut order = Order::default();
         let mut before = 0u64;
         let mut phred: Vec<String> = Vec::new();
-        for (path, kept) in &mut self.files {
-            let mut file = VariantFile::open(path).map_err(|err| PipelineError::Io(err.to_string()))?;
+        for (number, (path, kept)) in self.files.iter_mut().enumerate() {
+            let open = || VariantFile::open(path).map_err(|err| PipelineError::Io(err.to_string()));
+            let mut file = open()?;
             check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
-            match (pass.wanted, &*kept) {
-                (Some(wanted), Some(marks)) => file.read_only(marks.stretches(wanted, file.end())),
-                (Some(wanted), None) => file.seek(|name| wanted.on(&Chrom::parse(name))),
-                (None, _) => file.scan(),
-            }
+            let whole = match (pass.wanted.as_deref(), &*kept) {
+                (Some(wanted), Some(marks)) => {
+                    file.read_only(marks.stretches(wanted, file.end()));
+                    false
+                }
+                (Some(wanted), None) => !file.seek(|name| wanted.on(&Chrom::parse(name))),
+                (None, _) => true,
+            };
             let mut marks = pass.wanted.is_none().then(Marks::default);
-            let without_gp = has_phred_gp(file.header());
+            let (without_gp, len) = (has_phred_gp(file.header()), file.end().block);
             phred.extend(without_gp.then(|| path.display().to_string()));
-            file.for_each_run(
-                |layout, text, place| PartReader::read(layout, text, pass, without_gp, place),
-                |part| {
-                    let part = part.map_err(|problem| failed(path, problem))?;
-                    self.progress.read.store(before.saturating_add(part.from), Ordering::Relaxed);
-                    for run in &part.runs {
-                        order.follow(run).map_err(|problem| failed(path, problem))?;
-                    }
-                    match &mut marks {
-                        Some(marks) if !part.unplaced => marks.add(&part),
-                        marks => *marks = None,
-                    }
-                    take(part)
-                },
-            )?;
+            let each = |part: Result<Part, String>| {
+                let part = part.map_err(|problem| failed(path, problem))?;
+                self.progress.read.store(before.saturating_add(part.from), Ordering::Relaxed);
+                for run in &part.runs {
+                    order.follow(run).map_err(|problem| failed(path, problem))?;
+                }
+                match &mut marks {
+                    Some(marks) if !part.unplaced => marks.add(&part),
+                    marks => *marks = None,
+                }
+                take(part)
+            };
+            let role = share.as_ref().map(|share| share.come_to(number, whole.then_some(pass)));
+            match role.unwrap_or(Role::Reads(Vec::new())) {
+                Role::Follows(told) => {
+                    drop(file);
+                    follow(told, each)?;
+                }
+                Role::Reads(followers) => {
+                    // A server may have closed the connection while this pass waited for the others.
+                    let file = if followers.is_empty() { Ok(file) } else { open() };
+                    let file = file.map(|mut file| {
+                        if whole {
+                            file.scan();
+                        }
+                        file
+                    });
+                    read_for_all(file, pass, followers, without_gp, each)?;
+                }
+            }
             if pass.wanted.is_none() {
                 *kept = marks;
             }
-            before = before.saturating_add(file.end().block);
+            before = before.saturating_add(len);
         }
         self.progress.read.store(self.progress.total.unwrap_or(0), Ordering::Relaxed);
         self.highest = order.last.into_iter().collect();
@@ -1836,13 +1872,13 @@ impl CallSource for VariantCalls {
         let people = self.samples.len();
         let reference = self.reference.clone();
         let pass = Pass {
-            wanted,
+            wanted: wanted.map(Cow::Borrowed),
             reads: Reads::Calls,
             people,
             hard: self.hard,
             dosages: self.dosages,
             failed_missing: self.failed_missing,
-            reference: reference.as_deref(),
+            reference: reference.clone(),
         };
         let mut giving = Giving {
             held: Held::default(),
@@ -1882,6 +1918,10 @@ impl CallSource for VariantCalls {
 
     fn failed_filters(&self) -> Option<&FailedFilters> {
         Some(&self.failed_filters)
+    }
+
+    fn share_reading(&mut self, share: Share) {
+        self.share = Some(share);
     }
 }
 
@@ -2065,6 +2105,93 @@ mod tests {
             assert!(source.highest().iter().cloned().eq(last.map(|row| (Chrom::parse(&row.0), row.1))), "{name}");
         }
         assert_eq!(lines.len(), 12_000);
+    }
+
+    /// Passes that share a reading get what each gets alone, of a file and of a directory, though one of them
+    /// stops early and another never starts, and the same error from a damaged file.
+    #[test]
+    fn passes_that_share_a_reading_get_what_each_gets_alone() {
+        let text = cohort(4_000);
+        let rows = read_slowly(&text);
+        let wanted: Positions = rows.iter().step_by(7).map(|row| (Chrom::parse(&row.0), row.1)).collect();
+        let few: Positions = rows.iter().step_by(9_001).map(|row| (Chrom::parse(&row.0), row.1)).collect();
+        let whole = compress(text.as_bytes(), 60_000);
+        let mut damaged = whole.clone();
+        let at = damaged.len() - 100_000;
+        damaged[at] ^= 1;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parts = dir.path().join("parts");
+        std::fs::create_dir(&parts).expect("a directory");
+        let head = header(&["chr1", "chr2", "chrX"], PEOPLE);
+        for contig in ["chr1", "chr2", "chrX"] {
+            let lines = text.split_inclusive('\n').filter(|line| line.starts_with(&format!("{contig}\t")));
+            let part = head.clone() + &lines.collect::<String>();
+            std::fs::write(parts.join(format!("{contig}.vcf.gz")), compress(part.as_bytes(), 60_000)).expect("write");
+        }
+        for (name, bytes) in [("plain.vcf", text.as_bytes()), ("blocks.vcf.gz", &whole[..]), ("damaged.vcf.gz", &damaged[..])] {
+            std::fs::write(dir.path().join(name), bytes).expect("write");
+        }
+        type Passes<'a> = &'a (dyn Fn(&mut VariantCalls) -> String + Sync);
+        let places: Passes<'_> = &|source| format!("{:?} {:?}", source.loci(), told(source, Some(&few), 64));
+        let some: Passes<'_> = &|source| format!("{:?} {:?}", told(source, Some(&wanted), 1 << 20), source.highest());
+        let all: Passes<'_> = &|source| format!("{:?} {:?}", told(source, None, 1 << 16), told(source, Some(&wanted), 1 << 20));
+        let stops: Passes<'_> = &|source| {
+            let mut batches = 0;
+            let stopped = source.for_each_batch(None, 1, &mut |_| {
+                batches += 1;
+                if batches == 3 { Err(PipelineError::Compute("enough".to_string())) } else { Ok(()) }
+            });
+            format!("{batches} {stopped:?}")
+        };
+        let never: Passes<'_> = &|_| String::new();
+        for name in ["plain.vcf", "blocks.vcf.gz", "damaged.vcf.gz", "parts"] {
+            let path = dir.path().join(name);
+            let run = |passes: Passes<'_>, share: Option<Share>| {
+                let mut source = VariantCalls::open(&path).expect("open").hard_calls();
+                share.into_iter().for_each(|share| source.share_reading(share));
+                passes(&mut source)
+            };
+            let kinds = [places, some, all, stops, never];
+            let alone = kinds.map(|passes| run(passes, None));
+            assert_eq!(alone[1].contains("Err("), name == "damaged.vcf.gz", "{name}");
+            // Whichever comes first reads for the others.
+            for _ in 0..4 {
+                let together = std::thread::scope(|scope| {
+                    let threads = Share::among::<5>().into_iter().zip(kinds).map(|(share, passes)| scope.spawn(move || run(passes, Some(share))));
+                    threads.collect::<Vec<_>>().into_iter().map(|thread| thread.join().expect("a pass")).collect::<Vec<_>>()
+                });
+                assert!(together == alone, "{name}");
+            }
+        }
+    }
+
+    /// Of passes that share a reading, one alone asks a server for the end of the file.
+    #[test]
+    fn a_shared_reading_fetches_a_file_once() {
+        let text = cohort(12_000);
+        let bytes = compress(text.as_bytes(), 60_000);
+        let len = bytes.len();
+        let (address, requests) = crate::reader::tests::serve(vec![("/calls.vcf.gz", bytes)], true);
+        let path = PathBuf::from(format!("{address}/calls.vcf.gz"));
+        let rows = read_slowly(&text);
+        let wanted: Positions = rows.iter().map(|row| (Chrom::parse(&row.0), row.1)).collect();
+        std::thread::scope(|scope| {
+            for (number, share) in Share::among::<3>().into_iter().enumerate() {
+                let (path, rows, wanted) = (&path, &rows, &wanted);
+                scope.spawn(move || {
+                    let mut source = VariantCalls::open(path).expect("open").hard_calls();
+                    source.share_reading(share);
+                    if number == 0 {
+                        assert!(!source.loci().expect("loci").is_empty());
+                    } else {
+                        assert!(told(&mut source, Some(wanted), 1 << 20).expect("read") == *rows);
+                    }
+                });
+            }
+        });
+        let log = requests.lock().expect("log").clone();
+        let ends = log.iter().filter(|(path, range)| path == "/calls.vcf.gz" && range.is_some_and(|(_, end)| end + 1 >= len)).count();
+        assert_eq!(ends, 1, "{log:?}");
     }
 
     /// Two positions of a large file take a small part of it once a pass has kept its places.

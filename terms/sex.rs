@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::assembly::GenomeBuild;
 use crate::assembly::{Known, Reach, find_build};
-use crate::calls::{CallSource, Locus, open_hard_calls};
+use crate::calls::{CallSource, Locus, Share, open_hard_calls};
 use crate::map::output::default_output_path;
 use crate::pipeline_error::PipelineError;
 use crate::terms::sex_call::{EvidenceCounts, Sex, SexCall, call_panel};
@@ -99,15 +99,20 @@ impl TermsProgress {
 }
 
 /// Infers every sample's sex and writes the table to `output`, or else beside the genotypes. The calls
-/// of records that failed a filter are missing when `failed_missing`. Returns the table's path.
+/// of records that failed a filter are missing when `failed_missing`. A run beside others that read the same
+/// VCF or BCF has a `share` in one reading of it. Returns the table's path.
 pub fn infer_sex_to_tsv(
     genotype_path: &Path,
     force_build: Option<GenomeBuild>,
     failed_missing: bool,
     output: Option<&Path>,
+    share: Option<Share>,
 ) -> Result<PathBuf, SexInferenceError> {
     crate::text::forget_remote_text();
     let mut source = open_hard_calls(genotype_path, failed_missing)?;
+    if let Some(share) = share {
+        source.share_reading(share);
+    }
     // Refuse before inference when the table could not be saved, typically a
     // default location beside read-only inputs.
     let output = output.map_or_else(|| default_output_path(genotype_path, "sex.tsv"), Path::to_path_buf);

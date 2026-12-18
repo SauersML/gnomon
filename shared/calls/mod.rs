@@ -24,7 +24,7 @@ pub(crate) use open::open_to_project;
 pub use open::{Named, named, open_hard_calls};
 pub use pgen::PgenCalls;
 pub(crate) use rows::listed_variants;
-pub use variants::{Progress, VariantCalls};
+pub use variants::{Progress, Share, VariantCalls};
 
 pub use crate::assembly::GenomeBuild as Build;
 use crate::filters::FailedFilters;
@@ -268,6 +268,12 @@ pub trait CallSource {
     /// gave, or gave as missing. `None` for a source of files without a FILTER.
     fn failed_filters(&self) -> Option<&FailedFilters> {
         None
+    }
+
+    /// Lets the first pass over VCF or BCF files read them together with those of other sources, which hold
+    /// the other shares. A source of other files drops its own.
+    fn share_reading(&mut self, share: Share) {
+        drop(share);
     }
 }
 

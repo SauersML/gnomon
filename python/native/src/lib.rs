@@ -110,7 +110,7 @@ fn score(
 
     // Heavy work: release the GIL so other Python threads can run.
     let scores = py
-        .detach(|| score_main::run(args))
+        .detach(|| score_main::run(args, None))
         .map_err(|err| PyRuntimeError::new_err(format!("gnomon score failed: {err}")))?;
 
     Ok(scores.display().to_string())
@@ -142,6 +142,7 @@ fn project(
         output_manifest: output_manifest.map(PathBuf::from),
         absent_is_reference,
         set_failed_calls_missing,
+        share: None,
     });
     let scores = py
         .detach(|| map_cli::run(command))
@@ -167,7 +168,7 @@ fn sex(
     let output = parse_out(out.as_deref())?.map(|prefix| prefixed_path(&prefix, "sex.tsv"));
     let genotype_buf = PathBuf::from(genotype_path);
     let table = py
-        .detach(|| infer_sex_to_tsv(&genotype_buf, genome_build, set_failed_calls_missing, output.as_deref()))
+        .detach(|| infer_sex_to_tsv(&genotype_buf, genome_build, set_failed_calls_missing, output.as_deref(), None))
         .map_err(|err| PyRuntimeError::new_err(format!("gnomon sex failed: {err}")))?;
 
     Ok(table.display().to_string())

@@ -8,7 +8,7 @@ use super::prefit;
 use super::project::{PEOPLE, Projector};
 use super::projection_model::{ProjectionModel, triangle};
 use crate::assembly::GenomeBuild;
-use crate::calls::open_to_project;
+use crate::calls::{Share, open_to_project};
 use crate::memory::memory_bytes;
 use crate::output::{ensure_output_writable, write_atomically};
 use faer::Mat;
@@ -33,6 +33,8 @@ pub struct ProjectRequest {
     pub absent_is_reference: bool,
     /// Take the calls of records that failed a filter for missing.
     pub set_failed_calls_missing: bool,
+    /// A share in one reading of a VCF or BCF, for a run beside others that read it.
+    pub share: Option<Share>,
 }
 
 fn load_model(genotypes: &Path, name: Option<&str>) -> Result<ProjectionModel, MapDriverError> {
@@ -55,7 +57,10 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
     eprintln!("=== Sample projection into PCA space ===");
     crate::parallel::init_global_thread_pool();
     let genotypes = &request.genotype_path;
-    let source = open_to_project(genotypes, request.set_failed_calls_missing).map_err(refused)?;
+    let mut source = open_to_project(genotypes, request.set_failed_calls_missing).map_err(refused)?;
+    if let Some(share) = &request.share {
+        source.share_reading(share.clone());
+    }
     let people = source.samples().len();
     if people == 0 {
         return Err(refused("the genotypes hold no samples"));
