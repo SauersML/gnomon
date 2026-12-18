@@ -20,6 +20,7 @@ use gnomon::calibrate::model::{
 };
 use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
 use gnomon::calibrate::table::{has_survival_columns, load_prediction_table, load_training_table};
+use gnomon::calls::Share;
 use gnomon::map::{FitRequest, LdWindow, ProjectRequest};
 use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
@@ -467,10 +468,10 @@ fn main() {
 
 fn run(command: Command) -> CliResult {
     match command {
-        Command::Score(args) => run_score(args),
+        Command::Score(args) => run_score(args, None),
         Command::Adapt(args) => run_adapt(&args),
-        Command::Project(args) => run_project(args),
-        Command::Sex(args) => run_sex(args),
+        Command::Project(args) => run_project(args, None),
+        Command::Sex(args) => run_sex(args, None),
         Command::All(args) => all::run(args),
         Command::Fit(args) => run_fit(args),
         Command::Train(args) => run_train(args),
@@ -487,8 +488,8 @@ fn run(command: Command) -> CliResult {
     }
 }
 
-fn run_score(args: ScoreArgs) -> CliResult {
-    let scores = score_main::run(args).map_err(|err| err as Box<dyn Error>)?;
+fn run_score(args: ScoreArgs, share: Option<Share>) -> CliResult {
+    let scores = score_main::run(args, share).map_err(|err| err as Box<dyn Error>)?;
     println!("{}", scores.display());
     Ok(())
 }
@@ -499,7 +500,7 @@ fn run_adapt(args: &AdaptArgs) -> CliResult {
     Ok(())
 }
 
-fn run_project(mut args: ProjectArgs) -> CliResult {
+fn run_project(mut args: ProjectArgs, share: Option<Share>) -> CliResult {
     args.convert_consumer_file(None, None)?;
     let scores = map_cli::run(map_cli::MapCommand::Project(ProjectRequest {
         genotype_path: args.input.genotypes,
@@ -509,15 +510,16 @@ fn run_project(mut args: ProjectArgs) -> CliResult {
         output_manifest: args.output_manifest,
         absent_is_reference: args.absent_is_reference,
         set_failed_calls_missing: args.input.set_failed_calls_missing,
+        share,
     }))?;
     println!("{}", scores.display());
     Ok(())
 }
 
-fn run_sex(mut args: GenotypeArgs) -> CliResult {
+fn run_sex(mut args: GenotypeArgs, share: Option<Share>) -> CliResult {
     args.convert_consumer_file(None, None)?;
     let output = args.out.map(|prefix| prefixed_path(&prefix, "sex.tsv"));
-    let table = infer_sex_to_tsv(&args.genotypes, args.build, args.set_failed_calls_missing, output.as_deref())?;
+    let table = infer_sex_to_tsv(&args.genotypes, args.build, args.set_failed_calls_missing, output.as_deref(), share)?;
     println!("{}", table.display());
     Ok(())
 }

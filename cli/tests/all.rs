@@ -269,10 +269,17 @@ fn all_writes_what_the_three_subcommands_write_on_a_multi_sample_vcf() -> TestRe
     copy_dir(&inputs, &separate)?;
     run_separately(&separate, "cohort.vcf");
 
+    // The phases wait for each other to read the file, also when they share one thread.
     let all = tmp.path().join("all");
-    copy_dir(&inputs, &all)?;
-    assert_success(&gnomon(&all, &["all", "w.tsv", "cohort.vcf"], Some(4)));
-    assert_same_files(&all, &separate);
+    for threads in [1, 4] {
+        let all = if threads == 4 { all.clone() } else { tmp.path().join("one_thread") };
+        copy_dir(&inputs, &all)?;
+        let output = gnomon(&all, &["all", "w.tsv", "cohort.vcf"], Some(threads));
+        assert_success(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(&format!("concurrently on {threads} threads")), "{stderr}");
+        assert_same_files(&all, &separate);
+    }
 
     // What converting the VCF to PLINK used to lose: each sample's own ID, every
     // sample past the first, and heterozygous chrX calls.

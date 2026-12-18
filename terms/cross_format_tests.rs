@@ -75,7 +75,7 @@ fn infer(stage: &Path, extension: &str) -> String {
 /// [`infer`] with `build` forced, or inferred when `None`.
 fn infer_as(stage: &Path, extension: &str, build: Option<GenomeBuild>) -> String {
     let output = stage.join(format!("sex.{extension}.{build:?}.tsv"));
-    infer_sex_to_tsv(&stage.join(format!("in.{extension}")), build, false, Some(&output))
+    infer_sex_to_tsv(&stage.join(format!("in.{extension}")), build, false, Some(&output), None)
         .unwrap_or_else(|err| panic!("{}: {err}", stage.display()));
     fs::read_to_string(output).unwrap()
 }
@@ -470,7 +470,7 @@ fn a_grch38_panel_whose_last_x_probe_is_under_155_7_mb_is_read_as_grch38() {
     let het = column(&table, "X_NonPAR_Het");
     assert!(het[..4].iter().all(|count| count == "0"), "{het:?}");
 
-    let refused = infer_sex_to_tsv(&stage.join("in.bed"), Some(GenomeBuild::Grch37), false, None).unwrap_err();
+    let refused = infer_sex_to_tsv(&stage.join("in.bed"), Some(GenomeBuild::Grch37), false, None, None).unwrap_err();
     assert!(refused.to_string().contains("X:155300000"), "{refused}");
 
     // Without that probe both builds have every position. Stated as GRCh37 the tail is X outside the
@@ -641,6 +641,7 @@ fn a_dosage_without_a_call_imports_as_the_nearest_call() {
             Some(GenomeBuild::Grch38),
             false,
             Some(&stage.join(format!("sex.{extension}.tsv"))),
+            None,
         )
         .expect_err("X dosages without GT");
         assert!(err.to_string().contains("without GT"), "{extension}: {err}");

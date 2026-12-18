@@ -172,23 +172,23 @@ impl VariantFile {
     }
 
     /// Reads on from here only what can hold a record starting at a wanted position, when an
-    /// index beside the file says where that is, and otherwise the whole file. `positions` gives
-    /// the 1-based positions wanted of the sequence it is given the name of, ascending.
-    pub(crate) fn seek<'p>(&mut self, positions: impl Fn(&str) -> &'p [u32]) {
-        match self.sought(positions) {
-            Some((index, stretches)) => {
-                eprintln!(
-                    "> Reading {} stretches of '{}' by its index '{}': {:.1} of {:.1} MiB, besides the block each ends in.",
-                    stretches.len(),
-                    self.path().display(),
-                    index.display(),
-                    len_before_last_blocks(&stretches) as f64 / (1 << 20) as f64,
-                    self.object.len().unwrap_or(0) as f64 / (1 << 20) as f64,
-                );
-                self.read_only(stretches);
-            }
-            None => self.scan(),
-        }
+    /// index beside the file says where that is. Gives whether one does; without, all of the file is
+    /// still to be read. `positions` gives the 1-based positions wanted of the sequence it is given the
+    /// name of, ascending.
+    pub(crate) fn seek<'p>(&mut self, positions: impl Fn(&str) -> &'p [u32]) -> bool {
+        let Some((index, stretches)) = self.sought(positions) else {
+            return false;
+        };
+        eprintln!(
+            "> Reading {} stretches of '{}' by its index '{}': {:.1} of {:.1} MiB, besides the block each ends in.",
+            stretches.len(),
+            self.path().display(),
+            index.display(),
+            len_before_last_blocks(&stretches) as f64 / (1 << 20) as f64,
+            self.object.len().unwrap_or(0) as f64 / (1 << 20) as f64,
+        );
+        self.read_only(stretches);
+        true
     }
 
     /// Reads on from here only `stretches` of the file, which ascend with no two in one block, and
@@ -512,7 +512,7 @@ pub(crate) mod tests {
         let mut remote = VariantFile::open(&path).expect("open");
         assert_eq!(requests.lock().expect("log").len(), 1, "the header takes one request");
         let wanted = [9_000_000, 21_000_000, 33_000_000];
-        remote.seek(|name| if name == "chr7" { &wanted } else { &[] });
+        assert!(remote.seek(|name| if name == "chr7" { &wanted } else { &[] }));
         let read = rest(&mut remote);
         for position in wanted {
             assert_eq!(read.matches(&format!("chr7\t{position}\t")).count(), 1, "{position}");
@@ -544,7 +544,8 @@ pub(crate) mod tests {
             for (name, text) in [("small.vcf.gz", &small), ("large.vcf.gz", &large), ("large.vcf", &large)] {
                 requests.lock().expect("log").clear();
                 let mut file = VariantFile::open(&PathBuf::from(format!("{address}/{name}"))).expect("open");
-                file.seek(|_| &[5_000]);
+                assert!(!file.seek(|_| &[5_000]));
+                file.scan();
                 assert_eq!(rest(&mut file), records(text), "{name}, ranges: {ranges}");
                 let log = requests.lock().expect("log").clone();
                 match (name, ranges) {

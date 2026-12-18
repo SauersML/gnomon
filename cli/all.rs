@@ -2,15 +2,16 @@
 //!
 //! Every phase is its own command, run on the original input, so each output is the
 //! file that command writes, at the path it uses by default or under `--out PREFIX`.
-//! Only a consumer DNA text file is converted first, once for all three. An input a
-//! phase cannot read fails that phase, as it fails the command, while the other phases
-//! still run and write their outputs. An option that does nothing for the input stops the
-//! run before any phase.
+//! Only a consumer DNA text file is converted first, once for all three. The phases that read
+//! all of a VCF or BCF share one reading of it. An input a phase cannot read fails that phase,
+//! as it fails the command, while the other phases still run and write their outputs. An option
+//! that does nothing for the input stops the run before any phase.
 
 use std::path::Path;
 use std::thread::{self, ScopedJoinHandle};
 use std::time::Instant;
 
+use gnomon::calls::Share;
 use gnomon::map::prefit;
 use gnomon::map::projection_model::projection_file_path;
 use gnomon::output::prefixed_path;
@@ -38,8 +39,8 @@ fn run_phase(name: &'static str, phase: impl FnOnce() -> CliResult) -> PhaseOutc
     }
 }
 
-/// Runs the three phases, concurrently when [`phase_overlap`] allows it and in order
-/// otherwise. Each runs to completion even when another fails, and the run fails
+/// Runs the three phases, concurrently on a VCF or BCF and when [`phase_overlap`] allows it,
+/// and in order otherwise. Each runs to completion even when another fails, and the run fails
 /// naming every phase that failed.
 pub(super) fn run(args: AllArgs) -> CliResult {
     let start = Instant::now();
@@ -68,9 +69,12 @@ pub(super) fn run(args: AllArgs) -> CliResult {
     };
     project_args.convert_consumer_file(args.inputs.panel.as_deref(), args.inputs.inferred_sex)?;
 
+    // A phase waits for the others where they can read the file together, so all of them run at once.
+    let together = matches!(format, Some(InputFormat::Vcf | InputFormat::Bcf));
+    let [for_score, for_project, for_sex] = if together { Share::among().map(Some) } else { Default::default() };
     let score = || {
         run_phase("score", || {
-            super::run_score(ScoreArgs {
+            let score_args = ScoreArgs {
                 score: args.score.clone(),
                 genotypes: args.genotypes.clone(),
                 out: args.out.clone(),
@@ -80,18 +84,20 @@ pub(super) fn run(args: AllArgs) -> CliResult {
                 blocks: None,
                 blocks_max: None,
                 unmatched_report: None,
-            })
+            };
+            super::run_score(score_args, for_score)
         })
     };
-    let project = || run_phase("project", || super::run_project(project_args.clone()));
-    let sex = || run_phase("sex", || super::run_sex(project_args.input.clone()));
+    let project = || run_phase("project", || super::run_project(project_args.clone(), for_project));
+    let sex = || run_phase("sex", || super::run_sex(project_args.input.clone(), for_sex));
 
-    let outcomes = match phase_overlap(&args.genotypes, args.model.as_deref()) {
+    let overlap = if together { Ok(rayon::current_num_threads()) } else { phase_overlap(&args.genotypes, args.model.as_deref()) };
+    let outcomes = match overlap {
         Ok(threads) => {
             eprintln!("[all] running score, project and sex concurrently on {threads} threads");
             thread::scope(|scope| {
-                let project = scope.spawn(&project);
-                let sex = scope.spawn(&sex);
+                let project = scope.spawn(project);
+                let sex = scope.spawn(sex);
                 let score = score();
                 [score, join_phase(project), join_phase(sex)]
             })
@@ -130,7 +136,7 @@ pub(super) fn run(args: AllArgs) -> CliResult {
     .into())
 }
 
-/// Whether score, project and sex may run at the same time: the number of
+/// Whether score, project and sex may run at the same time on a fileset: the number of
 /// threads they would share, or why they run in order.
 ///
 /// None of the three fills the pool by itself on small inputs (score file
@@ -141,8 +147,8 @@ pub(super) fn run(args: AllArgs) -> CliResult {
 /// samples, a run in order peaked within 3% of the fileset plus the projection
 /// model on disk, and overlapping peaked at 1.44 times that sum at most, so the
 /// phases overlap only when available memory covers twice the sum. An input
-/// without that measured bound (VCF, BCF, PGEN, DTC text, a remote fileset) or a
-/// model that is not on disk yet runs in order.
+/// without that measured bound (PGEN, DTC text, a remote fileset) or a model that is
+/// not on disk yet runs in order.
 fn phase_overlap(genotypes: &Path, model: Option<&str>) -> Result<usize, String> {
     let threads = rayon::current_num_threads();
     if threads < 2 {
