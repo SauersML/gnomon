@@ -38,6 +38,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// Bytes that a row takes beside its calls, for its position, its record and its alleles.
 const SITE_BYTES: usize = 32;
+/// Bytes of rows that are a batch by themselves. Fewer are gathered with those of other runs.
+const WHOLE_BYTES: usize = 64 << 10;
 
 /// The FORMAT keys that give a call, and then the [`DATA_FIELDS`].
 const KEYS: [&str; 3 + DATA_FIELDS.len()] = {
@@ -181,6 +183,11 @@ struct Pass<'p> {
     reference: Option<&'p Reference>,
 }
 
+/// Bytes a row of codes takes: whole words, as whoever counts them all wants them.
+fn row_len(people: usize) -> usize {
+    people.div_ceil(32) * 8
+}
+
 /// The calls of some rows: codes, until one of the rows has dosages.
 #[derive(Default)]
 struct Rows {
@@ -191,16 +198,13 @@ struct Rows {
 }
 
 impl Rows {
-    /// Lets go of every row and keeps the memory, which the next ones then need not ask for again.
-    fn clear(&mut self) {
-        self.codes.clear();
-        self.digits.clear();
-        self.dosed = false;
+    fn bytes(&self) -> usize {
+        self.codes.len() + size_of_val(&self.digits[..])
     }
 
     /// Moves the codes, of `people` a row, to the end of the dosages.
     fn dose(&mut self, people: usize) {
-        for row in self.codes.chunks_exact(people.div_ceil(4)) {
+        for row in self.codes.chunks_exact(row_len(people)) {
             let codes = row.iter().flat_map(|byte| [0, 2, 4, 6].map(|shift| byte >> shift & 3));
             self.digits.extend(codes.take(people).map(|code| DOSES[usize::from(code)]));
         }
@@ -216,7 +220,7 @@ impl Rows {
             }
             self.digits.extend_from_slice(&others.digits[row * people..][..people]);
         } else {
-            let stride = people.div_ceil(4);
+            let stride = row_len(people);
             self.codes.extend_from_slice(&others.codes[row * stride..][..stride]);
             if self.dosed {
                 self.dose(people);
@@ -366,6 +370,8 @@ struct PartReader<'p> {
     /// Gives the place in the file of a byte of the part.
     place: &'p dyn Fn(usize) -> Option<Place>,
     part: Part,
+    /// How many records it has if they are all as long as the one at hand.
+    records: usize,
     /// The chromosome of the last record as the file spells it, and the positions wanted on it.
     label: String,
     positions: &'p [u32],
@@ -387,7 +393,7 @@ struct Shape {
 impl Shape {
     /// Bytes a row takes.
     fn stride(self) -> usize {
-        self.people.div_ceil(4)
+        row_len(self.people)
     }
 
     /// The largest allele number a GT may name. Where no ALT is listed, 1 stands for one that is not
@@ -418,15 +424,19 @@ impl<'p> PartReader<'p> {
             without_gp,
             place,
             part: Part { from: place(0).map_or(0, |place| place.block), ..Part::default() },
+            records: 0,
             label: String::new(),
             positions: &[],
             number: 0,
             next_mark: 0,
         };
+        // One with calls has a byte or more of each person.
+        let like_this = |len: usize| 1 + text.len() / len.max(pass.people).max(1);
         let mut start = 0usize;
         match layout {
             Layout::Vcf => {
                 for end in line_ends(text) {
+                    reader.records = like_this(end - start);
                     reader.line(&text[start..end], start)?;
                     start = end;
                 }
@@ -436,6 +446,7 @@ impl<'p> PartReader<'p> {
                 let keys = KEYS.map(|name| number(name).filter(|_| !(without_gp && name == "GP")));
                 while start < text.len() {
                     let end = start + bcf_record_len(text, start);
+                    reader.records = like_this(end - start);
                     reader.record(&text[start..end], start, header, keys)?;
                     start = end;
                 }
@@ -557,6 +568,9 @@ impl<'p> PartReader<'p> {
                 calls.dose(people);
             }
             let start = calls.digits.len();
+            if start == 0 {
+                calls.digits.reserve(self.records * people);
+            }
             calls.digits.resize(start + rows * people, 0);
             let row = &mut calls.digits[start..];
             let odd = columns.doses(Rule::new(shape.alts, self.number, pos), people, row)?;
@@ -570,6 +584,9 @@ impl<'p> PartReader<'p> {
             }
         } else {
             let start = calls.codes.len();
+            if start == 0 {
+                calls.codes.reserve(self.records * shape.stride());
+            }
             calls.codes.resize(start + rows * shape.stride(), 0);
             let row = &mut calls.codes[start..];
             if dropped {
@@ -1633,7 +1650,7 @@ impl VariantCalls {
         giving.beyond.warn("are missing because the dosages add up to more copies than the person has, the call has more than two alleles, or a DS on X, Y or MT has no GT beside it that tells whether it counts a man's copies to 1 or to 2 (add GT to the file)", &self.said);
         giving.shares.warn("have a GP that adds up to less than 0.9 or to more than 1, and count by their shares of that sum", &self.said);
         giving.without_data.warn("are missing because the file has no data for them: a DP of 0 or, where the record names no other allele, a MIN_DP, GQ or RGQ of 0", &self.said);
-        giving.held.give(people.div_ceil(4), giving.visit)?;
+        giving.held.give(people, giving.visit)?;
         self.in_blocks = giving.in_blocks.into_iter().collect();
         self.failed_filters = giving.failed_filters;
         Ok(())
@@ -1664,34 +1681,27 @@ struct Held {
 }
 
 impl Held {
-    /// Gives `visit` the rows held, if any, and lets go of them.
+    /// Gives `visit` the rows held of `people`, if any, and lets go of them.
     fn give(
         &mut self,
-        stride: usize,
+        people: usize,
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
-        let Some(chrom) = self.chrom.take() else {
+        let Self { chrom: Some(chrom), pos, alleles, record, calls } = std::mem::take(self) else {
             return Ok(());
         };
         visit(SiteBatch {
             chrom,
-            declared: vec![true; self.pos.len()],
-            pos: std::mem::take(&mut self.pos),
-            alleles: std::mem::take(&mut self.alleles),
-            record: std::mem::take(&mut self.record),
-            calls: if self.calls.dosed {
-                Calls::Dosed {
-                    digits: Cow::Borrowed(&self.calls.digits),
-                }
+            declared: vec![true; pos.len()],
+            pos,
+            alleles,
+            record,
+            calls: if calls.dosed {
+                Calls::Dosed { digits: Cow::Owned(calls.digits) }
             } else {
-                Calls::Hard {
-                    bytes: Cow::Borrowed(&self.calls.codes),
-                    stride,
-                }
+                Calls::Hard { bytes: Cow::Owned(calls.codes), stride: row_len(people) }
             },
-        })?;
-        self.calls.clear();
-        Ok(())
+        })
     }
 }
 
@@ -1724,8 +1734,45 @@ struct Giving<'v> {
 }
 
 impl Giving<'_> {
-    fn take(&mut self, part: Part) -> Result<(), PipelineError> {
-        let mut blocks = part.blocks.into_iter().peekable();
+    fn take(&mut self, mut part: Part) -> Result<(), PipelineError> {
+        if self.passes_whole(&part) {
+            self.held.give(self.people, self.visit)?;
+            self.chrom = part.runs.pop().map(|run| run.chrom);
+            let numbers = part.leads.iter().scan(0u32, |leads, &lead| {
+                *leads += u32::from(lead);
+                Some(*leads - 1)
+            });
+            self.held = Held {
+                chrom: self.chrom.clone(),
+                record: numbers.collect(),
+                pos: part.pos,
+                alleles: part.alleles,
+                calls: part.calls,
+            };
+        } else {
+            self.gather(&mut part)?;
+        }
+        self.beyond.merge(part.beyond);
+        self.shares.merge(part.shares);
+        self.without_data.merge(part.without_data);
+        self.failed_filters.merge(&part.failed_filters);
+        Ok(())
+    }
+
+    /// Whether the rows of `part` can follow those held as they are: they are many, but no more than a
+    /// batch may have, they begin at another position, and no block gives calls among them.
+    fn passes_whole(&self, part: &Part) -> bool {
+        let [run] = &part.runs[..] else {
+            return false;
+        };
+        let bytes = part.calls.bytes() + part.pos.len() * SITE_BYTES;
+        let joins = self.held.chrom.as_ref() == Some(&run.chrom) && self.held.pos.last() == part.pos.first();
+        (WHOLE_BYTES..=self.budget).contains(&bytes) && !joins && self.blocks.is_empty() && part.blocks.is_empty()
+    }
+
+    /// Adds the rows of `part` to those held, and the calls that blocks give among them.
+    fn gather(&mut self, part: &mut Part) -> Result<(), PipelineError> {
+        let mut blocks = std::mem::take(&mut part.blocks).into_iter().peekable();
         let mut rows = 0..0;
         for run in &part.runs {
             if self.chrom.as_ref() != Some(&run.chrom) {
@@ -1746,10 +1793,6 @@ impl Giving<'_> {
                 }
             }
         }
-        self.beyond.merge(part.beyond);
-        self.shares.merge(part.shares);
-        self.without_data.merge(part.without_data);
-        self.failed_filters.merge(&part.failed_filters);
         Ok(())
     }
 
@@ -1796,11 +1839,10 @@ impl Giving<'_> {
     /// It `leads` when it is the first of its record.
     fn push(&mut self, pos: u32, (first, second): (&str, &str), leads: bool, calls: &Rows, row: usize) -> Result<(), PipelineError> {
         let held = &mut self.held;
-        let stride = self.people.div_ceil(4);
-        let bytes = if calls.dosed || held.calls.dosed { self.people * size_of::<i32>() } else { stride };
+        let bytes = if calls.dosed || held.calls.dosed { self.people * size_of::<i32>() } else { row_len(self.people) };
         let full = held.pos.last() != Some(&pos) && (held.pos.len() + 1) * (bytes + SITE_BYTES) > self.budget;
         if full || held.chrom != self.chrom {
-            held.give(stride, self.visit)?;
+            held.give(self.people, self.visit)?;
             held.chrom.clone_from(&self.chrom);
         }
         let record = held.record.last().map_or(0, |&last| last + u32::from(leads));
