@@ -18,7 +18,7 @@ pub(crate) use header::PgenHeader;
 use crate::files::ByteRangeSource;
 use crate::pipeline_error::PipelineError;
 use crossbeam_queue::SegQueue;
-use rounding::{Losses, Meter, whole_copies};
+use rounding::whole_copies;
 use std::sync::Arc;
 use tracks::{LOW_BITS, MISSING, Rest};
 
@@ -54,8 +54,6 @@ pub(crate) struct PgenRecords {
     header: Arc<PgenHeader>,
     /// How many ALTs the `.pvar` names for each record.
     alts: Vec<u16>,
-    /// What reading hard calls loses, in a file that stores dosages.
-    meter: Option<Meter>,
     /// Those that no decoding holds. There are never more than decodings ever ran at once.
     idle: SegQueue<Scratch>,
 }
@@ -94,7 +92,6 @@ impl PgenRecords {
             return Err(refused(format!("it holds the calls of {} people, but its .psam lists {people}", header.people())));
         }
         Ok(Self {
-            meter: header.holds_any_dosages().then(|| Meter::new(people, alts.len())),
             source,
             header,
             alts,
@@ -208,11 +205,6 @@ impl Decoding<'_> {
         }
         // A track of dosages says nothing of a later ALT than the first.
         let read = alts <= 1 || alt == 1;
-        let counted = match &records.meter {
-            Some(meter) if dosages.is_none() && (kind & DOSED == 0 || read) && meter.claim(record) => Some(meter),
-            _ => None,
-        };
-        let mut losses = Losses::of_variant(kind & DOSED != 0);
         if kind & DOSED != 0 {
             pass_dosages(&mut rest, people, kind, |person, dosage| {
                 if !read {
@@ -226,9 +218,7 @@ impl Decoding<'_> {
                     }
                     return Ok(());
                 }
-                let called = tracks::get(categories, person) != MISSING;
-                losses.count(dosage, called);
-                if let Some(copies) = whole_copies(dosage).filter(|_| !called) {
+                if let Some(copies) = whole_copies(dosage).filter(|_| tracks::get(categories, person) == MISSING) {
                     tracks::set(categories, person, copies);
                 }
                 Ok(())
@@ -238,9 +228,6 @@ impl Decoding<'_> {
         }
         if !rest.0.is_empty() {
             return Err(refused(format!("its record goes on for {} bytes after its calls", rest.0.len())));
-        }
-        if let Some(meter) = counted {
-            meter.add(losses);
         }
         Ok(alt == 1 && !tracks::is_linked(kind) && kind & (SEVERAL_ALTS | DOSED) == 0)
     }
