@@ -61,7 +61,8 @@ impl OrderedSelectionPlan {
     }
 }
 
-/// Which variants of a dataset are read. They are numbered in the order of its files.
+/// Which variants of a dataset are read. They are numbered in the order of its files, once those of PLINK
+/// files are sorted.
 #[derive(Clone, Debug)]
 pub enum SelectionPlan {
     All,

@@ -1,4 +1,5 @@
-//! The rows of PLINK filesets by number, in the order of their files.
+//! The rows of PLINK filesets by number, in the order of their files or, where that is not the genome's,
+//! in the genome's.
 //!
 //! A fit reads its rows many times, in the order its model keeps, and multiplies them packed as they
 //! are. So these are given as a `.bed` holds them, whatever they are stored as.
@@ -19,7 +20,7 @@ const HEADER_LEN: usize = super::bed::MAGIC.len();
 pub(crate) struct NumberedRows {
     filesets: Filesets,
     found: Rows,
-    /// The one local `.bed` that holds every row, each at its number.
+    /// The one local `.bed` whose rows these are, each at its number.
     mapped: Option<Mmap>,
 }
 
@@ -39,17 +40,18 @@ impl NumberedRows {
     /// The rows of the PLINK 1 filesets at `prefixes`, one fileset after the other.
     pub(crate) fn of_beds(prefixes: &[PathBuf]) -> Result<Self, PipelineError> {
         let calls = BedCalls::open(prefixes)?;
-        let found = calls.rows(Keep::All)?;
-        ascending(&found, |fileset| calls.table(fileset), "plink --make-bed")?;
-        let mapped = calls.map()?.filter(|bed| bed.len() == HEADER_LEN + found.rows.len() * calls.stride());
+        let mut found = calls.rows(Keep::All)?;
+        put_in_order(&mut found, |fileset| calls.table(fileset))?;
+        let as_stored = found.rows.iter().zip(0..).all(|(row, number)| row.record == number);
+        let mapped = calls.map()?.filter(|bed| as_stored && bed.len() == HEADER_LEN + found.rows.len() * calls.stride());
         Ok(Self { filesets: Filesets::Bed(calls), found, mapped })
     }
 
     /// The rows of the PLINK 2 fileset at `prefix`: one for each ALT, and one for a record without any.
     pub(crate) fn of_pgen(prefix: PathBuf) -> Result<Self, PipelineError> {
         let calls = PgenCalls::open(&[prefix])?;
-        let (found, records) = calls.rows(Keep::All)?;
-        ascending(&found, |fileset| calls.table(fileset), "plink2 --sort-vars")?;
+        let (mut found, records) = calls.rows(Keep::All)?;
+        put_in_order(&mut found, |fileset| calls.table(fileset))?;
         Ok(Self { filesets: Filesets::Pgen(calls, records), found, mapped: None })
     }
 
@@ -119,30 +121,35 @@ impl NumberedRows {
     }
 }
 
-/// Refuses rows of which one lies before another ahead of it on its chromosome, or at no position:
-/// windows of neighbours are taken in the order of the files. `table` names the file that lists a
-/// fileset's rows, and `sorts` what puts them in order.
-fn ascending<'p>(
-    found: &Rows,
-    table: impl Fn(u32) -> &'p Path,
-    sorts: &str,
-) -> Result<(), PipelineError> {
-    // X and the pseudoautosomal part that a file names apart from it are each in order.
-    let mut last = vec![[0u32; 2]; found.chroms.len()];
-    for row in &found.rows {
-        let last = &mut last[row.chrom as usize][usize::from(row.pseudoautosomal)];
-        if row.pos == 0 || row.pos < *last {
-            let (chrom, variant) = (found.chrom_of(row), row.record + 1);
-            let problem = match row.pos {
-                0 => format!("variant {variant}, on chromosome {chrom}, has position 0; leave it out"),
-                pos => format!("variant {variant}, at {chrom}:{pos}, comes after one at {chrom}:{last}; sort them with {sorts}"),
-            };
-            return Err(failed(table(row.fileset), problem));
-        }
-        *last = row.pos;
+/// Makes neighbours on a chromosome neighbours among the rows, since windows of them are taken in the order
+/// of the rows, and leaves out rows at position 0, which have no place in the genome. Rows that are
+/// neighbours already stay where they are, whichever chromosome comes first. `table` names the file that
+/// lists a fileset's rows, for the line on stderr that says what was done.
+fn put_in_order<'p>(found: &mut Rows, table: impl Fn(u32) -> &'p Path) -> Result<(), PipelineError> {
+    let Some(first) = found.rows.first().map(|row| row.fileset) else {
+        return Err(failed(table(0), "it lists no variants"));
+    };
+    let listed = found.rows.len();
+    found.rows.retain(|row| row.pos != 0);
+    let nowhere = listed - found.rows.len();
+    if nowhere > 0 {
+        eprintln!("> Note: '{}' gives {nowhere} of {listed} variants position 0; they are left out.", table(first).display());
     }
     if found.rows.is_empty() {
-        return Err(failed(table(0), "it lists no variants"));
+        return Err(failed(table(first), "it gives no variant a position"));
+    }
+
+    // X and the pseudoautosomal part that a file names apart from it are each a chromosome here.
+    let part = |row: &Row| (row.chrom, row.pseudoautosomal);
+    let mut seen = vec![[false; 2]; found.chroms.len()];
+    let unsorted = found.rows.chunk_by(|a, b| part(a) == part(b)).find(|run| {
+        let seen = &mut seen[run[0].chrom as usize][usize::from(run[0].pseudoautosomal)];
+        std::mem::replace(seen, true) || !run.is_sorted_by_key(|row| row.pos)
+    });
+    if let Some(run) = unsorted {
+        eprintln!("> Note: the variants of '{}' are not sorted by position; gnomon sorts them as it reads.", table(run[0].fileset).display());
+        found.sort();
+        found.rows.sort_by_key(part);
     }
     Ok(())
 }
