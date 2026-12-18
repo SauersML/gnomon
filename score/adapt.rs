@@ -21,10 +21,11 @@ use crate::text::open_text_source;
 use crate::output::{prefixed_path, write_atomically};
 use crate::pipeline_error::PipelineError;
 use crate::score::join::same_snp;
-use crate::score::moves::{BUILD, COLUMNS, Moves, Sites};
+use crate::score::moves::{Alleles, BUILD, BothStrands, COLUMNS, Moves, Sites};
 use crate::score::run::{Options, Scored, score};
 use crate::score::site::{RowMatch, Site, SiteAllele, UNSEEN};
 use crate::score::types::{ScoreFiles, chromosome_label};
+use crate::score::unmatched::report_strands;
 use crate::score::weights::{Factor, Weight, Weights};
 use ahash::AHashMap;
 use faer::linalg::matmul::matmul;
@@ -80,12 +81,19 @@ pub fn adapt(files: &ScoreFiles, sites: &Path, source: Source<'_>, out: &Path) -
     let held = weights.at_once()?;
     let build = files.genome_build.map(|(build, _)| build.to_string()).or_else(|| weights.stated_build());
     let made = prefixed_path(out, "moves.tsv");
-    let table: &Path = match source {
-        Source::Table(table) => table,
+    let mut strands = BothStrands::new(&weights);
+    let (table, of_scores) = match source {
+        Source::Table(table) => {
+            let table = Moves::read(table)?;
+            let of_scores = table.strands(held, &strands, &sites);
+            strands.settle(&of_scores);
+            (table, of_scores)
+        }
         Source::Panel(panel, populations) => {
             let people = People::read(populations, panel.samples())?;
             let scored = score(panel, files, &Options::default())?;
-            let mut fit = Fit::new(&weights, held, &sites, &people);
+            strands.settle(&scored.coverage.strands);
+            let mut fit = Fit::new(&weights, held, &strands, &sites, &people);
             let wanted = fit.wanted();
             let budget = BATCH_ROWS * panel.samples().len().div_ceil(4);
             panel.for_each_batch(Some(&wanted), budget, &mut |batch| fit.visit(&batch))?;
@@ -106,11 +114,13 @@ pub fn adapt(files: &ScoreFiles, sites: &Path, source: Source<'_>, out: &Path) -
             })?;
             fit.write_missing(&prefixed_path(out, "missing.tsv"))?;
             fit.write_comparison(&prefixed_path(out, "adapted.tsv"), &scored)?;
-            &made
+            (Moves::read(&made)?, scored.coverage.strands)
         }
     };
+    let scores = weights.names.iter().zip(&weights.rows).zip(&of_scores);
+    report_strands(scores.map(|((name, rows), strands)| (name, rows.count, strands)));
     let directory = prefixed_path(out, "scores");
-    Moves::read(table)?.write_scores(&weights, held, &sites, build, &directory)?;
+    table.write_scores(&weights, held, &strands, &sites, build, &directory)?;
     Ok(directory)
 }
 
@@ -256,15 +266,14 @@ struct Place {
     whole_site: bool,
 }
 
-fn place(site: &Site<'_>, effect: &str, other: &str) -> Option<Place> {
-    let RowMatch::Scores(allele) = site.scored(effect, other) else {
-        return None;
-    };
-    Some(Place {
-        variant: allele.variant(),
-        reference: matches!(allele, SiteAllele::Reference(_)),
-        whole_site: site.reads_whole_site(allele),
-    })
+impl Place {
+    fn of(site: &Site<'_>, allele: SiteAllele) -> Self {
+        Self {
+            variant: allele.variant(),
+            reference: matches!(allele, SiteAllele::Reference(_)),
+            whole_site: site.reads_whole_site(allele),
+        }
+    }
 }
 
 /// What becomes of a weight.
@@ -272,6 +281,8 @@ fn place(site: &Site<'_>, effect: &str, other: &str) -> Option<Place> {
 enum Fate {
     /// It stays where it is: the genotypes have its variant.
     Stays,
+    /// Its alleles fit on both strands, and which its score is on is unknown.
+    StrandUnknown,
     /// The panel does not have the variant either.
     NotInPanel,
     /// Its neighbours do not predict it.
@@ -290,17 +301,29 @@ struct Neighbor {
 }
 
 /// A missing variant that the panel has.
-struct Target {
+struct Target<'a> {
     position: u32,
-    /// The allele pairs by which score rows name it, and for each 1 if its first allele is the one the doses
-    /// count, and -1 if it is the other. None where the doses are 1 for two different alleles and 0 for two
-    /// alike: a neighbour's copies do not say that.
-    names: Vec<(u32, f64)>,
+    /// The allele pairs by which score rows name it, on the panel's strand, and for each 1 if its first allele
+    /// is the one the doses count, and -1 if it is the other. None where the doses are 1 for two different
+    /// alleles and 0 for two alike: a neighbour's copies do not say that.
+    names: Vec<(Alleles<'a>, f64)>,
     doses: Vec<f32>,
     means: Vec<f64>,
     squares: [f32; PARTS],
     /// The places of its weights, and what each adds for one of the doses.
     weights: Vec<(usize, f64)>,
+}
+
+/// What one position of the panel holds.
+#[derive(Default)]
+struct Read<'a> {
+    /// The neighbours, with their doses.
+    neighbors: Vec<(Neighbor, Vec<f32>)>,
+    targets: Vec<Target<'a>>,
+    /// The places of the weights whose strand is unknown.
+    open: Vec<usize>,
+    /// Whether it has a SNP that is listed there.
+    same_snp: Option<bool>,
 }
 
 /// What a missing variant's neighbours say of it.
@@ -323,13 +346,14 @@ struct Fit<'a> {
     held: &'a [Weight],
     /// What becomes of each of the weights held.
     fates: Vec<Fate>,
+    strands: &'a BothStrands<'a>,
     sites: &'a Sites,
     people: &'a People,
     /// The chromosome that is read, and what of it is still needed: the doses lie one neighbour after another.
     chromosome: u8,
     neighbors: Vec<Neighbor>,
     doses: Vec<f32>,
-    targets: Vec<Target>,
+    targets: Vec<Target<'a>>,
     /// How many variants to hold before the next regressions.
     most: usize,
     snps: SharedSnps,
@@ -344,16 +368,24 @@ struct Fit<'a> {
 }
 
 impl<'a> Fit<'a> {
-    fn new(weights: &'a Weights, held: &'a [Weight], sites: &'a Sites, people: &'a People) -> Self {
-        let fates = held.par_iter().map(|weight| {
-            let (effect, other) = &weights.pairs()[weight.pair as usize];
-            if sites.find(weight.key(), effect, other).is_some() { Fate::Stays } else { Fate::NotInPanel }
+    fn new(
+        weights: &'a Weights,
+        held: &'a [Weight],
+        strands: &'a BothStrands<'a>,
+        sites: &'a Sites,
+        people: &'a People,
+    ) -> Self {
+        let fates = held.par_iter().map(|weight| match sites.find_row(weight, strands) {
+            Ok(_) => Fate::Stays,
+            Err(RowMatch::EitherStrand) => Fate::StrandUnknown,
+            Err(_) => Fate::NotInPanel,
         });
         let nothing = vec![vec![0.0; people.len()]; weights.names.len()];
         Self {
             weights,
             held,
             fates: fates.collect(),
+            strands,
             sites,
             people,
             chromosome: 0,
@@ -405,12 +437,13 @@ impl<'a> Fit<'a> {
             sites.push(start..start + of_site.len());
         }
         let read: Vec<_> = sites.into_par_iter().map(|rows| self.read_site(batch, rows)).collect();
-        for (neighbors, targets, same_snp) in read {
+        for Read { neighbors, targets, open, same_snp } in read {
             for (neighbor, doses) in neighbors {
                 self.neighbors.push(neighbor);
                 self.doses.extend(doses);
             }
             self.targets.extend(targets);
+            open.into_iter().for_each(|index| self.fates[index] = Fate::StrandUnknown);
             same_snp.into_iter().for_each(|same| self.snps.add(same));
         }
         if self.neighbors.len() + self.targets.len() >= self.most
@@ -421,13 +454,7 @@ impl<'a> Fit<'a> {
         Ok(())
     }
 
-    /// The neighbours, with their doses, and the missing variants at one position of the panel, and
-    /// whether it has a SNP that is listed there.
-    fn read_site(
-        &self,
-        batch: &SiteBatch<'_>,
-        rows: Range<usize>,
-    ) -> (Vec<(Neighbor, Vec<f32>)>, Vec<Target>, Option<bool>) {
+    fn read_site(&self, batch: &SiteBatch<'_>, rows: Range<usize>) -> Read<'a> {
         let Calls::Hard { bytes, stride } = &batch.calls else {
             unreachable!("a panel is opened for its hard calls");
         };
@@ -440,7 +467,7 @@ impl<'a> Fit<'a> {
             })
             .collect();
         if rows.is_empty() {
-            return Default::default();
+            return Read::default();
         }
         let written: Vec<(usize, &str, &str)> = rows
             .iter()
@@ -478,29 +505,32 @@ impl<'a> Fit<'a> {
         }
 
         // The REF of a site with several ALTs is one variant, whichever of them a row names beside it.
-        let mut targets: Vec<((Option<usize>, bool), Target)> = Vec::new();
-        let pairs = self.weights.pairs();
-        let swapped = |a: u32, b: u32| {
-            let (a, b) = (&pairs[a as usize], &pairs[b as usize]);
-            a.0 == b.1 && a.1 == b.0
-        };
+        let mut targets: Vec<((Option<usize>, bool), Target<'a>)> = Vec::new();
+        let mut open = Vec::new();
         let start = self.held.partition_point(|weight| weight.key() < key);
         let here = self.held[start..].iter().take_while(|weight| weight.key() == key);
         for (index, weight) in (start..).zip(here).filter(|(index, _)| self.fates[*index] == Fate::NotInPanel) {
-            let (effect, other) = &pairs[weight.pair as usize];
-            let Some(place) = place(&site, effect, other) else { continue };
+            let (met, alleles) = self.strands.meet(weight, |effect, other| site.scored(effect, other));
+            let place = match met {
+                RowMatch::Scores(allele) => Place::of(&site, allele),
+                RowMatch::EitherStrand => {
+                    open.push(index);
+                    continue;
+                }
+                _ => continue,
+            };
             let unlike = weight.factor == Factor::Unlike;
             // Two copies less those of the ALT: the two are the same for everybody.
             let sign = if place.reference && !place.whole_site { -1.0 } else { 1.0 };
-            let name = (!unlike).then_some((weight.pair, sign));
+            let name = (!unlike).then_some((alleles, sign));
             let per_dose = if unlike { 1.0 } else { sign };
             let adds = (index, per_dose * weight.share() * weight.value());
             let what = ((!place.whole_site).then_some(place.variant), unlike);
             if let Some((_, target)) = targets.iter_mut().find(|(held, _)| *held == what) {
                 target.weights.push(adds);
                 let names = &mut target.names;
-                let known = |&(pair, _): &(u32, f64)| pair == weight.pair || !place.whole_site && swapped(pair, weight.pair);
-                if !names.iter().any(known) {
+                let swapped = (alleles.1, alleles.0);
+                if !names.iter().any(|&(named, _)| named == alleles || !place.whole_site && named == swapped) {
                     names.extend(name);
                 }
                 continue;
@@ -522,7 +552,8 @@ impl<'a> Fit<'a> {
             let names = name.into_iter().collect();
             targets.push((what, Target { position: key.1, names, doses, means, squares, weights: vec![adds] }));
         }
-        (neighbors, targets.into_iter().map(|(_, target)| target).collect(), shared)
+        let targets = targets.into_iter().map(|(_, target)| target).collect();
+        Read { neighbors, targets, open, same_snp: shared }
     }
 
     /// `copies` without the populations' means, those means, and the sum of squares in each part.
@@ -538,7 +569,7 @@ impl<'a> Fit<'a> {
     /// the position `reached`, and lets go of the neighbours that no later one can have.
     fn settle(&mut self, reached: u32) {
         let ready = self.targets.partition_point(|target| target.position.saturating_add(WINDOW) <= reached);
-        let targets: Vec<Target> = self.targets.drain(..ready).collect();
+        let targets: Vec<Target<'a>> = self.targets.drain(..ready).collect();
         let found: Vec<Prediction> = targets.par_chunks(8).flat_map_iter(|targets| self.predict(targets)).collect();
         self.record(&targets, &found);
         let from = self.targets.first().map_or(reached, |target| target.position).saturating_sub(WINDOW);
@@ -549,7 +580,7 @@ impl<'a> Fit<'a> {
     }
 
     /// Predicts `targets`, which lie close to each other, from their neighbours.
-    fn predict(&self, targets: &[Target]) -> Vec<Prediction> {
+    fn predict(&self, targets: &[Target<'_>]) -> Vec<Prediction> {
         let people = self.people.len();
         let near = |first: u32, last: u32| {
             let start = self.neighbors.partition_point(|neighbor| neighbor.position.saturating_add(WINDOW) < first);
@@ -576,7 +607,7 @@ impl<'a> Fit<'a> {
 
     /// The regressions of `target` on the neighbours in `window`, one without each part and one on
     /// everybody. `product` gives the products of its doses in a part with those of a neighbour.
-    fn regress(&self, target: &Target, window: Range<usize>, product: impl Fn(usize, usize) -> f32) -> Prediction {
+    fn regress(&self, target: &Target<'_>, window: Range<usize>, product: impl Fn(usize, usize) -> f32) -> Prediction {
         let people = self.people;
         let fitted = |without: usize| (0..PARTS).filter(move |&part| part != without);
         let candidates: Vec<Vec<usize>> = (0..=PARTS)
@@ -657,7 +688,7 @@ impl<'a> Fit<'a> {
     }
 
     /// Notes what was found for `targets`.
-    fn record(&mut self, targets: &[Target], found: &[Prediction]) {
+    fn record(&mut self, targets: &[Target<'_>], found: &[Prediction]) {
         // Y and MT have one copy where the calls say two.
         let copies = if matches!(self.chromosome, 24 | 26) { 0.5 } else { 1.0 };
         let chromosome = chromosome_label(self.chromosome);
@@ -668,7 +699,7 @@ impl<'a> Fit<'a> {
                 self.fates[index] = if prediction.moves { Fate::Moved } else { Fate::NotPredicted };
             }
             self.moved += usize::from(prediction.moves);
-            for &(pair, sign) in &target.names {
+            for &((allele, other), sign) in &target.names {
                 let key = (self.chromosome, target.position);
                 let what = if prediction.moves {
                     let constant = if sign > 0.0 { prediction.constant } else { 2.0 - prediction.constant };
@@ -676,9 +707,8 @@ impl<'a> Fit<'a> {
                 } else {
                     "not_predicted\t0\tNA".to_string()
                 };
-                let line = self.line(key, pair, &what, prediction.correlations.iter().copied());
+                let line = self.line(key, (allele, other), &what, prediction.correlations.iter().copied());
                 self.lines.push((key, line));
-                let (allele, other) = &self.weights.pairs()[pair as usize];
                 for &(neighbor, coefficient) in &prediction.onto {
                     let Neighbor { position, alleles: (reference, alternate), .. } = &self.neighbors[neighbor];
                     let weight = sign * coefficient;
@@ -712,11 +742,10 @@ impl<'a> Fit<'a> {
     fn line(
         &self,
         (chromosome, position): (u8, u32),
-        pair: u32,
+        (allele, other): Alleles<'_>,
         found: &str,
         correlations: impl Iterator<Item = Option<f64>>,
     ) -> String {
-        let (allele, other) = &self.weights.pairs()[pair as usize];
         let mut line = format!("{}:{position}\t{allele}\t{other}\t{found}", chromosome_label(chromosome));
         correlations.for_each(|value| line += &value.map_or("\tNA".to_string(), |value| format!("\t{value:.4}")));
         line
@@ -725,22 +754,26 @@ impl<'a> Fit<'a> {
     /// Writes what became of each missing variant.
     fn write_missing(&mut self, path: &Path) -> io::Result<()> {
         let mut lines = std::mem::take(&mut self.lines);
-        let mut unknown: Vec<((u8, u32), u32)> = self
-            .held
-            .iter()
-            .zip(&self.fates)
-            .filter(|(_, fate)| **fate == Fate::NotInPanel)
-            .map(|(weight, _)| (weight.key(), weight.pair))
-            .collect();
-        unknown.sort_unstable();
-        unknown.dedup();
+        let of_fate = |wanted: Fate| {
+            let fates = self.held.iter().zip(&self.fates).filter(|(_, fate)| **fate == wanted);
+            let mut variants: Vec<((u8, u32), u32)> = fates.map(|(weight, _)| (weight.key(), weight.pair)).collect();
+            variants.sort_unstable();
+            variants.dedup();
+            variants
+        };
+        let (unknown, open) = (of_fate(Fate::NotInPanel), of_fate(Fate::StrandUnknown));
         eprintln!(
             "> {} variants of the scores moved to their neighbours. Of the other missing ones, {} are not in the panel.",
             self.moved,
             unknown.len()
         );
         let nothing = || std::iter::repeat_n(None::<f64>, self.people.groups.len());
-        lines.extend(unknown.into_iter().map(|(key, pair)| (key, self.line(key, pair, "not_in_panel\t0\tNA", nothing()))));
+        for (variants, status) in [(unknown, "not_in_panel\t0\tNA"), (open, "strand_unknown\t0\tNA")] {
+            for (key, pair) in variants {
+                let (allele, other) = &self.weights.pairs()[pair as usize];
+                lines.push((key, self.line(key, (allele, other), status, nothing())));
+            }
+        }
         lines.sort_by_key(|(key, _)| *key);
         write_atomically(path, |writer| {
             write!(writer, "missing_id\tmissing_allele\tmissing_other_allele\tstatus\tneighbors\tconstant")?;

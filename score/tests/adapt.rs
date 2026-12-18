@@ -139,21 +139,26 @@ fn a_missing_variant_moves_to_the_neighbours_that_predict_it_and_no_other_does()
     // One row counts only whether a person has the allele. Two of the listed variants have no weight.
     let header = "#pgs_id=MADE_UP\n#genome_build=GRCh38\nchr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\tis_dominant\n";
     let (mut kept, mut lost, mut all) = (String::from(header), String::new(), 0.0);
+    let mut turned = String::from(header);
     for (number, (chromosome, position)) in variants().into_iter().enumerate().filter(|(number, _)| number % 5 != 3 || *number > 11) {
         let (effect, other) = if number % 3 == 0 { ("G", "A") } else { ("A", "G") };
         let weight = [0.5, -0.25, 1.0, -0.75][number % 4];
         all += f64::abs(weight);
-        let row = format!("{chromosome}\t{position}\t{effect}\t{other}\t{weight}\t{}\n", if number == 6 { "True" } else { "False" });
+        let row = |effect: &str, other: &str| {
+            format!("{chromosome}\t{position}\t{effect}\t{other}\t{weight}\t{}\n", if number == 6 { "True" } else { "False" })
+        };
+        turned += &if effect == "G" { row("C", "T") } else { row("T", "C") };
         let part = if number < LINKED { &mut kept } else { &mut lost };
-        part.push_str(&row);
+        part.push_str(&row(effect, other));
     }
     fs::write(at("kept.txt"), &kept)?;
     fs::write(at("score.txt"), format!("{kept}{lost}1\t1031500\tC\tT\t2\tFalse\n"))?;
+    fs::write(at("turned.txt"), format!("{turned}1\t1031500\tC\tT\t2\tFalse\n"))?;
     all += 2.0;
 
-    let by_panel = |panel: &str, out: &str| {
+    let by_panel = |score: &str, panel: &str, out: &str| {
         command("adapt")
-            .arg(at("score.txt"))
+            .arg(at(score))
             .args(["--build", "38", "--sites"])
             .arg(at("sites.bim"))
             .arg("--panel")
@@ -164,12 +169,15 @@ fn a_missing_variant_moves_to_the_neighbours_that_predict_it_and_no_other_does()
             .arg(at(out))
             .output()
     };
-    let run = by_panel("panel.bed", "new")?;
+    let run = by_panel("score.txt", "panel.bed", "new")?;
     assert_success(&run);
-    assert_success(&by_panel("panel.vcf.gz", "of_vcf")?);
-    for told in ["missing.tsv", "adapted.tsv", "moves.tsv"] {
+    assert_success(&by_panel("score.txt", "panel.vcf.gz", "of_vcf")?);
+    // So does a score whose rows are on the other strand.
+    assert_success(&by_panel("turned.txt", "panel.bed", "of_turned")?);
+    for told in ["missing.tsv", "adapted.tsv", "moves.tsv", "scores/MADE_UP.txt"] {
         let of = |out: &str| fs::read_to_string(at(&format!("{out}.{told}")));
         assert_eq!(of("of_vcf")?, of("new")?, "{told}");
+        assert_eq!(of("of_turned")?, of("new")?, "{told}");
     }
     assert_eq!(String::from_utf8(run.stdout)?.trim(), at("new.scores").display().to_string());
 
@@ -232,5 +240,47 @@ fn a_missing_variant_moves_to_the_neighbours_that_predict_it_and_no_other_does()
     let without = sums(&at("kept.txt"), &at("chip"), &at("chip_without"))?;
     let apart: Vec<f64> = whole.iter().zip(&without).map(|(whole, without)| whole - without).collect();
     assert!(apart.iter().any(|difference| (difference - apart[0]).abs() > 0.4), "{apart:?}");
+    Ok(())
+}
+
+/// A row on the other strand is written on the list's, or moves. An A/T row follows the others of its score, and is
+/// left out where these are on both.
+#[test]
+fn an_a_t_row_follows_the_strand_of_its_score() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let at = |name: &str| dir.path().join(name);
+    let listed = [(100, "A\tG"), (200, "A\tG"), (300, "A\tG"), (400, "A\tG"), (500, "A\tG"), (600, "T\tA")];
+    fs::write(at("sites.bim"), listed.map(|(position, alleles)| format!("1\tv{position}\t0\t{position}\t{alleles}\n")).concat())?;
+    fs::write(
+        at("moves.tsv"),
+        "missing_id\tmissing_allele\tmissing_other_allele\tneighbor_id\tneighbor_allele\tneighbor_other_allele\tweight\n1:700\tA\tG\t1:100\tA\tG\t0.5\n",
+    )?;
+    let of_other = ["100\tA\tG\t3", "200\tA\tG\t1", "300\tA\tG\t1", "400\tA\tG\t1", "500\tA\tG\t1"];
+    let turned = "7 of 7 variants were written on the other strand and were turned.";
+    let open = "3 of 7 variants were written on the other strand and were turned; 1 could not be decided and were left out";
+    for (as_written, expected_of_a_t, said) in [(0, Some("600\tT\tA\t2"), turned), (3, None, open)] {
+        // The first rows are as the list has them; the others and the missing variant's are not.
+        let mut score = String::from("#pgs_id=S\nchr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\n");
+        for number in 1..=5 {
+            score += &format!("1\t{}00\t{}\t1\n", number, if number <= as_written { "A\tG" } else { "T\tC" });
+        }
+        fs::write(at("score.txt"), score + "1\t600\tA\tT\t2\n1\t700\tT\tC\t4\n")?;
+        let run = command("adapt")
+            .arg(at("score.txt"))
+            .arg("--sites")
+            .arg(at("sites.bim"))
+            .arg("--moves")
+            .arg(at("moves.tsv"))
+            .arg("--out")
+            .arg(at(&format!("new{as_written}")))
+            .output()?;
+        assert_success(&run);
+        let new = fs::read_to_string(at(&format!("new{as_written}.scores/S.txt")))?;
+        let rows = new.lines().filter_map(|line| line.strip_prefix("1\t")).map(|line| line.rsplitn(3, '\t').last().unwrap_or(line));
+        let expected: Vec<&str> = of_other.into_iter().chain(expected_of_a_t).collect();
+        assert_eq!(rows.collect::<Vec<_>>(), expected, "{new}");
+        let told = String::from_utf8(run.stderr)?;
+        assert!(told.contains(said), "{told}");
+    }
     Ok(())
 }

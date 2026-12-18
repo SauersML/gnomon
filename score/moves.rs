@@ -9,8 +9,9 @@
 use crate::calls::{SiteBatch, listed_variants};
 use crate::output::write_atomically;
 use crate::pipeline_error::PipelineError;
-use crate::score::site::{RowMatch, Site, SiteAllele, add_row};
+use crate::score::site::{RowMatch, Site, SiteAllele, Strand, add_row, on_either_strand, on_other_strand};
 use crate::score::types::{chromosome_label, parse_chromosome_label};
+use crate::score::unmatched::Strands;
 use crate::score::weights::{Factor, MOVES_HEADER, Pairs, Weight, Weights};
 use ahash::AHashMap;
 use rayon::prelude::*;
@@ -25,6 +26,53 @@ pub(crate) const COLUMNS: &str =
     "missing_id\tmissing_allele\tmissing_other_allele\tneighbor_id\tneighbor_allele\tneighbor_other_allele\tweight";
 /// The comment that says which genome build the table's positions are on.
 pub(crate) const BUILD: &str = "#genome_build=";
+
+/// The effect allele and the other allele of a row.
+pub(crate) type Alleles<'a> = (&'a str, &'a str);
+
+/// The rows of the scores, as their files have them and on the other strand.
+pub(crate) struct BothStrands<'a> {
+    pairs: &'a [(Box<str>, Box<str>)],
+    /// Those pairs on the other strand, where they are single bases.
+    turned: Vec<Option<(Box<str>, Box<str>)>>,
+    /// The strand of each score's rows that fit on both.
+    strands: Vec<Strand>,
+}
+
+impl<'a> BothStrands<'a> {
+    /// The rows that fit on both strands are as written until [`Self::settle`] says otherwise.
+    pub(crate) fn new(weights: &'a Weights) -> Self {
+        let pairs = weights.pairs();
+        let turned = pairs.iter().map(|(effect, other)| on_other_strand(effect, other)).collect();
+        Self { pairs, turned, strands: vec![Strand::default(); weights.names.len()] }
+    }
+
+    /// Settles each score's strand by its rows that fit on one strand alone.
+    pub(crate) fn settle(&mut self, strands: &[Strands]) {
+        self.strands = strands.iter().map(Strands::strand).collect();
+    }
+
+    /// The alleles of a weight's row, as written and on the other strand.
+    fn alleles(&self, weight: &Weight) -> (Alleles<'_>, Option<Alleles<'_>>) {
+        let (effect, other) = &self.pairs[weight.pair as usize];
+        let turned = self.turned[weight.pair as usize].as_ref();
+        ((&**effect, &**other), turned.map(|(effect, other)| (&**effect, &**other)))
+    }
+
+    /// How a weight's row meets what `meets` looks in, as written and on the other strand.
+    fn both(&self, weight: &Weight, meets: impl Fn(&str, &str) -> RowMatch) -> (RowMatch, RowMatch) {
+        let ((effect, other), turned) = self.alleles(weight);
+        (meets(effect, other), turned.map_or(RowMatch::NoVariant, |(effect, other)| meets(effect, other)))
+    }
+
+    /// How a weight's row meets it on the strand that counts, and its alleles there.
+    pub(crate) fn meet(&self, weight: &Weight, meets: impl Fn(&str, &str) -> RowMatch) -> (RowMatch, Alleles<'_>) {
+        let (as_written, as_turned) = self.both(weight, meets);
+        let met = on_either_strand(as_written, as_turned, self.strands[weight.column as usize]);
+        let (written, turned) = self.alleles(weight);
+        (met, turned.filter(|_| met != as_written).unwrap_or(written))
+    }
+}
 
 /// The variants that genotypes have, on each chromosome.
 pub(crate) struct Sites(AHashMap<u8, SiteBatch<'static>>);
@@ -59,27 +107,50 @@ impl Sites {
         })
     }
 
-    /// What `gnomon score` counts for a row with `effect` beside `other` at `key`.
-    pub(crate) fn find<'s>(&'s self, key: (u8, u32), effect: &'s str, other: &'s str) -> Option<Listed<'s>> {
+    /// The site at `key`, as it is read for a row that may name any of `pairs`.
+    fn site<'s>(&'s self, key: (u8, u32), pairs: impl Iterator<Item = Alleles<'s>> + Clone) -> Option<Site<'s>> {
         let (mut written, mut all_declared) = (Vec::new(), true);
         for (record, alleles, declared) in self.rows(key) {
-            add_row(&mut written, record, alleles, std::iter::once((effect, other)));
+            add_row(&mut written, record, alleles, pairs.clone());
             all_declared &= declared;
         }
-        if written.is_empty() {
-            return None;
+        (!written.is_empty()).then(|| Site::new(&written, all_declared))
+    }
+
+    /// The same for the row of a weight.
+    fn site_of<'s>(&'s self, weight: &Weight, rows: &'s BothStrands<'_>) -> Option<Site<'s>> {
+        let (written, turned) = rows.alleles(weight);
+        self.site(weight.key(), std::iter::once(written).chain(turned))
+    }
+
+    /// The listed allele that is `effect` beside `other` at `key`.
+    pub(crate) fn find<'s>(&'s self, key: (u8, u32), effect: &'s str, other: &'s str) -> Option<Listed<'s>> {
+        let site = self.site(key, std::iter::once((effect, other)))?;
+        match site.scored(effect, other) {
+            RowMatch::Scores(allele) => Some(Listed::of(&site, allele)),
+            _ => None,
         }
-        let site = Site::new(&written, all_declared);
-        let RowMatch::Scores(allele) = site.scored(effect, other) else {
-            return None;
-        };
+    }
+
+    /// What `gnomon score` counts for the row of a weight, or why it counts nothing.
+    pub(crate) fn find_row<'s>(&'s self, weight: &Weight, rows: &'s BothStrands<'_>) -> Result<Listed<'s>, RowMatch> {
+        let site = self.site_of(weight, rows).ok_or(RowMatch::NoVariant)?;
+        match rows.meet(weight, |effect, other| site.scored(effect, other)).0 {
+            RowMatch::Scores(allele) => Ok(Listed::of(&site, allele)),
+            met => Err(met),
+        }
+    }
+}
+
+impl<'a> Listed<'a> {
+    fn of(site: &Site<'a>, allele: SiteAllele) -> Self {
         let (reference, alternate) = site.variants()[allele.variant()].written;
-        Some(Listed {
+        Self {
             reference,
             alternate,
             counts_reference: matches!(allele, SiteAllele::Reference(_)),
             whole_site: site.reads_whole_site(allele),
-        })
+        }
     }
 }
 
@@ -173,13 +244,37 @@ impl Moves {
         })
     }
 
+    /// How a row with `effect` beside `other` meets the missing variants.
+    fn meets(&self, key: (u8, u32), effect: &str, other: &str) -> RowMatch {
+        match self.find(key, effect, other) {
+            Some((sign, _)) if sign > 0.0 => RowMatch::Scores(SiteAllele::Alternate(0)),
+            Some(_) => RowMatch::Scores(SiteAllele::Reference(0)),
+            None => RowMatch::NoVariant,
+        }
+    }
+
+    /// For each score, its rows by the strand on which `sites`, or else the table, has their alleles.
+    pub(crate) fn strands(&self, held: &[Weight], rows: &BothStrands<'_>, sites: &Sites) -> Vec<Strands> {
+        let mut strands = vec![Strands::default(); rows.strands.len()];
+        for weight in held.iter().filter(|weight| weight.of_row()) {
+            let listed = sites.site_of(weight, rows);
+            let listed = listed.map(|site| rows.both(weight, |effect, other| site.scored(effect, other)));
+            let (written, turned) = listed
+                .filter(|met| *met != (RowMatch::NoVariant, RowMatch::NoVariant))
+                .unwrap_or_else(|| rows.both(weight, |effect, other| self.meets(weight.key(), effect, other)));
+            strands[weight.column as usize].add(written, turned);
+        }
+        strands
+    }
+
     /// Writes each of the scores, for genotypes that have the variants of `sites` alone, to a PGS Catalog
     /// file in `directory`. A weight at another variant moves to the neighbours that stand for it, and is
-    /// left out where the table has none or `sites` lacks one of them.
+    /// left out where the table has none or `sites` lacks one of them. So is one whose strand is unknown.
     pub(crate) fn write_scores(
         &self,
         weights: &Weights,
         held: &[Weight],
+        strands: &BothStrands<'_>,
         sites: &Sites,
         build: Option<String>,
         directory: &Path,
@@ -210,7 +305,7 @@ impl Moves {
             .par_iter()
             .zip(&of_score)
             .map(|(name, places)| {
-                let rows = self.rows(weights, held, places, sites, &neighbors);
+                let rows = self.rows(held, places, strands, sites, &neighbors);
                 write_atomically(&directory.join(format!("{name}.txt")), |writer| {
                     write_score(writer, name, build.as_deref(), &self.sha256, &rows)
                 })?;
@@ -227,9 +322,9 @@ impl Moves {
     /// The rows of the score whose weights are those of `held` at `places`.
     fn rows<'s>(
         &self,
-        weights: &'s Weights,
         held: &[Weight],
         places: &[usize],
+        strands: &'s BothStrands<'_>,
         sites: &'s Sites,
         neighbors: &[Option<Listed<'s>>],
     ) -> Vec<Row<'s>> {
@@ -238,8 +333,8 @@ impl Moves {
         let mut gains: AHashMap<Variant<'_>, f64> = AHashMap::new();
         for &index in places {
             let weight = &held[index];
-            let (effect, other) = &weights.pairs()[weight.pair as usize];
-            if let Some(listed) = sites.find(weight.key(), effect, other) {
+            let listed = sites.find_row(weight, strands);
+            if let Ok(listed) = listed {
                 let counts = match weight.factor {
                     Factor::Copies => Counts::Copies,
                     // Its other half follows it, with the opposite sign if the row is recessive.
@@ -252,6 +347,9 @@ impl Moves {
                 let variant = (weight.key(), listed.reference, listed.alternate);
                 rows.push(Row { variant, reference: listed.counts_reference, whole_site: listed.whole_site, counts, value });
             } else if weight.factor != Factor::Unlike
+                && !matches!(listed, Err(RowMatch::EitherStrand))
+                && let (RowMatch::Scores(_), (effect, other)) =
+                    strands.meet(weight, |effect, other| self.meets(weight.key(), effect, other))
                 && let Some((sign, near)) = self.find(weight.key(), effect, other)
                 && let Some(listed) = neighbors[near.clone()].iter().copied().collect::<Option<Vec<_>>>()
             {
