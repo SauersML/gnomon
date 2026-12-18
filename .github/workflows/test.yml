@@ -1,9 +1,9 @@
 name: Rust Test CI
 
 # The Rust tests on Linux, in one job. A pull request starts them. A push to main does not: several
-# pushes in a few minutes would each start a run and cancel the one before. Main is tested by hand
-# (workflow_dispatch) at its newest commit, once the last run has ended. With `full` the run also
-# covers what a release needs; Build and Release All asks for that.
+# pushes in a few minutes would each start a run and cancel the one before. follow-main.yml checks
+# and tests main as it moves. With `full` the run also covers what a release needs; Build and Release
+# All asks for that.
 on:
   pull_request:
     branches: [main]

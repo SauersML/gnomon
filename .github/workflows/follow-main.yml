@@ -1,0 +1,89 @@
+name: Follow main
+
+# Does the newest main compile, and do its tests pass?
+#
+# One run follows main and keeps its machine. Each time main has moved it checks that the newest
+# commit compiles, with its tests, its benchmark and the Python extension; pushes that come close
+# together share a check. Behind that it runs the tests of test.yml, at most every 20 minutes and
+# only when code has changed. The verdicts are check runs, `compiles` and `tests`, on the commit
+# they are about, with the errors in them. The run ends when main has been quiet for 20 minutes.
+# When main moves again, start another:
+#   gh workflow run follow-main.yml
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: follow-main
+  cancel-in-progress: false
+
+permissions:
+  checks: write
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # As in test.yml, whose builds this run starts from.
+  RUSTFLAGS: '-C target-cpu=x86-64'
+  CARGO_BUILD_JOBS: 3
+  CARGO_PROFILE_RELEASE_LTO: thin
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 16
+
+jobs:
+  follow:
+    name: Follow main
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout the newest main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Install Rust nightly
+        id: rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Install cargo-nextest
+        run: |
+          curl -LsSf https://get.nexte.st/latest/linux | tar zxf - -C ${CARGO_HOME:-~/.cargo}/bin
+
+      - name: Restore the dependencies as checked
+        id: checked
+        uses: actions/cache/restore@v4
+        with:
+          path: &checked |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/.fingerprint
+            target/debug/build
+            target/debug/deps
+          key: follow-main-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('Cargo.lock') }}
+
+      # What test.yml keeps. The paths have to be the same as there, or nothing is found.
+      - name: Restore the dependencies as built for the tests
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            target/release
+            target/nextest
+          key: ${{ runner.os }}-cargo-release-portable-
+          restore-keys: |
+            ${{ runner.os }}-cargo-release-portable-
+
+      - name: Check the newest commit
+        run: .github/scripts/follow_main.sh once
+
+      - name: Keep the dependencies as checked
+        if: steps.checked.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: *checked
+          key: ${{ steps.checked.outputs.cache-primary-key }}
+
+      - name: Follow main
+        run: .github/scripts/follow_main.sh follow
