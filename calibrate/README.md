@@ -116,7 +116,11 @@ log σ(x)  = f_score^σ(score) + c^σ(x)
 centers) and `c` the context skeleton above;
 both channels share the same terms. The mean is a sum of these terms: a trait whose
 mean levels off or jumps in the score, sex and the components together is
-followed only as far as such a sum can. The fit is a direct
+followed only as far as such a sum can. In the tables of
+[`sims/continuous_fits.py`](../sims/continuous_fits.py) (500 to 8,000 people, noise
+0.5) the prediction for the worst tenth of new people is off by 0.25 to 0.48 where
+the true mean levels off at both ends and by 0.62 to 0.67 where it jumps; where the
+mean is a sum of the model's terms, by at most 0.08. The fit is a direct
 `GaussianLocationScaleFitRequest` over the terms gam's term builder makes from the
 saved formula text, so the fitted model is exactly the one the text describes.
 gam standardizes the response for the fit; the saved model records that scale,
