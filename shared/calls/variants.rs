@@ -11,6 +11,9 @@
 //! position up to its END. A pass for some positions gives them there too, each as a row of one
 //! allele, the base that the genome holds. A position with a record of its own has only that.
 
+mod lanes;
+
+use self::lanes::{DOSED, codes_of_columns, codes_of_pairs, column_starts, doses_of_columns, doses_of_floats};
 use super::dosage::{Dose, Given, Rule, far_from_one, plain_decimal};
 use super::rows::{extend, failed};
 use super::{Alleles, Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
@@ -30,7 +33,6 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::simd::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -823,24 +825,21 @@ impl Columns for VcfColumns<'_> {
     }
 
     fn doses(&self, rule: Rule, people: usize, digits: &mut [i32]) -> Result<Odd, String> {
-        let listed = memchr_iter(b'\t', self.columns).count() + usize::from(!self.columns.is_empty());
-        if listed != people {
-            return Err(format!("it has the calls of {listed} people, not of {people}"));
-        }
+        let starts = column_starts(self.columns, people)?;
         let fields = ["GT", "DS", "GP"].map(|key| self.field(key));
         let mut doses = Doses::new(rule, people, digits);
         // Nearly every record has two alleles and a DS of its one ALT ahead of all else.
         let usual = rule.alts == 1 && fields[..2] == [Some(0), Some(1)];
-        let mut rest = self.columns;
-        for person in 0..people {
-            let quick = Some(rest).filter(|_| usual).and_then(short_ds);
-            let read = quick.map_or(0, |(_, read)| read);
-            let end = memchr(b'\t', &rest[read..]).map_or(rest.len(), |end| read + end);
-            match quick {
-                Some((dose, _)) => doses.digits[person] = dose,
-                None => doses.read(person, &rest[..end], fields)?,
+        for first in (0..people).step_by(DOSED) {
+            let columns = starts[first..].first_chunk::<DOSED>().filter(|_| usual);
+            let read = columns.map_or(0, |starts| doses.set(first, doses_of_columns(self.columns, starts)));
+            for person in (first..people.min(first + DOSED)).filter(|person| read >> (person - first) & 1 == 0) {
+                let column = &self.columns[starts[person] as usize..starts[person + 1] as usize - 1];
+                match Some(column).filter(|_| usual).and_then(short_ds) {
+                    Some(dose) => doses.digits[person] = dose,
+                    None => doses.read(person, column, fields)?,
+                }
             }
-            rest = rest.get(end + 1..).unwrap_or_default();
         }
         Ok(doses.odd)
     }
@@ -917,14 +916,16 @@ impl Columns for BcfColumns<'_> {
         };
         let gt = gt.map(|gt| GenotypeSeries::of(gt, people)).transpose().map_err(|err| err.to_string())?;
         let mut doses = Doses::new(rule, people, digits);
+        let mut read = 0;
         for person in 0..people {
-            let quick = usual.and_then(|(alleles, dosages)| {
-                let [a, b] = alleles[person];
-                // Past 5 is an allele after the one ALT, or one that is not there.
-                if a.max(b) > 5 { None } else { short_dose(f32::from_le_bytes(dosages[person])) }
-            });
-            if let Some(dose) = quick {
-                doses.digits[person] = dose;
+            if person % DOSED == 0 {
+                read = usual.map_or(0, |(alleles, dosages)| {
+                    let alleles = eight_from(alleles, person, [0; 2]);
+                    let dosages = eight_from(dosages, person, [0; 4]).map(f32::from_le_bytes);
+                    doses.set(person, doses_of_floats(alleles, dosages))
+                });
+            }
+            if read >> (person % DOSED) & 1 == 1 {
                 continue;
             }
             doses.count(
@@ -987,6 +988,16 @@ struct Doses<'d> {
 impl<'d> Doses<'d> {
     fn new(rule: Rule, people: usize, digits: &'d mut [i32]) -> Self {
         Self { rule, people, digits, odd: Odd::default(), ds: Vec::new(), gp: Vec::new() }
+    }
+
+    /// Writes those of the people from `first` on, as far as there are people, and gives what says
+    /// which of them hold.
+    fn set(&mut self, first: usize, (doses, read): ([i32; DOSED], u8)) -> u8 {
+        match self.digits[first..].first_chunk_mut() {
+            Some(digits) => *digits = doses,
+            None => self.digits[first..].iter_mut().zip(doses).for_each(|(digits, dose)| *digits = dose),
+        }
+        read
     }
 
     /// Reads the VCF `column` of `person`, whose GT, DS and GP are its fields of these numbers.
@@ -1052,22 +1063,20 @@ impl<'d> Doses<'d> {
     }
 }
 
+/// The values of the people from `first` on, with `none` for each that is past the last.
+#[inline]
+fn eight_from<T: Copy>(values: &[T], first: usize, none: T) -> [T; DOSED] {
+    let values = &values[first..];
+    values.first_chunk().copied().unwrap_or_else(|| std::array::from_fn(|place| values.get(place).copied().unwrap_or(none)))
+}
+
 /// The dosage of a person whose column starts with two alleles, each the REF, the one ALT or missing,
-/// and a DS of up to two copies in plain digits, which counts as it is written. Gives how much of the
-/// column was read as well.
-fn short_ds(column: &[u8]) -> Option<(i32, usize)> {
+/// and a DS of up to two copies in plain digits, which counts as it is written.
+fn short_ds(column: &[u8]) -> Option<i32> {
     let [b'0' | b'1' | b'.', b'/' | b'|', b'0' | b'1' | b'.', b':', ds @ ..] = column else {
         return None;
     };
-    let len = ds.iter().position(|byte| matches!(byte, b'\t' | b':')).unwrap_or(ds.len());
-    Some((plain_decimal(&ds[..len])?.billionths()?, 4 + len))
-}
-
-/// The billionths of a copy of the shortest decimal that reads back as `value`, when that is one of
-/// at most four places from 0 to 2. No other decimal as short reads back as the same number.
-fn short_dose(value: f32) -> Option<i32> {
-    let places = (f64::from(value) * 1e4).round();
-    ((0.0..=2e4).contains(&places) && (places / 1e4) as f32 == value).then(|| places as i32 * 100_000)
+    plain_decimal(&ds[..memchr(b':', ds).unwrap_or(ds.len())])?.billionths()
 }
 
 /// Leaves `person` without a call in a row of codes.
@@ -1152,18 +1161,36 @@ fn gt_calls(columns: &[u8], gt: usize, alt: usize, shape: Shape, row: &mut [u8],
             Ok(())
         });
     }
+    // Nearly every line has one phase throughout, that of its first call.
+    let phase = if columns.get(1) == Some(&b'|') { b'|' } else { b'/' };
     let mut rest = columns;
     let mut person = 0;
     while person < people && !rest.is_empty() {
-        if person % 4 == 0
-            && person + 16 <= people
-            && let Some((columns, after)) = rest.split_first_chunk()
-            && let Some(codes) = sixteen_calls(columns, alt, most)
-        {
-            row[person / 4..][..4].copy_from_slice(&codes);
-            rest = after;
-            person += 16;
-            continue;
+        if person % 4 == 0 {
+            let groups = rest.as_chunks::<64>().0.iter().zip(row[person / 4..].as_chunks_mut::<4>().0);
+            let mut read = 0;
+            for (columns, codes) in groups.take((people - person) / 16) {
+                let Some(sixteen) = codes_of_columns(columns, phase, alt, most) else {
+                    break;
+                };
+                *codes = sixteen.to_le_bytes();
+                read += 1;
+            }
+            (person, rest) = (person + 16 * read, &rest[64 * read..]);
+            // The last people's columns end with the line, and are read with some of nobody after them.
+            let left = people - person;
+            if (1..=16).contains(&left) && rest.len() + 1 == 4 * left {
+                let mut columns = *b"0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t0/0\t";
+                columns[..rest.len()].copy_from_slice(rest);
+                columns[rest.len()] = b'\t';
+                if let Some(codes) = codes_of_columns(&columns, phase, alt, most) {
+                    row[person / 4..].iter_mut().zip(codes.to_le_bytes()).for_each(|(row, codes)| *row = codes);
+                    return Ok(people);
+                }
+            }
+            if left == 0 {
+                break;
+            }
         }
         // Nearly every GT is two alleles of one digit, and nothing else is read of its column.
         let ends = matches!(rest.get(3), None | Some(b'\t' | b':'));
@@ -1183,54 +1210,6 @@ fn gt_calls(columns: &[u8], gt: usize, alt: usize, shape: Shape, row: &mut [u8],
         person += 1;
     }
     Ok(person + usize::from(!rest.is_empty()))
-}
-
-/// The codes for ALT number `alt` of sixteen people whose `columns` are each two alleles of one
-/// character, none past number `most`, and a tab, or `None` when one of them is anything else.
-fn sixteen_calls(columns: &[u8; 64], alt: usize, most: usize) -> Option<[u8; 4]> {
-    const FIRST: [usize; 16] = every_fourth(0);
-    const PHASE: [usize; 16] = every_fourth(1);
-    const SECOND: [usize; 16] = every_fourth(2);
-    const TAB: [usize; 16] = every_fourth(3);
-    let columns = u8x64::from_array(*columns);
-    let first = simd_swizzle!(columns, FIRST);
-    let phase = simd_swizzle!(columns, PHASE);
-    let second = simd_swizzle!(columns, SECOND);
-    let tab = simd_swizzle!(columns, TAB);
-    let is = |bytes: u8x16, byte: u8| bytes.simd_eq(u8x16::splat(byte));
-    let last = u8x16::splat(b'0' + most.min(9) as u8);
-    let digit = |bytes: u8x16| bytes.simd_ge(u8x16::splat(b'0')) & bytes.simd_le(last);
-    let missing = is(first, b'.') | is(second, b'.');
-    let alleles = (digit(first) | is(first, b'.')) & (digit(second) | is(second, b'.'));
-    if !(alleles & (is(phase, b'/') | is(phase, b'|')) & is(tab, b'\t')).all() {
-        return None;
-    }
-    // No digit names an ALT past the ninth.
-    let alt = if alt < 10 { b'0' + alt as u8 } else { 0 };
-    let (first, second) = (is(first, alt), is(second, alt));
-    // One copy is code 2, two are code 3 and a missing call is code 1.
-    let high = (first | second) & !missing;
-    let low = (first & second) | missing;
-    Some((spread(high.to_bitmask()) << 1 | spread(low.to_bitmask())).to_le_bytes())
-}
-
-const fn every_fourth(start: usize) -> [usize; 16] {
-    let mut places = [start; 16];
-    let mut place = 0;
-    while place < 16 {
-        places[place] += 4 * place;
-        place += 1;
-    }
-    places
-}
-
-/// Sixteen `bits`, each moved from its place to twice that.
-fn spread(bits: u64) -> u32 {
-    let bits = bits as u32;
-    let bits = (bits | bits << 8) & 0x00ff_00ff;
-    let bits = (bits | bits << 4) & 0x0f0f_0f0f;
-    let bits = (bits | bits << 2) & 0x3333_3333;
-    (bits | bits << 1) & 0x5555_5555
 }
 
 /// Sets the code of `person` in a row where it is 0.
@@ -1341,22 +1320,33 @@ fn bcf_calls(found: &[Option<Series<'_>>; KEYS.len()], shape: Shape, codes: &mut
 /// Writes each person's call of ALT number `alt` from a GT series, as [`gt_calls`] does from columns.
 fn series_calls(series: &GenotypeSeries<'_>, alt: usize, shape: Shape, row: &mut [u8], beyond: &mut u64) -> Result<(), String> {
     let most = shape.most();
-    let mut next = 0;
-    if let Some(codes) = series.diploid_int8_codes() {
-        for (group, bytes) in codes.as_chunks::<8>().0.iter().enumerate() {
-            match four_calls(u64::from_le_bytes(*bytes), alt, most) {
-                Some(byte) => row[group] = byte,
-                None => {
-                    for person in 4 * group..4 * group + 4 {
-                        set_call(row, person, series_call(series, person, alt, most)?, beyond);
-                    }
+    let Some(values) = series.diploid_int8_codes() else {
+        for person in 0..shape.people {
+            set_call(row, person, series_call(series, person, alt, most)?, beyond);
+        }
+        return Ok(());
+    };
+    for (first, row) in (0..shape.people).step_by(16).zip(row.chunks_mut(4)) {
+        let values = &values[2 * first..];
+        let codes = match values.first_chunk::<32>() {
+            Some(sixteen) => codes_of_pairs(sixteen, alt, most),
+            None => {
+                // The last people are read with some of nobody after them, who carry the REF.
+                let mut sixteen = [2; 32];
+                sixteen[..values.len()].copy_from_slice(values);
+                codes_of_pairs(&sixteen, alt, most)
+            }
+        };
+        let last = shape.people.min(first + 16);
+        match (codes, &mut *row) {
+            (Some(codes), [a, b, c, d]) => [*a, *b, *c, *d] = codes.to_le_bytes(),
+            (Some(codes), row) => row.iter_mut().zip(codes.to_le_bytes()).for_each(|(row, codes)| *row = codes),
+            (None, row) => {
+                for person in first..last {
+                    set_call(row, person - first, series_call(series, person, alt, most)?, beyond);
                 }
             }
-            next = 4 * group + 4;
         }
-    }
-    for person in next..shape.people {
-        set_call(row, person, series_call(series, person, alt, most)?, beyond);
     }
     Ok(())
 }
@@ -1374,35 +1364,6 @@ fn series_call(series: &GenotypeSeries<'_>, person: usize, alt: usize, most: usi
         }
     }
     Ok(call)
-}
-
-/// The codes of four people whose two alleles each are the bytes of `word`, when every one of the
-/// eight names an allele, none past number `most`.
-fn four_calls(word: u64, alt: usize, most: usize) -> Option<u8> {
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    const LOW: u64 = !HIGH;
-    // A byte is twice the allele's number and two, and one more when phased. Below two it names
-    // none, and with its high bit set it is missing or not there.
-    let named = word & !0x0101_0101_0101_0101;
-    if word & HIGH != 0 || (named + LOW) & HIGH != HIGH {
-        return None;
-    }
-    // What added to a byte sets its high bit when it is past that of the last allele.
-    let past = u64::from_ne_bytes([0x7f - (2 * most.min(62) + 2) as u8; 8]);
-    if (named + past) & HIGH != 0 {
-        return None;
-    }
-    // No byte names an allele past 62.
-    let Some(target) = u8::try_from(2 * alt + 2).ok().filter(|&target| target < 0x80) else {
-        return Some(0);
-    };
-    let differ = named ^ u64::from_ne_bytes([target; 8]);
-    let same = !(differ + LOW) & HIGH;
-    let gather = |bits: u64| ((bits >> 7) & 1 | (bits >> 21) & 4 | (bits >> 35) & 16 | (bits >> 49) & 64) as u8;
-    let people = 0x0080_0080_0080_0080;
-    // One copy is code 2, and two are code 3.
-    let (either, both) = ((same | same >> 8) & people, same & same >> 8 & people);
-    Some(gather(either) << 1 | gather(both))
 }
 
 /// How a FORMAT field states dosages.
@@ -2677,47 +2638,8 @@ mod tests {
         assert!(!held.dosed && held.codes == codes.codes && held.digits.is_empty());
     }
 
-    /// The quick reading of a BCF's float is the one by its shortest decimal, wherever it gives one.
-    #[test]
-    fn a_short_dose_is_the_shortest_decimal() {
-        let mut quick = 0;
-        let written = (0..=20_100).map(|places| (f64::from(places) / 1e4) as f32);
-        let any = (0..200_000u32).map(|step| f32::from_bits(step.wrapping_mul(0x9e37_79b9)));
-        for value in written.chain(any).chain([-0.0, 1e-5, f32::NAN, f32::INFINITY]) {
-            let slowly = Dose::from_f32(value).ok().and_then(Dose::billionths);
-            if let Some(dose) = short_dose(value) {
-                assert_eq!(Some(dose), slowly, "{value:e}");
-                quick += 1;
-            }
-        }
-        assert!(quick >= 20_001, "{quick}");
-    }
-
-    /// Four people's 8-bit alleles at once give the codes that one at a time gives.
-    #[test]
-    fn four_calls_are_those_of_each_person() {
-        let mut named = 0;
-        for word in 0..200_000u64 {
-            let mut bytes = word.wrapping_mul(0x9e37_79b9_7f4a_7c15).to_le_bytes();
-            if word % 4 > 0 {
-                bytes.iter_mut().for_each(|byte| *byte = *byte % 9 + 2);
-            }
-            for (alt, most) in [(1, 1), (1, 3), (2, 3), (3, 8), (62, 63), (63, 70), (300, 300)] {
-                let slowly = bytes.chunks_exact(2).enumerate().map(|(person, alleles)| {
-                    let copies = alleles.iter().filter(|&&allele| usize::from(allele >> 1) == alt + 1).count();
-                    COPIES[copies] << (2 * person)
-                });
-                let all_named = bytes.iter().all(|byte| (2..0x80).contains(byte) && usize::from(byte >> 1) <= most + 1);
-                let expected = all_named.then(|| slowly.sum::<u8>());
-                assert_eq!(four_calls(u64::from_le_bytes(bytes), alt, most), expected, "{bytes:?}, {alt} of {most}");
-                named += usize::from(all_named);
-            }
-        }
-        assert!(named > 100_000);
-    }
-
-    /// An allele number past the record's last is refused for whichever person has it, among sixteen
-    /// or four read at once and after them, and is an ALT's where the record lists it.
+    /// An allele number past the record's last is refused for whichever person has it, and is an ALT's
+    /// where the record lists it.
     #[test]
     fn an_allele_that_the_record_does_not_list_is_refused() {
         let shape = |alts| Shape { alts, people: PEOPLE, haploid: false };
