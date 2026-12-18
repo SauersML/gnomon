@@ -36,7 +36,7 @@ name = "convert_genome"
 path = "cli/convert_genome.rs"
 
 [dependencies]
-gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "38782735649795385cfa70510ea971f3898cc05d" }
+gam = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "57f6d5f7e1125e93ac3bda949b4aa193c05f552b" }
 ahash = "0.8.12"
 clap = { version = "4.5.48", features = ["derive"] }
 memmap2 = "0.9.8"
@@ -112,7 +112,7 @@ unreachable_code = "deny"
 
 [dev-dependencies]
 # Only to build a dominated-plateau refusal in calibrate's error-mapping test; same rev as gam.
-gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "38782735649795385cfa70510ea971f3898cc05d" }
+gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "57f6d5f7e1125e93ac3bda949b4aa193c05f552b" }
 rand = "0.10.0"
 tempfile = "3.21"
 reqwest = { version = "0.12.8", default-features = false, features = ["blocking", "rustls-tls"] }
