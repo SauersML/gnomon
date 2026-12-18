@@ -389,11 +389,12 @@ impl TrainedModel {
                 &offset,
                 false,
             )
-            .map_err(ModelError::Predict)?;
+            .map_err(|error| ModelError::Predict(error.to_string()))?;
             let predictor = model.predictor().map_err(|error| {
                 ModelError::Predict(format!("could not build a predictor: {error}"))
             })?;
-            let fit = fit_result_from_saved_model_for_prediction(&model).map_err(ModelError::Predict)?;
+            let fit = fit_result_from_saved_model_for_prediction(&model)
+                .map_err(|error| ModelError::Predict(error.to_string()))?;
             // gam gives the linear predictor's posterior SD only beside a credible band. The band's
             // level does not enter it.
             let bands = BandRequest {
