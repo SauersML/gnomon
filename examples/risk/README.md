@@ -25,6 +25,24 @@ python3 risk.py --scores demo/score.tsv --pca-model demo/panel.hwe.json --num-pc
 python3 check.py results/risk.predictions.tsv demo/new.outcomes.tsv --by ancestry
 ```
 
+On 8 cores of an AMD EPYC 7763, `risk.py` took 101 seconds for 4,500 people to learn from and 4,500 new
+ones, and the two steps before it 6 seconds together (commit e96f4588). `check.py` then printed:
+
+```
+                      people  predicted  observed  off by
+everybody               4500      17.5%     17.8%     0.5
+fifth 1 by risk          900       5.2%      5.6%     0.4
+fifth 2 by risk          900       9.4%     10.7%     1.3
+fifth 3 by risk          900      13.1%     14.3%     1.1
+fifth 4 by risk          900      19.9%     20.6%     0.5
+fifth 5 by risk          900      39.7%     37.7%    -1.3
+ancestry A              1439      20.0%     18.5%    -1.6
+ancestry B              1490      22.2%     24.1%     1.8
+ancestry C              1571      10.6%     11.1%     0.6
+```
+
+`off by` is the difference in standard errors. With right risks it is beyond 2 in one line of twenty.
+
 ## With your own data
 
 Replace the files. Three things are different:
