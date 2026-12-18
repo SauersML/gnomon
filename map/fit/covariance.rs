@@ -7,7 +7,7 @@ use crate::map::genotypes::{
     as_columns, for_each_block,
 };
 use crate::map::model::{HWE_SCALE_FLOOR, HwePcaError, HweScaler, VariantStatistics};
-use crate::map::packed::{covariance_product, gram_product, serves};
+use crate::map::packed::Product;
 use crate::map::partitioned::{add_gram_lower, add_mul_rows_in_chunks, gram_rows_in_chunks};
 use crate::map::progress::{Progress, Stage, StageProgress};
 use crate::map::variant_filter::MatchKind;
@@ -56,23 +56,25 @@ impl<'a, S: VariantBlockSource> StandardizedCovarianceOp<'a, S> {
         1.0 / ((self.n_samples - 1) as f64)
     }
 
-    /// Runs `product` on the source's 2-bit calls and the standardized value of every
-    /// variant at each code. `None` for a source that has no such calls.
+    /// Hands `multiply` the genotypes as the source's 2-bit calls, ready for blocks of `width`
+    /// columns, and what to tell about progress. `None` for a source that has no such calls.
     fn with_packed<T>(
         &mut self,
-        product: impl FnOnce(&HardCallPacked<'_>, &[[f64; 4]], &StageProgress) -> T,
+        width: usize,
+        multiply: impl FnOnce(&Product<'_>, &(dyn Fn(usize) + Sync)) -> T,
     ) -> Option<T> {
         self.source.reset().ok()?;
         let packed = self.source.hard_call_packed()?;
         let code_values = packed_code_values(&packed, self.scaler, self.ld_weights)?;
-        Some(product(&packed, &code_values, &self.progress))
+        let genotypes = Product::new(&packed, &code_values, self.n_samples, width)?;
+        let progress = &self.progress;
+        Some(multiply(&genotypes, &|variants| progress.advance(variants)))
     }
 
     /// Whether [`Self::apply_gram`] can be used: only the source's 2-bit calls can be
     /// multiplied from the variants' side.
     pub(super) fn multiplies_in_either_order(&mut self) -> bool {
-        let n_samples = self.n_samples;
-        self.with_packed(|packed, values, _| serves(packed, n_samples, values.len())) == Some(true)
+        self.with_packed(1, |_, _| ()).is_some()
     }
 
     /// `image ← X·rhs` and `out ← XᵀX·rhs/(n−1)`, for a block with a row per variant.
@@ -83,17 +85,10 @@ impl<'a, S: VariantBlockSource> StandardizedCovarianceOp<'a, S> {
         rhs: MatRef<'_, f64>,
     ) -> Result<(), HwePcaError> {
         let scale = self.scale();
-        let served = self.with_packed(|packed, values, progress| {
-            let advance = |variants| progress.advance(variants);
-            gram_product(packed, values, scale, rhs, image, Some(out), &advance)
-        });
-        if served == Some(true) {
-            Ok(())
-        } else {
-            Err(HwePcaError::Eigen(
-                "the packed genotype view stopped serving covariance products".into(),
-            ))
-        }
+        self.with_packed(rhs.ncols(), |genotypes, progress| {
+            genotypes.gram(scale, rhs, image, out, progress);
+        })
+        .ok_or_else(|| HwePcaError::Eigen("the source no longer has its 2-bit calls".into()))
     }
 }
 
@@ -119,12 +114,11 @@ impl<S: VariantBlockSource> BlockOperator for StandardizedCovarianceOp<'_, S> {
     ) -> Result<(), HwePcaError> {
         out.fill(0.0);
         let scale = self.scale();
-        let served = self.with_packed(|packed, values, progress| {
+        let multiplied = self.with_packed(q.ncols(), |genotypes, progress| {
             let factor = factor.as_mut().map(|factor| factor.rb_mut());
-            let advance = |variants| progress.advance(variants);
-            covariance_product(packed, values, scale, q, out.rb_mut(), factor, &advance)
+            genotypes.covariance(scale, q, out.rb_mut(), factor, progress);
         });
-        if served == Some(true) {
+        if multiplied.is_some() {
             return Ok(());
         }
 
