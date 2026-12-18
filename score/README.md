@@ -152,9 +152,9 @@ allele as written, on the strand of the genotypes:
   too, and genotypes may be without it. So the row is turned only in a score that is on the other strand or has
   rows on both, and does not show the strand itself.
 
-PGS000041 is such a score. Of its 2,512 rows, 1,806 could be judged by the two common alleles that Ensembl gives: 912
-are as written, 892 are on the other strand, and 2 could be either. Of the 892, the Catalog found no other allele for
-771 and gives the REF for 121, whose effect allele as written is known there as a rare one.
+PGS000041 is such a score. About half of its rows are as written and about half on the other strand. For most of the
+latter the Catalog found no other allele. For the rest it found one, because the effect allele as written is known
+there as a rare one.
 
 The run says how many variants were turned, and how many were left out for this with their share of the score's weight, and `.matched.tsv` says
 it for each score. The share is that among the rows the genotypes hold, so a score with a share close to
