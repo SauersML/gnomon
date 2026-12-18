@@ -46,9 +46,9 @@ def scores_of(program, data, case, place, threads):
     calls, form, score = case
     os.makedirs(place)
     names = ["%s.%s" % (calls, form), "%s.%s.tsv" % (calls, score)]
-    for name in names:
-        os.link(os.path.join(data, name), os.path.join(place, name))
-    took = parity.run([program, "score", names[1], names[0], "--build", "38", "--out", "out"], place, threads, 3600)
+    # Read where they lie: a link is a change to the file, for which a network disk drops it from memory.
+    genotypes, weights = (os.path.join(data, name) for name in names)
+    took = parity.run([program, "score", weights, genotypes, "--build", "38", "--out", "out"], place, threads, 3600)
     if took["code"] != 0:
         sys.exit("%s: %s" % (" ".join(names), took["log"]))
     with open(os.path.join(place, "out.sscore"), "rb") as out:
@@ -83,7 +83,8 @@ def main():
                 times = {name: [] for name in ["decompressed"] + [name for name, _ in programs]}
                 seen = set()
                 order = [("decompressed", None)] + programs
-                for name, program in (order + order[::-1]) * options.rounds:
+                # The first run brings the file into memory and does not count.
+                for name, program in order[:1] + (order + order[::-1]) * options.rounds:
                     if program:
                         took, written = scores_of(program, data, case, os.path.join(work, "run"), threads)
                         seen.add(written)
@@ -93,6 +94,7 @@ def main():
                         if took["code"] != 0:
                             sys.exit(took["log"])
                     times[name].append(took)
+                del times["decompressed"][0]
                 floor = parity.median([took["wall"] for took in times["decompressed"]])
                 print("%s.%s, %s weights%s" % (case + ("" if len(seen) == 1 else ": THE SCORES DIFFER",)))
                 wrong += len(seen) != 1
