@@ -97,22 +97,6 @@ impl std::error::Error for MalformedSamples {}
 pub type Allele = Option<usize>;
 
 impl<'a> GenotypeSeries<'a> {
-    /// Finds the GT series in a record's sample block.
-    ///
-    /// `block` is the record's whole individual (sample) block, `format_count`
-    /// its series count and `sample_count` the record's sample count, all as
-    /// the record states them. `gt_key` is the header string-map index of `GT`.
-    /// Returns `None` when the record carries no GT series.
-    pub fn find(
-        block: &'a [u8],
-        format_count: usize,
-        sample_count: usize,
-        gt_key: usize,
-    ) -> Result<Option<Self>, MalformedSamples> {
-        let [series] = Series::find(block, format_count, sample_count, [Some(gt_key)])?;
-        series.map(|series| Self::of(series, sample_count)).transpose()
-    }
-
     /// The genotypes that a record's GT series holds.
     pub(crate) fn of(series: Series<'a>, sample_count: usize) -> Result<Self, MalformedSamples> {
         let Series { kind, len, values } = series;
@@ -132,11 +116,6 @@ impl<'a> GenotypeSeries<'a> {
             sample_count,
             values,
         })
-    }
-
-    /// The record's sample count, as it states it.
-    pub fn sample_count(&self) -> usize {
-        self.sample_count
     }
 
     /// The codes of an 8-bit series of two codes per sample, the sample's two
@@ -189,8 +168,9 @@ pub(crate) struct Series<'a> {
 }
 
 impl<'a> Series<'a> {
-    /// Finds the series that each of `keys` names in a record's sample block, which is given as
-    /// [`GenotypeSeries::find`] takes it and must end with its last series.
+    /// Finds the series that each of `keys`, numbers of the header's strings, names in a record's sample
+    /// `block`, which must end with its last series. `format_count` is how many series the record says it
+    /// has, and `sample_count` how many samples.
     pub(crate) fn find<const KEYS: usize>(
         block: &'a [u8],
         format_count: usize,
@@ -404,6 +384,17 @@ mod tests {
         out
     }
 
+    /// The genotypes in the series of a block that `key` names, if it has one.
+    fn genotypes(
+        block: &[u8],
+        format_count: usize,
+        sample_count: usize,
+        key: usize,
+    ) -> Result<Option<GenotypeSeries<'_>>, MalformedSamples> {
+        let [series] = Series::find(block, format_count, sample_count, [Some(key)])?;
+        series.map(|series| GenotypeSeries::of(series, sample_count)).transpose()
+    }
+
     fn decoded(series: GenotypeSeries<'_>, n: usize) -> Vec<Vec<Allele>> {
         (0..n)
             .map(|i| series.alleles(i).unwrap().map(Result::unwrap).collect())
@@ -442,7 +433,7 @@ mod tests {
         ];
         for width in [8, 16, 32] {
             let bytes = block(width, calls, 2);
-            let series = GenotypeSeries::find(&bytes, 2, calls.len(), 1)
+            let series = genotypes(&bytes, 2, calls.len(), 1)
                 .unwrap()
                 .expect("GT present");
             assert_eq!(decoded(series, calls.len()), expect, "width {width}");
@@ -457,7 +448,7 @@ mod tests {
         let expect = vec![vec![Some(0), Some(70)], vec![Some(70), Some(70)]];
         for width in [16, 32] {
             let bytes = block(width, calls, 2);
-            let series = GenotypeSeries::find(&bytes, 2, calls.len(), 1)
+            let series = genotypes(&bytes, 2, calls.len(), 1)
                 .unwrap()
                 .expect("GT present");
             assert_eq!(decoded(series, calls.len()), expect, "width {width}");
@@ -467,17 +458,17 @@ mod tests {
     #[test]
     fn absent_gt_and_wrong_key_are_none() {
         let bytes = block(8, &[&[0, 0]], 2);
-        assert!(GenotypeSeries::find(&bytes, 2, 1, 9).unwrap().is_none());
-        assert!(GenotypeSeries::find(&[], 0, 1, 1).unwrap().is_none());
+        assert!(genotypes(&bytes, 2, 1, 9).unwrap().is_none());
+        assert!(genotypes(&[], 0, 1, 1).unwrap().is_none());
         // A block ends with its last series.
-        assert!(GenotypeSeries::find(&bytes, 1, 1, 1).is_err());
+        assert!(genotypes(&bytes, 1, 1, 1).is_err());
     }
 
     #[test]
     fn a_truncated_block_is_an_error() {
         let bytes = block(16, &[&[0, 1], &[1, 1]], 2);
-        assert!(GenotypeSeries::find(&bytes[..bytes.len() - 6], 2, 2, 1).is_err());
-        assert!(GenotypeSeries::find(&bytes[..5], 2, 2, 1).is_err());
+        assert!(genotypes(&bytes[..bytes.len() - 6], 2, 2, 1).is_err());
+        assert!(genotypes(&bytes[..5], 2, 2, 1).is_err());
     }
 
     #[test]
@@ -488,7 +479,7 @@ mod tests {
         let mut codes = vec![2i8, 4];
         codes.resize(15, i8::MIN + 1);
         out.extend(codes.iter().map(|&c| c as u8));
-        let series = GenotypeSeries::find(&out, 1, 1, 1).unwrap().unwrap();
+        let series = genotypes(&out, 1, 1, 1).unwrap().unwrap();
         assert_eq!(decoded(series, 1), vec![vec![Some(0), Some(1)]]);
     }
 
@@ -496,7 +487,7 @@ mod tests {
     fn assert_every_width_decodes(calls: &[&[i64]], ploidy: usize, expect: &[Vec<Allele>]) {
         for width in [8, 16, 32] {
             let bytes = raw_block(width, calls, ploidy);
-            let series = GenotypeSeries::find(&bytes, 2, calls.len(), 1)
+            let series = genotypes(&bytes, 2, calls.len(), 1)
                 .unwrap()
                 .expect("GT present");
             assert_eq!(decoded(series, calls.len()), expect, "width {width}");
