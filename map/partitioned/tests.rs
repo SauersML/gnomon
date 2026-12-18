@@ -37,6 +37,46 @@ fn leaves_depend_on_the_shape_and_stay_bounded() {
     assert_eq!(gram_leaf_rows(100_000, 40_000), GRAM_MIN_LEAF_ROWS);
 }
 
+/// Several threads split a result this wide into parts, by the size of the third-level cache. In
+/// private-gemm-x86 0.1.20, the kernel under faer, one part could overwrite the packed end of
+/// the one before it; by calculation this size meets that with a cache of 20 to 33 MB. The
+/// products of this module give each call one thread, so this is for whoever gives a call more.
+#[test]
+fn a_product_wider_than_one_part_is_the_sum_of_its_products() {
+    const PEOPLE: usize = 5_000;
+    const VARIANTS: usize = 392;
+    let a = random_matrix(PEOPLE, VARIANTS, 14);
+    let mut covariance = Mat::<f64>::zeros(PEOPLE, PEOPLE);
+    with_threads(4, || {
+        matmul(
+            covariance.as_mut(),
+            Accum::Replace,
+            a.as_ref(),
+            a.transpose(),
+            1.0,
+            Par::rayon(4),
+        );
+    });
+    let totals: Vec<f64> = (0..VARIANTS)
+        .map(|variant| (0..PEOPLE).map(|person| a[(person, variant)]).sum())
+        .collect();
+    let mut sums = vec![0.0; PEOPLE];
+    for other in 0..PEOPLE {
+        for (person, sum) in sums.iter_mut().enumerate() {
+            *sum += covariance[(person, other)];
+        }
+    }
+    let wrong: Vec<usize> = (0..PEOPLE)
+        .filter(|&person| {
+            let expected: f64 = (0..VARIANTS)
+                .map(|variant| a[(person, variant)] * totals[variant])
+                .sum();
+            (sums[person] - expected).abs() > 1e-6
+        })
+        .collect();
+    assert!(wrong.is_empty(), "the rows {wrong:?} are wrong");
+}
+
 #[test]
 fn products_do_not_depend_on_the_thread_count() {
     let (a, b) = (random_matrix(1_003, 37, 11), random_matrix(37, 9, 12));
