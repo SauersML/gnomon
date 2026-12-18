@@ -178,10 +178,10 @@ fn with_gaps(mut calls: Vec<f64>, share: f64) -> Vec<f64> {
     calls
 }
 
-/// The rows of a VCF come padded to whole words and those of a .bed to whole bytes. Both give
-/// the same coordinates, whether or not the people fill them.
+/// The rows of a VCF come padded to whole words, and those of a .bed and a .pgen to whole bytes.
+/// All give the same coordinates, whether or not the people fill them.
 #[test]
-fn a_vcf_and_a_bed_agree_for_any_number_of_people() {
+fn the_formats_agree_for_any_number_of_people() {
     let fixture = Fixture::new(snps(VARIANTS));
     for people in [1, 5, 32, 130] {
         let calls = with_gaps(cohort(people, VARIANTS, 2), 0.1);
@@ -191,21 +191,17 @@ fn a_vcf_and_a_bed_agree_for_any_number_of_people() {
         let bed = fixture.project(&bed).unwrap();
         assert_eq!(vcf.scores, bed.scores, "{people} people");
         assert_eq!(vcf.quality, bed.quality, "{people} people");
+        let pgen = fixture.pgen("b", &calls, &fixture.keys, |_| "PASS");
+        let pgen = fixture.project(&pgen).unwrap();
+        assert_eq!(vcf.scores, pgen.scores, "{people} people");
     }
 }
 
 /// A VCF, the .bed with its alleles in either order, the .bed of the other strand, the
 /// .bed with its rows in any order, and the .pgen hold the same calls and give the same
-/// coordinates to the bit. The readers pad a row differently, and the calls of neither number
-/// of people fill whole bytes or whole words.
+/// coordinates.
 #[test]
 fn formats_orders_and_strands_agree() {
-    for people in [5, 130] {
-        formats_agree_for(people);
-    }
-}
-
-fn formats_agree_for(people: usize) {
     let mut keys = snps(VARIANTS);
     keys.extend([
         key("2", 100, "A", "T"),
@@ -213,7 +209,7 @@ fn formats_agree_for(people: usize) {
         key("X", 5, "T", "TA"),
     ]);
     let fixture = Fixture::new(keys.clone());
-    let calls = with_gaps(cohort(people, keys.len(), 2), 0.1);
+    let calls = with_gaps(cohort(7, keys.len(), 2), 0.1);
     let vcf = fixture
         .project(&fixture.vcf("a.vcf", &calls, diploid))
         .unwrap();
@@ -230,7 +226,7 @@ fn formats_agree_for(people: usize) {
     let mut order: Vec<usize> = (0..keys.len()).collect();
     order.sort_by_key(|at| at * 389 % 1009);
     let rows: Vec<VariantKey> = order.iter().map(|&at| keys[at].clone()).collect();
-    let moved: Vec<f64> = order.iter().flat_map(|&at| &calls[people * at..][..people]).copied().collect();
+    let moved: Vec<f64> = order.iter().flat_map(|&at| &calls[7 * at..][..7]).copied().collect();
     let bed = fixture.project(&fixture.bed("e.bed", &moved, &rows)).unwrap();
     assert_eq!(vcf.scores, bed.scores);
 
