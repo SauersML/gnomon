@@ -192,6 +192,14 @@ fn view<T: Copy>(bytes: &[u8]) -> &[T] {
     values
 }
 
+/// As [`view`], to write.
+fn view_mut<T: Copy>(bytes: &mut [u8]) -> &mut [T] {
+    // SAFETY: as in `view`, and any bytes of a `u32` or an `f64` are valid bytes.
+    let (before, values, after) = unsafe { bytes.align_to_mut::<T>() };
+    assert!(before.is_empty() && after.is_empty(), "misaligned section");
+    values
+}
+
 /// Reads the fitted model stored as JSON at `path`.
 fn read_json(path: &Path) -> Result<HwePcaModel, DatasetOutputError> {
     let file = File::open(path)?;
@@ -368,14 +376,8 @@ impl ProjectionModel {
         }
         bytes[HEADER_BYTES - 32..HEADER_BYTES].copy_from_slice(&identity.0);
         bytes[HEADER_BYTES..HEADER_BYTES + meta.len()].copy_from_slice(&meta);
-        for (section, values) in [
-            (&sections.positions, &positions),
-            (&sections.allele_ends, &allele_ends),
-        ] {
-            for (slot, value) in bytes[section.clone()].chunks_exact_mut(4).zip(values) {
-                slot.copy_from_slice(&value.to_le_bytes());
-            }
-        }
+        view_mut(&mut bytes[sections.positions.clone()]).copy_from_slice(&positions);
+        view_mut(&mut bytes[sections.allele_ends.clone()]).copy_from_slice(&allele_ends);
         bytes[sections.alleles.clone()].copy_from_slice(&allele_text);
 
         let (frequencies, scales) = (
@@ -385,9 +387,8 @@ impl ProjectionModel {
         let weights = model.ld().map(|ld| ld.weights.as_slice());
         let loadings = model.variant_loadings();
         let mut gram = vec![0.0f64; triangle(components)];
-        let mut row = vec![0.0f64; components + ROW_PREFIX];
-        let slots = bytes[sections.rows.clone()].chunks_exact_mut(row.len() * 8);
-        for (slot, target) in slots.enumerate() {
+        let rows = view_mut::<f64>(&mut bytes[sections.rows.clone()]);
+        for (slot, row) in rows.chunks_exact_mut(components + ROW_PREFIX).enumerate() {
             let variant = order.get(slot).map_or(slot, |entry| entry.2);
             let scale = scales[variant];
             let weight = weights.map_or(1.0, |weights| weights[variant]);
@@ -404,13 +405,8 @@ impl ProjectionModel {
                 return Err(invalid(format!("model variant {variant} is not finite")));
             }
             add_outer(&mut gram, &row[ROW_PREFIX..]);
-            for (target, value) in target.chunks_exact_mut(8).zip(&row) {
-                target.copy_from_slice(&value.to_le_bytes());
-            }
         }
-        for (slot, value) in bytes[sections.gram.clone()].chunks_exact_mut(8).zip(&gram) {
-            slot.copy_from_slice(&value.to_le_bytes());
-        }
+        view_mut(&mut bytes[sections.gram.clone()]).copy_from_slice(&gram);
         Ok(image)
     }
 

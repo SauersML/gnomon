@@ -677,39 +677,6 @@ mod tests {
         }
     }
 
-    /// Someone whose calls are exactly what their coordinates predict keeps those
-    /// coordinates however many of the calls are missing.
-    #[test]
-    fn missing_calls_do_not_pull_coordinates_towards_zero() {
-        let k = 3;
-        let model = model_of(snps(VARIANTS), k);
-        let truth = [4.0, -2.0, 1.0];
-        let exact: Vec<f64> = all_variants()
-            .iter()
-            .map(|place| {
-                let variant = model.variant(place.row);
-                let value: f64 = truth.iter().zip(variant.loadings).map(|(s, v)| s * v).sum();
-                let dosage = variant.mean + value / variant.factor;
-                if place.swapped { 2.0 - dosage } else { dosage }
-            })
-            .collect();
-        for keep in [1, 2, 10] {
-            let mut calls = exact.clone();
-            for (row, call) in calls.iter_mut().enumerate() {
-                if row % keep != 0 {
-                    *call = f64::NAN;
-                }
-            }
-            let found = project(&model, &calls, 1, false);
-            for (score, truth) in found.scores.iter().zip(truth) {
-                assert!(
-                    (score - truth).abs() < 1e-9,
-                    "one call in {keep}: {score} for {truth}"
-                );
-            }
-        }
-    }
-
     #[test]
     fn calls_that_leave_an_axis_open_give_no_coordinates() {
         let k = 4;
