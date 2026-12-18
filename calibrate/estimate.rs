@@ -1,11 +1,10 @@
 //! Thin training adapter over gam.
 //!
 //! `train_model` fits the Bernoulli marginal-slope model (probit base link,
-//! score warp and link deviation on) for a binary phenotype through gam's
-//! formula route, and the Gaussian location-scale model for a continuous one
-//! through a direct request. For a survival table it fits the survival
-//! marginal-slope model of the target event, and of the competing event where
-//! the training rows hold one, through the formula route. In both
+//! score warp and link deviation on) for a binary phenotype, and the Gaussian
+//! location-scale model for a continuous one. For a survival table it fits the
+//! survival marginal-slope model of the target event, and of the competing event
+//! where the training rows hold one. All go through gam's formula route. In both
 //! marginal-slope fits the marginal index is anchored on the law declared by
 //! `ModelConfig::latent_law`, by default the weighted empirical law of the
 //! training rows' scores, pooled for a binary phenotype and given the context
@@ -14,8 +13,7 @@
 
 use crate::calibrate::construction::{
     AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, COMPETING_EVENT_COLUMN, EVENT_COLUMN, PHENOTYPE_COLUMN,
-    SCORE_COLUMN, WEIGHT_COLUMN, context_formula, covariate_terms, gaussian_rhs, gaussian_termspec,
-    slope_formula,
+    SCORE_COLUMN, WEIGHT_COLUMN, context_formula, covariate_terms, gaussian_rhs, slope_formula,
 };
 use crate::calibrate::model::{
     CompetingFit, LatentLaw, MODEL_BUNDLE_VERSION, ModelConfig, ModelFamily, TrainedModel,
@@ -25,22 +23,12 @@ use crate::calibrate::runtime::on_gam_pool;
 use crate::calibrate::table::{TrainingTable, column};
 
 use gam::data::{DataSchema, EncodedDataset};
-use gam::families::custom_family::BlockwiseFitOptions;
-use gam::families::gamlss::{GaussianLocationScaleFitResult, GaussianLocationScaleTermSpec};
 use gam::inference::model::{FittedModelPayload, MODEL_PAYLOAD_VERSION};
-use gam::inference::model_payload_builders::{
-    LocationScaleInputs, LocationScaleResponse, SavedModelSourceMetadata,
-    assemble_location_scale_payload, fit_formula_to_payload,
-};
-use gam::model_types::EstimationError as GamEstimationError;
-use gam::solver::fit_orchestration::{
-    FitConfig, FitFailure, FitRequest, FitResult, GaussianLocationScaleFitRequest, WorkflowError,
-    fit_model,
-};
-use gam::terms::smooth::{SpatialLengthScaleOptimizationOptions, freeze_term_collection_from_design};
+use gam::inference::model_payload_builders::fit_formula_to_payload;
+use gam::solver::fit_orchestration::{FitConfig, WorkflowError};
 use gam::types::LinkFunction;
 
-use ndarray::{Array1, s};
+use ndarray::s;
 
 /// Errors surfaced by the training adapter.
 #[derive(Debug)]
@@ -55,12 +43,6 @@ pub enum EstimationError {
 impl From<WorkflowError> for EstimationError {
     fn from(error: WorkflowError) -> Self {
         Self::Fit(error)
-    }
-}
-
-impl From<GamEstimationError> for EstimationError {
-    fn from(error: GamEstimationError) -> Self {
-        Self::from(WorkflowError::from(FitFailure::from(error)))
     }
 }
 
@@ -129,7 +111,7 @@ fn record_training_metadata(
     payload.set_training_feature_metadata(dataset.headers[..num_predictors].to_vec(), ranges);
 }
 
-/// The marginal-slope routes' formula configuration: gam's defaults with the
+/// The formula configuration every fit starts from: gam's defaults with the
 /// weight column named. gam derives every solver stop from its own certificates.
 fn base_fit_config() -> FitConfig {
     FitConfig {
@@ -169,9 +151,7 @@ pub fn train_model(
                 (fit_binary(&table.data, config)?, CompetingFit::None)
             }
             (ModelFamily::Gam(LinkFunction::Identity), ModelFamily::Gam(_)) => {
-                let result = fit_gaussian_location_scale(&table.data, config)?;
-                let saved = assemble_gaussian_location_scale(result, config, &table.data)?;
-                (saved, CompetingFit::None)
+                (fit_continuous(&table.data, config)?, CompetingFit::None)
             }
             (ModelFamily::Survival, ModelFamily::Survival) => fit_survival(&table.data, config)?,
             (asked, given) => {
@@ -217,76 +197,21 @@ fn fit_binary(
     fit_payload(formula, data, fit_config, predictor_count(config))
 }
 
-/// Identity link: the Gaussian location-scale fit. The mean and the log scale
-/// share the score / sex / PC terms. There is no link wiggle: with one, gam refuses
-/// even tables that need none. The saved payload is gam's own location-scale
-/// assembly, and it records the response scale the fit standardized by.
-fn fit_gaussian_location_scale(
+/// The Gaussian location-scale fit of a continuous phenotype: the mean and the log scale (gam's
+/// `noise_formula`) have the same terms. gam gives a covariate's smooth fewer centers in the log
+/// scale, which is seen only in noisy squared residuals.
+fn fit_continuous(
     data: &EncodedDataset,
     config: &ModelConfig,
-) -> Result<GaussianLocationScaleFitResult, EstimationError> {
-    let rhs = gaussian_rhs(&config.pgs_basis_config, &config.pcs, &terms_of(data, config));
-    let terms = gaussian_termspec(&rhs, data).map_err(EstimationError::from)?;
-    let n = data.values.nrows();
-    let request = GaussianLocationScaleFitRequest {
-        data: data.values.view(),
-        spec: GaussianLocationScaleTermSpec {
-            y: column(data, PHENOTYPE_COLUMN).to_owned(),
-            weights: column(data, WEIGHT_COLUMN).to_owned(),
-            meanspec: terms.clone(),
-            log_sigmaspec: terms,
-            mean_offset: Array1::zeros(n),
-            log_sigma_offset: Array1::zeros(n),
-        },
-        wiggle: None,
-        options: BlockwiseFitOptions::default(),
-        // No term has a length scale, so gam's kappa search has nothing to search.
-        kappa_options: SpatialLengthScaleOptimizationOptions::default(),
-    };
-    match fit_model(FitRequest::GaussianLocationScale(request)).map_err(EstimationError::from)? {
-        FitResult::GaussianLocationScale(result) => Ok(result),
-        _ => Err(EstimationError::Gam(
-            "a Gaussian location-scale request returned a different fit".into(),
-        )),
-    }
-}
-
-fn assemble_gaussian_location_scale(
-    result: GaussianLocationScaleFitResult,
-    config: &ModelConfig,
-    data: &EncodedDataset,
 ) -> Result<FittedModelPayload, EstimationError> {
-    let block = result.fit;
-    let resolved_termspec =
-        freeze_term_collection_from_design(&block.meanspec_resolved, &block.mean_design)?;
-    let resolved_termspec_noise =
-        freeze_term_collection_from_design(&block.noisespec_resolved, &block.noise_design)?;
     let rhs = gaussian_rhs(&config.pgs_basis_config, &config.pcs, &terms_of(data, config));
-    let mut saved = assemble_location_scale_payload(
-        LocationScaleInputs {
-            formula: format!("{PHENOTYPE_COLUMN} ~ {rhs}"),
-            data_schema: data.schema.clone(),
-            noise_formula: rhs,
-            resolved_termspec,
-            resolved_termspec_noise,
-            fit_result: block.fit,
-            wiggle: None,
-        },
-        LocationScaleResponse::Gaussian {
-            response_scale: result.response_scale,
-            sigma_floor: result.sigma_floor,
-            base_link: None,
-        },
-        SavedModelSourceMetadata {
-            training_headers: data.headers.clone(),
-            training_feature_ranges: Some(data.feature_ranges()),
-            offset_column: None,
-            noise_offset_column: None,
-        },
-    )
-    .map_err(EstimationError::Gam)?;
-    record_training_metadata(&mut saved, data, predictor_count(config));
-    Ok(saved)
+    let formula = format!("{PHENOTYPE_COLUMN} ~ {rhs}");
+    let fit_config = FitConfig {
+        family: Some("gaussian".to_string()),
+        noise_formula: Some(rhs),
+        ..base_fit_config()
+    };
+    fit_payload(formula, data, fit_config, predictor_count(config))
 }
 
 /// The lowest entry and the highest exit age of the rows with positive weight.
@@ -384,6 +309,8 @@ mod tests {
     use crate::calibrate::table::tests::{Columns, cells, train_on, write_tsv};
     use crate::calibrate::table::{PredictionTable, TableError, load_prediction_table};
     use gam::families::bms::{LatentLawConsumed, LatentMeasureKind};
+    use gam::model_types::EstimationError as GamEstimationError;
+    use gam::solver::fit_orchestration::FitFailure;
     use ndarray::ArrayView1;
 
     struct EngineTestLogger;

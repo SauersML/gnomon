@@ -4,17 +4,10 @@
 //! gam owns basis construction, identifiability and persistence; this module
 //! only names the columns and sizes the smooths. In a marginal-slope fit the
 //! score is the latent coordinate (`z_column`), so it never appears among the
-//! context terms of the marginal or slope formulas. The Gaussian location-scale
-//! fit is requested directly, because gam's formula route refuses its link
-//! wiggle, but its terms are gam's own term builder applied to the model's
-//! formula text, so the fitted terms are exactly the saved formula's.
+//! context terms of the marginal or slope formulas.
 
 use crate::calibrate::model::{PcSmoothConfig, SmoothConfig};
-use gam::data::{ColumnKindTag, EncodedDataset, SchemaColumn};
-use gam::solver::fit_orchestration::WorkflowError;
-use gam::terms::inference::formula_dsl::parse_formula;
-use gam::terms::smooth::TermCollectionSpec;
-use gam::terms::term_builder::build_termspec;
+use gam::data::{ColumnKindTag, SchemaColumn};
 
 pub(crate) const SCORE_COLUMN: &str = "score";
 pub(crate) const SEX_COLUMN: &str = "sex";
@@ -31,9 +24,7 @@ fn duchon_smooth(columns: &[String], centers: usize) -> String {
     format!("s({}, bs=duchon, centers={centers})", columns.join(", "))
 }
 
-/// The Gaussian model's smooth of the score. Its center count is explicit
-/// because the direct location-scale request takes term specifications, which
-/// carry one; it is the user's `--pgs-centers`.
+/// The Gaussian model's smooth of the score, with the user's `--pgs-centers`.
 pub(crate) fn score_smooth(score_basis: &SmoothConfig) -> String {
     duchon_smooth(&[SCORE_COLUMN.to_string()], score_basis.num_centers)
 }
@@ -90,25 +81,15 @@ pub(crate) fn gaussian_rhs(
     format!("{} + {}", score_smooth(score_basis), context_formula(pcs, covariates))
 }
 
-/// The Gaussian location-scale channels' terms over `dataset`, built by gam's own
-/// term builder from the right-hand side `rhs`, exactly as gam's formula route builds them
-/// (no scale dimensions, no overrides: gam's defaults). One route, so the terms
-/// fitted cannot drift from the saved formula (#2393).
-pub(crate) fn gaussian_termspec(
-    rhs: &str,
-    dataset: &EncodedDataset,
-) -> Result<TermCollectionSpec, WorkflowError> {
-    let parsed = parse_formula(&format!("{PHENOTYPE_COLUMN} ~ {rhs}"))?;
-    Ok(build_termspec(&parsed.terms, dataset, &dataset.column_map(), &mut Vec::new())?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::calibrate::model::{LinkFunction, ModelFamily};
-    use gam::data::DataSchema;
+    use gam::data::{DataSchema, EncodedDataset};
     use gam::terms::basis::{DuchonOperatorPenaltySpec, MaternLengthScale};
-    use gam::terms::smooth::{SmoothBasisSpec, build_term_collection_design};
+    use gam::terms::inference::formula_dsl::parse_formula;
+    use gam::terms::smooth::{SmoothBasisSpec, TermCollectionSpec, build_term_collection_design};
+    use gam::terms::term_builder::build_termspec;
     use ndarray::Array2;
 
     /// A predictor table in the model's order (score | sex | PC1..PCk).
@@ -137,6 +118,13 @@ mod tests {
             headers,
             values,
         }
+    }
+
+    /// The terms gam's formula route builds from the right-hand side `rhs`.
+    fn terms_of(rhs: &str, table: &EncodedDataset) -> TermCollectionSpec {
+        let parsed = parse_formula(&format!("{PHENOTYPE_COLUMN} ~ {rhs}")).expect("a formula");
+        build_termspec(&parsed.terms, table, &table.column_map(), &mut Vec::new())
+            .unwrap_or_else(|error| panic!("{rhs}: {error}"))
     }
 
     fn duchon_terms(
@@ -194,15 +182,13 @@ mod tests {
         assert_eq!(slope_formula(&none, &terms), "1 + s(age.start) + smoker + site");
     }
 
-    /// The Gaussian terms are gam's formula route's: the score's and the joint PC
-    /// smooth on gam's default kernel, with none of the collocated mass or tension
-    /// penalties the formula route leaves off (#2393), and the linear sex term.
+    /// The Gaussian terms: the score's and the joint PC smooth on gam's default kernel, with none of
+    /// the collocated mass or tension penalties (#2393), and the linear sex term.
     #[test]
-    fn gaussian_terms_are_the_formula_routes_terms() {
+    fn gaussian_smooths_have_gams_default_kernel_and_no_collocated_penalty() {
         let table = predictor_table(96, 2);
-        let terms =
-            gaussian_termspec(&gaussian_rhs(&SmoothConfig { num_centers: 5 }, &PcSmoothConfig::for_pcs(2), &[]), &table)
-                .expect("gam builds the terms");
+        let rhs = gaussian_rhs(&SmoothConfig { num_centers: 5 }, &PcSmoothConfig::for_pcs(2), &[]);
+        let terms = terms_of(&rhs, &table);
         let off = format!("{:?}", DuchonOperatorPenaltySpec::all_disabled());
         assert_eq!(
             duchon_terms(&terms),
@@ -228,8 +214,7 @@ mod tests {
                     &PcSmoothConfig { context_centers: centers, ..pcs },
                     &[],
                 );
-                let terms = gaussian_termspec(&rhs, &table)
-                .unwrap_or_else(|error| panic!("{num_pcs} PCs with {centers} centers: {error}"));
+                let terms = terms_of(&rhs, &table);
                 build_term_collection_design(table.values.view(), &terms).unwrap_or_else(|error| {
                     panic!("{num_pcs} PCs with {centers} centers: {error}")
                 });

@@ -14,12 +14,9 @@ has to be trained again.
 
 Core numerical engine modules (basis construction, PIRLS/REML, the
 marginal-slope kernels, persistence, prediction, and shared math types) live in
-the separate solver engine repository and are imported by this crate. The
-marginal-slope models train through gam's formula route (`fit_formula_to_payload`),
-the path gam's CLI and gamfit use, so the saved model is the one those tools save
-for the same fit. The Gaussian location-scale model is requested directly; its
-saved model is gam's own location-scale assembly
-(`assemble_location_scale_payload`).
+the separate solver engine repository and are imported by this crate. Every model
+trains through gam's formula route (`fit_formula_to_payload`), the path gam's CLI
+and gamfit use, so the saved model is the one those tools save for the same fit.
 
 ## Statistical model
 
@@ -120,9 +117,9 @@ followed only as far as such a sum can. In the tables of
 [`sims/continuous_fits.py`](../sims/continuous_fits.py) (500 to 8,000 people, noise
 0.5) the prediction for the worst tenth of new people is off by 0.25 to 0.48 where
 the true mean levels off at both ends and by 0.62 to 0.67 where it jumps; where the
-mean is a sum of the model's terms, by at most 0.08. The fit is a direct
-`GaussianLocationScaleFitRequest` over the terms gam's term builder makes from the
-saved formula text, so the fitted model is exactly the one the text describes.
+mean is a sum of the model's terms, by at most 0.08.
+In the log scale gam gives the smooth of a covariate fewer centers than in the mean,
+because the scale is seen only in noisy squared residuals.
 gam standardizes the response for the fit; the saved model records that scale,
 so prediction reproduces it.
 
