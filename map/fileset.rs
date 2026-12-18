@@ -367,8 +367,10 @@ mod tests {
         for (name, rows) in [("chr2", &rows[..5]), ("chr10", &rows[5..])] {
             let prefix = parts.join(name);
             write_filesets(&prefix, rows);
-            let bim = std::fs::read_to_string(member(&prefix, "bim")).expect("read");
-            std::fs::write(member(&prefix, "bim"), bim.replace("1\tv", &format!("{name}\tv"))).expect("write");
+            for (table, chrom) in [("bim", "1\tv"), ("pvar", "\n1\t")] {
+                let text = std::fs::read_to_string(member(&prefix, table)).expect("read");
+                std::fs::write(member(&prefix, table), text.replace(chrom, &chrom.replace('1', name))).expect("write");
+            }
         }
         let (whole, parts) = (open(&whole), open(&parts));
         assert_eq!((parts.samples().len(), parts.n_variants()), (9, 12));
