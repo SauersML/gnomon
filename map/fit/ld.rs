@@ -50,7 +50,7 @@ const LD_RANGE_LIST_MISMATCH: &str = "LD windows were computed from a different 
 /// its own run of records on one chromosome, so that no window pairs the tail of
 /// one chromosome with the head of the next. A run also ends where the positions
 /// start over, as they do from code 23 to 25 in a PLINK file, both of which are X.
-/// Disorder within one code never gets here: the readers refuse it.
+/// Disorder within one code never gets here: the readers sort a PLINK file and refuse a VCF.
 ///
 /// A range list cut from any other variant list weights the wrong markers while
 /// every index stays in bounds and every weight stays plausible. A MAF screen,

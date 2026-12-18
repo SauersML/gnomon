@@ -70,7 +70,7 @@ impl FilesetDataset {
         VariantKey::new_with_alleles(&site.chrom.to_string(), site.pos.into(), site.alleles.0, site.alleles.1)
     }
 
-    /// The key of every variant, in the order of the files.
+    /// The key of every variant, in the order they are numbered.
     pub fn variant_keys_all(&self) -> Vec<VariantKey> {
         (0..self.rows.len()).into_par_iter().map(|row| self.key(row)).collect()
     }
@@ -488,7 +488,7 @@ mod tests {
 
     /// A file that a fit cannot take is refused with its name, the variant or line, and what is wrong.
     #[test]
-    fn filesets_out_of_order_or_damaged_are_refused() {
+    fn damaged_filesets_are_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prefix = dir.path().join("cohort");
         let rows = cohort(6, 3);
@@ -497,9 +497,7 @@ mod tests {
             positions.map(|place| line(place.split_once(':').expect("a place"))).concat()
         };
         for (extension, text, expected) in [
-            ("bim", bim(["1:200", "chr1:100", "2:5"]), "cohort.bim': variant 2, at 1:100, comes after one at 1:200"),
-            ("bim", bim(["1:200", "2:5", "1:100"]), "cohort.bim': variant 3, at 1:100, comes after one at 1:200"),
-            ("bim", bim(["1:200", "2:0", "2:3"]), "cohort.bim': variant 2, on chromosome 2, has position 0"),
+            ("bim", bim(["0:0", "1:0", "2:0"]), "cohort.bim': it gives no variant a position"),
             ("bim", bim(["1:200", "2:x", "2:3"]), "cohort.bim': line 2: 'x' is not a position"),
             ("bim", "1\tid\t0\t5\tG\tA\n".to_string(), "cohort.bed': it holds 9 bytes"),
             ("fam", "f p 0 0 1 -9\n".repeat(5) + "f p 0 0 1\n", "cohort.fam': line 6: it has fewer than the six columns"),
@@ -509,17 +507,40 @@ mod tests {
             let refused = GenotypeDataset::open(&prefix, None).expect_err("refused").to_string();
             assert!(refused.contains(expected), "{expected}: {refused}");
         }
-        // The pseudoautosomal part of X that a file keeps apart is in order by itself.
         write_filesets(&prefix, &rows);
-        std::fs::write(member(&prefix, "bim"), bim(["23:900", "25:100", "23:950"])).expect("write");
-        assert_eq!(open(&prefix).n_variants(), 3);
-        let pvar = "#CHROM\tPOS\tID\tREF\tALT\n1\t9\ta\tA\tG\n1\t8\tb\tA\tG\n1\t10\tc\tA\tG\n";
-        std::fs::write(member(&prefix, "pvar"), pvar).expect("write");
-        let build = Some(crate::assembly::GenomeBuild::Grch38);
-        let refused = GenotypeDataset::open(&member(&prefix, "pgen"), build).expect_err("refused").to_string();
-        assert!(refused.contains("cohort.pvar': variant 2, at 1:8, comes after one at 1:9"), "{refused}");
         let beyond = open(&prefix).block_source_with_plan(SelectionPlan::ByIndices(vec![1, 3])).expect_err("refused");
         assert!(beyond.to_string().contains("variant 4 was selected of 3 variants"), "{beyond}");
+    }
+
+    /// A fileset in any order gives the variants, and each its calls, that it gives once it is sorted. Those
+    /// at position 0 are left out, and the pseudoautosomal part of X stays apart where the file names it.
+    #[test]
+    fn a_fileset_is_read_in_the_order_of_the_genome() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let calls = cohort(7, 9);
+        let sorted = [(0, "1:100"), (1, "1:200"), (2, "1:200"), (3, "2:5"), (4, "10:1"), (5, "23:900"), (6, "23:950"), (7, "25:100")];
+        // Two at one position keep the order that they have in the file.
+        let shuffled = [(3, "2:5"), (1, "chr1:200"), (8, "0:0"), (6, "23:950"), (2, "1:200"), (7, "25:100"), (0, "1:100"), (4, "10:1"), (5, "23:900")];
+        let write = |name: &str, listed: &[(usize, &str)]| {
+            let prefix = dir.path().join(name);
+            write_filesets(&prefix, &listed.iter().map(|&(row, _)| calls[row].clone()).collect::<Vec<_>>());
+            let places: Vec<(&str, &str)> = listed.iter().map(|(_, place)| place.split_once(':').expect("a place")).collect();
+            let bim: String = places.iter().map(|(chrom, pos)| format!("{chrom}\tid\t0\t{pos}\tG\tA\n")).collect();
+            let pvar: String = places.iter().map(|(chrom, pos)| format!("{chrom}\t{pos}\tid\tA\tG\n")).collect();
+            std::fs::write(member(&prefix, "bim"), bim).expect("write");
+            std::fs::write(member(&prefix, "pvar"), format!("#CHROM\tPOS\tID\tREF\tALT\n{pvar}")).expect("write");
+            ["bed", "pgen"].map(|extension| open(&member(&prefix, extension)))
+        };
+        let expected = write("sorted", &sorted);
+        for (dataset, expected) in write("shuffled", &shuffled).iter().zip(&expected) {
+            let keys = |dataset: &GenotypeDataset| dataset.variant_keys_for_plan(&SelectionPlan::All).expect("keys");
+            assert_eq!(keys(dataset).len(), 8);
+            assert_eq!(keys(dataset), keys(expected), "{dataset:?}");
+            for plan in [SelectionPlan::All, SelectionPlan::ByIndices(vec![6, 0, 1, 2])] {
+                let passes = [dataset, expected].map(|dataset| two_passes(&mut source(dataset, plan.clone())));
+                assert!(passes[0] == passes[1], "{dataset:?}, {plan:?}");
+            }
+        }
     }
 
     /// A record that cannot be decoded gives no packed rows, and ends the pass with the file and variant.
