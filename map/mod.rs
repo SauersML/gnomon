@@ -7,6 +7,7 @@ pub mod genotypes;
 pub mod io;
 pub mod main;
 pub mod matching;
+pub mod model;
 mod model_calls;
 pub mod output;
 pub mod packed;
