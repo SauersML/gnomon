@@ -7,13 +7,13 @@ use faer::Side;
 use faer::linalg::solvers::Llt as FaerLlt;
 
 /// The weights of all markers of one window by themselves. `system` holds its r².
-fn window_weights(system: &Mat<f64>, ridge: f64) -> Vec<f64> {
+fn window_weights(system: &Mat<f64>) -> Vec<f64> {
     let size = system.nrows();
     let rows: Vec<Vec<f64>> = (0..size)
         .map(|i| (0..i).map(|j| system[(i, j)]).collect())
         .collect();
     let mut weights = vec![0.0; size];
-    solve_ld_windows(&mut [(0, &(0..size), weights.as_mut_slice())], ridge, |i| {
+    solve_ld_windows(&mut [(0, &(0..size), weights.as_mut_slice())], |i| {
         (0, &rows[i])
     });
     weights
@@ -24,14 +24,14 @@ fn window_weights(system: &Mat<f64>, ridge: f64) -> Vec<f64> {
 /// every one between, at least 1 at those of 0 and at most 1 at the largest. A
 /// positive definite `R` allows no other. `system` holds the window's r² on both
 /// sides of its diagonal.
-fn reference_weight(mut system: Mat<f64>, center: usize, ridge: f64) -> f64 {
+fn reference_weight(mut system: Mat<f64>, center: usize) -> f64 {
     let size = system.nrows();
-    let weights = window_weights(&system, ridge);
+    let weights = window_weights(&system);
     for i in 0..size {
-        system[(i, i)] = 1.0 + ridge;
+        system[(i, i)] = 1.0 + RIDGE;
     }
     assert!(FaerLlt::new(system.as_ref(), Side::Lower).is_ok());
-    let whole = 1.0 / (1.0 + ridge);
+    let whole = 1.0 / (1.0 + RIDGE);
     let share = |&weight: &f64| {
         if weight > MIN_LD_WEIGHT {
             weight * weight
@@ -78,10 +78,6 @@ pub(super) fn reference_r2(data: &[f64], n_samples: usize) -> Mat<f64> {
     })
 }
 
-fn ld_windows(keys: &[VariantKey], window: LdWindow) -> LdWindows {
-    LdWindows::new(keys, &window, DEFAULT_LD_RIDGE).expect("windows")
-}
-
 /// The weights of the pass, and the statistics it takes on the way.
 fn pass<S: VariantBlockSource>(
     source: &mut S,
@@ -107,7 +103,7 @@ fn assert_weights_are_those_of(r2: &Mat<f64>, windows: &LdWindows, weights: &[f6
         let system = Mat::from_fn(range.len(), range.len(), |i, j| {
             r2[(range.start + i, range.start + j)]
         });
-        let expected = reference_weight(system, centre - range.start, windows.ridge);
+        let expected = reference_weight(system, centre - range.start);
         let off = (weights[centre] - expected).abs();
         assert!(off < 1.0e-9, "marker {centre} of {range:?}: {off:e} off");
     }
@@ -172,7 +168,7 @@ fn weights_are_those_of_the_definition_by_every_route() {
             LdWindow::Sites(151),
             LdWindow::BasePairs(600),
         ] {
-            let windows = ld_windows(&keys, window);
+            let windows = LdWindows::new(&keys, window);
             let mut dosages =
                 DenseBlockSource::new(&logical, kept.len(), MARKERS).expect("dense source");
             let expected = pass(&mut dosages, &windows, 1);
@@ -218,7 +214,7 @@ fn ld_weights_take_missing_calls_at_the_mean() {
     for data in [&contradictory, &barely_overlapping] {
         let data = data.as_flattened();
         for sites in [3, 7] {
-            let windows = ld_windows(&single_chromosome_keys(4), LdWindow::Sites(sites));
+            let windows = LdWindows::new(&single_chromosome_keys(4), LdWindow::Sites(sites));
             let mut source = DenseBlockSource::new(data, PEOPLE, 4).expect("dense source");
             let [weights, ..] = pass(&mut source, &windows, 1);
             assert_weights_are_those_of(&reference_r2(data, PEOPLE), &windows, &weights);
@@ -230,12 +226,12 @@ fn ld_weights_take_missing_calls_at_the_mean() {
 fn a_marker_its_neighbours_cover_takes_the_floor_and_leaves_them_their_weight() {
     // Marker 0 has the same r² with each of some markers that are independent.
     // Without a share of its own, these are as if it were not there.
-    let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
+    let unlinked = (1.0f64 / (1.0 + RIDGE)).sqrt();
     for (r2, neighbours) in [(0.7, 2), (0.3, 5)] {
         let system = Mat::<f64>::from_fn(neighbours + 1, neighbours + 1, |i, j| {
             if i.min(j) == 0 { r2 } else { 0.0 }
         });
-        let weights = window_weights(&system, DEFAULT_LD_RIDGE);
+        let weights = window_weights(&system);
         assert_eq!(weights[0], MIN_LD_WEIGHT);
         for &weight in &weights[1..] {
             assert!((weight - unlinked).abs() < 1.0e-12, "{weights:?}");
@@ -247,7 +243,7 @@ fn a_marker_its_neighbours_cover_takes_the_floor_and_leaves_them_their_weight() 
 /// against the definition in `reference_weight`.
 #[test]
 fn no_weight_exceeds_that_of_an_unlinked_marker() {
-    let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
+    let unlinked = (1.0f64 / (1.0 + RIDGE)).sqrt();
     for size in [2, 3, 10, 60] {
         // r² of a Gaussian field over uneven positions, some of them the same.
         let place = |i: usize| ((i * i * 7) % (3 * size)) as f64 / 4.0;
@@ -256,7 +252,7 @@ fn no_weight_exceeds_that_of_an_unlinked_marker() {
         });
         let mut without = 0;
         for center in 0..size {
-            let weight = reference_weight(system.clone(), center, DEFAULT_LD_RIDGE);
+            let weight = reference_weight(system.clone(), center);
             assert!(weight <= unlinked + 1.0e-12, "{size}, {center}: {weight}");
             without += usize::from(weight == MIN_LD_WEIGHT);
         }
@@ -279,7 +275,7 @@ fn windows_solved_together_get_the_weights_each_gets_alone() {
     let estimates = reference_r2(&calls, PEOPLE);
     let noise = |i: usize, j: usize| estimates[(i, j)];
     let r2s: [&dyn Fn(usize, usize) -> f64; 2] = [&field, &noise];
-    let unlinked = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
+    let unlinked = (1.0f64 / (1.0 + RIDGE)).sqrt();
     for (r2, least_whole) in r2s.into_iter().zip([0, 20]) {
         let run = |i: usize| if i < GAP { 0..GAP } else { GAP..MARKERS };
         let ranges: Vec<Range<usize>> = (0..MARKERS)
@@ -299,13 +295,13 @@ fn windows_solved_together_get_the_weights_each_gets_alone() {
             .map(|(centre, (range, weight))| (centre, range, weight))
             .collect();
         for windows in windows.chunks_mut(LD_WINDOWS_TOGETHER) {
-            solve_ld_windows(windows, DEFAULT_LD_RIDGE, |i| (rows[i].0, &rows[i].1));
+            solve_ld_windows(windows, |i| (rows[i].0, &rows[i].1));
         }
         for (centre, range) in ranges.iter().enumerate() {
             let system = Mat::<f64>::from_fn(range.len(), range.len(), |i, j| {
                 r2(range.start + i, range.start + j)
             });
-            let alone = reference_weight(system, centre - range.start, DEFAULT_LD_RIDGE);
+            let alone = reference_weight(system, centre - range.start);
             assert_eq!(together[centre].to_bits(), alone.to_bits(), "{centre}");
         }
         let count = |wanted: f64| together.iter().filter(|&&weight| weight == wanted).count();
@@ -326,9 +322,8 @@ fn chance_links_do_not_add_up() {
     const PEOPLE: usize = 400;
     const MARKERS: usize = 300;
     let data = synthetic_genotypes(PEOPLE, MARKERS);
-    let mean_weight = |system: &Mat<f64>| {
-        window_weights(system, DEFAULT_LD_RIDGE).iter().sum::<f64>() / MARKERS as f64
-    };
+    let mean_weight =
+        |system: &Mat<f64>| window_weights(system).iter().sum::<f64>() / MARKERS as f64;
     let estimates = reference_r2(&data, PEOPLE);
     let kept = mean_weight(&estimates);
     let cut = mean_weight(&Mat::from_fn(MARKERS, MARKERS, |i, j| {
@@ -392,7 +387,7 @@ fn windows_hold_the_markers_around_their_centre() {
         let key = |&(chromosome, position): &(&str, u64)| VariantKey::new(chromosome, position);
         let keys: Vec<VariantKey> = places.iter().map(key).collect();
         let what = format!("{window:?} over {places:?}");
-        let windows = ld_windows(&keys, window);
+        let windows = LdWindows::new(&keys, window);
         assert_eq!(
             (&windows.ranges[..], windows.size),
             (ranges, size),
@@ -403,7 +398,7 @@ fn windows_hold_the_markers_around_their_centre() {
 
 #[test]
 fn windows_too_large_for_memory_are_refused() {
-    let windows = ld_windows(&single_chromosome_keys(3_000), LdWindow::Sites(2_001));
+    let windows = LdWindows::new(&single_chromosome_keys(3_000), LdWindow::Sites(2_001));
     windows
         .check_memory(16, 4 << 30)
         .expect("they take 1.1 GiB");
@@ -418,7 +413,7 @@ fn windows_too_large_for_memory_are_refused() {
 #[test]
 fn ld_weights_without_a_place_for_every_variant_are_refused() {
     let options = FitOptions {
-        ld: Some(LdConfig::default()),
+        ld: Some(LdWindow::Sites(51)),
         ..FitOptions::default()
     };
     // An unknown variant count, 0, must not turn the weighting off.
@@ -436,7 +431,7 @@ fn ld_windows_of_another_variant_list_are_refused() {
     for (streamed, keyed) in [(7, 9), (9, 7), (8, 8)] {
         let data = synthetic_genotypes(PEOPLE, streamed);
         let mut source = DenseBlockSource::new(&data, PEOPLE, streamed).expect("dense source");
-        let windows = ld_windows(&single_chromosome_keys(keyed), LdWindow::Sites(3));
+        let windows = LdWindows::new(&single_chromosome_keys(keyed), LdWindow::Sites(3));
         let result = statistics_and_ld_weights(&mut source, 4, &windows, Progress::Silent);
         match result {
             Ok(_) => assert_eq!(streamed, keyed),

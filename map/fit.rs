@@ -13,18 +13,24 @@ use super::model::{
 };
 use super::partitioned::{eigen_descending, gram_rows};
 use super::progress::{Progress, Stage, StageProgress};
+use super::variant_filter::VariantKey;
 use budget::{
     adaptive_block_capacity, forms_covariance, gram_matrix_budget_bytes, product_chunk_width,
     streaming_tile_budget_bytes,
 };
 use covariance::{StandardizedCovarianceOp, statistics_and_covariance};
 use faer::{Mat, unzip, zip};
-use ld::{LdConfig, statistics_and_ld_weights};
+use ld::{LdWindow, statistics_and_ld_weights};
 use solve::{EIGENVALUE_EPSILON, formed_components, rotate_columns, streamed_components};
 
 #[derive(Clone, Debug, Default)]
 pub struct FitOptions {
-    pub ld: Option<LdConfig>,
+    /// Weight the variants by their linkage disequilibrium. That needs `variant_keys`: without
+    /// chromosomes the last markers of one would be neighbours of the first of the next.
+    pub ld: Option<LdWindow>,
+    /// What the variants are, in the order of the genotypes. The model keeps them, and can
+    /// place new people only if it has them.
+    pub variant_keys: Option<Vec<VariantKey>>,
     /// Taken while deciding which variants the fit sees, from the same samples.
     pub(crate) variant_statistics: Option<VariantStatistics>,
     /// Accept a fit with an axis that the eigensolver could not compute in its passes.
@@ -45,13 +51,13 @@ impl HwePcaModel {
         source: &mut S,
         components: usize,
     ) -> Result<Self, HwePcaError> {
-        Self::fit(source, components, &FitOptions::default())
+        Self::fit(source, components, FitOptions::default())
     }
 
     pub fn fit<S: VariantBlockSource>(
         source: &mut S,
         components: usize,
-        options: &FitOptions,
+        mut options: FitOptions,
     ) -> Result<Self, HwePcaError> {
         let n_samples = source.n_samples();
         let n_variants_hint = source.n_variants();
@@ -106,11 +112,9 @@ impl HwePcaModel {
                 )?;
                 (statistics, Some(covariance))
             } else {
-                let statistics = match (ld_statistics, &options.variant_statistics) {
+                let statistics = match (ld_statistics, options.variant_statistics.take()) {
                     (Some(statistics), _) => statistics,
-                    (None, Some(statistics)) if statistics.len() == n_variants_hint => {
-                        statistics.clone()
-                    }
+                    (None, Some(statistics)) if statistics.len() == n_variants_hint => statistics,
                     (None, Some(_)) => {
                         return Err(HwePcaError::InvalidInput(
                             "precomputed variant statistics do not match the fit source",
@@ -125,6 +129,17 @@ impl HwePcaModel {
             };
         let n_variants = statistics.len();
         log::info!("Observed {n_variants} variants during PCA fitting");
+        // Keys that do not line up with the loadings would not fail later: the model would
+        // project wrong answers onto every cohort it is applied to.
+        if options
+            .variant_keys
+            .as_ref()
+            .is_some_and(|keys| keys.len() != n_variants)
+        {
+            return Err(HwePcaError::InvalidInput(
+                "the genotypes hold another number of variants than there are variant keys",
+            ));
+        }
 
         let mut operator = StandardizedCovarianceOp::new(
             source,
@@ -134,7 +149,7 @@ impl HwePcaModel {
             ld_weights,
         );
         let (pairs, cross_products) =
-            solve_and_project(&mut operator, covariance, components, options)?;
+            solve_and_project(&mut operator, covariance, components, &options)?;
         let degrees = (n_samples - 1) as f64;
 
         // The solver stops at a basis of the leading subspace, not at the eigenvectors
@@ -200,7 +215,7 @@ impl HwePcaModel {
             sample_scores,
             loadings,
             component_weighted_norms_sq,
-            variant_keys: None,
+            variant_keys: options.variant_keys,
             ld,
             genome_build: None,
             diagnostics: Some(pairs.diagnostics),

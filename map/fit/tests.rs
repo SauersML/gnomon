@@ -56,7 +56,7 @@ fn fit_does_not_depend_on_the_thread_count() {
     let [serial, others @ ..] = [1, 2, 3, 8].map(|threads| {
         with_threads(threads, || {
             let mut source = DenseBlockSource::new(&data, PEOPLE, VARIANTS).expect("dense source");
-            let model = HwePcaModel::fit(&mut source, 3, &options).expect("model fit");
+            let model = HwePcaModel::fit(&mut source, 3, options.clone()).expect("model fit");
             serde_json::to_string(&model).expect("serialize model")
         })
     });
@@ -120,7 +120,7 @@ fn a_model_is_one_decomposition_of_the_standardized_genotypes() {
             allow_unconverged: true,
             ..FitOptions::default()
         };
-        let model = HwePcaModel::fit(&mut source, components, &options).expect("fit succeeds");
+        let model = HwePcaModel::fit(&mut source, components, options).expect("fit succeeds");
         assert_eq!(model.components(), components);
         model.scaler.standardize(&mut data, people, 0, None);
         let x = Mat::from_fn(people, variants, |row, col| data[col * people + row]);

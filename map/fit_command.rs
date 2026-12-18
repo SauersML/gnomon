@@ -3,7 +3,7 @@
 
 use super::fit::FitOptions;
 use super::fit::budget::genotype_store_budget_bytes;
-use super::fit::ld::{LdConfig, LdWindow};
+use super::fit::ld::LdWindow;
 use super::genotypes::{
     DEFAULT_BLOCK_WIDTH, NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block,
 };
@@ -107,10 +107,8 @@ pub fn run_fit(request: &FitRequest) -> Result<PathBuf, MapDriverError> {
         max_passes: request.max_passes,
         progress,
         variant_statistics,
-        ld: request.ld.clone().map(|window| LdConfig {
-            window: Some(window),
-            ..LdConfig::default()
-        }),
+        ld: request.ld,
+        variant_keys: None,
     };
     let model = chosen.fit(filters, request.components, options)?;
     report_model(&model, request.components);
@@ -359,7 +357,11 @@ impl<'a> Chosen<'a> {
     ) -> Result<HwePcaModel, MapDriverError> {
         let mut source = self.open()?;
         if let Some(keys) = self.keys.take() {
-            return fit_with_keys(&mut source, components, options, keys);
+            let options = FitOptions {
+                variant_keys: Some(keys),
+                ..options
+            };
+            return Ok(HwePcaModel::fit(&mut source, components, options)?);
         }
         let mut stream = Screened::new(source, filters);
         let fitted = fit_stream(
@@ -560,43 +562,18 @@ fn fit_stream(
     if variants == 0 {
         return Err(HwePcaError::InvalidInput(NO_VARIANTS).into());
     }
-    let keys = std::mem::take(&mut stream.keys);
+    let options = FitOptions {
+        variant_keys: Some(std::mem::take(&mut stream.keys)),
+        ..options
+    };
     if let Some(mut store) = store {
-        return fit_with_keys(&mut store, components, options, keys);
+        return Ok(HwePcaModel::fit(&mut store, components, options)?);
     }
     eprintln!(
         "The genotypes of {people} samples at {variants} variants do not fit in the {:.1} GiB of memory a fit gives them. It reads the file again for every solver pass, which is slower.",
         budget_bytes as f64 / (1u64 << 30) as f64
     );
-    fit_with_keys(stream, components, options, keys)
-}
-
-/// Fits `source`, whose variants `keys` names in stream order, and gives the model the
-/// keys. LD windows are cut from them: without chromosomes the last markers of one would
-/// be neighbours of the first markers of the next.
-fn fit_with_keys<S: VariantBlockSource>(
-    source: &mut S,
-    components: usize,
-    mut options: FitOptions,
-    keys: Vec<VariantKey>,
-) -> Result<HwePcaModel, MapDriverError> {
-    let keys = Arc::new(keys);
-    if let Some(ld) = options.ld.as_mut() {
-        ld.variant_keys = Some(Arc::clone(&keys));
-    }
-    let mut model = HwePcaModel::fit(source, components, &options)?;
-    // Keys that do not line up with the loadings would not fail later: the model would
-    // project wrong answers onto every cohort it is applied to.
-    if model.n_variants() != keys.len() {
-        return Err(refused(format!(
-            "the fit saw {} variants where {} were selected",
-            model.n_variants(),
-            keys.len()
-        )));
-    }
-    options.ld = None;
-    model.set_variant_keys(Some(Arc::unwrap_or_clone(keys)));
-    Ok(model)
+    Ok(HwePcaModel::fit(stream, components, options)?)
 }
 
 /// The items at `positions`, in that order.

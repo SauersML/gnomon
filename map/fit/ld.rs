@@ -15,23 +15,18 @@ use pairs::{Marker, dot};
 use rayon::prelude::*;
 use std::collections::VecDeque;
 use std::ops::{Index, Range};
-use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+/// Which markers a marker is weighted against: those within half of this on either side.
+#[derive(Clone, Copy, Debug)]
 pub enum LdWindow {
+    /// So many markers with the one in the middle, so an even number counts as one less.
     Sites(usize),
     BasePairs(u64),
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct LdConfig {
-    pub window: Option<LdWindow>,
-    pub ridge: Option<f64>,
-    pub variant_keys: Option<Arc<Vec<VariantKey>>>,
-}
-
-pub const DEFAULT_LD_WINDOW: usize = 51;
-const DEFAULT_LD_RIDGE: f64 = 1.0e-3;
+/// Added to the 1 on the diagonal of a window's r², so that markers which are all the same
+/// share a weight instead of having none that is determined.
+const RIDGE: f64 = 1.0e-3;
 const MIN_LD_WEIGHT: f64 = 1.0e-6;
 
 /// How far, for rounding, a share may lie outside its limits, and the coverage of a
@@ -66,34 +61,18 @@ pub(super) struct LdWindows {
     /// The markers a site window holds, or the most that a base-pair span holds.
     size: usize,
     bp_window: Option<u64>,
-    ridge: f64,
 }
 
 impl LdWindows {
-    fn new(keys: &[VariantKey], window: &LdWindow, ridge: f64) -> Result<Self, HwePcaError> {
-        if !(ridge.is_finite() && ridge > 0.0) {
-            return Err(HwePcaError::InvalidInput(
-                "LD weighting ridge must be positive and finite",
-            ));
-        }
-        // A site window has its variant in the middle, so its size is odd.
-        let window = match *window {
-            LdWindow::Sites(0) => {
-                return Err(HwePcaError::InvalidInput(
-                    "LD weighting window must be at least one variant",
-                ));
-            }
-            LdWindow::Sites(sites) => LdWindow::Sites((sites - 1) | 1),
-            LdWindow::BasePairs(span) => LdWindow::BasePairs(span),
-        };
-
+    fn new(keys: &[VariantKey], window: LdWindow) -> Self {
+        let sites_beside = |sites: usize| (sites - 1) / 2;
         let mut ranges = Vec::with_capacity(keys.len());
         for run in keys.chunk_by(|a, b| a.chromosome == b.chromosome && a.position <= b.position) {
             let first = ranges.len();
             let (mut start, mut end) = (0, 0);
             for (centre, key) in run.iter().enumerate() {
                 let near = |other: usize| match window {
-                    LdWindow::Sites(sites) => other.abs_diff(centre) <= sites / 2,
+                    LdWindow::Sites(sites) => other.abs_diff(centre) <= sites_beside(sites),
                     LdWindow::BasePairs(span) => {
                         run[other].position.abs_diff(key.position) <= span / 2
                     }
@@ -109,17 +88,16 @@ impl LdWindows {
         }
 
         let (size, bp_window) = match window {
-            LdWindow::Sites(sites) => (sites, None),
+            LdWindow::Sites(sites) => (2 * sites_beside(sites) + 1, None),
             LdWindow::BasePairs(span) => {
                 (ranges.iter().map(Range::len).max().unwrap_or(1), Some(span))
             }
         };
-        Ok(Self {
+        Self {
             ranges,
             size,
             bp_window,
-            ridge,
-        })
+        }
     }
 
     fn len(&self) -> usize {
@@ -174,22 +152,25 @@ impl LdWindows {
 }
 
 impl FitOptions {
-    /// The LD windows of a fit over `n_variants` variants, or over as many as
-    /// there are keys when that number is not known in advance and given as 0.
+    /// The LD windows of a fit over `n_variants` variants, or over as many as there are
+    /// keys where that number is not known in advance and given as 0.
     pub(super) fn ld_windows(&self, n_variants: usize) -> Result<Option<LdWindows>, HwePcaError> {
-        let Some(config) = &self.ld else {
+        let Some(window) = self.ld else {
             return Ok(None);
         };
-        let keys = config
+        if matches!(window, LdWindow::Sites(0)) {
+            return Err(HwePcaError::InvalidInput(
+                "LD weighting window must be at least one variant",
+            ));
+        }
+        let keys = self
             .variant_keys
             .as_ref()
             .filter(|keys| n_variants == 0 || keys.len() == n_variants)
             .ok_or(HwePcaError::InvalidInput(
                 "LD windows require chromosome keys and positions for all variants",
             ))?;
-        let default = LdWindow::Sites(DEFAULT_LD_WINDOW);
-        let window = config.window.as_ref().unwrap_or(&default);
-        let windows = LdWindows::new(keys, window, config.ridge.unwrap_or(DEFAULT_LD_RIDGE))?;
+        let windows = LdWindows::new(keys, window);
         // The solver's basis comes after the weights are done, so its share is free.
         windows.check_memory(rayon::current_num_threads(), krylov_basis_budget_bytes())?;
         Ok(Some(windows))
@@ -259,7 +240,7 @@ pub(super) fn statistics_and_ld_weights<S: VariantBlockSource>(
         weights: stream.weights,
         window: windows.size,
         bp_window: windows.bp_window,
-        ridge: windows.ridge,
+        ridge: RIDGE,
     };
     Ok((stream.statistics, weights))
 }
@@ -308,7 +289,6 @@ enum Share {
 /// that one and all others before `i`.
 fn solve_ld_windows<'a>(
     windows: &mut [(usize, &Range<usize>, &mut [f64])],
-    ridge: f64,
     pair_row: impl Fn(usize) -> (usize, &'a [f64]),
 ) {
     let (Some((_, first, _)), Some((_, last, _))) = (windows.first(), windows.last()) else {
@@ -323,14 +303,14 @@ fn solve_ld_windows<'a>(
             table[i * size + j] = r2;
             table[j * size + i] = r2;
         }
-        table[i * size + i] = 1.0 + ridge;
+        table[i * size + i] = 1.0 + RIDGE;
     }
 
     let mut places = vec![Share::Part; size];
     for (centre, window, weights) in windows {
         let first_centre = *centre - window.start;
         let window = window.start - start..window.end - start;
-        let shares = solve_shares(&table, window, ridge, &mut places);
+        let shares = solve_shares(&table, window, &mut places);
         for (weight, share) in weights.iter_mut().zip(&shares[first_centre..]) {
             *weight = share.sqrt().max(MIN_LD_WEIGHT);
         }
@@ -343,9 +323,9 @@ fn solve_ld_windows<'a>(
 /// Kim and Park's block pivoting, with an upper limit too: every marker on the wrong
 /// side changes its place at once, and only the last of them where that has stopped
 /// helping, so that it ends.
-fn solve_shares(table: &[f64], window: Range<usize>, ridge: f64, places: &mut [Share]) -> Vec<f64> {
+fn solve_shares(table: &[f64], window: Range<usize>, places: &mut [Share]) -> Vec<f64> {
     let stride = places.len();
-    let whole = 1.0 / (1.0 + ridge);
+    let whole = 1.0 / (1.0 + RIDGE);
     let row = |marker: usize| &table[marker * stride..][window.clone()];
     let (mut fewest, mut patience) = (usize::MAX, 3);
     loop {
@@ -553,7 +533,7 @@ impl LdWeightStream<'_> {
         groups
             .par_chunks_mut(LD_WINDOWS_TOGETHER)
             .for_each(|together| {
-                solve_ld_windows(together, windows.ridge, |marker| {
+                solve_ld_windows(together, |marker| {
                     (windows.first_partner(marker), &rows[marker])
                 });
             });

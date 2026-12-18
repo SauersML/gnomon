@@ -25,7 +25,7 @@ pub mod variant_filter;
 pub mod vcf;
 pub use fit::FitOptions;
 pub use fit_command::FitRequest;
-pub use fit::ld::{DEFAULT_LD_WINDOW, LdConfig, LdWindow};
+pub use fit::ld::LdWindow;
 pub use genotypes::{DEFAULT_BLOCK_WIDTH, DenseBlockSource, VariantBlockSource};
 pub use model::{HwePcaError, HwePcaModel, HweScaler, LdWeights};
 pub use project_command::{ProjectRequest, run_project};

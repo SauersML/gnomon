@@ -329,10 +329,7 @@ fn a_vcf_is_fitted_alike_from_memory_and_from_the_file() {
     let [stored, streamed] = [usize::MAX, 0].map(|budget_bytes| {
         let mut stream = Screened::new(dataset.block_source().unwrap(), filters);
         let options = FitOptions {
-            ld: Some(LdConfig {
-                window: Some(LdWindow::Sites(5)),
-                ..LdConfig::default()
-            }),
+            ld: Some(LdWindow::Sites(5)),
             allow_unconverged: true,
             ..FitOptions::default()
         };
