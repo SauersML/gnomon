@@ -273,9 +273,6 @@ gigabytes at half a million. It is therefore derived from the sample count and t
 machine's memory, and not from measured speed. The products do not depend on it.
 The iterative solver never decodes 2-bit hard calls into such tiles.
 
-## High-dimensionality projection
-Because the biobank and the single individual are standardized on the same reference, the input feature scaling is consistent. However, projecting onto the fitted biobank principal components inherently subjects new data to spectral shrinkage, placing them in a compressed variance space relative to the training set. Attempting to reverse this requires estimating the genome's effective independent dimensionality, which is obscured by linkage disequilibrium. Consequently, gnomon avoids de-shrinkage or OADP/AP rotations, preferring a stable projection over the risk of inaccurate coordinate re-inflation and needless perturbation.
-
 ## Projection
 **Coordinates.** With `V` the loadings of the variants a sample has calls for and
 `y` its standardized calls, its coordinates are the least-squares solution
@@ -288,6 +285,28 @@ the coordinate where that is most. A sample whose calls do not determine every c
 A sample's coordinates depend on its own calls, on the model and on how the file
 writes alleles. They have the same bits whoever else is in the file, on any number
 of threads, and from a `.bed` as from a VCF with the same calls.
+
+**How far off a person is.** Two things move a new person, and they are different.
+
+* *Missing calls* add noise and no pull. With a share `f` of the calls missing at random, a
+  coordinate moves by `√(f/(1−f))` times the spread among people of one population, if no two
+  sites are linked: 0.23 of it at 5 %, 0.5 at 20 % and 1.22 at 60 %. Linkage widens that
+  spread and not the move, so with linked sites the move is a smaller part of it.
+  `noise_factor` takes every site as evidence of its own, so it is the cautious number.
+* *Shrinkage* pulls every new person towards zero, by the same factor on an axis whatever
+  calls they have. An axis is drawn through the fitted people, their own noise included, and a
+  new person does not share that noise. Axes far above the noise hardly shrink. On an axis
+  whose variance is only a few times that of the noise, new people land at a fraction of the
+  distance at which the fit put people like them. `1 − noise/variance` is a first guess of the
+  factor, and too high on weak axes. `variance` is the axis's `explained_variance` in
+  `hwe_summary.tsv`, and `noise` is what `total_variance` leaves for the other axes, divided by
+  their number: the people fitted, less one, less the axes that show structure.
+
+gnomon does not correct the shrinkage. So compare new people with other projected people, and
+not with the scores of the fit, on any axis where the factor is not close to 1. More people in the fit
+bring it closer to 1.
+
+`python3 benches/projection_accuracy.py` measures both on made-up people.
 
 **Matching.** A record is a model variant when it has the same chromosome (under
 any of its usual names), position and two alleles, in either order and on either
