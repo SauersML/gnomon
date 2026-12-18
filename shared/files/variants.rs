@@ -11,38 +11,40 @@ pub(crate) fn has_variant_extension(path: &Path) -> bool {
     [".bcf", ".vcf", ".vcf.gz", ".vcf.bgz"].iter().any(|extension| name.ends_with(extension))
 }
 
-/// The VCF or BCF at `path`, or those in the folder there, a chromosome's parts in its order. A folder of
-/// Cloud Storage may be written with a star after it, and holds what the folders in it hold.
+/// The files in the folder at `path`. One of Cloud Storage may be written with a star after it, and holds
+/// what the folders in it hold.
+pub(crate) fn list_folder(path: &Path) -> Result<Vec<PathBuf>, PipelineError> {
+    if let Some(uri) = path.to_str().filter(|_| is_gcs_path(path)) {
+        let folder = uri.strip_suffix('*').unwrap_or(uri).trim_end_matches('/');
+        return Ok(cloud::list_cloud_objects(&format!("{folder}/"))?.into_iter().map(PathBuf::from).collect());
+    }
+    let failed = |error| PipelineError::Io(format!("Unable to list {}: {error}", path.display()));
+    let entries = fs::read_dir(path).map_err(failed)?.map(|entry| entry.map(|entry| entry.path()));
+    let mut files = entries.collect::<Result<Vec<PathBuf>, _>>().map_err(failed)?;
+    files.retain(|file| file.is_file());
+    Ok(files)
+}
+
+/// The VCF or BCF at `path`, or those in the folder there, a chromosome's parts in its order.
 pub(crate) fn list_variant_paths(path: &Path) -> Result<Vec<PathBuf>, PipelineError> {
-    let itself = || Ok(vec![path.to_path_buf()]);
     let named = has_variant_extension(path);
-    let mut files = match path.to_str() {
-        _ if is_http_path(path) => return itself(),
-        Some(uri) if is_gcs_path(path) => {
-            // A folder's name may end as a file's does.
-            if named {
-                match open_object(path, 0) {
-                    Err(PipelineError::NotFound(_)) => {}
-                    opened => return opened.and_then(|_| itself()),
-                }
-            }
-            let folder = uri.strip_suffix('*').unwrap_or(uri).trim_end_matches('/');
-            cloud::list_cloud_objects(&format!("{folder}/"))?.into_iter().map(PathBuf::from).collect()
+    let is_folder = if is_gcs_path(path) {
+        // A folder's name may end as a file's does.
+        match named.then(|| open_object(path, 0)) {
+            None | Some(Err(PipelineError::NotFound(_))) => true,
+            Some(opened) => opened.map(|_| false)?,
         }
-        _ if path.is_dir() => {
-            let failed = |error| PipelineError::Io(format!("Unable to list {}: {error}", path.display()));
-            let entries = fs::read_dir(path).map_err(failed)?.map(|entry| entry.map(|entry| entry.path()));
-            entries.collect::<Result<Vec<PathBuf>, _>>().map_err(failed)?
-        }
-        _ if named => return itself(),
-        _ => {
-            return Err(PipelineError::Io(format!(
-                "Path {} is not a recognized variant file or directory",
-                path.display()
-            )));
-        }
+    } else {
+        path.is_dir()
     };
-    files.retain(|file| has_variant_extension(file) && (is_gcs_path(file) || file.is_file()));
+    if !is_folder {
+        if named || is_http_path(path) {
+            return Ok(vec![path.to_path_buf()]);
+        }
+        return Err(PipelineError::Io(format!("Path {} is not a recognized variant file or directory", path.display())));
+    }
+    let mut files = list_folder(path)?;
+    files.retain(|file| has_variant_extension(file));
     if files.is_empty() {
         return Err(PipelineError::Io(format!(
             "No variant files found in directory {}: a directory is read as VCF/BCF parts \

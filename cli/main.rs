@@ -24,7 +24,7 @@ use gnomon::map::{FitRequest, LdWindow, ProjectRequest};
 use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
 use gnomon::score::genotype_convert::{
-    ConvertOptions, InputFormat, detect_input_format, ensure_plink_format, without_format_extension,
+    ConvertOptions, ensure_plink_format, is_consumer_text, without_format_extension,
 };
 use gnomon::score_main::{self, AdaptArgs, ScoreArgs, ScoreInputs};
 use gnomon::terms::{Sex, infer_sex_to_tsv};
@@ -119,12 +119,13 @@ impl GenotypeArgs {
         panel: Option<&Path>,
         inferred_sex: Option<Sex>,
     ) -> Result<bool, Box<dyn Error>> {
-        let format = detect_input_format(&self.genotypes);
-        if self.set_failed_calls_missing && let Some(format) = format {
-            score_main::refuse_without_filter(&self.genotypes, format)?;
+        let consumer = is_consumer_text(&self.genotypes);
+        // Other genotypes without a FILTER are refused when they are opened.
+        if self.set_failed_calls_missing && consumer {
+            score_main::refuse_without_filter(&self.genotypes, None)?;
         }
         let reference = self.reference.take();
-        if format != Some(InputFormat::Dtc) {
+        if !consumer {
             if reference.is_some() {
                 let genotypes = self.genotypes.display();
                 return Err(format!("--reference is for a consumer (DTC) text file, which '{genotypes}' is not: leave it out.").into());

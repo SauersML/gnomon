@@ -2,20 +2,17 @@
 
 use clap::Args;
 use gnomon::assembly::GenomeBuild;
-use gnomon::calls::{BedCalls, CallSource, PgenCalls, VariantCalls};
-use gnomon::files::list_cloud_objects;
+use gnomon::calls::{BedCalls, CallSource, Named, PgenCalls, VariantCalls, named};
 use gnomon::output::{parse_out_prefix, prefixed_path};
 use gnomon::pipeline_error::PipelineError;
 use gnomon::score::adapt::{Source, adapt};
 use gnomon::score::blocks::BlockPartition;
-use gnomon::score::filesets::{FILESET_EXTENSIONS, genotype_table, strip_fileset_extension};
 use gnomon::score::genotype_convert::{
-    ConvertOptions, InputFormat, ensure_plink_format, require_input_format, without_format_extension,
+    ConvertOptions, ensure_plink_format, is_consumer_text, without_format_extension,
 };
 use gnomon::score::run::{Options, score};
 use gnomon::score::types::{GenomicRegion, ScoreFiles};
 use gnomon::terms::Sex;
-use natord::compare;
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::OsString;
@@ -62,11 +59,11 @@ pub struct ScoreInputs {
 }
 
 impl ScoreInputs {
-    /// Refuses an option that does nothing for these genotypes. The scores would be the same
-    /// without it, and the user would believe otherwise.
-    pub fn refuse_unused(&self, genotypes: &Path, format: InputFormat) -> Result<(), String> {
-        let variant_file = matches!(format, InputFormat::Vcf | InputFormat::Bcf);
-        let plink = format == InputFormat::Plink;
+    /// Refuses an option that does nothing for these genotypes, which are `named` so, or a consumer (DTC)
+    /// text file. The scores would be the same without it, and the user would believe otherwise.
+    pub fn refuse_unused(&self, genotypes: &Path, named: Option<&Named>) -> Result<(), String> {
+        let variant_file = matches!(named, Some(Named::Variants(_)));
+        let plink = named.is_some() && !variant_file;
         let (path, genotypes) = (genotypes, genotypes.display());
         if self.panel.is_some() && plink {
             return Err(format!(
@@ -84,21 +81,16 @@ impl ScoreInputs {
             ));
         }
         if self.set_failed_calls_missing {
-            refuse_without_filter(path, format)?;
+            refuse_without_filter(path, named)?;
         }
         Ok(())
     }
 }
 
-/// Refuses `--set-failed-calls-missing` for genotypes without a FILTER.
-pub fn refuse_without_filter(genotypes: &Path, format: InputFormat) -> Result<(), String> {
-    let has_filter = match format {
-        InputFormat::Vcf | InputFormat::Bcf => true,
-        // A fileset that cannot be found gets its own error later.
-        InputFormat::Plink => resolve_filesets(genotypes).map_or(true, |tables| gnomon::files::is_pgen_path(&tables[0])),
-        InputFormat::Dtc => false,
-    };
-    if has_filter { Ok(()) } else { Err(gnomon::filters::no_filter(genotypes)) }
+/// Refuses `--set-failed-calls-missing` for genotypes without a FILTER: PLINK 1 filesets, and a consumer
+/// (DTC) text file, for which there is nothing `named`.
+pub fn refuse_without_filter(genotypes: &Path, named: Option<&Named>) -> Result<(), String> {
+    if named.is_some_and(Named::has_filter) { Ok(()) } else { Err(gnomon::filters::no_filter(genotypes)) }
 }
 
 #[derive(Args, Debug)]
@@ -204,20 +196,15 @@ pub fn run_adapt(args: &AdaptArgs) -> Result<PathBuf, Box<dyn Error + Send + Syn
 
 /// Opens the panel at `path` for its calls, and says where its people's populations are.
 fn open_panel(path: &Path, args: &AdaptArgs) -> Result<(Box<dyn CallSource>, PathBuf), Box<dyn Error + Send + Sync>> {
-    let mut beside = None;
-    let panel: Box<dyn CallSource> = match require_input_format(path)? {
-        InputFormat::Plink => {
-            let tables = resolve_filesets(path)?;
-            if gnomon::files::is_pgen_path(&tables[0]) {
-                beside = Some(prefixed_path(&fileset_prefix(&tables[0]), "psam"));
-                Box::new(PgenCalls::open(&tables)?.hard_calls())
-            } else {
-                Box::new(BedCalls::open(&tables)?)
-            }
-        }
-        InputFormat::Vcf | InputFormat::Bcf => Box::new(VariantCalls::open(path)?.hard_calls()),
-        InputFormat::Dtc => return Err("--panel needs the genomes of many people, not a consumer (DTC) text file.".into()),
+    if is_consumer_text(path) {
+        return Err("--panel needs the genomes of many people, not a consumer (DTC) text file.".into());
+    }
+    let named = named(path)?;
+    let beside = match &named {
+        Named::Pgen(prefixes) => Some(prefixed_path(&prefixes[0], "psam")),
+        Named::Bed(_) | Named::Variants(_) => None,
     };
+    let panel = named.open_hard_calls()?;
     let populations = args.populations.clone().or(beside).ok_or(
         "Only a .psam says which population each person of a panel is from. For this one, name a table with the columns IID, Population and SuperPop: --populations TABLE",
     )?;
@@ -282,34 +269,23 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
             partition.describe()
         );
     }
-    // Nothing behind the genotype path is not a format problem, so say that
-    // before anything else runs.
-    if !genotype_input_exists(&args.genotypes) {
-        return Err(format!(
-            "no such file or PLINK/PGEN fileset: {}",
-            args.genotypes.display()
-        )
-        .into());
-    }
-    let input_format = require_input_format(&args.genotypes)?;
-
-    args.inputs.refuse_unused(&args.genotypes, input_format)?;
-    let variant_file = matches!(input_format, InputFormat::Vcf | InputFormat::Bcf);
-    if variant_file && args.inputs.panel.is_some() {
+    // Asked once, as it may take a server to say, and before anything else runs.
+    let named = match is_consumer_text(&args.genotypes) {
+        true => None,
+        false => Some(named(&args.genotypes)?),
+    };
+    args.inputs.refuse_unused(&args.genotypes, named.as_ref())?;
+    if args.inputs.panel.is_some() && named.is_some() {
         eprintln!(
             "> --panel supplied; using PLINK conversion path so panel harmonization is applied."
         );
     }
 
-    // A PLINK input names the results after its first fileset, and any other after its file.
-    let filesets = match input_format {
-        InputFormat::Plink => Some(resolve_filesets(&args.genotypes)?),
-        InputFormat::Vcf | InputFormat::Bcf | InputFormat::Dtc => None,
-    };
     let failed_missing = args.inputs.set_failed_calls_missing;
-    let named_after = match &filesets {
-        Some(filesets) => fileset_prefix(&filesets[0]),
-        None => without_format_extension(&args.genotypes),
+    // A PLINK input names the results after its first fileset, and any other after its file.
+    let named_after = match &named {
+        Some(Named::Bed(prefixes) | Named::Pgen(prefixes)) => prefixes[0].clone(),
+        Some(Named::Variants(_)) | None => without_format_extension(&args.genotypes),
     };
     let output_path = match args.out.as_deref() {
         Some(prefix) => prefixed_path(prefix, "sscore"),
@@ -324,14 +300,15 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     }
 
     let mut genome_build = args.build.map(|build| (build, "--build"));
-    let mut source = match &filesets {
-        Some(filesets) => open_filesets(filesets, failed_missing)?,
-        None if variant_file && args.inputs.panel.is_none() => open_variants(&args)?,
-        None => {
+    let mut source: Box<dyn CallSource> = match &named {
+        Some(Named::Bed(prefixes)) => Box::new(BedCalls::open(prefixes)?),
+        Some(Named::Pgen(prefixes)) => Box::new(PgenCalls::open(prefixes)?.failed_calls_missing(failed_missing)),
+        Some(Named::Variants(_)) if args.inputs.panel.is_none() => open_variants(&args)?,
+        Some(Named::Variants(_)) | None => {
             // To GRCh38 where the user names no build.
             let source = "the input was converted to it; --build GRCh37 keeps the positions of a GRCh37 input";
             genome_build = genome_build.or(Some((GenomeBuild::Grch38, source)));
-            open_filesets(&resolve_filesets(&convert(&args)?)?, false)?
+            Box::new(BedCalls::open(&[convert(&args)?])?)
         }
     };
     let (resolved_score_files, score_regions_map) = resolve_score_files(
@@ -426,16 +403,6 @@ fn ensure_output_absent(output_path: &Path) -> Result<(), Box<dyn Error + Send +
     Ok(())
 }
 
-/// Whether anything exists at a genotype path: a file or directory, a PLINK or
-/// PGEN fileset with this prefix, or a remote location, which only its reader
-/// can check.
-fn genotype_input_exists(path: &Path) -> bool {
-    if is_remote_prefix(path) || path.exists() {
-        return true;
-    }
-    ["bed", "pgen"].iter().any(|extension| prefixed_path(path, extension).exists())
-}
-
 fn is_remote_prefix(path: &Path) -> bool {
     let raw = path.to_string_lossy();
     raw.starts_with("gs://") || raw.starts_with("http://") || raw.starts_with("https://")
@@ -492,136 +459,6 @@ fn score_files_in(dir: &Path) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(files)
-}
-
-/// Opens the genotype tables of one cohort, all `.bed` or all `.pgen`, these with the calls of records
-/// that failed a filter `failed_missing`.
-fn open_filesets(tables: &[PathBuf], failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
-    if !gnomon::files::is_pgen_path(&tables[0]) {
-        return Ok(Box::new(BedCalls::open(tables)?));
-    }
-    Ok(Box::new(PgenCalls::open(tables)?.failed_calls_missing(failed_missing)))
-}
-
-/// The genotype tables, `.bed` or `.pgen`, of the PLINK filesets that `path` means, each checked
-/// to have its other two files.
-///
-///   1) a member of a fileset      -> that fileset
-///   2) a prefix                   -> its .bed fileset, or its .pgen one when it has no .bed
-///   3) a directory                -> every .bed in it, or every .pgen when it has no .bed
-///   4) gs://bucket/dir/ or .../*  -> every fileset under it
-fn resolve_filesets(path: &Path) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
-    // --- GCS handling first ---
-    if let Some(s) = path.to_str()
-        && s.starts_with("gs://")
-        && (s.ends_with('/') || s.ends_with("/*"))
-    {
-        return list_gcs_filesets(s);
-    }
-
-    if !path.is_dir() {
-        let table = genotype_table(path)?;
-        // The members of a remote fileset are checked when they are opened, with the server's
-        // own error.
-        if !is_remote_prefix(path) {
-            let prefix = fileset_prefix(&table);
-            let members = if gnomon::files::is_pgen_path(&table) { ["pgen", "pvar", "psam"] } else { ["bed", "bim", "fam"] };
-            if let Some(missing) = members.iter().map(|ext| prefixed_path(&prefix, ext)).find(|member| !member.is_file()) {
-                return Err(format!(
-                    "'{}' does not name a complete PLINK fileset (.bed/.bim/.fam or .pgen/.pvar/.psam): there is no '{}'.",
-                    path.display(),
-                    missing.display()
-                )
-                .into());
-            }
-        }
-        return Ok(vec![table]);
-    }
-
-    // A directory may hold either flavour of fileset (e.g. one .pgen per
-    // chromosome, which is how All of Us ships its callsets). `.bed` wins when
-    // both are present so existing layouts keep their current behaviour.
-    let mut bed_files: Vec<PathBuf> = collect_fileset_members(path, "bed")?;
-    let genotype_ext = if bed_files.is_empty() {
-        bed_files = collect_fileset_members(path, "pgen")?;
-        "pgen"
-    } else {
-        "bed"
-    };
-
-    if bed_files.is_empty() {
-        return Err(format!(
-            "No .bed or .pgen files found in directory '{}'.",
-            path.display()
-        )
-        .into());
-    }
-
-    bed_files.sort_by(|a, b| compare(&a.to_string_lossy(), &b.to_string_lossy()));
-
-    let (meta_a, meta_b) = if genotype_ext == "pgen" {
-        ("pvar", "psam")
-    } else {
-        ("bim", "fam")
-    };
-    for bed_path in &bed_files {
-        let prefix = fileset_prefix(bed_path);
-        if !prefixed_path(&prefix, meta_a).is_file() || !prefixed_path(&prefix, meta_b).is_file()
-        {
-            return Err(format!(
-                "Incomplete fileset for prefix '{}'. Every .{genotype_ext} file in a directory must have corresponding .{meta_a} and .{meta_b} files.",
-                prefix.display()
-            )
-            .into());
-        }
-    }
-    Ok(bed_files)
-}
-
-/// The prefix that the members of a fileset share, from the path of one.
-fn fileset_prefix(path: &Path) -> PathBuf {
-    match path.to_str() {
-        Some(s) => PathBuf::from(strip_fileset_extension(s)),
-        None => path.to_path_buf(),
-    }
-}
-
-/// Lists the genotype-table files of one flavour in a directory.
-fn collect_fileset_members(
-    dir: &Path,
-    extension: &str,
-) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
-    Ok(fs::read_dir(dir)?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file() && path.extension().is_some_and(|end| end == extension))
-        .collect())
-}
-
-/// Every fileset under `uri`, which ends with a slash, or with a star after it.
-fn list_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
-    let folder = uri.trim_end_matches('*');
-    let mut members: HashMap<String, Vec<String>> = HashMap::new();
-    for object in list_cloud_objects(folder)? {
-        if let Some((prefix, extension)) = object.rsplit_once('.')
-            && FILESET_EXTENSIONS.contains(&extension)
-        {
-            members.entry(prefix.to_string()).or_default().push(extension.to_string());
-        }
-    }
-    let mut complete: Vec<(String, &str)> = members
-        .into_iter()
-        .filter_map(|(prefix, found)| {
-            let has = |all: [&str; 3]| all.iter().all(|member| found.iter().any(|extension| extension == member));
-            let table = if has(["bed", "bim", "fam"]) { "bed" } else { "pgen" };
-            (table == "bed" || has(["pgen", "pvar", "psam"])).then_some((prefix, table))
-        })
-        .collect();
-    if complete.is_empty() {
-        return Err(format!("No complete PLINK filesets (.bed/.bim/.fam or .pgen/.pvar/.psam) under {folder}").into());
-    }
-    complete.sort_by(|(a, _), (b, _)| compare(a, b));
-    Ok(complete.into_iter().map(|(prefix, table)| PathBuf::from(format!("{prefix}.{table}"))).collect())
 }
 
 #[cfg(test)]

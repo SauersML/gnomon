@@ -8,7 +8,6 @@ mod doses;
 pub mod download;
 mod engine;
 pub(crate) mod exact;
-pub mod filesets;
 pub mod genotype_convert;
 mod join;
 mod kernel;
