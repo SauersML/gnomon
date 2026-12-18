@@ -95,11 +95,11 @@ fn unconverged_solve_is_refused_unless_explicitly_allowed() {
     );
 }
 
-pub(super) fn covariance_operator<'a, S: VariantBlockSource>(
-    source: &'a mut S,
+pub(super) fn covariance_operator<'a>(
+    source: &'a mut dyn VariantBlockSource,
     block_capacity: usize,
     scaler: &'a HweScaler,
-) -> StandardizedCovarianceOp<'a, S> {
+) -> StandardizedCovarianceOp<'a> {
     StandardizedCovarianceOp::new(source, block_capacity, block_capacity, scaler, None)
 }
 
@@ -187,9 +187,8 @@ fn components_are_those_of_plink2() {
 
     let dataset = GenotypeDataset::open(&fixture, None).expect("the fileset");
     for components in [3, 6] {
-        let mut source = dataset.block_source().expect("its genotypes");
-        let model =
-            HwePcaModel::fit(&mut source, components, FitOptions::default()).expect("a fit");
+        let model = HwePcaModel::fit(dataset.source().as_mut(), components, FitOptions::default())
+            .expect("a fit");
         let rescale = model.n_variants() as f64 / (model.n_samples() - 1) as f64;
         for axis in 0..3 {
             let (mut product, mut plinks, mut ours) = (0.0, 0.0, 0.0);

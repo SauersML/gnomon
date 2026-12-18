@@ -72,8 +72,8 @@ pub(super) fn reference_r2(data: &[f64], n_samples: usize) -> Mat<f64> {
 }
 
 /// The weights of the pass, and the statistics it takes on the way.
-fn pass<S: VariantBlockSource>(
-    source: &mut S,
+fn pass(
+    source: &mut dyn VariantBlockSource,
     windows: &LdWindows,
     threads: usize,
 ) -> [Vec<f64>; 4] {

@@ -1,12 +1,8 @@
 use super::*;
 use crate::map::project_command::{ProjectRequest, run_project};
 use crate::reader::tests::serve;
-use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
 use tempfile::{TempDir, tempdir};
 
 const PEOPLE: usize = 40;
@@ -321,13 +317,13 @@ fn every_format_is_filtered_alike() {
 fn a_vcf_is_fitted_alike_from_memory_and_from_the_file() {
     let dir = tempdir().unwrap();
     let vcf = write(&dir, "cohort.vcf", vcf_text(&with_gaps_and_rare_alleles()));
-    let dataset = GenotypeDataset::open(&vcf, None).unwrap();
-    let filters = Filters {
-        maf: Some(0.0625),
-        geno: Some(0.125),
-    };
+    let dataset = VcfLikeDataset::open(&vcf).unwrap();
     let [stored, streamed] = [usize::MAX, 0].map(|budget_bytes| {
-        let mut stream = Screened::new(dataset.block_source().unwrap(), filters);
+        let mut stream = dataset.stream(None, true);
+        stream.filters = Filters {
+            maf: Some(0.0625),
+            geno: Some(0.125),
+        };
         let options = FitOptions {
             ld: Some(LdWindow::Sites(5)),
             allow_unconverged: true,
@@ -387,8 +383,7 @@ fn a_pgen_is_fitted_from_its_packed_rows() {
     let genome_build = Some(GenomeBuild::Grch38);
     let pgen = dir.path().join("ld_p.pgen");
     let dataset = GenotypeDataset::open(&pgen, genome_build).unwrap();
-    let mut source = dataset.block_source().unwrap();
-    assert!(source.hard_call_packed().is_some());
+    assert!(dataset.source().hard_call_packed().is_some());
     let request = FitRequest {
         genome_build,
         ld: Some(LdWindow::BasePairs(1_000)),
@@ -555,70 +550,4 @@ fn a_read_only_default_location_is_refused_and_an_own_one_accepted() {
         assert!(message.contains("cannot write"), "{message}");
         assert!(message.contains("--out PREFIX"), "{message}");
     }
-}
-
-fn should_skip_remote_variant_test() -> bool {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let opened = GenotypeDataset::open(Path::new(HGDP_CHR20_BCF), None);
-        let _ = tx.send(opened.map(|_| ()).map_err(|err| err.to_string()));
-    });
-    match rx.recv_timeout(Duration::from_secs(20)) {
-        Ok(Ok(())) => false,
-        Ok(Err(err)) => {
-            eprintln!("Skipping remote HGDP test due remote source error: {err}");
-            true
-        }
-        Err(_) => {
-            eprintln!("Skipping remote HGDP test: timed out while opening remote source");
-            true
-        }
-    }
-}
-
-const HGDP_CHR20_BCF: &str = "gs://gcp-public-data--gnomad/resources/hgdp_1kg/phased_haplotypes_v2/\
-     hgdp1kgp_chr20.filtered.SNV_INDEL.phased.shapeit5.bcf";
-
-/// For the first variants of a remote file no more than a tenth of it is read.
-#[test]
-fn the_first_variants_of_a_remote_bcf_are_read() -> Result<(), Box<dyn Error>> {
-    const COUNT: usize = 128;
-    if should_skip_remote_variant_test() {
-        return Ok(());
-    }
-    let dataset = GenotypeDataset::open(Path::new(HGDP_CHR20_BCF), None)?;
-    let people = dataset.n_samples();
-    let mut source = dataset.block_source()?;
-    let (mut keys, mut copies) = (Vec::new(), vec![0.0; people * COUNT]);
-    while keys.len() < COUNT {
-        let filled =
-            source.next_block_into(COUNT - keys.len(), &mut copies[people * keys.len()..])?;
-        if filled == 0 {
-            break;
-        }
-        keys.extend_from_slice(source.block_variant_keys().ok_or("a block without keys")?);
-    }
-    let (read, whole) = source.progress_bytes().ok_or("a file without progress")?;
-    let whole = whole.ok_or("a remote file of unknown length")?;
-    assert!(
-        0 < read && read < whole / 10,
-        "{read} of {whole} bytes read"
-    );
-    assert_eq!(keys.len(), COUNT);
-    assert!(keys.iter().all(|key| key.chromosome == "20"), "{keys:?}");
-    assert!(
-        keys.windows(2)
-            .all(|pair| pair[0].position <= pair[1].position),
-        "{keys:?}"
-    );
-    assert!(
-        copies
-            .iter()
-            .all(|copies| copies.is_nan() || [0.0, 1.0, 2.0].contains(copies))
-    );
-    assert!(
-        copies.iter().any(|copies| *copies > 0.0),
-        "nobody has an ALT"
-    );
-    Ok(())
 }

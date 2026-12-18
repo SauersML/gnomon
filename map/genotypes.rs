@@ -3,44 +3,38 @@
 
 use super::model::HwePcaError;
 use super::progress::StageProgress;
-use super::variant_filter::VariantKey;
-use core::cmp::min;
+use crate::calls::Progress as FileProgress;
 use faer::MatMut;
 use rayon::prelude::*;
-use std::convert::Infallible;
-use std::error::Error;
+use std::sync::Arc;
 
 /// Largest streamed variant tile. On 250k-sample PLINK microarray data, 512
 /// matched 1,024's throughput while cutting the decode-buffer working set.
 pub const DEFAULT_BLOCK_WIDTH: usize = 512;
 
-pub trait VariantBlockSource: Send {
-    type Error: Error + Send + Sync + 'static;
+/// What takes the blocks of a pass: the number of a block's first variant, and everyone's copies at each
+/// of its variants, one variant after the other. It may write over these, or leave another buffer of the
+/// same length in their place.
+pub type TakeBlock<'t> = &'t mut dyn FnMut(usize, &mut Vec<f64>) -> Result<(), HwePcaError>;
 
+/// Genotypes that a fit reads from the first variant to the last, as often as it has to.
+pub trait VariantBlockSource: Send {
     fn n_samples(&self) -> usize;
+
+    /// How many variants a pass gives, or 0 where none has counted them.
     fn n_variants(&self) -> usize;
 
-    fn reset(&mut self) -> Result<(), Self::Error>;
-    fn next_block_into(
+    /// Hands `take` everyone's copies at every variant, NaN for a missing call, in blocks of `width`
+    /// variants, of which the last may have fewer. Returns the number of variants. An error of `take`
+    /// ends the pass and comes back as it is.
+    fn for_each_block(
         &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Self::Error>;
+        width: usize,
+        progress: &StageProgress,
+        take: TakeBlock<'_>,
+    ) -> Result<usize, HwePcaError>;
 
-    fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
-        None
-    }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        None
-    }
-
-    fn block_variant_keys(&self) -> Option<&[VariantKey]> {
-        None
-    }
-
-    /// Provides a packed 2-bit hard-call view of the data when available.
-    /// The default implementation returns None.
+    /// The same genotypes as packed 2-bit calls, where the source has them so.
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
         None
     }
@@ -52,44 +46,77 @@ pub(super) const NOT_IN_PACKED_CALLS: &str =
 pub(super) const MORE_THAN_HINTED: &str =
     "VariantBlockSource returned more variants than reported hint";
 
-/// Reads `source`, which the caller has just reset, to its end and hands every
-/// decoded block to `consume` with the position of its first variant. Returns the
-/// number of variants. Progress is told in bytes where the source can, else in
-/// variants.
-pub(crate) fn for_each_block<S: VariantBlockSource>(
-    source: &mut S,
-    block_capacity: usize,
-    progress: &StageProgress,
-    mut consume: impl FnMut(usize, &mut [f64]) -> Result<(), HwePcaError>,
-) -> Result<usize, HwePcaError> {
-    let n_samples = source.n_samples();
-    if n_samples == 0 {
-        return Err(HwePcaError::InvalidInput("the genotypes have no samples"));
-    }
-    let mut storage = vec![0.0f64; n_samples * block_capacity];
-    let mut processed = 0usize;
-    loop {
-        let filled = source
-            .next_block_into(block_capacity, &mut storage)
-            .map_err(HwePcaError::from_source)?;
-        if filled == 0 {
-            break;
+/// Gathers the variants of a pass into its blocks, and tells how far it has come: in bytes where they are
+/// read from a file of known length, and else in variants.
+pub(super) struct Blocks<'t> {
+    people: usize,
+    width: usize,
+    /// Room for a block, and how many of its variants are there.
+    values: Vec<f64>,
+    filled: usize,
+    /// How many variants have been handed on.
+    given: usize,
+    progress: &'t StageProgress,
+    file: Option<Arc<FileProgress>>,
+    take: TakeBlock<'t>,
+}
+
+impl<'t> Blocks<'t> {
+    pub fn new(
+        people: usize,
+        width: usize,
+        progress: &'t StageProgress,
+        file: Option<Arc<FileProgress>>,
+        take: TakeBlock<'t>,
+    ) -> Result<Self, HwePcaError> {
+        if people == 0 {
+            return Err(HwePcaError::InvalidInput("the genotypes have no samples"));
         }
-        consume(processed, &mut storage[..n_samples * filled])?;
-        processed += filled;
-        if let Some((read, total)) = source.progress_bytes() {
-            progress.advance_bytes(read, total);
-        } else if let Some((done, total)) = source.progress_variants() {
-            if let Some(total) = total {
-                progress.set_total(total);
+        let values = vec![0.0; people * width];
+        Ok(Self { people, width, values, filled: 0, given: 0, progress, file, take })
+    }
+
+    /// Adds `count` variants, everyone's copies at each of which `write` puts into their place.
+    pub fn add(
+        &mut self,
+        count: usize,
+        write: impl Fn(usize, &mut [f64]) + Sync,
+    ) -> Result<(), HwePcaError> {
+        let mut done = 0;
+        while done < count {
+            let more = (count - done).min(self.width - self.filled);
+            self.values[self.filled * self.people..][..more * self.people]
+                .par_chunks_mut(self.people)
+                .enumerate()
+                .for_each(|(at, copies)| write(done + at, copies));
+            done += more;
+            self.filled += more;
+            if self.filled == self.width {
+                self.hand_on()?;
             }
-            progress.advance(done);
-        } else {
-            progress.advance(processed);
         }
+        Ok(())
     }
-    progress.finish(processed);
-    Ok(processed)
+
+    fn hand_on(&mut self) -> Result<(), HwePcaError> {
+        (self.take)(self.given, &mut self.values)?;
+        self.given += std::mem::take(&mut self.filled);
+        match self.file.as_ref().map(|file| file.bytes()) {
+            Some((read, Some(total))) => self.progress.advance_bytes(read, total),
+            _ => self.progress.advance(self.given),
+        }
+        Ok(())
+    }
+
+    /// Hands on what is left, and returns the number of variants.
+    pub fn finish(mut self) -> Result<usize, HwePcaError> {
+        if self.filled > 0 {
+            self.values.truncate(self.filled * self.people);
+            self.hand_on()?;
+        }
+        self.progress.finish(self.given);
+        Ok(self.given)
+    }
 }
 
 /// The variants `values` holds one after the other, as columns of a matrix.
@@ -376,8 +403,7 @@ pub(super) fn packed_counts(
 /// Dosages in memory, everyone's at the first variant and then at the next, NaN for a missing one.
 pub struct DenseBlockSource<'a> {
     data: &'a [f64],
-    dims: (usize, usize),
-    cursor: usize,
+    n_samples: usize,
 }
 
 impl<'a> DenseBlockSource<'a> {
@@ -387,41 +413,31 @@ impl<'a> DenseBlockSource<'a> {
                 "DenseBlockSource: the data must hold n_samples values for each of n_variants variants, and at least one",
             ));
         }
-        Ok(Self {
-            data,
-            dims: (n_samples, n_variants),
-            cursor: 0,
-        })
+        Ok(Self { data, n_samples })
     }
 }
 
-impl<'a> VariantBlockSource for DenseBlockSource<'a> {
-    type Error = Infallible;
-
+impl VariantBlockSource for DenseBlockSource<'_> {
     fn n_samples(&self) -> usize {
-        self.dims.0
+        self.n_samples
     }
 
     fn n_variants(&self) -> usize {
-        self.dims.1
+        self.data.len() / self.n_samples
     }
 
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        self.cursor = 0;
-        Ok(())
-    }
-
-    fn next_block_into(
+    fn for_each_block(
         &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Self::Error> {
-        let count = min(max_variants, self.n_variants() - self.cursor);
-        let len = count * self.n_samples();
-        let start = self.cursor * self.n_samples();
-        storage[..len].copy_from_slice(&self.data[start..start + len]);
-        self.cursor += count;
-        Ok(count)
+        width: usize,
+        progress: &StageProgress,
+        take: TakeBlock<'_>,
+    ) -> Result<usize, HwePcaError> {
+        let people = self.n_samples;
+        let mut blocks = Blocks::new(people, width, progress, None, take)?;
+        blocks.add(self.n_variants(), |variant, copies| {
+            copies.copy_from_slice(&self.data[variant * people..][..people]);
+        })?;
+        blocks.finish()
     }
 }
 

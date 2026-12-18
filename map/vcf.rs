@@ -1,81 +1,37 @@
 //! VCF and BCF files as a fit reads them, through [`crate::calls`].
 //!
-//! A variant is one ALT of a record, and a record without an ALT holds none. A thread reads the
-//! files a few batches ahead of the fit, which takes blocks of variants out of them. Where a plan
-//! names the variants, only the parts of the files that hold them are read, by an index or by the
-//! places that an earlier pass kept.
+//! A variant is one ALT of a record, and a record without an ALT holds none. Which variants a file has
+//! is known once it has been read, so what a fit leaves out goes in every pass anew. Where a list names
+//! the places, only the parts of the files that hold them are read, by an index or by the places that an
+//! earlier pass kept.
 
-use super::genotypes::VariantBlockSource;
-use super::io::{SampleRecord, Selecting, SelectionOutcome, SelectionPlan, VariantIoError, chosen_people};
-use super::store::unpack_calls;
-use super::variant_filter::{VariantFilter, VariantKey, VariantSelection};
-use crate::calls::{CallSource, Calls, Chrom, Locus, Positions, Progress, SiteBatch, Unit, VariantCalls};
+use super::genotypes::{Blocks, ChosenPeople, TakeBlock, VariantBlockSource, packed_counts};
+use super::io::SampleRecord;
+use super::model::HwePcaError;
+use super::progress::StageProgress;
+use super::store::unpack_people;
+use super::variant_filter::{Filters, VariantFilter, VariantKey, sum_and_count};
+use crate::calls::{CallSource, Calls, Chrom, Positions, SiteBatch, Unit, VariantCalls};
 use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;
-use std::collections::HashSet;
-use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, sync_channel};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::sync::{Mutex, OnceLock};
 
-/// Bytes a batch of calls holds. One is being filled, one waits and one is being taken apart.
+/// Bytes a batch of calls holds.
 const BATCH_BYTES: usize = 16 << 20;
-
-/// The files of one cohort, with what the passes over them have found for those that follow.
-struct Files {
-    calls: Mutex<VariantCalls>,
-    /// Where each variant lies.
-    loci: OnceLock<Vec<Locus>>,
-}
-
-impl Files {
-    fn calls(&self) -> VariantCalls {
-        self.calls.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    /// Keeps what a pass over every record found, whose reader was `calls`.
-    fn keep(&self, calls: VariantCalls, loci: Vec<Locus>) {
-        *self.calls.lock().unwrap_or_else(PoisonError::into_inner) = calls;
-        self.loci.get_or_init(|| loci);
-    }
-}
 
 /// A VCF or BCF file, or a directory of them that hold the same people.
 pub struct VcfLikeDataset {
     input_path: PathBuf,
     samples: Vec<SampleRecord>,
-    files: Arc<Files>,
-}
-
-impl fmt::Debug for VcfLikeDataset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("VcfLikeDataset").field(&self.input_path).finish()
-    }
-}
-
-/// The key of a batch's row.
-fn key_of(batch: &SiteBatch<'_>, row: usize) -> VariantKey {
-    let (first, second) = batch.alleles.get(row);
-    VariantKey::new_with_alleles(&batch.chrom.to_string(), u64::from(batch.pos[row]), first, second)
-}
-
-/// The rows of `batch` that are variants.
-fn variants_of(batch: &SiteBatch<'_>) -> impl Iterator<Item = usize> {
-    (0..batch.len()).filter(move |&row| batch.alleles.get(row).1 != ".")
-}
-
-/// Adds a variant, which comes after those in `loci`.
-fn note(loci: &mut Vec<Locus>, batch: &SiteBatch<'_>, row: usize) {
-    match loci.last_mut() {
-        Some((chrom, positions)) if *chrom == batch.chrom => positions.push(batch.pos[row]),
-        _ => loci.push((batch.chrom.clone(), vec![batch.pos[row]])),
-    }
+    /// The files, with where their records lie once a pass over all of them has kept that.
+    calls: Mutex<VariantCalls>,
+    /// How many variants lie on each chromosome, once a pass has counted them.
+    counted: OnceLock<Vec<(Chrom, usize)>>,
 }
 
 impl VcfLikeDataset {
-    pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, VariantIoError> {
-        let path = path.as_ref();
+    pub fn open(path: &Path) -> Result<Self, PipelineError> {
         let calls = VariantCalls::open(path)?;
         let sample = |name: &String| SampleRecord {
             family_id: name.clone(),
@@ -88,7 +44,8 @@ impl VcfLikeDataset {
         Ok(Self {
             input_path: path.to_path_buf(),
             samples: calls.samples().iter().map(|person| sample(&person.iid)).collect(),
-            files: Arc::new(Files { calls: Mutex::new(calls), loci: OnceLock::new() }),
+            calls: Mutex::new(calls),
+            counted: OnceLock::new(),
         })
     }
 
@@ -96,391 +53,152 @@ impl VcfLikeDataset {
         &self.samples
     }
 
-    /// How many variants the files hold, once a pass has counted them.
-    pub fn variant_count_hint(&self) -> Option<usize> {
-        let loci = self.files.loci.get()?;
-        Some(loci.iter().map(|(_, positions)| positions.len()).sum())
+    /// How many variants the files hold, or 0 where no pass has counted them.
+    pub fn n_variants(&self) -> usize {
+        self.chromosomes().iter().map(|(_, count)| count).sum()
     }
 
     /// How many variants lie on each chromosome, once a pass has counted them.
-    pub(crate) fn chromosomes(&self) -> impl Iterator<Item = (Chrom, usize)> + '_ {
-        let loci = self.files.loci.get().into_iter().flatten();
-        loci.map(|(chrom, positions)| (chrom.clone(), positions.len()))
+    pub(crate) fn chromosomes(&self) -> &[(Chrom, usize)] {
+        self.counted.get().map_or(&[], Vec::as_slice)
     }
 
     pub fn input_path(&self) -> &Path {
         &self.input_path
     }
 
-    /// The files, to read them other than in blocks.
-    pub(crate) fn calls(&self) -> VariantCalls {
-        self.files.calls()
-    }
-
-    /// Gives `visit` the key of every variant in the order of the files, without reading any calls.
-    fn for_each_key(&self, mut visit: impl FnMut(VariantKey)) -> Result<(), VariantIoError> {
-        let mut calls = self.calls();
-        let mut loci = Vec::new();
-        calls.for_each_site(BATCH_BYTES, &mut |batch| {
-            for row in variants_of(&batch) {
-                note(&mut loci, &batch, row);
-                visit(key_of(&batch, row));
-            }
-            Ok(())
-        })?;
-        self.files.keep(calls, loci);
-        Ok(())
-    }
-
-    pub fn variant_keys_all(&self) -> Result<Vec<VariantKey>, VariantIoError> {
-        let mut keys = Vec::new();
-        self.for_each_key(|key| keys.push(key))?;
-        Ok(keys)
-    }
-
-    pub fn select_variants(&self, filter: &VariantFilter) -> Result<VariantSelection, VariantIoError> {
-        let mut selecting = Selecting::new(filter);
-        self.for_each_key(|key| selecting.see(key))?;
-        Ok(selecting.finish())
-    }
-
-    pub fn block_source(&self) -> Result<VcfLikeVariantBlockSource, VariantIoError> {
-        self.block_source_with_plan(SelectionPlan::All)
-    }
-
-    pub fn block_source_with_plan(&self, plan: SelectionPlan) -> Result<VcfLikeVariantBlockSource, VariantIoError> {
-        let (plan, wanted) = match plan {
-            SelectionPlan::All => (Plan::All, None),
-            SelectionPlan::ByIndices(indices) => self.rows_plan(&indices)?,
-            SelectionPlan::ByKeys(filter) => {
-                let wanted = filter.positions();
-                (Plan::Keys(filter), Some(wanted))
-            }
-        };
-        let calls = self.files.calls();
-        Ok(VcfLikeVariantBlockSource {
-            people: self.samples.len(),
-            chosen: None,
-            total: match &plan {
-                Plan::All => self.variant_count_hint(),
-                Plan::Rows(rows) => Some(rows.len()),
-                Plan::Keys(filter) => Some(filter.requested_unique()),
-            },
-            files: Arc::clone(&self.files),
-            plan,
-            autosomes_only: false,
-            wanted: wanted.map(Arc::new),
-            unit: digits_per_copy(calls.unit()),
-            progress: calls.progress(),
-            pass: None,
-            done: false,
-            batch: None,
-            picks: Vec::new().into_iter(),
-            next_row: 0,
-            seen: HashSet::new(),
-            loci: Vec::new(),
-            emitted: 0,
-            block_keys: Vec::new(),
-            outcome: None,
-        })
-    }
-
-    /// The plan that reads the variants numbered `indices`, which ascend.
-    fn rows_plan(&self, indices: &[usize]) -> Result<(Plan, Option<Positions>), VariantIoError> {
-        if indices.windows(2).any(|pair| pair[0] >= pair[1]) {
-            let message = "the variants selected of a VCF or BCF must be in its order, each once";
-            return Err(VariantIoError::Decode(message.to_string()));
+    /// The first variant at each place that `list` names, or without a list every variant, of
+    /// chromosomes 1 to 22 alone if `autosomes_only`.
+    pub(super) fn stream(
+        &self,
+        list: Option<&VariantFilter>,
+        autosomes_only: bool,
+    ) -> VariantStream<'_> {
+        VariantStream {
+            dataset: self,
+            people: None,
+            wanted: list.map(VariantFilter::positions),
+            autosomes_only,
+            filters: Filters::default(),
+            keys: None,
+            expected: list.map(VariantFilter::requested_unique),
+            matched: 0,
         }
-        if self.files.loci.get().is_none() {
-            self.for_each_key(|_| {})?;
-        }
-        let loci = self.files.loci.get().expect("a pass over the sites keeps where they lie");
-        let mut rows = Vec::with_capacity(indices.len());
-        let (mut run, mut before) = (0, 0);
-        for (at, &index) in indices.iter().enumerate() {
-            while loci.get(run).is_some_and(|(_, positions)| index - before >= positions.len()) {
-                before += loci[run].1.len();
-                run += 1;
-            }
-            let Some((_, positions)) = loci.get(run) else {
-                return Err(VariantIoError::UnexpectedEof { expected: indices.len(), actual: at });
-            };
-            let pos = positions[index - before];
-            rows.push(Selected {
-                run,
-                pos,
-                nth: index - before - positions.partition_point(|&other| other < pos),
-            });
-        }
-        let wanted = rows.iter().map(|row| (loci[row.run].0.clone(), row.pos)).collect();
-        Ok((Plan::Rows(rows), Some(wanted)))
     }
 }
 
-/// Which variants a source gives.
-enum Plan {
-    All,
-    Rows(Vec<Selected>),
-    /// The first at each place.
-    Keys(Arc<VariantFilter>),
-}
-
-/// A variant by where it lies.
-struct Selected {
-    /// Its chromosome, by its place in the loci.
-    run: usize,
-    pos: u32,
-    /// How many variants come ahead of it at its position.
-    nth: usize,
-}
-
-/// A variant of the batch at hand that the source gives.
-struct Pick {
-    row: usize,
-    key: VariantKey,
-}
-
-/// A thread that reads the files.
-struct Pass {
-    batches: Receiver<SiteBatch<'static>>,
-    reader: JoinHandle<(VariantCalls, Result<(), PipelineError>)>,
-}
-
-impl Pass {
-    fn start(mut calls: VariantCalls, wanted: Option<Arc<Positions>>) -> Self {
-        let (send, batches) = sync_channel(1);
-        let reader = thread::spawn(move || {
-            let read = calls.for_each_batch(wanted.as_deref(), BATCH_BYTES, &mut |batch| {
-                let given_up = |_| PipelineError::Io("nobody takes the calls any more".to_string());
-                send.send(batch.into_owned()).map_err(given_up)
-            });
-            (calls, read)
-        });
-        Self { batches, reader }
-    }
-}
-
-/// The variants of a [`VcfLikeDataset`] in blocks.
-pub struct VcfLikeVariantBlockSource {
-    files: Arc<Files>,
-    /// How many people the files hold, and the numbers of those it gives, or `None` for everyone.
-    people: usize,
-    chosen: Option<Vec<usize>>,
-    plan: Plan,
-    /// Whether a pass over all gives only what lies on chromosomes 1 to 22.
+/// The variants of a [`VcfLikeDataset`] that a fit uses, in blocks.
+pub(crate) struct VariantStream<'d> {
+    dataset: &'d VcfLikeDataset,
+    people: Option<ChosenPeople>,
+    /// The places whose first variants it gives, instead of every variant.
+    wanted: Option<Positions>,
     autosomes_only: bool,
-    wanted: Option<Arc<Positions>>,
-    /// How many of a dosage's digits make one copy.
-    unit: f64,
-    /// How many variants a pass gives, as far as that is known.
-    total: Option<usize>,
-    progress: Arc<Progress>,
-    /// The pass that runs, and whether it is through.
-    pass: Option<Pass>,
-    done: bool,
-    /// What the source gives of the batch at hand.
-    batch: Option<SiteBatch<'static>>,
-    picks: std::vec::IntoIter<Pick>,
-    /// What this pass has found: how many of the plan's rows, or which of its places.
-    next_row: usize,
-    seen: HashSet<VariantKey>,
-    /// Where every variant lies, in a pass over all.
-    loci: Vec<Locus>,
-    emitted: usize,
-    block_keys: Vec<VariantKey>,
-    outcome: Option<SelectionOutcome>,
+    /// What the calls of a variant have to be like.
+    pub filters: Filters,
+    /// The keys of the variants it gives, which a pass adds where somebody has put a list here.
+    pub keys: Option<Vec<VariantKey>>,
+    /// How many variants a pass gives: as many as the last whole one gave, or at first the places of a list.
+    expected: Option<usize>,
+    /// At how many of the wanted places the last whole pass found a variant.
+    pub matched: usize,
 }
 
-impl fmt::Debug for VcfLikeVariantBlockSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("VcfLikeVariantBlockSource")
-            .field("people", &self.people)
-            .field("total", &self.total)
-            .field("emitted", &self.emitted)
-            .finish_non_exhaustive()
+impl VariantStream<'_> {
+    /// Gives the calls of the people numbered `people`, which ascend, and nobody else's.
+    pub fn choose_people(&mut self, people: &[usize]) {
+        self.people = Some(ChosenPeople::new(people.to_vec(), self.dataset.samples.len().div_ceil(4)));
     }
 }
 
-impl VcfLikeVariantBlockSource {
-    /// Leaves everyone out but the people numbered `people`, which ascend.
-    pub(crate) fn select_samples(&mut self, people: Vec<usize>) -> Result<(), VariantIoError> {
-        self.chosen = chosen_people(people, self.people)?;
-        self.reset()
-    }
-
-    /// Leaves the variants outside chromosomes 1 to 22 out of a pass over all.
-    pub(crate) fn keep_autosomes(&mut self) {
-        self.autosomes_only = true;
-        let count = |loci: &Vec<Locus>| -> usize {
-            let autosomal = loci.iter().filter(|(chrom, _)| chrom.is_autosome());
-            autosomal.map(|(_, positions)| positions.len()).sum()
-        };
-        self.total = self.files.loci.get().map(count);
-    }
-
-    /// Takes the next batch, with what the source gives of it. `false` at the end of the files.
-    fn advance(&mut self) -> Result<bool, VariantIoError> {
-        if self.done {
-            return Ok(false);
-        }
-        let start = || Pass::start(self.files.calls(), self.wanted.clone());
-        if let Ok(batch) = self.pass.get_or_insert_with(start).batches.recv() {
-            self.picks = self.pick(&batch).into_iter();
-            self.batch = Some(batch);
-            return Ok(true);
-        }
-        let pass = self.pass.take().expect("a pass runs");
-        let (calls, read) = pass.reader.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        read?;
-        self.batch = None;
-        self.done = true;
-        match &self.plan {
-            Plan::All => {
-                self.total = Some(self.emitted);
-                self.files.keep(calls, std::mem::take(&mut self.loci));
-            }
-            Plan::Rows(rows) if self.next_row < rows.len() => {
-                return Err(VariantIoError::UnexpectedEof { expected: rows.len(), actual: self.next_row });
-            }
-            Plan::Rows(_) => {}
-            Plan::Keys(_) => {
-                self.total = Some(self.emitted);
-                self.outcome = self.selection();
-            }
-        }
-        Ok(false)
-    }
-
-    /// The variants of `batch` that the plan names, in their order.
-    fn pick(&mut self, batch: &SiteBatch<'_>) -> Vec<Pick> {
-        let mut picks = Vec::new();
-        match &self.plan {
-            Plan::All => {
-                let given = !self.autosomes_only || batch.chrom.is_autosome();
-                for row in variants_of(batch) {
-                    note(&mut self.loci, batch, row);
-                    if given {
-                        picks.push(Pick { row, key: key_of(batch, row) });
-                    }
-                }
-            }
-            Plan::Rows(rows) => {
-                let loci = self.files.loci.get().expect("the plan was made of them");
-                let (mut at, mut nth) = (None, 0);
-                for row in variants_of(batch) {
-                    nth = if at == Some(batch.pos[row]) { nth + 1 } else { 0 };
-                    at = Some(batch.pos[row]);
-                    let Some(next) = rows.get(self.next_row) else {
-                        break;
-                    };
-                    if next.nth == nth && at == Some(next.pos) && loci[next.run].0 == batch.chrom {
-                        picks.push(Pick { row, key: key_of(batch, row) });
-                        self.next_row += 1;
-                    }
-                }
-            }
-            Plan::Keys(filter) => {
-                for row in variants_of(batch) {
-                    let key = key_of(batch, row);
-                    if let Some(place) = filter.place_of(&key)
-                        && self.seen.insert(place)
-                    {
-                        picks.push(Pick { row, key });
-                    }
-                }
-            }
-        }
-        picks
-    }
-
-    /// What this pass has found of the places that the plan asks for.
-    fn selection(&self) -> Option<SelectionOutcome> {
-        let Plan::Keys(filter) = &self.plan else {
-            return None;
-        };
-        Some(SelectionOutcome {
-            matched_unique: self.seen.len(),
-            requested_unique: filter.requested_unique(),
-        })
-    }
-
-    /// How many of the places that the plan asks for the last whole pass found, or this one so far.
-    pub fn take_selection_outcome(&mut self) -> Option<SelectionOutcome> {
-        self.outcome.take().or_else(|| self.selection())
-    }
-}
-
-impl VariantBlockSource for VcfLikeVariantBlockSource {
-    type Error = VariantIoError;
-
+impl VariantBlockSource for VariantStream<'_> {
     fn n_samples(&self) -> usize {
-        self.chosen.as_ref().map_or(self.people, Vec::len)
+        self.people.as_ref().map_or(self.dataset.samples.len(), |people| people.numbers().len())
     }
 
     fn n_variants(&self) -> usize {
-        self.total.unwrap_or(0)
+        self.expected.unwrap_or(0)
     }
 
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        // A pass that is not through ends once it finds nobody to take its next batch.
-        self.pass = None;
-        self.done = false;
-        self.batch = None;
-        self.picks = Vec::new().into_iter();
-        self.next_row = 0;
-        self.seen.clear();
-        self.loci.clear();
-        self.emitted = 0;
-        self.block_keys.clear();
-        Ok(())
-    }
-
-    fn next_block_into(&mut self, max_variants: usize, storage: &mut [f64]) -> Result<usize, Self::Error> {
-        self.block_keys.clear();
-        let mut filled = 0;
-        while filled < max_variants {
-            if self.picks.as_slice().is_empty() {
-                if !self.advance()? {
-                    break;
+    fn for_each_block(
+        &mut self,
+        width: usize,
+        progress: &StageProgress,
+        take: TakeBlock<'_>,
+    ) -> Result<usize, HwePcaError> {
+        let mut calls = self.dataset.calls.lock().expect("no pass panics with the files").clone();
+        let unit = digits_per_copy(calls.unit());
+        let samples = self.n_samples();
+        let mut blocks = Blocks::new(samples, width, progress, Some(calls.progress()), take)?;
+        let mut counted: Vec<(Chrom, usize)> = Vec::new();
+        let mut matched = 0;
+        let mut stopped = None;
+        let read = calls.for_each_batch(self.wanted.as_ref(), BATCH_BYTES, &mut |batch| {
+            let mut rows: Vec<usize> = (0..batch.len()).filter(|&row| batch.alleles.get(row).1 != ".").collect();
+            if self.wanted.is_some() {
+                // The rows of a position are all in one batch.
+                rows.dedup_by_key(|row| batch.pos[*row]);
+                matched += rows.len();
+            } else {
+                match counted.last_mut() {
+                    Some((chrom, count)) if *chrom == batch.chrom => *count += rows.len(),
+                    _ => counted.push((batch.chrom.clone(), rows.len())),
                 }
-                continue;
+                if self.autosomes_only && !batch.chrom.is_autosome() {
+                    return Ok(());
+                }
             }
-            let batch = self.batch.as_ref().expect("picks are of a batch");
-            let count = self.picks.len().min(max_variants - filled);
-            let (unit, everyone, people) = (self.unit, self.people, self.n_samples());
-            let chosen = self.chosen.as_deref();
-            storage[filled * people..][..count * people]
-                .par_chunks_mut(people)
-                .zip(&self.picks.as_slice()[..count])
-                .for_each_init(Vec::new, |all, (copies, pick)| {
-                    let Some(chosen) = chosen else {
-                        return write_copies(batch, pick.row, unit, copies);
-                    };
-                    all.resize(everyone, 0.0);
-                    write_copies(batch, pick.row, unit, all);
-                    for (copies, &person) in copies.iter_mut().zip(chosen) {
-                        *copies = all[person];
-                    }
-                });
-            self.block_keys.extend(self.picks.by_ref().take(count).map(|pick| pick.key));
-            filled += count;
-            self.emitted += count;
+            let people = self.people.as_ref();
+            if !self.filters.keep_everything() {
+                let stays = |&row: &usize| {
+                    let (copies, calls) = counts_of(&batch, row, unit, people, samples);
+                    self.filters.keep(copies, calls, samples)
+                };
+                rows = rows.into_par_iter().filter(stays).collect();
+            }
+            if let Some(keys) = &mut self.keys {
+                keys.extend(rows.iter().map(|&row| {
+                    let (first, second) = batch.alleles.get(row);
+                    VariantKey::new_with_alleles(&batch.chrom.to_string(), batch.pos[row].into(), first, second)
+                }));
+            }
+            let added = blocks.add(rows.len(), |at, copies| write_copies(&batch, rows[at], unit, people, copies));
+            added.map_err(|error| {
+                stopped = Some(error);
+                PipelineError::Compute("the pass was given up".to_string())
+            })
+        });
+        if let Some(error) = stopped {
+            return Err(error);
         }
-        Ok(filled)
+        read.map_err(HwePcaError::from_source)?;
+        if self.wanted.is_none() {
+            *self.dataset.calls.lock().expect("no pass panics with the files") = calls;
+            self.dataset.counted.get_or_init(|| counted);
+        }
+        let given = blocks.finish()?;
+        (self.expected, self.matched) = (Some(given), matched);
+        Ok(given)
     }
+}
 
-    fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
-        let (read, total) = self.progress.bytes();
-        total.map(|total| (read, Some(total)))
+/// How many copies people have together at a row of a batch, and how many of them have a call.
+fn counts_of(
+    batch: &SiteBatch<'_>,
+    row: usize,
+    unit: f64,
+    people: Option<&ChosenPeople>,
+    samples: usize,
+) -> (f64, usize) {
+    if let Calls::Hard { bytes, stride } = &batch.calls {
+        // Behind the codes of the last person a row may be padded.
+        let codes = &bytes[row * stride..][..people.map_or(samples.div_ceil(4), |people| people.masks().len())];
+        let [none, one, two] = packed_counts(codes, people, samples).expect("a row holds everyone");
+        return ((one + 2 * two) as f64, none + one + two);
     }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        Some((self.emitted, self.total))
-    }
-
-    fn block_variant_keys(&self) -> Option<&[VariantKey]> {
-        (!self.block_keys.is_empty()).then_some(&self.block_keys)
-    }
+    let mut copies = vec![0.0; samples];
+    write_copies(batch, row, unit, people, &mut copies);
+    sum_and_count(&copies)
 }
 
 /// How many digits of a dosage in `unit` are one copy.
@@ -491,16 +209,27 @@ pub(super) fn digits_per_copy(unit: Unit) -> f64 {
     }
 }
 
-/// Writes everyone's copies of the second allele of `row`. `unit` digits of a dosage are one copy.
-pub(super) fn write_copies(batch: &SiteBatch<'_>, row: usize, unit: f64, copies: &mut [f64]) {
-    let people = copies.len();
+/// Writes the copies that `people`, or everyone, have of the second allele of `row`. `unit` digits of a
+/// dosage are one copy.
+pub(super) fn write_copies(
+    batch: &SiteBatch<'_>,
+    row: usize,
+    unit: f64,
+    people: Option<&ChosenPeople>,
+    copies: &mut [f64],
+) {
     match &batch.calls {
-        Calls::Hard { bytes, stride } => {
-            unpack_calls(&bytes[row * stride..][..*stride], copies);
-        }
+        Calls::Hard { bytes, stride } => unpack_people(&bytes[row * stride..][..*stride], people, copies),
         Calls::Dosed { digits } => {
-            for (copies, &digits) in copies.iter_mut().zip(&digits[row * people..]) {
-                *copies = if digits == i32::MIN { f64::NAN } else { f64::from(digits) / unit };
+            let everyone = digits.len() / batch.len();
+            let digits = &digits[row * everyone..][..everyone];
+            let of = |digits: i32| if digits == i32::MIN { f64::NAN } else { f64::from(digits) / unit };
+            match people {
+                None => copies.iter_mut().zip(digits).for_each(|(copies, &digits)| *copies = of(digits)),
+                Some(people) => {
+                    let theirs = people.numbers().iter().map(|&person| digits[person]);
+                    copies.iter_mut().zip(theirs).for_each(|(copies, digits)| *copies = of(digits));
+                }
             }
         }
     }
@@ -510,7 +239,7 @@ pub(super) fn write_copies(batch: &SiteBatch<'_>, row: usize, unit: f64, copies:
 mod tests {
     use super::*;
     use crate::calls::written::write_vcf_and_bcf;
-    use crate::map::io::{GenotypeDataset, GenotypeIoError};
+    use crate::map::testing::silent;
     use crate::reader::bgzf::{EOF_BLOCK, compress};
     use std::fs;
     use std::io::Write;
@@ -544,38 +273,54 @@ mod tests {
         VariantKey::new_with_alleles("1", position, first, second)
     }
 
-    /// A list that names these positions of chromosome 1.
-    fn list(positions: &[u64]) -> VariantFilter {
+    /// A list that names these places.
+    fn list(places: &[(&str, u64)]) -> VariantFilter {
         let mut file = tempfile::NamedTempFile::new().expect("a list");
-        for position in positions {
-            writeln!(file, "chr1 {position}").expect("write a list");
+        for (chrom, position) in places {
+            writeln!(file, "chr{chrom} {position}").expect("write a list");
         }
         VariantFilter::from_file(file.path()).expect("a list")
     }
 
-    fn by_list(positions: &[u64]) -> SelectionPlan {
-        SelectionPlan::ByKeys(Arc::new(list(positions)))
+    /// The variants a pass gives in blocks of `width`, each with its key.
+    fn drain(stream: &mut VariantStream<'_>, width: usize) -> Vec<(VariantKey, Vec<f64>)> {
+        let people = stream.n_samples();
+        stream.keys = Some(Vec::new());
+        let mut copies: Vec<Vec<f64>> = Vec::new();
+        let given = stream.for_each_block(width, &silent(), &mut |first, block| {
+            assert_eq!((first, first % width), (copies.len(), 0));
+            copies.extend(block.chunks_exact(people).map(<[f64]>::to_vec));
+            Ok(())
+        });
+        let keys = stream.keys.take().expect("the keys");
+        assert_eq!((given.expect("a pass"), stream.n_variants()), (keys.len(), keys.len()));
+        assert_eq!(copies.len(), keys.len());
+        keys.into_iter().zip(copies).collect()
     }
 
-    /// The variants a source gives in blocks of `width`, each with its key.
-    fn drain(source: &mut VcfLikeVariantBlockSource, width: usize) -> Vec<(VariantKey, Vec<f64>)> {
-        let people = source.n_samples();
-        let mut storage = vec![-1.0; people * width];
-        let mut given = Vec::new();
-        loop {
-            let filled = source.next_block_into(width, &mut storage).expect("read a block");
-            if filled == 0 {
-                assert!(source.block_variant_keys().is_none());
-                return given;
-            }
-            let keys = source.block_variant_keys().expect("a block has keys").to_vec();
-            assert_eq!(keys.len(), filled);
-            given.extend(keys.into_iter().zip(storage.chunks_exact(people).map(<[f64]>::to_vec)));
-        }
+    /// Ends a pass at its first block.
+    fn give_up(stream: &mut VariantStream<'_>) {
+        let mut blocks = 0;
+        let ended = stream.for_each_block(1, &silent(), &mut |_, _| {
+            blocks += 1;
+            Err(HwePcaError::InvalidInput("enough"))
+        });
+        assert_eq!((ended.expect_err("given up").to_string().as_str(), blocks), ("enough", 1));
     }
 
-    fn read(path: &Path, plan: SelectionPlan) -> Vec<(VariantKey, Vec<f64>)> {
-        drain(&mut VcfLikeDataset::open(path).expect("open").block_source_with_plan(plan).expect("plan"), 2)
+    fn open(path: &Path) -> VcfLikeDataset {
+        VcfLikeDataset::open(path).expect("open")
+    }
+
+    fn read(path: &Path) -> Vec<(VariantKey, Vec<f64>)> {
+        drain(&mut open(path).stream(None, false), 2)
+    }
+
+    /// What is wrong with a file, by a pass over it.
+    fn refusal(path: &Path) -> String {
+        let dataset = open(path);
+        let ended = dataset.stream(None, false).for_each_block(8, &silent(), &mut |_, _| Ok(()));
+        ended.expect_err("a refusal").to_string()
     }
 
     /// Whether these are the same copies, of which a missing one is `NaN`.
@@ -600,11 +345,11 @@ mod tests {
             ("dosages", "1\t100\t.\tA\tG\t.\t.\t.\tDS\t0.5\t.\t1.25\t2\n1\t200\t.\tC\tT\t.\t.\t.\tDS\t0\t0.75\t1\t.\n"),
         ] {
             let path = write(dir.path(), &format!("{name}.vcf"), &vcf(4, records));
-            let plan = by_list(&[100, 200]);
-            let mut source = VcfLikeDataset::open(&path).expect("open").block_source_with_plan(plan).expect("plan");
-            let everyone = drain(&mut source, 2);
-            source.select_samples(vec![0, 1, 3]).expect("select");
-            let chosen = drain(&mut source, 2);
+            let dataset = open(&path);
+            let mut stream = dataset.stream(None, false);
+            let everyone = drain(&mut stream, 2);
+            stream.choose_people(&[0, 1, 3]);
+            let chosen = drain(&mut stream, 2);
             assert_eq!(chosen.len(), 2);
             for ((key, copies), (whole, all)) in chosen.iter().zip(&everyone) {
                 assert_eq!(key, whole);
@@ -647,7 +392,7 @@ mod tests {
             ("one_allele", "1\t100\t.\tA\t.\t.\t.\t.\tGT\t0/0\t0/0\t0/0\n1\t200\t.\tA\tG\t.\t.\t.\tGT\t./.\t0/1\t1|1\n", vec![&[nan, 1.0, 2.0]]),
         ] {
             for path in both(dir.path(), name, &vcf(3, records)) {
-                assert_copies(&read(&path, SelectionPlan::All), &expected);
+                assert_copies(&read(&path), &expected);
             }
         }
     }
@@ -662,8 +407,7 @@ mod tests {
             ("negative", "0/0:1,0,0\t0/1:-0.5,1,0.5", "not a dosage"),
         ] {
             for path in both(dir.path(), name, &vcf(2, &format!("1\t100\t.\tA\tG\t.\t.\t.\tGT:GP\t{calls}\n"))) {
-                let mut source = VcfLikeDataset::open(&path).expect("open").block_source().expect("plan");
-                let refused = source.next_block_into(1, &mut [0.0; 2]).expect_err(name).to_string();
+                let refused = refusal(&path);
                 assert!(refused.contains("1:100") && refused.contains(problem), "{refused}");
             }
         }
@@ -677,12 +421,12 @@ mod tests {
                        1\t200\t.\tA\tG\t.\t.\t.\tGT:DS:GP\t0/1:0.75:35,0,40\t0/1:.:35,0,40\t./.:.:0,3,30\n";
         let text = vcf(3, records).replace("Genotype probabilities", "Phred-scaled posterior probabilities for genotypes");
         for path in both(dir.path(), "phred", &text) {
-            assert_copies(&read(&path, SelectionPlan::All), &[&[1.0, 0.0, 2.0], &[0.75, 1.0, f64::NAN]]);
+            assert_copies(&read(&path), &[&[1.0, 0.0, 2.0], &[0.75, 1.0, f64::NAN]]);
         }
     }
 
     /// Imputation INFO (DR2, R2, INFO, the IMP flag) is a statistic of the batch a record was
-    /// imputed in, so it must not change what a source gives for any plan, width or pass.
+    /// imputed in, so it must not change what a source gives.
     #[test]
     fn copies_do_not_depend_on_imputation_info() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -690,50 +434,33 @@ mod tests {
             let [first, second, third] = infos;
             vcf(1, &format!("1\t100\t.\tA\tG,T\t.\tPASS\t{first}\tGT\t1/2\n1\t200\t.\tA\tC\t.\tPASS\t{second}\tGT\t0/1\n1\t300\t.\tA\tG\t.\tPASS\t{third}\tGT\t1/1\n"))
         };
-        let annotated = VcfLikeDataset::open(write(dir.path(), "a.vcf", &text(["DR2=0.25,0.75", "IMP", "DR2=0"]))).expect("open");
-        let bare = VcfLikeDataset::open(write(dir.path(), "b.vcf", &text(["."; 3]))).expect("open");
-        for (plan, expected) in [
-            (SelectionPlan::All, vec![(key(100, "A", "G"), 1.0), (key(100, "A", "T"), 1.0), (key(200, "A", "C"), 1.0), (key(300, "A", "G"), 2.0)]),
-            (SelectionPlan::ByIndices(vec![1, 2]), vec![(key(100, "A", "T"), 1.0), (key(200, "A", "C"), 1.0)]),
-            (by_list(&[100, 300]), vec![(key(100, "A", "G"), 1.0), (key(300, "A", "G"), 2.0)]),
-        ] {
-            let expected: Vec<_> = expected.into_iter().map(|(key, copies)| (key, vec![copies])).collect();
-            for dataset in [&annotated, &bare] {
-                let mut source = dataset.block_source_with_plan(plan.clone()).expect("plan");
-                for width in [1, 3] {
-                    source.reset().expect("reset");
-                    assert_eq!(drain(&mut source, width), expected, "{width} at a time");
-                    assert_eq!(source.n_variants(), expected.len());
-                }
-            }
+        let annotated = write(dir.path(), "a.vcf", &text(["DR2=0.25,0.75", "IMP", "DR2=0"]));
+        let bare = write(dir.path(), "b.vcf", &text(["."; 3]));
+        let expected = [(key(100, "A", "G"), 1.0), (key(100, "A", "T"), 1.0), (key(200, "A", "C"), 1.0), (key(300, "A", "G"), 2.0)]
+            .map(|(key, copies)| (key, vec![copies]));
+        for path in [annotated, bare] {
+            assert_eq!(read(&path), expected);
         }
     }
 
-    /// A list takes the first variant at each of its places, and what it found is told, however far the pass
-    /// has come when it is asked.
+    /// A list takes the first variant at each of its places, and the last whole pass tells how many it found.
     #[test]
     fn a_list_takes_the_first_variant_at_each_place() {
         let dir = tempfile::tempdir().expect("tempdir");
         let records = "1\t100\t.\tA\tG,T\t.\t.\t.\tGT\t0/2\n1\t200\t.\tT\tC\t.\t.\t.\tGT\t1/1\n1\t200\t.\tT\tG\t.\t.\t.\tGT\t0/1\n1\t300\t.\tG\tC\t.\t.\t.\tGT\t0/1\n";
-        let dataset = VcfLikeDataset::open(write(dir.path(), "keys.vcf", &vcf(1, records))).expect("open");
+        let dataset = open(&write(dir.path(), "keys.vcf", &vcf(1, records)));
         let expected = [(key(100, "A", "G"), vec![0.0]), (key(200, "T", "C"), vec![2.0])];
-        let selection = dataset.select_variants(&list(&[100, 200, 400])).expect("select");
-        assert_eq!((selection.indices, selection.requested_unique), (vec![0, 2], 3));
-        assert!(selection.keys.iter().eq(expected.iter().map(|(key, _)| key)));
-        let mut source = dataset.block_source_with_plan(by_list(&[100, 200, 400])).expect("plan");
-        assert_eq!(source.n_variants(), 3);
+        let mut stream = dataset.stream(Some(&list(&[("1", 100), ("1", 200), ("1", 400)])), false);
+        assert_eq!(stream.n_variants(), 3);
         for _ in 0..2 {
-            source.reset().expect("reset");
-            source.next_block_into(1, &mut [0.0]).expect("read a block");
-            source.reset().expect("reset");
-            assert_eq!(drain(&mut source, 10), expected);
-            assert_eq!(source.n_variants(), 2);
-            assert_eq!(source.take_selection_outcome(), Some(SelectionOutcome { matched_unique: 2, requested_unique: 3 }));
+            give_up(&mut stream);
+            assert_eq!(drain(&mut stream, 10), expected);
+            assert_eq!((stream.matched, dataset.n_variants()), (2, 0));
         }
     }
 
-    /// Any part of a file, in blocks of any width, is the same part of all of it, also after a pass
-    /// that was given up.
+    /// A list, a filter and any width of the blocks give parts of the whole, also after a pass that was given
+    /// up and once an earlier pass has kept where the records lie.
     #[test]
     fn a_part_is_the_same_part_of_the_whole() {
         const PEOPLE: usize = 9;
@@ -760,32 +487,47 @@ mod tests {
         }
         let dir = tempfile::tempdir().expect("tempdir");
         for path in both(dir.path(), "cohort", &vcf(PEOPLE, &records)) {
-            let whole = read(&path, SelectionPlan::All);
-            assert!(whole.iter().map(|(key, _)| key).eq(&keys));
-            let dataset = VcfLikeDataset::open(&path).expect("open");
-            assert_eq!(dataset.variant_count_hint(), None);
-            for step in [2, 97] {
-                let indices: Vec<usize> = (step / 2..keys.len()).step_by(step).collect();
-                let part: Vec<_> = indices.iter().map(|&index| whole[index].clone()).collect();
-                let mut source = dataset.block_source_with_plan(SelectionPlan::ByIndices(indices)).expect("plan");
-                assert_eq!(source.n_variants(), part.len());
+            let dataset = open(&path);
+            let same = |stream: &mut VariantStream<'_>, expected: &[(VariantKey, Vec<f64>)]| {
                 for width in [1, 7, 5_000] {
-                    source.reset().expect("reset");
-                    let given = drain(&mut source, width);
-                    assert!(given.iter().map(|(key, _)| key).eq(part.iter().map(|(key, _)| key)));
-                    let same = given.iter().zip(&part).all(|((_, given), (_, expected))| alike(given, expected));
-                    assert!(same, "every {step}th, {width} at a time");
-                    source.reset().expect("reset");
-                    source.next_block_into(1, &mut [0.0; PEOPLE]).expect("read a block");
+                    let given = drain(stream, width);
+                    assert!(given.iter().map(|(key, _)| key).eq(expected.iter().map(|(key, _)| key)));
+                    let copies = given.iter().zip(expected).all(|((_, given), (_, expected))| alike(given, expected));
+                    assert!(copies, "{width} at a time");
+                    give_up(stream);
                 }
+            };
+            // A list is read before a pass has kept any places, and once more after it.
+            let whole = read(&path);
+            assert!(whole.iter().map(|(key, _)| key).eq(&keys));
+            for _ in 0..2 {
+                for step in [2, 97] {
+                    let mut part = whole.clone();
+                    part.dedup_by(|(a, _), (b, _)| (&a.chromosome, a.position) == (&b.chromosome, b.position));
+                    part = part.into_iter().skip(step / 2).step_by(step).collect();
+                    let places: Vec<(&str, u64)> = part.iter().map(|(key, _)| (&*key.chromosome, key.position)).collect();
+                    let mut stream = dataset.stream(Some(&list(&places)), false);
+                    same(&mut stream, &part);
+                    assert_eq!(stream.matched, places.len());
+                }
+                same(&mut dataset.stream(None, false), &whole);
+                assert_eq!(dataset.n_variants(), keys.len());
             }
-            assert_eq!(dataset.variant_count_hint(), Some(keys.len()));
-            assert_eq!(dataset.variant_keys_all().expect("keys"), keys);
+            let mut common = dataset.stream(None, true);
+            common.filters.maf = Some(0.3);
+            let stays = |(key, copies): &&(VariantKey, Vec<f64>)| {
+                let (copies, calls) = sum_and_count(copies);
+                let frequency = copies / (2 * calls) as f64;
+                key.chromosome != "X" && frequency.min(1.0 - frequency) >= 0.3
+            };
+            let part: Vec<_> = whole.iter().filter(stays).cloned().collect();
+            assert!(!part.is_empty());
+            same(&mut common, &part);
         }
     }
 
     /// A folder with a part that is cut between two blocks, or inside the header of one, is refused
-    /// by that part's name, wherever it stands, whether its variants or their calls are read.
+    /// by that part's name, wherever it stands.
     #[test]
     fn a_folder_with_a_part_cut_between_two_blocks_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -796,65 +538,27 @@ mod tests {
         for (name, whole) in &parts {
             fs::write(dir.path().join(name), whole).expect("write a part");
         }
-        let count = |calls: bool| -> Result<usize, VariantIoError> {
-            let dataset = VcfLikeDataset::open(dir.path())?;
-            if !calls {
-                return Ok(dataset.variant_keys_all()?.len());
+        assert_eq!(read(dir.path()).len(), parts.len());
+        for (name, whole) in &parts {
+            let last = whole.len() - EOF_BLOCK.len();
+            for cut in [last, last + 1, last + 17] {
+                fs::write(dir.path().join(name), &whole[..cut]).expect("write a cut part");
+                let refused = refusal(dir.path());
+                assert!(refused.contains(name.as_str()), "{cut}: {refused}");
             }
-            let mut source = dataset.block_source()?;
-            let mut read = 0;
-            loop {
-                match source.next_block_into(8, &mut [0.0; 8])? {
-                    0 => return Ok(read),
-                    filled => read += filled,
-                }
-            }
-        };
-        for calls in [false, true] {
-            assert_eq!(count(calls).expect("whole parts"), parts.len());
-            for (name, whole) in &parts {
-                let last = whole.len() - EOF_BLOCK.len();
-                for cut in [last, last + 1, last + 17] {
-                    fs::write(dir.path().join(name), &whole[..cut]).expect("write a cut part");
-                    let refused = count(calls).expect_err("a cut part").to_string();
-                    assert!(refused.contains(name.as_str()), "{cut}: {refused}");
-                }
-                fs::write(dir.path().join(name), whole).expect("write a part");
-            }
+            fs::write(dir.path().join(name), whole).expect("write a part");
         }
-    }
-
-    /// Listing the variants reads no calls, so what is wrong with one stops only what decodes it.
-    #[test]
-    fn listing_the_variants_reads_no_calls() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = write(dir.path(), "calls.vcf", &vcf(1, "1\t100\t.\tA\tG\t.\t.\t.\tGT\t0/1\n1\t200\t.\tA\tG\t.\t.\t.\tGT\t0/x\n"));
-        let dataset = VcfLikeDataset::open(&path).expect("open");
-        assert_eq!(dataset.variant_keys_all().expect("keys"), [key(100, "A", "G"), key(200, "A", "G")]);
-        let mut source = dataset.block_source().expect("plan");
-        let refused = source.next_block_into(8, &mut [0.0; 8]).expect_err("a GT that is none").to_string();
-        assert!(refused.contains("calls.vcf") && refused.contains("1:200"), "{refused}");
     }
 
     #[test]
     fn what_cannot_be_read_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let record = |position: usize| format!("1\t{position}\t.\tA\tG\t.\t.\t.\tGT\t0/1\n");
-        let unsorted = write(dir.path(), "unsorted.vcf", &vcf(1, &(record(200) + &record(100))));
-        let dataset = VcfLikeDataset::open(&unsorted).expect("open");
-        for refused in [
-            dataset.variant_keys_all().expect_err("unsorted"),
-            dataset.block_source().expect("plan").next_block_into(8, &mut [0.0; 8]).expect_err("unsorted"),
+        for (name, records, parts) in [
+            ("unsorted.vcf", "1\t200\t.\tA\tG\t.\t.\t.\tGT\t0/1\n1\t100\t.\tA\tG\t.\t.\t.\tGT\t0/1\n", ["200", "100"]),
+            ("calls.vcf", "1\t100\t.\tA\tG\t.\t.\t.\tGT\t0/1\n1\t200\t.\tA\tG\t.\t.\t.\tGT\t0/x\n", ["1:200", "0/x"]),
         ] {
-            let refused = refused.to_string();
-            assert!(["unsorted.vcf", "200", "100"].iter().all(|part| refused.contains(part)), "{refused}");
+            let refused = refusal(&write(dir.path(), name, &vcf(1, records)));
+            assert!(refused.contains(name) && parts.iter().all(|part| refused.contains(part)), "{refused}");
         }
-        let sorted = GenotypeDataset::open(write(dir.path(), "sorted.vcf", &vcf(1, &(record(100) + &record(200)))), None).expect("open");
-        for unordered in [vec![1, 0], vec![1, 1]] {
-            let source = sorted.block_source_with_plan(SelectionPlan::ByIndices(unordered));
-            assert!(matches!(source, Err(GenotypeIoError::Variant(VariantIoError::Decode(_)))));
-        }
-        let beyond = sorted.block_source_with_plan(SelectionPlan::ByIndices(vec![0, 2]));
-        assert!(matches!(beyond, Err(GenotypeIoError::Variant(VariantIoError::UnexpectedEof { expected: 2, actual: 1 }))));
     }
 }

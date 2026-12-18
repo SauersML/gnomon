@@ -4,7 +4,7 @@ mod pairs;
 
 use super::FitOptions;
 use super::budget::krylov_basis_budget_bytes;
-use crate::map::genotypes::{NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block};
+use crate::map::genotypes::{NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource};
 use crate::map::model::{HwePcaError, LdWeights, VariantStatistics};
 use crate::map::progress::{Progress, Stage, StageProgress};
 use crate::map::variant_filter::VariantKey;
@@ -178,8 +178,8 @@ impl FitOptions {
 }
 
 /// The weights of all markers, and their statistics, which the pass takes on the way.
-pub(super) fn statistics_and_ld_weights<S: VariantBlockSource>(
-    source: &mut S,
+pub(super) fn statistics_and_ld_weights(
+    source: &mut dyn VariantBlockSource,
     block_capacity: usize,
     windows: &LdWindows,
     progress: Progress,
@@ -196,7 +196,6 @@ pub(super) fn statistics_and_ld_weights<S: VariantBlockSource>(
         weights: Vec::with_capacity(windows.len()),
     };
 
-    source.reset().map_err(HwePcaError::from_source)?;
     // 2-bit calls are what the pairs are counted from, so nothing is decoded where the
     // source has them.
     if let Some(packed) = source.hard_call_packed() {
@@ -220,7 +219,7 @@ pub(super) fn statistics_and_ld_weights<S: VariantBlockSource>(
         }
         stage.finish(n_variants);
     } else {
-        for_each_block(source, block_capacity, &stage, |_, dosages| {
+        source.for_each_block(block_capacity, &stage, &mut |_, dosages| {
             for chunk in dosages.chunks(LD_PUSH_CHUNK * n_samples) {
                 let markers = chunk.par_chunks(n_samples).map(Marker::from_dosages);
                 stream.push(markers.collect())?;

@@ -1,8 +1,6 @@
 use super::*;
-use crate::map::fit::FitOptions;
-use crate::map::model::HwePcaModel;
+use crate::map::fit_command::{FitRequest, run_fit};
 use crate::map::model_calls::TELLING_SNPS;
-use crate::map::io::{GenotypeDataset, SelectionPlan};
 use crate::map::output::save_hwe_model_at;
 use crate::map::project::BLOCK;
 use crate::map::projection_model::testing::{cohort, fitted, key, snps, uniform};
@@ -773,12 +771,13 @@ fn a_person_lands_in_one_place_in_every_imputation_batch() {
 fn a_pgen_of_plink2_projects_like_its_bed() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata");
     let dir = tempdir().unwrap();
-    let dataset = GenotypeDataset::open(data.join("ld.bed"), None).unwrap();
-    let variant_keys = Some(dataset.variant_keys_for_plan(&SelectionPlan::All).unwrap());
-    let options = FitOptions { variant_keys, ..FitOptions::default() };
-    let fit = HwePcaModel::fit(&mut dataset.block_source().unwrap(), 2, options).unwrap();
-    let model = dir.path().join("model.json");
-    save_hwe_model_at(&model, &fit).unwrap();
+    let request = FitRequest {
+        genotype_path: data.join("ld.bed"),
+        output_prefix: Some(dir.path().join("fit")),
+        components: 2,
+        ..FitRequest::default()
+    };
+    let model = run_fit(&request).unwrap();
     let [bed, pgen] = ["ld.bed", "ld_p.pgen"].map(|name| {
         let scores = dir.path().join(name).with_extension("bin");
         let request = ProjectRequest {

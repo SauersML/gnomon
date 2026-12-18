@@ -6,7 +6,7 @@ pub mod ld;
 mod solve;
 
 use super::blocklanczos::{BlockOperator, Eigenpairs};
-use super::genotypes::{NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block};
+use super::genotypes::{NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource};
 use super::model::{
     FitDiagnostics, HwePcaError, HwePcaModel, VariantStatistics, compensated_sum,
     weighted_standardized_frobenius_sq,
@@ -47,8 +47,8 @@ pub struct FitOptions {
 }
 
 impl HwePcaModel {
-    pub fn fit<S: VariantBlockSource>(
-        source: &mut S,
+    pub fn fit(
+        source: &mut dyn VariantBlockSource,
         components: usize,
         mut options: FitOptions,
     ) -> Result<Self, HwePcaError> {
@@ -219,8 +219,8 @@ impl HwePcaModel {
 
 /// The leading eigenpairs of the covariance, which is `covariance` where it was formed,
 /// and `B = Xᵀ·U` for their vectors `U`.
-fn solve_and_project<S: VariantBlockSource>(
-    operator: &mut StandardizedCovarianceOp<'_, S>,
+fn solve_and_project(
+    operator: &mut StandardizedCovarianceOp<'_>,
     covariance: Option<Mat<f64>>,
     components: usize,
     options: &FitOptions,
@@ -260,14 +260,13 @@ fn solve_and_project<S: VariantBlockSource>(
     Ok((pairs, cross_products))
 }
 
-pub(super) fn compute_variant_statistics<S: VariantBlockSource>(
-    source: &mut S,
+pub(super) fn compute_variant_statistics(
+    source: &mut dyn VariantBlockSource,
     block_capacity: usize,
     progress: &StageProgress,
 ) -> Result<VariantStatistics, HwePcaError> {
     let n_samples = source.n_samples();
     let mut statistics = VariantStatistics::default();
-    source.reset().map_err(HwePcaError::from_source)?;
     if let Some(packed) = source.hard_call_packed() {
         let moments = packed
             .all_moments(n_samples, progress)
@@ -275,7 +274,7 @@ pub(super) fn compute_variant_statistics<S: VariantBlockSource>(
         statistics.push_moments(&moments);
         progress.finish(moments.len());
     } else {
-        for_each_block(source, block_capacity, progress, |_, values| {
+        source.for_each_block(block_capacity, progress, &mut |_, values| {
             statistics.push_calls(values, n_samples);
             Ok(())
         })?;

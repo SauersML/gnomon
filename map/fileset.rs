@@ -5,30 +5,25 @@
 //! where they lie, and others from memory, downloaded or decoded once. Only rows that do not fit there
 //! are read again in each pass, a block at a time.
 
-use super::genotypes::{ChosenPeople, HardCallPacked, VariantBlockSource};
-use super::io::{SampleRecord, Selecting, SelectionPlan, chosen_people};
-use super::store::{COPIES, unpack_calls};
-use super::variant_filter::{VariantFilter, VariantKey, VariantSelection};
+use super::genotypes::{Blocks, ChosenPeople, HardCallPacked, TakeBlock, VariantBlockSource};
+use super::io::SampleRecord;
+use super::model::HwePcaError;
+use super::progress::StageProgress;
+use super::store::unpack_people;
+use super::variant_filter::{VariantFilter, VariantKey};
 use crate::calls::NumberedRows;
 use crate::pipeline_error::PipelineError;
 use crate::psam;
 use crate::text::open_text_source;
 use rayon::prelude::*;
-use std::fmt;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// One cohort in PLINK 1 filesets, or in a PLINK 2 one.
 pub struct FilesetDataset {
     input_path: PathBuf,
     samples: Vec<SampleRecord>,
-    rows: Arc<NumberedRows>,
-}
-
-impl fmt::Debug for FilesetDataset {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("FilesetDataset").field(&self.input_path).finish()
-    }
+    rows: NumberedRows,
 }
 
 /// `prefix` with `.extension` after it, whatever dots it holds.
@@ -43,14 +38,14 @@ impl FilesetDataset {
         Ok(Self {
             input_path: directory.map_or_else(|| member(&prefixes[0], "bed"), Path::to_path_buf),
             samples: read_fam(&member(&prefixes[0], "fam"))?,
-            rows: Arc::new(rows),
+            rows,
         })
     }
 
     /// Opens the PLINK 2 fileset at `prefix`.
     pub(super) fn of_pgen(prefix: &Path) -> Result<Self, PipelineError> {
         let rows = NumberedRows::of_pgen(prefix.to_path_buf())?;
-        Ok(Self { input_path: member(prefix, "pgen"), samples: read_psam(&member(prefix, "psam"))?, rows: Arc::new(rows) })
+        Ok(Self { input_path: member(prefix, "pgen"), samples: read_psam(&member(prefix, "psam"))?, rows })
     }
 
     pub fn samples(&self) -> &[SampleRecord] {
@@ -70,40 +65,30 @@ impl FilesetDataset {
         VariantKey::new_with_alleles(&site.chrom.to_string(), site.pos.into(), site.alleles.0, site.alleles.1)
     }
 
-    /// The key of every variant, in the order they are numbered.
-    pub fn variant_keys_all(&self) -> Vec<VariantKey> {
-        (0..self.rows.len()).into_par_iter().map(|row| self.key(row)).collect()
+    /// The keys of the variants numbered `rows`.
+    pub fn keys(&self, rows: &[usize]) -> Vec<VariantKey> {
+        rows.par_iter().map(|&row| self.key(row)).collect()
     }
 
-    pub fn select_variants(&self, filter: &VariantFilter) -> VariantSelection {
-        let mut selecting = Selecting::new(filter);
-        for row in 0..self.rows.len() {
-            selecting.see(self.key(row));
-        }
-        selecting.finish()
+    /// The numbers of the variants that a list names: the first at each of its places.
+    pub fn listed(&self, list: &VariantFilter) -> Vec<usize> {
+        let mut found = HashSet::new();
+        let mut first_there = |row: &usize| list.place_of(&self.key(*row)).is_some_and(|place| found.insert(place));
+        (0..self.rows.len()).filter(|row| first_there(row)).collect()
     }
 
-    pub fn block_source_with_plan(&self, plan: SelectionPlan) -> Result<FilesetBlockSource, PipelineError> {
-        let selection = match plan {
-            SelectionPlan::All => None,
-            SelectionPlan::ByIndices(indices) => Some(indices),
-            SelectionPlan::ByKeys(filter) => Some(self.select_variants(&filter).indices),
-        };
-        let given = selection.as_ref().map_or(self.rows.len(), Vec::len);
-        if let Some(beyond) = selection.iter().flatten().find(|&&row| row >= self.rows.len()) {
-            let message = format!("variant {} was selected of {} variants", beyond + 1, self.rows.len());
-            return Err(PipelineError::Compute(message));
-        }
+    /// The calls of the people numbered `people`, which ascend, or of everyone, at the variants numbered
+    /// `variants`.
+    pub(super) fn source(&self, variants: Vec<usize>, people: Option<&[usize]>) -> FilesetBlockSource<'_> {
         let (_, free) = crate::memory::memory_bytes();
-        Ok(FilesetBlockSource {
-            fits: given as u64 * self.rows.stride() as u64 <= free / 4,
-            rows: Arc::clone(&self.rows),
-            selection,
-            people: None,
+        let stride = self.rows.stride();
+        FilesetBlockSource {
+            rows: &self.rows,
+            people: people.map(|people| ChosenPeople::new(people.to_vec(), stride)),
+            fits: variants.len() as u64 * stride as u64 <= free / 4,
+            selection: Some(variants).filter(|variants| !variants.iter().copied().eq(0..self.rows.len())),
             held: None,
-            block: Vec::new(),
-            cursor: 0,
-        })
+        }
     }
 }
 
@@ -149,9 +134,9 @@ fn read_psam(path: &Path) -> Result<Vec<SampleRecord>, PipelineError> {
         .collect())
 }
 
-/// The variants of a [`FilesetDataset`] in blocks.
-pub struct FilesetBlockSource {
-    rows: Arc<NumberedRows>,
+/// The variants of a [`FilesetDataset`] that a fit uses, in blocks.
+pub(crate) struct FilesetBlockSource<'d> {
+    rows: &'d NumberedRows,
     /// The numbers of the rows it gives, or `None` for every row.
     selection: Option<Vec<usize>>,
     /// The people it gives, or `None` for everyone.
@@ -159,9 +144,6 @@ pub struct FilesetBlockSource {
     /// Whether the rows it gives take at most a quarter of the memory that was free.
     fits: bool,
     held: Option<HeldRows>,
-    /// The rows of the last block that was read by itself.
-    block: Vec<u8>,
-    cursor: usize,
 }
 
 /// The rows that a source gives, in memory. Those that are neighbours in the files are neighbours here,
@@ -177,16 +159,7 @@ struct HeldRows {
 /// they are the variants one after the other.
 type PackedRows<'s> = (&'s [u8], usize, Option<&'s [usize]>);
 
-impl fmt::Debug for FilesetBlockSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FilesetBlockSource")
-            .field("variants", &self.n_variants())
-            .field("cursor", &self.cursor)
-            .finish_non_exhaustive()
-    }
-}
-
-impl FilesetBlockSource {
+impl FilesetBlockSource<'_> {
     /// The number of the row that is variant `at`.
     fn row(&self, at: usize) -> usize {
         self.selection.as_ref().map_or(at, |selection| selection[at])
@@ -225,19 +198,9 @@ impl FilesetBlockSource {
         let places = self.selection.as_ref().map(|_| &held.slots[..]);
         Some((&held.codes, held.codes.len() / self.rows.stride(), places))
     }
-
-    /// Leaves everyone out but the people numbered `people`, which ascend.
-    pub(crate) fn select_samples(&mut self, people: Vec<usize>) -> Result<(), PipelineError> {
-        let chosen = |numbers| ChosenPeople::new(numbers, self.rows.stride());
-        self.people = chosen_people(people, self.rows.people())?.map(chosen);
-        self.cursor = 0;
-        Ok(())
-    }
 }
 
-impl VariantBlockSource for FilesetBlockSource {
-    type Error = PipelineError;
-
+impl VariantBlockSource for FilesetBlockSource<'_> {
     fn n_samples(&self) -> usize {
         self.people.as_ref().map_or(self.rows.people(), |people| people.numbers().len())
     }
@@ -246,43 +209,30 @@ impl VariantBlockSource for FilesetBlockSource {
         self.selection.as_ref().map_or(self.rows.len(), Vec::len)
     }
 
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        self.cursor = 0;
-        Ok(())
-    }
-
-    fn next_block_into(&mut self, max_variants: usize, storage: &mut [f64]) -> Result<usize, Self::Error> {
-        let start = self.cursor;
-        let count = (self.n_variants() - start).min(max_variants);
-        if count == 0 {
-            return Ok(0);
+    fn for_each_block(
+        &mut self,
+        width: usize,
+        progress: &StageProgress,
+        take: TakeBlock<'_>,
+    ) -> Result<usize, HwePcaError> {
+        self.hold().map_err(HwePcaError::from_source)?;
+        let mut blocks = Blocks::new(self.n_samples(), width, progress, None, take)?;
+        let (count, stride, people) = (self.n_variants(), self.rows.stride(), self.people.as_ref());
+        if let Some((codes, _, places)) = self.packed() {
+            blocks.add(count, |at, copies| {
+                let place = places.map_or(at, |places| places[at]);
+                unpack_people(&codes[place * stride..][..stride], people, copies);
+            })?;
+            return blocks.finish();
         }
-        self.hold()?;
-        let stride = self.rows.stride();
-        if self.packed().is_none() {
-            let rows: Vec<usize> = (start..start + count).map(|at| self.row(at)).collect();
-            self.block.resize(count * stride, 0);
-            self.rows.read(&rows, &mut self.block)?;
+        let mut codes = Vec::new();
+        for start in (0..count).step_by(width) {
+            let rows: Vec<usize> = (start..(start + width).min(count)).map(|at| self.row(at)).collect();
+            codes.resize(rows.len() * stride, 0);
+            self.rows.read(&rows, &mut codes).map_err(HwePcaError::from_source)?;
+            blocks.add(rows.len(), |at, copies| unpack_people(&codes[at * stride..][..stride], people, copies))?;
         }
-        let (codes, places, first) = match self.packed() {
-            Some((codes, _, places)) => (codes, places, start),
-            None => (&self.block[..], None, 0),
-        };
-        let people = self.n_samples();
-        storage[..count * people].par_chunks_mut(people).enumerate().for_each(|(at, copies)| {
-            let place = places.map_or(first + at, |places| places[first + at]);
-            let codes = &codes[place * stride..][..stride];
-            match &self.people {
-                None => unpack_calls(codes, copies),
-                Some(people) => people.for_each_code(codes, |person, code| copies[person] = COPIES[usize::from(code)]),
-            }
-        });
-        self.cursor += count;
-        Ok(count)
-    }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        Some((self.cursor, Some(self.n_variants())))
+        blocks.finish()
     }
 
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
@@ -299,6 +249,7 @@ impl VariantBlockSource for FilesetBlockSource {
 mod tests {
     use super::*;
     use crate::map::io::GenotypeDataset;
+    use crate::map::testing::silent;
     use crate::reader::tests::serve;
 
     /// Each person's code at each variant: 0, 2 and 3 for no, one and two copies, 1 for a missing call.
@@ -336,31 +287,27 @@ mod tests {
         write("pgen", &pgen);
     }
 
-    fn open(path: &Path) -> GenotypeDataset {
-        GenotypeDataset::open(path, Some(crate::assembly::GenomeBuild::Grch38)).expect("open")
+    fn open(path: &Path) -> FilesetDataset {
+        let dataset = GenotypeDataset::open(path, Some(crate::assembly::GenomeBuild::Grch38));
+        let GenotypeDataset::Fileset(fileset) = dataset.expect("open") else {
+            panic!("{} is no fileset", path.display());
+        };
+        fileset
     }
 
-    fn source(dataset: &GenotypeDataset, plan: SelectionPlan) -> FilesetBlockSource {
-        let GenotypeDataset::Fileset(fileset) = dataset else {
-            panic!("{dataset:?} is no fileset");
-        };
-        fileset.block_source_with_plan(plan).expect("a source")
+    fn all(dataset: &FilesetDataset) -> Vec<usize> {
+        (0..dataset.n_variants()).collect()
     }
 
     /// The bits of two passes over `source`, three variants a block.
-    fn two_passes(source: &mut FilesetBlockSource) -> Vec<u64> {
-        let mut storage = vec![99.0; 3 * source.n_samples()];
+    fn two_passes(source: &mut FilesetBlockSource<'_>) -> Vec<u64> {
         let mut bits = Vec::new();
         for _ in 0..2 {
-            source.reset().expect("reset");
-            loop {
-                let count = source.next_block_into(3, &mut storage).expect("a block");
-                if count == 0 {
-                    break;
-                }
-                let copies = &storage[..count * source.n_samples()];
-                bits.extend(copies.iter().map(|copies| if copies.is_nan() { u64::MAX } else { copies.to_bits() }));
-            }
+            let given = source.for_each_block(3, &silent(), &mut |_, block| {
+                bits.extend(block.iter().map(|copies| if copies.is_nan() { u64::MAX } else { copies.to_bits() }));
+                Ok(())
+            });
+            assert_eq!(given.expect("a pass"), source.n_variants());
         }
         bits
     }
@@ -385,19 +332,15 @@ mod tests {
         ];
         // Runs of neighbours, a gap of one row, one out of order and one twice.
         let some = vec![7, 8, 9, 11, 12, 40, 3, 4, 4, 5, 299];
-        for (plan, count) in [(SelectionPlan::All, rows.len()), (SelectionPlan::ByIndices(some.clone()), some.len())] {
-            for people in [None, Some(vec![0, 2, 5, 6, 8_000])] {
-                let select = |dataset: &GenotypeDataset| {
-                    let mut source = source(dataset, plan.clone());
-                    people.iter().for_each(|people| source.select_samples(people.clone()).expect("select"));
-                    source
-                };
-                let mut mapped = select(&mapped);
+        for variants in [all(&mapped), some] {
+            for people in [None, Some(&[0, 2, 5, 6, 8_000][..])] {
+                let count = variants.len();
+                let mut mapped = mapped.source(variants.clone(), people);
                 assert!(mapped.rows.mapped().is_some());
                 let expected = two_passes(&mut mapped);
                 assert_eq!(expected.len(), 2 * count * mapped.n_samples());
                 for dataset in &others {
-                    let mut held = select(dataset);
+                    let mut held = dataset.source(variants.clone(), people);
                     {
                         let (held, mapped) = (held.hard_call_packed().expect("held"), mapped.hard_call_packed().expect("mapped"));
                         assert_eq!(held.n_variants(), mapped.n_variants());
@@ -407,11 +350,11 @@ mod tests {
                             }
                         }
                     }
-                    assert!(two_passes(&mut held) == expected, "{dataset:?} in memory");
-                    let mut streamed = select(dataset);
+                    assert!(two_passes(&mut held) == expected, "{} in memory", dataset.input_path.display());
+                    let mut streamed = dataset.source(variants.clone(), people);
                     streamed.fits = false;
                     assert!(streamed.hard_call_packed().is_none());
-                    assert!(two_passes(&mut streamed) == expected, "{dataset:?} block by block");
+                    assert!(two_passes(&mut streamed) == expected, "{} block by block", dataset.input_path.display());
                 }
             }
         }
@@ -419,7 +362,7 @@ mod tests {
         // A few rows of a remote file are asked for by themselves, once for both passes.
         for (dataset, header) in [(&others[1], 3), (&others[2], 12)] {
             requests.lock().expect("log").clear();
-            two_passes(&mut source(dataset, SelectionPlan::ByIndices(vec![200, 201, 299])));
+            two_passes(&mut dataset.source(vec![200, 201, 299], None));
             let log = requests.lock().expect("log").clone();
             let asked: Vec<(usize, usize)> = log.into_iter().filter_map(|(_, range)| range).collect();
             assert!((1..=2).contains(&asked.len()), "{asked:?}");
@@ -436,18 +379,17 @@ mod tests {
         let rows = [[0, 2, 3, 1, 3, 2, 0], [2; 7], [3, 0, 2, 3, 1, 0, 2]].map(Vec::from);
         write_filesets(&prefix, &rows);
         let dataset = open(&prefix);
-        let mut source = source(&dataset, SelectionPlan::ByIndices(vec![0, 2]));
-        let mut copies = [99.0; 15];
-        assert_eq!(source.next_block_into(5, &mut copies).expect("a block"), 2);
-        let told = |copies: &[f64]| copies.iter().map(|copies| if copies.is_nan() { -1.0 } else { *copies }).collect::<Vec<_>>();
-        assert_eq!(told(&copies), [0., 1., 2., -1., 2., 1., 0., 2., 0., 1., 2., -1., 0., 1., 99.]);
-        source.select_samples(vec![1, 3, 6]).expect("select");
-        assert_eq!(source.hard_call_packed().expect("mapped").people().expect("some").numbers(), [1, 3, 6]);
-        assert_eq!(source.next_block_into(5, &mut copies).expect("a block"), 2);
-        assert_eq!(told(&copies[..6]), [1., -1., 0., 0., 2., 1.]);
-        for refused in [vec![], vec![3, 1], vec![1, 7]] {
-            source.select_samples(refused).expect_err("refused");
-        }
+        let copies = |people: Option<&[usize]>| {
+            let mut copies = Vec::new();
+            let given = dataset.source(vec![0, 2], people).for_each_block(5, &silent(), &mut |_, block| {
+                copies.extend(block.iter().map(|copies| if copies.is_nan() { -1.0 } else { *copies }));
+                Ok(())
+            });
+            assert_eq!(given.expect("a pass"), 2);
+            copies
+        };
+        assert_eq!(copies(None), [0., 1., 2., -1., 2., 1., 0., 2., 0., 1., 2., -1., 0., 1.]);
+        assert_eq!(copies(Some(&[1, 3, 6])), [1., -1., 0., 0., 2., 1.]);
     }
 
     /// The filesets of a directory are one cohort, their rows one after the other.
@@ -466,10 +408,9 @@ mod tests {
             std::fs::write(member(&prefix, "bim"), bim.replace("1\tv", &format!("{name}\tv"))).expect("write");
         }
         let (whole, parts) = (open(&whole), open(&parts));
-        assert_eq!((parts.n_samples(), parts.n_variants()), (9, 12));
-        assert!(two_passes(&mut source(&parts, SelectionPlan::All)) == two_passes(&mut source(&whole, SelectionPlan::All)));
-        let keys = parts.variant_keys_for_plan(&SelectionPlan::ByIndices(vec![4, 5])).expect("keys");
-        assert_eq!(keys, [VariantKey::new_with_alleles("2", 5, "G", "A"), VariantKey::new_with_alleles("10", 1, "G", "A")]);
+        assert_eq!((parts.samples().len(), parts.n_variants()), (9, 12));
+        assert!(two_passes(&mut parts.source(all(&parts), None)) == two_passes(&mut whole.source(all(&whole), None)));
+        assert_eq!(parts.keys(&[4, 5]), [VariantKey::new_with_alleles("2", 5, "G", "A"), VariantKey::new_with_alleles("10", 1, "G", "A")]);
     }
 
     /// A file that a fit cannot take is refused with its name, the variant or line, and what is wrong.
@@ -490,12 +431,9 @@ mod tests {
         ] {
             write_filesets(&prefix, &rows);
             std::fs::write(member(&prefix, extension), text).expect("write");
-            let refused = GenotypeDataset::open(&prefix, None).expect_err("refused").to_string();
+            let refused = GenotypeDataset::open(&prefix, None).err().expect("a refusal").to_string();
             assert!(refused.contains(expected), "{expected}: {refused}");
         }
-        write_filesets(&prefix, &rows);
-        let beyond = open(&prefix).block_source_with_plan(SelectionPlan::ByIndices(vec![1, 3])).expect_err("refused");
-        assert!(beyond.to_string().contains("variant 4 was selected of 3 variants"), "{beyond}");
     }
 
     /// A fileset in any order gives the variants, and each its calls, that it gives once it is sorted. Those
@@ -519,12 +457,12 @@ mod tests {
         };
         let expected = write("sorted", &sorted);
         for (dataset, expected) in write("shuffled", &shuffled).iter().zip(&expected) {
-            let keys = |dataset: &GenotypeDataset| dataset.variant_keys_for_plan(&SelectionPlan::All).expect("keys");
-            assert_eq!(keys(dataset).len(), 8);
-            assert_eq!(keys(dataset), keys(expected), "{dataset:?}");
-            for plan in [SelectionPlan::All, SelectionPlan::ByIndices(vec![6, 0, 1, 2])] {
-                let passes = [dataset, expected].map(|dataset| two_passes(&mut source(dataset, plan.clone())));
-                assert!(passes[0] == passes[1], "{dataset:?}, {plan:?}");
+            let path = dataset.input_path.display();
+            assert_eq!(dataset.n_variants(), 8);
+            assert_eq!(dataset.keys(&all(dataset)), expected.keys(&all(expected)), "{path}");
+            for variants in [all(dataset), vec![6, 0, 1, 2]] {
+                let passes = [dataset, expected].map(|dataset| two_passes(&mut dataset.source(variants.clone(), None)));
+                assert!(passes[0] == passes[1], "{path}, {variants:?}");
             }
         }
     }
@@ -541,9 +479,9 @@ mod tests {
         pgen.extend([0x04, 0x04, 3, 3, 1, 5, 0b01, 1, 9, 0b01]);
         std::fs::write(member(&prefix, "pgen"), pgen).expect("write");
         let dataset = open(&member(&prefix, "pgen"));
-        let mut source = source(&dataset, SelectionPlan::All);
+        let mut source = dataset.source(all(&dataset), None);
         assert!(source.hard_call_packed().is_none());
-        let refused = source.next_block_into(1, &mut [0.0; 6]).expect_err("refused").to_string();
+        let refused = source.for_each_block(1, &silent(), &mut |_, _| Ok(())).expect_err("refused").to_string();
         assert!(refused.contains("cohort.pgen': variant 2: "), "{refused}");
     }
 }

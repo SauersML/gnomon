@@ -4,7 +4,7 @@
 use crate::map::blocklanczos::BlockOperator;
 use crate::map::genotypes::{
     DEFAULT_BLOCK_WIDTH, HardCallPacked, MORE_THAN_HINTED, NO_VARIANTS, VariantBlockSource,
-    as_columns, for_each_block,
+    as_columns,
 };
 use crate::map::model::{HwePcaError, HweScaler, VariantStatistics};
 use crate::map::packed::Product;
@@ -17,8 +17,8 @@ use std::thread;
 
 /// `C = XXᵀ/(n−1)` for the standardized, LD-weighted genotypes `X` of `source`, a column
 /// for each variant of `scaler`. Every product reads the genotypes again.
-pub(super) struct StandardizedCovarianceOp<'a, S> {
-    source: &'a mut S,
+pub(super) struct StandardizedCovarianceOp<'a> {
+    source: &'a mut dyn VariantBlockSource,
     n_samples: usize,
     block_capacity: usize,
     /// Variants each product takes at a time; see [`super::budget::product_chunk_width`].
@@ -28,9 +28,9 @@ pub(super) struct StandardizedCovarianceOp<'a, S> {
     pub(super) progress: StageProgress,
 }
 
-impl<'a, S: VariantBlockSource> StandardizedCovarianceOp<'a, S> {
+impl<'a> StandardizedCovarianceOp<'a> {
     pub(super) fn new(
-        source: &'a mut S,
+        source: &'a mut dyn VariantBlockSource,
         block_capacity: usize,
         product_chunk: usize,
         scaler: &'a HweScaler,
@@ -62,7 +62,6 @@ impl<'a, S: VariantBlockSource> StandardizedCovarianceOp<'a, S> {
         width: usize,
         multiply: impl FnOnce(&Product<'_>, &(dyn Fn(usize) + Sync)) -> T,
     ) -> Option<T> {
-        self.source.reset().ok()?;
         let packed = self.source.hard_call_packed()?;
         let code_values = packed_code_values(&packed, self.scaler, self.ld_weights)?;
         let genotypes = Product::new(&packed, &code_values, self.n_samples, width)?;
@@ -91,7 +90,7 @@ impl<'a, S: VariantBlockSource> StandardizedCovarianceOp<'a, S> {
     }
 }
 
-impl<S: VariantBlockSource> BlockOperator for StandardizedCovarianceOp<'_, S> {
+impl BlockOperator for StandardizedCovarianceOp<'_> {
     fn dim(&self) -> usize {
         self.n_samples
     }
@@ -185,62 +184,52 @@ fn packed_code_values(
 /// Runs `consume(first_variant, tile)` over every standardized, LD-weighted
 /// tile of `source`, from its first variant on.
 ///
-/// Two buffers alternate: a second thread decodes the next tile while the
-/// caller multiplies the current one. The stream must hold exactly
+/// Two buffers alternate: a second thread decodes the next tile into the source's own while
+/// the caller multiplies the one it was given. The source must hold exactly
 /// `expected_variants`, the count the statistics were computed from.
-fn for_each_standardized_tile<S: VariantBlockSource>(
-    source: &mut S,
+fn for_each_standardized_tile(
+    source: &mut dyn VariantBlockSource,
     scaler: &HweScaler,
     ld_weights: Option<&[f64]>,
     expected_variants: usize,
     block_capacity: usize,
     mut consume: impl FnMut(usize, MatRef<'_, f64>),
 ) -> Result<(), HwePcaError> {
-    const BUFFERS: usize = 2;
     let n_samples = source.n_samples();
-    // A buffer, and how many variants of it are filled.
-    let (tile_sender, tiles) = sync_channel::<Result<(Vec<f64>, usize), HwePcaError>>(BUFFERS);
-    let (free_sender, free) = sync_channel::<Vec<f64>>(BUFFERS);
-    for _ in 0..BUFFERS {
-        free_sender
-            .send(vec![0.0f64; n_samples * block_capacity])
-            .expect("the receiver is alive");
-    }
+    let (tile_sender, tiles) = sync_channel::<Vec<f64>>(1);
+    let (free_sender, free) = sync_channel::<Vec<f64>>(1);
+    let spare = vec![0.0; n_samples * block_capacity];
+    free_sender.send(spare).expect("the receiver is alive");
+    // The solver tells how far its pass has come.
+    let silent = Progress::Silent.start(Stage::Components, 0);
 
-    source.reset().map_err(HwePcaError::from_source)?;
     thread::scope(|scope| {
-        scope.spawn(move || {
-            while let Ok(mut storage) = free.recv() {
-                let tile = match source.next_block_into(block_capacity, &mut storage) {
-                    // Dropping the sender is what ends the consumer's loop.
-                    Ok(0) => return,
-                    Ok(filled) => Ok((storage, filled)),
-                    Err(error) => Err(HwePcaError::from_source(error)),
-                };
-                let failed = tile.is_err();
-                if tile_sender.send(tile).is_err() || failed {
-                    return;
-                }
-            }
+        let reader = scope.spawn(move || {
+            source.for_each_block(block_capacity, &silent, &mut |_, block| {
+                // Neither channel closes before the source ends, unless the caller has given up.
+                let given_up = || HwePcaError::InvalidInput("nobody takes the genotypes any more");
+                let tile = std::mem::replace(block, free.recv().map_err(|_| given_up())?);
+                tile_sender.send(tile).map_err(|_| given_up())
+            })
         });
 
         // Owned here, so that returning early hangs up on the reading thread.
         let (tiles, free_sender) = (tiles, free_sender);
         let mut processed = 0usize;
-        for tile in tiles.iter() {
-            let (mut storage, filled) = tile?;
+        for mut tile in tiles {
+            let filled = tile.len() / n_samples;
             if processed + filled > expected_variants {
                 return Err(HwePcaError::InvalidInput(
                     "VariantBlockSource returned more variants than observed",
                 ));
             }
-            let calls = &mut storage[..n_samples * filled];
-            scaler.standardize(calls, n_samples, processed, ld_weights);
-            consume(processed, as_columns(calls, n_samples).as_ref());
+            scaler.standardize(&mut tile, n_samples, processed, ld_weights);
+            consume(processed, as_columns(&mut tile, n_samples).as_ref());
             processed += filled;
-            // The reading thread is gone once the stream has ended.
-            let _ = free_sender.send(storage);
+            // The reading thread is gone once the source has ended.
+            let _ = free_sender.send(tile);
         }
+        reader.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
         if processed != expected_variants {
             return Err(HwePcaError::InvalidInput(
                 "VariantBlockSource terminated early",
@@ -252,8 +241,8 @@ fn for_each_standardized_tile<S: VariantBlockSource>(
 
 /// The variant statistics and the sample covariance `X·Xᵀ/(n−1)`, from one read of the
 /// source.
-pub(super) fn statistics_and_covariance<S: VariantBlockSource>(
-    source: &mut S,
+pub(super) fn statistics_and_covariance(
+    source: &mut dyn VariantBlockSource,
     block_capacity: usize,
     progress: Progress,
     n_variants_hint: usize,
@@ -262,9 +251,8 @@ pub(super) fn statistics_and_covariance<S: VariantBlockSource>(
     let n_samples = source.n_samples();
     let mut statistics = VariantStatistics::default();
     let mut covariance = Mat::<f64>::zeros(n_samples, n_samples);
-    source.reset().map_err(HwePcaError::from_source)?;
     let stage = progress.start(Stage::AlleleStatistics, n_variants_hint);
-    for_each_block(source, block_capacity, &stage, |start, calls| {
+    source.for_each_block(block_capacity, &stage, &mut |start, calls| {
         if n_variants_hint > 0 && start + calls.len() / n_samples > n_variants_hint {
             return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
         }

@@ -117,14 +117,10 @@ impl StageProgress {
         self.update(|state| state.amount += variants as u64);
     }
 
-    pub fn set_total(&self, variants: usize) {
-        self.update(|state| state.measure(variants as u64, false));
-    }
-
     /// Tells the stage in bytes of the file, where the number of variants is not known.
-    pub fn advance_bytes(&self, read: u64, total: Option<u64>) {
+    pub fn advance_bytes(&self, read: u64, total: u64) {
         self.update(|state| {
-            state.measure(total.unwrap_or(0), true);
+            state.measure(total, true);
             state.amount = read;
         });
     }

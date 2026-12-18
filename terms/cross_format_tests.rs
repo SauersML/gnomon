@@ -826,27 +826,18 @@ fn write_htslib_bcf(vcf: &Path, bcf: &Path) {
 /// The dosages score and map read from `a` and from `b` must be the same bit for
 /// bit, with a missing call NaN in both.
 fn assert_same_dosages(a: &Path, b: &Path) {
-    use crate::map::genotypes::VariantBlockSource as _;
+    use crate::map::progress::{Progress, Stage};
 
     let read = |path: &Path| -> (usize, Vec<u64>) {
         let dataset = crate::map::io::GenotypeDataset::open(path, None).unwrap();
-        let mut source = dataset.block_source().unwrap();
-        let n_samples = source.n_samples();
-        let mut storage = vec![0.0; 256 * n_samples];
         let mut bits = Vec::new();
-        loop {
-            let filled = source.next_block_into(256, &mut storage).unwrap();
-            if filled == 0 {
-                return (n_samples, bits);
-            }
-            bits.extend(storage[..filled * n_samples].iter().map(|value| {
-                if value.is_nan() {
-                    u64::MAX
-                } else {
-                    value.to_bits()
-                }
-            }));
-        }
+        let silent = Progress::Silent.start(Stage::Genotypes, 0);
+        let read = dataset.source().for_each_block(256, &silent, &mut |_, values| {
+            bits.extend(values.iter().map(|value| if value.is_nan() { u64::MAX } else { value.to_bits() }));
+            Ok(())
+        });
+        read.unwrap();
+        (dataset.n_samples(), bits)
     };
     let ((n_samples, left), (_, right)) = (read(a), read(b));
     assert_eq!(

@@ -1,12 +1,13 @@
 //! The genotypes of a VCF or BCF that a fit keeps in memory, so that its passes do
 //! not read the file again.
 
-use super::genotypes::{HardCallPacked, VariantBlockSource};
+use super::genotypes::{Blocks, ChosenPeople, HardCallPacked, TakeBlock, VariantBlockSource};
+use super::model::HwePcaError;
+use super::progress::StageProgress;
 use rayon::prelude::*;
-use std::convert::Infallible;
 
 /// The copies that a packed code says: code 1 is a missing call.
-pub(crate) const COPIES: [f64; 4] = [0.0, f64::NAN, 1.0, 2.0];
+const COPIES: [f64; 4] = [0.0, f64::NAN, 1.0, 2.0];
 
 /// The four calls of every packed byte.
 static CALLS: [[f64; 4]; 256] = {
@@ -57,6 +58,14 @@ pub(crate) fn unpack_calls(bytes: &[u8], dosages: &mut [f64]) {
     }
 }
 
+/// Writes the calls of `people`, or of the first `copies.len()`, from a packed row.
+pub(super) fn unpack_people(codes: &[u8], people: Option<&ChosenPeople>, copies: &mut [f64]) {
+    match people {
+        None => unpack_calls(codes, copies),
+        Some(people) => people.for_each_code(codes, |person, code| copies[person] = COPIES[usize::from(code)]),
+    }
+}
+
 #[derive(Debug)]
 enum Values {
     /// 2-bit calls, every variant starting on a byte.
@@ -72,7 +81,6 @@ pub(crate) struct GenotypeStore {
     n_variants: usize,
     values: Values,
     budget_bytes: usize,
-    cursor: usize,
 }
 
 impl GenotypeStore {
@@ -91,7 +99,6 @@ impl GenotypeStore {
             n_variants: 0,
             values: Values::Calls(Vec::with_capacity(room)),
             budget_bytes,
-            cursor: 0,
         }
     }
 
@@ -140,8 +147,6 @@ impl GenotypeStore {
 }
 
 impl VariantBlockSource for GenotypeStore {
-    type Error = Infallible;
-
     fn n_samples(&self) -> usize {
         self.n_samples
     }
@@ -150,36 +155,22 @@ impl VariantBlockSource for GenotypeStore {
         self.n_variants
     }
 
-    fn reset(&mut self) -> Result<(), Infallible> {
-        self.cursor = 0;
-        Ok(())
-    }
-
-    fn next_block_into(
+    fn for_each_block(
         &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Infallible> {
-        let n_samples = self.n_samples;
-        let variants = self.cursor..(self.cursor + max_variants).min(self.n_variants);
-        self.cursor = variants.end;
-        let storage = &mut storage[..variants.len() * n_samples];
-        match &self.values {
+        width: usize,
+        progress: &StageProgress,
+        take: TakeBlock<'_>,
+    ) -> Result<usize, HwePcaError> {
+        let people = self.n_samples;
+        let mut blocks = Blocks::new(people, width, progress, None, take)?;
+        blocks.add(self.n_variants, |variant, copies| match &self.values {
             Values::Calls(bytes) => {
-                let stride = n_samples.div_ceil(4);
-                storage
-                    .par_chunks_mut(n_samples)
-                    .zip(bytes[variants.start * stride..].par_chunks(stride))
-                    .for_each(|(dosages, bytes)| unpack_calls(bytes, dosages));
+                let stride = people.div_ceil(4);
+                unpack_calls(&bytes[variant * stride..][..stride], copies);
             }
-            Values::Dosages(dosages) => storage
-                .copy_from_slice(&dosages[variants.start * n_samples..variants.end * n_samples]),
-        }
-        Ok(variants.len())
-    }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        Some((self.cursor, Some(self.n_variants)))
+            Values::Dosages(dosages) => copies.copy_from_slice(&dosages[variant * people..][..people]),
+        })?;
+        blocks.finish()
     }
 
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
@@ -197,6 +188,7 @@ impl VariantBlockSource for GenotypeStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::map::testing::silent;
 
     const SAMPLES: usize = 7;
     const VARIANTS: usize = 9;
@@ -212,16 +204,14 @@ mod tests {
     }
 
     fn drain(store: &mut GenotypeStore, block: usize) -> Vec<f64> {
-        let Ok(()) = store.reset();
-        let mut storage = vec![-1.0; SAMPLES * block];
         let mut all = Vec::new();
-        loop {
-            let Ok(filled) = store.next_block_into(block, &mut storage);
-            if filled == 0 {
-                return all;
-            }
-            all.extend_from_slice(&storage[..SAMPLES * filled]);
-        }
+        let given = store.for_each_block(block, &silent(), &mut |first, values| {
+            assert_eq!(first * SAMPLES, all.len());
+            all.extend_from_slice(values);
+            Ok(())
+        });
+        assert_eq!(given.expect("a pass"), VARIANTS);
+        all
     }
 
     fn assert_same(lhs: &[f64], rhs: &[f64]) {

@@ -253,7 +253,7 @@ impl Held {
                     .par_chunks_exact_mut(people)
                     .zip(rows)
                     .map(|(copies, &row)| {
-                        write_copies(batch, row, *digits, copies);
+                        write_copies(batch, row, *digits, None, copies);
                         count_copies(copies)
                     })
                     .collect()

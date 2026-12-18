@@ -1,11 +1,11 @@
 //! The two commands of the principal components, and the errors they end with.
 
 use super::fit_command::{FitRequest, run_fit};
-use super::io::GenotypeIoError;
 use super::model::HwePcaError;
 use super::output::DatasetOutputError;
 use super::prefit::BuiltinModelError;
 use super::project_command::{ProjectRequest, run_project};
+use crate::pipeline_error::PipelineError;
 use std::fmt;
 use std::path::PathBuf;
 
@@ -20,7 +20,7 @@ pub enum MapCommand {
 pub enum MapDriverError {
     Hwe(HwePcaError),
     Io(std::io::Error),
-    Dataset(GenotypeIoError),
+    Dataset(PipelineError),
     Serialization(serde_json::Error),
     InvalidState(String),
     BuiltinModel(BuiltinModelError),
@@ -64,8 +64,8 @@ impl From<std::io::Error> for MapDriverError {
     }
 }
 
-impl From<GenotypeIoError> for MapDriverError {
-    fn from(value: GenotypeIoError) -> Self {
+impl From<PipelineError> for MapDriverError {
+    fn from(value: PipelineError) -> Self {
         Self::Dataset(value)
     }
 }

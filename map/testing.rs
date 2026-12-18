@@ -1,12 +1,11 @@
 use super::fit::{FitOptions, compute_variant_statistics};
-use super::genotypes::{ChosenPeople, DenseBlockSource, HardCallPacked, VariantBlockSource};
-use super::model::{HwePcaModel, HweScaler};
+use super::genotypes::{ChosenPeople, DenseBlockSource, HardCallPacked, TakeBlock, VariantBlockSource};
+use super::model::{HwePcaError, HwePcaModel, HweScaler};
 use super::partitioned::gram_rows;
 use super::progress::{Progress, Stage, StageProgress};
 use super::store::pack_calls;
 use super::variant_filter::VariantKey;
 use faer::Mat;
-use std::convert::Infallible;
 
 /// Column-major genotype matrix with a fixed pseudo-random pattern, so both
 /// sides of an equivalence test see byte-identical inputs.
@@ -60,8 +59,6 @@ impl DirectPackedSource {
 }
 
 impl VariantBlockSource for DirectPackedSource {
-    type Error = Infallible;
-
     fn n_samples(&self) -> usize {
         self.people
             .as_ref()
@@ -72,11 +69,7 @@ impl VariantBlockSource for DirectPackedSource {
         self.n_variants
     }
 
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        Ok(())
-    }
-
-    fn next_block_into(&mut self, _: usize, _: &mut [f64]) -> Result<usize, Self::Error> {
+    fn for_each_block(&mut self, _: usize, _: &StageProgress, _: TakeBlock<'_>) -> Result<usize, HwePcaError> {
         panic!("a pass decoded genotypes that it could have taken as 2-bit calls");
     }
 

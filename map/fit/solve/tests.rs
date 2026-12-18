@@ -4,10 +4,10 @@ use crate::map::fit::budget::forms_covariance;
 use crate::map::fit::compute_variant_statistics;
 use crate::map::fit::covariance::statistics_and_covariance;
 use crate::map::fit::tests::covariance_operator;
-use crate::map::genotypes::DenseBlockSource;
+use crate::map::genotypes::{DenseBlockSource, TakeBlock, VariantBlockSource};
 use crate::map::model::HwePcaModel;
 use crate::map::partitioned::gram_rows;
-use crate::map::progress::Progress;
+use crate::map::progress::{Progress, StageProgress};
 use crate::map::testing::{
     DirectPackedSource, scaler_of, silent, structured_genotypes, synthetic_genotypes,
 };
@@ -185,8 +185,6 @@ struct FailingSource<'a> {
 }
 
 impl VariantBlockSource for FailingSource<'_> {
-    type Error = std::io::Error;
-
     fn n_samples(&self) -> usize {
         self.inner.n_samples()
     }
@@ -195,22 +193,18 @@ impl VariantBlockSource for FailingSource<'_> {
         self.inner.n_variants()
     }
 
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        self.traversals += 1;
-        let Ok(()) = self.inner.reset();
-        Ok(())
-    }
-
-    fn next_block_into(
+    fn for_each_block(
         &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Self::Error> {
-        let Ok(filled) = self.inner.next_block_into(max_variants.min(3), storage);
-        if self.traversals > 1 && filled == 0 {
-            return Err(std::io::Error::other("the disk went away"));
+        width: usize,
+        progress: &StageProgress,
+        take: TakeBlock<'_>,
+    ) -> Result<usize, HwePcaError> {
+        self.traversals += 1;
+        let given = self.inner.for_each_block(width, progress, take)?;
+        if self.traversals > 1 {
+            return Err(HwePcaError::from_source(std::io::Error::other("the disk went away")));
         }
-        Ok(filled)
+        Ok(given)
     }
 }
 

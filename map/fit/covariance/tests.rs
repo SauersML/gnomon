@@ -6,8 +6,8 @@ use crate::map::store::GenotypeStore;
 use crate::map::testing::{DirectPackedSource, bits, scaler_of, synthetic_genotypes, with_threads};
 
 /// `C·q` and `Xᵀ·q`.
-fn products<S: VariantBlockSource>(
-    operator: &mut StandardizedCovarianceOp<'_, S>,
+fn products(
+    operator: &mut StandardizedCovarianceOp<'_>,
     q: &Mat<f64>,
 ) -> [Mat<f64>; 2] {
     let mut image = Mat::<f64>::zeros(q.nrows(), q.ncols());
@@ -19,8 +19,8 @@ fn products<S: VariantBlockSource>(
 }
 
 /// `X·q` and `XᵀX·q/(n−1)`, for a `q` with a row per variant.
-fn gram_products<S: VariantBlockSource>(
-    operator: &mut StandardizedCovarianceOp<'_, S>,
+fn gram_products(
+    operator: &mut StandardizedCovarianceOp<'_>,
     q: &Mat<f64>,
 ) -> [Mat<f64>; 2] {
     let mut image = Mat::<f64>::zeros(operator.dim(), q.ncols());

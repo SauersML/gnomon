@@ -147,17 +147,36 @@ impl VariantFilter {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct VariantSelection {
-    pub indices: Vec<usize>,
-    pub keys: Vec<VariantKey>,
-    pub requested_unique: usize,
+/// What a variant's calls have to be like for a fit to use it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Filters {
+    /// The least minor allele frequency.
+    pub maf: Option<f64>,
+    /// The largest share of the people without a call.
+    pub geno: Option<f64>,
 }
 
-impl VariantSelection {
-    pub fn matched_unique(&self) -> usize {
-        self.keys.len()
+impl Filters {
+    pub fn keep_everything(self) -> bool {
+        self.maf.is_none() && self.geno.is_none()
     }
+
+    /// Whether a variant stays that has `calls` calls among `people`, of `copies` copies
+    /// together.
+    pub fn keep(self, copies: f64, calls: usize, people: usize) -> bool {
+        let missing = (people - calls) as f64;
+        let frequency = (copies / (2.0 * calls as f64)).clamp(0.0, 1.0);
+        self.geno.is_none_or(|most| missing <= most * people as f64)
+            && self
+                .maf
+                .is_none_or(|least| calls > 0 && frequency.min(1.0 - frequency) >= least)
+    }
+}
+
+/// How many copies there are among `calls` together, and how many of these are no missing call.
+pub(super) fn sum_and_count(calls: &[f64]) -> (f64, usize) {
+    let present = calls.iter().filter(|call| !call.is_nan());
+    (present.clone().sum(), present.count())
 }
 
 #[cfg(test)]

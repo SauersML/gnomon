@@ -5,7 +5,7 @@ use super::covariance::StandardizedCovarianceOp;
 use crate::map::blocklanczos::{
     BlockKrylovParams, BlockOperator, Eigenpairs, block_krylov_eigen, orthonormalize, square_sum,
 };
-use crate::map::genotypes::{DEFAULT_BLOCK_WIDTH, VariantBlockSource};
+use crate::map::genotypes::DEFAULT_BLOCK_WIDTH;
 use crate::map::model::HwePcaError;
 use crate::map::partitioned::mul_rows;
 use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
@@ -35,13 +35,13 @@ impl BlockOperator for Mat<f64> {
 }
 
 /// `XᵀX/(n−1)`, whose blocks have a row for each variant; see [`variant_side_components`].
-struct VariantSide<'op, 'a, S> {
-    operator: &'op mut StandardizedCovarianceOp<'a, S>,
+struct VariantSide<'op, 'a> {
+    operator: &'op mut StandardizedCovarianceOp<'a>,
     /// The `n × b` image `X·q` of a pass, kept for the next one to write over.
     image: Mat<f64>,
 }
 
-impl<S: VariantBlockSource> BlockOperator for VariantSide<'_, '_, S> {
+impl BlockOperator for VariantSide<'_, '_> {
     fn dim(&self) -> usize {
         self.operator.n_variants()
     }
@@ -112,8 +112,8 @@ pub(super) fn formed_components(
 }
 
 /// The leading components of the covariance behind `operator`, which is not formed.
-pub(super) fn streamed_components<S: VariantBlockSource>(
-    operator: &mut StandardizedCovarianceOp<'_, S>,
+pub(super) fn streamed_components(
+    operator: &mut StandardizedCovarianceOp<'_>,
     components: usize,
     max_passes: Option<usize>,
 ) -> Result<Eigenpairs, HwePcaError> {
@@ -160,8 +160,8 @@ fn compensated_norm(values: &[f64]) -> f64 {
 /// `u = X·B₁` orthonormalized, and the cross-products `B = Xᵀ·u` for exactly
 /// that `u`, which the fit's Rayleigh–Ritz rotation then works from as it does
 /// for the sample side.
-fn variant_side_components<S: VariantBlockSource>(
-    operator: &mut StandardizedCovarianceOp<'_, S>,
+fn variant_side_components(
+    operator: &mut StandardizedCovarianceOp<'_>,
     components: usize,
     max_passes: Option<usize>,
 ) -> Result<Eigenpairs, HwePcaError> {

@@ -1,13 +1,12 @@
 //! `gnomon fit`: chooses the people and the variants of a dataset, fits principal
 //! components to their genotypes, and writes the model with everyone's coordinates.
 
+use super::fileset::FilesetDataset;
 use super::fit::FitOptions;
 use super::fit::budget::genotype_store_budget_bytes;
 use super::fit::ld::LdWindow;
-use super::genotypes::{
-    DEFAULT_BLOCK_WIDTH, NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block,
-};
-use super::io::{DatasetBlockSource, GenotypeDataset, GenotypeIoError, SelectionPlan};
+use super::genotypes::{DEFAULT_BLOCK_WIDTH, NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource};
+use super::io::GenotypeDataset;
 use super::main::{MapDriverError, refused};
 use super::model::{HwePcaError, HwePcaModel, VariantStatistics};
 use super::output::{
@@ -15,14 +14,14 @@ use super::output::{
 };
 use super::progress::{Progress, Stage};
 use super::store::GenotypeStore;
-use super::variant_filter::{VariantFilter, VariantKey, VariantListError};
+use super::variant_filter::{Filters, VariantFilter, VariantListError, sum_and_count};
+use super::vcf::{VariantStream, VcfLikeDataset};
 use crate::assembly::GenomeBuild;
 use crate::calls::Chrom;
 use crate::keep::kept_people;
 use crate::output::{ensure_output_writable, prefixed_path};
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 /// What `gnomon fit` is asked to do.
 #[derive(Clone, Debug, Default)]
@@ -71,6 +70,9 @@ pub fn run_fit(request: &FitRequest) -> Result<PathBuf, MapDriverError> {
             )));
         }
     }
+    if request.markers == Some(0) {
+        return Err(refused("--markers must retain at least one variant"));
+    }
     eprintln!("=== HWE PCA model fitting ===");
     let dataset = GenotypeDataset::open(&request.genotype_path, request.genome_build)?;
     // Refuse before any pass over the genotypes when the model could not be saved,
@@ -83,36 +85,28 @@ pub fn run_fit(request: &FitRequest) -> Result<PathBuf, MapDriverError> {
     ensure_output_writable(&model_path)?;
     report_request(request, &dataset);
 
-    let progress = Progress::detect();
-    let filters = Filters {
-        maf: request.maf,
-        geno: request.geno,
+    // The people and the variants are settled before the fit starts: allele frequencies, LD weights and
+    // the covariance are of the chosen people alone, which makes this a fit on a subset and not a fit on
+    // everyone that is cut down later.
+    let mut chosen = chosen_people(&dataset, request.keep.as_deref())?;
+    let list = match &request.variant_list {
+        Some(path) => Some(read_variant_list(path, request.all_chromosomes)?),
+        None => None,
     };
-    // PLINK's order: --mind goes by the variants that --list and --markers leave, and
-    // --geno and --maf by the people that --keep and --mind leave.
-    let mut chosen = Chosen::new(&dataset, request)?;
-    if let Some(budget) = request.markers {
-        chosen.thin(budget)?;
-    }
-    if let Some(most) = request.mind {
-        chosen.screen_people(most, progress)?;
-    }
-    let variant_statistics = chosen.screen_variants(filters, progress)?;
     let options = FitOptions {
         allow_unconverged: request.allow_unconverged,
         max_passes: request.max_passes,
-        progress,
-        variant_statistics,
+        progress: Progress::detect(),
         ld: request.ld,
-        variant_keys: None,
+        ..FitOptions::default()
     };
-    let model = chosen.fit(filters, request.components, options)?;
+    let model = match &dataset {
+        GenotypeDataset::Fileset(fileset) => fit_fileset(fileset, request, list, &mut chosen, options)?,
+        GenotypeDataset::Variants(vcf) => fit_vcf(vcf, request, list, &mut chosen, options)?,
+    };
     report_model(&model, request.components);
 
-    let kept = chosen
-        .people
-        .as_deref()
-        .map(|people| pick(dataset.samples(), people));
+    let kept = chosen.map(|people| pick(dataset.samples(), &people));
     let people = kept.as_deref().unwrap_or(dataset.samples());
     let model_path = save_hwe_model_at(&model_path, &model)?;
     let manifest = save_sample_manifest_at(&artifact("samples.tsv"), people)?;
@@ -131,383 +125,215 @@ pub fn run_fit(request: &FitRequest) -> Result<PathBuf, MapDriverError> {
     Ok(model_path)
 }
 
-/// The people and the variants of a dataset that a fit is to read.
-///
-/// They are settled before the fit starts: allele frequencies, LD weights and the
-/// covariance are of the chosen people alone, which makes this a fit on a subset and not
-/// a fit on everyone that is cut down later.
-struct Chosen<'a> {
-    dataset: &'a GenotypeDataset,
-    all_chromosomes: bool,
-    plan: SelectionPlan,
-    /// The keys of the chosen variants. `None` for a VCF or BCF, whose variants are known
-    /// once it has been read.
-    keys: Option<Vec<VariantKey>>,
-    /// The numbers of the chosen people, or `None` for everyone.
-    people: Option<Vec<usize>>,
-    /// Whether to say, once a VCF has been read, how many of its variants lie outside
-    /// chromosomes 1 to 22.
-    stream_unreported: bool,
+/// The numbers of the people that a `--keep` file names, or `None` for everyone.
+fn chosen_people(
+    dataset: &GenotypeDataset,
+    keep: Option<&Path>,
+) -> Result<Option<Vec<usize>>, MapDriverError> {
+    let Some(path) = keep else {
+        return Ok(None);
+    };
+    let ids = dataset.samples().iter().map(|sample| &*sample.individual_id);
+    let people = kept_people(Some(path), ids).map_err(refused)?;
+    eprintln!(
+        "Keep list {}: {} of {} samples",
+        path.display(),
+        people.len(),
+        dataset.n_samples()
+    );
+    Ok(Some(people))
 }
 
-impl<'a> Chosen<'a> {
-    fn new(dataset: &'a GenotypeDataset, request: &FitRequest) -> Result<Self, MapDriverError> {
-        let all_chromosomes = request.all_chromosomes;
-        let people = match &request.keep {
-            Some(path) => {
-                let ids = dataset
-                    .samples()
-                    .iter()
-                    .map(|sample| &*sample.individual_id);
-                let people = kept_people(Some(path), ids).map_err(refused)?;
-                eprintln!(
-                    "Keep list {}: {} of {} samples",
-                    path.display(),
-                    people.len(),
-                    dataset.n_samples()
-                );
-                Some(people)
-            }
-            None => None,
-        };
-        let mut chosen = Self {
-            dataset,
-            all_chromosomes,
-            plan: SelectionPlan::All,
-            keys: None,
-            people,
-            stream_unreported: !all_chromosomes && request.variant_list.is_none(),
-        };
-        let streamed = matches!(dataset, GenotypeDataset::Variants(_));
-        if let Some(path) = &request.variant_list {
-            let mut filter = read_variant_list(path)?;
-            if !all_chromosomes {
-                report_left_out(filter.chromosomes().map(|chrom| (chrom, 1)))?;
-                filter.retain_autosomes();
-            }
-            if streamed {
-                chosen.plan = SelectionPlan::ByKeys(Arc::new(filter));
-                return Ok(chosen);
-            }
-            let selection = dataset.select_variants(&filter)?;
-            if selection.indices.is_empty() {
+/// Fits a model to a fileset, whose variants are known before their calls are read.
+///
+/// The filters go in PLINK's order: `--mind` goes by the variants that `--list` and `--markers` leave,
+/// and `--geno` and `--maf` by the people that `--keep` and `--mind` leave. The solver then sees a plain
+/// selection: LD windows are cut from the variants that remain, and packed calls stay packed in every
+/// pass.
+fn fit_fileset(
+    fileset: &FilesetDataset,
+    request: &FitRequest,
+    list: Option<VariantFilter>,
+    people: &mut Option<Vec<usize>>,
+    options: FitOptions,
+) -> Result<HwePcaModel, MapDriverError> {
+    let mut variants: Vec<usize> = match (&list, &request.variant_list) {
+        (Some(list), Some(path)) => {
+            let listed = fileset.listed(list);
+            if listed.is_empty() {
                 return Err(refused(format!(
                     "Variant list {} did not match any variants in the dataset",
                     path.display()
                 )));
             }
-            report_matches(selection.matched_unique(), selection.requested_unique);
-            chosen.plan = SelectionPlan::ByIndices(selection.indices);
-            chosen.keys = Some(selection.keys);
-        } else if !streamed {
-            let keys = dataset.variant_keys_for_plan(&SelectionPlan::All)?;
-            let autosomal: Vec<usize> = (0..keys.len())
-                .filter(|&at| all_chromosomes || keys[at].chrom().is_autosome())
-                .collect();
-            if !all_chromosomes {
-                report_left_out(keys.iter().map(|key| (key.chrom(), 1)))?;
-            }
-            let everything = autosomal.len() == keys.len();
-            chosen.keys = Some(keys);
-            if !everything {
-                chosen.keep_variants(&autosomal);
-            }
+            report_matches(listed.len(), list.requested_unique());
+            listed
         }
-        Ok(chosen)
+        _ => (0..fileset.n_variants()).collect(),
+    };
+    let mut keys = fileset.keys(&variants);
+    if !request.all_chromosomes && list.is_none() {
+        report_left_out(keys.iter().map(|key| (key.chrom(), 1)))?;
+        variants.retain(|&variant| keys[variant].chrom().is_autosome());
+        keys.retain(|key| key.chrom().is_autosome());
     }
-
-    fn open(&self) -> Result<DatasetBlockSource, MapDriverError> {
-        let mut source = self.dataset.block_source_with_plan(self.plan.clone())?;
-        if let (false, SelectionPlan::All, DatasetBlockSource::Variants(stream)) =
-            (self.all_chromosomes, &self.plan, &mut source)
-        {
-            stream.keep_autosomes();
-        }
-        if let Some(people) = &self.people {
-            source.select_samples(people.clone())?;
-        }
-        Ok(source)
+    if let Some(budget) = request.markers {
+        let spaced = evenly_spaced(keys.len(), budget);
+        (variants, keys) = (pick(&variants, &spaced), pick(&keys, &spaced));
     }
-
-    /// Leaves out all chosen variants but those at `positions` among them.
-    fn keep_variants(&mut self, positions: &[usize]) {
-        self.plan = SelectionPlan::ByIndices(match &self.plan {
-            SelectionPlan::ByIndices(chosen) => pick(chosen, positions),
-            _ => positions.to_vec(),
-        });
-        self.keys = self.keys.take().map(|keys| pick(&keys, positions));
+    if let Some(most) = request.mind {
+        let mut source = fileset.source(variants.clone(), people.as_deref());
+        let (missing, count) = missing_calls(&mut source, options.progress)?;
+        screen_people(people, &missing, count, most)?;
     }
-
-    /// Leaves an evenly spaced `budget` of the chosen variants, where there are more.
-    ///
-    /// The leading axes are a property of the cohort. A few hundred thousand variants
-    /// estimate them as well as several million do, in proportionally less time: reading,
-    /// covariance and loadings all scale with the variants. What thinning does not do is
-    /// help a projection, which can use only the variants the model was fitted on.
-    ///
-    /// The variants are evenly spaced because the first ones would be one end of the
-    /// genome, and a random draw would make the model depend on a seed for no benefit.
-    /// With `--ld` they are no longer neighbours, so a window counted in sites spans far
-    /// more of the genome than it seems to; a window in base pairs keeps its meaning.
-    fn thin(&mut self, budget: usize) -> Result<(), MapDriverError> {
-        if budget == 0 {
-            return Err(refused("--markers must retain at least one variant"));
-        }
-        // Which variants a VCF has is known once it has been read, which is the very cost
-        // that the budget is there to avoid.
-        let Some(available) = self.keys.as_ref().map(Vec::len) else {
-            return Err(refused(
-                "--markers needs an indexed genotype source (PLINK/PGEN); for a streamed VCF/BCF, thin the variant list passed to --list instead",
-            ));
-        };
-        if available > budget {
-            let slots: Vec<usize> = (0..budget).map(|slot| slot * available / budget).collect();
-            self.keep_variants(&slots);
-        }
-        eprintln!(
-            "Marker budget: {} of {available} variants",
-            budget.min(available)
-        );
-        Ok(())
+    let mut statistics = None;
+    let filters = Filters { maf: request.maf, geno: request.geno };
+    if !filters.keep_everything() {
+        let mut source = fileset.source(variants.clone(), people.as_deref());
+        let (passing, moments) = screen_variants(&mut source, filters, options.progress)?;
+        (variants, keys) = (pick(&variants, &passing), pick(&keys, &passing));
+        statistics = moments;
     }
-
-    /// Leaves out the people who miss more than the share `most` of their calls.
-    fn screen_people(&mut self, most: f64, progress: Progress) -> Result<(), MapDriverError> {
-        let mut source = self.open()?;
-        let counted = missing_calls(&mut source, progress);
-        self.report_stream()?;
-        let (missing, variants) = counted?;
-        let allowed = most * variants as f64;
-        let passing: Vec<usize> = (0..missing.len())
-            .filter(|&person| missing[person] as f64 <= allowed)
-            .collect();
-        eprintln!(
-            "Sample missingness QC: {} of {} samples kept, by {variants} variants",
-            passing.len(),
-            missing.len()
-        );
-        if passing.is_empty() {
-            return Err(refused(
-                "sample missingness QC removed every retained sample",
-            ));
-        }
-        self.people = match self.people.take() {
-            Some(people) => Some(pick(&people, &passing)),
-            None => (passing.len() < missing.len()).then_some(passing),
-        };
-        Ok(())
-    }
-
-    /// Leaves out the variants that do not pass the filters, and returns the statistics of
-    /// the others where the pass gave them. A VCF is filtered as the fit reads it.
-    ///
-    /// The fit then sees a plain selection: LD windows are cut from the variants that
-    /// remain, and packed calls stay packed in every later pass.
-    fn screen_variants(
-        &mut self,
-        filters: Filters,
-        progress: Progress,
-    ) -> Result<Option<VariantStatistics>, MapDriverError> {
-        let Some(chosen) = self.keys.as_ref().map(Vec::len) else {
-            return Ok(None);
-        };
-        if filters.keep_everything() {
-            return Ok(None);
-        }
-        let mut source = self.open()?;
-        source.reset().map_err(HwePcaError::from_source)?;
-        let people = source.n_samples();
-        let stage = progress.start(Stage::VariantQc, chosen);
-        let mut statistics = None;
-        let mut passing = Vec::new();
-        if let Some(packed) = source.hard_call_packed() {
-            let moments = packed
-                .all_moments(people, &stage)
-                .ok_or(HwePcaError::InvalidInput(NOT_IN_PACKED_CALLS))?;
-            stage.finish(moments.len());
-            passing.extend((0..moments.len()).filter(|&variant| {
-                let (copies, _, calls) = moments[variant];
-                filters.keep(copies, calls, people)
-            }));
-            statistics = Some(VariantStatistics::from_moments(&pick(&moments, &passing)));
-        } else {
-            for_each_block(&mut source, scan_width(people), &stage, |first, values| {
-                let kept = filters.keep_each(values, people);
-                passing.extend((0..kept.len()).filter(|&at| kept[at]).map(|at| first + at));
-                Ok(())
-            })?;
-        }
-        eprintln!("Variant QC: {} of {chosen} variants kept", passing.len());
-        if passing.is_empty() {
-            return Err(refused("variant QC removed every selected variant"));
-        }
-        self.keep_variants(&passing);
-        Ok(statistics)
-    }
-
-    fn fit(
-        &mut self,
-        filters: Filters,
-        components: usize,
-        options: FitOptions,
-    ) -> Result<HwePcaModel, MapDriverError> {
-        let mut source = self.open()?;
-        if let Some(keys) = self.keys.take() {
-            let options = FitOptions {
-                variant_keys: Some(keys),
-                ..options
-            };
-            return Ok(HwePcaModel::fit(&mut source, components, options)?);
-        }
-        let mut stream = Screened::new(source, filters);
-        let fitted = fit_stream(
-            &mut stream,
-            components,
-            options,
-            genotype_store_budget_bytes(),
-        );
-        self.report_stream()?;
-        let model = fitted?;
-        if let Some(outcome) = stream.source.take_selection_outcome() {
-            report_matches(outcome.matched_unique, outcome.requested_unique);
-        }
-        Ok(model)
-    }
-
-    /// Says where the variants of a VCF lie, once it has been read to its end.
-    fn report_stream(&mut self) -> Result<(), MapDriverError> {
-        match self.dataset {
-            GenotypeDataset::Variants(vcf) if std::mem::take(&mut self.stream_unreported) => {
-                report_left_out(vcf.chromosomes())
-            }
-            _ => Ok(()),
-        }
-    }
+    let options = FitOptions {
+        variant_keys: Some(keys),
+        variant_statistics: statistics,
+        ..options
+    };
+    let mut source = fileset.source(variants, people.as_deref());
+    Ok(HwePcaModel::fit(&mut source, request.components, options)?)
 }
 
-/// What a variant's calls have to be like for the fit to use it.
-#[derive(Clone, Copy)]
-struct Filters {
-    maf: Option<f64>,
-    geno: Option<f64>,
+/// The places of an evenly spaced `budget` of the variants, or of all where there are no more.
+///
+/// The leading axes are a property of the cohort. A few hundred thousand variants
+/// estimate them as well as several million do, in proportionally less time: reading,
+/// covariance and loadings all scale with the variants. What thinning does not do is
+/// help a projection, which can use only the variants the model was fitted on.
+///
+/// The variants are evenly spaced because the first ones would be one end of the
+/// genome, and a random draw would make the model depend on a seed for no benefit.
+/// With `--ld` they are no longer neighbours, so a window counted in sites spans far
+/// more of the genome than it seems to; a window in base pairs keeps its meaning.
+fn evenly_spaced(available: usize, budget: usize) -> Vec<usize> {
+    let budget = budget.min(available);
+    eprintln!("Marker budget: {budget} of {available} variants");
+    (0..budget).map(|slot| slot * available / budget).collect()
 }
 
-impl Filters {
-    fn keep_everything(self) -> bool {
-        self.maf.is_none() && self.geno.is_none()
+/// Leaves out the people who miss more than the share `most` of `variants` calls.
+fn screen_people(
+    people: &mut Option<Vec<usize>>,
+    missing: &[usize],
+    variants: usize,
+    most: f64,
+) -> Result<(), MapDriverError> {
+    let allowed = most * variants as f64;
+    let passing: Vec<usize> = (0..missing.len())
+        .filter(|&person| missing[person] as f64 <= allowed)
+        .collect();
+    eprintln!(
+        "Sample missingness QC: {} of {} samples kept, by {variants} variants",
+        passing.len(),
+        missing.len()
+    );
+    if passing.is_empty() {
+        return Err(refused("sample missingness QC removed every retained sample"));
     }
-
-    /// Whether a variant stays that has `calls` calls among `people`, of `copies` copies
-    /// together.
-    fn keep(self, copies: f64, calls: usize, people: usize) -> bool {
-        let missing = (people - calls) as f64;
-        let frequency = (copies / (2.0 * calls as f64)).clamp(0.0, 1.0);
-        self.geno.is_none_or(|most| missing <= most * people as f64)
-            && self
-                .maf
-                .is_none_or(|least| calls > 0 && frequency.min(1.0 - frequency) >= least)
-    }
-
-    /// Which of the variants stay whose calls `values` holds one after the other.
-    fn keep_each(self, values: &[f64], people: usize) -> Vec<bool> {
-        values
-            .par_chunks(people)
-            .map(|calls| {
-                let present = calls.iter().filter(|call| call.is_finite());
-                self.keep_everything() || self.keep(present.clone().sum(), present.count(), people)
-            })
-            .collect()
-    }
+    *people = match people.take() {
+        Some(people) => Some(pick(&people, &passing)),
+        None => (passing.len() < missing.len()).then_some(passing),
+    };
+    Ok(())
 }
 
-/// The variants of a VCF or BCF that pass the filters. Nothing can choose them before the
-/// file has been read, so every pass goes by their calls again.
-struct Screened {
-    source: DatasetBlockSource,
+/// The places of the variants that pass the filters, and their statistics where the pass over them gave
+/// these.
+fn screen_variants(
+    source: &mut dyn VariantBlockSource,
     filters: Filters,
-    /// Of the variants that passed, collected in the first pass.
-    keys: Vec<VariantKey>,
-    /// How many passed, known after the first pass. LD windows are sized by it.
-    passed: Option<usize>,
+    progress: Progress,
+) -> Result<(Vec<usize>, Option<VariantStatistics>), MapDriverError> {
+    let (people, variants) = (source.n_samples(), source.n_variants());
+    let stage = progress.start(Stage::VariantQc, variants);
+    let mut statistics = None;
+    let mut passing = Vec::new();
+    if let Some(packed) = source.hard_call_packed() {
+        let moments = packed
+            .all_moments(people, &stage)
+            .ok_or(HwePcaError::InvalidInput(NOT_IN_PACKED_CALLS))?;
+        stage.finish(moments.len());
+        passing.extend((0..moments.len()).filter(|&variant| {
+            let (copies, _, calls) = moments[variant];
+            filters.keep(copies, calls, people)
+        }));
+        statistics = Some(VariantStatistics::from_moments(&pick(&moments, &passing)));
+    } else {
+        source.for_each_block(scan_width(people), &stage, &mut |first, values| {
+            let kept: Vec<bool> = values
+                .par_chunks(people)
+                .map(|calls| {
+                    let (copies, calls) = sum_and_count(calls);
+                    filters.keep(copies, calls, people)
+                })
+                .collect();
+            passing.extend((0..kept.len()).filter(|&at| kept[at]).map(|at| first + at));
+            Ok(())
+        })?;
+    }
+    eprintln!("Variant QC: {} of {variants} variants kept", passing.len());
+    if passing.is_empty() {
+        return Err(refused("variant QC removed every selected variant"));
+    }
+    Ok((passing, statistics))
 }
 
-impl Screened {
-    fn new(source: DatasetBlockSource, filters: Filters) -> Self {
-        Self {
-            source,
-            filters,
-            keys: Vec::new(),
-            passed: None,
-        }
+/// Fits a model to a VCF or BCF, whose variants are known once it has been read: its filters go by the
+/// calls of each pass.
+fn fit_vcf(
+    vcf: &VcfLikeDataset,
+    request: &FitRequest,
+    list: Option<VariantFilter>,
+    people: &mut Option<Vec<usize>>,
+    options: FitOptions,
+) -> Result<HwePcaModel, MapDriverError> {
+    // To know the variants takes the very pass that the budget is there to avoid.
+    if request.markers.is_some() {
+        return Err(refused(
+            "--markers needs an indexed genotype source (PLINK/PGEN); for a streamed VCF/BCF, thin the variant list passed to --list instead",
+        ));
     }
-}
-
-impl VariantBlockSource for Screened {
-    type Error = GenotypeIoError;
-
-    fn n_samples(&self) -> usize {
-        self.source.n_samples()
+    let autosomes_only = !request.all_chromosomes && list.is_none();
+    let mut stream = vcf.stream(list.as_ref(), autosomes_only);
+    people.iter().for_each(|people| stream.choose_people(people));
+    // Where the variants lie is said first, as it may be why there are none.
+    let report = || match autosomes_only {
+        true => report_left_out(vcf.chromosomes().iter().cloned()),
+        false => Ok(()),
+    };
+    if let Some(most) = request.mind {
+        let counted = missing_calls(&mut stream, options.progress);
+        report()?;
+        let (missing, count) = counted?;
+        screen_people(people, &missing, count, most)?;
+        people.iter().for_each(|people| stream.choose_people(people));
     }
-
-    fn n_variants(&self) -> usize {
-        self.passed.unwrap_or_else(|| self.source.n_variants())
+    stream.filters = Filters { maf: request.maf, geno: request.geno };
+    let fitted = fit_stream(&mut stream, request.components, options, genotype_store_budget_bytes());
+    if request.mind.is_none() {
+        report()?;
     }
-
-    fn reset(&mut self) -> Result<(), GenotypeIoError> {
-        if self.passed.is_none() {
-            self.keys.clear();
-        }
-        self.source.reset()
+    let model = fitted?;
+    if let Some(list) = &list {
+        report_matches(stream.matched, list.requested_unique());
     }
-
-    fn next_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, GenotypeIoError> {
-        let people = self.n_samples();
-        let mut filled = 0;
-        while filled < max_variants {
-            let unfilled = &mut storage[filled * people..];
-            let read = self
-                .source
-                .next_block_into(max_variants - filled, unfilled)?;
-            if read == 0 {
-                self.passed = self.passed.or(Some(self.keys.len()));
-                break;
-            }
-            let block_keys = self.source.block_variant_keys().unwrap_or_default();
-            let kept = self.filters.keep_each(&unfilled[..read * people], people);
-            let mut to = 0;
-            for from in (0..read).filter(|&at| kept[at]) {
-                if to < from {
-                    unfilled.copy_within(from * people..(from + 1) * people, to * people);
-                }
-                if self.passed.is_none() {
-                    self.keys.extend(block_keys.get(from).cloned());
-                }
-                to += 1;
-            }
-            filled += to;
-        }
-        Ok(filled)
-    }
-
-    fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
-        self.source.progress_bytes()
-    }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        self.source.progress_variants()
-    }
+    Ok(model)
 }
 
 /// How many calls each person misses, and among how many variants.
 fn missing_calls(
-    source: &mut DatasetBlockSource,
+    source: &mut dyn VariantBlockSource,
     progress: Progress,
 ) -> Result<(Vec<usize>, usize), HwePcaError> {
-    source.reset().map_err(HwePcaError::from_source)?;
     let people = source.n_samples();
     let stage = progress.start(Stage::SampleQc, source.n_variants());
     if let Some(packed) = source.hard_call_packed() {
@@ -518,10 +344,10 @@ fn missing_calls(
         return Ok((missing, packed.n_variants()));
     }
     let mut missing = vec![0; people];
-    let variants = for_each_block(source, scan_width(people), &stage, |_, values| {
+    let variants = source.for_each_block(scan_width(people), &stage, &mut |_, values| {
         for calls in values.chunks_exact(people) {
             for (missing, call) in missing.iter_mut().zip(calls) {
-                *missing += usize::from(!call.is_finite());
+                *missing += usize::from(call.is_nan());
             }
         }
         Ok(())
@@ -539,7 +365,7 @@ fn scan_width(people: usize) -> usize {
 ///
 /// The file has been read to its end either way, which settles what a list matched in it.
 fn fit_stream(
-    stream: &mut Screened,
+    stream: &mut VariantStream<'_>,
     components: usize,
     options: FitOptions,
     budget_bytes: usize,
@@ -547,9 +373,9 @@ fn fit_stream(
     let people = stream.n_samples();
     let expected = stream.n_variants();
     let mut store = Some(GenotypeStore::new(people, expected, budget_bytes));
-    stream.reset().map_err(HwePcaError::from_source)?;
+    stream.keys = Some(Vec::new());
     let stage = options.progress.start(Stage::Genotypes, expected);
-    let variants = for_each_block(stream, scan_width(people), &stage, |_, values| {
+    let variants = stream.for_each_block(scan_width(people), &stage, &mut |_, values| {
         store = store
             .take()
             .and_then(|mut store| store.push(values).then_some(store));
@@ -559,7 +385,7 @@ fn fit_stream(
         return Err(HwePcaError::InvalidInput(NO_VARIANTS).into());
     }
     let options = FitOptions {
-        variant_keys: Some(std::mem::take(&mut stream.keys)),
+        variant_keys: stream.keys.take(),
         ..options
     };
     if let Some(mut store) = store {
@@ -577,8 +403,9 @@ fn pick<T: Clone>(items: &[T], positions: &[usize]) -> Vec<T> {
     positions.iter().map(|&at| items[at].clone()).collect()
 }
 
-fn read_variant_list(path: &Path) -> Result<VariantFilter, MapDriverError> {
-    VariantFilter::from_file(path).map_err(|error| {
+/// The places that a list names, on chromosomes 1 to 22 unless it is `all_chromosomes`.
+fn read_variant_list(path: &Path, all_chromosomes: bool) -> Result<VariantFilter, MapDriverError> {
+    let mut list = VariantFilter::from_file(path).map_err(|error| {
         let path = path.display();
         refused(match error {
             VariantListError::Io(error) => format!("Failed to read variant list {path}: {error}"),
@@ -586,7 +413,12 @@ fn read_variant_list(path: &Path) -> Result<VariantFilter, MapDriverError> {
                 format!("Failed to parse variant list {path} (line {line}): {message}")
             }
         })
-    })
+    })?;
+    if !all_chromosomes {
+        report_left_out(list.chromosomes().map(|chrom| (chrom, 1)))?;
+        list.retain_autosomes();
+    }
+    Ok(list)
 }
 
 fn report_matches(matched: usize, requested: usize) {
@@ -629,13 +461,10 @@ fn report_left_out(
 
 /// Says what is fitted, on how many threads, and which switches change it.
 fn report_request(request: &FitRequest, dataset: &GenotypeDataset) {
-    let variants = dataset
-        .variant_count_hint()
-        .filter(|&count| count > 0)
-        .map_or_else(
-            || "a yet unknown number of".to_string(),
-            |count| count.to_string(),
-        );
+    let variants = match dataset.n_variants() {
+        0 => "a yet unknown number of".to_string(),
+        count => count.to_string(),
+    };
     eprintln!(
         "Genotypes: {} samples at {variants} variants in {}",
         dataset.n_samples(),
