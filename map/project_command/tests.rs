@@ -1,6 +1,8 @@
 use super::*;
 use crate::map::matching::Strand;
+use crate::map::model::HwePcaModel;
 use crate::map::model_calls::TELLING_SNPS;
+use crate::map::io::{GenotypeDataset, SelectionPlan};
 use crate::map::output::save_hwe_model_at;
 use crate::map::project::BLOCK;
 use crate::map::projection_model::testing::{cohort, fitted, key, snps, uniform};
@@ -682,4 +684,115 @@ fn a_dataset_without_the_model_is_refused() {
         refusal.contains("none of the model's 700 variants"),
         "{refusal}"
     );
+}
+
+/// The fitted people land where the fit put them. It took a missing call for the mean, so its
+/// coordinates are `Vᵀy`, and the projection `s` solves `(I - Σ vvᵀ) s = Vᵀy`, the sum over
+/// a person's missing calls.
+#[test]
+fn the_fitted_people_land_where_the_fit_put_them() {
+    const FITTED: usize = 40;
+    for missing in [0.0, 0.1] {
+        let fixture = Fixture::new(snps(VARIANTS));
+        let calls = with_gaps(cohort(FITTED, VARIANTS, 1), missing);
+        let fit = fitted(&calls, fixture.keys.clone(), K);
+        save_hwe_model_at(&fixture.model, &fit).unwrap();
+        let bed = fixture.bed("fitted.bed", &calls, &fixture.keys);
+        let scores = fixture.project(&bed).unwrap().scores;
+        for person in 0..FITTED {
+            let own: Vec<f64> = (0..K).map(|axis| scores[axis * FITTED + person]).collect();
+            let mut taken_for_mean = own.clone();
+            for variant in (0..VARIANTS).filter(|row| calls[row * FITTED + person].is_nan()) {
+                let loading = |axis: usize| fit.variant_loadings()[(variant, axis)];
+                let call: f64 = own.iter().enumerate().map(|(axis, s)| s * loading(axis)).sum();
+                for (axis, sum) in taken_for_mean.iter_mut().enumerate() {
+                    *sum -= loading(axis) * call;
+                }
+            }
+            for (axis, found) in taken_for_mean.into_iter().enumerate() {
+                let expected = fit.sample_scores()[(person, axis)];
+                let size = fit.sample_scores().col(axis).norm_l2();
+                assert!((found - expected).abs() <= 1e-8 * size, "person {person}, PC{}: {found} for {expected}", axis + 1);
+            }
+        }
+    }
+}
+
+/// Coordinates are linear in the calls, so an uncertain dosage needs no weight. A weight by
+/// the imputation quality, which is a statistic of the batch, would move a person with
+/// whoever was imputed beside them.
+#[test]
+fn a_person_lands_in_one_place_in_every_imputation_batch() {
+    let fixture = Fixture::new(snps(VARIANTS));
+    // Sixteenths of a copy, which a file holds exactly.
+    let dosages = |seed: u64| {
+        let mut draw = uniform(seed);
+        (0..VARIANTS).map(|_| (draw() * 33.0).floor() / 16.0).collect::<Vec<f64>>()
+    };
+    let own = dosages(11);
+    let mut places = Vec::new();
+    for (quality, seeds) in [(".", vec![11]), ("DR2=0.9", vec![11, 2, 3]), ("DR2=0.1", vec![4, 5, 11])] {
+        let people: Vec<Vec<f64>> = seeds.iter().map(|&seed| dosages(seed)).collect();
+        let place = people.iter().position(|person| *person == own).unwrap();
+        let calls: Vec<f64> = (0..VARIANTS).flat_map(|at| people.iter().map(move |person| person[at])).collect();
+        let path = fixture.vcf("batch.vcf", &calls, |_, reference, alternate, calls| {
+            let calls: String = calls.iter().map(|call| format!("\t{}:{call}", genotype(call.round()))).collect();
+            Some(format!("{reference}\t{alternate}\t.\t.\t{quality}\tGT:DS{calls}"))
+        });
+        let header = "##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"Dosage\">\n\
+            ##INFO=<ID=DR2,Number=A,Type=Float,Description=\"Imputation quality\">\n##FORMAT";
+        fs::write(&path, fs::read_to_string(&path).unwrap().replacen("##FORMAT", header, 1)).unwrap();
+        let scores = fixture.project(&path).unwrap().scores;
+        places.push((0..K).map(|axis| scores[axis * people.len() + place]).collect::<Vec<f64>>());
+    }
+    assert_eq!(places[0], places[1]);
+    assert_eq!(places[0], places[2]);
+}
+
+/// Records of every kind that plink2 writes, against the `.bed` they were made of.
+#[test]
+fn a_pgen_of_plink2_projects_like_its_bed() {
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata");
+    let dir = tempdir().unwrap();
+    let dataset = GenotypeDataset::open(data.join("ld.bed"), None).unwrap();
+    let mut fit = HwePcaModel::fit_k(&mut dataset.block_source().unwrap(), 2).unwrap();
+    fit.set_variant_keys(Some(dataset.variant_keys_for_plan(&SelectionPlan::All).unwrap()));
+    let model = dir.path().join("model.json");
+    save_hwe_model_at(&model, &fit).unwrap();
+    let [bed, pgen] = ["ld.bed", "ld_p.pgen"].map(|name| {
+        let scores = dir.path().join(name).with_extension("bin");
+        let request = ProjectRequest {
+            genotype_path: data.join(name),
+            model: Some(model.to_string_lossy().into_owned()),
+            scores_path: Some(scores.clone()),
+            ..ProjectRequest::default()
+        };
+        run_project(&request).unwrap();
+        fs::read(scores).unwrap()
+    });
+    assert_eq!(pgen, bed);
+}
+
+#[test]
+fn results_go_beside_the_genotypes_and_a_manifest_names_them() {
+    let fixture = Fixture::new(snps(VARIANTS));
+    let at = |name: &str| fixture.dir.path().join(name);
+    fixture.bed("cohort.v1.bed", &cohort(3, VARIANTS, 2), &fixture.keys);
+    fs::copy(&fixture.model, at("cohort.v1.hwe.json")).unwrap();
+    let request = ProjectRequest {
+        genotype_path: at("cohort.v1"),
+        output_manifest: Some(at("files.json")),
+        ..ProjectRequest::default()
+    };
+    let outputs = run_project(&request).unwrap();
+    assert_eq!(outputs.scores, at("cohort.v1.projection_scores.bin"));
+    let listed: serde_json::Value = serde_json::from_slice(&fs::read(at("files.json")).unwrap()).unwrap();
+    for (name, path) in [
+        ("scores", outputs.scores),
+        ("scores_metadata", outputs.scores_metadata),
+        ("quality", outputs.quality),
+    ] {
+        assert!(path.is_file(), "{}", path.display());
+        assert_eq!(listed[name], *path.to_string_lossy());
+    }
 }
