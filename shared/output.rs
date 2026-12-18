@@ -43,10 +43,11 @@ where
     // Create the temporary file first, and the directory only when that fails:
     // create_dir_all always attempts a mkdir, which on a network filesystem is a
     // server round trip for every output even when the directory already exists.
-    let (temp_path, temp_file) = match create_temp_file(dir, name) {
+    let create = |path: &Path| OpenOptions::new().write(true).create_new(true).open(path);
+    let (temp_path, temp_file) = match create_temporary(dir, name, create) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(dir)?;
-            create_temp_file(dir, name)?
+            create_temporary(dir, name, create)?
         }
         created => created?,
     };
@@ -69,9 +70,13 @@ where
     published
 }
 
-/// Creates `.{name}.{pid}.{nanos}.tmp` in `dir` exclusively, so concurrent
-/// writers of one destination never share a temporary file.
-fn create_temp_file(dir: &Path, name: &OsStr) -> io::Result<(PathBuf, File)> {
+/// Has `create` make `.{name}.{pid}.{nanos}.tmp` in `dir`. It refuses a name that exists, so concurrent
+/// writers of one destination never share a temporary file or folder.
+pub(crate) fn create_temporary<T>(
+    dir: &Path,
+    name: &OsStr,
+    create: impl Fn(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -82,22 +87,15 @@ fn create_temp_file(dir: &Path, name: &OsStr) -> io::Result<(PathBuf, File)> {
         temp_name.push(name);
         temp_name.push(format!(".{pid}.{}.tmp", nanos + u128::from(attempt)));
         let candidate = dir.join(temp_name);
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(file) => return Ok((candidate, file)),
+        match create(&candidate) {
+            Ok(created) => return Ok((candidate, created)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        format!(
-            "Failed to allocate a unique temporary output file in '{}'.",
-            dir.display()
-        ),
+        format!("Failed to allocate a unique temporary name in '{}'.", dir.display()),
     ))
 }
 

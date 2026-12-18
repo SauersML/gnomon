@@ -3,6 +3,7 @@ mod moves;
 pub mod blocks;
 pub(crate) mod budget;
 mod columns;
+mod conversions;
 mod doses;
 pub mod download;
 mod engine;
