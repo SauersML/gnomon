@@ -1,19 +1,11 @@
-## Overview
-The `map` crate implements gnomon's Hardy–Weinberg–standardized PCA pipeline.
-It powers the `gnomon fit` and `gnomon project` subcommands and also offers
-library APIs for model fitting, serialization, and projection. The
-implementation streams genotype data in fixed-width blocks so it can operate on
-everything from small cohorts to biobank-scale datasets, forming the covariance
-only where that is less work than multiplying by the genotypes.
+# Principal components
 
-## Why Hardy–Weinberg scaling?
-Principal component analysis expects comparable per-locus variance. Genotype
-counts drawn from a bi-allelic site follow the Hardy–Weinberg variance
-`2p(1−p)` where `p` is the allele frequency. gnomon centers each locus and
-divides by `√(2p(1−p))`, which keeps well-imputed common and rare variants on
-the same footing without forcing mean imputation up front. This scaling also
-means out-of-sample projections can reuse the same transformation without
-recomputing cohort-specific statistics.
+`gnomon fit` finds the principal components of a panel of genotypes, and `gnomon project`
+places new people on them. Both are also there as library calls.
+
+Each variant is centered on its mean and divided by `√(2p(1−p))`, its standard deviation
+under Hardy–Weinberg proportions at the allele frequency `p`, so that rare and common
+variants count alike. A new person is standardized with the panel's `p`.
 
 ## CLI entry points
 | Command | Purpose | Required input | Primary outputs |
@@ -38,19 +30,10 @@ Required arguments:
 
 Optional arguments:
 
-* `--threads <N>` – Run the fit in a dedicated `N`-worker pool, to match a
-  scheduler allocation or cap a shared machine; without it, Rayon uses the
-  process's available parallelism (its CPU affinity and cgroup quota). The fit
-  prints the active worker count before reading genotypes. The count changes
-  speed, never the answer: every product in the fit runs on row leaves whose
-  size depends only on the matrix shape, so the model and scores are the same
-  bytes at any thread count. Free memory is the same: products take variants in
-  chunks sized by the sample count alone, whatever tile width the memory budget
-  affords, and the budgets that steer the solver (how deep its basis grows,
-  whether it keeps factor images, whether it forms the covariance) follow the
-  machine's memory limit rather than what is free at startup. When less is free
-  than that plan assumes, the fit halves those budgets until they fit and says
-  so on stderr.
+* `--threads <N>` – Use `N` threads, to match a scheduler's allocation or leave room on a
+  shared machine. Without it the fit uses the processors it may run on. The number
+  changes the speed and never the answer: the model and the scores are the same bytes on
+  any number of threads.
 * `--list <PATH>` – Restrict fitting to a variant subset. The file (local or
   remote) should contain two whitespace-separated columns—chromosome and
   1-based position—with an optional header. Any variants that cannot be found
@@ -67,38 +50,18 @@ Optional arguments:
 * `--keep <PATH>` – Restrict fitting to a sample subset. The file holds one
   individual ID (`IID`) per line, the same format `gnomon score --keep` takes;
   blank lines are ignored and an ID that is not in the dataset is an error, not
-  a silent drop. The subset is applied before anything else reads genotypes, so
-  allele frequencies, the `--maf` screen, LD weights and the covariance are all
-  computed from the retained samples alone — a within-ancestry PCA needs no
-  pre-subset callset. Retained samples keep their dataset order, and
-  `samples.tsv` plus the score rows list exactly those samples. Indexed PLINK
-  hard calls keep their physical row indices, so statistics and narrow-block
-  covariance read the retained 2-bit calls directly instead of decoding every
-  full-cohort row into a temporary matrix first.
-* `--markers <N>` – Cap the variants the fit reads, as an evenly spaced
-  subsample of whatever `--list` left. Every stage scales linearly in the
-  variant count. The stride is exact integer arithmetic, not a random draw, so
-  the same request selects the same markers everywhere. A thinned model can only project onto the markers it kept. Needs
-  an indexed source (PLINK/PGEN) — a streamed VCF has no index to stride over —
-  and pairs with `--bp-window` rather than `--sites-window`, since thinned
-  variants are no longer genomic neighbours.
-* `--maf <MAF>` – Retain only variants whose observed minor allele frequency in
-  the fitting cohort is at least `MAF`. The threshold must be between `0` and
-  `0.5`; filtering runs after `--list` and `--keep` selection and before LD
-  weighting or PCA. Indexed PLINK/PGEN inputs are screened once and then reopened
-  through the retained physical-marker selection, so repeated PCA passes keep
-  the packed hard-call path instead of recomputing MAF on every traversal. MAF
-  is counted directly from the packed 2-bit hard calls, including only the
-  physical rows selected by `--keep`; the fitting cohort, not the full callset,
-  therefore defines the observed MAF without materializing decoded genotypes.
-* `--geno <RATE>` – Retain only variants whose observed missing-call fraction
-  in the fitting cohort is at most `RATE`, matching PLINK's threshold
-  convention. The value must be between `0` and `1`; `0` requires complete
-  calls and `1` disables the screen. `--geno` is fused with `--maf` in the same
-  packed 2-bit scan, so combining realistic microarray call-rate and frequency
-  QC does not add another genome traversal. Like MAF, call rate is computed
-  after `--list`, `--markers`, and `--keep`, and the exact retained marker list
-  defines subsequent LD windows and PCA passes.
+  a silent drop. Allele frequencies, the screens, LD weights and components all come
+  from these samples alone, so a PCA within one ancestry needs no file of its own.
+  They keep the order they have in the dataset.
+* `--markers <N>` – Fit at most `N` of the variants that `--list` left, evenly spaced, and
+  the same ones for the same request everywhere. A fit takes time in proportion to its
+  variants. The model can only project onto the ones it kept. This needs a `.bed` or `.pgen`,
+  as a VCF does not say how many variants it has, and goes with `--bp-window` rather than
+  `--sites-window`, since the variants left are no longer neighbours.
+* `--maf <MAF>` – Retain only variants whose minor allele frequency in the samples fitted is
+  at least `MAF`, between `0` and `0.5`.
+* `--geno <RATE>` – Retain only variants of which at most the fraction `RATE` of the calls is
+  missing in the samples fitted. `0` requires complete calls and `1` disables the screen.
 * `--mind <RATE>` – Retain only samples whose missing-call fraction is at most
   `RATE`. The screens run in PLINK's order: `--list` and `--markers`, `--keep`,
   `--mind`, `--geno`, `--maf`. Their thresholds are inclusive.
@@ -141,11 +104,7 @@ sample has a call for and how much noisier that makes it. See
 2. Each variant is centered on its mean and divided by √(2p(1−p)). A missing call
    does not count towards the mean and is 0 afterwards.
 3. `--ld` multiplies each variant by its weight, estimated within its window.
-4. The leading axes are found (see the eigensolver section). The solver multiplies
-   by the covariance once a pass. In a small cohort, up to about 1,900 people for
-   twenty components, the fit forms the covariance in one pass over the genotypes;
-   every other fit only multiplies by the genotypes. The solver, its tests and its
-   answers are the same.
+4. The leading axes are found (see [The eigensolver](#the-eigensolver)).
 5. Components beyond the rank of the data are dropped, and the driver reports how
    many are left.
 
@@ -166,66 +125,37 @@ sample has a call for and how much noisier that makes it. See
   writes (column-major `f64`, `IID` row IDs embedded, `kind = "scores"`), so the
   same readers work on both. Row order matches `samples.tsv`.
 
-  Emitting them here saves a second pass over the genotypes: running
-  `gnomon project` on the fitted samples would recompute numbers the fit
-  already holds.
+The sign of a component means nothing, and rounding would pick it. The fit makes the
+largest loading of each component positive, the first of them on a tie, so that two fits
+of the same data agree in sign.
 
-Every component is stated in one sign. An eigenvector's sign carries no
-information and roundoff picks it, so two fits that agree on every eigenvalue and
-every span can still hand back a component negated. The fit decides by the data
-instead: each component's largest-magnitude loading is positive (the lowest
-variant index wins a tie in magnitude), and the component's sample basis and
-scores are negated with it. Models fitted before this convention may state some
-components in the opposite sign, so comparing PCs across versions can show
-one-time flips; `gnomon project` keeps whatever signs a stored model carries.
+## The eigensolver
 
-## What stays in memory
+A pass over the genotypes is what a fit pays for, and a pass multiplies the covariance
+`C = XXᵀ/(n−1)` by fifty vectors as readily as by one. So the search space grows by a whole
+block of vectors a pass: a randomized block Lanczos method with full reorthogonalization,
+its block `k + min(32, max(8, k/2))` wide for `k` components.
 
-PLINK and PGEN hard calls are multiplied where they lie, at 2 bits a genotype. A
-VCF or BCF is read once, and its genotypes are kept the same way: 2 bits each
-while all of them are hard calls, 8 bytes from the first dosage on. If they do
-not fit in 31% of the available memory, the fit says so and reads the file again
-for every solver pass.
+* **The residual of every component is known after each pass**, without another one, and
+  decides when to stop: at 1e-6 of the component's variance, or 1e-9 where the covariance is
+  formed. Where the passes left cannot bring the next component there, even at four times the
+  rate measured, the fit ends once all are within 1%.
+* **The loadings cost no pass.** `C·Q` is computed as `X(XᵀQ)`, and the loadings are a
+  combination of the `XᵀQ` of all passes. If these do not fit in memory beside the basis,
+  the fit makes one more pass.
+* **A small cohort has its covariance formed**, in one pass, where that is less work: up to 64
+  people for every column of the block, which is 1,920 people for twenty components. The
+  solver and its tests are the same.
 
-## The eigensolver, and why it is block-structured
+The derivation is at the top of `map/blocklanczos.rs`.
 
-The fit's expensive resource is **a traversal of the genotype data**, not
-arithmetic. Everything in the solver follows from that.
-
-`gnomon` never forms the sample covariance `C = XXᵀ/(n−1)` in the streaming
-regime; it exposes only the product `Q ↦ CQ`, evaluated as `X(XᵀQ)` one variant
-tile at a time. Crucially that product costs **one pass whether `Q` has one
-column or fifty** — the pass is spent reading and standardizing genotypes, and
-the extra columns ride along inside the same tile.
-
-A vector-at-a-time Krylov method throws that away. It grows its search space by
-one column per operator application, so a 64-dimensional Krylov space costs 64
-whole-genome passes before restarts, spending the expensive resource to buy the
-cheap one. `map/blocklanczos.rs` replaces it with an adaptive randomized block
-Lanczos: every pass advances every requested component at once.
-
-* **Oversampling.** The block is `k + min(32, max(8, k/2))` columns wide. The
-  guard band beyond `k` is what makes `θ_{k+1}` observable, and extra columns
-  are paid for *inside* a pass while extra depth costs a whole new one.
-* **The projection is free.** The block recurrence's own coefficients assemble
-  `T = KᵀCK` directly, so Rayleigh–Ritz is an eigendecomposition of a few
-  hundred rows — no genotype access at all.
-* **Convergence is measured, not assumed.** The Lanczos identity
-  `CK = KT + Q_{j+1}B_jE_jᵀ` gives every Ritz pair's exact residual
-  `‖Cu − θu‖ = ‖B_j·s_tail‖` from the trailing block, again with no extra pass.
-  That is what makes an adaptive pass count possible instead of a fixed
-  iteration count chosen for someone else's dataset.
-* **The loadings cost no pass either.** Each pass computes `XᵀQ_j` on the way
-  to `CQ_j`, and every Ritz vector is a combination of blocks already applied,
-  so the variant cross-products `XᵀU = Σ_j (XᵀQ_j)·s_j` that the loadings,
-  eigenvalues and scores are refined from are assembled from products the
-  solver already holds. They are kept under the Krylov basis budget; a basis
-  whose products would not fit falls back to one more traversal.
-* **Each axis is judged by its own residual.** The solver goes on until every axis
-  asked for solves `Cu = θu` to 1e-6 of its variance, or to 1e-9 in a cohort small
-  enough to have its covariance formed in memory. Where the passes left cannot
-  bring the next one there, even at four times the rate measured, it ends as soon
-  as every axis does to 1%.
+**Memory.** Hard calls of PLINK files are multiplied where they lie, at 2 bits each. A VCF or
+BCF is read once and kept the same way, at 2 bits a genotype while all of them are hard
+calls, and at 8 bytes from the first dosage on. If that takes more than 31% of the available
+memory, the fit says so and reads the file again in every pass. How large the solver's basis
+may grow, and whether the covariance is formed, follows from the memory of the machine and
+not from what is free, so that a fit gives the same bytes on a busy machine. Where less is
+free than that needs, the fit halves it and says so.
 
 ### Axes past the structure
 
@@ -239,10 +169,9 @@ may mix them differently. The console says where that starts, `hwe_summary.tsv` 
 the count as `determined_components`, and `hwe.json` as `determined`.
 
 The four axes do not depend on how many are asked for. In a large cohort they are at
-roundoff after about eight passes, while the residuals in the bulk fall by about a
-seventh a pass and would need some eighty to reach 1e-6, which is why the solver
-settles for 1% there. An axis that is further off than that at the pass limit
-(`--max-passes`) is not computed, and the fit is refused unless
+roundoff after a few passes, while those in the bulk would take many times as many to reach
+1e-6, which is why the solver settles for 1% there. An axis that is further off than that at
+the pass limit (`--max-passes`) is not computed, and the fit is refused unless
 `--allow-unconverged` is given.
 
 In a small cohort the eigenvalues of the noise lie further apart, so axes of noise
@@ -251,27 +180,6 @@ ancestry.
 
 `benches/parity.py` fits made-up cohorts and holds their axes to PLINK2's, and those of
 small ones, with `--ld` and `--markers` too, to exact ones worked out from the definition.
-
-### The starting vector is not the all-ones vector
-
-Every variant column is centered on its own observed allele frequency, with
-missing calls landing on zero, so each standardized column sums to zero:
-`Xᵀ1 = 0`, and therefore `C·1 = 0` **exactly**. The all-ones vector is precisely
-the sample covariance's null direction, and a Krylov sequence seeded with it —
-`1, C1, C²1, …` — is identically zero in exact arithmetic. Seeding with it
-"works" only because rounding leaves a little noise for the first application to
-amplify into a generic direction, which is a property of the floating-point
-error rather than of the algorithm. The start block is drawn from a fixed
-pseudo-random stream with the constant direction projected out, and the stream is
-fixed so that a fit reproduces bit-for-bit across runs and machines.
-
-### Memory follows the same logic
-
-Genotypes with dosages are decoded into tiles of `n_samples × tile_width` f64s, two
-at a time, so a tile width that is reasonable at a thousand samples would take
-gigabytes at half a million. It is therefore derived from the sample count and the
-machine's memory, and not from measured speed. The products do not depend on it.
-The iterative solver never decodes 2-bit hard calls into such tiles.
 
 ## Projection
 **Coordinates.** With `V` the loadings of the variants a sample has calls for and
@@ -358,13 +266,6 @@ model's positions, which `gnomon model-keys` lists.
 beside it, with the variants sorted by position and everything projection needs in
 the form it is used in. Later runs map it instead of parsing the JSON. It is built
 again whenever the JSON is another one.
-
-## Progress and validation
-The driver reports progress for allele statistics, optional LD weighting, Gram
-matrix construction, and loading computation.  Stored models include
-eigenvalues, explained-variance ratios, sample counts, variant counts (after
-filtering), optional LD weights, and any variant key list. Reloading verifies
-that saved metadata are internally consistent.
 
 ## Correctability diagnostic
 

@@ -61,12 +61,10 @@
 //! # Axes past the structure
 //!
 //! Ask for twenty components of a cohort with four ancestry axes, and sixteen of
-//! them are noise, whose eigenvalues stand a few parts in ten thousand apart. The
-//! data hardly tells such axes from one another, and in a large cohort their
-//! residuals fall by some fourteen percent a pass: eighty passes to the tolerance,
-//! where the four are at roundoff after eight. They are still an answer. Each
-//! carries the variance reported for it, and one basis of the space they share is
-//! as good as another.
+//! them are noise, whose eigenvalues almost touch. The data hardly tells such axes
+//! from one another, and in a large cohort they would take many times the passes that
+//! bring the four to roundoff. They are still an answer. Each carries the variance
+//! reported for it, and one basis of the space they share is as good as another.
 //!
 //! So a run ends when every pair is at the tolerance, or when every pair is within
 //! [`BASIS_RESIDUAL`] and the passes left cannot bring the first one short of the
