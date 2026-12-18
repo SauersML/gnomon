@@ -50,12 +50,12 @@ takes the directory as its score files. The other files are written with `--pane
 | `neighbor_id`, `neighbor_allele`, `neighbor_other_allele` | A listed variant near it |
 | `weight` | How many copies of `missing_allele` one copy of `neighbor_allele` stands for |
 
-`PREFIX.missing.tsv` has one row per missing variant.
+`PREFIX.missing.tsv` has one row per missing variant, and per variant left out because its strand is unknown.
 
 | Column | Meaning |
 | --- | --- |
 | `missing_id`, `missing_allele`, `missing_other_allele` | As in the table of neighbors |
-| `status` | `moved`, `not_predicted` when its neighbors do not help in every group, or `not_in_panel` |
+| `status` | `moved`, `not_predicted` when its neighbors do not help in every group, `not_in_panel`, or `strand_unknown` when its alleles fit on both strands and the score's other rows do not say which |
 | `neighbors` | How many variants its weight moved to |
 | `constant` | The copies that remain for a person with none of the neighbors' counted alleles, on average over the panel |
 | `correlation_<GROUP>` | Correlation of the predicted with the true copies within populations, in people who were not used for the fit; `NA` where the group hardly has the variant |
@@ -66,8 +66,8 @@ those of people who were not used to fit what predicts them.
 | Column | Meaning |
 | --- | --- |
 | `score`, `ancestry`, `people` | The score, the group and how many people of the panel are in it |
-| `weight_missing` | Share of the score's total absolute weight whose variants are not listed |
-| `weight_lost` | Share that is neither listed nor moved |
+| `weight_missing` | Share of the score's total absolute weight whose variants are not listed, or whose strand is unknown |
+| `weight_lost` | The part of it that does not move |
 | `correlation_before`, `correlation_after` | Correlation with the score of all variants within populations, without the missing variants and with their weight moved |
 | `shift_before`, `shift_after` | How far the group's mean moves against the other groups', in standard deviations of the score of all variants |
 

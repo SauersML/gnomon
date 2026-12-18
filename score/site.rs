@@ -550,6 +550,36 @@ mod tests {
             .collect()
     }
 
+    /// The first ten rows of PGS000041 without an inferred other allele, and what Ensembl has at their places
+    /// on GRCh38: the REF and its ALTs.
+    #[test]
+    fn rows_of_a_published_score_fit_on_the_other_strand_alone() {
+        for (id, effect, reference, alternates, allele) in [
+            ("rs7765379", "C", "T", &["G"][..], SiteAllele::Alternate(0)),
+            ("rs9357152", "C", "A", &["G"], SiteAllele::Alternate(0)),
+            ("rs9368699", "G", "T", &["C"], SiteAllele::Alternate(0)),
+            ("rs6906662", "T", "G", &["A"], SiteAllele::Alternate(0)),
+            ("rs6910071", "C", "A", &["G"], SiteAllele::Alternate(0)),
+            ("rs2854050", "T", "G", &["A"], SiteAllele::Alternate(0)),
+            ("rs7775228", "G", "T", &["A", "C"], SiteAllele::Alternate(1)),
+            ("rs13132933", "G", "T", &["C"], SiteAllele::Alternate(0)),
+            ("rs2395175", "T", "G", &["A"], SiteAllele::Alternate(0)),
+            ("rs11581805", "C", "A", &["G"], SiteAllele::Alternate(0)),
+        ] {
+            let rows: Vec<(usize, &str, &str)> = alternates.iter().map(|&alternate| (0, reference, alternate)).collect();
+            let site = Site::new(&rows, true);
+            let written = site.scored(effect, ".");
+            let (effect, other) = on_other_strand(effect, ".").expect("a single base");
+            let turned = site.scored(&effect, &other);
+            assert_eq!((written, turned), (RowMatch::NoVariant, RowMatch::Scores(allele)), "{id}");
+            for strand in [Strand::Written, Strand::Other, Strand::Unknown] {
+                assert_eq!(on_either_strand(written, turned, strand), turned, "{id}");
+            }
+        }
+        assert_eq!(on_other_strand("A", "G/C"), Some(("T".into(), "C/G".into())));
+        assert!(on_other_strand("AC", ".").is_none() && on_other_strand("A", "AC").is_none() && on_other_strand("A", "N").is_none());
+    }
+
     #[test]
     fn trimming_removes_shared_trailing_bases_but_keeps_one_of_each() {
         assert_eq!(trimmed("CA", "CAA"), ("C", "CA"));

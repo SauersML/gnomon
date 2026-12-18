@@ -130,12 +130,18 @@ as it would on the genotypes' strand.
 
 An A/T or C/G row fits on both strands, so its alleles do not say which it is on. The score's other
 rows do: with up to a quarter of them on the other strand, it is taken as written, and from three
-quarters on it is turned. In between nothing tells, and it is left out. PGS000041 is such a score:
-912 of its rows show no allele that the variant has as written, beside 1,138 that do. The same holds
-for a row without a single other allele where the site has both its effect allele and the complement.
+quarters on it is turned. In between nothing tells, and it is left out. PGS000041 seems to be such a
+score: beside 1,138 rows that show they are as written, the PGS Catalog found no other allele for 912,
+and the first ten of these are all on the other strand. The same holds for a row without a single
+other allele where the site has both its effect allele and the complement.
 
-The run says how many rows it turned and how many it left out for this, and `.matched.tsv` says it
-for each score.
+The run says how many variants were turned and how many were left out for this, and `.matched.tsv` says
+it for each score. The share is that among the rows the genotypes hold, so a score with a share close to
+one of the limits can count its A/T and C/G rows with one cohort and not with another.
+
+Versions of gnomon before 18 December 2026 left out every row that is on the other strand, and took A/T and
+C/G rows as written. So a score made by one of them can differ from a new one. Do not put both into one
+analysis: score everybody again with one version.
 
 ## Records that failed a filter
 
@@ -271,6 +277,9 @@ lost, and `PREFIX.missing.tsv` says so. `PREFIX.adapted.tsv` compares each score
 variants, in each ancestry group, before and after, also on people who were not used for the fit.
 
 Of a dominant or recessive row, only the half that counts copies moves.
+
+Rows [on the other strand](#rows-on-the-other-strand) are turned here too, by the panel, or with `--moves` by the
+list and the table. The new scores name every allele as the list does.
 
 ### The table of neighbors
 

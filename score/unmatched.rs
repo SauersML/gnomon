@@ -104,6 +104,35 @@ impl Strands {
     }
 }
 
+/// How many scores a run prints the account of.
+const PRINTED: usize = 5;
+
+/// Prints for each score, given with the number of its rows, how many of them were on the other strand, and
+/// how many may be.
+pub(crate) fn report_strands<'n>(scores: impl Iterator<Item = (&'n String, u64, &'n Strands)>) {
+    let mut scores: Vec<(&String, u64, u64, u64)> = scores
+        .map(|(name, rows, strands)| {
+            let (turned, open) = strands.turned_and_open();
+            (name, rows, turned, open)
+        })
+        .filter(|(_, _, turned, open)| turned + open > 0)
+        .collect();
+    scores.sort_by_key(|(_, _, turned, open)| std::cmp::Reverse(turned + open));
+    for (name, rows, turned, open) in scores.iter().take(PRINTED) {
+        let turned = format!("{turned} of {rows} variants were written on the other strand and were turned");
+        if *open == 0 {
+            eprintln!("> Score '{name}': {turned}.");
+        } else {
+            eprintln!(
+                "> Warning: score '{name}': {turned}; {open} could not be decided and were left out, because their alleles fit on both strands."
+            );
+        }
+    }
+    if scores.len() > PRINTED {
+        eprintln!("> {} more score(s) have variants written on the other strand.", scores.len() - PRINTED);
+    }
+}
+
 /// For each score, all its rows and those naming an allele the genotypes hold, and the strands of these. A
 /// row outside the score's region is in none.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -114,9 +143,6 @@ pub struct Coverage {
 }
 
 impl Coverage {
-    /// How many scores a run prints the account of; its file holds them all.
-    const PRINTED: usize = 5;
-
     /// The share of `score`'s absolute weight that its unmatched rows hold. The two sums round
     /// apart, so the counts say when it is nothing or all.
     fn unmatched_share(&self, score: usize) -> f64 {
@@ -151,9 +177,10 @@ impl Coverage {
             }
             Ok(())
         })?;
-        self.report_strands(&scores.iter().map(|score| score.0).collect::<Vec<_>>());
+        let of_scores = scores.iter().zip(&self.all).zip(&self.strands);
+        report_strands(of_scores.map(|((score, all), strands)| (score.0, all.count, strands)));
         scores.sort_by(|a, b| b.3.total_cmp(&a.3));
-        for (name, matched, unmatched, share) in scores.iter().take(Self::PRINTED) {
+        for (name, matched, unmatched, share) in scores.iter().take(PRINTED) {
             eprintln!(
                 "> Score '{name}': the genotypes hold {matched} of its {} rows; the other {unmatched} have {:.1}% of its absolute weight.",
                 matched + unmatched,
@@ -168,30 +195,6 @@ impl Coverage {
         }
         eprintln!("> Matched and unmatched rows of {} score(s) written to {}", scores.len(), path.display());
         Ok(())
-    }
-
-    /// Prints how many rows were on the other strand, and how many may be, of the scores `names`.
-    fn report_strands(&self, names: &[&String]) {
-        let of_rows = |rows: fn((u64, u64)) -> u64| {
-            let counts = self.strands.iter().map(|strands| rows(strands.turned_and_open()));
-            let mut with: Vec<(usize, u64)> = counts.enumerate().filter(|&(_, rows)| rows > 0).collect();
-            with.sort_by_key(|&(score, rows)| (std::cmp::Reverse(rows), score));
-            (with.iter().map(|(_, rows)| rows).sum::<u64>(), with.len(), with.first().map(|&(score, _)| score))
-        };
-        if let (rows, scores, Some(most)) = of_rows(|(turned, _)| turned) {
-            eprintln!(
-                "> Turned {rows} row(s) of {scores} score(s) that name their alleles on the other strand than the genotypes (most: '{}').",
-                names[most]
-            );
-        }
-        if let (rows, scores, Some(most)) = of_rows(|(_, open)| open) {
-            let Strands { written, other, .. } = self.strands[most];
-            eprintln!(
-                "> Warning: Left out {rows} row(s) of {scores} score(s) whose alleles fit on both strands, as A/T and C/G do: the other rows of these scores are partly on one strand and partly on the other, so nothing tells which these are on (most: '{}', with {other} of {} on the other strand).",
-                names[most],
-                written + other
-            );
-        }
     }
 }
 
@@ -435,7 +438,8 @@ mod tests {
         assert_eq!(share(&[], &[]), 0.0);
     }
 
-    /// PGS000041 of the PGS Catalog has 912 rows on the other strand beside 1,138 as written.
+    /// PGS000041 of the PGS Catalog has 1,138 rows that show they are as written, and 912 that seem to be on
+    /// the other strand.
     #[test]
     fn the_rows_that_show_their_strand_tell_that_of_the_others() {
         for (written, other, strand) in [
