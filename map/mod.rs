@@ -1,5 +1,5 @@
 mod absent;
-pub mod blocklanczos;
+mod blocklanczos;
 pub mod correctability;
 pub mod fit;
 pub mod genotypes;
