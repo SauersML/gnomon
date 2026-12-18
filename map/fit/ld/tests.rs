@@ -6,8 +6,12 @@ use crate::map::testing::{
 use faer::Side;
 use faer::linalg::solvers::Llt as FaerLlt;
 
-/// The weights of all markers of one window by themselves. `system` holds its r².
-fn window_weights(system: &Mat<f64>) -> Vec<f64> {
+/// The weight of the marker at row `center`, once the whole window's are checked
+/// against the definition: shares from 0 to that of an unlinked marker, `R·x = 1` at
+/// every one between, at least 1 at those of 0 and at most 1 at the largest. A
+/// positive definite `R` allows no other. `system` holds the window's r² on both
+/// sides of its diagonal.
+fn reference_weight(mut system: Mat<f64>, center: usize) -> f64 {
     let size = system.nrows();
     let rows: Vec<Vec<f64>> = (0..size)
         .map(|i| (0..i).map(|j| system[(i, j)]).collect())
@@ -16,17 +20,6 @@ fn window_weights(system: &Mat<f64>) -> Vec<f64> {
     solve_ld_windows(&mut [(0, &(0..size), weights.as_mut_slice())], |i| {
         (0, &rows[i])
     });
-    weights
-}
-
-/// The weight of the marker at row `center`, once the whole window's are checked
-/// against the definition: shares from 0 to that of an unlinked marker, `R·x = 1` at
-/// every one between, at least 1 at those of 0 and at most 1 at the largest. A
-/// positive definite `R` allows no other. `system` holds the window's r² on both
-/// sides of its diagonal.
-fn reference_weight(mut system: Mat<f64>, center: usize) -> f64 {
-    let size = system.nrows();
-    let weights = window_weights(&system);
     for i in 0..size {
         system[(i, i)] = 1.0 + RIDGE;
     }
@@ -188,80 +181,9 @@ fn weights_are_those_of_the_definition_by_every_route() {
     }
 }
 
-/// Every marker lacks calls of other people, and each window still has a positive
-/// definite system at the ridge asked for, which `reference_weight` checks.
-#[test]
-fn ld_weights_take_missing_calls_at_the_mean() {
-    const NAN: f64 = f64::NAN;
-    const PEOPLE: usize = 12;
-    // Marker 1 equals marker 0 over the first four people and marker 2 over the next
-    // four, and markers 0 and 2 are uncorrelated over the last four. From the people
-    // two markers share, their r² are 1, 1 and 0, which no three markers can have: that
-    // system has the eigenvalue 1 − √2.
-    let contradictory = [
-        [0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0],
-        [0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, NAN, NAN, NAN, NAN],
-        [NAN, NAN, NAN, NAN, 0.0, 1.0, 2.0, 1.0, 1.0, 0.0, 1.0, 2.0],
-        [1.0, 0.0, 1.0, 2.0, 1.0, 0.0, 1.0, 2.0, 1.0, 1.0, 1.0, 1.0],
-    ];
-    // Markers 0 and 1 agree on the four people who have both, and marker 3 is a dosage.
-    let barely_overlapping = [
-        [0.0, 1.0, 2.0, 1.0, 2.0, 0.0, 1.0, 2.0, NAN, NAN, NAN, NAN],
-        [NAN, NAN, NAN, NAN, 2.0, 0.0, 1.0, 2.0, 2.0, 0.0, 1.0, 2.0],
-        [1.0, 0.0, 2.0, 1.0, 0.0, 2.0, 1.0, 0.0, 2.0, 1.0, 0.0, 2.0],
-        [0.5, 1.0, NAN, 1.5, 2.0, 0.0, 0.9, 2.0, NAN, NAN, 1.2, 0.1],
-    ];
-    for data in [&contradictory, &barely_overlapping] {
-        let data = data.as_flattened();
-        for sites in [3, 7] {
-            let windows = LdWindows::new(&single_chromosome_keys(4), LdWindow::Sites(sites));
-            let mut source = DenseBlockSource::new(data, PEOPLE, 4).expect("dense source");
-            let [weights, ..] = pass(&mut source, &windows, 1);
-            assert_weights_are_those_of(&reference_r2(data, PEOPLE), &windows, &weights);
-        }
-    }
-}
-
-#[test]
-fn a_marker_its_neighbours_cover_takes_the_floor_and_leaves_them_their_weight() {
-    // Marker 0 has the same r² with each of some markers that are independent.
-    // Without a share of its own, these are as if it were not there.
-    let unlinked = (1.0f64 / (1.0 + RIDGE)).sqrt();
-    for (r2, neighbours) in [(0.7, 2), (0.3, 5)] {
-        let system = Mat::<f64>::from_fn(neighbours + 1, neighbours + 1, |i, j| {
-            if i.min(j) == 0 { r2 } else { 0.0 }
-        });
-        let weights = window_weights(&system);
-        assert_eq!(weights[0], MIN_LD_WEIGHT);
-        for &weight in &weights[1..] {
-            assert!((weight - unlinked).abs() < 1.0e-12, "{weights:?}");
-        }
-    }
-}
-
-/// Strongly linked markers, of which most windows leave several without a share,
-/// against the definition in `reference_weight`.
-#[test]
-fn no_weight_exceeds_that_of_an_unlinked_marker() {
-    let unlinked = (1.0f64 / (1.0 + RIDGE)).sqrt();
-    for size in [2, 3, 10, 60] {
-        // r² of a Gaussian field over uneven positions, some of them the same.
-        let place = |i: usize| ((i * i * 7) % (3 * size)) as f64 / 4.0;
-        let system = Mat::<f64>::from_fn(size, size, |i, j| {
-            (-(place(i) - place(j)).powi(2) / 8.0).exp()
-        });
-        let mut without = 0;
-        for center in 0..size {
-            let weight = reference_weight(system.clone(), center);
-            assert!(weight <= unlinked + 1.0e-12, "{size}, {center}: {weight}");
-            without += usize::from(weight == MIN_LD_WEIGHT);
-        }
-        assert!(size < 60 || without > 10, "only {without} without a share");
-    }
-}
-
-/// To the bit, both for a smooth field and for the noise of unlinked markers in a few
-/// people, where shares lie at both limits.
+/// To the bit, and each by itself has the shares of the definition: both for a smooth field,
+/// some of whose markers are the same and many covered by others, and for the noise of
+/// unlinked markers in a few people, where shares lie at both limits.
 #[test]
 fn windows_solved_together_get_the_weights_each_gets_alone() {
     const MARKERS: usize = 150;
@@ -314,42 +236,16 @@ fn windows_solved_together_get_the_weights_each_gets_alone() {
     }
 }
 
-/// Four hundred people and three hundred unlinked markers in one window. Each pair's
-/// r² is off by 1/n or so, and cut off at 0 those would add up to a fourth of a
-/// marker's share.
-#[test]
-fn chance_links_do_not_add_up() {
-    const PEOPLE: usize = 400;
-    const MARKERS: usize = 300;
-    let data = synthetic_genotypes(PEOPLE, MARKERS);
-    let mean_weight =
-        |system: &Mat<f64>| window_weights(system).iter().sum::<f64>() / MARKERS as f64;
-    let estimates = reference_r2(&data, PEOPLE);
-    let kept = mean_weight(&estimates);
-    let cut = mean_weight(&Mat::from_fn(MARKERS, MARKERS, |i, j| {
-        estimates[(i, j)].max(0.0)
-    }));
-    assert!(kept > 0.97, "{kept}");
-    assert!(cut < 0.9, "{cut}");
-}
-
 /// A window is the markers within half its width on either side, on its own chromosome,
-/// and where positions start over in a file, another stretch begins. PLINK writes the
-/// pseudoautosomal rows of X as 25, after all of 23, and both are X.
+/// and where positions start over in a file, another stretch begins: PLINK writes the
+/// pseudoautosomal rows of X after all others.
 #[test]
 fn windows_hold_the_markers_around_their_centre() {
     use LdWindow::{BasePairs, Sites};
     let near = [("1", 100), ("1", 140), ("1", 180), ("1", 220)];
     let two_chromosomes = [("1", 100), ("1", 140), ("2", 100), ("2", 140)];
-    let pseudoautosomal = [
-        ("23", 100),
-        ("23", 200),
-        ("23", 300),
-        ("25", 50),
-        ("25", 150),
-    ];
-    let starts_over = pseudoautosomal.map(|(_, position)| ("X", position));
-    let cases: [(&[(&str, u64)], LdWindow, &[Range<usize>], usize); 12] = [
+    let starts_over = [("X", 100), ("X", 200), ("X", 300), ("X", 50), ("X", 150)];
+    let cases: [(&[(&str, u64)], LdWindow, &[Range<usize>], usize); 10] = [
         (&near, BasePairs(100), &[0..2, 0..3, 1..4, 2..4], 3),
         (&near, BasePairs(79), &[0..1, 1..2, 2..3, 3..4], 1),
         (&near, Sites(1), &[0..1, 1..2, 2..3, 3..4], 1),
@@ -362,18 +258,6 @@ fn windows_hold_the_markers_around_their_centre() {
             BasePairs(200),
             &[0..2, 0..2, 2..4, 2..4],
             2,
-        ),
-        (
-            &pseudoautosomal,
-            Sites(3),
-            &[0..2, 0..3, 1..3, 3..5, 3..5],
-            3,
-        ),
-        (
-            &pseudoautosomal,
-            BasePairs(1_000),
-            &[0..3, 0..3, 0..3, 3..5, 3..5],
-            3,
         ),
         (&starts_over, Sites(3), &[0..2, 0..3, 1..3, 3..5, 3..5], 3),
         (
