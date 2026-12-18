@@ -1,5 +1,5 @@
 use super::fit::compute_variant_statistics;
-use super::genotypes::{DenseBlockSource, HardCallPacked, VariantBlockSource};
+use super::genotypes::{ChosenPeople, DenseBlockSource, HardCallPacked, VariantBlockSource};
 use super::model::{HwePcaModel, HweScaler};
 use super::progress::{Progress, Stage, StageProgress};
 use super::store::pack_calls;
@@ -29,7 +29,7 @@ pub(super) struct DirectPackedSource<'a> {
     bytes_per_variant: usize,
     n_variants: usize,
     match_kinds: Option<Vec<MatchKind>>,
-    sample_selection: Option<Vec<usize>>,
+    people: Option<ChosenPeople>,
 }
 
 impl<'a> DirectPackedSource<'a> {
@@ -48,7 +48,7 @@ impl<'a> DirectPackedSource<'a> {
             bytes_per_variant,
             n_variants,
             match_kinds: None,
-            sample_selection: None,
+            people: None,
         }
     }
 
@@ -62,7 +62,7 @@ impl<'a> DirectPackedSource<'a> {
         assert!(!sample_selection.is_empty());
         assert!(sample_selection.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(sample_selection.last().copied().unwrap() < self.inner.n_samples());
-        self.sample_selection = Some(sample_selection);
+        self.people = Some(ChosenPeople::new(sample_selection, self.bytes_per_variant));
         self
     }
 }
@@ -71,9 +71,9 @@ impl VariantBlockSource for DirectPackedSource<'_> {
     type Error = Infallible;
 
     fn n_samples(&self) -> usize {
-        self.sample_selection
-            .as_deref()
-            .map_or_else(|| self.inner.n_samples(), <[usize]>::len)
+        self.people
+            .as_ref()
+            .map_or_else(|| self.inner.n_samples(), |people| people.numbers().len())
     }
 
     fn n_variants(&self) -> usize {
@@ -89,7 +89,7 @@ impl VariantBlockSource for DirectPackedSource<'_> {
         max_variants: usize,
         storage: &mut [f64],
     ) -> Result<usize, Self::Error> {
-        let Some(selection) = self.sample_selection.as_deref() else {
+        let Some(selection) = self.people.as_ref().map(ChosenPeople::numbers) else {
             return self.inner.next_block_into(max_variants, storage);
         };
         let physical_n_samples = self.inner.n_samples();
@@ -105,12 +105,8 @@ impl VariantBlockSource for DirectPackedSource<'_> {
     }
 
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
-        let mut view = HardCallPacked::new(&self.packed, self.bytes_per_variant, self.n_variants);
-        view.match_kinds = self.match_kinds.clone();
-        Some(match self.sample_selection.as_deref() {
-            Some(rows) => view.with_sample_selection(rows),
-            None => view,
-        })
+        let view = HardCallPacked::new(&self.packed, self.bytes_per_variant, self.n_variants);
+        Some(view.of_variants(None, self.match_kinds.as_deref()).of_people(self.people.as_ref()))
     }
 }
 

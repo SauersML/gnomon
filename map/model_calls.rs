@@ -4,6 +4,7 @@
 //! `.bed`, a `.pgen` and a VCF of the same calls.
 
 use super::absent::Census;
+use super::genotypes::packed_counts;
 use super::matching::{Conventions, Match, Matcher, resolve};
 use super::project::{BLOCK, Projector, Rows};
 use super::projection_model::ProjectionModel;
@@ -236,7 +237,7 @@ impl Held {
                     .zip(rows)
                     .map(|(codes, row)| {
                         codes.copy_from_slice(&bytes[row * stride..][..*stride]);
-                        count_codes(codes, people)
+                        packed_counts(codes, None, people).expect("a row holds everyone")
                     })
                     .collect()
             }
@@ -288,22 +289,6 @@ impl Held {
 fn rows_of<'a, T>(held: &'a [T], width: usize, matches: &[Match]) -> Vec<&'a [T]> {
     let row = |found: &Match| &held[found.source * width..][..width];
     matches.iter().map(row).collect()
-}
-
-/// How many of the people in a `.bed` row have no, one and two copies.
-fn count_codes(codes: &[u8], people: usize) -> [usize; 3] {
-    let mut counts = [0; 3];
-    for (at, &codes) in codes.iter().enumerate() {
-        let used = match people - 4 * at {
-            rest @ 1..4 => 0x55 >> (8 - 2 * rest),
-            _ => 0x55,
-        };
-        let (low, high) = (codes & used, codes >> 1 & used);
-        counts[0] += (used & !(high | low)).count_ones() as usize;
-        counts[1] += (high & !low).count_ones() as usize;
-        counts[2] += (high & low).count_ones() as usize;
-    }
-    counts
 }
 
 /// How many people have no, one and two copies, by the nearest of these.

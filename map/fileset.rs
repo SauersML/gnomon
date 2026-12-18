@@ -5,7 +5,7 @@
 //! where they lie, and others from memory, downloaded or decoded once. Only rows that do not fit there
 //! are read again in each pass, a block at a time.
 
-use super::genotypes::{HardCallPacked, VariantBlockSource, build_sample_byte_masks, for_each_packed_masked_code};
+use super::genotypes::{ChosenPeople, HardCallPacked, VariantBlockSource};
 use super::io::{SampleRecord, Selecting, SelectionPlan, chosen_people};
 use super::store::{COPIES, unpack_calls};
 use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
@@ -160,8 +160,8 @@ pub struct FilesetBlockSource {
     selection: Option<Vec<usize>>,
     /// How each of them matched a list: a swapped one's dosages count its first allele.
     kinds: Option<Vec<MatchKind>>,
-    /// The people it gives and, for each byte of a row, which of its four calls are theirs. `None` for all.
-    people: Option<(Vec<usize>, Vec<u8>)>,
+    /// The people it gives, or `None` for everyone.
+    people: Option<ChosenPeople>,
     /// Whether the rows it gives take at most a quarter of the memory that was free.
     fits: bool,
     held: Option<HeldRows>,
@@ -234,11 +234,8 @@ impl FilesetBlockSource {
 
     /// Leaves everyone out but the people numbered `people`, which ascend.
     pub(crate) fn select_samples(&mut self, people: Vec<usize>) -> Result<(), PipelineError> {
-        let with_masks = |people: Vec<usize>| {
-            let masks = build_sample_byte_masks(self.rows.stride(), &people).expect("a row holds the last of them");
-            (people, masks)
-        };
-        self.people = chosen_people(people, self.rows.people())?.map(with_masks);
+        let chosen = |numbers| ChosenPeople::new(numbers, self.rows.stride());
+        self.people = chosen_people(people, self.rows.people())?.map(chosen);
         self.cursor = 0;
         Ok(())
     }
@@ -248,7 +245,7 @@ impl VariantBlockSource for FilesetBlockSource {
     type Error = PipelineError;
 
     fn n_samples(&self) -> usize {
-        self.people.as_ref().map_or(self.rows.people(), |(people, _)| people.len())
+        self.people.as_ref().map_or(self.rows.people(), |people| people.numbers().len())
     }
 
     fn n_variants(&self) -> usize {
@@ -283,10 +280,7 @@ impl VariantBlockSource for FilesetBlockSource {
             let codes = &codes[place * stride..][..stride];
             match &self.people {
                 None => unpack_calls(codes, copies),
-                Some((_, masks)) => {
-                    for_each_packed_masked_code(codes, masks, people, |person, code| copies[person] = COPIES[usize::from(code)])
-                        .expect("the masks are of these people");
-                }
+                Some(people) => people.for_each_code(codes, |person, code| copies[person] = COPIES[usize::from(code)]),
             }
             if self.kinds.as_ref().is_some_and(|kinds| kinds[start + at] == MatchKind::Swap) {
                 copies.iter_mut().for_each(|copies| *copies = 2.0 - *copies);
@@ -305,14 +299,8 @@ impl VariantBlockSource for FilesetBlockSource {
         self.hold().ok()?;
         let stride = self.rows.stride();
         let (codes, rows, places) = self.packed()?;
-        let packed = match places {
-            Some(places) => HardCallPacked::new_selected(codes, stride, rows, places, self.kinds.as_deref()),
-            None => HardCallPacked::new(codes, stride, rows),
-        };
-        Some(match &self.people {
-            Some((people, masks)) => packed.with_sample_selection_and_masks(people, masks),
-            None => packed,
-        })
+        let packed = HardCallPacked::new(codes, stride, rows).of_variants(places, self.kinds.as_deref());
+        Some(packed.of_people(self.people.as_ref()))
     }
 }
 
@@ -467,7 +455,7 @@ mod tests {
         let told = |copies: &[f64]| copies.iter().map(|copies| if copies.is_nan() { -1.0 } else { *copies }).collect::<Vec<_>>();
         assert_eq!(told(&copies), [0., 1., 2., -1., 2., 1., 0., 0., 2., 1., 0., -1., 2., 1., 99.]);
         source.select_samples(vec![1, 3, 6]).expect("select");
-        assert_eq!(source.hard_call_packed().expect("mapped").sample_selection(), Some(&[1, 3, 6][..]));
+        assert_eq!(source.hard_call_packed().expect("mapped").people().expect("some").numbers(), [1, 3, 6]);
         assert_eq!(source.next_block_into(5, &mut copies).expect("a block"), 2);
         assert_eq!(told(&copies[..6]), [1., -1., 0., 2., 0., 1.]);
         for refused in [vec![], vec![3, 1], vec![1, 7]] {

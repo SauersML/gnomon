@@ -100,14 +100,66 @@ pub(super) fn as_columns(values: &mut [f64], n_samples: usize) -> MatMut<'_, f64
     MatMut::from_column_major_slice_mut(values, n_samples, variants)
 }
 
+/// Some of the people in packed rows.
+pub(crate) struct ChosenPeople {
+    /// Their numbers, which ascend.
+    numbers: Vec<usize>,
+    /// For each byte of a row, which of its four calls are theirs, from the lowest bit on.
+    masks: Vec<u8>,
+}
+
+impl ChosenPeople {
+    /// The people numbered `numbers`, each of whom a row of `bytes_per_variant` holds.
+    pub fn new(numbers: Vec<usize>, bytes_per_variant: usize) -> Self {
+        let mut masks = vec![0u8; bytes_per_variant];
+        for &person in &numbers {
+            masks[person / 4] |= 1 << (person % 4);
+        }
+        Self { numbers, masks }
+    }
+
+    pub fn numbers(&self) -> &[usize] {
+        &self.numbers
+    }
+
+    pub fn masks(&self) -> &[u8] {
+        &self.masks
+    }
+
+    /// Visits the calls of these people in a packed row, each with their place among them. A byte
+    /// of which all four calls are theirs, as most are after ordinary call-rate QC, takes one branch.
+    #[inline(always)]
+    pub fn for_each_code(&self, row: &[u8], mut visit: impl FnMut(usize, u8)) {
+        let mut place = 0;
+        for (&byte, &mask) in row.iter().zip(&self.masks) {
+            if mask == 0b1111 {
+                visit(place, byte & 0b11);
+                visit(place + 1, (byte >> 2) & 0b11);
+                visit(place + 2, (byte >> 4) & 0b11);
+                visit(place + 3, (byte >> 6) & 0b11);
+                place += 4;
+            } else {
+                let mut theirs = mask;
+                while theirs != 0 {
+                    visit(place, (byte >> (theirs.trailing_zeros() * 2)) & 0b11);
+                    theirs &= theirs - 1;
+                    place += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Hard calls at 2 bits, all of them or those of some variants and people.
 pub struct HardCallPacked<'a> {
     data: &'a [u8],
     bytes_per_variant: usize,
     physical_n_variants: usize,
-    selection: Option<Vec<usize>>,
-    pub(super) match_kinds: Option<Vec<MatchKind>>,
-    sample_selection: Option<Vec<usize>>,
-    sample_byte_masks: Option<Vec<u8>>,
+    /// The row of each variant, or `None` where they are the rows one after the other.
+    selection: Option<&'a [usize]>,
+    /// How each variant matched a list: a swapped one's dosages count its first allele.
+    match_kinds: Option<&'a [MatchKind]>,
+    people: Option<&'a ChosenPeople>,
 }
 
 impl<'a> HardCallPacked<'a> {
@@ -118,50 +170,27 @@ impl<'a> HardCallPacked<'a> {
             physical_n_variants: n_variants,
             selection: None,
             match_kinds: None,
-            sample_selection: None,
-            sample_byte_masks: None,
+            people: None,
         }
     }
 
-    pub(crate) fn new_selected(
-        data: &'a [u8],
-        bytes_per_variant: usize,
-        physical_n_variants: usize,
-        selection: &'a [usize],
+    pub(crate) fn of_variants(
+        self,
+        selection: Option<&'a [usize]>,
         match_kinds: Option<&'a [MatchKind]>,
     ) -> Self {
-        Self {
-            data,
-            bytes_per_variant,
-            physical_n_variants,
-            selection: Some(selection.to_vec()),
-            match_kinds: match_kinds.map(<[MatchKind]>::to_vec),
-            sample_selection: None,
-            sample_byte_masks: None,
-        }
+        Self { selection, match_kinds, ..self }
     }
 
-    pub(crate) fn with_sample_selection(mut self, selection: &[usize]) -> Self {
-        self.sample_selection = Some(selection.to_vec());
-        self.sample_byte_masks = build_sample_byte_masks(self.bytes_per_variant, selection);
-        self
-    }
-
-    pub(crate) fn with_sample_selection_and_masks(
-        mut self,
-        selection: &[usize],
-        masks: &[u8],
-    ) -> Self {
-        self.sample_selection = Some(selection.to_vec());
-        self.sample_byte_masks = Some(masks.to_vec());
-        self
+    pub(crate) fn of_people(self, people: Option<&'a ChosenPeople>) -> Self {
+        Self { people, ..self }
     }
 
     pub(crate) fn slice(&self, start: usize, count: usize) -> Option<&[u8]> {
         if count == 0 {
             return Some(&self.data[..0]);
         }
-        let physical_start = if let Some(selection) = self.selection.as_deref() {
+        let physical_start = if let Some(selection) = self.selection {
             let end = start.checked_add(count)?;
             if end > selection.len() {
                 return None;
@@ -191,40 +220,33 @@ impl<'a> HardCallPacked<'a> {
     }
 
     pub(crate) fn n_variants(&self) -> usize {
-        self.selection
-            .as_deref()
-            .map_or(self.physical_n_variants, <[usize]>::len)
+        self.selection.map_or(self.physical_n_variants, <[usize]>::len)
     }
 
     pub(crate) fn match_kind(&self, logical_variant: usize) -> MatchKind {
         self.match_kinds
-            .as_deref()
             .and_then(|kinds| kinds.get(logical_variant))
             .copied()
             .unwrap_or(MatchKind::Exact)
     }
 
-    pub(crate) fn sample_selection(&self) -> Option<&[usize]> {
-        self.sample_selection.as_deref()
+    /// The people whose calls these are, or `None` for everyone in the rows.
+    pub(crate) fn people(&self) -> Option<&'a ChosenPeople> {
+        self.people
     }
 
-    pub(crate) fn sample_byte_masks(&self) -> Option<&[u8]> {
-        self.sample_byte_masks.as_deref()
-    }
-
+    /// `(sum, sum of squares, calls)` of a variant's dosages. `n_samples` is how many people the
+    /// rows hold, where they are everyone.
     pub(crate) fn moments(
         &self,
         logical_variant: usize,
         n_samples: usize,
     ) -> Option<(f64, f64, usize)> {
-        let bytes = self.slice(logical_variant, 1)?;
+        let [none, one, two] = packed_counts(self.slice(logical_variant, 1)?, self.people, n_samples)?;
         let swapped = self.match_kind(logical_variant) == MatchKind::Swap;
-        let (kept, masks) = match (self.sample_selection(), self.sample_byte_masks()) {
-            (Some(selection), Some(masks)) => (selection.len(), Some(masks)),
-            (None, None) => (n_samples, None),
-            _ => return None,
-        };
-        packed_variant_moments(bytes, masks, kept, swapped)
+        let other = if swapped { none } else { two };
+        let (ones, twos) = (one as f64, other as f64);
+        Some((ones + 2.0 * twos, ones + 4.0 * twos, none + one + two))
     }
 
     /// `(sum, sum of squares, calls)` of every variant's dosages.
@@ -291,11 +313,10 @@ impl<'a> HardCallPacked<'a> {
                     Some(left)
                 },
             )?;
-        match self.sample_selection() {
-            Some(selection) if selection.len() == n_samples => selection
-                .iter()
-                .map(|&row| counts.get(row).copied())
-                .collect(),
+        match self.people {
+            Some(people) if people.numbers.len() == n_samples => {
+                people.numbers.iter().map(|&person| counts.get(person).copied()).collect()
+            }
             None if n_samples <= physical => {
                 counts.truncate(n_samples);
                 Some(counts)
@@ -326,26 +347,23 @@ fn packed_word(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(word)
 }
 
-/// `(sum, sum of squares, calls)` of one variant's dosages over its first
-/// `n_samples` rows, or over the `n_samples` rows whose lanes are set in `masks`,
-/// four to a byte. `swap` counts the other allele.
-fn packed_variant_moments(
-    bytes: &[u8],
-    masks: Option<&[u8]>,
-    n_samples: usize,
-    swap: bool,
-) -> Option<(f64, f64, usize)> {
-    if masks.map_or(bytes.len() < n_samples.div_ceil(4), |masks| {
-        masks.len() < bytes.len()
-    }) {
+/// How many people have no, one and two copies in a packed row: `people`, or else the first
+/// `everyone`. `None` where the row does not hold them.
+pub(super) fn packed_counts(
+    row: &[u8],
+    people: Option<&ChosenPeople>,
+    everyone: usize,
+) -> Option<[usize; 3]> {
+    let n_samples = people.map_or(everyone, |people| people.numbers.len());
+    if people.map_or(row.len() < everyone.div_ceil(4), |people| people.masks.len() < row.len()) {
         return None;
     }
     let (mut rows, mut ones, mut twos, mut missing) = (0u32, 0u32, 0u32, 0u32);
-    for (index, chunk) in bytes.chunks(8).enumerate() {
-        let kept = match masks {
+    for (index, chunk) in row.chunks(8).enumerate() {
+        let kept = match people {
             // Lanes 0 to 3 of a byte move to its bits 0, 2, 4 and 6.
-            Some(masks) => {
-                let lanes = packed_word(&masks[8 * index..][..chunk.len()]);
+            Some(people) => {
+                let lanes = packed_word(&people.masks[8 * index..][..chunk.len()]);
                 let pairs = (lanes | (lanes << 2)) & 0x3333_3333_3333_3333;
                 (pairs | (pairs << 1)) & EVEN_BITS
             }
@@ -364,53 +382,7 @@ fn packed_variant_moments(
     if rows as usize != n_samples {
         return None;
     }
-    let calls = rows - missing;
-    if swap {
-        twos = calls - ones - twos;
-    }
-    let (ones, twos) = (f64::from(ones), f64::from(twos));
-    Some((ones + 2.0 * twos, ones + 4.0 * twos, calls as usize))
-}
-
-/// Which of the four calls in each byte of a packed row are those of the people numbered `selection`.
-pub(super) fn build_sample_byte_masks(bytes_per_variant: usize, selection: &[usize]) -> Option<Vec<u8>> {
-    let mut masks = vec![0u8; bytes_per_variant];
-    for &physical in selection {
-        let mask = masks.get_mut(physical / 4)?;
-        *mask |= 1 << (physical % 4);
-    }
-    Some(masks)
-}
-
-/// Visit a packed selected-sample view in physical byte order. A fully retained
-/// byte—the dominant case after ordinary call-rate QC—takes one mask branch and
-/// emits four consecutive logical rows without division, lookup, or gathering.
-#[inline(always)]
-pub(crate) fn for_each_packed_masked_code(
-    bytes: &[u8],
-    masks: &[u8],
-    n_samples: usize,
-    mut visit: impl FnMut(usize, u8),
-) -> Option<()> {
-    let mut logical = 0usize;
-    for (&byte, &mask) in bytes.iter().zip(masks) {
-        if mask == 0b1111 {
-            visit(logical, byte & 0b11);
-            visit(logical + 1, (byte >> 2) & 0b11);
-            visit(logical + 2, (byte >> 4) & 0b11);
-            visit(logical + 3, (byte >> 6) & 0b11);
-            logical += 4;
-        } else {
-            let mut retained = mask;
-            while retained != 0 {
-                let lane = retained.trailing_zeros() as usize;
-                retained &= retained - 1;
-                visit(logical, (byte >> (lane * 2)) & 0b11);
-                logical += 1;
-            }
-        }
-    }
-    (logical == n_samples).then_some(())
+    Some([rows - missing - ones - twos, ones, twos].map(|people| people as usize))
 }
 
 pub struct DenseBlockSource<'a> {

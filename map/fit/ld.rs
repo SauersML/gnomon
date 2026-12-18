@@ -225,7 +225,7 @@ pub(super) fn compute_stats_and_ld_weights<S: VariantBlockSource>(
     // views keep the decoding path.
     let processed = if let Some(packed) = source
         .hard_call_packed()
-        .filter(|packed| packed.sample_selection().is_none())
+        .filter(|packed| packed.people().is_none())
     {
         let processed = packed.n_variants();
         if n_variants_hint > 0 && processed > n_variants_hint {
