@@ -10,6 +10,7 @@ use super::model::HwePcaError;
 use super::progress::StageProgress;
 use super::store::{scale_people, unpack_people};
 use super::variant_filter::{Filters, VariantFilter, VariantKey, sum_and_count};
+use crate::assembly::GenomeBuild;
 use crate::calls::{CallSource, Calls, Chrom, Positions, Sample, SiteBatch, Unit, VariantCalls};
 use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;
@@ -23,6 +24,7 @@ const BATCH_BYTES: usize = 16 << 20;
 pub struct VcfLikeDataset {
     input_path: PathBuf,
     samples: Vec<Sample>,
+    header_build: Option<GenomeBuild>,
     /// The files, with where their records lie once a pass over all of them has kept that.
     calls: Mutex<VariantCalls>,
     /// How many variants lie on each chromosome, once a pass has counted them.
@@ -35,6 +37,7 @@ impl VcfLikeDataset {
         Ok(Self {
             input_path: path.to_path_buf(),
             samples: calls.samples().to_vec(),
+            header_build: calls.build(),
             calls: Mutex::new(calls),
             counted: OnceLock::new(),
         })
@@ -42,6 +45,11 @@ impl VcfLikeDataset {
 
     pub fn samples(&self) -> &[Sample] {
         &self.samples
+    }
+
+    /// The genome build that the files' headers tell, if they do.
+    pub fn header_build(&self) -> Option<GenomeBuild> {
+        self.header_build
     }
 
     /// How many variants the files hold, or 0 where no pass has counted them.

@@ -27,7 +27,8 @@ every file and column. More on each step:
 - **`--out PREFIX`** names the outputs `PREFIX.<name>`, creates missing directories and
   leaves the input's directory alone. Without it, outputs go beside the genotypes, or to
   the working directory for remote genotypes and for `train` and `infer`.
-- **`--build 37|38`** names the genome build. PLINK 2 (`.pgen`) input needs it, and so does such a panel for `adapt`.
+- **`--build 37|38`** names the genome build. Without it, a VCF header's contig lengths or the
+  positions tell it, where they can.
 - **Consumer DNA text files** (23andMe, AncestryDNA) end in `.txt` or `.csv`, or in `.txt.gz` or
   `.csv.gz`. A `.zip` is read too when it holds one such file. They are converted to a PLINK
   fileset, which `score`, `project`, `sex` and `all` share and keep in `<GENOTYPES>.gnomon_cache`,

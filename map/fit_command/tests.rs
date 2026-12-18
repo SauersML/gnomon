@@ -380,16 +380,42 @@ fn a_pgen_is_fitted_from_its_packed_rows() {
     for name in ["ld_p.pgen", "ld_p.pvar", "ld_p.psam"] {
         fs::copy(fixtures.join(name), dir.path().join(name)).unwrap();
     }
-    let genome_build = Some(GenomeBuild::Grch38);
     let pgen = dir.path().join("ld_p.pgen");
-    let dataset = GenotypeDataset::open(&pgen, genome_build).unwrap();
+    let dataset = GenotypeDataset::open(&pgen).unwrap();
     assert!(dataset.source().hard_call_packed().is_some());
     let request = FitRequest {
-        genome_build,
         ld: Some(LdWindow::BasePairs(1_000)),
         ..FitRequest::default()
     };
     fit(&pgen, request).expect("a PGEN fileset with --ld must fit");
+}
+
+/// As stated, or else as the header or the positions tell it, and none where a position contradicts that.
+#[test]
+fn a_model_records_the_build_of_its_genotypes() {
+    let cohort = two_populations();
+    let dir = tempdir().unwrap();
+    let bed = write_plink(&dir, &cohort);
+    let of_38 = vcf_text(&cohort).replace("##contig=<ID=1>", "##contig=<ID=1,length=248956422>");
+    let vcf = write(&dir, "cohort.vcf", of_38);
+    let far = tempdir().unwrap();
+    let bed_of_37 = write_plink(&far, &cohort);
+    let bim = fs::read_to_string(far.path().join("cohort.bim")).unwrap();
+    // Between the ends of chromosome 1 in GRCh38 and in GRCh37.
+    let last = format!("\t{}\t", position(cohort.len() - 1));
+    write(&far, "cohort.bim", bim.replace(&last, "\t249000000\t"));
+    let (grch37, grch38) = (Some(GenomeBuild::Grch37), Some(GenomeBuild::Grch38));
+    for (genotypes, stated, expected) in [
+        (&bed, None, None),
+        (&bed, grch37, Some("GRCh37")),
+        (&vcf, None, Some("GRCh38")),
+        (&bed_of_37, None, Some("GRCh37")),
+        (&bed_of_37, grch38, None),
+    ] {
+        let request = FitRequest { genome_build: stated, ..FitRequest::default() };
+        let fitted = fit(genotypes, request).unwrap();
+        assert_eq!(fitted.model.genome_build(), expected, "{} {stated:?}", genotypes.display());
+    }
 }
 
 #[test]

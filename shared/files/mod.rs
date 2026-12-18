@@ -16,10 +16,6 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Once;
 
-/// Why a `.pgen` without a genome build is refused.
-pub const PGEN_NEEDS_BUILD: &str =
-    "PLINK 2 PGEN input requires an explicit genome build (--build 37 or --build 38)";
-
 /// True for a PLINK 2 genotype table (`.pgen`), local or remote.
 pub fn is_pgen_path(path: &Path) -> bool {
     path.extension().is_some_and(|ext| ext == "pgen")

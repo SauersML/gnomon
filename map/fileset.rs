@@ -251,7 +251,7 @@ mod tests {
     }
 
     fn open(path: &Path) -> FilesetDataset {
-        let dataset = GenotypeDataset::open(path, Some(crate::assembly::GenomeBuild::Grch38));
+        let dataset = GenotypeDataset::open(path);
         let GenotypeDataset::Fileset(fileset) = dataset.expect("open") else {
             panic!("{} is no fileset", path.display());
         };
@@ -394,7 +394,7 @@ mod tests {
         ] {
             write_filesets(&prefix, &rows);
             std::fs::write(member(&prefix, extension), text).expect("write");
-            let refused = GenotypeDataset::open(&prefix, None).err().expect("a refusal").to_string();
+            let refused = GenotypeDataset::open(&prefix).err().expect("a refusal").to_string();
             assert!(refused.contains(expected), "{expected}: {refused}");
         }
     }

@@ -16,7 +16,7 @@ use super::progress::{Progress, Stage};
 use super::store::GenotypeStore;
 use super::variant_filter::{Filters, VariantFilter, VariantListError, sum_and_count};
 use super::vcf::{VariantStream, VcfLikeDataset};
-use crate::assembly::GenomeBuild;
+use crate::assembly::{GenomeBuild, Known, Reach, find_build};
 use crate::calls::Chrom;
 use crate::keep::kept_people;
 use crate::output::{ensure_output_writable, prefixed_path};
@@ -74,7 +74,7 @@ pub fn run_fit(request: &FitRequest) -> Result<PathBuf, MapDriverError> {
         return Err(refused("--markers must retain at least one variant"));
     }
     eprintln!("=== HWE PCA model fitting ===");
-    let dataset = GenotypeDataset::open(&request.genotype_path, request.genome_build)?;
+    let dataset = GenotypeDataset::open(&request.genotype_path)?;
     // Refuse before any pass over the genotypes when the model could not be saved,
     // typically a default location beside read-only inputs.
     let artifact = |name: &str| match &request.output_prefix {
@@ -100,10 +100,11 @@ pub fn run_fit(request: &FitRequest) -> Result<PathBuf, MapDriverError> {
         ld: request.ld,
         ..FitOptions::default()
     };
-    let model = match &dataset {
+    let mut model = match &dataset {
         GenotypeDataset::Fileset(fileset) => fit_fileset(fileset, request, list, &mut chosen, options)?,
         GenotypeDataset::Variants(vcf) => fit_vcf(vcf, request, list, &mut chosen, options)?,
     };
+    record_build(&mut model, request.genome_build, dataset.header_build());
     report_model(&model, request.components);
 
     let kept = chosen.map(|people| pick(dataset.samples(), &people));
@@ -123,6 +124,28 @@ pub fn run_fit(request: &FitRequest) -> Result<PathBuf, MapDriverError> {
         eprintln!("{what}: {}", path.display());
     }
     Ok(model_path)
+}
+
+/// Records the genome build that the variants of `model` are on, if it is known, so that a projection can
+/// refuse genotypes on another one.
+fn record_build(model: &mut HwePcaModel, stated: Option<GenomeBuild>, header: Option<GenomeBuild>) {
+    let mut reach = Reach::default();
+    for key in model.variant_keys().unwrap_or_default() {
+        if let Some(chromosome) = Chrom::parse(&key.chromosome).number() {
+            reach.add(chromosome, key.position);
+        }
+    }
+    let unknown = |why: &str| {
+        eprintln!("> Note: the model records no genome build, so a projection cannot tell when genotypes are on another one: {why}.");
+    };
+    let (build, source) = match find_build(stated.map(|build| (build, "by --build")), header, &reach) {
+        Known::Named(build, source) => (build, source),
+        Known::Only(build, _) => (build, "by how far the chromosomes reach"),
+        Known::Either => return unknown("GRCh37 and GRCh38 both have every position; --build states it"),
+        Known::Neither(why) | Known::AtOdds(why) => return unknown(&why),
+    };
+    eprintln!("Genome build: {build}, {source}");
+    model.set_genome_build(Some(build.to_string()));
 }
 
 /// The numbers of the people that a `--keep` file names, or `None` for everyone.

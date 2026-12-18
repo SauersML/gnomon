@@ -829,7 +829,7 @@ fn assert_same_dosages(a: &Path, b: &Path) {
     use crate::map::progress::{Progress, Stage};
 
     let read = |path: &Path| -> (usize, Vec<u64>) {
-        let dataset = crate::map::io::GenotypeDataset::open(path, None).unwrap();
+        let dataset = crate::map::io::GenotypeDataset::open(path).unwrap();
         let mut bits = Vec::new();
         let silent = Progress::Silent.start(Stage::Genotypes, 0);
         let read = dataset.source().for_each_block(256, &silent, &mut |_, values| {

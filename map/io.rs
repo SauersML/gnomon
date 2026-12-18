@@ -7,7 +7,6 @@ use super::output::default_output_path;
 use super::vcf::VcfLikeDataset;
 use crate::assembly::GenomeBuild;
 use crate::calls::{Named, Sample, named};
-use crate::files::PGEN_NEEDS_BUILD;
 use crate::pipeline_error::PipelineError;
 use std::path::{Path, PathBuf};
 
@@ -19,11 +18,10 @@ pub enum GenotypeDataset {
 impl GenotypeDataset {
     /// Opens the genotypes at `path`, local or remote: PLINK filesets by any of their files or by their
     /// prefix, a VCF or BCF file, or a directory of either.
-    pub fn open(path: &Path, genome_build: Option<GenomeBuild>) -> Result<Self, PipelineError> {
+    pub fn open(path: &Path) -> Result<Self, PipelineError> {
         let directory = path.is_dir().then_some(path);
         Ok(match named(path)? {
             Named::Bed(prefixes) => Self::Fileset(FilesetDataset::of_beds(&prefixes, directory)?),
-            Named::Pgen(_) if genome_build.is_none() => return Err(PipelineError::Io(PGEN_NEEDS_BUILD.to_string())),
             Named::Pgen(prefixes) => Self::Fileset(FilesetDataset::of_pgens(&prefixes, directory)?),
             Named::Variants(path) => Self::Variants(VcfLikeDataset::open(&path)?),
         })
@@ -33,6 +31,14 @@ impl GenotypeDataset {
         match self {
             Self::Fileset(dataset) => dataset.samples(),
             Self::Variants(dataset) => dataset.samples(),
+        }
+    }
+
+    /// The genome build that the header of a VCF or BCF tells, if it does.
+    pub fn header_build(&self) -> Option<GenomeBuild> {
+        match self {
+            Self::Fileset(_) => None,
+            Self::Variants(dataset) => dataset.header_build(),
         }
     }
 

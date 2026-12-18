@@ -185,7 +185,7 @@ fn components_are_those_of_plink2() {
     let values = numbers("eigenval", 0);
     assert_eq!((vectors.len(), values.len()), (240, 3));
 
-    let dataset = GenotypeDataset::open(&fixture, None).expect("the fileset");
+    let dataset = GenotypeDataset::open(&fixture).expect("the fileset");
     for components in [3, 6] {
         let model = HwePcaModel::fit(dataset.source().as_mut(), components, FitOptions::default())
             .expect("a fit");

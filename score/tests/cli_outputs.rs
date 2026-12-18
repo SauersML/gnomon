@@ -674,8 +674,7 @@ fn a_named_member_says_which_fileset_is_scored() -> TestResult {
     let score_of = |genotypes: &Path| {
         let results = tempdir()?;
         let out = results.path().join("scores");
-        let [out_flag, build_flag, build] = ["--out", "--build", "38"].map(OsStr::new);
-        let args = [score.as_os_str(), genotypes.as_os_str(), out_flag, out.as_os_str(), build_flag, build];
+        let args = [score.as_os_str(), genotypes.as_os_str(), OsStr::new("--out"), out.as_os_str()];
         assert_success(&run("score", tmp.path(), &args));
         fs::read_to_string(with_suffix(&out, "sscore"))
     };
@@ -978,24 +977,6 @@ fn a_panel_on_grch37_keeps_the_calls_on_mt() -> TestResult {
     assert_success(&output);
     let scores = fs::read_to_string(dir.path().join("result.sscore"))?;
     assert!(scores.ends_with("sample\t1.0\t0\n"), "{scores}");
-    Ok(())
-}
-
-/// Before it looks for, or downloads, any score.
-#[test]
-fn a_pgen_without_a_build_is_refused_before_the_scores_are_read() -> TestResult {
-    let tmp = tempdir()?;
-    for name in ["cohort.chr22.pgen", "cohort.chr22.pvar", "cohort.chr22.psam"] {
-        fs::write(tmp.path().join(name), "")?;
-    }
-    let no_scores = tmp.path().join("no_scores");
-    fs::create_dir(&no_scores)?;
-    for input in ["cohort.chr22.pgen", "cohort.chr22"] {
-        let input = tmp.path().join(input);
-        let output = run("score", tmp.path(), &[no_scores.as_os_str(), input.as_os_str()]);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success() && stderr.contains("--build 37 or --build 38"), "{stderr}");
-    }
     Ok(())
 }
 

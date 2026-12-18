@@ -115,7 +115,7 @@ pub struct ScoreArgs {
     #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     pub out: Option<PathBuf>,
 
-    /// Genome build of the genotypes: 37 or 38. Required for PLINK 2 (.pgen) input
+    /// Genome build of the genotypes: 37 or 38 [default: found in the input]
     #[arg(long, value_parser = GenomeBuild::parse)]
     pub build: Option<GenomeBuild>,
 
@@ -168,7 +168,7 @@ pub struct AdaptArgs {
     #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     pub out: PathBuf,
 
-    /// Genome build of the panel and the list: 37 or 38. Required for a PLINK 2 (.pgen) panel
+    /// Genome build of the panel and the list: 37 or 38 [default: the one the scores state]
     #[arg(long, value_parser = GenomeBuild::parse)]
     pub build: Option<GenomeBuild>,
 
@@ -209,9 +209,6 @@ fn open_panel(path: &Path, args: &AdaptArgs) -> Result<(Box<dyn CallSource>, Pat
         InputFormat::Plink => {
             let tables = resolve_filesets(path)?;
             if gnomon::files::is_pgen_path(&tables[0]) {
-                if args.build.is_none() {
-                    return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
-                }
                 beside = Some(prefixed_path(&fileset_prefix(&tables[0]), "psam"));
                 Box::new(PgenCalls::open(&tables)?.hard_calls())
             } else {
@@ -309,11 +306,6 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
         InputFormat::Plink => Some(resolve_filesets(&args.genotypes)?),
         InputFormat::Vcf | InputFormat::Bcf | InputFormat::Dtc => None,
     };
-    // Said before a score is downloaded.
-    let pgen = filesets.as_ref().is_some_and(|tables| gnomon::files::is_pgen_path(&tables[0]));
-    if args.build.is_none() && pgen {
-        return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
-    }
     let failed_missing = args.inputs.set_failed_calls_missing;
     let named_after = match &filesets {
         Some(filesets) => fileset_prefix(&filesets[0]),
