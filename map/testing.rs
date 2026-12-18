@@ -5,7 +5,6 @@ use super::progress::{Progress, Stage, StageProgress};
 use super::store::pack_calls;
 use super::variant_filter::{MatchKind, VariantKey};
 use core::fmt;
-use faer::Par;
 use std::convert::Infallible;
 use std::error::Error;
 
@@ -142,7 +141,7 @@ pub(super) fn silent() -> StageProgress {
 pub(super) fn scaler_of(data: &[f64], n_samples: usize) -> HweScaler {
     let n_variants = data.len() / n_samples;
     let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("source");
-    compute_variant_statistics(&mut source, n_variants, Par::Seq, &silent())
+    compute_variant_statistics(&mut source, n_variants, &silent())
         .expect("variant statistics")
         .scaler
 }

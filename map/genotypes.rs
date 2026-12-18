@@ -59,6 +59,8 @@ pub trait VariantBlockSource: Send {
 }
 
 pub(super) const NO_VARIANTS: &str = "the selection and the filters left no variant to fit";
+pub(super) const NOT_IN_PACKED_CALLS: &str =
+    "packed hard-call source contains an invalid variant selection";
 pub(super) const MORE_THAN_HINTED: &str =
     "VariantBlockSource returned more variants than reported hint";
 

@@ -1,66 +1,51 @@
 use super::*;
+use crate::map::fit::ld::tests::reference_r2;
 
+/// Markers with every call, with a few and with most of them missing, and dosages, each
+/// paired with each. 131 samples leave a partial last word.
 #[test]
-fn hard_call_pair_kernels_count_the_same_integers() {
-    // 131 samples leave a partial last word, so padding bits are in play.
-    // Complete markers skip the masking; every pairing of complete, sparsely
-    // missing and mostly missing markers has to come out as counted one by one.
+fn r2_is_that_of_the_definition_however_a_pair_is_counted() {
     const N_SAMPLES: usize = 131;
-    let column = |seed: usize, missing_every: Option<usize>| -> Vec<f64> {
-        (0..N_SAMPLES)
-            .map(|sample| {
-                if missing_every.is_some_and(|every| (sample * 7 + seed) % every == 0) {
-                    f64::NAN
-                } else {
-                    ((sample * (seed + 3) + seed * seed) % 3) as f64
-                }
-            })
-            .collect()
-    };
-    let planes: Vec<LdBitplanes> = [
-        column(1, None),
-        column(2, None),
-        column(3, Some(11)),
-        column(4, Some(5)),
-        column(5, Some(2)),
-    ]
-    .iter()
-    .map(|values| {
-        let mut planes = LdBitplanes::default();
-        assert!(planes.fill(values));
-        planes
-    })
-    .collect();
-    assert!(planes[1].is_complete(N_SAMPLES));
-    assert!(!planes[2].is_complete(N_SAMPLES));
-
-    let calls = |planes: &LdBitplanes, sample: usize| {
-        let bit = |plane: &[u64]| ((plane[sample / 64] >> (sample % 64)) & 1) as f64;
-        (
-            bit(&planes.present),
-            bit(&planes.het) + 2.0 * bit(&planes.alt),
-        )
-    };
-    for (a, i) in planes.iter().enumerate() {
-        for (b, j) in planes.iter().enumerate() {
-            let mut counted = LdPairSums {
-                count: 0.0,
-                sum_i: 0.0,
-                sum_j: 0.0,
-                cross: 0.0,
-            };
-            for sample in 0..N_SAMPLES {
-                let ((has_i, call_i), (has_j, call_j)) = (calls(i, sample), calls(j, sample));
-                counted.count += has_i * has_j;
-                counted.sum_i += call_i * has_j;
-                counted.sum_j += call_j * has_i;
-                counted.cross += call_i * call_j;
+    let column = |seed: usize, missing_every: Option<usize>, step: f64| {
+        (0..N_SAMPLES).map(move |sample| {
+            if missing_every.is_some_and(|every| (sample * 7 + seed) % every == 0) {
+                f64::NAN
+            } else {
+                ((sample * (seed + 3) + seed * seed + sample / 5) % 3) as f64 * step
             }
-            assert_eq!(
-                hard_call_pair_sums(i, j, N_SAMPLES),
-                counted,
-                "markers {a} and {b}"
-            );
+        })
+    };
+    let data: Vec<f64> = [
+        (1, None, 1.0),
+        (2, None, 1.0),
+        (3, Some(11), 1.0),
+        (4, Some(5), 1.0),
+        (5, Some(2), 1.0),
+        (6, None, 0.7),
+        (7, Some(3), 0.9),
+    ]
+    .into_iter()
+    .flat_map(|(seed, missing_every, step)| column(seed, missing_every, step))
+    .collect();
+    let markers: Vec<Marker> = data.chunks(N_SAMPLES).map(Marker::from_dosages).collect();
+    let expected = reference_r2(&data, N_SAMPLES);
+    for (a, i) in markers.iter().enumerate() {
+        for (b, j) in markers.iter().enumerate() {
+            let off = (i.r2(j, N_SAMPLES) - expected[(a, b)]).abs();
+            assert!(off < 1.0e-12, "markers {a} and {b}: {off:e} off");
         }
     }
+}
+
+/// A marker with one genotype, or with a dosage whose mean is rounded, is linked to
+/// none, and neither is anything in two people.
+#[test]
+fn a_marker_without_variation_is_linked_to_none() {
+    let varied = Marker::from_dosages(&[0.0, 1.0, 2.0, 1.0, 0.0, 2.0, 1.0]);
+    for constant in [0.0, 1.0, 2.0, 0.1, 1.7] {
+        let constant = Marker::from_dosages(&[constant; 7]);
+        assert_eq!(constant.r2(&varied, 7), 0.0);
+    }
+    let pair = Marker::from_dosages(&[0.0, 1.0]);
+    assert_eq!(pair.r2(&pair, 2), 0.0);
 }

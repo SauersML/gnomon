@@ -5,7 +5,6 @@ use crate::map::model::HweScaler;
 use crate::map::testing::{
     INVARIANT_SAMPLES, INVARIANT_VARIANTS, invariant_fit, synthetic_genotypes,
 };
-use faer::MatMut;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -222,14 +221,7 @@ pub(super) fn covariance_operator<'a, S: VariantBlockSource>(
     block_capacity: usize,
     scaler: &'a HweScaler,
 ) -> StandardizedCovarianceOp<'a, S> {
-    StandardizedCovarianceOp::new(
-        source,
-        block_capacity,
-        block_capacity,
-        Par::Seq,
-        scaler,
-        None,
-    )
+    StandardizedCovarianceOp::new(source, block_capacity, block_capacity, scaler, None)
 }
 
 #[test]
@@ -304,16 +296,8 @@ fn subset_fit_matches_a_fit_on_the_pre_subset_matrix() {
 /// of every comparison below mean the same X.
 fn standardized_matrix(model: &HwePcaModel) -> Vec<f64> {
     let mut standardized = synthetic_genotypes(INVARIANT_SAMPLES, INVARIANT_VARIANTS);
-    {
-        let mut block = MatMut::from_column_major_slice_mut(
-            &mut standardized,
-            INVARIANT_SAMPLES,
-            INVARIANT_VARIANTS,
-        );
-        model
-            .scaler()
-            .standardize_block(block.as_mut(), 0..INVARIANT_VARIANTS, Par::Seq);
-    }
+    let scaler = model.scaler();
+    scaler.standardize(&mut standardized, INVARIANT_SAMPLES, 0, None);
     standardized
 }
 
@@ -483,12 +467,8 @@ fn matrix_free_loadings_are_the_variant_cross_products() {
     assert!(components > 0);
 
     let mut standardized = data.clone();
-    {
-        let mut block = MatMut::from_column_major_slice_mut(&mut standardized, SAMPLES, VARIANTS);
-        model
-            .scaler()
-            .standardize_block(block.as_mut(), 0..VARIANTS, Par::Seq);
-    }
+    let scaler = model.scaler();
+    scaler.standardize(&mut standardized, SAMPLES, 0, None);
     let basis = model.sample_basis();
     let loadings = model.variant_loadings();
 

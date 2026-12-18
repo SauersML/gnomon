@@ -3,13 +3,12 @@
 
 use super::variant_filter::VariantKey;
 use core::fmt;
-use faer::{ColMut, ColRef, Mat, MatMut, MatRef, Par, unzip, zip};
+use faer::{Mat, MatRef};
 use rayon::prelude::*;
 use serde::de::Error as DeError;
 use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::error::Error;
-use std::ops::Range;
 
 pub const HWE_VARIANCE_EPSILON: f64 = 1.0e-12;
 pub const HWE_SCALE_FLOOR: f64 = 1.0e-6;
@@ -55,60 +54,28 @@ impl HweScaler {
         &self.scales
     }
 
-    pub(crate) fn standardize_block(
+    /// Standardizes the calls of consecutive variants from `first_variant` on, a missing one
+    /// to 0, and multiplies them by the weights of their variants.
+    pub(super) fn standardize(
         &self,
-        block: MatMut<'_, f64>,
-        variant_range: Range<usize>,
-        par: Par,
+        calls: &mut [f64],
+        n_samples: usize,
+        first_variant: usize,
+        weights: Option<&[f64]>,
     ) {
-        let freqs = &self.frequencies[variant_range.clone()];
-        let scales = &self.scales[variant_range];
-        let standardize = |variant: usize, column: ColMut<'_, f64>| {
-            let mean = 2.0 * freqs[variant];
-            let inv = scales[variant].max(HWE_SCALE_FLOOR).recip();
-            let column = column
-                .try_as_col_major_mut()
-                .expect("a genotype block's columns are contiguous");
-            for value in column.as_slice_mut() {
+        let columns = calls.par_chunks_mut(n_samples).enumerate();
+        columns.for_each(|(at, column)| {
+            let variant = first_variant + at;
+            let mean = 2.0 * self.frequencies[variant];
+            let inv = self.scales[variant].max(HWE_SCALE_FLOOR).recip();
+            let weight = weights.map_or(1.0, |weights| weights[variant]);
+            for value in column {
                 *value = if value.is_finite() {
-                    (*value - mean) * inv
+                    (*value - mean) * inv * weight
                 } else {
                     0.0
                 };
             }
-        };
-        let block = block.subcols_mut(0, freqs.len());
-        if freqs.len() >= 32 && par.degree() > 1 {
-            block
-                .par_col_iter_mut()
-                .enumerate()
-                .for_each(|(variant, column)| standardize(variant, column));
-        } else {
-            for (variant, column) in block.col_iter_mut().enumerate() {
-                standardize(variant, column);
-            }
-        }
-    }
-}
-
-pub(crate) fn apply_ld_weights(
-    block: MatMut<'_, f64>,
-    variant_range: Range<usize>,
-    weights: &[f64],
-) {
-    let start = variant_range.start.min(weights.len());
-    let end = variant_range.end.min(weights.len());
-    if end <= start {
-        return;
-    }
-    let slice = &weights[start..end];
-    let columns = block.subcols_mut(0, slice.len());
-    for (column, &weight) in columns.col_iter_mut().zip(slice.iter()) {
-        if (weight - 1.0).abs() < f64::EPSILON {
-            continue;
-        }
-        zip!(column).for_each(|unzip!(value)| {
-            *value *= weight;
         });
     }
 }
@@ -141,13 +108,10 @@ impl VariantStatistics {
         }
     }
 
-    pub(super) fn push_block(&mut self, block: MatRef<'_, f64>, par: Par) {
-        let moments: Vec<_> = if block.ncols() >= 32 && par.degree() > 1 {
-            block.par_col_iter().map(finite_moments).collect()
-        } else {
-            block.col_iter().map(finite_moments).collect()
-        };
-        self.push_moments(&moments);
+    /// Takes the calls of the next variants, `n_samples` of each.
+    pub(super) fn push_calls(&mut self, calls: &[f64], n_samples: usize) {
+        let columns = calls.par_chunks(n_samples);
+        self.push_moments(&columns.map(finite_moments).collect::<Vec<_>>());
     }
 }
 
@@ -165,13 +129,10 @@ fn finalize_variant_moments(sum: f64, sum_sq: f64, calls: usize) -> (f64, f64, f
     (allele_freq, scale, standardized_sum_sq)
 }
 
-/// `(sum, sum of squares, calls)` over the non-missing values of a column.
-fn finite_moments(column: ColRef<'_, f64>) -> (f64, f64, usize) {
-    let column = column
-        .try_as_col_major()
-        .expect("a genotype block's columns are contiguous");
+/// `(sum, sum of squares, calls)` over the non-missing values of a variant.
+pub(super) fn finite_moments(values: &[f64]) -> (f64, f64, usize) {
     let (mut sum, mut sum_sq, mut calls) = (0.0, 0.0, 0);
-    for value in column.as_slice() {
+    for value in values {
         if value.is_finite() {
             sum += value;
             sum_sq += value * value;

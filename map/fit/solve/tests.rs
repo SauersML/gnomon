@@ -122,15 +122,9 @@ fn forming_the_covariance_changes_no_answer() {
         })
         .collect();
     let mut source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
-    let (statistics, mut covariance) = statistics_and_covariance(
-        &mut source,
-        64,
-        Par::Seq,
-        Progress::Silent,
-        N_VARIANTS,
-        None,
-    )
-    .expect("covariance");
+    let (statistics, mut covariance) =
+        statistics_and_covariance(&mut source, 64, Progress::Silent, N_VARIANTS, None)
+            .expect("covariance");
     let mut operator = covariance_operator(&mut source, 64, &statistics.scaler);
     for components in [3, 8] {
         let params = solver_params(components, N_SAMPLES, None);
@@ -200,7 +194,7 @@ fn a_read_error_inside_a_pass_is_an_error_and_not_a_panic() {
         inner: DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source"),
         traversals: 0,
     };
-    let statistics = compute_variant_statistics(&mut source, 8, Par::Seq, &silent())
+    let statistics = compute_variant_statistics(&mut source, 8, &silent())
         .expect("the first traversal succeeds");
     let mut operator = covariance_operator(&mut source, 8, &statistics.scaler);
     let error = streamed_components(&mut operator, 3, None)

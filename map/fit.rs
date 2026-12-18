@@ -6,7 +6,7 @@ pub mod ld;
 mod solve;
 
 use super::blocklanczos::{BlockOperator, Eigenpairs};
-use super::genotypes::{NO_VARIANTS, VariantBlockSource, as_columns, for_each_block};
+use super::genotypes::{NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block};
 use super::model::{
     FitDiagnostics, HwePcaError, HwePcaModel, VariantStatistics, compensated_sum,
     weighted_standardized_frobenius_sq,
@@ -18,8 +18,8 @@ use budget::{
     streaming_tile_budget_bytes,
 };
 use covariance::{StandardizedCovarianceOp, statistics_and_covariance};
-use faer::{Mat, Par, unzip, zip};
-use ld::{LdConfig, compute_stats_and_ld_weights};
+use faer::{Mat, unzip, zip};
+use ld::{LdConfig, statistics_and_ld_weights};
 use solve::{EIGENVALUE_EPSILON, formed_components, rotate_columns, streamed_components};
 
 #[derive(Clone, Debug, Default)]
@@ -80,10 +80,6 @@ impl HwePcaModel {
             ));
         }
 
-        // Chooses between serial and rayon loops, and nothing else: every faer
-        // kernel below runs sequentially or on fixed row leaves, so no answer
-        // depends on how many threads there are.
-        let par = Par::rayon(rayon::current_num_threads());
         let block_capacity = adaptive_block_capacity(storage_samples, n_variants_hint);
         let progress = options.progress;
 
@@ -91,14 +87,8 @@ impl HwePcaModel {
         // next, so they cost no traversal of their own.
         let (ld_statistics, ld) = match options.ld_windows(n_variants_hint)? {
             Some(windows) => {
-                let (statistics, weights) = compute_stats_and_ld_weights(
-                    source,
-                    block_capacity,
-                    windows,
-                    n_variants_hint,
-                    progress,
-                    par,
-                )?;
+                let (statistics, weights) =
+                    statistics_and_ld_weights(source, block_capacity, &windows, progress)?;
                 (Some(statistics), Some(weights))
             }
             None => (None, None),
@@ -111,7 +101,6 @@ impl HwePcaModel {
                 let (statistics, covariance) = statistics_and_covariance(
                     source,
                     block_capacity,
-                    par,
                     progress,
                     n_variants_hint,
                     ld_weights,
@@ -130,7 +119,7 @@ impl HwePcaModel {
                     }
                     (None, None) => {
                         let stage = progress.start(Stage::AlleleStatistics, n_variants_hint);
-                        compute_variant_statistics(source, block_capacity, par, &stage)?
+                        compute_variant_statistics(source, block_capacity, &stage)?
                     }
                 };
                 (statistics, None)
@@ -142,7 +131,6 @@ impl HwePcaModel {
             source,
             block_capacity,
             product_chunk_width(storage_samples),
-            par,
             &statistics.scaler,
             ld_weights,
         );
@@ -267,7 +255,6 @@ fn solve_and_project<S: VariantBlockSource>(
 pub(super) fn compute_variant_statistics<S: VariantBlockSource>(
     source: &mut S,
     block_capacity: usize,
-    par: Par,
     progress: &StageProgress,
 ) -> Result<VariantStatistics, HwePcaError> {
     let n_samples = source.n_samples();
@@ -276,14 +263,12 @@ pub(super) fn compute_variant_statistics<S: VariantBlockSource>(
     if let Some(packed) = source.hard_call_packed() {
         let moments = packed
             .all_moments(n_samples, progress)
-            .ok_or(HwePcaError::InvalidInput(
-                "packed hard-call source contains an invalid variant selection",
-            ))?;
+            .ok_or(HwePcaError::InvalidInput(NOT_IN_PACKED_CALLS))?;
         statistics.push_moments(&moments);
         progress.finish(moments.len());
     } else {
         for_each_block(source, block_capacity, progress, |_, values| {
-            statistics.push_block(as_columns(values, n_samples).as_ref(), par);
+            statistics.push_calls(values, n_samples);
             Ok(())
         })?;
     }

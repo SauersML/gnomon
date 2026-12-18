@@ -177,9 +177,8 @@ fn covariance_products_do_not_depend_on_the_tile_width() {
     });
     let [whole, tiled @ ..] = [DEFAULT_BLOCK_WIDTH, CHUNK, 3 * CHUNK, 4 * CHUNK].map(|capacity| {
         let mut source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
-        let par = Par::rayon(3);
         let mut operator =
-            StandardizedCovarianceOp::new(&mut source, capacity, CHUNK, par, &scaler, None);
+            StandardizedCovarianceOp::new(&mut source, capacity, CHUNK, &scaler, None);
         products(&mut operator, &q)
     });
     for tiled in &tiled {

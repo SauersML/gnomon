@@ -1,10 +1,7 @@
 use super::*;
 use crate::map::testing::invariant_fit;
-use faer::prelude::ReborrowMut;
-use std::sync::Arc;
 
-/// Statistics do not depend on how the stream was cut into blocks or on
-/// whether a block's columns were taken by several threads.
+/// Statistics do not depend on how the stream was cut into blocks.
 #[test]
 fn variant_statistics_do_not_depend_on_the_blocks() {
     const N_SAMPLES: usize = 5;
@@ -15,14 +12,10 @@ fn variant_statistics_do_not_depend_on_the_blocks() {
             value => value as f64 / 6.0,
         })
         .collect();
-    let parts = |block: usize, par: Par| {
+    let parts = |block: usize| {
         let mut statistics = VariantStatistics::default();
-        for columns in data.chunks(block * N_SAMPLES) {
-            let width = columns.len() / N_SAMPLES;
-            statistics.push_block(
-                MatRef::from_column_major_slice(columns, N_SAMPLES, width),
-                par,
-            );
+        for calls in data.chunks(block * N_SAMPLES) {
+            statistics.push_calls(calls, N_SAMPLES);
         }
         let HweScaler {
             frequencies,
@@ -30,10 +23,10 @@ fn variant_statistics_do_not_depend_on_the_blocks() {
         } = statistics.scaler;
         (frequencies, scales, statistics.standardized_sums_sq)
     };
-    let whole = parts(N_VARIANTS, Par::Seq);
+    let whole = parts(N_VARIANTS);
     assert_eq!(whole.0.len(), N_VARIANTS);
     for block in [1, 3, 40] {
-        assert_eq!(parts(block, Par::rayon(4)), whole);
+        assert_eq!(parts(block), whole);
     }
 }
 
@@ -72,18 +65,15 @@ fn variant_statistics_reuse_standardized_column_norms() {
         f64::NAN,
     ];
     let mut statistics = VariantStatistics::default();
-    let block = MatRef::from_column_major_slice(&data, n_samples, n_variants);
-    statistics.push_block(block, Par::Seq);
+    statistics.push_calls(&data, n_samples);
     let VariantStatistics {
         scaler,
         standardized_sums_sq,
     } = statistics;
 
-    let mut standardized = MatMut::from_column_major_slice_mut(&mut data, n_samples, n_variants);
-    scaler.standardize_block(standardized.rb_mut(), 0..n_variants, Par::Seq);
-    let direct: Vec<f64> = standardized
-        .as_ref()
-        .col_iter()
+    scaler.standardize(&mut data, n_samples, 0, None);
+    let direct: Vec<f64> = data
+        .chunks(n_samples)
         .map(|column| column.iter().map(|value| value * value).sum())
         .collect();
 
@@ -107,51 +97,22 @@ fn variant_statistics_reuse_standardized_column_norms() {
     assert!((reused - expected).abs() <= 1.0e-12 * expected.abs().max(1.0));
 }
 
+/// `(g − 2p)/scale` times the weight, for a block that starts at the second variant.
 #[test]
-fn ld_weights_are_applied_during_standardization() {
-    use std::sync::Arc;
-
+fn calls_are_centred_scaled_and_weighted_by_their_own_variant() {
     let scaler = HweScaler {
-        frequencies: vec![0.0, 0.0],
-        scales: vec![1.0, 1.0],
+        frequencies: vec![0.9, 0.5, 0.25],
+        scales: vec![9.0, 0.5, 2.0],
     };
-    let weights = Arc::from(vec![0.5, 2.0].into_boxed_slice());
-
-    let mut block_data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-    {
-        let mut block = MatMut::from_column_major_slice_mut(&mut block_data, 4, 2);
-        scaler.standardize_block(
-            block.as_mut(),
-            0..2,
-            Par::rayon(rayon::current_num_threads()),
-        );
-        apply_ld_weights(block.as_mut(), 0..2, &weights);
+    let weights = [7.0, 0.5, 4.0];
+    for (weights, expected) in [
+        (None, [-2.0, 0.0, 0.0, 0.75, -0.25, 0.5]),
+        (Some(&weights[..]), [-1.0, 0.0, 0.0, 3.0, -1.0, 2.0]),
+    ] {
+        let mut calls = [0.0, 1.0, f64::NAN, 2.0, 0.0, 1.5];
+        scaler.standardize(&mut calls, 3, 1, weights);
+        assert_eq!(calls, expected);
     }
-
-    let expected = vec![0.5, 1.0, 1.5, 2.0, 10.0, 12.0, 14.0, 16.0];
-    assert_eq!(block_data, expected);
-}
-
-#[test]
-fn ld_weights_are_ignored_when_absent() {
-    let scaler = HweScaler {
-        frequencies: vec![0.0, 0.0],
-        scales: vec![1.0, 1.0],
-    };
-
-    let mut block_data = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-    {
-        let mut block = MatMut::from_column_major_slice_mut(&mut block_data, 4, 2);
-        scaler.standardize_block(
-            block.as_mut(),
-            0..2,
-            Par::rayon(rayon::current_num_threads()),
-        );
-        // No LD weights applied
-    }
-
-    let expected = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
-    assert_eq!(block_data, expected);
 }
 
 #[test]

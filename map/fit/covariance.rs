@@ -6,16 +6,13 @@ use crate::map::genotypes::{
     DEFAULT_BLOCK_WIDTH, HardCallPacked, MORE_THAN_HINTED, NO_VARIANTS, VariantBlockSource,
     as_columns, for_each_block,
 };
-use crate::map::model::{
-    HWE_SCALE_FLOOR, HwePcaError, HweScaler, VariantStatistics, apply_ld_weights,
-};
+use crate::map::model::{HWE_SCALE_FLOOR, HwePcaError, HweScaler, VariantStatistics};
 use crate::map::packed::{covariance_product, gram_product, serves};
 use crate::map::partitioned::{add_gram_lower, add_mul_rows_in_chunks, gram_rows_in_chunks};
 use crate::map::progress::{Progress, Stage, StageProgress};
 use crate::map::variant_filter::MatchKind;
 use faer::prelude::ReborrowMut;
-use faer::{Mat, MatMut, MatRef, Par};
-use std::ops::Range;
+use faer::{Mat, MatMut, MatRef};
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
@@ -27,7 +24,6 @@ pub(super) struct StandardizedCovarianceOp<'a, S> {
     block_capacity: usize,
     /// Variants each product takes at a time; see [`super::budget::product_chunk_width`].
     product_chunk: usize,
-    par: Par,
     scaler: &'a HweScaler,
     ld_weights: Option<&'a [f64]>,
     pub(super) progress: StageProgress,
@@ -38,7 +34,6 @@ impl<'a, S: VariantBlockSource> StandardizedCovarianceOp<'a, S> {
         source: &'a mut S,
         block_capacity: usize,
         product_chunk: usize,
-        par: Par,
         scaler: &'a HweScaler,
         ld_weights: Option<&'a [f64]>,
     ) -> Self {
@@ -47,7 +42,6 @@ impl<'a, S: VariantBlockSource> StandardizedCovarianceOp<'a, S> {
             source,
             block_capacity,
             product_chunk,
-            par,
             scaler,
             ld_weights,
             progress: Progress::Silent.start(Stage::Components, 0),
@@ -143,7 +137,6 @@ impl<S: VariantBlockSource> BlockOperator for StandardizedCovarianceOp<'_, S> {
             self.ld_weights,
             n_variants,
             self.block_capacity,
-            self.par,
             |start, block| {
                 let filled = block.ncols();
                 let mut projection = projections.as_mut().subrows_mut(0, filled);
@@ -203,19 +196,6 @@ fn packed_code_values(
     )
 }
 
-fn standardize(
-    mut block: MatMut<'_, f64>,
-    variants: Range<usize>,
-    scaler: &HweScaler,
-    ld_weights: Option<&[f64]>,
-    par: Par,
-) {
-    scaler.standardize_block(block.rb_mut(), variants.clone(), par);
-    if let Some(weights) = ld_weights {
-        apply_ld_weights(block, variants, weights);
-    }
-}
-
 /// Runs `consume(first_variant, tile)` over every standardized, LD-weighted
 /// tile of `source`, from its first variant on.
 ///
@@ -228,7 +208,6 @@ fn for_each_standardized_tile<S: VariantBlockSource>(
     ld_weights: Option<&[f64]>,
     expected_variants: usize,
     block_capacity: usize,
-    par: Par,
     mut consume: impl FnMut(usize, MatRef<'_, f64>),
 ) -> Result<(), HwePcaError> {
     const BUFFERS: usize = 2;
@@ -264,16 +243,15 @@ fn for_each_standardized_tile<S: VariantBlockSource>(
         let mut processed = 0usize;
         for tile in tiles.iter() {
             let (mut storage, filled) = tile?;
-            let variants = processed..processed + filled;
-            if variants.end > expected_variants {
+            if processed + filled > expected_variants {
                 return Err(HwePcaError::InvalidInput(
                     "VariantBlockSource returned more variants than observed",
                 ));
             }
-            let mut block = as_columns(&mut storage[..n_samples * filled], n_samples);
-            standardize(block.rb_mut(), variants.clone(), scaler, ld_weights, par);
-            consume(processed, block.as_ref());
-            processed = variants.end;
+            let calls = &mut storage[..n_samples * filled];
+            scaler.standardize(calls, n_samples, processed, ld_weights);
+            consume(processed, as_columns(calls, n_samples).as_ref());
+            processed += filled;
             // The reading thread is gone once the stream has ended.
             let _ = free_sender.send(storage);
         }
@@ -291,7 +269,6 @@ fn for_each_standardized_tile<S: VariantBlockSource>(
 pub(super) fn statistics_and_covariance<S: VariantBlockSource>(
     source: &mut S,
     block_capacity: usize,
-    par: Par,
     progress: Progress,
     n_variants_hint: usize,
     ld_weights: Option<&[f64]>,
@@ -301,21 +278,14 @@ pub(super) fn statistics_and_covariance<S: VariantBlockSource>(
     let mut covariance = Mat::<f64>::zeros(n_samples, n_samples);
     source.reset().map_err(HwePcaError::from_source)?;
     let stage = progress.start(Stage::AlleleStatistics, n_variants_hint);
-    for_each_block(source, block_capacity, &stage, |start, values| {
-        let mut block = as_columns(values, n_samples);
-        let variants = start..start + block.ncols();
-        if n_variants_hint > 0 && variants.end > n_variants_hint {
+    for_each_block(source, block_capacity, &stage, |start, calls| {
+        if n_variants_hint > 0 && start + calls.len() / n_samples > n_variants_hint {
             return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
         }
-        statistics.push_block(block.as_ref(), par);
-        standardize(
-            block.rb_mut(),
-            variants,
-            &statistics.scaler,
-            ld_weights,
-            par,
-        );
-        add_gram_lower(covariance.as_mut(), block.as_ref());
+        statistics.push_calls(calls, n_samples);
+        let scaler = &statistics.scaler;
+        scaler.standardize(calls, n_samples, start, ld_weights);
+        add_gram_lower(covariance.as_mut(), as_columns(calls, n_samples).as_ref());
         Ok(())
     })?;
     if statistics.len() == 0 {

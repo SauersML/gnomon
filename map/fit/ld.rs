@@ -5,18 +5,19 @@ mod pairs;
 use super::FitOptions;
 use super::budget::krylov_basis_budget_bytes;
 use crate::map::genotypes::{
-    MORE_THAN_HINTED, NO_VARIANTS, VariantBlockSource, as_columns, for_each_block,
+    NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block,
+    for_each_packed_masked_code,
 };
 use crate::map::model::{HwePcaError, LdWeights, VariantStatistics};
 use crate::map::progress::{Progress, Stage, StageProgress};
 use crate::map::variant_filter::{MatchKind, VariantKey};
 use dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
-use faer::{Conj, Mat, MatRef, Par};
-use pairs::{LdPairRow, LdVariantCodes, dot, ld_pair_r2};
+use faer::{Conj, Mat, Par};
+use pairs::{Marker, dot};
 use rayon::prelude::*;
 use std::collections::VecDeque;
-use std::ops::Range;
+use std::ops::{Index, Range};
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -62,9 +63,9 @@ const LD_RANGE_LIST_MISMATCH: &str = "LD windows were computed from a different 
 /// Two facts about the ranges replace any bookkeeping in the streaming pass.
 /// Their starts and ends never decrease. And they are symmetric: `j` is in the
 /// window of `k` exactly when `k` is in the window of `j`.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub(super) struct LdWindows {
-    ranges: Arc<[Range<usize>]>,
+    ranges: Vec<Range<usize>>,
     /// The markers a site window holds, or the most that a base-pair span holds.
     size: usize,
     bp_window: Option<u64>,
@@ -117,7 +118,7 @@ impl LdWindows {
             }
         };
         Ok(Self {
-            ranges: ranges.into(),
+            ranges,
             size,
             bp_window,
             ridge,
@@ -198,109 +199,77 @@ impl FitOptions {
     }
 }
 
-pub(super) fn compute_stats_and_ld_weights<S: VariantBlockSource>(
+/// The weights of all markers, and their statistics, which the pass takes on the way.
+pub(super) fn statistics_and_ld_weights<S: VariantBlockSource>(
     source: &mut S,
     block_capacity: usize,
-    windows: LdWindows,
-    n_variants_hint: usize,
+    windows: &LdWindows,
     progress: Progress,
-    par: Par,
 ) -> Result<(VariantStatistics, LdWeights), HwePcaError> {
     let n_samples = source.n_samples();
-    let mut statistics = VariantStatistics::default();
-
-    let stats_progress = progress.start(Stage::AlleleStatistics, n_variants_hint);
-
-    let ld_progress = progress.start(Stage::LdWeights, n_variants_hint);
-
-    let mut stream = LdWeightStream::new(n_samples, windows.clone());
+    let stage = progress.start(Stage::AlleleStatistics, windows.len());
+    let mut stream = LdWeightStream {
+        n_samples,
+        windows,
+        progress: progress.start(Stage::LdWeights, windows.len()),
+        statistics: VariantStatistics::default(),
+        markers: Tail::new(),
+        rows: Tail::new(),
+        weights: Vec::with_capacity(windows.len()),
+    };
 
     source.reset().map_err(HwePcaError::from_source)?;
-
-    // A packed hard-call view already holds what this pass needs: the planes
-    // the pair kernels count, and integer moments the allele statistics are
-    // finalized from. Decoding it to f64 dosages, summing them and packing them
-    // again was most of the pass at biobank cohort sizes. The integers are the
-    // same either way, so both routes finalize to the same bits. Row-subset
-    // views keep the decoding path.
-    let processed = if let Some(packed) = source
-        .hard_call_packed()
-        .filter(|packed| packed.sample_selection().is_none())
-    {
-        let processed = packed.n_variants();
-        if n_variants_hint > 0 && processed > n_variants_hint {
-            return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
+    // 2-bit calls are what the pairs are counted from, so nothing is decoded where the
+    // source has them.
+    if let Some(packed) = source.hard_call_packed() {
+        let marker = |variant| {
+            let bytes = packed.slice(variant, 1)?;
+            let swapped = packed.match_kind(variant) == MatchKind::Swap;
+            if packed.sample_selection().is_none() {
+                return Some(Marker::from_codes(bytes, n_samples, swapped));
+            }
+            let mut kept = vec![0u8; n_samples.div_ceil(4)];
+            let masks = packed.sample_byte_masks()?;
+            for_each_packed_masked_code(bytes, masks, n_samples, |sample, code| {
+                kept[sample / 4] |= code << (2 * (sample % 4));
+            })?;
+            Some(Marker::from_codes(&kept, n_samples, swapped))
+        };
+        let n_variants = packed.n_variants();
+        for start in (0..n_variants).step_by(LD_PUSH_CHUNK) {
+            let end = (start + LD_PUSH_CHUNK).min(n_variants);
+            let markers: Option<Vec<_>> = (start..end).into_par_iter().map(marker).collect();
+            stream.push(markers.ok_or(HwePcaError::InvalidInput(NOT_IN_PACKED_CALLS))?)?;
+            stage.advance(end);
         }
-        if processed != windows.len() {
-            return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-        }
-        let parallel = par.degree() > 1;
-        let mut chunk_start = 0usize;
-        while chunk_start < processed {
-            let chunk_end = (chunk_start + LD_PUSH_CHUNK).min(processed);
-            let mut entries = stream.take_slots(chunk_end - chunk_start)?;
-            let encode = |(entry, variant): (&mut LdVariantCodes, usize)| {
-                let bytes = packed.slice(variant, 1).ok_or(HwePcaError::InvalidInput(
-                    "packed hard-call source contains an invalid variant selection",
-                ))?;
-                let swapped = packed.match_kind(variant) == MatchKind::Swap;
-                Ok::<_, HwePcaError>(entry.fill_packed(bytes, n_samples, swapped))
-            };
-            let chunk_moments: Vec<(f64, f64, usize)> = if parallel {
-                entries
-                    .par_iter_mut()
-                    .zip(chunk_start..chunk_end)
-                    .map(encode)
-                    .collect::<Result<_, _>>()?
-            } else {
-                entries
-                    .iter_mut()
-                    .zip(chunk_start..chunk_end)
-                    .map(encode)
-                    .collect::<Result<_, _>>()?
-            };
-            statistics.push_moments(&chunk_moments);
-            stream.push_encoded(entries, &ld_progress, parallel)?;
-            stats_progress.advance(chunk_end);
-            chunk_start = chunk_end;
-        }
-
-        stats_progress.finish(processed);
-        processed
+        stage.finish(n_variants);
     } else {
-        for_each_block(source, block_capacity, &stats_progress, |start, values| {
-            let block = as_columns(values, n_samples);
-            let variants = start..start + block.ncols();
-            if n_variants_hint > 0 && variants.end > n_variants_hint {
-                return Err(HwePcaError::InvalidInput(MORE_THAN_HINTED));
+        for_each_block(source, block_capacity, &stage, |_, dosages| {
+            for chunk in dosages.chunks(LD_PUSH_CHUNK * n_samples) {
+                let markers = chunk.par_chunks(n_samples).map(Marker::from_dosages);
+                stream.push(markers.collect())?;
             }
-            if variants.end > windows.len() {
-                return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-            }
-            statistics.push_block(block.as_ref(), par);
-            stream.push_block(block.as_ref(), &ld_progress, par)
-        })?
-    };
-    if processed != windows.len() {
+            Ok(())
+        })?;
+    }
+    if stream.weights.len() != windows.len() {
         return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
     }
-    if processed == 0 {
+    if windows.len() == 0 {
         return Err(HwePcaError::InvalidInput(NO_VARIANTS));
     }
-
+    stream.progress.finish(windows.len());
     let weights = LdWeights {
-        weights: stream.finish()?,
+        weights: stream.weights,
         window: windows.size,
         bp_window: windows.bp_window,
         ridge: windows.ridge,
     };
-    ld_progress.finish(processed);
-    Ok((statistics, weights))
+    Ok((stream.statistics, weights))
 }
 
-/// Variants are pushed into the LD stream this many at a time, so that the
-/// conversion, pairing and solving of a chunk each fan out across threads
-/// while the raw-code ring stays bounded by the pair span plus one chunk.
+/// Markers are taken this many at a time, so that converting and pairing them fans out
+/// across threads while no more are kept than the windows span and one chunk.
 const LD_PUSH_CHUNK: usize = 128;
 
 /// Centres are solved once this many are ready, or the last marker is there, so that
@@ -328,7 +297,7 @@ enum Share {
 /// `x·R·x/2 − Σx` least: a marker with a share between the limits is covered once,
 /// `(R·x)_i = 1`, one without a share is covered by the others already, and gets the
 /// smallest weight, and one with a whole share is covered at most once. `R` is positive
-/// definite, see [`ld_pair_r2`], so there is exactly one such `x`.
+/// definite, see [`Marker::r2`], so there is exactly one such `x`.
 ///
 /// The solution of `R·x = 1` alone would give a marker that the others cover a negative
 /// share, and its neighbours too much: with r² = 0.7 between it and two that are
@@ -483,203 +452,117 @@ fn solve_part(table: &[f64], stride: usize, part: &[usize], uncovered: &[f64]) -
     (0..size).map(|i| shares[(i, 0)]).collect()
 }
 
-/// The streaming LD-weight pass.
+/// The latest items of a sequence, under the numbers they have in it.
+struct Tail<T> {
+    first: usize,
+    items: VecDeque<T>,
+}
+
+impl<T> Tail<T> {
+    fn new() -> Self {
+        Self {
+            first: 0,
+            items: VecDeque::new(),
+        }
+    }
+
+    fn end(&self) -> usize {
+        self.first + self.items.len()
+    }
+
+    fn drop_before(&mut self, keep_from: usize) {
+        while self.first < keep_from && self.items.pop_front().is_some() {
+            self.first += 1;
+        }
+    }
+}
+
+impl<T> Index<usize> for Tail<T> {
+    type Output = T;
+
+    fn index(&self, number: usize) -> &T {
+        &self.items[number - self.first]
+    }
+}
+
+/// The LD pass over the markers in stream order.
 ///
 /// Every pair of markers that any window brings together has its r² estimated exactly
 /// once, when the later of the two arrives. A window's table is then assembled from
 /// those estimates instead of from a fresh traversal of the cohort, and solved once for
 /// every centre it is the window of.
-struct LdWeightStream {
+struct LdWeightStream<'a> {
     n_samples: usize,
-    windows: LdWindows,
-    /// Raw codes of the markers some later marker still pairs with;
-    /// `ring[0]` is marker `ring_base`, and the ring covers `ring_base..pushed`.
-    ring: VecDeque<LdVariantCodes>,
-    ring_base: usize,
-    /// Slots evicted from the ring, kept so their buffers are reused.
-    pool: Vec<LdVariantCodes>,
-    /// Pair rows of the markers some unsolved window still covers; `rows[0]`
-    /// is marker `rows_base`, and the rows cover `rows_base..pushed`.
-    rows: VecDeque<LdPairRow>,
-    rows_base: usize,
+    windows: &'a LdWindows,
+    progress: StageProgress,
+    statistics: VariantStatistics,
+    /// The markers that some later one is paired with.
+    markers: Tail<Marker>,
+    /// For the markers that some unsolved window holds, the r² with every earlier one from
+    /// [`LdWindows::first_partner`] on.
+    rows: Tail<Vec<f64>>,
+    /// Those of the centres solved so far.
     weights: Vec<f64>,
-    next_weight: usize,
-    pushed: usize,
 }
 
-impl LdWeightStream {
-    fn new(n_samples: usize, windows: LdWindows) -> Self {
-        Self {
-            n_samples,
-            ring: VecDeque::new(),
-            ring_base: 0,
-            pool: Vec::new(),
-            rows: VecDeque::new(),
-            rows_base: 0,
-            weights: vec![1.0; windows.len()],
-            next_weight: 0,
-            pushed: 0,
-            windows,
-        }
-    }
-
-    /// Streams the next `block.ncols()` raw genotype columns and solves every centre
-    /// they complete.
-    fn push_block(
-        &mut self,
-        block: MatRef<'_, f64>,
-        progress: &StageProgress,
-        par: Par,
-    ) -> Result<(), HwePcaError> {
-        let filled = block.ncols();
-        debug_assert_eq!(block.nrows(), self.n_samples);
-        if self.pushed + filled > self.windows.len() {
-            return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-        }
-        let parallel = par.degree() > 1;
-
-        let mut chunk_start = 0usize;
-        while chunk_start < filled {
-            let chunk_end = (chunk_start + LD_PUSH_CHUNK).min(filled);
-            let mut entries = self.take_slots(chunk_end - chunk_start)?;
-            let columns: Vec<&[f64]> = (chunk_start..chunk_end)
-                .map(|col| {
-                    block
-                        .col(col)
-                        .try_as_col_major()
-                        .expect("LD block column must be contiguous")
-                        .as_slice()
-                })
-                .collect();
-            let encode = |(entry, column): (&mut LdVariantCodes, &&[f64])| entry.fill(column);
-            if parallel {
-                entries.par_iter_mut().zip(&columns).for_each(encode);
-            } else {
-                entries.iter_mut().zip(&columns).for_each(encode);
-            }
-            self.push_encoded(entries, progress, parallel)?;
-            chunk_start = chunk_end;
-        }
-
-        Ok(())
-    }
-
-    /// Code slots for the next `count` markers, recycled from ring entries that
-    /// no later marker pairs with.
-    fn take_slots(&mut self, count: usize) -> Result<Vec<LdVariantCodes>, HwePcaError> {
-        if self.pushed + count > self.windows.len() {
-            return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-        }
-        self.evict_ring(self.windows.first_partner(self.pushed));
-        Ok((0..count)
-            .map(|_| self.pool.pop().unwrap_or(LdVariantCodes::Empty))
-            .collect())
-    }
-
-    /// Streams the next `entries.len()` encoded markers and solves every centre
-    /// they complete.
-    fn push_encoded(
-        &mut self,
-        entries: Vec<LdVariantCodes>,
-        progress: &StageProgress,
-        parallel: bool,
-    ) -> Result<(), HwePcaError> {
-        let first = self.pushed;
-        let last = first + entries.len();
+impl LdWeightStream<'_> {
+    /// Takes the next markers and solves every centre they complete.
+    fn push(&mut self, markers: Vec<Marker>) -> Result<(), HwePcaError> {
+        let first = self.markers.end();
+        let last = first + markers.len();
         if last > self.windows.len() {
             return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
         }
-        self.ring.extend(entries);
+        let moments: Vec<_> = markers.iter().map(|marker| marker.moments).collect();
+        self.statistics.push_moments(&moments);
 
-        let ring = &self.ring;
-        let ring_base = self.ring_base;
-        let windows = &self.windows;
-        let n_samples = self.n_samples;
-        let pair_row = |k: usize| {
-            let first_partner = windows.first_partner(k);
-            let codes = &ring[k - ring_base];
-            let r2 = (first_partner..k)
-                .map(|j| ld_pair_r2(codes, &ring[j - ring_base], n_samples))
-                .collect();
-            LdPairRow { first_partner, r2 }
+        let (windows, n_samples) = (self.windows, self.n_samples);
+        self.markers.drop_before(windows.first_partner(first));
+        self.markers.items.extend(markers);
+        let markers = &self.markers;
+        let row = |marker: usize| -> Vec<f64> {
+            (windows.first_partner(marker)..marker)
+                .map(|partner| markers[marker].r2(&markers[partner], n_samples))
+                .collect()
         };
-        let rows: Vec<LdPairRow> = if parallel {
-            (first..last).into_par_iter().map(pair_row).collect()
-        } else {
-            (first..last).map(pair_row).collect()
-        };
-        self.rows.extend(rows);
-        self.pushed = last;
-        self.solve_ready(progress, parallel);
+        let rows: Vec<_> = (first..last).into_par_iter().map(row).collect();
+        self.rows.items.extend(rows);
+        self.solve_ready();
         Ok(())
     }
 
-    fn evict_ring(&mut self, keep_from: usize) {
-        debug_assert!(keep_from >= self.ring_base);
-        debug_assert!(keep_from <= self.pushed);
-        while self.ring_base < keep_from {
-            match self.ring.pop_front() {
-                Some(entry) => self.pool.push(entry),
-                None => break,
-            }
-            self.ring_base += 1;
-        }
-    }
-
-    fn evict_rows(&mut self, keep_from: usize) {
-        debug_assert!(keep_from >= self.rows_base);
-        while self.rows_base < keep_from && self.rows.pop_front().is_some() {
-            self.rows_base += 1;
-        }
-    }
-
     /// Solves every centre whose window is now complete, once there are enough of them.
-    fn solve_ready(&mut self, progress: &StageProgress, parallel: bool) {
-        let next = self.next_weight;
-        let ready_end = self.windows.ready_end(next, self.pushed);
-        if ready_end - next < LD_SOLVE_CHUNK && self.pushed < self.windows.len() {
+    fn solve_ready(&mut self) {
+        let (windows, arrived) = (self.windows, self.markers.end());
+        let next = self.weights.len();
+        let ready_end = windows.ready_end(next, arrived);
+        if ready_end - next < LD_SOLVE_CHUNK && arrived < windows.len() {
             return;
         }
-        let ridge = self.windows.ridge;
-        let rows = &self.rows;
-        let rows_base = self.rows_base;
+        self.weights.resize(ready_end, 0.0);
 
         // Base-pair windows move only when a marker enters or leaves the span,
         // so runs of consecutive centres share one range; on a 562k-marker
         // microarray at 500 kbp that is two centres in five.
         let mut groups: Vec<(usize, &Range<usize>, &mut [f64])> = Vec::new();
-        let mut unsolved = &mut self.weights[next..ready_end];
+        let mut unsolved = &mut self.weights[next..];
         let mut centre = next;
-        for run in self.windows.ranges[next..ready_end].chunk_by(|a, b| a == b) {
+        for run in windows.ranges[next..ready_end].chunk_by(|a, b| a == b) {
             let (weights, rest) = std::mem::take(&mut unsolved).split_at_mut(run.len());
             groups.push((centre, &run[0], weights));
             unsolved = rest;
             centre += run.len();
         }
-
-        let solve = |windows: &mut [(usize, &Range<usize>, &mut [f64])]| {
-            solve_ld_windows(windows, ridge, |marker| {
-                let row = &rows[marker - rows_base];
-                (row.first_partner, &row.r2)
+        let rows = &self.rows;
+        groups
+            .par_chunks_mut(LD_WINDOWS_TOGETHER)
+            .for_each(|together| {
+                solve_ld_windows(together, windows.ridge, |marker| {
+                    (windows.first_partner(marker), &rows[marker])
+                });
             });
-        };
-        if parallel {
-            groups.par_chunks_mut(LD_WINDOWS_TOGETHER).for_each(solve);
-        } else {
-            groups.chunks_mut(LD_WINDOWS_TOGETHER).for_each(solve);
-        }
-        progress.increment(ready_end - next);
-        self.next_weight = ready_end;
-        self.evict_rows(self.windows.first_member(ready_end));
-    }
-
-    /// Hands back the weights once the stream has delivered every marker the
-    /// windows were cut for.
-    fn finish(self) -> Result<Vec<f64>, HwePcaError> {
-        if self.pushed != self.windows.len() || self.next_weight != self.windows.len() {
-            return Err(HwePcaError::InvalidInput(LD_RANGE_LIST_MISMATCH));
-        }
-        Ok(self.weights)
+        self.progress.increment(ready_end - next);
+        self.rows.drop_before(windows.first_member(ready_end));
     }
 }
 
