@@ -129,9 +129,10 @@ pub fn adapt(files: &ScoreFiles, sites: &Path, source: Source<'_>, out: &Path) -
     Ok(directory)
 }
 
-/// A number of the reports, with four decimals; what rounds to zero has no sign.
-fn rounded(value: f64) -> String {
-    format!("{:.4}", (value * 1e4).round() / 1e4 + 0.0)
+/// A number of the reports with so many decimals; what rounds to zero has no sign.
+fn rounded(value: f64, decimals: usize) -> String {
+    let scale = 10f64.powi(decimals as i32);
+    format!("{:.decimals$}", (value * scale).round() / scale + 0.0)
 }
 
 /// The people of the panel who have a population and no parent in it, part by part.
@@ -712,7 +713,7 @@ impl<'a> Fit<'a> {
                 let key = (self.chromosome, target.position);
                 let what = if prediction.moves {
                     let constant = if sign > 0.0 { prediction.constant } else { 2.0 - prediction.constant };
-                    format!("moved\t{}\t{constant:.5}", prediction.onto.len())
+                    format!("moved\t{}\t{}", prediction.onto.len(), rounded(constant, 5))
                 } else {
                     "not_predicted\t0\tNA".to_string()
                 };
@@ -755,7 +756,7 @@ impl<'a> Fit<'a> {
         correlations: impl Iterator<Item = Option<f64>>,
     ) -> String {
         let mut line = format!("{}:{position}\t{allele}\t{other}\t{found}", chromosome_label(chromosome));
-        correlations.for_each(|value| line += &value.map_or("\tNA".to_string(), |value| format!("\t{}", rounded(value))));
+        correlations.for_each(|value| line += &value.map_or("\tNA".to_string(), |value| format!("\t{}", rounded(value, 4))));
         line
     }
 
@@ -820,7 +821,7 @@ impl<'a> Fit<'a> {
                 people.center(&mut full);
                 let spread = (full.iter().map(|full| full * full).sum::<f64>() / people.len() as f64).sqrt();
                 let correlations = compared.each_ref().map(|(kept, _)| people.correlations(kept, &full));
-                let shown = |value: f64| if value.is_finite() { rounded(value) } else { "NA".to_string() };
+                let shown = |value: f64| if value.is_finite() { rounded(value, 4) } else { "NA".to_string() };
                 for (group, ancestry) in people.groups.iter().enumerate() {
                     writeln!(
                         writer,
