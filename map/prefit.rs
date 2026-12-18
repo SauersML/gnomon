@@ -12,44 +12,33 @@ use crate::shared::files::ensure_rustls_provider;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-/// Information about a built-in pre-trained model.
-#[derive(Clone, Debug)]
-pub struct BuiltinModel {
-    /// Human-readable name (e.g., "hwe_1kg_hgdp_gsa_v3")
-    pub name: &'static str,
-    /// URL to download the compressed model (.json.zst)
-    pub url: &'static str,
-    /// Expected SHA256 hash of the compressed file (hex-encoded)
-    pub sha256: &'static str,
-    /// Genome build used for training (e.g., "GRCh38")
-    pub build: &'static str,
+/// A model that was fitted once and published.
+struct BuiltinModel {
+    name: &'static str,
+    /// Of the compressed file, in hexadecimal.
+    sha256: &'static str,
 }
 
-/// Registry of all built-in models.
+/// All of them have their positions on this build.
+const BUILD: &str = "GRCh38";
+const RELEASE: &str = "https://github.com/SauersML/gnomon/releases/download/models-v2";
+
 static BUILTIN_MODELS: &[BuiltinModel] = &[
     BuiltinModel {
         name: "hwe_1kg_hgdp_gsa_v2",
-        url: "https://github.com/SauersML/gnomon/releases/download/models-v2/hwe_1kg_hgdp_gsa_v2.json.zst",
         sha256: "0eea94658eeee0f7636ca6649a53f4cf1eb9eb654b91ed5f5968547aed748eb0",
-        build: "GRCh38",
     },
     BuiltinModel {
         name: "hwe_1kg_hgdp_gsa_v3",
-        url: "https://github.com/SauersML/gnomon/releases/download/models-v2/hwe_1kg_hgdp_gsa_v3.json.zst",
         sha256: "0cd910f034a4cff806243cb3414b9691303141cdbe764a32e96e498b569d165d",
-        build: "GRCh38",
     },
     BuiltinModel {
         name: "hwe_1kg_hgdp_gda_v1",
-        url: "https://github.com/SauersML/gnomon/releases/download/models-v2/hwe_1kg_hgdp_gda_v1.json.zst",
         sha256: "17cf0b12b44e63b25d4ce0d626a33c5975937ee3457b4975aab54b5cf873315d",
-        build: "GRCh38",
     },
     BuiltinModel {
         name: "hwe_1kg_hgdp_intersection",
-        url: "https://github.com/SauersML/gnomon/releases/download/models-v2/hwe_1kg_hgdp_intersection.json.zst",
         sha256: "5728c2b342fe381e95c36b755cf99aba0803790f981b4667b062d380f44951a5",
-        build: "GRCh38",
     },
 ];
 
@@ -70,13 +59,17 @@ pub enum BuiltinModelError {
     Layout(#[from] DatasetOutputError),
 }
 
-/// Look up a model by name.
-pub fn lookup_model(name: &str) -> Option<&'static BuiltinModel> {
-    BUILTIN_MODELS.iter().find(|m| m.name == name)
+fn builtin(name: &str) -> Result<&'static BuiltinModel, BuiltinModelError> {
+    let found = BUILTIN_MODELS.iter().find(|model| model.name == name);
+    found.ok_or_else(|| {
+        let names: Vec<&str> = BUILTIN_MODELS.iter().map(|model| model.name).collect();
+        BuiltinModelError::Unknown(format!("'{name}'. Available models: {}", names.join(", ")))
+    })
 }
 
-/// Where a built-in model is kept once downloaded, laid out for projection.
-pub fn cached_model_path(model: &BuiltinModel) -> io::Result<PathBuf> {
+/// Where the built-in model called `name` is kept once downloaded, laid out for projection.
+pub fn cached_model_path(name: &str) -> Result<PathBuf, BuiltinModelError> {
+    let name = builtin(name)?.name;
     let home = dirs::home_dir().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -85,7 +78,7 @@ pub fn cached_model_path(model: &BuiltinModel) -> io::Result<PathBuf> {
     })?;
     let directory = home.join(".gnomon").join("models");
     fs::create_dir_all(&directory)?;
-    Ok(directory.join(format!("{}.projection-model", model.name)))
+    Ok(directory.join(format!("{name}.projection-model")))
 }
 
 /// The built-in model called `name`, downloaded on first use.
@@ -94,28 +87,26 @@ pub fn cached_model_path(model: &BuiltinModel) -> io::Result<PathBuf> {
 /// file kept records that digest, so a model whose release asset moves is
 /// downloaded again.
 pub fn load_model(name: &str) -> Result<ProjectionModel, BuiltinModelError> {
-    let model = lookup_model(name).ok_or_else(|| {
-        let names: Vec<&str> = BUILTIN_MODELS.iter().map(|model| model.name).collect();
-        BuiltinModelError::Unknown(format!("'{name}'. Available models: {}", names.join(", ")))
-    })?;
+    let sha256 = builtin(name)?.sha256;
     let mut digest = [0; 32];
-    hex::decode_to_slice(model.sha256, &mut digest)
+    hex::decode_to_slice(sha256, &mut digest)
         .map_err(|error| BuiltinModelError::Download(error.to_string()))?;
     let identity = SourceIdentity::of_digest(digest);
-    let path = cached_model_path(model)?;
+    let path = cached_model_path(name)?;
     if let Some(cached) = ProjectionModel::open(&path, identity) {
         return Ok(cached);
     }
 
-    eprintln!("Downloading {}", model.url);
+    let url = format!("{RELEASE}/{name}.json.zst");
+    eprintln!("Downloading {url}");
     ensure_rustls_provider();
-    let response = ureq::get(model.url)
+    let response = ureq::get(&url)
         .call()
         .map_err(|error| BuiltinModelError::Download(error.to_string()))?;
-    let json = decompress_checked(response.into_reader(), model.sha256)?;
+    let json = decompress_checked(response.into_reader(), sha256)?;
     eprintln!("Preparing it for projection, once");
     let mut fitted = parse(json)?;
-    fitted.set_genome_build(Some(model.build.to_string()));
+    fitted.set_genome_build(Some(BUILD.to_string()));
     Ok(ProjectionModel::create(&path, &fitted, identity)?)
 }
 

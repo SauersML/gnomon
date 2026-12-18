@@ -157,11 +157,7 @@ fn phase_overlap(genotypes: &Path, model: Option<&str>) -> Result<usize, String>
         .len();
     let model_path = match model {
         Some(path) if path.ends_with(".json") => projection_file_path(Path::new(path)),
-        Some(name) => {
-            let info =
-                prefit::lookup_model(name).ok_or_else(|| format!("unknown model '{name}'"))?;
-            prefit::cached_model_path(info).map_err(|err| err.to_string())?
-        }
+        Some(name) => prefit::cached_model_path(name).map_err(|err| err.to_string())?,
         None => projection_file_path(&prefixed_path(&prefix, "hwe.json")),
     };
     let model_bytes = std::fs::metadata(&model_path)
