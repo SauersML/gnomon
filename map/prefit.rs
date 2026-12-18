@@ -5,7 +5,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::PathBuf;
 
-use super::fit::HwePcaModel;
+use super::model::HwePcaModel;
 use super::output::DatasetOutputError;
 use super::projection_model::{ProjectionModel, SourceIdentity};
 use crate::shared::files::ensure_rustls_provider;

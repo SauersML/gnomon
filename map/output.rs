@@ -4,7 +4,7 @@
 //! two files, `NAME.bin` and `NAME.metadata.json`. The second is written last, so its
 //! presence says that the first is complete.
 
-use super::fit::HwePcaModel;
+use super::model::HwePcaModel;
 use super::io::SampleRecord;
 use super::projection_model::{ProjectionModel, SourceIdentity, projection_file_path};
 use crate::files::is_remote_path;

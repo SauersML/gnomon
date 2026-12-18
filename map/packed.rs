@@ -26,7 +26,7 @@
 //! product, partial sums merge in a fixed order, and rayon decides only which
 //! thread computes which.
 
-use super::fit::{EVEN_BITS, HardCallPacked, even_bits};
+use super::genotypes::{EVEN_BITS, HardCallPacked, even_bits};
 use faer::{MatMut, MatRef};
 use rayon::prelude::*;
 use std::ops::Range;

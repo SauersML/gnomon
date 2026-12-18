@@ -1,7 +1,7 @@
 //! The genotypes of a VCF or BCF that a fit keeps in memory, so that its passes do
 //! not read the file again.
 
-use super::fit::{HardCallPacked, VariantBlockSource};
+use super::genotypes::{HardCallPacked, VariantBlockSource};
 use rayon::prelude::*;
 use std::convert::Infallible;
 
