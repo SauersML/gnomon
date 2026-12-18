@@ -8,14 +8,13 @@ use std::sync::{Arc, OnceLock};
 use crate::adapt_plink2::{
     GenomeBuild, VirtualPlink19, open_virtual_plink19_from_paths,
 };
-use crate::map::fit::{VariantBlockSource, for_each_packed_masked_code};
+use crate::files::{BedSource, PGEN_NEEDS_BUILD, is_remote_path, open_bed_source};
+use crate::map::genotypes::{HardCallPacked, VariantBlockSource, for_each_packed_masked_code};
 use crate::map::output::default_output_path;
 use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::map::vcf::{VcfLikeDataset, VcfLikeVariantBlockSource};
 use crate::pipeline_error::PipelineError;
-use crate::shared::files::{
-    BedSource, PGEN_NEEDS_BUILD, TextSource, open_bed_source, open_text_source,
-};
+use crate::text::{TextSource, open_text_source};
 use rayon::prelude::*;
 use thiserror::Error;
 
@@ -463,7 +462,7 @@ impl VariantBlockSource for DatasetBlockSource {
         }
     }
 
-    fn hard_call_packed(&mut self) -> Option<crate::map::fit::HardCallPacked<'_>> {
+    fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
         match self {
             Self::Plink(source) => source.hard_call_packed(),
             Self::Variants(_) => None,
@@ -1486,20 +1485,20 @@ impl VariantBlockSource for PlinkVariantBlockSource {
         Some((self.cursor.min(total), Some(total)))
     }
 
-    fn hard_call_packed(&mut self) -> Option<crate::map::fit::HardCallPacked<'_>> {
+    fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
         // Rows that could not be downloaded are left to the streaming decoder,
         // which reports the failure when it reaches them.
         self.ensure_compact_rows().ok()?;
         let (data, n_rows, rows) = self.packed_rows()?;
         let packed = match rows {
-            Some(rows) => crate::map::fit::HardCallPacked::new_selected(
+            Some(rows) => HardCallPacked::new_selected(
                 data,
                 self.bytes_per_variant,
                 n_rows,
                 rows,
                 self.match_kinds.as_deref(),
             ),
-            None => crate::map::fit::HardCallPacked::new(data, self.bytes_per_variant, n_rows),
+            None => HardCallPacked::new(data, self.bytes_per_variant, n_rows),
         };
         Some(
             match (
@@ -1856,12 +1855,6 @@ fn count_bim_records(path: &Path) -> Result<usize, PlinkIoError> {
         count += 1;
     }
     Ok(count)
-}
-
-pub(super) fn is_remote_path(path: &Path) -> bool {
-    path.to_str()
-        .map(|s| s.starts_with("gs://") || s.starts_with("http://") || s.starts_with("https://"))
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

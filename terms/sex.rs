@@ -106,7 +106,7 @@ pub fn infer_sex_to_tsv(
     failed_missing: bool,
     output: Option<&Path>,
 ) -> Result<PathBuf, SexInferenceError> {
-    crate::files::forget_remote_text();
+    crate::text::forget_remote_text();
     let mut source = open_hard_calls(genotype_path, failed_missing)?;
     // Refuse before inference when the table could not be saved, typically a
     // default location beside read-only inputs.
@@ -130,7 +130,7 @@ pub fn infer_first_sample_sex(
     force_build: Option<GenomeBuild>,
     failed_missing: bool,
 ) -> Result<Option<Sex>, SexInferenceError> {
-    crate::files::forget_remote_text();
+    crate::text::forget_remote_text();
     let (_, records) = infer(&mut *open_hard_calls(genotype_path, failed_missing)?, force_build, false)?;
     Ok(records.first().map(|record| record.call.sex))
 }

@@ -1,7 +1,7 @@
 use crate::pipeline_error::PipelineError;
 use crate::reader::bgzf::{EOF_BLOCK, HEADER_LEN, block_len};
 use crate::range_fetch::{
-    BedReadPlan, PlannedReader, SegmentFetch, fetch_cache_block, fetch_whole_object,
+    BedReadPlan, PlannedReader, SegmentFetch, fetch_cache_block,
 };
 use google_cloud_auth::credentials::{
     CacheableResource, Credentials, anonymous::Builder as AnonymousCredentials,
@@ -123,29 +123,6 @@ pub fn load_adc_credentials() -> Result<Credentials, PipelineError> {
         .map_err(|e| PipelineError::Io(format!("Failed to load ADC credentials: {e}")));
     drop(runtime_guard);
     credentials
-}
-
-/// A trait that abstracts sequential, line-oriented access to text data such as
-/// `.bim` and `.fam` files, regardless of the underlying storage medium.
-pub trait TextSource: Send {
-    fn len(&self) -> Option<u64> {
-        None
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len().is_none_or(|l| l == 0)
-    }
-
-    fn next_line(&mut self) -> Result<Option<&[u8]>, PipelineError>;
-}
-
-fn augment_pipeline_error(err: PipelineError, context: &str) -> PipelineError {
-    match err {
-        PipelineError::Io(msg) => PipelineError::Io(format!("{context}: {msg}")),
-        PipelineError::NotFound(msg) => PipelineError::NotFound(format!("{context}: {msg}")),
-        PipelineError::Producer(msg) => PipelineError::Producer(format!("{context}: {msg}")),
-        PipelineError::Compute(msg) => PipelineError::Compute(format!("{context}: {msg}")),
-    }
 }
 
 /// A trait that abstracts byte-range access for `.bed` data, regardless of the
@@ -502,9 +479,7 @@ pub(crate) fn open_object(path: &Path, first_len: usize) -> Result<OpenedObject,
         Ok(remote) => remote,
         Err(err) if should_attempt_http_fallback(&err) => {
             let opened = open_http_object(&gcs_http_fallback_url(&bucket, &object)?, first_len)
-                .map_err(|http_err| {
-                    PipelineError::Io(format!("{http_err} (after Cloud Storage error: {err})"))
-                })?;
+                .map_err(|http_err| http_err.reworded(|said| format!("{said} (after Cloud Storage error: {err})")))?;
             warn!(
                 "Falling back to HTTPS access for gs://{bucket}/{object} after Cloud Storage error: {err}"
             );
@@ -589,6 +564,16 @@ fn first_http_range(
     }
     if status == StatusCode::NOT_FOUND {
         return Err((PipelineError::NotFound(format!("There is no {url}: HTTP {status}")), false));
+    }
+    // An empty object has no first byte to serve.
+    if status == StatusCode::RANGE_NOT_SATISFIABLE
+        && response.headers().get(CONTENT_RANGE).is_some_and(|range| range == "bytes */0")
+    {
+        return Ok(FirstRange::Served {
+            first: Vec::new(),
+            len: 0,
+            upload: None,
+        });
     }
     if status != StatusCode::PARTIAL_CONTENT {
         return Err(failed(
@@ -684,147 +669,6 @@ pub fn validate_plink_bed_header(header: &[u8], path: &Path) -> Result<(), Strin
     }
 }
 
-pub fn open_text_source(path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
-    if is_gcs_path(path) {
-        let uri = path
-            .to_str()
-            .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
-        let (bucket, object) = parse_gcs_uri(uri)?;
-        remote_text_source(format!("gs://{bucket}/{object}"), || {
-            let remote = RemoteByteRangeSource::new(&bucket, &object)?;
-            let fetcher = Arc::clone(&remote.fetcher);
-            let fetch: SegmentFetch = Arc::new(move |start, length| fetcher.fetch(start, length));
-            Ok((Arc::new(remote), fetch))
-        })
-    } else if is_http_path(path) {
-        let url = path
-            .to_str()
-            .ok_or_else(|| PipelineError::Io("Invalid UTF-8 in path".to_string()))?;
-        remote_text_source(url.to_string(), || {
-            let remote = HttpByteRangeSource::new(url)?;
-            let fetcher = Arc::clone(&remote.fetcher);
-            let fetch: SegmentFetch = Arc::new(move |start, length| fetcher.fetch(start, length));
-            Ok((Arc::new(remote), fetch))
-        })
-    } else {
-        let file = File::open(path)
-            .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
-        Ok(Box::new(LocalTextSource::new(path, file)?))
-    }
-}
-
-/// Remote text objects within [`remote_text_budget`] are read whole, in
-/// concurrent parts, and kept until [`forget_remote_text`]. One command reads
-/// the same `.bim` several times (counting, keying, matching), and every reread
-/// would otherwise repeat a length probe and a serial sweep of blocks. Larger
-/// objects, such as a sequencing `.pvar`, stream block by block.
-const REMOTE_TEXT_WHOLE_LIMIT: u64 = 256 * 1024 * 1024;
-
-/// The largest remote text object read whole: an eighth of the memory available
-/// when first asked, and never above [`REMOTE_TEXT_WHOLE_LIMIT`], which also
-/// bounds the concurrent parts of one download. A machine whose memory limit
-/// cannot be established streams every object.
-fn remote_text_budget() -> u64 {
-    static BUDGET: OnceLock<u64> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let (_, available) = crate::memory::memory_bytes();
-        (available / 8).min(REMOTE_TEXT_WHOLE_LIMIT)
-    })
-}
-
-/// Remote text objects already read whole in this run, by location.
-static REMOTE_TEXT_OBJECTS: OnceLock<Mutex<HashMap<String, Arc<Vec<u8>>>>> = OnceLock::new();
-
-/// Forgets the remote text objects read so far. Every command starts with this: a process may
-/// run several, and a `.fam` uploaded again in between can list its people in another order.
-pub fn forget_remote_text() {
-    if let Some(objects) = REMOTE_TEXT_OBJECTS.get() {
-        objects.lock().unwrap().clear();
-    }
-}
-
-fn remote_text_source<F>(location: String, open: F) -> Result<Box<dyn TextSource>, PipelineError>
-where
-    F: FnOnce() -> Result<(Arc<dyn ByteRangeSource>, SegmentFetch), PipelineError>,
-{
-    let objects = REMOTE_TEXT_OBJECTS.get_or_init(Default::default);
-    let cached = objects.lock().unwrap().get(&location).cloned();
-    let source: Arc<dyn ByteRangeSource> = match cached {
-        Some(bytes) => Arc::new(WholeTextObject {
-            location: location.clone(),
-            len: bytes.len() as u64,
-            fetch: None,
-            bytes: OnceLock::from(bytes),
-        }),
-        None => {
-            let (source, fetch) = open()?;
-            if source.len() > remote_text_budget() {
-                source
-            } else {
-                Arc::new(WholeTextObject {
-                    location: location.clone(),
-                    len: source.len(),
-                    fetch: Some(fetch),
-                    bytes: OnceLock::new(),
-                })
-            }
-        }
-    };
-    Ok(Box::new(StreamingTextSource::new(location, source)))
-}
-
-/// A remote text object downloaded whole on its first read, which later opens
-/// of the same location then share.
-struct WholeTextObject {
-    location: String,
-    len: u64,
-    fetch: Option<SegmentFetch>,
-    bytes: OnceLock<Arc<Vec<u8>>>,
-}
-
-impl ByteRangeSource for WholeTextObject {
-    fn len(&self) -> u64 {
-        self.len
-    }
-
-    fn read_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), PipelineError> {
-        let bytes = match (self.bytes.get(), &self.fetch) {
-            (Some(bytes), _) => bytes,
-            (None, Some(fetch)) => {
-                let bytes = Arc::new(fetch_whole_object(self.len, fetch)?);
-                let mut objects = REMOTE_TEXT_OBJECTS.get_or_init(Default::default).lock().unwrap();
-                // Kept objects stay within twice the per-object budget in total,
-                // so a long-lived process that reads many filesets stays bounded.
-                let kept: u64 = objects.values().map(|kept| kept.len() as u64).sum();
-                if kept + self.len <= 2 * remote_text_budget() {
-                    objects.insert(self.location.clone(), Arc::clone(&bytes));
-                }
-                drop(objects);
-                self.bytes.get_or_init(|| bytes)
-            }
-            (None, None) => {
-                return Err(PipelineError::Io(format!(
-                    "Remote text object {} has neither bytes nor a fetcher",
-                    self.location
-                )));
-            }
-        };
-        let range = usize::try_from(offset)
-            .ok()
-            .and_then(|start| Some(start..start.checked_add(dst.len())?))
-            .filter(|range| range.end <= bytes.len())
-            .ok_or_else(|| {
-                PipelineError::Io(format!(
-                    "Attempted to read past end of {} (offset {offset}, len {})",
-                    self.location,
-                    dst.len()
-                ))
-            })?;
-        dst.copy_from_slice(&bytes[range]);
-        Ok(())
-    }
-}
-
 pub fn list_variant_paths(path: &Path) -> Result<Vec<PathBuf>, PipelineError> {
     if is_gcs_path(path) {
         let (bucket, objects) = resolve_remote_variant_objects(path)?;
@@ -863,6 +707,11 @@ fn is_http_path(path: &Path) -> bool {
     path.to_str()
         .map(|s| s.starts_with("http://") || s.starts_with("https://"))
         .unwrap_or(false)
+}
+
+/// Whether `path` names an object of Cloud Storage or of a web server.
+pub(crate) fn is_remote_path(path: &Path) -> bool {
+    is_gcs_path(path) || is_http_path(path)
 }
 
 pub(crate) fn has_variant_extension(path: &Path) -> bool {
@@ -1062,39 +911,6 @@ fn gcs_http_fallback_url(bucket: &str, object: &str) -> Result<String, PipelineE
     Ok(url.to_string())
 }
 
-fn create_remote_byte_source(
-    bucket: &str,
-    object: &str,
-) -> Result<Arc<dyn ByteRangeSource>, PipelineError> {
-    match RemoteByteRangeSource::new(bucket, object) {
-        Ok(remote) => Ok(Arc::new(remote)),
-        Err(err) => {
-            if !should_attempt_http_fallback(&err) {
-                return Err(err);
-            }
-
-            let url = gcs_http_fallback_url(bucket, object)?;
-            match HttpByteRangeSource::new(&url) {
-                Ok(http_source) => {
-                    warn!(
-                        "Falling back to HTTPS access for gs://{bucket}/{object} after Cloud Storage error: {err}"
-                    );
-                    Ok(Arc::new(http_source))
-                }
-                Err(http_err) => {
-                    let combined = format!("{http_err} (after Cloud Storage error: {err})");
-                    match http_err {
-                        PipelineError::Io(_) => Err(PipelineError::Io(combined)),
-                        PipelineError::NotFound(_) => Err(PipelineError::NotFound(combined)),
-                        PipelineError::Producer(_) => Err(PipelineError::Producer(combined)),
-                        PipelineError::Compute(_) => Err(PipelineError::Compute(combined)),
-                    }
-                }
-            }
-        }
-    }
-}
-
 fn has_remote_variant_extension(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".bcf")
@@ -1177,7 +993,7 @@ fn resolve_remote_variant_objects(path: &Path) -> Result<(String, Vec<String>), 
     let mut objects: Vec<String>;
 
     if !treat_as_directory {
-        match create_remote_byte_source(&bucket, &object) {
+        match open_object(Path::new(normalized), 0) {
             Ok(_) => {
                 objects = vec![object.clone()];
             }
@@ -1292,203 +1108,6 @@ impl ByteRangeSource for PlannedByteRangeSource {
             )));
         }
         self.reader.read_at(offset, dst)
-    }
-}
-
-/// Largest read a local text source issues at once. Lines are handed out as
-/// slices of the read buffer, so a `.bim` of millions of lines costs one read
-/// per megabyte and no copy per line.
-const LOCAL_TEXT_READ_BYTES: usize = 1 << 20;
-
-struct LocalTextSource {
-    file: File,
-    buffer: Vec<u8>,
-    /// Where the next line starts in `buffer`.
-    start: usize,
-    /// End of the bytes read so far.
-    end: usize,
-    eof: bool,
-    len: u64,
-    path_display: String,
-}
-
-impl LocalTextSource {
-    fn new(path: &Path, file: File) -> Result<Self, PipelineError> {
-        let len = file
-            .metadata()
-            .map_err(|e| PipelineError::Io(format!("Metadata for {}: {e}", path.display())))?
-            .len();
-        let capacity = usize::try_from(len).map_or(LOCAL_TEXT_READ_BYTES, |len| {
-            len.clamp(1, LOCAL_TEXT_READ_BYTES)
-        });
-        Ok(Self::with_capacity(path, file, len, capacity))
-    }
-
-    /// A source whose first read asks for `capacity` bytes. The buffer grows when
-    /// one line is longer than that.
-    fn with_capacity(path: &Path, file: File, len: u64, capacity: usize) -> Self {
-        Self {
-            file,
-            buffer: vec![0; capacity.max(1)],
-            start: 0,
-            end: 0,
-            eof: false,
-            len,
-            path_display: path.display().to_string(),
-        }
-    }
-}
-
-/// A line without the one carriage return a CRLF file leaves before its newline.
-fn without_carriage_return(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-impl TextSource for LocalTextSource {
-    fn len(&self) -> Option<u64> {
-        Some(self.len)
-    }
-
-    fn next_line(&mut self) -> Result<Option<&[u8]>, PipelineError> {
-        let mut scanned = self.start;
-        loop {
-            if let Some(offset) = memchr::memchr(b'\n', &self.buffer[scanned..self.end]) {
-                let newline = scanned + offset;
-                let start = std::mem::replace(&mut self.start, newline + 1);
-                return Ok(Some(without_carriage_return(&self.buffer[start..newline])));
-            }
-            if self.eof {
-                if self.start == self.end {
-                    return Ok(None);
-                }
-                let start = std::mem::replace(&mut self.start, self.end);
-                return Ok(Some(without_carriage_return(&self.buffer[start..self.end])));
-            }
-            // Keep the unfinished line, make room behind it, and read on.
-            if self.start > 0 {
-                self.buffer.copy_within(self.start..self.end, 0);
-                self.end -= self.start;
-                self.start = 0;
-            }
-            if self.end == self.buffer.len() {
-                self.buffer.resize(2 * self.buffer.len(), 0);
-            }
-            scanned = self.end;
-            match self.file.read(&mut self.buffer[self.end..]) {
-                Ok(0) => self.eof = true,
-                Ok(read) => self.end += read,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => {
-                    return Err(PipelineError::Io(format!(
-                        "Error reading {}: {e}",
-                        self.path_display
-                    )));
-                }
-            }
-        }
-    }
-}
-
-struct StreamingTextSource {
-    path_display: String,
-    source: Arc<dyn ByteRangeSource>,
-    offset: u64,
-    len: u64,
-    buffer: Vec<u8>,
-    cursor: usize,
-    valid: usize,
-    carry: Vec<u8>,
-    carry_active: bool,
-}
-
-impl StreamingTextSource {
-    fn new(path_display: String, source: Arc<dyn ByteRangeSource>) -> Self {
-        let len = source.len();
-        Self {
-            path_display,
-            source,
-            offset: 0,
-            len,
-            buffer: Vec::with_capacity(REMOTE_BLOCK_SIZE),
-            cursor: 0,
-            valid: 0,
-            carry: Vec::new(),
-            carry_active: false,
-        }
-    }
-
-    fn fill_buffer(&mut self) -> Result<bool, PipelineError> {
-        if self.offset >= self.len {
-            return Ok(false);
-        }
-
-        let remaining = self.len - self.offset;
-        let to_read = remaining.min(REMOTE_BLOCK_SIZE as u64) as usize;
-        if self.buffer.len() < to_read {
-            self.buffer.resize(to_read, 0);
-        }
-
-        self.source
-            .read_at(self.offset, &mut self.buffer[..to_read])
-            .map_err(|e| augment_pipeline_error(e, &self.path_display))?;
-        self.offset += to_read as u64;
-        self.cursor = 0;
-        self.valid = to_read;
-        Ok(true)
-    }
-}
-
-impl TextSource for StreamingTextSource {
-    fn len(&self) -> Option<u64> {
-        Some(self.len)
-    }
-
-    fn next_line(&mut self) -> Result<Option<&[u8]>, PipelineError> {
-        if self.carry_active {
-            self.carry.clear();
-            self.carry_active = false;
-        }
-
-        loop {
-            if self.cursor >= self.valid && !self.fill_buffer()? {
-                if self.carry.is_empty() {
-                    return Ok(None);
-                }
-                if self.carry.last() == Some(&b'\r') {
-                    self.carry.pop();
-                }
-                self.carry_active = true;
-                return Ok(Some(&self.carry));
-            }
-
-            if let Some(rel_pos) = self.buffer[self.cursor..self.valid]
-                .iter()
-                .position(|&b| b == b'\n')
-            {
-                let line_end = self.cursor + rel_pos;
-                if self.carry.is_empty() {
-                    let mut slice = &self.buffer[self.cursor..line_end];
-                    if slice.last() == Some(&b'\r') {
-                        slice = &slice[..slice.len() - 1];
-                    }
-                    self.cursor = line_end + 1;
-                    return Ok(Some(slice));
-                } else {
-                    self.carry
-                        .extend_from_slice(&self.buffer[self.cursor..line_end]);
-                    if self.carry.last() == Some(&b'\r') {
-                        self.carry.pop();
-                    }
-                    self.cursor = line_end + 1;
-                    self.carry_active = true;
-                    return Ok(Some(&self.carry));
-                }
-            } else {
-                self.carry
-                    .extend_from_slice(&self.buffer[self.cursor..self.valid]);
-                self.cursor = self.valid;
-            }
-        }
     }
 }
 
@@ -2323,7 +1942,7 @@ fn cached_block(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// The AoU whole-genome layout splits chrX into `chrX_par1`, `chrX_non_par`
     /// and `chrX_par2` objects. Named order streams the body before PAR1, which
     /// the position-sorted check rejects; chromosome order is PAR1, body, PAR2.
@@ -2424,7 +2043,8 @@ mod tests {
     const PUBLIC_BUCKET: &str = "genomics-public-data";
     const PUBLIC_REFERENCE_OBJECT: &str = "references/hg38/v0/Homo_sapiens_assembly38.fasta";
 
-    fn serve_http_responses(responses: Vec<String>) -> (String, thread::JoinHandle<()>) {
+    /// A web server that gives each request the next of `responses`, then stops.
+    pub(crate) fn serve_http_responses(responses: Vec<String>) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind HTTP fixture");
         let url = format!(
             "http://{}/cohort.bed",
@@ -2581,51 +2201,6 @@ mod tests {
             server.join().expect("HTTP server");
             assert!(error.to_string().contains(reason), "large remote: {error}");
         }
-    }
-
-    #[test]
-    fn remote_text_objects_are_read_whole_once_per_run() {
-        let body = "1\trs1\t0\t10\tA\tG\r\n1\trs2\t0\t20\tC\tT";
-        let uploaded_again = "1\trs2\t0\t20\tC\tT\r\n1\trs1\t0\t10\tA\tG";
-        let responses = [body, uploaded_again].into_iter().flat_map(|body| {
-            [
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                ),
-                format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len() - 1,
-                    body.len(),
-                    body.len()
-                ),
-            ]
-        });
-        let (url, server) = serve_http_responses(responses.collect());
-        let read_lines = |mut source: Box<dyn TextSource>| {
-            let mut lines = Vec::new();
-            while let Some(line) = source.next_line().expect("line") {
-                lines.push(String::from_utf8(line.to_vec()).expect("UTF-8"));
-            }
-            lines
-        };
-        let expected = ["1\trs1\t0\t10\tA\tG", "1\trs2\t0\t20\tC\tT"];
-        assert_eq!(
-            read_lines(open_text_source(Path::new(&url)).expect("remote text")),
-            expected
-        );
-        // A request here would be given the file uploaded again.
-        assert_eq!(
-            read_lines(open_text_source(Path::new(&url)).expect("cached text")),
-            expected
-        );
-        // The next run reads the file as it is by then.
-        forget_remote_text();
-        assert_eq!(
-            read_lines(open_text_source(Path::new(&url)).expect("text of the next run")),
-            [expected[1], expected[0]]
-        );
-        server.join().expect("a length probe and a whole-object range for each run");
     }
 
     #[test]
@@ -3069,62 +2644,5 @@ wgs%2Fpgen%2Fchr22%2Fsample.pgen?alt=media&userProject=wb-amiable-carrot-1173"
 
         result?;
         Ok(())
-    }
-
-    #[test]
-    fn local_text_source_lines_match_read_until_at_every_buffer_size() {
-        let texts: [&[u8]; 11] = [
-            b"",
-            b"\n",
-            b"\n\n",
-            b"a",
-            b"a\n",
-            b"a\r\n",
-            b"a\r",
-            b"a\nb",
-            b"a\n\nb\r\n\r\nlast line without a newline\r",
-            b"\r\n\r",
-            b"line one\nline two runs past sixty-four bytes, so it spans several reads\n",
-        ];
-        for text in texts {
-            let mut file = NamedTempFile::new().expect("create fixture");
-            file.write_all(text).expect("write fixture");
-            let mut expected = Vec::new();
-            let mut reader = BufReader::new(File::open(file.path()).expect("open fixture"));
-            let mut line = Vec::new();
-            while reader.read_until(b'\n', &mut line).expect("read fixture") > 0 {
-                if line.last() == Some(&b'\n') {
-                    line.pop();
-                }
-                if line.last() == Some(&b'\r') {
-                    line.pop();
-                }
-                expected.push(std::mem::take(&mut line));
-            }
-            for capacity in 1..=64 {
-                let mut source = LocalTextSource::with_capacity(
-                    file.path(),
-                    File::open(file.path()).expect("open fixture"),
-                    text.len() as u64,
-                    capacity,
-                );
-                let mut actual = Vec::new();
-                while let Some(line) = source.next_line().expect("next line") {
-                    actual.push(line.to_vec());
-                }
-                assert_eq!(
-                    actual,
-                    expected,
-                    "{:?} at capacity {capacity}",
-                    String::from_utf8_lossy(text)
-                );
-            }
-            let mut source = open_text_source(file.path()).expect("open text source");
-            let mut actual = Vec::new();
-            while let Some(line) = source.next_line().expect("next line") {
-                actual.push(line.to_vec());
-            }
-            assert_eq!(actual, expected, "{:?}", String::from_utf8_lossy(text));
-        }
     }
 }

@@ -1,6 +1,6 @@
 //! What a path says of the PLINK 1.9 or PLINK 2 fileset it names.
 
-use crate::files::open_text_source;
+use crate::files::{is_remote_path, open_object};
 use crate::pipeline_error::PipelineError;
 use std::path::{Path, PathBuf};
 
@@ -46,7 +46,7 @@ pub fn genotype_table(path: &Path) -> Result<PathBuf, String> {
     let is_pgen = match path.to_str().and_then(named_table) {
         Some(extension) => extension == "pgen",
         None if is_remote_path(path) => {
-            let there = |member: &Path| match open_text_source(member) {
+            let there = |member: &Path| match open_object(member, 0) {
                 Ok(_) => Ok(true),
                 Err(PipelineError::NotFound(_)) => Ok(false),
                 Err(error) => Err(format!(
@@ -67,12 +67,6 @@ pub fn genotype_table(path: &Path) -> Result<PathBuf, String> {
         None => !bed.is_file() && pgen.is_file(),
     };
     Ok(if is_pgen { pgen } else { bed })
-}
-
-fn is_remote_path(path: &Path) -> bool {
-    path.to_str().is_some_and(|s| {
-        s.starts_with("gs://") || s.starts_with("http://") || s.starts_with("https://")
-    })
 }
 
 fn apply_extension(path: &Path, extension: &str) -> Result<PathBuf, String> {

@@ -38,6 +38,13 @@ name may hold only letters, digits, `_` and `.`, and starts with a letter or `_`
 how each covariate enters, and refuses a column that mixes numbers and text. The same terms enter
 the slope of a marginal-slope model, so the score's effect may depend on them too.
 
+A prediction needs every covariate of its model, and its risk holds for the values given there. For a
+yes/no phenotype read from records, how long a person was observed is such a covariate: with `age` at the
+start and `years` of planned follow-up, the prediction at `years` = 10 is the risk of the event within
+ten years, deaths before it counted as no event. Give everybody the same `years` to compare people.
+Take the years planned, not those until the event or a death, which would give the answer away. Where
+people leave observation early for other reasons, use the survival model.
+
 `f` is one joint Duchon smooth over the leading `k` principal components
 (`s(PC1, …, PCk, bs=duchon, centers=m)`), never a smooth per component, and
 `γ_sex` is a penalized linear term. The kernel is gam's scale-free structural
@@ -146,13 +153,17 @@ independent censoring and truncation the likelihood factors by cause, so the two
 fits are the joint fit. Write `ΔH_k(u)` for cause `k`'s cumulative hazard since
 entry. For a person event-free at `age_entry`, a prediction gives
 
-- `conditional_risk = 1 − exp(−ΔH_target(age_exit))`, the net risk: what the risk
-  would be if the competing event could not occur. `net_risk_entry` and
-  `net_risk_exit` are the same from age 0.
 - `absolute_risk = ∫ exp(−ΔH_target(u) − ΔH_competing(u)) dH_target(u)` over the
   window: the probability of having the target event by `age_exit` when the
   competing event may come first. This is the one to compare with observed
-  incidence, and it is never above the net risk.
+  incidence.
+- `net_risk = 1 − exp(−ΔH_target(age_exit))`: what the risk would be if the competing
+  event could not occur. It is never below the absolute risk.
+
+Both are risks over the window, and there is none from birth. A person followed from age `a`
+tells the fit only `S(age_exit) / S(a)`, so two populations that differ only before the first
+`age_entry` give the same training table and have different risks from birth. Where people
+were followed from birth, a window with `age_entry` 0 asks for that risk.
 
 The integral uses cumulative hazards only. Each row halves the cells of its own age
 window until its risk settles to 1e-6, so a person's risk does not depend on who is

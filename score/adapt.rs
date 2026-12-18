@@ -17,7 +17,7 @@
 
 use crate::assembly::SharedSnps;
 use crate::calls::{CallSource, Calls, Chrom, Positions, Sample, SiteBatch};
-use crate::files::open_text_source;
+use crate::text::open_text_source;
 use crate::output::{prefixed_path, write_atomically};
 use crate::pipeline_error::PipelineError;
 use crate::score::join::same_snp;

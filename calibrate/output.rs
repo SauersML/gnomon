@@ -17,13 +17,12 @@ pub const BINARY_PREDICTION_HEADER: &str = "sample_id\tprobit_index\tstandard_er
 /// trait's standard deviation around that mean.
 pub const CONTINUOUS_PREDICTION_HEADER: &str = "sample_id\tprediction\tstandard_error_mean\tmean_lower_95\tmean_upper_95\tstandard_deviation";
 
-/// Columns of the survival table. `net_risk_*` is `1 − exp(−H)` of the target
-/// event's cause-specific hazard and `conditional_risk` the same over the window:
-/// the risk were the competing event unable to occur. `absolute_risk` is the
-/// window's risk with the competing event in play, `NA` from a model without a
-/// competing-event fit and in a row whose integral did not settle. All are `NA`
-/// in a row whose window leaves the training ages.
-pub const SURVIVAL_PREDICTION_HEADER: &str = "sample_id\tage_entry\tage_exit\tcumulative_hazard_entry\tcumulative_hazard_exit\tnet_risk_entry\tnet_risk_exit\tconditional_risk\tlogit_risk\tabsolute_risk";
+/// Columns of the survival table: the risk of the target event between the row's two ages, for a person
+/// event-free at the first. `absolute_risk` is it with the competing event in play, `NA` from a model
+/// without a competing-event fit and in a row whose integral did not settle. `net_risk` is
+/// `1 − exp(−ΔH)` of the target event's cause-specific hazard, the risk were the competing event unable
+/// to occur. Both are `NA` in a row whose window leaves the training ages.
+pub const SURVIVAL_PREDICTION_HEADER: &str = "sample_id\tage_entry\tage_exit\tabsolute_risk\tnet_risk";
 
 const Z_975: f64 = 1.959964;
 
@@ -74,15 +73,7 @@ pub fn write_survival_predictions(
     writeln!(out, "{SURVIVAL_PREDICTION_HEADER}")?;
     let [age_entry, age_exit] =
         [AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN].map(|name| column(&table.data, name));
-    let columns = [
-        Some(&prediction.cumulative_hazard_entry),
-        Some(&prediction.cumulative_hazard_exit),
-        Some(&prediction.net_risk_entry),
-        Some(&prediction.net_risk_exit),
-        Some(&prediction.conditional_risk),
-        Some(&prediction.logit_risk),
-        prediction.absolute_risk.as_ref(),
-    ];
+    let columns = [prediction.absolute_risk.as_ref(), Some(&prediction.net_risk)];
     for (index, sample_id) in table.sample_ids.iter().enumerate() {
         write!(out, "{sample_id}\t{}\t{}", age_entry[index], age_exit[index])?;
         for values in columns {
@@ -146,15 +137,9 @@ mod tests {
                 column_kinds: Vec::new(),
             },
         };
-        let risks = array![0.1, 0.2];
         let mut prediction = SurvivalPrediction {
-            cumulative_hazard_entry: risks.clone(),
-            cumulative_hazard_exit: risks.clone(),
-            net_risk_entry: risks.clone(),
-            net_risk_exit: risks.clone(),
-            conditional_risk: risks,
-            logit_risk: array![f64::NAN, 0.2],
-            absolute_risk: Some(array![f64::NAN, 0.2]),
+            absolute_risk: Some(array![f64::NAN, 0.1]),
+            net_risk: array![0.1, 0.2],
         };
         let rows = |prediction: &SurvivalPrediction| -> Vec<Vec<String>> {
             let mut text = Vec::new();
@@ -163,12 +148,10 @@ mod tests {
             text.lines().map(|line| line.split('\t').map(str::to_string).collect()).collect()
         };
         let written = rows(&prediction);
-        assert_eq!(written[0].last().expect("a header"), "absolute_risk");
-        assert_eq!(written[1][..3], ["000123", "50", "60"]);
-        assert_eq!(written[2][0], "sample-A");
-        assert_eq!(written[1][3..], ["0.1", "0.1", "0.1", "0.1", "0.1", "NA", "NA"]);
-        assert_eq!(written[2][3..], ["0.2"; 7]);
+        assert_eq!(written[0], ["sample_id", "age_entry", "age_exit", "absolute_risk", "net_risk"]);
+        assert_eq!(written[1], ["000123", "50", "60", "NA", "0.1"]);
+        assert_eq!(written[2], ["sample-A", "51", "61", "0.1", "0.2"]);
         prediction.absolute_risk = None;
-        assert!(rows(&prediction)[1..].iter().all(|row| row[9] == "NA"));
+        assert!(rows(&prediction)[1..].iter().all(|row| row[3] == "NA" && row[4] != "NA"));
     }
 }

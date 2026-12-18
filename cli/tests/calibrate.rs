@@ -42,7 +42,7 @@ fn a_survival_model_gives_absolute_risk_or_the_reason_gam_refused_it() {
     let predictions = fs::read_to_string(dir.path().join("predictions.tsv")).expect("read predictions.tsv");
     let mut rows = predictions.lines().map(|line| line.split('\t').collect::<Vec<_>>());
     let header = rows.next().expect("a header");
-    let [absolute, net] = ["absolute_risk", "conditional_risk"]
+    let [absolute, net] = ["absolute_risk", "net_risk"]
         .map(|name| header.iter().position(|column| *column == name).expect(name));
     let rows: Vec<_> = rows.collect();
     assert_eq!(rows.len(), 32);

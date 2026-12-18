@@ -645,7 +645,7 @@ fn run_infer(args: InferArgs) -> CliResult {
             let prediction = model.predict_survival(&table)?;
             if let Some(obstacle) = model.absolute_risk_obstacle() {
                 eprintln!(
-                    "Warning: absolute_risk is NA, and the other risks are net of the competing event: \
+                    "Warning: absolute_risk is NA; net_risk assumes that the competing event cannot occur: \
                      {obstacle}"
                 );
             }

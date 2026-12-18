@@ -1,8 +1,9 @@
 //! The one reader of VCF and BCF files, local or remote, for scoring, PCA and sex inference.
 //!
 //! [`VariantFile::open`] reads a file's header and stops at its first record. What follows is a
-//! stream of inflated bytes ([`InflatedStream`]), filled a batch at a time with BGZF blocks
-//! inflated in parallel, from which [`records`] cuts whole records. A caller that knows the
+//! stream of inflated bytes ([`InflatedStream`]). [`VariantFile::for_each_run`] has several workers
+//! take turns at it: each reads some BGZF blocks, inflates them, cuts whole records from them
+//! ([`records`]) and works on those while they are in its caches. A caller that knows the
 //! positions it needs calls [`VariantFile::seek`] first: with a `.tbi` or `.csi` index beside the
 //! file, only the stretches that can hold records starting there are read, fetched and inflated,
 //! and the caller sees a stream of whole records as before, with fewer of them.
@@ -24,6 +25,7 @@ use crate::files::{has_variant_extension, is_gcs_path, list_variant_paths, refus
 use crate::pipeline_error::PipelineError;
 use crate::score::types::parse_chromosome_label;
 use crate::variant_header::{HeaderRead, read_bcf_header, read_vcf_header};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use index::{Index, Place};
 use object::Object;
 use records::{Layout, bcf_header_len, check_end, complete_records, vcf_header_len};
@@ -32,14 +34,22 @@ use std::fs::File;
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use stream::{Bytes, InflatedStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use stream::{Bytes, InflatedStream, Rest, Run};
 
 type BoxError = Box<dyn Error + Send + Sync>;
 
 /// Blocks inflated per rayon worker in one batch; a batch of plain text or gzip members reads as
 /// many blocks' worth of bytes.
 pub(crate) const BLOCKS_PER_WORKER: usize = 64;
+
+/// Blocks in one run: few, so that what they inflate to stays in the worker's caches until it is
+/// read, and enough that taking turns costs nothing beside them.
+const BLOCKS_PER_RUN: usize = 32;
+/// The least length of a run, in records of which the longest was left unfinished by a run. Each run
+/// copies the one that it ends in.
+const RECORDS_PER_RUN: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VariantFormat {
@@ -57,8 +67,6 @@ pub(crate) struct VariantFile {
     /// Inflated bytes read and not yet taken: at first, what the header's last block holds past
     /// the header.
     text: Bytes,
-    /// Whether the stream is exhausted.
-    at_end: bool,
     /// Whether the file is compressed, in BGZF blocks unless `stream` finds that it is not.
     compressed: bool,
 }
@@ -125,7 +133,6 @@ impl VariantFile {
             header,
             stream,
             text,
-            at_end,
             compressed,
         })
     }
@@ -185,11 +192,10 @@ impl VariantFile {
     }
 
     /// Reads on from here only `stretches` of the file, which ascend with no two in one block, and
-    /// lie between places that [`Self::for_each_batch`] gave or an index gives.
+    /// lie between places that [`Self::for_each_run`] gave or an index gives.
     pub(crate) fn read_only(&mut self, stretches: Vec<Range<Place>>) {
         self.stream = InflatedStream::stretches(Arc::clone(&self.object), stretches, self.compressed);
         self.text.clear();
-        self.at_end = false;
     }
 
     /// The place where the file ends.
@@ -200,65 +206,89 @@ impl VariantFile {
         }
     }
 
-    /// Gives `visit` what is left to read as batches of whole records, each with what gives the
-    /// place of a byte of it, unless the file cannot be read again from there. The next batch is read
-    /// while `visit` has one, so that neither waits for the other. The two hold as many blocks as one
-    /// batch does elsewhere. What is wrong with the next one is told once `visit` is through.
-    pub(crate) fn for_each_batch(
+    /// Gives `take` what `work` makes of what is left to read, a run of whole records at a time, in the
+    /// order of the file. `work` runs on several threads at once. Beside the records it is given what
+    /// gives the place of a byte of them, unless the file cannot be read again from there. What is
+    /// wrong with the file is told after all that comes ahead of it was taken.
+    pub(crate) fn for_each_run<T: Send>(
         &mut self,
-        mut visit: impl FnMut(Layout<'_>, &[u8], &dyn Fn(usize) -> Option<Place>) -> Result<(), PipelineError>,
+        work: impl Fn(Layout<'_>, &[u8], &dyn Fn(usize) -> Option<Place>) -> T + Sync,
+        mut take: impl FnMut(T) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let path = self.path().to_path_buf();
         let failed = |err: io::Error| PipelineError::Io(format!("'{}': {err}", path.display()));
         let samples = self.sample_names().len();
         let (compressed, seekable) = (self.compressed, self.object.serves_ranges());
-        let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER / 2;
-        let Self { format, header, stream, text, at_end, .. } = self;
-        let layout = layout_of(*format, header);
-        let mut next = Bytes::default();
-        loop {
-            let (whole, broken) = complete_records(layout, text.filled(), *at_end);
-            let ends = *at_end || broken;
-            if ends {
-                check_end(layout, text.filled(), whole, broken, samples).map_err(failed)?;
-            }
-            if whole == 0 {
-                if ends {
-                    return Ok(());
+        let place = |run: &Run, offset: usize| {
+            let (block, within) = run.place(offset).filter(|_| seekable)?;
+            // Text is one block from the start of the file on.
+            Some(if compressed { Place { block, within: within as usize } } else { Place { block: block + within, within: 0 } })
+        };
+        let threads = rayon::current_num_threads().max(1);
+        let layout = layout_of(self.format, &self.header);
+        let (first, before) = bounded(1);
+        // There is room for it, and the other end is open.
+        let _ = first.send(self.stream.rest(&self.text));
+        self.text.clear();
+        let turns = Mutex::new(Turns { stream: &mut self.stream, before, over: false });
+        let longest = AtomicUsize::new(0);
+        // As many runs may be ahead of the one that is taken, whose own workers wait for nothing.
+        let (promise, promised) = bounded::<Receiver<Worked<T>>>(2 * threads);
+        let worker = |promise: Sender<Receiver<Worked<T>>>| {
+            let mut run = Run::new();
+            loop {
+                let blocks = BLOCKS_PER_RUN.max(RECORDS_PER_RUN * longest.load(Ordering::Relaxed) / bgzf::MAX_DATA_LEN);
+                let Some(turn) = turns.lock().unwrap_or_else(PoisonError::into_inner).next(&mut run, blocks, &promise) else {
+                    return;
+                };
+                // Nobody waits for a run whose turn is held, so all of it is inflated first, and then
+                // the next one learns where its records begin.
+                let inflated = run.inflate();
+                let Ok(rest) = turn.before.recv() else {
+                    return;
+                };
+                run.follow(rest);
+                let (ends, fault) = match turn.more.and_then(|more| inflated.map(|()| more)) {
+                    Ok(more) => (!more, None),
+                    Err(err) => (false, Some(err)),
+                };
+                let (mut whole, broken) = complete_records(layout, run.text(), ends);
+                let fault = match fault {
+                    None if ends || broken => check_end(layout, run.text(), whole, broken, samples).err(),
+                    fault => fault,
+                };
+                if fault.is_some() {
+                    // A last line that is cut is no record.
+                    (whole, _) = complete_records(layout, run.text(), false);
                 }
-                *at_end = !stream.fill(text, blocks).map_err(failed)?;
-                continue;
-            }
-            let held = text.filled().len();
-            let (records, rest) = text.filled().split_at(whole);
-            next.restart(rest);
-            let places = stream.places();
-            let mut more = Ok(false);
-            rayon::in_place_scope(|scope| {
-                if !ends {
-                    scope.spawn(|_| more = stream.fill(&mut next, blocks));
+                let last = ends || broken || fault.is_some();
+                if !last {
+                    longest.fetch_max(run.text().len() - whole, Ordering::Relaxed);
+                    let _ = turn.after.send(run.rest(whole));
                 }
-                visit(layout, records, &|offset| {
-                    let (block, within) = places.at(held - offset).filter(|_| seekable)?;
-                    Some(if compressed {
-                        Place {
-                            block,
-                            within: within as usize,
-                        }
-                    } else {
-                        Place {
-                            block: block + within,
-                            within: 0,
-                        }
-                    })
-                })
-            })?;
-            if ends {
-                return Ok(());
+                let worked = (whole > 0).then(|| work(layout, &run.text()[..whole], &|offset| place(&run, offset)));
+                let _ = turn.worked.send(Worked { worked, fault });
+                if last {
+                    return;
+                }
             }
-            *at_end = !more.map_err(failed)?;
-            std::mem::swap(text, &mut next);
-        }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                let promise = promise.clone();
+                scope.spawn(|| worker(promise));
+            }
+            drop(promise);
+            for run in promised {
+                // A worker breaks its promise by a panic, which the scope passes on.
+                let Ok(Worked { worked, fault }) = run.recv() else {
+                    break;
+                };
+                worked.map_or(Ok(()), &mut take)?;
+                fault.map_or(Ok(()), |fault| Err(failed(fault)))?;
+            }
+            Ok(())
+        })
     }
 
     /// The index to read the file through and the stretches it gives, unless reading the whole
@@ -293,6 +323,47 @@ impl VariantFile {
         let stretches = index.stretches(|number| contigs.get_index(number), positions);
         // Reading all of a file checks all of it, which is worth a twentieth of the work.
         (len_before_last_blocks(&stretches) < len / 20 * 19).then_some((path, stretches))
+    }
+}
+
+/// What the workers of [`VariantFile::for_each_run`] take turns at.
+struct Turns<'f> {
+    stream: &'f mut InflatedStream,
+    /// Gives what the last run taken leaves over.
+    before: Receiver<Rest>,
+    /// Whether the last run is taken.
+    over: bool,
+}
+
+/// One run's place in the file.
+struct Turn<T> {
+    /// Whether another run follows it, unless reading it failed.
+    more: io::Result<bool>,
+    before: Receiver<Rest>,
+    after: Sender<Rest>,
+    worked: Sender<Worked<T>>,
+}
+
+/// What a worker makes of a run: of its whole records, if there are some, and what is wrong after them.
+struct Worked<T> {
+    worked: Option<T>,
+    fault: Option<io::Error>,
+}
+
+impl Turns<'_> {
+    /// Takes the next `run` of `blocks` and promises what comes of it, unless there is none or nobody
+    /// waits for more.
+    fn next<T>(&mut self, run: &mut Run, blocks: usize, promise: &Sender<Receiver<Worked<T>>>) -> Option<Turn<T>> {
+        if self.over {
+            return None;
+        }
+        let more = self.stream.take(run, blocks);
+        self.over = !matches!(more, Ok(true));
+        let (after, before) = bounded(1);
+        let before = std::mem::replace(&mut self.before, before);
+        let (worked, promised) = bounded(1);
+        promise.send(promised).ok()?;
+        Some(Turn { more, before, after, worked })
     }
 }
 
@@ -418,10 +489,8 @@ pub(crate) mod tests {
 
     /// The rest of `file` as text.
     fn rest(file: &mut VariantFile) -> String {
-        let VariantFile { stream, text, at_end, .. } = file;
-        while !*at_end {
-            *at_end = !stream.fill(text, 7).expect("fill");
-        }
+        let VariantFile { stream, text, .. } = file;
+        while stream.fill(text, 7).expect("fill") {}
         String::from_utf8(text.filled().to_vec()).expect("text")
     }
 
@@ -496,11 +565,28 @@ pub(crate) mod tests {
     #[test]
     fn a_file_cut_between_two_blocks_is_an_error() {
         let read = |path: &Path| -> Result<usize, String> {
-            let mut file = VariantFile::open(path).map_err(|err| err.to_string())?;
-            file.scan();
-            let VariantFile { stream, text, .. } = &mut file;
-            while stream.fill(text, 7).map_err(|err| err.to_string())? {}
-            Ok(text.filled().len())
+            let open = || {
+                let mut file = VariantFile::open(path).map_err(|err| err.to_string())?;
+                file.scan();
+                Ok::<_, String>(file)
+            };
+            let mut worked = 0;
+            let through = open()?.for_each_run(|_, records, _| records.len(), |len| {
+                worked += len;
+                Ok(())
+            });
+            let VariantFile { mut stream, mut text, .. } = open()?;
+            let filled = loop {
+                match stream.fill(&mut text, 7) {
+                    Ok(true) => {}
+                    Ok(false) => break Ok(text.filled().len()),
+                    Err(err) => break Err(err.to_string()),
+                }
+            };
+            assert_eq!(filled.is_ok(), through.is_ok());
+            through.map_err(|err| err.to_string())?;
+            assert_eq!(filled, Ok(worked));
+            filled
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("calls.vcf.gz");
@@ -527,11 +613,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every record comes once and in order in batches read ahead of the one that is taken, with one
-    /// thread too, and each place leads back to its record. A damaged block far into the file is told
-    /// after the records ahead of it.
+    /// Every record comes once and in order in runs that several threads work on, and one alone, and
+    /// each place leads back to its record. A damaged block far into the file is told after the records
+    /// ahead of it, and what `take` refuses ends the pass.
     #[test]
-    fn a_batch_is_taken_while_the_next_is_read() {
+    fn runs_come_in_the_order_of_the_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let text = vcf(60_000);
         let blocks = bgzf::compress(text.as_bytes(), 60_000);
@@ -542,40 +628,49 @@ pub(crate) mod tests {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).expect("write");
             for threads in [1, 3] {
-                let (mut read, mut batches, mut starts) = (String::new(), 0, Vec::new());
+                let (mut read, mut runs, mut starts) = (String::new(), 0, Vec::new());
                 let mut file = VariantFile::open(&path).expect("open");
                 file.scan();
                 let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("a pool");
+                let work = |_: Layout<'_>, records: &[u8], place: &dyn Fn(usize) -> Option<Place>| {
+                    let records = String::from_utf8(records.to_vec()).expect("text");
+                    let last = records[..records.len() - 1].rfind('\n').map_or(0, |end| end + 1);
+                    (place(0), last, place(last), records)
+                };
                 let (file, read_through) = pool.install(|| {
-                    let done = file.for_each_batch(|_, records, place| {
-                        let records = std::str::from_utf8(records).expect("text");
-                        batches += 1;
-                        for offset in [0, records[..records.len() - 1].rfind('\n').map_or(0, |end| end + 1)] {
+                    let done = file.for_each_run(work, |(first, last, place, records)| {
+                        runs += 1;
+                        for (offset, place) in [(0, first), (last, place)] {
                             let line = records[offset..].lines().next().expect("a record");
-                            // From a damaged block on, the file cannot be read again from a place in it.
-                            let place = place(offset);
-                            assert!(place.is_some() || !whole, "{name}, {threads} threads: no place for {line}");
+                            assert!(place.is_some(), "{name}, {threads} threads: no place for {line}");
                             starts.extend(place.map(|place| (place, line.to_string())));
                         }
-                        read.push_str(records);
+                        read.push_str(&records);
                         Ok(())
                     });
                     (file, done)
                 });
-                assert!(batches > 2, "{name}: {batches} batches");
+                assert!(runs > 2, "{name}: {runs} runs");
                 if whole {
                     read_through.expect("a whole file");
                     assert!(read == records(&text), "{name}, {threads} threads");
                 } else {
                     assert!(read_through.expect_err("a damaged file").to_string().contains(name));
-                    assert!(!read.is_empty() && records(&text).starts_with(&read), "{name}, {threads} threads");
+                    assert!(read.len() + 1_000_000 > records(&text).len() && records(&text).starts_with(&read), "{name}, {threads} threads");
                     continue;
                 }
+                let mut again = VariantFile::open(&path).expect("open");
+                let mut taken = 0;
+                let refused = again.for_each_run(|_, _, _| (), |()| {
+                    taken += 1;
+                    if taken == 2 { Err(PipelineError::Compute("enough".to_string())) } else { Ok(()) }
+                });
+                assert!(refused.expect_err("refused").to_string().contains("enough") && taken == 2);
                 for (place, line) in starts {
                     let end = file.end();
                     let mut again = VariantFile::open(&path).expect("open");
                     again.read_only(vec![place..end]);
-                    again.at_end = !again.stream.fill(&mut again.text, 2).expect("fill");
+                    again.stream.fill(&mut again.text, 2).expect("fill");
                     assert!(again.text.filled().starts_with(line.as_bytes()), "{name}: {line}");
                 }
             }

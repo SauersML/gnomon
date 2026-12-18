@@ -55,7 +55,7 @@ fn load_model(genotypes: &Path, name: Option<&str>) -> Result<ProjectionModel, M
 
 /// Projects everyone in a dataset, and returns the files written.
 pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, MapDriverError> {
-    crate::files::forget_remote_text();
+    crate::text::forget_remote_text();
     eprintln!("=== Sample projection into PCA space ===");
     crate::parallel::init_global_thread_pool();
     let genotypes = &request.genotype_path;

@@ -10,6 +10,18 @@ pub enum PipelineError {
     Producer(String),
 }
 
+impl PipelineError {
+    /// The same kind of failure, with its message as `say` words it.
+    pub(crate) fn reworded(self, say: impl FnOnce(String) -> String) -> Self {
+        match self {
+            Self::Compute(message) => Self::Compute(say(message)),
+            Self::Io(message) => Self::Io(say(message)),
+            Self::NotFound(message) => Self::NotFound(say(message)),
+            Self::Producer(message) => Self::Producer(say(message)),
+        }
+    }
+}
+
 impl std::fmt::Display for PipelineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
