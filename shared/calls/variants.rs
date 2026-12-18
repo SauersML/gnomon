@@ -1498,7 +1498,9 @@ impl VariantCalls {
         let names: Vec<String> = samples.iter().map(|sample| sample.iid.clone()).collect();
         let dosed = |file: &VariantFile| file.lists_format("DS") || (file.lists_format("GP") && !has_phred_gp(file.header()));
         let len = |file: &VariantFile| Some(file.end().block).filter(|len| *len < u64::MAX);
-        let (mut dosages, mut told, mut total) = (dosed(&first), first.build(), len(&first));
+        let (mut dosages, mut total) = (dosed(&first), len(&first));
+        // The build, and the first file that tells it.
+        let mut told = first.build().map(|build| (build, first.path().to_path_buf()));
         let listed: Vec<Result<_, PipelineError>> = others
             .par_iter()
             .map(|path| {
@@ -1511,10 +1513,13 @@ impl VariantCalls {
             let (dosed, of_file, len) = listed?;
             dosages |= dosed;
             total = total.zip(len).map(|(total, len)| total + len);
-            if told.is_some() && of_file.is_some() && told != of_file {
-                return Err(failed(path, "its contig lengths are of another genome build than those of the files before it"));
+            match (&told, of_file) {
+                (Some((build, by)), Some(other)) if *build != other => {
+                    return Err(failed(path, format!("its contig lengths are those of {other}, and '{}' has those of {build}", by.display())));
+                }
+                (None, Some(build)) => told = Some((build, path.clone())),
+                _ => {}
             }
-            told = told.or(of_file);
         }
         let files = std::iter::once(first.path().to_path_buf()).chain(others);
         Ok(Self {
@@ -1522,7 +1527,7 @@ impl VariantCalls {
             files: files.map(|path| (path, None)).collect(),
             hard: false,
             dosages,
-            build: told,
+            build: told.map(|(build, _)| build),
             failed_missing: false,
             reference: None,
             unknown_bases: false,
@@ -2750,7 +2755,9 @@ mod tests {
         assert_eq!(build().expect("open"), Some(Build::Grch37));
         write("a.vcf", "chr1", 248_956_422);
         let refused = build().expect_err("two builds").to_string();
-        assert!(refused.contains("b.vcf") && refused.contains("another genome build"), "{refused}");
+        for said in ["b.vcf': its contig lengths are those of GRCh37", "a.vcf' has those of GRCh38"] {
+            assert!(refused.contains(said), "{refused}");
+        }
     }
 
     /// A block far ahead of a wanted position is found by the kept places, among shorter ones that lie
