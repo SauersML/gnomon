@@ -13,10 +13,10 @@ use std::path::Path;
 const CHROMOSOME_CODES: std::ops::RangeInclusive<u8> = 1..=26;
 
 /// Block id of a variant outside every block of the partition.
-pub const REMAINDER_BLOCK: u32 = 0;
+const REMAINDER_BLOCK: u32 = 0;
 
 /// More blocks than this need `--blocks-max` to proceed.
-pub const BLOCKS_WITHOUT_LIMIT: usize = 500;
+const BLOCKS_WITHOUT_LIMIT: usize = 500;
 
 /// One block: 0-based, half-open BED coordinates on one chromosome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,7 +81,7 @@ impl BlockPartition {
     /// One block per BED row, ids in file order. Rows are `chrom start end [name]`,
     /// tab- or space-separated; `#`, `track` and `browser` lines are skipped.
     /// Blocks on one chromosome must not overlap.
-    pub fn from_bed_text(text: &str) -> Result<Self, String> {
+    pub(crate) fn from_bed_text(text: &str) -> Result<Self, String> {
         let mut blocks = Vec::new();
         for (index, raw) in text.lines().enumerate() {
             let line_number = index + 1;
@@ -166,7 +166,7 @@ impl BlockPartition {
         })
     }
 
-    /// The block holding a variant at a 1-based position, or [`REMAINDER_BLOCK`].
+    /// The block holding a variant at a 1-based position, or `REMAINDER_BLOCK`.
     /// A BED block `[start, end)` holds the 0-based coordinate `pos - 1`, so a
     /// variant on a boundary belongs to exactly one block.
     #[inline]
@@ -224,7 +224,7 @@ impl BlockPartition {
     }
 
     /// Refuses a partition too wide for its accumulators unless `--blocks-max`
-    /// admits it. Above [`BLOCKS_WITHOUT_LIMIT`] blocks the projection is shown and
+    /// admits it. Above `BLOCKS_WITHOUT_LIMIT` blocks the projection is shown and
     /// the limit is required; a limit below the block count refuses outright.
     pub fn check_block_budget(
         &self,
@@ -283,7 +283,7 @@ impl BlockPartition {
 }
 
 /// `b0000`, `b0001`, ...: the suffix a block adds to a score name.
-pub fn block_id(id: u32) -> String {
+fn block_id(id: u32) -> String {
     format!("b{id:04}")
 }
 
