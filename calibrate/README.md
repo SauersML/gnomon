@@ -88,18 +88,18 @@ score:
 `ModelConfig::latent_law` (CLI `--latent-law`) declares the law of the score:
 
 - `empirical` (the default): the weighted empirical law of the training rows'
-  scores given the context, from the same rows, weights and eligibility the outcome
-  model is fitted on. gam tests whether the score's mean or spread moves with sex,
-  the PCs and the covariates, as a polygenic score's often does with ancestry. Where
-  it does, gam fits both and `z` above is `(score − m(x)) / √v(x)`; otherwise `z` is
-  the score as given. gam compresses the law of `z` to at most 65 equal-mass nodes
-  and standardizes it to mean 0 and sd 1. That law is pooled: a shape that changes
-  with the context, beyond mean and spread, is not followed.
+  scores, from the same rows, weights and eligibility the outcome model is fitted
+  on. gam compresses it to at most 65 equal-mass nodes and standardizes it to mean 0
+  and sd 1. For a binary phenotype `z` is the score as given and the law is pooled
+  over the context, so where a score's mean or spread moves with ancestry, `q(x)` is
+  the risk at `x` averaged over all training scores, not over the scores found there.
+  The [survival path](#survival-path--survival-marginal-slope) takes the law given
+  the context.
 - `standard-normal`: an explicit declaration that the score is already standard
   normal given the context, the case in which the anchor has the closed form
   `α = q·√(1 + b²)`. The score then enters as given.
 
-The saved model persists the law, with `m` and `v`, and prediction replays it.
+The saved model persists the law, and prediction replays it.
 
 ### Identity path — Gaussian location-scale (GAMLSS)
 
@@ -125,8 +125,14 @@ so prediction reproduces it.
 ### Survival path — Survival marginal-slope
 
 The outcome is `Surv(age_entry, age_exit, event_target)` on the context above,
-the slope formula is that of the binary path, and the score is the latent coordinate,
-declared exactly as on the binary path. The base link is probit.
+the slope formula is that of the binary path, and the score is the latent coordinate.
+The base link is probit.
+
+Under the empirical law gam tests whether the score's mean or spread moves with sex, the
+PCs and the covariates, as a polygenic score's often does with ancestry. Where it does,
+gam fits both and `z` is `(score − m(x)) / √v(x)`; otherwise `z` is the score as given.
+The law of `z` is pooled: a shape that changes with the context, beyond mean and
+spread, is not followed. The saved model holds `m` and `v` too.
 
 gam's I-spline time basis carries the baseline at gam's default degree and knot
 count unless `SurvivalModelConfig.baseline_knots` / `baseline_degree` (CLI

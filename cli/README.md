@@ -51,7 +51,8 @@ every file and column. More on each step:
 `phenotype`; `--model-family gam|survival` decides it yourself. The columns of the tables are
 listed in [calibrate/README.md](../calibrate/README.md#tables). The PCs enter as one joint
 smooth whose size follows `--num-pcs`. `--latent-law` says which law of the score a
-marginal-slope model is anchored on: `empirical`, the law of the training scores, whose mean and
-spread follow sex, the PCs and the covariates where the scores do, or
-`standard-normal`, a declaration that the score is standard normal given the PCs.
+marginal-slope model is anchored on: `empirical`, the law of the training scores, or
+`standard-normal`, a declaration that the score is standard normal given the PCs. In a survival
+model the mean and spread of the empirical law follow sex, the PCs and the covariates where the
+scores do.
 `--survival-time-wiggle` needs `--latent-law standard-normal`.

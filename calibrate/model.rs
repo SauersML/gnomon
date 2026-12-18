@@ -128,27 +128,18 @@ pub enum ModelFamily {
 /// on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LatentLaw {
-    /// The weighted empirical law of the training rows' scores given the context:
-    /// the same rows, weights and eligibility the outcome model is fitted on.
-    /// Where gam's test finds that the score's mean or spread moves with sex, the
-    /// PCs or the covariates, the score enters standardized by both, fitted on
-    /// them; otherwise it enters as given. Its remaining shape is pooled.
+    /// The weighted empirical law of the training rows' scores: the same rows,
+    /// weights and eligibility the outcome model is fitted on. A binary model
+    /// pools it over the context and takes the score as given. A survival model
+    /// takes it given the context: where gam's test finds that the score's mean or
+    /// spread moves with sex, the PCs or the covariates, the score enters
+    /// standardized by both, fitted on them, and only its remaining shape is pooled.
     #[default]
     Empirical,
     /// An explicit declaration that the score is standard normal given the
     /// context, for a score already on that scale (for example a reference
     /// transform's output).
     StandardNormal,
-}
-
-impl LatentLaw {
-    /// gam's `latent_measure` name for this law.
-    pub fn latent_measure(self) -> &'static str {
-        match self {
-            Self::Empirical => "conditional-location-scale",
-            Self::StandardNormal => "standard-normal",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -162,6 +153,17 @@ pub struct ModelConfig {
     pub covariates: Vec<String>,
     pub latent_law: LatentLaw,
     pub survival: SurvivalModelConfig,
+}
+
+impl ModelConfig {
+    /// gam's `latent_measure` name for the score's law in this model.
+    pub fn latent_measure(&self) -> &'static str {
+        match (self.latent_law, &self.model_family) {
+            (LatentLaw::StandardNormal, _) => "standard-normal",
+            (LatentLaw::Empirical, ModelFamily::Gam(_)) => "global-empirical",
+            (LatentLaw::Empirical, ModelFamily::Survival) => "conditional-location-scale",
+        }
+    }
 }
 
 impl Default for ModelConfig {
