@@ -8,7 +8,7 @@ use super::genotypes::{
     DEFAULT_BLOCK_WIDTH, NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block,
 };
 use super::io::{DatasetBlockSource, GenotypeDataset, GenotypeIoError, SelectionPlan};
-use super::main::MapDriverError;
+use super::main::{MapDriverError, refused};
 use super::model::{HwePcaError, HwePcaModel, VariantStatistics};
 use super::output::{
     save_fit_scores_at, save_fit_summary_at, save_hwe_model_at, save_sample_manifest_at,
@@ -55,10 +55,6 @@ pub struct FitRequest {
     pub mind: Option<f64>,
     /// Weight the variants by their linkage disequilibrium in such windows.
     pub ld: Option<LdWindow>,
-}
-
-fn refused(message: impl Into<String>) -> MapDriverError {
-    MapDriverError::InvalidState(message.into())
 }
 
 /// Fits a model to a dataset, and returns the path it is written to.
