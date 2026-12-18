@@ -9,9 +9,10 @@ gnomon score PGS003725 'gs://BUCKET/plink/*'     # all genotypes there, read wit
 
 `cohort` is a prefix: its `.bed` fileset is scored, or its `.pgen` fileset when there is no `.bed`.
 Name one of the files, such as `cohort.pgen --build 38`, to choose yourself. A folder, here or in a
-bucket with the folders in it, is one cohort: its VCF and BCF files are scored, or its `.bed` filesets
-when it has none, or else its `.pgen` filesets, and the run says what it leaves out. Beside filesets a
-VCF without people, such as a list of sites, does not count. Every command reads the same of a folder.
+bucket with the folders in it, is one cohort: each chromosome is read from the file that has it. Where
+one lies there twice, its VCF or BCF files go first, then its `.bed` and then its `.pgen` filesets, and the
+run says which it read. All of them must list the same people. Beside filesets a VCF without people, such
+as a list of sites, does not count. Every command reads the same of a folder.
 For a bucket whose readers pay, set `GOOGLE_PROJECT` to the project that is billed.
 
 The front page says how to [install gnomon](../README.md#installation), and

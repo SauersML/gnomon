@@ -17,13 +17,15 @@ pub enum GenotypeDataset {
 
 impl GenotypeDataset {
     /// Opens the genotypes at `path`, local or remote: PLINK filesets by any of their files or by their
-    /// prefix, a VCF or BCF file, or a directory of either.
+    /// prefix, a VCF or BCF file, or a directory of these.
     pub fn open(path: &Path) -> Result<Self, PipelineError> {
         let directory = path.is_dir().then_some(path);
-        Ok(match named(path)? {
-            Named::Bed(prefixes) => Self::Fileset(FilesetDataset::of_beds(&prefixes, directory)?),
-            Named::Pgen(prefixes) => Self::Fileset(FilesetDataset::of_pgens(&prefixes, directory)?),
-            Named::Variants(path) => Self::Variants(VcfLikeDataset::open(&path)?),
+        let named = named(path)?;
+        Ok(match &named {
+            Named::Bed(prefixes) => Self::Fileset(FilesetDataset::of_beds(prefixes, directory)?),
+            Named::Pgen(prefixes) => Self::Fileset(FilesetDataset::of_pgens(prefixes, directory)?),
+            Named::Variants(path) => Self::Variants(VcfLikeDataset::open(path)?),
+            Named::Several { folder, .. } => Self::Variants(VcfLikeDataset::of(folder, named.open_dosages(false, None)?)),
         })
     }
 

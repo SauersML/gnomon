@@ -235,21 +235,31 @@ impl Index {
         Ok(true)
     }
 
+    /// The name of sequence `number`: that of the tabix header, or of the BCF's contig, which `contig` gives.
+    fn name<'n>(&'n self, number: usize, contig: &impl Fn(usize) -> Option<&'n str>) -> Option<&'n str> {
+        match &self.names {
+            Some(names) => names.get(number).map(String::as_str),
+            None => contig(number),
+        }
+    }
+
+    /// The sequences that the file has records of. `contig` names a BCF's contigs by number.
+    pub(crate) fn sequences<'n>(&'n self, contig: impl Fn(usize) -> Option<&'n str>) -> Vec<String> {
+        let held = self.sequences.iter().enumerate().filter(|(_, sequence)| sequence.end > 0);
+        held.filter_map(|(number, _)| self.name(number, &contig)).map(str::to_string).collect()
+    }
+
     /// The stretches of the file that hold every wanted record, ascending and disjoint, no two in
     /// one block. `contig` names a BCF's contigs by number, and `positions` gives the 1-based
     /// positions of a sequence, ascending: the records that start at one or reach over it are wanted.
     pub(crate) fn stretches<'n, 'p>(
-        &self,
+        &'n self,
         contig: impl Fn(usize) -> Option<&'n str>,
         positions: impl Fn(&str) -> &'p [u32],
     ) -> Vec<Range<Place>> {
         let mut stretches: Vec<Range<u64>> = Vec::new();
         for (number, sequence) in self.sequences.iter().enumerate() {
-            let name = match &self.names {
-                Some(names) => names.get(number).map(String::as_str),
-                None => contig(number),
-            };
-            let wanted = name.map_or(&[][..], &positions);
+            let wanted = self.name(number, &contig).map_or(&[][..], &positions);
             let window = |position: u32| (u64::from(position).saturating_sub(1)) >> self.window_shift;
             for group in wanted.chunk_by(|&a, &b| window(a) == window(b)) {
                 stretches.extend(sequence.stretch(window(group[0])));

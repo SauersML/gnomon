@@ -172,13 +172,11 @@ impl VariantFile {
     }
 
     /// Reads on from here only what can hold a record starting at a wanted position, when an
-    /// index beside the file says where that is. Gives whether one does; without, all of the file is
-    /// still to be read. `positions` gives the 1-based positions wanted of the sequence it is given the
-    /// name of, ascending.
-    pub(crate) fn seek<'p>(&mut self, positions: impl Fn(&str) -> &'p [u32]) -> bool {
-        let Some((index, stretches)) = self.sought(positions) else {
-            return false;
-        };
+    /// index beside the file says where that is. Gives the sequences that the index knows records of;
+    /// without one, all of the file is still to be read. `positions` gives the 1-based positions wanted of
+    /// the sequence it is given the name of, ascending.
+    pub(crate) fn seek<'p>(&mut self, positions: impl Fn(&str) -> &'p [u32]) -> Option<Vec<String>> {
+        let (index, stretches, sequences) = self.sought(positions)?;
         eprintln!(
             "> Reading {} stretches of '{}' by its index '{}': {:.1} of {:.1} MiB, besides the block each ends in.",
             stretches.len(),
@@ -188,7 +186,7 @@ impl VariantFile {
             self.object.len().unwrap_or(0) as f64 / (1 << 20) as f64,
         );
         self.read_only(stretches);
-        true
+        Some(sequences)
     }
 
     /// Reads on from here only `stretches` of the file, which ascend with no two in one block, and
@@ -291,10 +289,10 @@ impl VariantFile {
         })
     }
 
-    /// The index to read the file through and the stretches it gives, unless reading the whole
-    /// file is as good: it is not indexed, it is at hand already, or most of it is wanted. An
+    /// The index to read the file through, with the stretches and the sequences it gives, unless reading the
+    /// whole file is as good: it is not indexed, it is at hand already, or most of it is wanted. An
     /// index that cannot be used is reported, since the run is then slower than its user expects.
-    fn sought<'p>(&self, positions: impl Fn(&str) -> &'p [u32]) -> Option<(PathBuf, Vec<Range<Place>>)> {
+    fn sought<'p>(&self, positions: impl Fn(&str) -> &'p [u32]) -> Option<(PathBuf, Vec<Range<Place>>, Vec<String>)> {
         let len = self.object.len()?;
         if !self.stream.is_bgzf() || !self.object.serves_ranges() || self.object.is_held() {
             return None;
@@ -322,7 +320,8 @@ impl VariantFile {
         let contigs = self.header.string_maps().contigs();
         let stretches = index.stretches(|number| contigs.get_index(number), positions);
         // Reading all of a file checks all of it, which is worth a twentieth of the work.
-        (len_before_last_blocks(&stretches) < len / 20 * 19).then_some((path, stretches))
+        (len_before_last_blocks(&stretches) < len / 20 * 19)
+            .then(|| (path, stretches, index.sequences(|number| contigs.get_index(number))))
     }
 }
 
@@ -512,7 +511,7 @@ pub(crate) mod tests {
         let mut remote = VariantFile::open(&path).expect("open");
         assert_eq!(requests.lock().expect("log").len(), 1, "the header takes one request");
         let wanted = [9_000_000, 21_000_000, 33_000_000];
-        assert!(remote.seek(|name| if name == "chr7" { &wanted } else { &[] }));
+        assert_eq!(remote.seek(|name| if name == "chr7" { &wanted } else { &[] }), Some(vec!["chr7".to_string()]));
         let read = rest(&mut remote);
         for position in wanted {
             assert_eq!(read.matches(&format!("chr7\t{position}\t")).count(), 1, "{position}");
@@ -544,7 +543,7 @@ pub(crate) mod tests {
             for (name, text) in [("small.vcf.gz", &small), ("large.vcf.gz", &large), ("large.vcf", &large)] {
                 requests.lock().expect("log").clear();
                 let mut file = VariantFile::open(&PathBuf::from(format!("{address}/{name}"))).expect("open");
-                assert!(!file.seek(|_| &[5_000]));
+                assert_eq!(file.seek(|_| &[5_000]), None);
                 file.scan();
                 assert_eq!(rest(&mut file), records(text), "{name}, ranges: {ranges}");
                 let log = requests.lock().expect("log").clone();

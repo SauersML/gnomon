@@ -1,4 +1,5 @@
-//! VCF and BCF files as a fit reads them, through [`crate::calls`].
+//! VCF and BCF files, and folders with genotypes of several kinds, as a fit reads them, through
+//! [`crate::calls`].
 //!
 //! A variant is one ALT of a record, and a record without an ALT holds none. Which variants a file has
 //! is known once it has been read, so what a fit leaves out goes in every pass anew. Where a list names
@@ -20,27 +21,31 @@ use std::sync::{Mutex, OnceLock};
 /// Bytes a batch of calls holds.
 const BATCH_BYTES: usize = 16 << 20;
 
-/// A VCF or BCF file, or a directory of them that hold the same people.
+/// A VCF or BCF file, or a directory of them that hold the same people, which may hold filesets too.
 pub struct VcfLikeDataset {
     input_path: PathBuf,
     samples: Vec<Sample>,
     header_build: Option<GenomeBuild>,
     /// The files, with where their records lie once a pass over all of them has kept that.
-    calls: Mutex<VariantCalls>,
+    calls: Mutex<Box<dyn CallSource>>,
     /// How many variants lie on each chromosome, once a pass has counted them.
     counted: OnceLock<Vec<(Chrom, usize)>>,
 }
 
 impl VcfLikeDataset {
     pub fn open(path: &Path) -> Result<Self, PipelineError> {
-        let calls = VariantCalls::open(path)?;
-        Ok(Self {
+        Ok(Self::of(path, Box::new(VariantCalls::open(path)?)))
+    }
+
+    /// The `calls` of the files at `path`.
+    pub(super) fn of(path: &Path, calls: Box<dyn CallSource>) -> Self {
+        Self {
             input_path: path.to_path_buf(),
             samples: calls.samples().to_vec(),
             header_build: calls.build(),
             calls: Mutex::new(calls),
             counted: OnceLock::new(),
-        })
+        }
     }
 
     pub fn samples(&self) -> &[Sample] {
@@ -125,10 +130,11 @@ impl VariantBlockSource for VariantStream<'_> {
         progress: &StageProgress,
         take: TakeBlock<'_>,
     ) -> Result<usize, HwePcaError> {
-        let mut calls = self.dataset.calls.lock().expect("no pass panics with the files").clone();
+        let dataset = self.dataset;
+        let mut calls = dataset.calls.lock().expect("no pass panics with the files");
         let unit = digits_per_copy(calls.unit());
         let samples = self.n_samples();
-        let mut blocks = Blocks::new(samples, width, progress, Some(calls.progress()), take)?;
+        let mut blocks = Blocks::new(samples, width, progress, calls.progress(), take)?;
         let mut counted: Vec<(Chrom, usize)> = Vec::new();
         let mut matched = 0;
         let mut stopped = None;
@@ -172,8 +178,7 @@ impl VariantBlockSource for VariantStream<'_> {
         }
         read.map_err(HwePcaError::from_source)?;
         if self.wanted.is_none() {
-            *self.dataset.calls.lock().expect("no pass panics with the files") = calls;
-            self.dataset.counted.get_or_init(|| counted);
+            dataset.counted.get_or_init(|| counted);
         }
         let given = blocks.finish()?;
         (self.expected, self.matched) = (Some(given), matched);

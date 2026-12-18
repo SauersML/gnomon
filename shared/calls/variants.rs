@@ -1545,11 +1545,6 @@ impl VariantCalls {
         Self { unknown_bases: true, ..self }
     }
 
-    /// How far the pass that runs has come, also for another thread to look at.
-    pub fn progress(&self) -> Arc<Progress> {
-        Arc::clone(&self.progress)
-    }
-
     /// The same rows as hard calls: by the GT, and where a record has none, those that PLINK 2 makes
     /// of the dosages.
     pub fn hard_calls(self) -> Self {
@@ -1567,6 +1562,8 @@ impl VariantCalls {
         let share = self.share.take();
         let mut order = Order::default();
         let mut before = 0u64;
+        // The chromosomes of files that the pass reads only parts of.
+        let mut held: Vec<Chrom> = Vec::new();
         let mut phred: Vec<String> = Vec::new();
         for (number, (path, kept)) in self.files.iter_mut().enumerate() {
             let open = || VariantFile::open(path).map_err(|err| PipelineError::Io(err.to_string()));
@@ -1574,10 +1571,15 @@ impl VariantCalls {
             check_same_samples(&names, &file).map_err(|err| PipelineError::Io(err.to_string()))?;
             let whole = match (pass.wanted.as_deref(), &*kept) {
                 (Some(wanted), Some(marks)) => {
+                    held.extend_from_slice(&marks.runs);
                     file.read_only(marks.stretches(wanted, file.end()));
                     false
                 }
-                (Some(wanted), None) => !file.seek(|name| wanted.on(&Chrom::parse(name))),
+                (Some(wanted), None) => {
+                    let sequences = file.seek(|name| wanted.on(&Chrom::parse(name)));
+                    held.extend(sequences.iter().flatten().map(|name| Chrom::parse(name)));
+                    sequences.is_none()
+                }
                 (None, _) => true,
             };
             let mut marks = pass.wanted.is_none().then(Marks::default);
@@ -1619,6 +1621,9 @@ impl VariantCalls {
             before = before.saturating_add(len);
         }
         self.progress.read.store(self.progress.total.unwrap_or(0), Ordering::Relaxed);
+        for chrom in held {
+            order.last.entry(chrom).or_insert(0);
+        }
         self.highest = order.last.into_iter().collect();
         self.highest.sort_unstable();
         // Calls alone come from the GT in any case.
@@ -1923,6 +1928,10 @@ impl CallSource for VariantCalls {
     fn share_reading(&mut self, share: Share) {
         self.share = Some(share);
     }
+
+    fn progress(&self) -> Option<Arc<Progress>> {
+        Some(Arc::clone(&self.progress))
+    }
 }
 
 #[cfg(test)]
@@ -2083,7 +2092,7 @@ mod tests {
             std::fs::write(&path, bytes).expect("write");
             let mut source = VariantCalls::open(&path).expect("open").hard_calls();
             assert_eq!(source.samples().len(), PEOPLE);
-            let progress = source.progress();
+            let progress = source.progress().expect("a VCF's");
             let len = std::fs::metadata(&path).expect("file").len();
             assert_eq!(progress.bytes(), (0, Some(len)), "{name}");
             for budget in [1, 100, 1 << 20] {

@@ -2,9 +2,8 @@
 
 use clap::Args;
 use gnomon::assembly::GenomeBuild;
-use gnomon::calls::{BedCalls, CallSource, Named, PgenCalls, Share, VariantCalls, named};
+use gnomon::calls::{BedCalls, CallSource, Named, Share, named};
 use gnomon::output::{parse_out_prefix, prefixed_path};
-use gnomon::pipeline_error::PipelineError;
 use gnomon::score::adapt::{Source, adapt};
 use gnomon::score::blocks::BlockPartition;
 use gnomon::score::genotype_convert::{
@@ -62,15 +61,15 @@ impl ScoreInputs {
     /// Refuses an option that does nothing for these genotypes, which are `named` so, or a consumer (DTC)
     /// text file. The scores would be the same without it, and the user would believe otherwise.
     pub fn refuse_unused(&self, genotypes: &Path, named: Option<&Named>) -> Result<(), String> {
-        let variant_file = matches!(named, Some(Named::Variants(_)));
-        let plink = named.is_some() && !variant_file;
+        let variant_file = named.is_some_and(Named::has_variant_files);
+        let plink = named.is_some_and(Named::has_filesets);
         let (path, genotypes) = (genotypes, genotypes.display());
         if self.panel.is_some() && plink {
             return Err(format!(
                 "--panel places the calls of a consumer (DTC) text file, or of a VCF or BCF of one person, on the panel's alleles. '{genotypes}' is a PLINK fileset, which is scored with the alleles it has: leave --panel out."
             ));
         }
-        if self.reference.is_some() && plink {
+        if self.reference.is_some() && plink && !variant_file {
             return Err(format!(
                 "--reference is for a consumer (DTC) text file, a VCF or a BCF. No reference genome is read for the PLINK fileset '{genotypes}': leave --reference out."
             ));
@@ -200,10 +199,10 @@ fn open_panel(path: &Path, args: &AdaptArgs) -> Result<(Box<dyn CallSource>, Pat
         return Err("--panel needs the genomes of many people, not a consumer (DTC) text file.".into());
     }
     let named = named(path)?;
-    let beside = match &named {
+    let beside = named.kinds().iter().find_map(|kind| match kind {
         Named::Pgen(prefixes) => Some(prefixed_path(&prefixes[0], "psam")),
-        Named::Bed(_) | Named::Variants(_) => None,
-    };
+        _ => None,
+    });
     let panel = named.open_hard_calls()?;
     let populations = args.populations.clone().or(beside).ok_or(
         "Only a .psam says which population each person of a panel is from. For this one, name a table with the columns IID, Population and SuperPop: --populations TABLE",
@@ -283,10 +282,10 @@ pub fn run(args: ScoreArgs, share: Option<Share>) -> Result<PathBuf, Box<dyn Err
     }
 
     let failed_missing = args.inputs.set_failed_calls_missing;
-    // A PLINK input names the results after its first fileset, and any other after its file.
+    // A PLINK input names the results after its first fileset, and any other after its file or folder.
     let named_after = match &named {
         Some(Named::Bed(prefixes) | Named::Pgen(prefixes)) => prefixes[0].clone(),
-        Some(Named::Variants(_)) | None => without_format_extension(&args.genotypes),
+        Some(Named::Variants(_) | Named::Several { .. }) | None => without_format_extension(&args.genotypes),
     };
     let output_path = match args.out.as_deref() {
         Some(prefix) => prefixed_path(prefix, "sscore"),
@@ -302,10 +301,8 @@ pub fn run(args: ScoreArgs, share: Option<Share>) -> Result<PathBuf, Box<dyn Err
 
     let mut genome_build = args.build.map(|build| (build, "--build"));
     let mut source: Box<dyn CallSource> = match &named {
-        Some(Named::Bed(prefixes)) => Box::new(BedCalls::open(prefixes)?),
-        Some(Named::Pgen(prefixes)) => Box::new(PgenCalls::open(prefixes)?.failed_calls_missing(failed_missing)),
-        Some(Named::Variants(_)) if args.inputs.panel.is_none() => open_variants(&args)?,
-        Some(Named::Variants(_)) | None => {
+        Some(named) if args.inputs.panel.is_none() => named.open_dosages(failed_missing, args.inputs.reference.as_deref())?,
+        _ => {
             // To GRCh38 where the user names no build.
             let source = "the input was converted to it; --build GRCh37 keeps the positions of a GRCh37 input";
             genome_build = genome_build.or(Some((GenomeBuild::Grch38, source)));
@@ -361,15 +358,6 @@ pub fn run(args: ScoreArgs, share: Option<Share>) -> Result<PathBuf, Box<dyn Err
         overall_start_time.elapsed()
     );
     Ok(output_path)
-}
-
-/// Opens the VCF or BCF, or the directory of them, that `args` name.
-fn open_variants(args: &ScoreArgs) -> Result<Box<dyn CallSource>, PipelineError> {
-    let mut source = VariantCalls::open(&args.genotypes)?;
-    if let Some(genome) = args.inputs.reference.as_deref() {
-        source = source.with_reference(genome)?;
-    }
-    Ok(Box::new(source.failed_calls_missing(args.inputs.set_failed_calls_missing)))
 }
 
 /// The prefix of the PLINK fileset that the consumer file, or for --panel the VCF or BCF, of `args` is
