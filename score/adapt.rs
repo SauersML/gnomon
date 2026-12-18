@@ -85,8 +85,8 @@ pub fn adapt(files: &ScoreFiles, sites: &Path, source: Source<'_>, out: &Path) -
     let (table, of_scores) = match source {
         Source::Table(table) => {
             let table = Moves::read(table)?;
+            strands.settle(&table.strands(held, &strands, &sites));
             let of_scores = table.strands(held, &strands, &sites);
-            strands.settle(&of_scores);
             (table, of_scores)
         }
         Source::Panel(panel, populations) => {
@@ -118,7 +118,7 @@ pub fn adapt(files: &ScoreFiles, sites: &Path, source: Source<'_>, out: &Path) -
         }
     };
     let scores = weights.names.iter().zip(&weights.rows).zip(&of_scores);
-    report_strands(scores.map(|((name, rows), strands)| (name, rows.count, strands)));
+    report_strands(scores.map(|((name, rows), strands)| (name, rows, strands)));
     let directory = prefixed_path(out, "scores");
     table.write_scores(&weights, held, &strands, &sites, build, &directory)?;
     Ok(directory)
@@ -281,7 +281,7 @@ impl Place {
 enum Fate {
     /// It stays where it is: the genotypes have its variant.
     Stays,
-    /// Its alleles fit on both strands, and which its score is on is unknown.
+    /// Its alleles do not show which strand they are on, and its score's is unknown.
     StrandUnknown,
     /// The panel does not have the variant either.
     NotInPanel,

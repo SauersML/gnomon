@@ -16,8 +16,8 @@ use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{
-    RowMatch, Site, SiteAllele, Strand, UNSEEN, add_row, match_lone_row, names_no_alternate, names_no_single_other_allele,
-    on_either_strand, on_other_strand, trimmed,
+    BothWays, RowMatch, ScoreStrand, Site, SiteAllele, UNSEEN, add_row, match_lone_row, names_no_alternate, names_no_single_other_allele,
+    on_other_strand, trimmed,
 };
 use crate::score::unmatched::{EffectOnlyMatches, Rows, Strands, Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::{Factor, Weight};
@@ -57,7 +57,7 @@ pub(crate) struct Join<'w> {
     /// Those pairs on the other strand, where they are single bases.
     turned: Vec<Option<(Box<str>, Box<str>)>>,
     /// The strand of each score's rows that fit on both; of a score past the end, as written.
-    strands: &'w [Strand],
+    strands: &'w [ScoreStrand],
     people: usize,
     scores: usize,
     /// The blocks (`--blocks`) whose parts of each score have columns after the score's own.
@@ -173,19 +173,25 @@ impl<'w> Join<'w> {
         Self { weights, pairs, turned, strands: &[], people, scores, blocks, unmatched }
     }
 
-    /// The same weights, where each score's rows that fit on both strands are on that of `strands`.
-    pub(crate) fn on(self, strands: &'w [Strand]) -> Self {
+    /// The same weights, where each score's rows that do not show their strand are on that of `strands`.
+    pub(crate) fn on(self, strands: &'w [ScoreStrand]) -> Self {
         Self { strands, ..self }
     }
 
-    /// How a `weight` meets a site, by how `written`, its row as the score file has it, and `turned`, the row
-    /// on the other strand, meet it.
-    fn decide(&self, weight: &Weight, written: RowMatch, turned: RowMatch, counts: &mut Counts) -> RowMatch {
-        let score = weight.column as usize;
+    /// How the row of a `weight` `meets` a site, as its file has it and on the other strand.
+    fn both(&self, weight: &Weight, meets: impl Fn(&str, &str) -> RowMatch) -> BothWays {
+        let (effect, other) = &self.pairs[weight.pair as usize];
+        let turned = self.turned[weight.pair as usize].as_ref();
+        BothWays::new((effect, other), turned.map(|(effect, other)| (&**effect, &**other)), meets)
+    }
+
+    /// What of these counts for a `weight`. `whole` says whether the genotypes name both alleles at the site.
+    fn decide(&self, weight: &Weight, row: &BothWays, whole: bool, counts: &mut Counts) -> RowMatch {
+        let score = self.strands.get(weight.column as usize).copied().unwrap_or_default();
         if weight.of_row() {
-            counts.strands[score].add(written, turned);
+            counts.strands[weight.column as usize].add(weight.value(), row, score, whole);
         }
-        on_either_strand(written, turned, self.strands.get(score).copied().unwrap_or_default())
+        row.on(score)
     }
 
     pub(crate) fn weights(&self) -> &'w [Weight] {
@@ -297,21 +303,18 @@ impl<'w> Join<'w> {
             && weights.iter().all(|weight| weight.factor == Factor::Copies)
         {
             let start = plan.terms.len();
-            let mut decided: Option<(u32, RowMatch, RowMatch, bool, Option<bool>)> = None;
+            let mut decided: Option<(u32, BothWays, bool, Option<bool>)> = None;
             for weight in weights {
-                let (_, written, turned, effect_only, same_snp) = match decided {
+                let (_, both, effect_only, same_snp) = match decided {
                     Some(earlier @ (pair, ..)) if pair == weight.pair => earlier,
                     _ => {
                         let (effect, other) = &pairs[weight.pair as usize];
-                        let written = match_lone_row(effect, other, alleles);
-                        let turned = self.turned[weight.pair as usize]
-                            .as_ref()
-                            .map_or(RowMatch::NoVariant, |(effect, other)| match_lone_row(effect, other, alleles));
+                        let both = self.both(weight, |effect, other| match_lone_row(effect, other, alleles));
                         let same_snp = same_snp((effect, other), std::iter::once(alleles));
-                        *decided.insert((weight.pair, written, turned, names_no_single_other_allele(other), same_snp))
+                        *decided.insert((weight.pair, both, names_no_single_other_allele(other), same_snp))
                     }
                 };
-                let decision = self.decide(weight, written, turned, counts);
+                let decision = self.decide(weight, &both, true, counts);
                 if let Some(same) = same_snp {
                     counts.snps[weight.column as usize].add(same);
                 }
@@ -356,6 +359,7 @@ impl<'w> Join<'w> {
             sources.resize(written.len(), (row, one_allele));
         }
         let site = Site::new(&written, declared);
+        let whole = !sources.iter().any(|&(_, one_allele)| one_allele);
         let mut seen = None;
         let mut leave_out = |unmatched: &mut Option<UnmatchedRows>, weight: &Weight, why: Unmatched| {
             if let Some(unmatched) = unmatched
@@ -370,24 +374,21 @@ impl<'w> Join<'w> {
         };
 
         // The scores name few allele pairs at a position, however many scores there are.
-        let mut decisions: Vec<(u32, RowMatch, RowMatch, Option<bool>)> = Vec::new();
+        let mut decisions: Vec<(u32, BothWays, Option<bool>)> = Vec::new();
         let mut named: Vec<(SiteAllele, &Weight)> = Vec::new();
         for weight in weights {
             let (effect, other) = &pairs[weight.pair as usize];
-            let (as_written, turned, same_snp) = match decisions.iter().find(|(pair, ..)| *pair == weight.pair) {
-                Some(&(_, as_written, turned, same_snp)) => (as_written, turned, same_snp),
+            let (both, same_snp) = match decisions.iter().find(|(pair, ..)| *pair == weight.pair) {
+                Some(&(_, both, same_snp)) => (both, same_snp),
                 None => {
-                    let as_written = site.scored(effect, other);
-                    let turned = self.turned[weight.pair as usize]
-                        .as_ref()
-                        .map_or(RowMatch::NoVariant, |(effect, other)| site.scored(effect, other));
+                    let both = self.both(weight, |effect, other| site.scored(effect, other));
                     // As the file names them: a row of one allele stands for whatever the scores put beside it.
                     let same_snp = same_snp((effect, other), rows.clone().map(|row| batch.alleles.get(row)));
-                    decisions.push((weight.pair, as_written, turned, same_snp));
-                    (as_written, turned, same_snp)
+                    decisions.push((weight.pair, both, same_snp));
+                    (both, same_snp)
                 }
             };
-            let decision = self.decide(weight, as_written, turned, counts);
+            let decision = self.decide(weight, &both, whole, counts);
             if let Some(same) = same_snp.filter(|_| weight.of_row()) {
                 counts.snps[weight.column as usize].add(same);
             }
