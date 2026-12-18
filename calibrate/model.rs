@@ -1,12 +1,11 @@
 pub use gam::types::LinkFunction;
-use gam::families::survival::{
-    SurvivalPredictEstimand, SurvivalPredictRequest, SurvivalPredictionCovarianceMode,
-    predict_survival,
-};
+use gam::families::survival::{SurvivalPredictEstimand, SurvivalPredictRequest, predict_survival};
 use gam::families::inference::predict_input::build_predict_input_for_model;
 use gam::inference::model::{FittedModel, FittedModelPayload, MODEL_PAYLOAD_VERSION};
 use gam::families::survival::predict::fit_result_from_saved_model_for_prediction;
-use gam::predict::{FittedModelPredictExt, PosteriorMeanOptions};
+use gam::predict::{
+    BandRequest, FittedModelPredictExt, InferenceCovarianceMode, RowTerms, with_posterior,
+};
 
 use crate::calibrate::runtime::on_gam_pool;
 use crate::calibrate::construction::{AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN};
@@ -393,16 +392,30 @@ impl TrainedModel {
                 ModelError::Predict(format!("could not build a predictor: {error}"))
             })?;
             let fit = fit_result_from_saved_model_for_prediction(&model).map_err(ModelError::Predict)?;
-            let posterior = predictor
-                .predict_posterior_mean(&input, &fit, &PosteriorMeanOptions::point_only())
-                .map_err(|e| ModelError::Predict(format!("predict_posterior_mean failed: {e}")))?;
+            // gam gives the linear predictor's posterior SD only beside a credible band. The band's
+            // level does not enter it.
+            let bands = BandRequest {
+                level: 0.95,
+                covariance: InferenceCovarianceMode::Conditional,
+                observation: false,
+            };
+            let posterior = with_posterior(&*predictor, &fit, Some(&bands), |posterior| {
+                posterior.predict(&input, RowTerms::default())
+            })
+            .and_then(|prediction| prediction)
+            .map_err(|e| ModelError::Predict(format!("the posterior mean failed: {e}")))?;
+            let band = posterior.credible.ok_or_else(|| {
+                ModelError::Predict("gam gave no posterior SD of the linear predictor".into())
+            })?;
             let standard_deviation = predictor
-                .predict_noise_scale(&input)
-                .map_err(|e| ModelError::Predict(format!("predict_noise_scale failed: {e}")))?;
+                .fitted_scale()
+                .map(|scale| scale.standard_deviation(&input))
+                .transpose()
+                .map_err(|e| ModelError::Predict(format!("the standard deviation failed: {e}")))?;
             Ok(Prediction {
                 eta: posterior.eta,
                 mean: posterior.mean,
-                se_eta: posterior.eta_standard_error,
+                se_eta: band.eta_standard_error,
                 standard_deviation,
             })
         })
@@ -491,7 +504,7 @@ impl<'a> CauseHazard<'a> {
             estimand: SurvivalPredictEstimand::Plugin,
         };
         let prediction =
-            on_gam_pool(|| predict_survival(request, SurvivalPredictionCovarianceMode::Conditional))
+            on_gam_pool(|| predict_survival(request, InferenceCovarianceMode::Conditional))
                 .map_err(|error| ModelError::Predict(error.to_string()))?;
         Ok(prediction.cumulative_hazard.column(0).to_owned())
     }
