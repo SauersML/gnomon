@@ -256,11 +256,15 @@ impl Files<'_> {
     }
 
     /// The average over the rows a person has a call at, where two copies on Y and MT count once, and the share
-    /// of the others.
-    fn right_scores(&self) -> Answer {
+    /// of the others. On the chromosomes that come `of_bed`, an ALT that begins with the REF does not count beside
+    /// other ALTs, since a `.bim` leaves open which of the two is the REF.
+    fn right_scores(&self, of_bed: &[&str]) -> Answer {
         let of = |person: usize| {
             let (mut sum, mut called, mut rows) = (0.0, 0.0, 0.0);
             for (site, alt, of_ref, weight) in self.score_rows() {
+                if of_bed.contains(&site.chrom) && site.alleles.len() > 2 && site.alleles[alt].starts_with(site.alleles[0]) {
+                    continue;
+                }
                 rows += 1.0;
                 if let Some(copies) = site.copies(alt, person) {
                     let copies = if of_ref { 2.0 - copies } else { copies };
@@ -435,8 +439,14 @@ fn every_command_gives_the_same_people_the_same_answer_in_every_format() {
         let files = Files { dir, sites: &sites, genotypes };
         let fits: Vec<_> = files.genotypes.iter().map(|genotypes| files.fit(genotypes)).collect();
         let (model_path, model, first_axes) = &fits[0];
-        let (scores, sexes, places) = (files.right_scores(), files.right_sexes(), files.right_places(model));
+        let (sexes, places) = (files.right_sexes(), files.right_places(model));
         for (genotypes, (_, fitted, axes)) in files.genotypes.iter().zip(&fits) {
+            let name = genotypes.file_name().expect("a name").to_string_lossy();
+            let of_bed: &[&str] = match &*name {
+                "cohort.bed" => &["1", "2", "X", "Y", "MT"],
+                "mixed" if what == "called" => &["1", "MT"],
+                _ => &[],
+            };
             // An allele's frequency is that of the calls, and a component has one sign, whichever allele a file
             // names first.
             let frequency = |calls: &Vec<Option<f64>>| {
@@ -447,14 +457,13 @@ fn every_command_gives_the_same_people_the_same_answer_in_every_format() {
             let found: Answer = fitted.scaler().allele_frequencies().iter().map(|&frequency| vec![Some(frequency)]).collect();
             let each = |axes: &[f64]| -> Answer { axes.iter().map(|&place| vec![Some(place)]).collect() };
             for (command, found, right) in [
-                ("score", files.score(genotypes), &scores),
+                ("score", files.score(genotypes), &files.right_scores(of_bed)),
                 ("project", files.project(genotypes, model_path), &places),
                 ("sex", files.sex(genotypes), &sexes),
                 ("fit, frequencies", found, &frequencies),
                 ("fit, coordinates", each(axes), &each(first_axes)),
             ] {
                 if let Some(difference) = difference(&found, right) {
-                    let name = genotypes.file_name().expect("a name").to_string_lossy();
                     writeln!(wrong, "{command}, {what}, {name}: {difference}").expect("text");
                 }
             }
