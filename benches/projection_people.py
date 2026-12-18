@@ -8,9 +8,9 @@ The people are 2,492 of the 1000 Genomes Project, from 26 populations, with thei
 array. Each population is split at random into two halves. A model is fitted to one half, and to 600 people of
 it, and the other half is projected onto both. Then the halves change places.
 
-On each axis the fit says how far from zero new people land, compared with the fitted ones: its
-new_person_scale. What is measured is the slope of where the new people of each population are on average on
-where the fitted ones are. The fitted averages have errors of their own, which would flatten the slope, and what
+The fit writes where its people would lie had they not been in it, so new people of the same population should
+lie there too. What is measured on each axis is the slope of where the new people of each population are on
+average on where the fitted ones are, which is 1 if they do. The fitted averages have errors of their own, which would flatten the slope, and what
 these add to its denominator is taken out. The standard error is from drawing people anew within populations.
 
 An axis counts where that error is at most .015, so that a difference of .03 can be told from none. Needs Python
@@ -158,20 +158,17 @@ def main():
                 run("fit", "%d.bed" % side, "--keep", "keep.txt", "--components", str(AXES), "--out", "map", *QUALITY)
                 run("project", "%d.bed" % (1 - side), "--model", "map.hwe.json", "--out", "placed")
                 told = {name: float(value) for name, value in table(root + "/map.hwe_summary.tsv")
-                        if name.startswith(("new_person_scale", "explained_variance_ratio"))}
+                        if name.startswith("explained_variance_ratio")}
                 axes = zip(matrix(root + "/map.hwe_scores.bin"), matrix(root + "/placed.projection_scores.bin"))
                 for number, (fitted, new) in enumerate(axes, 1):
-                    expected = told.get("new_person_scale_PC%d" % number)
                     found, error = measured(groups(chosen, fitted), groups(there, new), rng)
-                    counts = expected is not None and error <= TELLING
+                    counts = error <= TELLING
                     if counts:
-                        off.append((abs(found - expected), len(chosen), side + 1, number))
+                        off.append((abs(found - 1), len(chosen), side + 1, number))
                     rows.append(["{:,}".format(len(chosen)), str(side + 1), "PC%d" % number,
                                  "%.2f %%" % (100 * told["explained_variance_ratio_PC%d" % number]),
-                                 "none" if expected is None else "%.3f" % expected, "%.3f" % found, "%.3f" % error,
-                                 "%+.3f" % (found - expected) if counts else ""])
-    markdown(["people fitted", "half", "axis", "share of the variance", "expected", "measured", "its error",
-              "measured - expected"], rows)
+                                 "%.3f" % found, "%.3f" % error, "%+.3f" % (found - 1) if counts else ""])
+    markdown(["people fitted", "half", "axis", "share of the variance", "slope", "its error", "slope - 1"], rows)
     if not off:
         raise SystemExit("\nno axis was measured to %g" % TELLING)
     print("\n%d axes count. The largest difference is %.3f: %d people, half %d, PC%d." % ((len(off),) + max(off)))

@@ -6,11 +6,11 @@
 
 use super::model::HwePcaModel;
 use super::projection_model::{ProjectionModel, SourceIdentity, projection_file_path};
-use super::shrinkage::new_person_scales;
+use super::shrinkage::new_person_factors;
 use crate::calls::Sample;
 use crate::files::is_remote_path;
 use crate::output::{prefixed_path, write_atomically};
-use faer::MatRef;
+use faer::{Mat, MatRef};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::fs;
@@ -105,17 +105,35 @@ pub fn save_sample_manifest_at(
     Ok(path.to_path_buf())
 }
 
-/// Writes the coordinates that the fitted people have in the fit itself, `U·S`.
+/// Writes where the fitted people would lie had they not been in the fit, so that new people
+/// can be compared with them.
 ///
-/// They are not what `project` gives for the same people: those coordinates hold the
-/// part of each axis that the fit took from their own noise, and a new person's do not.
+/// `project` puts the same people farther out: each axis follows some of their own noise,
+/// and a projection of them finds it again.
 pub fn save_fit_scores_at(
     path: &Path,
     model: &HwePcaModel,
     samples: &[Sample],
 ) -> Result<(PathBuf, PathBuf), DatasetOutputError> {
+    let (Some(sample_variances), Some(squares_behind)) =
+        (model.sample_variances(), model.squares_behind())
+    else {
+        return Err(DatasetOutputError::InvalidState(
+            "a model read from a file does not hold the people it was fitted to".to_string(),
+        ));
+    };
+    let factors = new_person_factors(
+        model.sample_basis(),
+        model.explained_variance(),
+        sample_variances,
+        squares_behind,
+    );
+    let fitted = model.sample_scores();
+    let scores = Mat::from_fn(fitted.nrows(), fitted.ncols(), |person, axis| {
+        fitted[(person, axis)] * factors[(person, axis)]
+    });
     let ids: Vec<&str> = samples.iter().map(|sample| &*sample.iid).collect();
-    let metadata = write_matrix(path, "scores", model.sample_scores(), &ids)?;
+    let metadata = write_matrix(path, "scores", scores.as_ref(), &ids)?;
     Ok((path.to_path_buf(), metadata))
 }
 
@@ -134,11 +152,6 @@ pub fn save_fit_summary_at(
         }
         for (axis, ratio) in model.explained_variance_ratio().iter().enumerate() {
             writeln!(out, "explained_variance_ratio_PC{}\t{ratio}", axis + 1)?;
-        }
-        for (axis, scale) in new_person_scales(model).into_iter().flatten().enumerate() {
-            if let Some(scale) = scale {
-                writeln!(out, "new_person_scale_PC{}\t{scale}", axis + 1)?;
-            }
         }
         let Some(diagnostics) = model.fit_diagnostics() else {
             return Ok(());

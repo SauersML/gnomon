@@ -118,11 +118,10 @@ sample has a call for and how much noisier that makes it. See
   fit actually used — the whole cohort unless `--keep` or `--mind` narrowed it. The
   sex is 1 for male, 2 for female and 0 where the input does not say.
 * **`hwe_summary.tsv`** – Key/value table with overall counts, per-component
-  explained variance, explained-variance ratios, and `new_person_scale`: about how far
-  from zero new people land on an axis, compared with the fitted ones. An axis that does
-  not stand out of the noise has none.
-* **`hwe_scores.bin`** (+ **`hwe_scores.metadata.json`**) – The fitted samples'
-  own PC scores, in the same self-contained matrix container `gnomon project`
+  explained variance and explained-variance ratios.
+* **`hwe_scores.bin`** (+ **`hwe_scores.metadata.json`**) – Where the fitted samples
+  would lie had they not been in the fit, so that new people can be compared with
+  them (see *Shrinkage* below), in the same self-contained matrix container `gnomon project`
   writes (column-major `f64`, `IID` row IDs embedded, `kind = "scores"`), so the
   same readers work on both. Row order matches `samples.tsv`.
 
@@ -203,18 +202,16 @@ of threads, and from a `.bed` as from a VCF with the same calls.
   sites are linked: 0.23 of it at 5 %, 0.5 at 20 % and 1.22 at 60 %. Linkage widens that
   spread and not the move, so with linked sites the move is a smaller part of it.
   `noise_factor` takes every site as evidence of its own, so it is the cautious number.
-* *Shrinkage* pulls every new person towards zero, by the same factor on an axis whatever
-  calls they have. An axis is drawn through the fitted people, their own noise included, and a
-  new person does not share that noise. Axes far above the noise hardly shrink. The fit says
-  the factor it expects on each axis in `hwe_summary.tsv`: a `new_person_scale_PC4` of 0.73
-  means that on PC4 new people lie at about 73 % of the distance of those the map was made
-  from. It follows from the variance of the axis and from the mean and the spread of the
-  variances of noise. On real people it is right for the strong axes and only rough for the
-  weak ones, as the last table here shows.
+* *Shrinkage* puts new people nearer to zero than the people an axis was drawn through,
+  whatever calls they have. The axis follows some of the fitted people's own noise, and a new
+  person does not share that noise. Axes far above the noise hardly shrink, and more people in
+  the fit make it less. It differs between people too: the more a person's genotypes vary
+  around what the axes say of them, the more of their fitted coordinate was noise.
 
-gnomon does not correct the shrinkage. So compare new people with other projected people, and
-not with the scores of the fit, on any axis where the factor is not close to 1. More people in the fit
-bring it closer to 1.
+The fit corrects this on its own side. `hwe_scores.bin` holds each fitted person's coordinate
+times the factor that takes their own noise out of it, so new people can be compared with them
+directly. A projection is not changed. So a fitted person who is projected onto their own map
+lands farther from zero than `hwe_scores.bin` says, because the map has seen them.
 
 `python3 benches/projection_accuracy.py` measures both on made-up people. Its tables here are from commit
 5e9da3f4 and seed 1: 2,400 people of twelve populations fitted at 20,000 variants, and 1,200 other
@@ -229,33 +226,13 @@ population, and the column after it is `√(f/(1−f))`. *Slope* is 1 where noth
 | 20 % | 0.22 | 0.50 | 0.999 | 1.12 | 99.9 % |
 | 60 % | 0.54 | 1.22 | 1.003 | 1.60 | 100.0 % |
 
-What shrinkage does to them with all of their calls. PC1 to PC3 part four groups that are far apart, and
-PC4 to PC11 the close populations within each. *Scale of new people* is the factor itself, measured
-between where the fitted and the new people of each population are on average, and the last column is
-what the fit expected.
+`python3 benches/projection_people.py` measures shrinkage on real people: 2,492 of the 1000 Genomes
+Project, from 26 populations, at the sites of an Affymetrix 6.0 array. Each population is split at random.
+A map is made from one half, or from 600 people of it, and the other half is projected. Then the halves
+change places. For each axis it prints the slope of the new people's population means on the fitted ones',
+which is 1 where both lie equally far out.
 
-| people fitted | axes | variance of each | scale of new people | `new_person_scale` |
-|---:|---|---:|---:|---:|
-| 600 | PC1 to PC3 | 3.91 % | 0.96 | 0.96 |
-| 600 | PC4 to PC11 | 0.28 % | 0.39 | 0.40 |
-| 2,400 | PC1 to PC3 | 3.79 % | 0.99 | 0.99 |
-| 2,400 | PC4 to PC11 | 0.16 % | 0.73 | 0.73 |
-
-`python3 benches/projection_people.py` asks the same of real people: 2,492 of the 1000 Genomes Project,
-from 26 populations, at the sites of an Affymetrix 6.0 array. Each population is split at random. A map
-is made from one half, or from 600 people of it, and the other half is projected. Then the halves change
-places. These are the 30 axes, of 80, that have an expected factor and whose own was measured to .015 (commit 5e9da3f4,
-seed 1).
-
-| people fitted | axes | `new_person_scale` | scale of new people minus that |
-|---:|---|---:|---:|
-| 600 | PC1 to PC3 | 0.87 to 0.99 | 0.00 to +0.02 |
-| 600 | 8 weaker ones | 0.29 to 0.51 | −0.16 to +0.13 |
-| 1,246 | PC1 to PC3 | 0.93 to 0.99 | 0.00 to +0.01 |
-| 1,246 | 10 weaker ones | 0.38 to 0.66 | −0.17 to +0.08 |
-
-So where the factor is far from 1, it says that new people are pulled in, and only roughly how far. That is
-why gnomon does not divide by it. Calls that go missing in stretches are not measured here.
+Calls that go missing in stretches are not measured here.
 
 **Matching.** A record is a model variant when it has the same chromosome (under
 any of its usual names), position and two alleles, in either order and on either
