@@ -7,11 +7,12 @@ use crate::map::genotypes::{
     as_columns,
 };
 use crate::map::model::{HwePcaError, HweScaler, VariantStatistics};
-use crate::map::packed::Product;
+use crate::map::packed::{LEAF_ROWS, Product};
 use crate::map::partitioned::{add_gram_lower, add_mul_rows_in_chunks, gram_rows_in_chunks};
 use crate::map::progress::{Progress, Stage, StageProgress};
 use faer::prelude::ReborrowMut;
 use faer::{Mat, MatMut, MatRef};
+use rayon::prelude::*;
 use std::sync::mpsc::sync_channel;
 use std::thread;
 
@@ -25,6 +26,9 @@ pub(super) struct StandardizedCovarianceOp<'a> {
     product_chunk: usize,
     scaler: &'a HweScaler,
     ld_weights: Option<&'a [f64]>,
+    /// The diagonal of `C`, a value for each person. The first product takes it along; until
+    /// then it is empty.
+    pub(super) sample_variances: Vec<f64>,
     pub(super) progress: StageProgress,
 }
 
@@ -43,6 +47,7 @@ impl<'a> StandardizedCovarianceOp<'a> {
             product_chunk,
             scaler,
             ld_weights,
+            sample_variances: Vec::new(),
             progress: Progress::Silent.start(Stage::Components, 0),
         }
     }
@@ -62,9 +67,14 @@ impl<'a> StandardizedCovarianceOp<'a> {
         width: usize,
         multiply: impl FnOnce(&Product<'_>, &(dyn Fn(usize) + Sync)) -> T,
     ) -> Option<T> {
+        let scale = self.scale();
         let packed = self.source.hard_call_packed()?;
         let code_values = packed_code_values(&packed, self.scaler, self.ld_weights)?;
         let genotypes = Product::new(&packed, &code_values, self.n_samples, width)?;
+        if self.sample_variances.is_empty() {
+            self.sample_variances = vec![0.0; self.n_samples];
+            genotypes.add_row_squares(scale, &mut self.sample_variances);
+        }
         let progress = &self.progress;
         Some(multiply(&genotypes, &|variants| progress.advance(variants)))
     }
@@ -123,6 +133,10 @@ impl BlockOperator for StandardizedCovarianceOp<'_> {
         // Every other source decodes tiles of f64.
         let n_variants = self.n_variants();
         let mut projections = Mat::<f64>::zeros(self.block_capacity, q.ncols());
+        let first_product = self.sample_variances.is_empty();
+        if first_product {
+            self.sample_variances = vec![0.0; self.n_samples];
+        }
         for_each_standardized_tile(
             self.source,
             self.scaler,
@@ -150,10 +164,27 @@ impl BlockOperator for StandardizedCovarianceOp<'_> {
                     self.product_chunk,
                     DEFAULT_BLOCK_WIDTH,
                 );
+                if first_product {
+                    add_row_squares(&mut self.sample_variances, block, scale);
+                }
                 self.progress.advance(start + filled);
             },
         )
     }
+}
+
+/// `sums[i] ← sums[i] + scale·‖block[i, ·]‖²`, every row's squares in the order of the columns.
+fn add_row_squares(sums: &mut [f64], block: MatRef<'_, f64>, scale: f64) {
+    sums.par_chunks_mut(LEAF_ROWS)
+        .enumerate()
+        .for_each(|(part, sums)| {
+            let rows = block.subrows(part * LEAF_ROWS, sums.len());
+            for column in rows.col_iter() {
+                for (sum, value) in sums.iter_mut().zip(column.iter()) {
+                    *sum += scale * value * value;
+                }
+            }
+        });
 }
 
 /// The standardized value of every variant at each of its 2-bit codes in `packed`, or
@@ -229,7 +260,9 @@ fn for_each_standardized_tile(
             // The reading thread is gone once the source has ended.
             let _ = free_sender.send(tile);
         }
-        reader.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+        reader
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
         if processed != expected_variants {
             return Err(HwePcaError::InvalidInput(
                 "VariantBlockSource terminated early",

@@ -439,6 +439,68 @@ impl<'a> Product<'a> {
         });
     }
 
+    /// `out[i] ← out[i] + scale·Σ z²` over the variants, for every person `i`: the diagonal of
+    /// `scale·X·Xᵀ`.
+    pub(super) fn add_row_squares(&self, scale: f64, out: &mut [f64]) {
+        self.for_each_batch(|variants| {
+            out.par_chunks_mut(LEAF_ROWS)
+                .enumerate()
+                .for_each(|(leaf, out)| {
+                    vectorized(|| self.square_leaf(variants.clone(), leaf, scale, out));
+                });
+        });
+    }
+
+    /// The square of a standardized genotype is not linear in its dosage, so the first and the
+    /// second copy have a table each.
+    #[inline(always)]
+    fn square_leaf(&self, variants: Range<usize>, leaf: usize, scale: f64, out: &mut [f64]) {
+        let count = out.len();
+        let valid = valid_calls(count);
+        let mut words = [0u64; LEAF_WORDS];
+        let mut split = LeafMasks::new();
+        let mut missing = Vec::new();
+        let (mut firsts, mut seconds) = ([0.0; SUBSETS], [0.0; SUBSETS]);
+        for start in variants.clone().step_by(GROUP) {
+            let (mut once, mut twice) = ([0u64; LEAF_GROUPS], [0u64; LEAF_GROUPS]);
+            let mut without = [0.0; GROUP];
+            for (offset, variant) in (start..(start + GROUP).min(variants.end)).enumerate() {
+                let coding = &self.codings[variant];
+                self.rows
+                    .words(self.slices[variant], leaf, count, &mut words);
+                coding.split(&words, &valid, &mut split);
+                for block in 0..LEAF_GROUPS {
+                    once[block] |= u64::from(split.once[block]) << (8 * offset);
+                    twice[block] |= u64::from(split.twice[block]) << (8 * offset);
+                }
+                split.note_missing(offset, &mut missing);
+                let [zero, one, two] = [0.0, 1.0, 2.0].map(|dosage| {
+                    let value = coding.base + dosage * coding.step;
+                    scale * value * value
+                });
+                without[offset] = zero;
+                for (table, term) in [(&mut firsts, one - zero), (&mut seconds, two - one)] {
+                    let (known, fresh) = table.split_at_mut(1 << offset);
+                    for (slot, prior) in fresh.iter_mut().zip(known.iter()) {
+                        *slot = prior + term;
+                    }
+                }
+            }
+            let shared: f64 = without.iter().sum();
+            for (sums, (once, twice)) in out.chunks_mut(GROUP).zip(once.iter().zip(&twice)) {
+                let once = transpose_bits(*once).to_le_bytes();
+                let twice = transpose_bits(*twice).to_le_bytes();
+                for (sum, (once, twice)) in sums.iter_mut().zip(once.iter().zip(&twice)) {
+                    *sum += shared + firsts[usize::from(*once)] + seconds[usize::from(*twice)];
+                }
+            }
+            // A missing call was counted as no copy, and its value is zero.
+            for (person, offset) in missing.drain(..) {
+                out[person as usize] -= without[offset as usize];
+            }
+        }
+    }
+
     fn leaf_count(&self, leaf: usize) -> usize {
         LEAF_ROWS.min(self.n_samples - leaf * LEAF_ROWS)
     }

@@ -6,10 +6,7 @@ use crate::map::store::GenotypeStore;
 use crate::map::testing::{DirectPackedSource, bits, scaler_of, synthetic_genotypes, with_threads};
 
 /// `C·q` and `Xᵀ·q`.
-fn products(
-    operator: &mut StandardizedCovarianceOp<'_>,
-    q: &Mat<f64>,
-) -> [Mat<f64>; 2] {
+fn products(operator: &mut StandardizedCovarianceOp<'_>, q: &Mat<f64>) -> [Mat<f64>; 2] {
     let mut image = Mat::<f64>::zeros(q.nrows(), q.ncols());
     let mut factor = Mat::<f64>::zeros(operator.n_variants(), q.ncols());
     operator
@@ -19,10 +16,7 @@ fn products(
 }
 
 /// `X·q` and `XᵀX·q/(n−1)`, for a `q` with a row per variant.
-fn gram_products(
-    operator: &mut StandardizedCovarianceOp<'_>,
-    q: &Mat<f64>,
-) -> [Mat<f64>; 2] {
+fn gram_products(operator: &mut StandardizedCovarianceOp<'_>, q: &Mat<f64>) -> [Mat<f64>; 2] {
     let mut image = Mat::<f64>::zeros(operator.dim(), q.ncols());
     let mut out = Mat::<f64>::zeros(q.nrows(), q.ncols());
     operator
@@ -111,6 +105,46 @@ fn packed_products_are_those_of_the_decoded_genotypes() {
                     "{what}"
                 );
             }
+        }
+
+        // The image of a person's unit vector holds that person's entry of the diagonal.
+        let what = format!("the diagonal of {n_samples} people, {n_variants} variants");
+        let chosen = [0, 1, n_samples / 2, n_samples - 1];
+        let units = Mat::from_fn(n_samples, chosen.len(), |row, col| {
+            f64::from(u8::from(row == chosen[col]))
+        });
+        let [image, _] = products(&mut decoded, &units);
+        let diagonals = [1, 3, 8].map(|threads| {
+            packed.sample_variances.clear();
+            with_threads(threads, || products(&mut packed, &units));
+            packed.sample_variances.clone()
+        });
+        assert_eq!(decoded.sample_variances.len(), n_samples, "{what}");
+        assert_eq!(diagonals[0].len(), n_samples, "{what}");
+        for (col, &person) in chosen.iter().enumerate() {
+            let (actual, expected) = (decoded.sample_variances[person], image[(person, col)]);
+            assert!(
+                (actual - expected).abs() <= 1.0e-11 * expected,
+                "{what}: person {person} has {actual} instead of {expected}"
+            );
+        }
+        for (person, (actual, expected)) in diagonals[0]
+            .iter()
+            .zip(&decoded.sample_variances)
+            .enumerate()
+        {
+            assert!(
+                (actual - expected).abs() <= 1.0e-11 * expected,
+                "{what}: person {person} has {actual} from calls instead of {expected}"
+            );
+        }
+        for threaded in &diagonals[1..] {
+            let same = diagonals[0].iter().zip(threaded);
+            assert!(
+                same.into_iter()
+                    .all(|(left, right)| left.to_bits() == right.to_bits()),
+                "{what}"
+            );
         }
     }
 }

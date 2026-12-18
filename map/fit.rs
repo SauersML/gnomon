@@ -143,6 +143,7 @@ impl HwePcaModel {
         );
         let (pairs, cross_products) =
             solve_and_project(&mut operator, covariance, components, &options)?;
+        let sample_variances = operator.sample_variances;
         let degrees = (n_samples - 1) as f64;
 
         // The solver stops at a basis of the leading subspace, not at the eigenvectors
@@ -213,6 +214,7 @@ impl HwePcaModel {
             genome_build: None,
             diagnostics: Some(pairs.diagnostics),
             squares_behind: Some(pairs.squares_behind),
+            sample_variances: Some(sample_variances),
         })
     }
 }
@@ -293,15 +295,19 @@ pub(super) fn compute_variant_statistics(
 /// loadings, since those have the other sign where a file names a variant's alleles the other way round.
 /// Of the people within a millionth of the farthest the first decides, as two that lie equally far on
 /// either side differ in their last bits alone.
-fn settle_component_signs(
-    loadings: &mut Mat<f64>,
-    basis: &mut Mat<f64>,
-    scores: &mut Mat<f64>,
-) {
+fn settle_component_signs(loadings: &mut Mat<f64>, basis: &mut Mat<f64>, scores: &mut Mat<f64>) {
     for component in 0..loadings.ncols() {
-        let farthest = scores.col(component).iter().fold(0.0f64, |farthest, value| farthest.max(value.abs()));
+        let farthest = scores
+            .col(component)
+            .iter()
+            .fold(0.0f64, |farthest, value| farthest.max(value.abs()));
         let decides = |value: &&f64| value.abs() >= farthest * (1.0 - 1e-6);
-        if scores.col(component).iter().find(decides).is_some_and(|value| *value < 0.0) {
+        if scores
+            .col(component)
+            .iter()
+            .find(decides)
+            .is_some_and(|value| *value < 0.0)
+        {
             for matrix in [&mut *loadings, &mut *basis, &mut *scores] {
                 zip!(matrix.col_mut(component)).for_each(|unzip!(value)| *value = -*value);
             }

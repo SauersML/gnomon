@@ -238,6 +238,8 @@ pub struct HwePcaModel {
     pub(super) diagnostics: Option<FitDiagnostics>,
     #[serde(skip)]
     pub(super) squares_behind: Option<f64>,
+    #[serde(skip)]
+    pub(super) sample_variances: Option<Vec<f64>>,
 }
 
 impl HwePcaModel {
@@ -324,6 +326,13 @@ impl HwePcaModel {
     /// the noise of the fitted people depends on it. `None` for a model read from a file.
     pub fn squares_behind(&self) -> Option<f64> {
         self.squares_behind
+    }
+
+    /// The diagonal of the covariance, in the order of the fitted people: the squares of a
+    /// person's standardized, LD-weighted genotypes, summed and divided by `n − 1`. They add up
+    /// to the total variance. `None` for a model read from a file.
+    pub fn sample_variances(&self) -> Option<&[f64]> {
+        self.sample_variances.as_deref()
     }
 
     /// How the eigensolver ended. `None` says that nobody recorded it, not that it
