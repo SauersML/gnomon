@@ -230,13 +230,15 @@ impl Held {
         let people = self.people;
         let counts: Vec<[usize; 3]> = match (&mut self.calls, &batch.calls) {
             (Stored::Codes(held), Calls::Hard { bytes, stride }) => {
+                // The rows of some sources end in padding, which is not held.
+                let width = people.div_ceil(4);
                 let start = held.len();
-                held.resize(start + rows.len() * stride, 0);
+                held.resize(start + rows.len() * width, 0);
                 held[start..]
-                    .par_chunks_exact_mut(*stride)
+                    .par_chunks_exact_mut(width)
                     .zip(rows)
                     .map(|(codes, row)| {
-                        codes.copy_from_slice(&bytes[row * stride..][..*stride]);
+                        codes.copy_from_slice(&bytes[row * stride..][..width]);
                         packed_counts(codes, None, people).expect("a row holds everyone")
                     })
                     .collect()

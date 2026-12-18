@@ -68,13 +68,15 @@ fn write_fileset(prefix: &Path, people: &[Vec<u8>], has: impl Fn(usize) -> bool)
     Ok(())
 }
 
-/// Writes `people` as a BGZF VCF at `path`.
+/// Writes `people` as a BGZF VCF at `path`, sorted by position as one has to be.
 fn write_vcf(path: &Path, people: &[Vec<u8>]) -> TestResult {
     let mut text = String::from("##fileformat=VCFv4.2\n##contig=<ID=1>\n##contig=<ID=2>\n");
     text += "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n";
     text += "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
     (0..people.len()).for_each(|person| text += &format!("\tI{person}"));
-    for (number, (chromosome, position)) in variants().into_iter().enumerate() {
+    let mut sites: Vec<(usize, (u8, u32))> = variants().into_iter().enumerate().collect();
+    sites.sort_by_key(|&(_, site)| site);
+    for (number, (chromosome, position)) in sites {
         text += &format!("\n{chromosome}\t{position}\t.\tA\tG\t.\tPASS\t.\tGT");
         people.iter().for_each(|copies| text += ["\t0/0", "\t0/1", "\t1/1"][usize::from(copies[number])]);
     }
