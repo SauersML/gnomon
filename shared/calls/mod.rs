@@ -18,7 +18,7 @@ mod variants;
 pub(crate) mod written;
 
 pub use bed::BedCalls;
-pub(crate) use numbered::NumberedRows;
+pub(crate) use numbered::{NumberedRows, RowCalls};
 pub use open::open_hard_calls;
 pub(crate) use open::{Named, named, open_to_project};
 pub use pgen::PgenCalls;

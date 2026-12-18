@@ -2,13 +2,14 @@
 //! in the genome's.
 //!
 //! A fit reads its rows many times, in the order its model keeps, and multiplies them packed as they
-//! are. So these are given as a `.bed` holds them, whatever they are stored as.
+//! are. So these are given as a `.bed` holds them, whatever they are stored as, but for those with dosages.
 
 use super::pgen::Records;
 use super::rows::{Keep, Row, Rows, failed};
 use super::{BedCalls, CallSource, Chrom, PgenCalls};
 use crate::pipeline_error::PipelineError;
 use memmap2::Mmap;
+use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 
 /// Bytes of rows, with the records they are decoded from, that one round of a read holds.
@@ -36,6 +37,14 @@ pub(crate) struct NumberedSite<'r> {
     pub(crate) alleles: (&'r str, &'r str),
 }
 
+/// Everybody's copies of a row's second allele.
+pub(crate) enum RowCalls<'c> {
+    /// As a `.bed` codes them.
+    Codes(&'c [u8]),
+    /// In 16,384ths of a copy, `i32::MIN` where a call is missing.
+    Dosages(&'c [i32]),
+}
+
 impl NumberedRows {
     /// The rows of the PLINK 1 filesets at `prefixes`, one fileset after the other.
     pub(crate) fn of_beds(prefixes: &[PathBuf]) -> Result<Self, PipelineError> {
@@ -47,9 +56,10 @@ impl NumberedRows {
         Ok(Self { filesets: Filesets::Bed(calls), found, mapped })
     }
 
-    /// The rows of the PLINK 2 fileset at `prefix`: one for each ALT, and one for a record without any.
-    pub(crate) fn of_pgen(prefix: PathBuf) -> Result<Self, PipelineError> {
-        let calls = PgenCalls::open(&[prefix])?;
+    /// The rows of the PLINK 2 filesets at `prefixes`, one fileset after the other: one for each ALT, and one
+    /// for a record without any.
+    pub(crate) fn of_pgens(prefixes: &[PathBuf]) -> Result<Self, PipelineError> {
+        let calls = PgenCalls::open(prefixes)?;
         let (mut found, records) = calls.rows(Keep::All)?;
         put_in_order(&mut found, |fileset| calls.table(fileset))?;
         Ok(Self { filesets: Filesets::Pgen(calls, records), found, mapped: None })
@@ -90,8 +100,52 @@ impl NumberedRows {
         self.mapped.as_deref().map(|bed| &bed[HEADER_LEN..])
     }
 
+    /// Whether row number `row` holds dosages, which codes cannot say.
+    pub(crate) fn holds_dosages(&self, row: usize) -> bool {
+        match &self.filesets {
+            Filesets::Bed(_) => false,
+            Filesets::Pgen(calls, _) => calls.holds_dosages(&self.found.rows[row]),
+        }
+    }
+
     /// Reads the rows numbered `rows`, in any order, into `codes`, one after the other.
-    pub(crate) fn read(&self, rows: &[usize], mut codes: &mut [u8]) -> Result<(), PipelineError> {
+    pub(crate) fn read(&self, rows: &[usize], codes: &mut [u8]) -> Result<(), PipelineError> {
+        self.in_rounds(rows, codes, self.stride(), |round, codes| match &self.filesets {
+            Filesets::Bed(calls) => calls.read(round, codes),
+            Filesets::Pgen(calls, records) => calls.read_as_bed(round, records, codes),
+        })
+    }
+
+    /// Reads the rows numbered `rows`, in any order, and has `write` put each into its `width` values of `out`.
+    pub(crate) fn read_each(
+        &self,
+        rows: &[usize],
+        out: &mut [f64],
+        width: usize,
+        write: impl Fn(RowCalls<'_>, &mut [f64]) + Sync,
+    ) -> Result<(), PipelineError> {
+        self.in_rounds(rows, out, width, |round, out| match &self.filesets {
+            Filesets::Bed(calls) => {
+                let mut codes = vec![0; round.len() * self.stride()];
+                calls.read(round, &mut codes)?;
+                out.par_chunks_mut(width)
+                    .zip(codes.par_chunks(self.stride()))
+                    .for_each(|(out, codes)| write(RowCalls::Codes(codes), out));
+                Ok(())
+            }
+            Filesets::Pgen(calls, records) => calls.read_each(round, records, out, width, &write),
+        })
+    }
+
+    /// Hands the rows numbered `rows` to `read` in rounds of [`ROUND_LEN`] bytes at most, with the `width`
+    /// values of `out` for each.
+    fn in_rounds<T>(
+        &self,
+        rows: &[usize],
+        mut out: &mut [T],
+        width: usize,
+        read: impl Fn(&[Row], &mut [T]) -> Result<(), PipelineError>,
+    ) -> Result<(), PipelineError> {
         let mut rest = rows;
         while !rest.is_empty() {
             let mut len = 0;
@@ -101,13 +155,9 @@ impl NumberedRows {
             };
             let taken = rest.iter().take_while(fits).count().max(1);
             let (round, after) = rest.split_at(taken);
-            let (mine, tail) = std::mem::take(&mut codes).split_at_mut(taken * self.stride());
-            (rest, codes) = (after, tail);
-            let round: Vec<Row> = round.iter().map(|&row| self.found.rows[row]).collect();
-            match &self.filesets {
-                Filesets::Bed(calls) => calls.read(&round, mine)?,
-                Filesets::Pgen(calls, records) => calls.read_as_bed(&round, records, mine)?,
-            }
+            let (mine, tail) = std::mem::take(&mut out).split_at_mut(taken * width);
+            (rest, out) = (after, tail);
+            read(&round.iter().map(|&row| self.found.rows[row]).collect::<Vec<Row>>(), mine)?;
         }
         Ok(())
     }
@@ -164,7 +214,7 @@ mod tests {
     fn linked_records_give_the_rows_of_their_bed_in_any_order() {
         let fixture = |name: &str| Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata").join(name);
         let beds = NumberedRows::of_beds(&[fixture("ld")]).expect("the .bed");
-        let pgen = NumberedRows::of_pgen(fixture("ld_p")).expect("the .pgen");
+        let pgen = NumberedRows::of_pgens(&[fixture("ld_p")]).expect("the .pgen");
         let expected = beds.mapped().expect("one local .bed");
         let (count, stride) = (pgen.len(), pgen.stride());
         assert_eq!((count, pgen.people(), expected.len()), (1500, 200, 1500 * 50));

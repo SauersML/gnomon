@@ -151,7 +151,8 @@ its block `k + min(32, max(8, k/2))` wide for `k` components.
 
 The derivation is at the top of `map/blocklanczos.rs`.
 
-**Memory.** Hard calls of PLINK files are multiplied where they lie, at 2 bits each. A VCF or
+**Memory.** Hard calls of PLINK files are multiplied where they lie, at 2 bits each. A `.pgen`
+with dosages among the chosen variants is read again in every pass. A VCF or
 BCF is read once and kept the same way, at 2 bits a genotype while all of them are hard
 calls, and at 8 bytes from the first dosage on. If that takes more than 31% of the available
 memory, the fit says so and reads the file again in every pass. How large the solver's basis

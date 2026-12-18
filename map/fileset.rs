@@ -2,14 +2,14 @@
 //!
 //! A variant is a line of a `.bim`, or one ALT of a `.pvar` record. Its dosages count the second of its
 //! key's alleles, which for a `.pvar` is the REF. The fit works on packed rows: those of one local `.bed`
-//! where they lie, and others from memory, downloaded or decoded once. Only rows that do not fit there
-//! are read again in each pass, a block at a time.
+//! where they lie, and others from memory, downloaded or decoded once. Only rows that do not fit there, or
+//! that hold dosages, are read again in each pass, a block at a time.
 
 use super::genotypes::{ChosenPeople, HardCallPacked, VariantBlockSource};
 use super::io::{SampleRecord, Selecting, SelectionPlan, chosen_people};
 use super::store::{COPIES, unpack_calls};
 use super::variant_filter::{VariantFilter, VariantKey, VariantSelection};
-use crate::calls::NumberedRows;
+use crate::calls::{NumberedRows, RowCalls};
 use crate::pipeline_error::PipelineError;
 use crate::psam;
 use crate::text::open_text_source;
@@ -18,7 +18,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// One cohort in PLINK 1 filesets, or in a PLINK 2 one.
+/// One cohort in PLINK 1 filesets, or in PLINK 2 ones.
 pub struct FilesetDataset {
     input_path: PathBuf,
     samples: Vec<SampleRecord>,
@@ -47,10 +47,14 @@ impl FilesetDataset {
         })
     }
 
-    /// Opens the PLINK 2 fileset at `prefix`.
-    pub(super) fn of_pgen(prefix: &Path) -> Result<Self, PipelineError> {
-        let rows = NumberedRows::of_pgen(prefix.to_path_buf())?;
-        Ok(Self { input_path: member(prefix, "pgen"), samples: read_psam(&member(prefix, "psam"))?, rows: Arc::new(rows) })
+    /// Opens the PLINK 2 filesets at `prefixes`, which are those of a `directory` or a single one.
+    pub(super) fn of_pgens(prefixes: &[PathBuf], directory: Option<&Path>) -> Result<Self, PipelineError> {
+        let rows = NumberedRows::of_pgens(prefixes)?;
+        Ok(Self {
+            input_path: directory.map_or_else(|| member(&prefixes[0], "pgen"), Path::to_path_buf),
+            samples: read_psam(&member(&prefixes[0], "psam"))?,
+            rows: Arc::new(rows),
+        })
     }
 
     pub fn samples(&self) -> &[SampleRecord] {
@@ -95,15 +99,17 @@ impl FilesetDataset {
             return Err(PipelineError::Compute(message));
         }
         let (_, free) = crate::memory::memory_bytes();
-        Ok(FilesetBlockSource {
-            fits: given as u64 * self.rows.stride() as u64 <= free / 4,
+        let mut source = FilesetBlockSource {
             rows: Arc::clone(&self.rows),
             selection,
             people: None,
+            packs: false,
             held: None,
-            block: Vec::new(),
             cursor: 0,
-        })
+        };
+        let fits = given as u64 * self.rows.stride() as u64 <= free / 4;
+        source.packs = fits && !(0..given).any(|at| self.rows.holds_dosages(source.row(at)));
+        Ok(source)
     }
 }
 
@@ -156,11 +162,9 @@ pub struct FilesetBlockSource {
     selection: Option<Vec<usize>>,
     /// The people it gives, or `None` for everyone.
     people: Option<ChosenPeople>,
-    /// Whether the rows it gives take at most a quarter of the memory that was free.
-    fits: bool,
+    /// Whether the rows it gives are hard calls, and take at most a quarter of the memory that was free.
+    packs: bool,
     held: Option<HeldRows>,
-    /// The rows of the last block that was read by itself.
-    block: Vec<u8>,
     cursor: usize,
 }
 
@@ -192,9 +196,9 @@ impl FilesetBlockSource {
         self.selection.as_ref().map_or(at, |selection| selection[at])
     }
 
-    /// Reads the rows it gives into memory, unless a mapped file holds them or they do not fit.
+    /// Reads the rows it gives into memory, unless a mapped file holds them or they are not to be packed.
     fn hold(&mut self) -> Result<(), PipelineError> {
-        if self.held.is_some() || !self.fits || self.rows.mapped().is_some() {
+        if self.held.is_some() || !self.packs || self.rows.mapped().is_some() {
             return Ok(());
         }
         let rows: Vec<usize> = (0..self.n_variants()).map(|at| self.row(at)).collect();
@@ -235,6 +239,21 @@ impl FilesetBlockSource {
     }
 }
 
+/// Writes the copies that `calls` give `people`, or everyone, into `copies`.
+fn write_copies(calls: RowCalls<'_>, people: Option<&ChosenPeople>, copies: &mut [f64]) {
+    let of = |digits: i32| if digits == i32::MIN { f64::NAN } else { f64::from(digits) / f64::from(1 << 14) };
+    match (calls, people) {
+        (RowCalls::Codes(codes), None) => unpack_calls(codes, copies),
+        (RowCalls::Codes(codes), Some(people)) => {
+            people.for_each_code(codes, |person, code| copies[person] = COPIES[usize::from(code)]);
+        }
+        (RowCalls::Dosages(digits), None) => copies.iter_mut().zip(digits).for_each(|(copies, &digits)| *copies = of(digits)),
+        (RowCalls::Dosages(digits), Some(people)) => {
+            copies.iter_mut().zip(people.numbers()).for_each(|(copies, &person)| *copies = of(digits[person]));
+        }
+    }
+}
+
 impl VariantBlockSource for FilesetBlockSource {
     type Error = PipelineError;
 
@@ -258,25 +277,21 @@ impl VariantBlockSource for FilesetBlockSource {
             return Ok(0);
         }
         self.hold()?;
-        let stride = self.rows.stride();
-        if self.packed().is_none() {
-            let rows: Vec<usize> = (start..start + count).map(|at| self.row(at)).collect();
-            self.block.resize(count * stride, 0);
-            self.rows.read(&rows, &mut self.block)?;
-        }
-        let (codes, places, first) = match self.packed() {
-            Some((codes, _, places)) => (codes, places, start),
-            None => (&self.block[..], None, 0),
-        };
         let people = self.n_samples();
-        storage[..count * people].par_chunks_mut(people).enumerate().for_each(|(at, copies)| {
-            let place = places.map_or(first + at, |places| places[first + at]);
-            let codes = &codes[place * stride..][..stride];
-            match &self.people {
-                None => unpack_calls(codes, copies),
-                Some(people) => people.for_each_code(codes, |person, code| copies[person] = COPIES[usize::from(code)]),
+        let storage = &mut storage[..count * people];
+        match self.packed() {
+            Some((codes, _, places)) => {
+                let stride = self.rows.stride();
+                storage.par_chunks_mut(people).enumerate().for_each(|(at, copies)| {
+                    let place = places.map_or(start + at, |places| places[start + at]);
+                    write_copies(RowCalls::Codes(&codes[place * stride..][..stride]), self.people.as_ref(), copies);
+                });
             }
-        });
+            None => {
+                let rows: Vec<usize> = (start..start + count).map(|at| self.row(at)).collect();
+                self.rows.read_each(&rows, storage, people, |calls, copies| write_copies(calls, self.people.as_ref(), copies))?;
+            }
+        }
         self.cursor += count;
         Ok(count)
     }
@@ -409,7 +424,7 @@ mod tests {
                     }
                     assert!(two_passes(&mut held) == expected, "{dataset:?} in memory");
                     let mut streamed = select(dataset);
-                    streamed.fits = false;
+                    streamed.packs = false;
                     assert!(streamed.hard_call_packed().is_none());
                     assert!(two_passes(&mut streamed) == expected, "{dataset:?} block by block");
                 }
