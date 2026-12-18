@@ -6,7 +6,7 @@ use std::io::{self, Read};
 use std::path::PathBuf;
 
 use super::fit::HwePcaModel;
-use super::io::DatasetOutputError;
+use super::output::DatasetOutputError;
 use super::projection_model::{ProjectionModel, SourceIdentity};
 use crate::shared::files::ensure_rustls_provider;
 use sha2::{Digest, Sha256};

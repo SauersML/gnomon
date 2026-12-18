@@ -4,8 +4,10 @@ use super::fit::{
     for_each_block, genotype_store_budget_bytes, variant_moments_pass_qc,
 };
 use super::io::{
-    DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
-    SelectionPlan, save_fit_scores_at, save_fit_summary_at, save_hwe_model_at,
+    DatasetBlockSource, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan, SelectionPlan,
+};
+use super::output::{
+    DatasetOutputError, save_fit_scores_at, save_fit_summary_at, save_hwe_model_at,
     save_sample_manifest_at,
 };
 use super::prefit::BuiltinModelError;
@@ -1015,9 +1017,8 @@ mod tests {
         samples_passing_missingness, scan_sample_missing_filter,
     };
     use crate::map::fit::{DenseBlockSource, HardCallPacked, HwePcaModel, VariantBlockSource};
-    use crate::map::io::{
-        GenotypeDataset, OrderedSelectionPlan, SelectionPlan, save_hwe_model, save_hwe_model_at,
-    };
+    use crate::map::io::{GenotypeDataset, OrderedSelectionPlan, SelectionPlan};
+    use crate::map::output::save_hwe_model_at;
     use crate::map::progress::{
         AdaptiveFitProgress, CiFitProgress, FitProgressStage, StageProgressHandle,
     };
@@ -1379,7 +1380,7 @@ mod tests {
         let mut fit_source = dataset.block_source()?;
         let mut model = HwePcaModel::fit_k(&mut fit_source, TEST_COMPONENTS)?;
         model.set_variant_keys(Some(dataset.variant_keys_for_plan(&SelectionPlan::All)?));
-        save_hwe_model(&dataset, &model)?;
+        save_hwe_model_at(&dataset.output_path("hwe.json"), &model)?;
 
         let outputs = run_project(&project_request(&bed_path))?;
         let (people, components) = (dataset.n_samples(), model.components());
@@ -1454,7 +1455,7 @@ mod tests {
         let mut model = HwePcaModel::fit_k(&mut fit_source, 2)?;
         let variant_keys = train_dataset.variant_keys_for_plan(&SelectionPlan::All)?;
         model.set_variant_keys(Some(variant_keys));
-        let model_path = save_hwe_model(&train_dataset, &model)?;
+        let model_path = save_hwe_model_at(&train_dataset.output_path("hwe.json"), &model)?;
 
         let projection_dataset = GenotypeDataset::open(&project_path, None)?;
         fs::copy(&model_path, projection_dataset.output_path("hwe.json"))?;
@@ -1577,7 +1578,7 @@ mod tests {
         model.set_variant_keys(Some(
             train_dataset.variant_keys_for_plan(&SelectionPlan::All)?,
         ));
-        let model_path = save_hwe_model(&train_dataset, &model)?;
+        let model_path = save_hwe_model_at(&train_dataset.output_path("hwe.json"), &model)?;
         let components = model.components();
 
         // `Vᵀy` for one person's dosages, and how far two evaluations of it may
