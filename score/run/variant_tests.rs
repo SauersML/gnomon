@@ -175,7 +175,7 @@ fn people_score_the_copies_that_their_records_give() {
         // allele, or no pair, is left out.
         (&loci, "S; 1:100 A G 0.5; 1:200 T C -0.25; 1:300 A C 9; 1:400 T C 2; 1:500 A G 0.125", 5, &[0, 0], &[11.25, 11.125]),
         (&loci, "S; 1:100 A . 0.5; 1:200 T . -0.25; 1:300 A . 9; 1:400 T C/G 2; 1:500 A G,T 0.125; 1:600 A . 7", 5, &[0, 0], &[11.25, 11.125]),
-        (&loci, "S; 1:100 C . 1; 1:300 A . 1; 1:400 T A/G 1; 1:500 A G 1", 2, &[0, 0], &[3.0, 2.0]),
+        (&loci, "S; 1:100 CC . 1; 1:300 A . 1; 1:400 T A/G 1; 1:500 A G 1", 2, &[0, 0], &[3.0, 2.0]),
         // A record without an ALT is one of an ALT that nobody carries.
         (
             &["1 100 A G GT 0/0 0|0 ./.", "1 200 C T GT:DS 0/0:0 0/0:. ./.:.", "1 300 G A GT:GP 0/0:1,0,0 0/0:. ./.:.", "1 400 T C DS 0 0 .", "1 500 A G,C GT 0/0 0/0 ./."],
