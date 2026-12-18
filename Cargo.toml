@@ -118,6 +118,11 @@ tempfile = "3.21"
 reqwest = { version = "0.12.8", default-features = false, features = ["blocking", "rustls-tls"] }
 noodles-bgzf = "0.43.0"
 
+[[bench]]
+name = "compressed"
+path = "benches/compressed.rs"
+harness = false
+
 [[test]]
 name = "score"
 path = "score/tests/mod.rs"
