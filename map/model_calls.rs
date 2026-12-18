@@ -71,7 +71,7 @@ impl<'m> ModelCalls<'m> {
         // How the blocks of a gVCF are read matters only to a file that has some.
         let blocks = evidence.covered > 0;
         let read_by = |by: Conventions| {
-            (by.strand, by.swapped, by.always_swapped.filter(|_| blocks))
+            (by.flipped, by.swapped, by.always_swapped.filter(|_| blocks))
         };
         let known = self.conventions.replace(shown).is_some();
         if known || used.map(read_by) == Some(read_by(shown)) {

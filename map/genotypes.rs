@@ -385,6 +385,7 @@ pub(super) fn packed_counts(
     Some([rows - missing - ones - twos, ones, twos].map(|people| people as usize))
 }
 
+/// Dosages in memory, everyone's at the first variant and then at the next, NaN for a missing one.
 pub struct DenseBlockSource<'a> {
     data: &'a [f64],
     dims: (usize, usize),
@@ -393,22 +394,9 @@ pub struct DenseBlockSource<'a> {
 
 impl<'a> DenseBlockSource<'a> {
     pub fn new(data: &'a [f64], n_samples: usize, n_variants: usize) -> Result<Self, HwePcaError> {
-        if n_samples == 0 {
+        if data.is_empty() || n_samples.checked_mul(n_variants) != Some(data.len()) {
             return Err(HwePcaError::InvalidInput(
-                "DenseBlockSource: n_samples must be positive",
-            ));
-        }
-        if n_variants == 0 {
-            return Err(HwePcaError::InvalidInput(
-                "DenseBlockSource: n_variants must be positive",
-            ));
-        }
-        let expected = n_samples
-            .checked_mul(n_variants)
-            .ok_or_else(|| HwePcaError::InvalidInput("DenseBlockSource: dimension overflow"))?;
-        if data.len() != expected {
-            return Err(HwePcaError::InvalidInput(
-                "DenseBlockSource: data length does not match dimensions",
+                "DenseBlockSource: the data must hold n_samples values for each of n_variants variants, and at least one",
             ));
         }
         Ok(Self {
@@ -440,21 +428,12 @@ impl<'a> VariantBlockSource for DenseBlockSource<'a> {
         max_variants: usize,
         storage: &mut [f64],
     ) -> Result<usize, Self::Error> {
-        if max_variants == 0 {
-            return Ok(0);
-        }
-        let remaining = self.n_variants().saturating_sub(self.cursor);
-        if remaining == 0 {
-            return Ok(0);
-        }
-        let ncols = min(max_variants, remaining);
-        let nrows = self.n_samples();
-        let len = nrows * ncols;
-        let start = self.cursor * nrows;
-        let end = start + len;
-        storage[..len].copy_from_slice(&self.data[start..end]);
-        self.cursor += ncols;
-        Ok(ncols)
+        let count = min(max_variants, self.n_variants() - self.cursor);
+        let len = count * self.n_samples();
+        let start = self.cursor * self.n_samples();
+        storage[..len].copy_from_slice(&self.data[start..start + len]);
+        self.cursor += count;
+        Ok(count)
     }
 }
 

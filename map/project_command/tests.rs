@@ -1,5 +1,4 @@
 use super::*;
-use crate::map::matching::Strand;
 use crate::map::model::HwePcaModel;
 use crate::map::model_calls::TELLING_SNPS;
 use crate::map::io::{GenotypeDataset, SelectionPlan};
@@ -646,7 +645,7 @@ fn a_vcf_that_changes_strand_late_is_read_again() {
         calls.round = round;
         let mut projector = Projector::new(&model, 0..2);
         let overlap = calls.feed(&mut projector).unwrap();
-        assert_eq!(calls.conventions.map(|found| found.strand), Some(Strand::Mixed));
+        assert_eq!(calls.conventions.map(|found| found.flipped), Some(None));
         (overlap.census.variants, projector.finish(&[]).unwrap().scores)
     };
     let whole = place(usize::MAX);
