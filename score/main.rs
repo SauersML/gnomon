@@ -3,12 +3,12 @@
 use clap::Args;
 use gnomon::assembly::GenomeBuild;
 use gnomon::calls::{BedCalls, CallSource, PgenCalls, VariantCalls};
-use gnomon::files::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
+use gnomon::files::list_cloud_objects;
 use gnomon::output::{parse_out_prefix, prefixed_path};
 use gnomon::pipeline_error::PipelineError;
 use gnomon::score::adapt::{Source, adapt};
 use gnomon::score::blocks::BlockPartition;
-use gnomon::score::filesets::{genotype_table, strip_fileset_extension};
+use gnomon::score::filesets::{FILESET_EXTENSIONS, genotype_table, strip_fileset_extension};
 use gnomon::score::genotype_convert::{
     ConvertOptions, InputFormat, ensure_plink_format, require_input_format, without_format_extension,
 };
@@ -605,158 +605,30 @@ fn collect_fileset_members(
         .collect())
 }
 
-fn split_gcs_uri_dir_and_leaf(raw: &str) -> Result<(String, String), Box<dyn Error + Send + Sync>> {
-    let without = raw.trim_start_matches("gs://");
-    let mut it = without.splitn(2, '/');
-    let bucket = it.next().unwrap_or_default();
-    let object = it.next().unwrap_or_default();
-    if bucket.is_empty() {
-        return Err(format!("Malformed GCS URI '{raw}': missing bucket").into());
-    }
-    Ok((bucket.to_string(), object.to_string()))
-}
-
 /// Every fileset under `uri`, which ends with a slash, or with a star after it.
 fn list_gcs_filesets(uri: &str) -> Result<Vec<PathBuf>, Box<dyn Error + Send + Sync>> {
-    use google_cloud_auth::credentials::{Credentials, anonymous::Builder as AnonymousCredentials};
-    use google_cloud_storage::client::StorageControl;
-
-    let (bucket, scan_prefix) = split_gcs_uri_dir_and_leaf(uri.trim_end_matches('*'))?;
-
-    let runtime = get_shared_runtime().map_err(|e| format!("{e}"))?;
-    let user_project = gcs_billing_project_from_env();
-
-    let make_control =
-        |creds: Option<Credentials>| -> Result<StorageControl, Box<dyn Error + Send + Sync>> {
-            let credentials = match creds {
-                Some(existing) => existing,
-                None => load_adc_credentials()
-                    .map_err(|e| -> Box<dyn Error + Send + Sync> { format!("{e}").into() })?,
-            };
-
-            runtime.block_on(async move {
-                StorageControl::builder()
-                    .with_credentials(credentials)
-                    .build()
-                    .await
-                    .map_err(|e| -> Box<dyn Error + Send + Sync> {
-                        format!("Failed to create Cloud Storage control client: {e}").into()
-                    })
-            })
-        };
-    let try_list_objects = |control: &StorageControl,
-                            prefix: &str,
-                            mut page_token: Option<String>|
-     -> Result<
-        (Vec<google_cloud_storage::model::Object>, Option<String>),
-        Box<dyn Error + Send + Sync>,
-    > {
-        let mut req = control
-            .list_objects()
-            .set_parent(format!("projects/_/buckets/{bucket}"))
-            .set_prefix(prefix.to_string());
-        if let Some(tok) = page_token.take() {
-            req = req.set_page_token(tok);
-        }
-        let resp = runtime
-            .block_on(req.send())
-            .map_err(|e| {
-                let msg = e.to_string();
-                if user_project.is_none() && msg.to_lowercase().contains("requester pays") {
-                    format!("This is a Requester Pays bucket. Set GOOGLE_PROJECT (or `gcloud config set project ...`) and re-run. Original error while listing gs://{bucket}/{prefix}: {msg}")
-                } else {
-                    format!("Error listing gs://{bucket}/{prefix}: {msg}")
-                }
-            })?;
-        let next = (!resp.next_page_token.is_empty()).then(|| resp.next_page_token.clone());
-        Ok((resp.objects, next))
-    };
-
-    let control = match make_control(None) {
-        Ok(control) => control,
-        Err(e) => {
-            let e_msg = e.to_string();
-            // Do NOT downgrade to anonymous credentials when a billing project is
-            // configured. Anonymous credentials carry no quota project, so they cannot
-            // satisfy a Requester Pays bucket under any circumstances -- the retry can
-            // only fail, and it fails LATER, during a list or a metadata fetch, where the
-            // error names the object and says nothing about credentials having been
-            // silently swapped. That turns a clear authentication failure into an
-            // apparent genotype problem. The fallback is still the right behaviour for a
-            // public bucket, which is exactly the case where no project is set.
-            if user_project.is_some() {
-                return Err(Box::<dyn Error + Send + Sync>::from(format!(
-                    "Unable to initialize Cloud Storage clients with ADC credentials, and \
-                     a billing project is set (GOOGLE_PROJECT), so retrying anonymously \
-                     cannot succeed against a Requester Pays bucket: {e_msg}"
-                )));
-            }
-            let anonymous_creds = AnonymousCredentials::new().build();
-            match make_control(Some(anonymous_creds)) {
-                Ok(control) => control,
-                Err(e2) => {
-                    return Err(Box::<dyn Error + Send + Sync>::from(format!(
-                        "Unable to initialize Cloud Storage clients: {e_msg} / {e2}"
-                    )));
-                }
-            }
-        }
-    };
-
-    let mut page_token: Option<String> = None;
-    let mut objects: Vec<google_cloud_storage::model::Object> = Vec::new();
-    loop {
-        let (mut items, next) = try_list_objects(&control, &scan_prefix, page_token)?;
-        objects.append(&mut items);
-        if next.is_none() {
-            break;
-        }
-        page_token = next;
-    }
-
-    if objects.is_empty() {
-        return Err(format!("No objects found under gs://{bucket}/{scan_prefix}").into());
-    }
-
-    use std::collections::{HashMap, HashSet};
-    let mut by_prefix: HashMap<String, HashSet<String>> = HashMap::new();
-    for obj in objects.into_iter().filter(|o| !o.name.ends_with('/')) {
-        let name = obj.name;
-        if !name.starts_with(&scan_prefix) {
-            continue;
-        }
-        if let Some((base, ext)) = name.rsplit_once('.') {
-            if ["bed", "bim", "fam", "pgen", "pvar", "psam"].contains(&ext) {
-                by_prefix
-                    .entry(base.to_string())
-                    .or_default()
-                    .insert(ext.to_string());
-            }
+    let folder = uri.trim_end_matches('*');
+    let mut members: HashMap<String, Vec<String>> = HashMap::new();
+    for object in list_cloud_objects(folder)? {
+        if let Some((prefix, extension)) = object.rsplit_once('.')
+            && FILESET_EXTENSIONS.contains(&extension)
+        {
+            members.entry(prefix.to_string()).or_default().push(extension.to_string());
         }
     }
-
-    let mut complete: Vec<(String, &str)> = by_prefix
+    let mut complete: Vec<(String, &str)> = members
         .into_iter()
-        .filter_map(|(base, exts)| {
-            let has = |t: [&str; 3]| t.iter().all(|e| exts.contains(*e));
+        .filter_map(|(prefix, found)| {
+            let has = |all: [&str; 3]| all.iter().all(|member| found.iter().any(|extension| extension == member));
             let table = if has(["bed", "bim", "fam"]) { "bed" } else { "pgen" };
-            (table == "bed" || has(["pgen", "pvar", "psam"])).then_some((base, table))
+            (table == "bed" || has(["pgen", "pvar", "psam"])).then_some((prefix, table))
         })
         .collect();
-
     if complete.is_empty() {
-        return Err(format!(
-            "No complete PLINK filesets (.bed/.bim/.fam or .pgen/.pvar/.psam) under gs://{bucket}/{scan_prefix}"
-        )
-        .into());
+        return Err(format!("No complete PLINK filesets (.bed/.bim/.fam or .pgen/.pvar/.psam) under {folder}").into());
     }
-
     complete.sort_by(|(a, _), (b, _)| compare(a, b));
-
-    Ok(complete
-        .into_iter()
-        .map(|(base, table)| PathBuf::from(format!("gs://{bucket}/{base}.{table}")))
-        .collect())
+    Ok(complete.into_iter().map(|(prefix, table)| PathBuf::from(format!("{prefix}.{table}"))).collect())
 }
 
 #[cfg(test)]

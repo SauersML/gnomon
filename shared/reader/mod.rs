@@ -21,7 +21,7 @@ pub(crate) mod stream;
 
 use crate::assembly::GenomeBuild;
 use crate::assembly::build_with_lengths;
-use crate::files::{has_variant_extension, is_gcs_path, list_variant_paths, refuse_cut_bgzf};
+use crate::files::{has_variant_extension, is_gcs_path, list_variant_paths};
 use crate::pipeline_error::PipelineError;
 use crate::score::types::parse_chromosome_label;
 use crate::variant_header::{HeaderRead, read_bcf_header, read_vcf_header};
@@ -103,7 +103,7 @@ impl VariantFile {
         let compressed = stream.is_bgzf();
         // Known at once here, and for a remote file once all of it is read.
         if compressed && object.is_local() {
-            refuse_cut_bgzf(&mut File::open(object.path())?, object.path())?;
+            bgzf::refuse_cut_bgzf(&mut File::open(object.path())?, object.path())?;
         }
         let mut text = Bytes::default();
         let mut at_end = false;

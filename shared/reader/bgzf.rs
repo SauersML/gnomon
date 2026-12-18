@@ -3,7 +3,9 @@
 use super::crc::crc32;
 use libdeflater::Decompressor;
 use rayon::prelude::*;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 
 /// Bytes of a canonical BGZF block ahead of its deflate data.
 pub(crate) const HEADER_LEN: usize = 18;
@@ -28,6 +30,39 @@ pub(crate) fn missing_end_marker() -> io::Error {
         io::ErrorKind::UnexpectedEof,
         "the file is truncated: its last BGZF block is not the empty block that ends a whole BGZF file. Copy it again from its source",
     )
+}
+
+/// Refuses a BGZF file that was cut off between two blocks, or inside the header of one, which a
+/// decoder may take for the end. What is left of it inflates without an error, so the records past
+/// the cut would only seem absent. A cut further inside a block, and a file that goes on as plain
+/// gzip, are left to the decoder. Leaves `file` at no particular place.
+pub(crate) fn refuse_cut_bgzf(file: &mut File, path: &Path) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    let mut tail = [0u8; EOF_BLOCK.len()];
+    if len >= tail.len() as u64 {
+        file.seek(SeekFrom::Start(len - tail.len() as u64))?;
+        file.read_exact(&mut tail)?;
+    }
+    if tail == EOF_BLOCK {
+        return Ok(());
+    }
+    let mut header = [0u8; HEADER_LEN];
+    let mut offset = 0;
+    while len - offset >= header.len() as u64 {
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut header)?;
+        let Some(block) = block_len(&header) else {
+            return Ok(());
+        };
+        offset += block as u64;
+        if offset > len {
+            return Ok(());
+        }
+    }
+    if offset == 0 {
+        return Ok(());
+    }
+    Err(invalid(format!("'{}' is truncated: the empty block that ends every BGZF file is missing", path.display())))
 }
 
 pub(crate) fn is_header(header: &[u8]) -> bool {
