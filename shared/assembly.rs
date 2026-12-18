@@ -245,7 +245,7 @@ mod tests {
         // Only GRCh37 has this one on Y, so no build has both.
         let mut both = reach(&[(24, 58_000_000)]);
         assert!(matches!(find_build(None, None, &both), Known::Only(Grch37, _)));
-        both.merge(&reach(&[(23, 155_500_000)]));
+        both.add(23, 155_500_000);
         assert!(matches!(find_build(None, None, &both), Known::Neither(why) if why.contains("X:") && why.contains("Y:")));
         // Other sequences have no length here.
         assert_eq!(find_build(None, None, &reach(&[(0, 900_000_000), (26, 900_000_000)])), Known::Either);

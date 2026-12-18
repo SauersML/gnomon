@@ -8,7 +8,6 @@ use super::variant_filter::{MatchKind, VariantKey};
 use core::fmt;
 use faer::Mat;
 use std::convert::Infallible;
-use std::error::Error;
 
 /// Column-major genotype matrix with a fixed pseudo-random pattern, so both
 /// sides of an equivalence test see byte-identical inputs.

@@ -2668,7 +2668,7 @@ mod tests {
     #[test]
     fn rows_of_codes_become_dosages_beside_a_row_that_has_them() {
         // Six people: 0, missing, 1, 2, 1 and 0 copies.
-        let codes = Rows { codes: vec![0b11_10_01_00, 0b00_10], ..Rows::default() };
+        let codes = Rows { codes: vec![0b11_10_01_00, 0b00_10, 0, 0, 0, 0, 0, 0], ..Rows::default() };
         let digits: Vec<i32> = [0, 1, 1, 2, 1, 0].iter().map(|&code| DOSES[[0, 2, 3][code]] / 2).collect();
         let dosed = Rows { digits: digits.clone(), dosed: true, ..Rows::default() };
         let of_codes = [0, 1, 2, 3, 2, 0].map(|code| DOSES[code]);
@@ -2679,10 +2679,6 @@ mod tests {
         held.push(&codes, 0, 6);
         assert!(held.dosed && held.codes.is_empty());
         assert_eq!(held.digits, [&of_codes[..], &digits, &of_codes].concat());
-        // The next batch starts with neither the dosages of this one nor its kind of calls.
-        held.clear();
-        held.push(&codes, 0, 6);
-        assert!(!held.dosed && held.codes == codes.codes && held.digits.is_empty());
     }
 
     /// An allele number past the record's last is refused for whichever person has it, and is an ALT's

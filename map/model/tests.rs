@@ -33,7 +33,6 @@ fn variant_statistics_do_not_depend_on_the_blocks() {
 #[test]
 fn variant_statistics_reuse_standardized_column_norms() {
     let n_samples = 7;
-    let n_variants = 4;
     let mut data = vec![
         0.0,
         1.0,
