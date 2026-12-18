@@ -307,9 +307,12 @@ mod tests {
         drain(&mut open(path).stream(None, false), 2)
     }
 
-    /// What is wrong with a file, by a pass over it.
+    /// What is wrong with a file or a folder, by opening it, which reads the first header, or a pass over it.
     fn refusal(path: &Path) -> String {
-        let dataset = open(path);
+        let dataset = match VcfLikeDataset::open(path) {
+            Ok(dataset) => dataset,
+            Err(refused) => return refused.to_string(),
+        };
         let ended = dataset.stream(None, false).for_each_block(8, &silent(), &mut |_, _| Ok(()));
         ended.expect_err("a refusal").to_string()
     }

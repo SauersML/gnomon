@@ -114,10 +114,9 @@ sample has a call for and how much noisier that makes it. See
   chromosome, position and alleles of every fitted variant. It deliberately
   excludes cohort-sized sample coordinates; those are stored once, with row IDs,
   in `hwe_scores.bin` rather than duplicated as much larger decimal JSON matrices.
-* **`samples.tsv`** – Tab-delimited manifest built from `.fam` content or the
-  VCF/BCF sample list (`FID`, `IID`, `PAT`, `MAT`, `SEX`, `PHENOTYPE`), listing
-  the samples the fit actually used — the whole cohort unless `--keep` narrowed
-  it.
+* **`samples.tsv`** – Tab-delimited list (`FID`, `IID`, `SEX`) of the samples the
+  fit actually used — the whole cohort unless `--keep` or `--mind` narrowed it. The
+  sex is 1 for male, 2 for female and 0 where the input does not say.
 * **`hwe_summary.tsv`** – Key/value table with overall counts, per-component
   explained variance, explained-variance ratios, and `new_person_scale`: how far from
   zero new people land on an axis, compared with the fitted ones. An axis that does not
