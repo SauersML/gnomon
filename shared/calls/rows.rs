@@ -548,7 +548,7 @@ mod tests {
         let path = dir.path().join("cohort.pvar");
         std::fs::write(&path, text).expect("write");
         let mut rows = Rows::default();
-        let (records, alts) = rows.read(&path, Table::pvar(), 0, Keep::All).map_err(message)?;
+        let (records, alts) = rows.read(&path, Table::pvar(), 0, Keep::All).map_err(|err| err.to_string())?;
         assert_eq!(records as usize, alts.len());
         let told = |row: &Row| {
             let (first, second) = rows.alleles_of(row);
