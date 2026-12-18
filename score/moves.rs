@@ -9,7 +9,7 @@
 use crate::calls::{SiteBatch, listed_variants};
 use crate::output::write_atomically;
 use crate::pipeline_error::PipelineError;
-use crate::score::site::{BothWays, RowMatch, ScoreStrand, Site, SiteAllele, UNSEEN, add_row, on_other_strand};
+use crate::score::site::{BothWays, RowMatch, ScoreStrand, Site, SiteAllele, TurnedPairs, UNSEEN, add_row};
 use crate::score::types::{chromosome_label, parse_chromosome_label};
 use crate::score::unmatched::Strands;
 use crate::score::weights::{Factor, LOST_HEADER, MOVES_HEADER, Pairs, Weight, Weights};
@@ -33,8 +33,7 @@ pub(crate) type Alleles<'a> = (&'a str, &'a str);
 /// The rows of the scores, as their files have them and on the other strand.
 pub(crate) struct BothStrands<'a> {
     pairs: &'a [(Box<str>, Box<str>)],
-    /// Those pairs on the other strand, where they are single bases.
-    turned: Vec<Option<(Box<str>, Box<str>)>>,
+    turned: TurnedPairs,
     /// The strand of each score's rows that do not show theirs.
     strands: Vec<ScoreStrand>,
 }
@@ -43,8 +42,7 @@ impl<'a> BothStrands<'a> {
     /// The rows that do not show their strand are as written until [`Self::settle`] says otherwise.
     pub(crate) fn new(weights: &'a Weights) -> Self {
         let pairs = weights.pairs();
-        let turned = pairs.iter().map(|(effect, other)| on_other_strand(effect, other)).collect();
-        Self { pairs, turned, strands: weights.strands() }
+        Self { pairs, turned: TurnedPairs::new(pairs), strands: weights.strands() }
     }
 
     /// Settles each score's strand by its rows that show theirs.
@@ -55,8 +53,7 @@ impl<'a> BothStrands<'a> {
     /// The alleles of a weight's row, as written and on the other strand.
     fn alleles(&self, weight: &Weight) -> (Alleles<'_>, Option<Alleles<'_>>) {
         let (effect, other) = &self.pairs[weight.pair as usize];
-        let turned = self.turned[weight.pair as usize].as_ref();
-        ((&**effect, &**other), turned.map(|(effect, other)| (&**effect, &**other)))
+        ((&**effect, &**other), self.turned.of(weight.pair, self.strands[weight.column as usize]))
     }
 
     /// How a weight's row meets what `meets` looks in, as written and on the other strand.

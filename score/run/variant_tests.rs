@@ -652,13 +652,14 @@ fn rows_count_on_either_strand_and_tell_that_of_an_a_t_row() {
 }
 
 /// A row that names no other allele may name one that nobody here has, so it is turned only with its whole
-/// score. Where the PGS Catalog looked up the other alleles and found none for it, it is turned by itself.
+/// score. Where the PGS Catalog looked up the other alleles and found none for it, it is turned by itself. Those
+/// it found are on the strand of the genotypes: of a turned row, the effect allele alone is on the other.
 #[test]
 fn a_row_without_an_other_allele_is_on_the_strand_of_its_score() {
     let dir = tempfile::tempdir().unwrap();
     let (cohort, table) = (dir.path().join("cohort.vcf"), dir.path().join("scores.txt"));
     // Nobody has a second allele at 100, and the file does not name one.
-    let records = ["1 100 C . GT 0/0", "1 200 C T GT 0/1", "1 300 A G GT 0/1", "1 400 A C GT 1/1"];
+    let records = ["1 100 C . GT 0/0", "1 200 C T GT 0/1", "1 300 A G GT 0/1", "1 400 A C GT 1/1", "1 500 C T GT 1/1", "1 600 T C GT 0/1"];
     std::fs::write(&cohort, vcf(&records)).unwrap();
     let as_table = |rows: [&str; 2]| {
         let rows = [rows[0], rows[1], "1:100 G . 1000", "1:200 G . 10000"].join("\n");
@@ -671,6 +672,7 @@ fn a_row_without_an_other_allele_is_on_the_strand_of_its_score() {
         (as_table(["1:300 C T 10", "1:400 G T 100"]), 12_210.0, 4),
         (looked_up.to_string(), 12_210.0, 2),
         (looked_up.replace("A/C", "").replace("100\tA", "100\t"), 210.0, 0),
+        (format!("{looked_up}1\t500\tA\t0.5\tC\n1\t600\tA\t0.25\tT\n"), 12_211.25, 4),
     ] {
         std::fs::write(&table, &text).unwrap();
         let mut source = VariantCalls::open(&cohort).unwrap();
