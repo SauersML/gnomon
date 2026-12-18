@@ -5,8 +5,9 @@
 //! presence says that the first is complete.
 
 use super::fit::HwePcaModel;
-use super::io::{SampleRecord, is_remote_path};
+use super::io::SampleRecord;
 use super::projection_model::{ProjectionModel, SourceIdentity, projection_file_path};
+use crate::files::is_remote_path;
 use crate::output::{prefixed_path, write_atomically};
 use faer::MatRef;
 use serde::Serialize;

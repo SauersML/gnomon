@@ -459,23 +459,28 @@ where
         return fetch(start, length).map(Arc::new);
     }
     let chunk_size = length.div_ceil(4).max(REMOTE_TRANSFER_CHUNK);
-    fetch_parts(start, length, chunk_size, fetch).map(Arc::new)
+    let mut data = vec![0; length];
+    fetch_parts(start, &mut data, chunk_size, fetch)?;
+    Ok(Arc::new(data))
 }
 
-/// Downloads an object that is read end to end, in concurrent parts.
-pub(crate) fn fetch_whole_object(len: u64, fetch: &SegmentFetch) -> Result<Vec<u8>, PipelineError> {
+/// All `len` bytes of an object that starts with `first`: the others are downloaded in concurrent
+/// parts.
+pub(crate) fn fetch_rest(first: Vec<u8>, len: u64, fetch: &SegmentFetch) -> Result<Vec<u8>, PipelineError> {
     let length = usize::try_from(len)
         .map_err(|_| PipelineError::Io("Remote object is too large to hold in memory".into()))?;
-    fetch_parts(0, length, WHOLE_OBJECT_PART, |start, part| fetch(start, part))
+    let start = first.len();
+    let mut data = first;
+    data.resize(length, 0);
+    fetch_parts(start as u64, &mut data[start..], WHOLE_OBJECT_PART, |start, part| fetch(start, part))?;
+    Ok(data)
 }
 
-/// `length` bytes from `start`, requested concurrently in parts of
-/// `chunk_size` bytes and reassembled in order.
-fn fetch_parts<F>(start: u64, length: usize, chunk_size: usize, fetch: F) -> Result<Vec<u8>, PipelineError>
+/// Fills `data` from byte `start` on, requested concurrently in parts of `chunk_size` bytes.
+fn fetch_parts<F>(start: u64, data: &mut [u8], chunk_size: usize, fetch: F) -> Result<(), PipelineError>
 where
     F: Fn(u64, usize) -> Result<Vec<u8>, PipelineError> + Sync,
 {
-    let mut data = vec![0; length];
     std::thread::scope(|scope| {
         let fetch = &fetch;
         let handles: Vec<_> = data
@@ -502,9 +507,8 @@ where
                 .join()
                 .map_err(|_| PipelineError::Io("Remote range worker panicked".into()))??;
         }
-        Ok::<(), PipelineError>(())
-    })?;
-    Ok(data)
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -962,20 +966,24 @@ mod tests {
                 Ok(pattern(offset, length))
             }
         });
-        assert_eq!(fetch_whole_object(len, &fetch).unwrap(), pattern(0, len as usize));
-        let mut actual = ranges.lock().unwrap().clone();
-        actual.sort_unstable();
         let part = WHOLE_OBJECT_PART as u64;
-        assert_eq!(actual, vec![(0, WHOLE_OBJECT_PART), (part, WHOLE_OBJECT_PART), (2 * part, 5)]);
+        for held in [0, 7] {
+            let first = pattern(0, held);
+            assert_eq!(fetch_rest(first, held as u64 + len, &fetch).unwrap(), pattern(0, held + len as usize));
+            let mut actual = std::mem::take(&mut *ranges.lock().unwrap());
+            actual.sort_unstable();
+            let start = held as u64;
+            assert_eq!(actual, [(start, WHOLE_OBJECT_PART), (start + part, WHOLE_OBJECT_PART), (start + 2 * part, 5)]);
+        }
 
         let unused = fetcher(|_, _| Err(PipelineError::Io("no request expected".into())));
-        assert!(fetch_whole_object(0, &unused).unwrap().is_empty());
+        assert!(fetch_rest(Vec::new(), 0, &unused).unwrap().is_empty());
         let failing = fetcher(|offset, length| {
             if offset > 0 { Err(PipelineError::Io("failed part".into())) } else { Ok(pattern(offset, length)) }
         });
-        assert!(fetch_whole_object(len, &failing).unwrap_err().to_string().contains("failed part"));
+        assert!(fetch_rest(Vec::new(), len, &failing).unwrap_err().to_string().contains("failed part"));
         let short = fetcher(|_, length| Ok(vec![0; length - 1]));
-        assert!(fetch_whole_object(5, &short).unwrap_err().to_string().contains("incorrect length"));
+        assert!(fetch_rest(Vec::new(), 5, &short).unwrap_err().to_string().contains("incorrect length"));
     }
 
     #[test]

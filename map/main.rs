@@ -142,7 +142,7 @@ impl From<BuiltinModelError> for MapDriverError {
 /// Execute the provided [`MapCommand`], and return the path of the model it fitted
 /// or of the scores it projected.
 pub fn run(command: MapCommand) -> Result<PathBuf, MapDriverError> {
-    crate::files::forget_remote_text();
+    crate::text::forget_remote_text();
     match command {
         MapCommand::Fit {
             genotype_path,

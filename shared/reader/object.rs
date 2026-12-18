@@ -7,7 +7,7 @@
 
 use crate::files::{OpenedObject, RangeAccess, open_object};
 use crate::pipeline_error::PipelineError;
-use crate::range_fetch::{BedReadPlan, PlannedReader, fetch_whole_object, remote_limits};
+use crate::range_fetch::{BedReadPlan, PlannedReader, fetch_rest, remote_limits};
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{self, Read};
@@ -19,7 +19,7 @@ use std::sync::Arc;
 const LOCAL_READ_LEN: usize = 1 << 20;
 /// Bytes the request that opens a remote object asks for: most headers whole.
 const FIRST_REQUEST_LEN: usize = 256 << 10;
-/// The same for an object read whole, such as an index: most indexes whole.
+/// The same for an object read to its end, such as an index or a text: most of them whole.
 const FIRST_WHOLE_REQUEST_LEN: usize = 4 << 20;
 /// Unread bytes one request covers to reach the next range, instead of paying a request's wait.
 const LARGEST_GAP: u64 = BedReadPlan::MAX_GAP;
@@ -30,7 +30,7 @@ pub(crate) struct Object {
     /// Its length, unless a server that streams it does not say.
     len: Option<u64>,
     access: RangeAccess,
-    /// The bytes the request that opened a remote object gave.
+    /// The bytes in memory: those the request that opened a remote object gave, or all.
     first: Vec<u8>,
 }
 
@@ -49,25 +49,37 @@ impl Object {
         })
     }
 
+    /// Opens an object that is read to its end.
+    pub(crate) fn open_whole(path: &Path) -> Result<Self, PipelineError> {
+        Self::open_with(path, FIRST_WHOLE_REQUEST_LEN)
+    }
+
     /// Every byte of the object at `path`, such as an index.
     pub(crate) fn read_whole(path: &Path) -> Result<Vec<u8>, PipelineError> {
-        let object = Self::open_with(path, FIRST_WHOLE_REQUEST_LEN)?;
-        let fetch = match &object.access {
-            RangeAccess::Ranged(fetch) => Some(Arc::clone(fetch)),
-            RangeAccess::Local(_) | RangeAccess::Streamed(_) => None,
-        };
-        if let (Some(fetch), Some(len)) = (fetch, object.len) {
-            return if object.first.len() as u64 == len {
-                Ok(object.first)
-            } else {
-                fetch_whole_object(len, &fetch)
-            };
+        Ok(Self::open_whole(path)?.held()?.first)
+    }
+
+    /// The object with all of its bytes in memory.
+    pub(crate) fn held(mut self) -> Result<Self, PipelineError> {
+        if self.is_held() {
+            return Ok(self);
         }
-        let mut bytes = Vec::new();
-        RangeReader::whole(Arc::new(object))
-            .read_to_end(&mut bytes)
-            .map_err(|err| PipelineError::Io(format!("Reading {}: {err}", path.display())))?;
-        Ok(bytes)
+        let failed = |err: io::Error| PipelineError::Io(format!("Reading {}: {err}", self.path.display()));
+        let mut bytes = std::mem::take(&mut self.first);
+        match (&self.access, self.len) {
+            (RangeAccess::Ranged(fetch), Some(len)) => bytes = fetch_rest(bytes, len, fetch)?,
+            (RangeAccess::Ranged(_), None) => unreachable!("ranges are served of a known length"),
+            (RangeAccess::Local(file), _) => {
+                let mut file = file;
+                file.read_to_end(&mut bytes).map_err(failed)?;
+            }
+            (RangeAccess::Streamed(open), _) => {
+                open().read_to_end(&mut bytes).map_err(failed)?;
+            }
+        }
+        self.len = Some(bytes.len() as u64);
+        self.first = bytes;
+        Ok(self)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -78,7 +90,7 @@ impl Object {
         self.len
     }
 
-    /// Whether the request that opened a remote object gave all of it.
+    /// Whether all of the object is in memory, as when the request that opened it gave that much.
     pub(crate) fn is_held(&self) -> bool {
         self.len.is_some_and(|len| self.first.len() as u64 >= len)
     }
@@ -111,23 +123,23 @@ impl Object {
 
     /// Fills `dst` from `offset`.
     pub(crate) fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-        match &self.access {
-            RangeAccess::Local(file) => read_local(file, offset, dst),
-            RangeAccess::Ranged(fetch) => {
-                let held = usize::try_from(offset)
-                    .ok()
-                    .and_then(|start| self.first.get(start..start.checked_add(dst.len())?));
-                match held {
-                    Some(bytes) => dst.copy_from_slice(bytes),
-                    None => dst.copy_from_slice(&fetch(offset, dst.len()).map_err(io::Error::other)?),
-                }
-                Ok(())
+        let held = usize::try_from(offset)
+            .ok()
+            .and_then(|start| self.first.get(start..start.checked_add(dst.len())?));
+        match (held, &self.access) {
+            (Some(bytes), _) => dst.copy_from_slice(bytes),
+            (None, RangeAccess::Local(file)) => read_local(file, offset, dst)?,
+            (None, RangeAccess::Ranged(fetch)) => {
+                dst.copy_from_slice(&fetch(offset, dst.len()).map_err(io::Error::other)?);
             }
-            RangeAccess::Streamed(_) => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!("the server of {} does not serve byte ranges", self.path.display()),
-            )),
+            (None, RangeAccess::Streamed(_)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("the server of {} does not serve byte ranges", self.path.display()),
+                ));
+            }
         }
+        Ok(())
     }
 }
 
@@ -268,7 +280,7 @@ impl RangeReader {
     fn over(object: Arc<Object>, mut ranges: Vec<Range<u64>>) -> Self {
         ranges.retain(|range| !range.is_empty());
         let source = match &object.access {
-            RangeAccess::Streamed(open) => Source::Stream(open()),
+            RangeAccess::Streamed(open) if !object.is_held() => Source::Stream(open()),
             _ => Source::Direct,
         };
         Self {

@@ -1,6 +1,6 @@
 use crate::calls::{Chrom, Positions};
 use crate::pipeline_error::PipelineError;
-use crate::shared::files::open_text_source;
+use crate::text::open_text_source;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::io;

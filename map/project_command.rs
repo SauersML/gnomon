@@ -80,7 +80,7 @@ fn load_model(
 
 /// Projects everyone in a dataset, and returns the files written.
 pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, MapDriverError> {
-    crate::files::forget_remote_text();
+    crate::text::forget_remote_text();
     eprintln!("=== Sample projection into PCA space ===");
     crate::parallel::init_global_thread_pool();
     let dataset = GenotypeDataset::open_to_project(&request.genotype_path, request.genome_build)?;

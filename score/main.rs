@@ -180,7 +180,7 @@ pub struct AdaptArgs {
 
 /// Runs `gnomon adapt`, and returns the path of the directory with the scores.
 pub fn run_adapt(args: &AdaptArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
-    gnomon::files::forget_remote_text();
+    gnomon::text::forget_remote_text();
     gnomon::parallel::init_global_thread_pool();
     let of_panel = ["moves.tsv", "missing.tsv", "adapted.tsv"].into_iter().filter(|_| args.panel.is_some());
     for output in of_panel.chain(["scores"]) {
@@ -251,7 +251,7 @@ fn fnv1a64_hex8(bytes: &[u8]) -> String {
 
 /// Runs `gnomon score`, and returns the path of the `.sscore` it wrote.
 pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
-    gnomon::files::forget_remote_text();
+    gnomon::text::forget_remote_text();
     // Initialize the Rayon global thread pool to use all available cores.
     // Routed through the shared, idempotent helper so that the multi-phase
     // `gnomon all` driver (where the VCF→PLINK conversion may have already

@@ -264,8 +264,8 @@ fn scoring_a_subset_reads_only_part_of_the_pgen() {
 
     let pvar_path = dir.join("ld_p.pvar");
     let pvar: gnomon::adapt_plink2::PvarFactory =
-        Arc::new(move || gnomon::files::open_text_source(&pvar_path));
-    let mut psam = gnomon::files::open_text_source(&dir.join("ld_p.psam")).expect("psam");
+        Arc::new(move || gnomon::text::open_text_source(&pvar_path));
+    let mut psam = gnomon::text::open_text_source(&dir.join("ld_p.psam")).expect("psam");
 
     let vp = gnomon::adapt_plink2::open_virtual_plink19_from_sources(
         source,
