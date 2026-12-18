@@ -116,9 +116,9 @@ pub fn score(
     let (mut counts, mut found) = (Counts::new(scores, columns.len()), Found::new(unmatched_report.is_some()));
     let passed = AtomicU64::new(0);
     let (mut failed_filters, mut in_blocks) = (FailedFilters::default(), 0);
-    // The strand of each score's A/T and C/G rows is known once all its rows were seen. Few scores have them on
-    // another than the one written, and only those are summed again.
-    let mut strands = vec![Strand::default(); scores];
+    // The strand of each score's rows that do not show theirs is known once all its rows were seen. Few scores
+    // have them on another than the one written, and only those are summed again.
+    let mut strands = weights.strands();
     let mut again: Option<Vec<bool>> = None;
     let sums = with_progress(&passed, weights.count(), || {
         let mut started: Option<(MemoryBudget, Sums<'_>)> = None;
@@ -158,13 +158,12 @@ pub fn score(
             if again.is_some() {
                 break;
             }
-            let known: Vec<Strand> = counts.strands.iter().map(|rows| rows.strand()).collect();
+            strands.iter_mut().zip(&counts.strands).for_each(|(score, rows)| score.strand = rows.strand());
             let changed: Vec<bool> =
-                known.iter().zip(&counts.strands).map(|(&strand, rows)| strand != Strand::Written && rows.either > 0).collect();
+                strands.iter().zip(&counts.strands).map(|(score, rows)| score.strand != Strand::Written && rows.either > 0).collect();
             if !changed.contains(&true) {
                 break;
             }
-            strands = known;
             let columns: Vec<bool> = changed.iter().flat_map(|&changed| std::iter::repeat_n(changed, per_score)).collect();
             started.as_mut().expect("the chromosomes are in one group at least").1.clear(&columns);
             let rows = weights.rows.iter().zip(&changed).filter(|(_, changed)| **changed).map(|(rows, _)| rows.count);

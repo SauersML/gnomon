@@ -28,7 +28,7 @@
 //! A row [`crate::score::weights`] leaves out for want of a position or an additive weight is in
 //! its warning instead.
 
-use crate::score::site::{RowMatch, Strand, trimmed};
+use crate::score::site::{BothWays, RowMatch, ScoreStrand, Strand, trimmed};
 use crate::score::types::chromosome_label;
 use std::io::{self, Write};
 use std::path::Path;
@@ -53,23 +53,32 @@ impl Rows {
     }
 }
 
-/// The rows of a score that name single bases, by the strand on which the genotypes hold their alleles.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// The rows of a score that name single bases, by the strand they are on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Strands {
-    /// Those that fit as written alone, and on the other strand alone.
+    /// Those that show the score's strand: they fit as written alone, or on the other strand alone.
     pub written: u64,
     pub other: u64,
-    /// Those that fit on both, as A/T and C/G rows do.
+    /// Those that are on the strand of the score, as A/T and C/G rows and rows without an other allele are.
     pub either: u64,
+    /// Those counted on the other strand, and those left out because the score's strand is unknown.
+    pub turned: u64,
+    pub open: Rows,
 }
 
 impl Strands {
-    pub(crate) fn add(&mut self, written: RowMatch, turned: RowMatch) {
-        match (written, turned) {
-            (RowMatch::Scores(_), RowMatch::NoVariant) => self.written += 1,
-            (RowMatch::NoVariant, RowMatch::Scores(_)) => self.other += 1,
-            (RowMatch::NoVariant, _) | (_, RowMatch::NoVariant) => {}
-            _ => self.either += 1,
+    /// Adds a row of `score` with this `weight`. `whole` says whether the genotypes name both alleles at its site.
+    pub(crate) fn add(&mut self, weight: f64, row: &BothWays, score: ScoreStrand, whole: bool) {
+        match row.speaks_for(score, whole) {
+            Some(Strand::Written) => self.written += 1,
+            Some(Strand::Other) => self.other += 1,
+            Some(Strand::Unknown | Strand::Unshown) | None => {}
+        }
+        self.either += u64::from(row.follows(score));
+        match row.on(score) {
+            RowMatch::EitherStrand => self.open.add(weight),
+            met @ RowMatch::Scores(_) => self.turned += u64::from(met != row.written),
+            RowMatch::NoVariant | RowMatch::Several => {}
         }
     }
 
@@ -77,15 +86,19 @@ impl Strands {
         self.written += more.written;
         self.other += more.other;
         self.either += more.either;
+        self.turned += more.turned;
+        self.open.merge(&more.open);
     }
 
-    /// The strand of the rows that fit on both, by the share `p` of the others that are on the other strand.
+    /// The strand of the rows that do not show theirs, by the share `p` of the others that are on the other strand.
     /// The squared error of a row is `4p` as written, `4(1 - p)` turned, and 1 left out, so the least is as
     /// written up to a quarter, turned from three quarters on, and left out between. One row more as
     /// written keeps very few rows from turning a score.
     pub(crate) fn strand(&self) -> Strand {
         let (other, all) = (4 * self.other, self.written + self.other + 1);
-        if other <= all {
+        if self.written + self.other == 0 {
+            Strand::Unshown
+        } else if other <= all {
             Strand::Written
         } else if other >= 3 * all {
             Strand::Other
@@ -93,38 +106,25 @@ impl Strands {
             Strand::Unknown
         }
     }
-
-    /// The rows that were turned to the other strand, and those left out because it is open.
-    fn turned_and_open(&self) -> (u64, u64) {
-        match self.strand() {
-            Strand::Written => (self.other, 0),
-            Strand::Other => (self.other + self.either, 0),
-            Strand::Unknown => (self.other, self.either),
-        }
-    }
 }
 
 /// How many scores a run prints the account of.
 const PRINTED: usize = 5;
 
-/// Prints for each score, given with the number of its rows, how many of them were on the other strand, and
-/// how many may be.
-pub(crate) fn report_strands<'n>(scores: impl Iterator<Item = (&'n String, u64, &'n Strands)>) {
-    let mut scores: Vec<(&String, u64, u64, u64)> = scores
-        .map(|(name, rows, strands)| {
-            let (turned, open) = strands.turned_and_open();
-            (name, rows, turned, open)
-        })
-        .filter(|(_, _, turned, open)| turned + open > 0)
-        .collect();
-    scores.sort_by_key(|(_, _, turned, open)| std::cmp::Reverse(turned + open));
-    for (name, rows, turned, open) in scores.iter().take(PRINTED) {
-        let turned = format!("{turned} of {rows} variants were written on the other strand and were turned");
-        if *open == 0 {
+/// Prints for each score, given with all its rows, how many of them were on the other strand, and how many may
+/// be and were left out, with their share of its absolute weight.
+pub(crate) fn report_strands<'n>(scores: impl Iterator<Item = (&'n String, &'n Rows, &'n Strands)>) {
+    let mut scores: Vec<_> = scores.filter(|(_, _, strands)| strands.turned + strands.open.count > 0).collect();
+    scores.sort_by_key(|(_, _, strands)| std::cmp::Reverse(strands.turned + strands.open.count));
+    for (name, rows, Strands { turned, open, .. }) in scores.iter().take(PRINTED) {
+        let turned = format!("{turned} of {} variants were written on the other strand and were turned", rows.count);
+        if open.count == 0 {
             eprintln!("> Score '{name}': {turned}.");
         } else {
+            let share = if rows.weight > 0.0 { 100.0 * open.weight / rows.weight } else { 0.0 };
             eprintln!(
-                "> Warning: score '{name}': {turned}; {open} could not be decided and were left out, because their alleles fit on both strands."
+                "> Warning: score '{name}': {turned}; {} with {share:.1}% of its absolute weight could not be decided and were left out, because nothing shows which strand they are on.",
+                open.count
             );
         }
     }
@@ -172,13 +172,13 @@ impl Coverage {
             let columns = "rows_matched\trows_unmatched\tunmatched_weight_share\trows_turned\trows_strand_unknown";
             writeln!(writer, "#score\t{columns}")?;
             for ((name, matched, unmatched, share), strands) in scores.iter().zip(&self.strands) {
-                let (turned, open) = strands.turned_and_open();
-                writeln!(writer, "{name}\t{matched}\t{unmatched}\t{share:.6}\t{turned}\t{open}")?;
+                let Strands { turned, open, .. } = strands;
+                writeln!(writer, "{name}\t{matched}\t{unmatched}\t{share:.6}\t{turned}\t{}", open.count)?;
             }
             Ok(())
         })?;
         let of_scores = scores.iter().zip(&self.all).zip(&self.strands);
-        report_strands(of_scores.map(|((score, all), strands)| (score.0, all.count, strands)));
+        report_strands(of_scores.map(|((score, all), strands)| (score.0, all, strands)));
         scores.sort_by(|a, b| b.3.total_cmp(&a.3));
         for (name, matched, unmatched, share) in scores.iter().take(PRINTED) {
             eprintln!(
@@ -443,7 +443,8 @@ mod tests {
     #[test]
     fn the_rows_that_show_their_strand_tell_that_of_the_others() {
         for (written, other, strand) in [
-            (0, 0, Strand::Written),
+            (0, 0, Strand::Unshown),
+            (1, 0, Strand::Written),
             (1_000, 3, Strand::Written),
             (74, 25, Strand::Written),
             (74, 26, Strand::Unknown),
@@ -452,7 +453,7 @@ mod tests {
             (0, 3, Strand::Other),
             (3, 1_000, Strand::Other),
         ] {
-            assert_eq!(Strands { written, other, either: 5 }.strand(), strand, "{written} {other}");
+            assert_eq!(Strands { written, other, ..Strands::default() }.strand(), strand, "{written} {other}");
         }
     }
 

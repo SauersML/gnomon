@@ -583,12 +583,13 @@ fn a_row_has_its_whole_weight_in_the_account() {
     let scored = score(&mut source, &ScoreFiles::new(&[table]), &Options::default()).unwrap();
     assert_eq!(numbers(&scored), (vec![2], vec![0], vec![6.0]));
     let rows = |count, weight| vec![Rows { count, weight }];
-    let strands = vec![Strands { written: 2, other: 0, either: 0 }];
+    let strands = vec![Strands { written: 2, ..Strands::default() }];
     assert_eq!(scored.coverage, Coverage { all: rows(4, 17.0), matched: rows(2, 6.0), strands });
 }
 
 /// A row counts alike on either strand. An A/T row fits on both, and is read as most of its score's other
-/// rows are: as written, turned, or not at all where they are divided. A score beside it keeps its sums.
+/// rows are: as written, turned, or not at all where they are divided. A row that names no other allele is
+/// left out there too if it does not fit as written. A score beside it keeps its sums.
 #[test]
 fn rows_count_on_either_strand_and_tell_that_of_an_a_t_row() {
     let dir = tempfile::tempdir().unwrap();
@@ -615,12 +616,12 @@ fn rows_count_on_either_strand_and_tell_that_of_an_a_t_row() {
     let beside = write("BESIDE", 0);
     let blocks = BlockPartition::chromosomes();
     for path in cohort_files(dir.path(), &vcf(&records)) {
-        for (turned, last, open) in [
-            (0, Some([10_000.0, 20_000.0]), 0),
-            (1, Some([10_000.0, 20_000.0]), 0),
-            (2, None, 1),
-            (3, None, 1),
-            (4, Some([10_000.0, 0.0]), 0),
+        for (turned, sums, open, of_turned) in [
+            (0, [10_121.0, 21_002.0], 0, 0),
+            (1, [10_121.0, 21_002.0], 0, 1),
+            (2, [101.0, 1_002.0], 2, 1),
+            (3, [101.0, 1_002.0], 2, 2),
+            (4, [10_121.0, 1_002.0], 0, 5),
         ] {
             let tables = [beside.clone(), write("S", turned)];
             let files = ScoreFiles::new(&tables);
@@ -631,20 +632,87 @@ fn rows_count_on_either_strand_and_tell_that_of_an_a_t_row() {
                 let per_score = scored.columns.len() / 2;
                 let of = |score: usize| [0, 1].map(|person| scored.sum(person, score * per_score));
                 assert_eq!(of(0), [10_121.0, 21_002.0], "{turned} {path:?}");
-                let [first, second] = last.unwrap_or_default();
-                assert_eq!(of(1), [121.0 + first, 1_002.0 + second], "{turned} {path:?}");
+                assert_eq!(of(1), sums, "{turned} {path:?}");
                 assert_eq!([0, 1].map(|score| scored.variants[score * per_score]), [5, 5 - open], "{turned}");
                 let missing = |person: usize| [0, 1].map(|score| scored.missing[person * scored.columns.len() + score * per_score]);
                 assert_eq!([missing(0), missing(1)], [[0, 0], [1, 1]], "{turned}");
                 let (written, other) = (4 - turned as u64, turned as u64);
-                assert_eq!(scored.coverage.strands[1], Strands { written, other, either: 1 });
+                let of_open = Rows { count: open.into(), weight: if open > 0 { 10_010.0 } else { 0.0 } };
+                assert_eq!(scored.coverage.strands[1], Strands { written, other, either: 2, turned: of_turned, open: of_open });
                 assert_eq!(scored.coverage.matched[1].count, 5 - u64::from(open), "{turned}");
             }
             let lines = std::fs::read_to_string(&report).unwrap();
-            let left_out = if open == 1 { "S\t1:500\tT\tA\tstrand_unknown\tA/T\n" } else { "" };
+            let both = "S\t1:200\tA\t.\tstrand_unknown\tC/T\nS\t1:500\tT\tA\tstrand_unknown\tA/T\n";
+            let left_out = if open > 0 { both } else { "" };
             assert_eq!(lines.split_once('\n').unwrap().1, left_out, "{turned} {path:?}");
         }
     }
+}
+
+/// A row that names no other allele may name one that nobody here has, so it is turned only with its whole
+/// score. Where the PGS Catalog looked up the other alleles and found none for it, it is turned by itself.
+#[test]
+fn a_row_without_an_other_allele_is_on_the_strand_of_its_score() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cohort, table) = (dir.path().join("cohort.vcf"), dir.path().join("scores.txt"));
+    // Nobody has a second allele at 100, and the file does not name one.
+    let records = ["1 100 C . GT 0/0", "1 200 C T GT 0/1", "1 300 A G GT 0/1", "1 400 A C GT 1/1"];
+    std::fs::write(&cohort, vcf(&records)).unwrap();
+    let as_table = |rows: [&str; 2]| {
+        let rows = [rows[0], rows[1], "1:100 G . 1000", "1:200 G . 10000"].join("\n");
+        format!("variant_id effect_allele other_allele S\n{rows}\n").replace(' ', "\t")
+    };
+    let looked_up = "#pgs_id=S\nhm_chr\thm_pos\teffect_allele\teffect_weight\thm_inferOtherAllele\n\
+                     1\t300\tG\t10\tA/C\n1\t400\tC\t100\tA\n1\t100\tG\t1000\t\n1\t200\tG\t10000\t\n";
+    for (text, sum, turned) in [
+        (as_table(["1:300 G A 10", "1:400 C A 100"]), 210.0, 0),
+        (as_table(["1:300 C T 10", "1:400 G T 100"]), 12_210.0, 4),
+        (looked_up.to_string(), 12_210.0, 2),
+        (looked_up.replace("A/C", "").replace("100\tA", "100\t"), 210.0, 0),
+    ] {
+        std::fs::write(&table, &text).unwrap();
+        let mut source = VariantCalls::open(&cohort).unwrap();
+        let scored = score(&mut source, &ScoreFiles::new(&[table.clone()]), &Options::default()).unwrap();
+        assert_eq!(scored.sum(0, 0), sum, "{text}");
+        assert_eq!((scored.coverage.strands[0].turned, scored.coverage.strands[0].open.count), (turned, 0), "{text}");
+    }
+}
+
+/// Everybody is C/C at a C>G variant whose G the file does not name, or names another allele for. Nobody has a
+/// copy of the G that a row without an other allele scores, and none is counted for it: not in a score that is
+/// as written, nor in one whose other rows show both strands or none, where it is left out.
+#[test]
+fn nobody_gets_copies_of_an_allele_that_the_genotypes_do_not_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cohort, table) = (dir.path().join("cohort.vcf"), dir.path().join("scores.txt"));
+    let (as_written, turned) = ("1:300 G A 10\n1:400 C A 10\n", "1:300 G A 10\n1:400 G T 10\n");
+    for site in ["1 100 C . GT 0/0 0/0", "1 100 C T GT 0/0 0/1", "1 100 C CA GT 0/0 0/0"] {
+        std::fs::write(&cohort, vcf(&[site, "1 300 A G GT 0/0 0/1", "1 400 A C GT 0/1 0/0"])).unwrap();
+        for (beside, sums, open, of_turned) in
+            [(as_written, [10.0, 10.0], Rows::default(), 0), (turned, [10.0, 10.0], Rows { count: 1, weight: 5.0 }, 1)]
+        {
+            let text = format!("variant_id effect_allele other_allele S\n{beside}1:100 G . 5\n").replace(' ', "\t");
+            std::fs::write(&table, text).unwrap();
+            let mut source = VariantCalls::open(&cohort).unwrap();
+            let scored = score(&mut source, &ScoreFiles::new(&[table.clone()]), &Options::default()).unwrap();
+            assert_eq!([0, 1].map(|person| scored.sum(person, 0)), sums, "{site} {beside}");
+            let strands = &scored.coverage.strands[0];
+            assert_eq!((strands.turned, strands.open), (of_turned, open), "{site} {beside}");
+        }
+    }
+    std::fs::write(&cohort, vcf(&["1 100 C . GT 0/0 0/0", "1 500 A T GT 0/1 1/1"])).unwrap();
+    std::fs::write(&table, "variant_id\teffect_allele\tother_allele\tS\n1:500\tT\tA\t10\n1:100\tG\t.\t5\n").unwrap();
+    let mut source = VariantCalls::open(&cohort).unwrap();
+    let scored = score(&mut source, &ScoreFiles::new(&[table.clone()]), &Options::default()).unwrap();
+    assert_eq!([0, 1].map(|person| scored.sum(person, 0)), [10.0, 20.0]);
+    assert_eq!(scored.coverage.strands[0].open, Rows { count: 1, weight: 5.0 });
+    // Two rows for the two ALTs of a C>A,T where the file has the T alone: the A is not taken for it.
+    std::fs::write(&cohort, vcf(&["1 100 C T GT 0/1 1/1", "1 300 A G GT 0/0 0/1", "1 400 A C GT 0/1 0/0"])).unwrap();
+    let text = format!("variant_id effect_allele other_allele S\n{as_written}1:100 T . 100\n1:100 A . 1000\n").replace(' ', "\t");
+    std::fs::write(&table, text).unwrap();
+    let mut source = VariantCalls::open(&cohort).unwrap();
+    let scored = score(&mut source, &ScoreFiles::new(&[table.clone()]), &Options::default()).unwrap();
+    assert_eq!([0, 1].map(|person| scored.sum(person, 0)), [110.0, 210.0]);
 }
 
 /// Of `d` copies, `min(d, 1)` and `max(d - 1, 0)`, as plink2 counts them with `dominant` and
