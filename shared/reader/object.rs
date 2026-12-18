@@ -5,7 +5,7 @@
 //! ranges a run needs are known, ahead of the reader and many at once. A web server that does
 //! not serve ranges sends the whole object as one stream.
 
-use crate::files::{OpenedObject, RangeAccess, open_object};
+use crate::files::{OpenedObject, RangeAccess, open_object, stream};
 use crate::pipeline_error::PipelineError;
 use crate::range_fetch::{PlannedReader, RangePlan, fetch_rest, remote_limits};
 use memmap2::Mmap;
@@ -48,6 +48,13 @@ impl Object {
             access,
             first,
         })
+    }
+
+    /// The object at `url`, which one request streams to a reader that goes through it once.
+    pub(crate) fn streamed(url: &str) -> Self {
+        let address = url.to_string();
+        let access = RangeAccess::Streamed(Box::new(move || stream(&address)));
+        Self { path: PathBuf::from(url), len: None, access, first: Vec::new() }
     }
 
     /// Opens an object that is read to its end.

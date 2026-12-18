@@ -963,12 +963,11 @@ fn a_panel_on_grch37_keeps_the_calls_on_mt() -> TestResult {
     for (name, text) in [("sample.vcf", &*sample), ("panel.vcf", &*panel), ("S.tsv", score)] {
         fs::write(dir.path().join(name), text)?;
     }
-    // Stands for the genome that gnomon has downloaded, whose length the marker holds.
+    // Stands for the genome that gnomon has downloaded.
     let genomes = dir.path().join(".gnomon/refs");
     fs::create_dir_all(&genomes)?;
     let genome = format!(">1\n{}\n>MT\n{}\n", "A".repeat(20_000), "A".repeat(16_569));
-    fs::write(genomes.join("human_g1k_v37.fasta.complete"), genome.len().to_string())?;
-    fs::write(genomes.join("human_g1k_v37.fasta"), genome)?;
+    fs::write(genomes.join("GRCh37.fa"), genome)?;
 
     let output = command("score")
         .current_dir(dir.path())

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use super::model::HwePcaModel;
 use super::output::DatasetOutputError;
 use super::projection_model::{ProjectionModel, SourceIdentity};
-use crate::shared::files::ensure_rustls_provider;
+use crate::files;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -99,11 +99,11 @@ pub fn load_model(name: &str) -> Result<ProjectionModel, BuiltinModelError> {
 
     let url = format!("{RELEASE}/{name}.json.zst");
     eprintln!("Downloading {url}");
-    ensure_rustls_provider();
-    let response = ureq::get(&url)
-        .call()
+    let mut packed = Vec::new();
+    files::stream(&url)
+        .read_to_end(&mut packed)
         .map_err(|error| BuiltinModelError::Download(error.to_string()))?;
-    let json = decompress_checked(response.into_reader(), sha256)?;
+    let json = decompress_checked(packed, sha256)?;
     eprintln!("Preparing it for projection, once");
     let mut fitted = parse(json)?;
     fitted.set_genome_build(Some(BUILD.to_string()));
@@ -115,39 +115,13 @@ fn parse(json: Vec<u8>) -> Result<HwePcaModel, serde_json::Error> {
     serde_json::from_slice(&json)
 }
 
-/// Decompresses a zstd stream, and refuses it unless its compressed bytes have the
-/// SHA-256 given.
-fn decompress_checked(input: impl Read, sha256: &str) -> Result<Vec<u8>, BuiltinModelError> {
-    struct Hashed<R> {
-        inner: R,
-        hasher: Sha256,
-    }
-    impl<R: Read> Read for Hashed<R> {
-        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            let count = self.inner.read(buffer)?;
-            self.hasher.update(&buffer[..count]);
-            Ok(count)
-        }
-    }
-    let mut input = Hashed {
-        inner: input,
-        hasher: Sha256::new(),
-    };
-    let mut json = Vec::new();
-    let decoded = zstd::stream::Decoder::new(&mut input)
-        .and_then(|mut decoder| decoder.read_to_end(&mut json));
-    // A damaged download usually fails to decompress; what is wrong with it is that
-    // its digest differs.
-    io::copy(&mut input, &mut io::sink())?;
-    let actual = hex::encode(input.hasher.finalize());
+/// Decompresses a zstd file, unless its SHA-256 is another than the one given.
+fn decompress_checked(packed: Vec<u8>, sha256: &str) -> Result<Vec<u8>, BuiltinModelError> {
+    let actual = hex::encode(Sha256::digest(&packed));
     if actual != sha256 {
-        return Err(BuiltinModelError::HashMismatch {
-            expected: sha256.to_string(),
-            actual,
-        });
+        return Err(BuiltinModelError::HashMismatch { expected: sha256.to_string(), actual });
     }
-    decoded?;
-    Ok(json)
+    Ok(zstd::decode_all(packed.as_slice())?)
 }
 
 #[cfg(test)]
@@ -159,14 +133,11 @@ mod tests {
         let text = br#"{"model":1}"#.repeat(1000);
         let packed = zstd::encode_all(text.as_slice(), 3).unwrap();
         let sha256 = hex::encode(Sha256::digest(&packed));
-        assert_eq!(
-            decompress_checked(packed.as_slice(), &sha256).unwrap(),
-            text
-        );
+        assert_eq!(decompress_checked(packed.clone(), &sha256).unwrap(), text);
 
         let mut damaged = packed.clone();
         damaged[packed.len() / 2] ^= 1;
-        for bytes in [damaged.as_slice(), &packed[..packed.len() - 1], b"<html>"] {
+        for bytes in [damaged, packed[..packed.len() - 1].to_vec(), b"<html>".to_vec()] {
             assert!(matches!(
                 decompress_checked(bytes, &sha256),
                 Err(BuiltinModelError::HashMismatch { .. })

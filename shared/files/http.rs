@@ -6,17 +6,27 @@ use log::warn;
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, ETAG, HeaderName, LAST_MODIFIED, RANGE};
 use reqwest::{IntoUrl, StatusCode};
+use std::error::Error;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
-/// How often a request is made that fails in a way which may pass.
-const ATTEMPTS: usize = 4;
-/// The wait after the first such failure. Each further one is twice as long.
-const FIRST_WAIT: Duration = Duration::from_millis(250);
-/// The most time that a request for a part may take, so that a stalled one does not hold its worker for good.
-pub(super) const TIMEOUT: Duration = Duration::from_secs(120);
+/// The waits after failures that may pass, each before one more attempt. A busy server can refuse connections
+/// for a minute or two, which a run over a large cohort should outlast.
+const WAITS: [Duration; 5] = match cfg!(test) {
+    true => [Duration::from_millis(1); 5],
+    false => [
+        Duration::from_millis(250),
+        Duration::from_secs(1),
+        Duration::from_secs(5),
+        Duration::from_secs(20),
+        Duration::from_secs(60),
+    ],
+};
+/// The longest that a server may send nothing. A transfer may take any time as long as it goes on, since many
+/// that share a slow line are slow each.
+const STALLED: Duration = Duration::from_secs(120);
 /// A client drives its connections from one thread. Several keep TLS and HTTP work off a single core
 /// when many requests run at once.
 const CLIENTS: usize = 4;
@@ -32,8 +42,8 @@ pub(super) type Request = Arc<dyn Fn() -> Result<RequestBuilder, Failure> + Send
 pub(super) fn get(url: impl IntoUrl) -> Result<RequestBuilder, Failure> {
     static SHARED: LazyLock<Result<Vec<Client>, PipelineError>> = LazyLock::new(|| {
         ensure_rustls_provider();
-        // The transfer of a whole object may take any time.
-        let build = |_| Client::builder().user_agent("gnomon-http-client/1.0").timeout(None::<Duration>).build();
+        // This client's limit holds for the wait for an answer and for each read of it.
+        let build = |_| Client::builder().user_agent("gnomon-http-client/1.0").timeout(STALLED).build();
         let built: Result<Vec<Client>, reqwest::Error> = (0..CLIENTS).map(build).collect();
         built.map_err(|error| PipelineError::Io(format!("Failed to build HTTP client: {error}")))
     });
@@ -56,9 +66,7 @@ pub(super) fn open_with(name: &str, request: Request, first_len: usize) -> Resul
     let (first, len, upload) = match opened {
         Answer::Range { bytes, len, upload } => (bytes, len, upload),
         Answer::Whole { len } => {
-            let open = move || -> Box<dyn Read + Send> {
-                Box::new(Stream { name: name.clone(), request: Arc::clone(&request), response: None })
-            };
+            let open = move || stream_with(&name, &request);
             return Ok(OpenedObject { len, access: RangeAccess::Streamed(Box::new(open)), first: Vec::new() });
         }
     };
@@ -78,19 +86,28 @@ pub(super) fn open_with(name: &str, request: Request, first_len: usize) -> Resul
     Ok(OpenedObject { len: Some(len), access: RangeAccess::Ranged(Arc::new(fetch)), first })
 }
 
-/// Makes a request until it succeeds, fails for good, or has failed [`ATTEMPTS`] times.
+/// The object at `url` as one stream over one connection, as suits a file that is copied and kept.
+pub(crate) fn stream(url: &str) -> Box<dyn Read + Send> {
+    let address = url.to_string();
+    stream_with(url, &(Arc::new(move || get(&address)) as Request))
+}
+
+fn stream_with(name: &str, request: &Request) -> Box<dyn Read + Send> {
+    Box::new(Stream { name: name.to_string(), request: Arc::clone(request), given: 0, upload: None, response: None })
+}
+
+/// Makes a request until it succeeds, fails for good, or has failed once more than there are [`WAITS`].
 pub(super) fn retried<T>(mut request: impl FnMut() -> Result<T, Failure>) -> Result<T, PipelineError> {
-    let (mut attempt, mut wait) = (1, FIRST_WAIT);
-    loop {
+    for (failed, wait) in (1..).zip(WAITS) {
         match request() {
-            Err((error, true)) if attempt < ATTEMPTS => {
-                warn!("{error}; attempt {attempt} of {ATTEMPTS}, the next in {} ms", wait.as_millis());
+            Err((error, true)) => {
+                warn!("{error}; attempt {failed} of {}, the next in {} s", WAITS.len() + 1, wait.as_secs_f32());
                 std::thread::sleep(wait);
-                (attempt, wait) = (attempt + 1, 2 * wait);
             }
             answer => return answer.map_err(|(error, _)| error),
         }
     }
+    request().map_err(|(error, _)| error)
 }
 
 /// Sends a request for something that is not read by ranges, and refuses any answer but a success.
@@ -100,7 +117,15 @@ pub(super) fn answered(name: &str, request: RequestBuilder) -> Result<Response, 
 }
 
 fn send(name: &str, request: RequestBuilder) -> Result<Response, Failure> {
-    request.send().map_err(|error| (PipelineError::Io(format!("Asking for {name}: {error:?}")), true))
+    request.send().map_err(|error| (PipelineError::Io(format!("Asking for {name}: {}", reason(&error))), true))
+}
+
+/// The innermost reason of an error, such as a refused connection.
+fn reason(mut error: &dyn Error) -> String {
+    while let Some(source) = error.source() {
+        error = source;
+    }
+    error.to_string()
 }
 
 /// What a server sends that is asked for a range.
@@ -115,7 +140,7 @@ enum Answer {
 /// Asks once for `length` bytes, at least one, from `start`.
 fn ask(name: &str, request: &Request, start: u64, length: usize) -> Result<Answer, Failure> {
     let last = start + length as u64 - 1;
-    let response = send(name, request()?.header(RANGE, format!("bytes={start}-{last}")).timeout(TIMEOUT))?;
+    let response = send(name, request()?.header(RANGE, format!("bytes={start}-{last}")))?;
     let range = header(&response, CONTENT_RANGE).unwrap_or_default();
     match response.status() {
         StatusCode::PARTIAL_CONTENT => {}
@@ -134,16 +159,13 @@ fn ask(name: &str, request: &Request, start: u64, length: usize) -> Result<Answe
         let message = format!("{name}: its server answered a request for bytes {start}-{last} with the range '{range}'");
         return Err((PipelineError::Io(message), false));
     };
-    // Cloud Storage numbers its uploads. The time comes before the entity tag, since the servers behind one
-    // address may each make their own tags.
-    let marks = [HeaderName::from_static("x-goog-generation"), LAST_MODIFIED, ETAG];
-    let upload = marks.into_iter().find_map(|mark| header(&response, mark));
+    let upload = upload(&response);
 
     // One byte more than the range shows a body that runs on, and bounds what is read of it.
     let expected = end + 1 - start;
     let mut bytes = Vec::with_capacity(expected as usize);
     let read = response.take(expected + 1).read_to_end(&mut bytes);
-    read.map_err(|error| (PipelineError::Io(format!("Reading {name}: {error}")), true))?;
+    read.map_err(|error| (PipelineError::Io(format!("Reading {name}: {}", reason(&error))), true))?;
     let received = bytes.len() as u64;
     if received != expected {
         // A body cut short is a dropped connection; one that runs long is not.
@@ -155,6 +177,14 @@ fn ask(name: &str, request: &Request, start: u64, length: usize) -> Result<Answe
 
 fn header(response: &Response, name: HeaderName) -> Option<String> {
     Some(response.headers().get(name)?.to_str().ok()?.to_string())
+}
+
+/// What tells this upload of an object from another, if the server says.
+fn upload(response: &Response) -> Option<String> {
+    // Cloud Storage numbers its uploads. The time comes before the entity tag, since the servers behind one
+    // address may each make their own tags.
+    let marks = [HeaderName::from_static("x-goog-generation"), LAST_MODIFIED, ETAG];
+    marks.into_iter().find_map(|mark| header(response, mark))
 }
 
 /// The first and the last byte that a `Content-Range` names, and the object's length.
@@ -187,20 +217,54 @@ fn refusal(name: &str, response: Response) -> Failure {
     (PipelineError::Io(format!("{name} was refused: HTTP {status}{said}")), passes)
 }
 
-/// A whole object, asked for at the first read.
+/// A whole object, asked for at the first read. When its connection drops, another request asks for the rest.
 struct Stream {
     name: String,
     request: Request,
+    /// How many bytes it has given.
+    given: u64,
+    /// What tells the upload that they are from, if the server says.
+    upload: Option<String>,
     response: Option<Response>,
+}
+
+impl Stream {
+    /// Asks for the bytes that it has not given yet.
+    fn ask(&mut self) -> Result<Response, Failure> {
+        let request = (self.request)()?;
+        if self.given == 0 {
+            let response = answered(&self.name, request)?;
+            self.upload = upload(&response);
+            return Ok(response);
+        }
+        let response = answered(&self.name, request.header(RANGE, format!("bytes={}-", self.given)))?;
+        let range = header(&response, CONTENT_RANGE).and_then(|range| parse_range(&range));
+        let trouble = if range.is_none_or(|(first, ..)| first != self.given) {
+            "its server does not send the rest alone"
+        } else if upload(&response) != self.upload {
+            "it was uploaded again since"
+        } else {
+            return Ok(response);
+        };
+        let message = format!("{} stopped after {} bytes, and {trouble}; run the command again", self.name, self.given);
+        Err((PipelineError::Io(message), false))
+    }
 }
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let response = match self.response.take() {
-            Some(response) => response,
-            None => retried(|| answered(&self.name, (self.request)()?)).map_err(io::Error::other)?,
-        };
-        self.response.insert(response).read(buf)
+        let read = retried(|| {
+            let mut response = match self.response.take() {
+                Some(response) => response,
+                None => self.ask()?,
+            };
+            let read = response.read(buf);
+            let read = read.map_err(|error| (PipelineError::Io(format!("Reading {}: {}", self.name, reason(&error))), true))?;
+            self.given += read as u64;
+            self.response = Some(response);
+            Ok(read)
+        });
+        read.map_err(io::Error::other)
     }
 }
 
@@ -209,6 +273,7 @@ mod tests {
     use crate::files::tests::serve_http_responses;
     use crate::files::{RangeAccess, open_object};
     use crate::pipeline_error::PipelineError;
+    use std::io::Read;
     use std::path::Path;
 
     /// The first four of an object's eight bytes, as the request that opens it gets them.
@@ -261,6 +326,34 @@ mod tests {
             if let Ok(bytes) = outcome {
                 assert_eq!(bytes, b"efgh");
                 server.join().expect("HTTP server");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dropped_stream_goes_on_where_it_stopped() {
+        let cut = "200 OK\r\nETag: \"a\"\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabc";
+        let rest = |range: &str, tag: &str| {
+            format!("206 Partial Content\r\nETag: \"{tag}\"\r\nContent-Range: bytes {range}/8\r\nConnection: close\r\n\r\ndefgh")
+        };
+        let busy = "503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        for (then, trouble) in [
+            (rest("3-7", "a"), None),
+            (rest("3-7", "b"), Some("uploaded again")),
+            (rest("0-4", "a"), Some("does not send the rest alone")),
+            ("200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcdefgh".to_string(), Some("does not send the rest alone")),
+        ] {
+            let answers = [busy, cut, busy, &then].map(|answer| format!("HTTP/1.1 {answer}"));
+            let (url, server) = serve_http_responses(answers.into());
+            let mut bytes = Vec::new();
+            let read = super::stream(&url).read_to_end(&mut bytes);
+            let requests = server.join().expect("HTTP server");
+            assert!(!requests[1].to_lowercase().contains("range:"), "{}", requests[1]);
+            assert!(requests[3].to_lowercase().contains("range: bytes=3-\r\n"), "{}", requests[3]);
+            match (read, trouble) {
+                (Ok(_), None) => assert_eq!(bytes, b"abcdefgh"),
+                (Err(error), Some(trouble)) => assert!(error.to_string().contains(trouble), "{error}"),
+                (read, trouble) => panic!("{read:?}, expected {trouble:?}"),
             }
         }
     }

@@ -46,10 +46,6 @@ pub(crate) mod reader;
 /// Genotypes of every format as one stream of batches of whole sites.
 pub mod calls;
 
-pub mod shared {
-    pub use super::files;
-}
-
 /// The records of a `.pgen`.
 pub(crate) mod pgen;
 pub(crate) mod psam;

@@ -21,7 +21,7 @@ use convert_genome::{ConversionConfig, OutputFormat, convert_dtc_file};
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,7 +36,7 @@ use crate::reader::stream::{Bytes, InflatedStream};
 use crate::reader::{BLOCKS_PER_WORKER, VariantFile};
 use crate::terms::{Sex, SexInferenceError, infer_first_sample_sex};
 
-/// Where each reference genome can be downloaded, the most reliable first.
+/// Where each reference genome can be downloaded, as plain FASTA or as BGZF or gzip, the most reliable first.
 const GRCH37_SOURCES: &[&str] = &[
     "https://ftp.1000genomes.ebi.ac.uk/vol1/ftp/technical/reference/human_g1k_v37.fasta.gz",
     "https://storage.googleapis.com/hail-common/references/human_g1k_v37.fasta.gz",
@@ -170,225 +170,59 @@ fn get_gnomon_cache_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".gnomon"))
 }
 
-/// Ensures a reference genome is available, downloading if necessary.
-///
-/// Tries multiple mirror URLs with fallback if one fails.
-/// Returns the path to the uncompressed reference FASTA file.
-fn ensure_reference_genome(build: &str) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
-    let cache_dir = get_gnomon_cache_dir().join("refs");
-    fs::create_dir_all(&cache_dir)?;
-
-    let (sources, canonical_filename) =
-        if build.contains("37") || build.to_lowercase().contains("hg19") {
-            (GRCH37_SOURCES, "human_g1k_v37.fasta")
-        } else {
-            (GRCH38_SOURCES, "GRCh38_reference.fa")
-        };
-
-    let ref_path = cache_dir.join(canonical_filename);
-    let fai_path = cache_dir.join(format!("{}.fai", canonical_filename));
-
-    // A cached reference is used only if it was published whole.
-    if ref_path.exists() {
-        if reference_is_complete(&ref_path)? {
-            eprintln!("> Using cached reference genome: {}", ref_path.display());
-            return Ok(ref_path);
-        }
-        eprintln!(
-            "> Cached reference genome '{}' is incomplete; downloading it again.",
-            ref_path.display()
-        );
+/// The reference genome of `build` as a FASTA file, downloaded on first use.
+fn ensure_reference_genome(build: GenomeBuild) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    let sources = match build {
+        GenomeBuild::Grch37 => GRCH37_SOURCES,
+        GenomeBuild::Grch38 => GRCH38_SOURCES,
+    };
+    let name = build.name();
+    let reference = get_gnomon_cache_dir().join("refs").join(format!("{name}.fa"));
+    if reference.exists() {
+        eprintln!("> Using cached reference genome: {}", reference.display());
+        return Ok(reference);
     }
-    // Nothing from an earlier attempt is trusted: an index or completion marker
-    // beside an incomplete reference describes different bytes.
-    for stale in [
-        ref_path.clone(),
-        fai_path.clone(),
-        completion_marker_path(&ref_path),
-    ] {
-        match fs::remove_file(&stale) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+    for url in sources {
+        eprintln!("> Downloading the {name} reference genome, about 900 MB, from {url}");
+        match write_genome(Object::streamed(url), &reference) {
+            Ok(()) => {
+                eprintln!("\r> Reference genome cached at: {}", reference.display());
+                return Ok(reference);
+            }
+            Err(error) => eprintln!("\r> Warning: this source failed: {error}"),
         }
     }
-
-    eprintln!("> Reference genome not found locally.");
-    eprintln!("> Downloading {} reference (~900MB)...", build);
-
-    // Runs that start together each download into a directory of their own.
-    sweep_abandoned_staging(&cache_dir, &host_key(), process_alive, STAGING_ABANDONED_AFTER);
-    let staging = create_staging_dir(&cache_dir, Path::new("g-reference"))?;
-    let published = download_reference(sources, &staging.join(canonical_filename), &ref_path);
-    let _ = fs::remove_dir_all(&staging);
-    published?;
-    eprintln!("> Reference genome cached at: {}", ref_path.display());
-    Ok(ref_path)
+    let count = sources.len();
+    Err(format!("The {name} reference genome could not be downloaded from any of {count} servers. Run again with a network connection, or name a FASTA file of it with --reference.").into())
 }
 
-/// Downloads the first of `sources` that works to `temp_path` and publishes it as `ref_path`. The
-/// converter writes the index.
-fn download_reference(
-    sources: &[&str],
-    temp_path: &Path,
-    ref_path: &Path,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut last_error = String::new();
-    for (i, fasta_url) in sources.iter().enumerate() {
-        eprintln!("> Trying source {}/{}: {}", i + 1, sources.len(), fasta_url);
-        let published = download_with_progress(fasta_url, temp_path).and_then(|()| {
-            if fasta_url.ends_with(".gz") {
-                eprintln!("> Decompressing reference genome...");
-                decompress_gz(temp_path, ref_path)
-            } else {
-                Ok(fs::rename(temp_path, ref_path)?)
-            }
-        });
-        match published {
-            Ok(()) => return Ok(mark_reference_complete(ref_path)?),
-            Err(e) => {
-                last_error = e.to_string();
-                eprintln!("> Source failed: {}. Trying next...", last_error);
-            }
-        }
-    }
-
-    Err(format!(
-        "Failed to download reference genome from all {} sources. Last error: {}",
-        sources.len(),
-        last_error
-    )
-    .into())
-}
-
-
-/// Decompresses a gzipped file into `dest`, which appears only once complete.
-///
-/// Every gzip member is read. Ensembl's indexed references are BGZF, a series of
-/// members, which are inflated in parallel, and a single-member decoder kept only the
-/// first 64 KiB of chr1. A BGZF file cut at a member boundary, which still decodes
-/// cleanly, is refused by its missing end-of-file block instead of published as a
-/// shorter genome.
-fn decompress_gz(src: &Path, dest: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let failed = |err: io::Error| format!("Decompressing '{}': {err}", src.display());
-    let mut stream = InflatedStream::whole(Arc::new(Object::open(src)?)).map_err(failed)?;
-    if !stream.is_bgzf() {
-        return Err(format!("'{}' is not a gzip file", src.display()).into());
-    }
+/// Writes the text of `genome` to `reference`, which appears only once it is whole. A BGZF file cut between two
+/// blocks, which still decompresses cleanly, is refused by its missing end-of-file block.
+fn write_genome(genome: Object, reference: &Path) -> io::Result<()> {
+    /// How much text there is about, which no server says of a compressed file.
+    const GENOME_BYTES: u64 = 3_200_000_000;
+    let mut stream = InflatedStream::whole(Arc::new(genome))?;
     let blocks = rayon::current_num_threads().max(1) * BLOCKS_PER_WORKER;
-    crate::output::write_atomically(dest, |writer| {
-        let mut text = Bytes::default();
+    crate::output::write_atomically(reference, |writer| {
+        let (mut text, mut written, mut told) = (Bytes::default(), 0, 0);
         while stream.fill(&mut text, blocks)? {
+            if written == 0 && text.filled().first().is_some_and(|&first| first != b'>') {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "what the server sent is not a FASTA file"));
+            }
             writer.write_all(text.filled())?;
+            written += text.filled().len() as u64;
             text.clear();
-        }
-        Ok(())
-    })
-    .map_err(failed)?;
-    Ok(())
-}
-
-/// Downloads a file with progress indication
-fn download_with_progress(url: &str, dest: &Path) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let response = ureq::get(url)
-        .call()
-        .map_err(|e| format!("Download failed: {}", e))?;
-
-    let content_length = response
-        .header("Content-Length")
-        .and_then(|s| s.parse::<u64>().ok());
-
-    let mut reader = response.into_reader();
-
-    let mut writer = BufWriter::new(File::create(dest)?);
-
-    let mut buffer = [0u8; 65536]; // 64KB buffer
-    let mut downloaded: u64 = 0;
-    let mut last_percent = 0;
-
-    loop {
-        let bytes_read = reader.read(&mut buffer)?;
-        if bytes_read == 0 {
-            break;
-        }
-        writer.write_all(&buffer[..bytes_read])?;
-        downloaded += bytes_read as u64;
-
-        // Update progress every 5%
-        if let Some(total) = content_length {
-            let percent = ((downloaded as f64 / total as f64) * 100.0) as u64;
-            if percent >= last_percent + 5 {
-                eprint!("\r> Downloading... {}%", percent);
-                last_percent = percent;
+            let percent = (100 * written / GENOME_BYTES).min(99);
+            if percent >= told + 5 {
+                eprint!("\r> Downloading... {percent}%");
+                told = percent;
             }
         }
-    }
-
-    writer.flush()?;
-    if let Some(total) = content_length
-        && downloaded != total
-    {
-        return Err(format!("Download of {url} ended after {downloaded} of {total} bytes").into());
-    }
-    eprintln!("\r> Download complete.          ");
-    Ok(())
-}
-
-/// Human reference downloads name at least chromosomes 1-22, X and Y.
-const MIN_REFERENCE_SEQUENCES: usize = 24;
-
-/// Where the length of a fully published reference is recorded.
-fn completion_marker_path(reference: &Path) -> PathBuf {
-    let mut name = reference.as_os_str().to_os_string();
-    name.push(".complete");
-    PathBuf::from(name)
-}
-
-/// Records that `reference` was published whole, as its current length.
-fn mark_reference_complete(reference: &Path) -> io::Result<()> {
-    let len = fs::metadata(reference)?.len();
-    crate::output::write_atomically(&completion_marker_path(reference), |writer| {
-        writeln!(writer, "{len}")
-    })
-}
-
-/// Whether a cached reference was published whole.
-///
-/// A reference this version downloads carries a marker holding its published
-/// length. One cached by an older version has no marker. It is kept, and marked
-/// so the scan runs once, if it names every human chromosome. The GRCh38
-/// references that first-member-only decompression cut down to part of chr1 never do.
-fn reference_is_complete(reference: &Path) -> io::Result<bool> {
-    let len = fs::metadata(reference)?.len();
-    match fs::read_to_string(completion_marker_path(reference)) {
-        Ok(recorded) => return Ok(recorded.trim().parse::<u64>().ok() == Some(len)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    if count_fasta_sequences(reference)? < MIN_REFERENCE_SEQUENCES {
-        return Ok(false);
-    }
-    // A cache directory that cannot take the marker only costs another scan next time.
-    let _ = mark_reference_complete(reference);
-    Ok(true)
-}
-
-/// Counts FASTA sequence headers, the lines that begin with '>'.
-fn count_fasta_sequences(path: &Path) -> io::Result<usize> {
-    let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
-    let mut count = 0;
-    let mut at_line_start = true;
-    loop {
-        let chunk = reader.fill_buf()?;
-        if chunk.is_empty() {
-            return Ok(count);
+        match written {
+            0 => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the server sent an empty file")),
+            _ => Ok(()),
         }
-        count += usize::from(at_line_start && chunk[0] == b'>');
-        count += memchr::memmem::find_iter(chunk, b"\n>").count();
-        at_line_start = chunk[chunk.len() - 1] == b'\n';
-        let consumed = chunk.len();
-        reader.consume(consumed);
-    }
+    })
 }
 
 /// Computes the default cache directory path for a VCF/BCF/DTC file.
@@ -958,7 +792,7 @@ pub fn ensure_plink_format(
             // For GRCh37 the converter would take UCSC's hg19 by itself, whose mitochondrion is an
             // older sequence, and leave out every call on MT.
             let downloaded = match (build, reference) {
-                (Some(GenomeBuild::Grch37), None) => Some(ensure_reference_genome("GRCh37")?),
+                (Some(build @ GenomeBuild::Grch37), None) => Some(ensure_reference_genome(build)?),
                 _ => None,
             };
             let reference = reference.or(downloaded.as_deref());
@@ -1072,7 +906,7 @@ pub fn ensure_plink_format(
                         eprintln!("> Using provided reference: {}", path.display());
                         path.to_path_buf()
                     }
-                    None => ensure_reference_genome(&assembly)?,
+                    None => ensure_reference_genome(build.unwrap_or(GenomeBuild::Grch38))?,
                 };
 
                 eprintln!("> Converting {} to PLINK format...", input_path.display());
@@ -1282,63 +1116,36 @@ mod tests {
     }
 
     #[test]
-    fn decompress_gz_reads_every_bgzf_member_and_refuses_a_cut_file() {
+    fn a_genome_is_written_whole_or_not_at_all() {
         let dir = tempfile::tempdir().unwrap();
         // Several 64 KiB BGZF blocks, as in Ensembl's indexed references.
         let text: String = (0..3000)
             .map(|i| format!(">seq{i}\n{}\n", "ACGT".repeat(15)))
             .collect();
-        let mut compressed = Vec::new();
-        {
-            let mut writer = noodles_bgzf::io::Writer::new(&mut compressed);
-            writer.write_all(text.as_bytes()).unwrap();
-            // Dropping the writer flushes the last block and the end-of-file block.
+        let mut bgzf = noodles_bgzf::io::Writer::new(Vec::new());
+        bgzf.write_all(text.as_bytes()).unwrap();
+        let bgzf = bgzf.finish().unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(text.as_bytes()).unwrap();
+        let gzip = gzip.finish().unwrap();
+        // Without its end-of-file block, every remaining block still decompresses cleanly.
+        let cut = &bgzf[..bgzf.len() - EOF_BLOCK.len()];
+        let genomes: [(&str, &[u8], bool); 6] = [
+            ("bgzf", &bgzf, true),
+            ("gzip", &gzip, true),
+            ("plain", text.as_bytes(), true),
+            ("cut", cut, false),
+            ("page", b"<html>", false),
+            ("empty", b"", false),
+        ];
+        for (name, genome, whole) in genomes {
+            let source = dir.path().join(name);
+            fs::write(&source, genome).unwrap();
+            let reference = dir.path().join(format!("{name}.fa"));
+            let written = write_genome(Object::open(&source).unwrap(), &reference);
+            assert_eq!(written.is_ok(), whole, "{name}: {written:?}");
+            assert_eq!(fs::read_to_string(&reference).ok(), whole.then(|| text.clone()), "{name}");
         }
-        assert_eq!(
-            &compressed[compressed.len() - EOF_BLOCK.len()..],
-            &EOF_BLOCK[..]
-        );
-        let src = dir.path().join("reference.fa.gz");
-        fs::write(&src, &compressed).unwrap();
-        let whole = dir.path().join("whole.fa");
-        decompress_gz(&src, &whole).unwrap();
-        assert_eq!(fs::read_to_string(&whole).unwrap(), text);
-
-        // Without its end-of-file block, every remaining member still decodes cleanly.
-        fs::write(&src, &compressed[..compressed.len() - EOF_BLOCK.len()]).unwrap();
-        let cut = dir.path().join("cut.fa");
-        assert!(decompress_gz(&src, &cut).is_err());
-        assert!(!cut.exists(), "an incomplete reference is never published");
-    }
-
-    #[test]
-    fn cached_reference_is_trusted_only_when_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        let reference = dir.path().join("GRCh38_reference.fa");
-
-        // What first-member-only decompression left: part of one chromosome.
-        fs::write(
-            &reference,
-            format!(">1 dna:chromosome\n{}\n", "N".repeat(600)),
-        )
-        .unwrap();
-        assert!(!reference_is_complete(&reference).unwrap());
-
-        let genome: String = (1..=22)
-            .map(|c| c.to_string())
-            .chain(["X", "Y", "MT"].map(String::from))
-            .map(|name| format!(">{name}\nACGTACGT\n"))
-            .collect();
-        fs::write(&reference, &genome).unwrap();
-        assert!(reference_is_complete(&reference).unwrap());
-        assert!(
-            completion_marker_path(&reference).exists(),
-            "an older cache is scanned once, then marked"
-        );
-
-        // A marker describes the bytes it was written for.
-        fs::write(&reference, format!("{genome}>extra\nAC\n")).unwrap();
-        assert!(!reference_is_complete(&reference).unwrap());
     }
 
     #[test]

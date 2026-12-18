@@ -74,7 +74,7 @@ impl Storage {
             query.extend(token.as_deref().map(|token| ("pageToken", token)));
             let page = http::retried(|| {
                 let read = |error: &dyn std::fmt::Display| (PipelineError::Io(format!("Listing {uri}: {error}")), true);
-                let request = self.request(&path, &query)?.timeout(http::TIMEOUT);
+                let request = self.request(&path, &query)?;
                 let body = http::answered(uri, request)?.bytes().map_err(|error| read(&error))?;
                 serde_json::from_slice::<Page>(&body).map_err(|error| read(&error))
             });

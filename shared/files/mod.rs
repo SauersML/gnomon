@@ -5,6 +5,7 @@ mod http;
 mod variants;
 
 pub use cloud::list_cloud_objects;
+pub(crate) use http::stream;
 pub(crate) use variants::{has_variant_extension, list_variant_paths};
 
 use crate::pipeline_error::PipelineError;
@@ -85,7 +86,7 @@ pub(crate) fn is_remote_path(path: &Path) -> bool {
 }
 
 /// Chooses this process' cryptography for TLS, before the first client is built.
-pub fn ensure_rustls_provider() {
+fn ensure_rustls_provider() {
     static CHOSEN: Once = Once::new();
     CHOSEN.call_once(|| {
         let _ = ring::default_provider().install_default();
