@@ -76,21 +76,23 @@ pub(crate) struct GenotypeStore {
 }
 
 impl GenotypeStore {
-    /// An empty store. `None` when `expected_variants`, which is 0 if unknown,
-    /// cannot fit even at 2 bits a call.
-    pub(crate) fn new(
-        n_samples: usize,
-        expected_variants: usize,
-        budget_bytes: usize,
-    ) -> Option<Self> {
-        let expected_bytes = n_samples.div_ceil(4).checked_mul(expected_variants)?;
-        (n_samples > 0 && expected_bytes <= budget_bytes).then(|| Self {
+    /// An empty store. It takes the room for `expected_variants` hard calls at once if the
+    /// budget has it. The number is 0 if unknown, and may be too high, as the length of a
+    /// variant list is, so it does not rule out that the genotypes fit.
+    pub(crate) fn new(n_samples: usize, expected_variants: usize, budget_bytes: usize) -> Self {
+        let expected_bytes = n_samples.div_ceil(4).saturating_mul(expected_variants);
+        let room = if expected_bytes <= budget_bytes {
+            expected_bytes
+        } else {
+            0
+        };
+        Self {
             n_samples,
             n_variants: 0,
-            values: Values::Calls(Vec::with_capacity(expected_bytes)),
+            values: Values::Calls(Vec::with_capacity(room)),
             budget_bytes,
             cursor: 0,
-        })
+        }
     }
 
     /// Appends the variants of a column-major `block`. `false` when they do not
@@ -233,7 +235,20 @@ mod tests {
     #[test]
     fn a_packed_row_gives_the_calls_of_its_people() {
         let bytes = [0b00_01_10_11, 0b11_10_01_00, 0b01_11_00_10];
-        let copies = [2.0, 1.0, f64::NAN, 0.0, 0.0, f64::NAN, 1.0, 2.0, 1.0, 0.0, 2.0, f64::NAN];
+        let copies = [
+            2.0,
+            1.0,
+            f64::NAN,
+            0.0,
+            0.0,
+            f64::NAN,
+            1.0,
+            2.0,
+            1.0,
+            0.0,
+            2.0,
+            f64::NAN,
+        ];
         for people in 1..=copies.len() {
             let mut unpacked = vec![-1.0; people];
             unpack_calls(&bytes[..people.div_ceil(4)], &mut unpacked);
@@ -247,7 +262,7 @@ mod tests {
     fn a_store_returns_what_was_pushed() {
         for dosage_at in [None, Some(3), Some(4 * SAMPLES), Some(9 * SAMPLES - 1)] {
             let data = genotypes(dosage_at);
-            let mut store = GenotypeStore::new(SAMPLES, 0, 1 << 20).expect("store");
+            let mut store = GenotypeStore::new(SAMPLES, 0, 1 << 20);
             assert!(data.chunks(4 * SAMPLES).all(|block| store.push(block)));
             assert_eq!(store.n_variants(), VARIANTS);
             assert_eq!(store.hard_call_packed().is_some(), dosage_at.is_none());
@@ -262,14 +277,12 @@ mod tests {
     #[test]
     fn a_store_never_outgrows_its_budget() {
         let packed_bytes = VARIANTS * SAMPLES.div_ceil(4);
-        for expected in [0, VARIANTS] {
+        for expected in [0, VARIANTS, 100 * VARIANTS] {
             for (dosage_at, needed) in [(None, packed_bytes), (Some(5), SAMPLES * VARIANTS * 8)] {
                 let data = genotypes(dosage_at);
                 for (budget, fits) in [(needed, true), (needed - 1, false)] {
-                    let kept =
-                        GenotypeStore::new(SAMPLES, expected, budget).is_some_and(|mut store| {
-                            data.chunks(2 * SAMPLES).all(|block| store.push(block))
-                        });
+                    let mut store = GenotypeStore::new(SAMPLES, expected, budget);
+                    let kept = data.chunks(2 * SAMPLES).all(|block| store.push(block));
                     assert_eq!(kept, fits, "{expected} variants expected, {budget} bytes");
                 }
             }

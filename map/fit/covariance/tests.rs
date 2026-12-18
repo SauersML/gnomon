@@ -138,7 +138,7 @@ fn stored_calls_give_the_products_of_the_source() {
     let data = synthetic_genotypes(n_samples, n_variants);
     let scaler = scaler_of(&data, n_samples);
     let mut dense = DenseBlockSource::new(&data, n_samples, n_variants).expect("source");
-    let mut store = GenotypeStore::new(n_samples, n_variants, usize::MAX).expect("no limit");
+    let mut store = GenotypeStore::new(n_samples, n_variants, usize::MAX);
     assert!(store.push(&data));
     let mut decoded = covariance_operator(&mut dense, 8, &scaler);
     let mut stored = covariance_operator(&mut store, 8, &scaler);

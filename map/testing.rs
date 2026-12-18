@@ -5,7 +5,6 @@ use super::partitioned::gram_rows;
 use super::progress::{Progress, Stage, StageProgress};
 use super::store::pack_calls;
 use super::variant_filter::{MatchKind, VariantKey};
-use core::fmt;
 use faer::Mat;
 use std::convert::Infallible;
 use std::error::Error;
@@ -112,26 +111,6 @@ impl VariantBlockSource for DirectPackedSource<'_> {
                 .of_people(self.people.as_ref()),
         )
     }
-}
-
-pub(super) fn drain_source<S>(source: &mut S, block_width: usize) -> Vec<f64>
-where
-    S: VariantBlockSource,
-    S::Error: fmt::Debug,
-{
-    let n_samples = source.n_samples();
-    let mut block = vec![0.0f64; n_samples * block_width];
-    let mut collected = Vec::new();
-    loop {
-        let filled = source
-            .next_block_into(block_width, &mut block)
-            .expect("block read");
-        if filled == 0 {
-            break;
-        }
-        collected.extend_from_slice(&block[..filled * n_samples]);
-    }
-    collected
 }
 
 pub(super) fn silent() -> StageProgress {

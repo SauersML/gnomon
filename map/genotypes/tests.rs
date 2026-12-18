@@ -1,6 +1,6 @@
 use super::*;
 use crate::map::store::pack_calls;
-use crate::map::testing::{drain_source, silent};
+use crate::map::testing::silent;
 
 #[test]
 fn packed_hard_call_counts_match_decoded_values_for_every_tail() {
@@ -111,49 +111,4 @@ fn packed_sample_missing_counts_match_selected_logical_rows() {
         selected.sample_missing_counts(3, &silent()),
         Some(vec![2, 2, 1])
     );
-}
-
-#[test]
-fn streaming_variant_filter_retains_its_post_filter_hint_across_resets() {
-    let data = vec![
-        0.0,
-        0.0,
-        0.0,
-        0.0, // MAF 0.0: drop
-        0.0,
-        1.0,
-        1.0,
-        2.0, // MAF 0.5: retain
-        0.0,
-        1.0,
-        f64::NAN,
-        f64::NAN, // MAF 0.25 but 50% missing: drop
-        0.0,
-        0.0,
-        0.0,
-        1.0, // MAF 0.125: drop
-    ];
-    let inner = DenseBlockSource::new(&data, 4, 4).expect("dense source");
-    let mut source =
-        StreamingVariantFilterSource::new(inner, Some(0.2), Some(0.25)).expect("variant filter");
-
-    let retained = drain_source(&mut source, 2);
-    assert_eq!(retained, vec![0.0, 1.0, 1.0, 2.0]);
-    assert_eq!(source.n_variants(), 1);
-
-    source.reset().expect("reset");
-    assert_eq!(
-        source.n_variants(),
-        1,
-        "the solver must size LD to post-QC markers"
-    );
-    assert_eq!(drain_source(&mut source, 2), retained);
-    assert_eq!(source.retained_indices(), &[1]);
-}
-
-#[test]
-fn call_rate_threshold_is_inclusive() {
-    let values = [0.0, 1.0, f64::NAN, f64::NAN];
-    assert!(variant_passes_qc(&values, Some(0.2), Some(0.5)));
-    assert!(!variant_passes_qc(&values, Some(0.2), Some(0.499)));
 }

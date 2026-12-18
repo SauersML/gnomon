@@ -20,7 +20,7 @@ use gnomon::calibrate::model::{
 };
 use gnomon::calibrate::output::{write_predictions, write_survival_predictions};
 use gnomon::calibrate::table::{has_survival_columns, load_prediction_table, load_training_table};
-use gnomon::map::{LdWindow, ProjectRequest};
+use gnomon::map::{FitRequest, LdWindow, ProjectRequest};
 use gnomon::map::main as map_cli;
 use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, write_atomically};
 use gnomon::score::genotype_convert::{
@@ -534,7 +534,7 @@ fn run_fit(args: FitArgs) -> CliResult {
         (None, Some(sites)) => LdWindow::Sites(sites),
         (None, None) => LdWindow::BasePairs(500_000),
     });
-    let model = map_cli::run(map_cli::MapCommand::Fit {
+    let model = map_cli::run(map_cli::MapCommand::Fit(FitRequest {
         genotype_path: args.genotypes,
         genome_build: args.build,
         output_prefix: args.out,
@@ -543,7 +543,6 @@ fn run_fit(args: FitArgs) -> CliResult {
         keep: args.keep,
         markers: args.markers,
         components: args.components.get(),
-        threads: args.threads.map(NonZeroUsize::get),
         allow_unconverged: args.allow_unconverged,
         max_passes: args.max_passes.map(NonZeroUsize::get),
         // The widest value of each threshold drops nothing, which is no filter.
@@ -551,7 +550,7 @@ fn run_fit(args: FitArgs) -> CliResult {
         geno: args.geno.filter(|&rate| rate < 1.0),
         mind: args.mind.filter(|&rate| rate < 1.0),
         ld,
-    })?;
+    }))?;
     println!("{}", model.display());
     Ok(())
 }
