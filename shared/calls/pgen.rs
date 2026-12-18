@@ -8,9 +8,9 @@ use super::bed::{MAGIC, clear_padding};
 use super::fetched::Fetched;
 use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch, of_file};
 use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
-use crate::adapt_plink2::{Decoding, DecoderPool, PgenDecoder, PgenHeader, count_other_allele};
 use crate::files::ByteRangeSource;
 use crate::filters::FailedFilters;
+use crate::pgen::{Counted, Decoding, PgenHeader, PgenRecords, count_other_allele};
 use crate::pipeline_error::PipelineError;
 use crate::psam;
 use rayon::prelude::*;
@@ -37,20 +37,17 @@ pub struct PgenCalls {
 struct Fileset {
     pvar: PathBuf,
     pgen: Arc<Fetched>,
-    header: PgenHeader,
+    /// `None` when the file is a `.bed`, whose rows count the REF.
+    header: Option<Arc<PgenHeader>>,
 }
 
-/// What decodes a fileset's records in one pass.
-pub(super) enum Records {
-    Pgen(DecoderPool),
-    /// The file is a `.bed`, whose rows count the REF.
-    Bed,
-}
+/// The records of one fileset in one pass, or `None` when its file is a `.bed`.
+pub(super) type Records = Option<PgenRecords>;
 
 impl Fetched {
     /// Reads the header and the table of the records' lengths, which lies between it and the
     /// first record, all at once.
-    fn header(&self) -> Result<PgenHeader, PipelineError> {
+    fn header(&self) -> Result<Option<PgenHeader>, PipelineError> {
         let mut start = [0u8; 20];
         if self.len >= start.len() as u64 {
             self.read_at(0, &mut start)
@@ -97,7 +94,7 @@ impl PgenCalls {
             let pgen = Fetched::open(&member("pgen"))?;
             filesets.push(Fileset {
                 pvar: member("pvar"),
-                header: pgen.header()?,
+                header: pgen.header()?.map(Arc::new),
                 pgen: Arc::new(pgen),
             });
         }
@@ -129,8 +126,7 @@ impl PgenCalls {
         &self.filesets[fileset as usize].pvar
     }
 
-    /// The rows to `keep` of every fileset, in the order of the files, and what decodes each
-    /// fileset's records.
+    /// The rows to `keep` of every fileset, in the order of the files, and each fileset's records.
     pub(super) fn rows(&self, keep: Keep<'_>) -> Result<(Rows, Vec<Records>), PipelineError> {
         let people = self.samples.len();
         let mut found = Rows::default();
@@ -138,7 +134,7 @@ impl PgenCalls {
         for (number, fileset) in self.filesets.iter().enumerate() {
             let path = fileset.pgen.object.path();
             let (variants, alts) = found.read(&fileset.pvar, Table::pvar(), number as u32, keep)?;
-            if fileset.header.is_bed() {
+            let Some(header) = &fileset.header else {
                 let expected = MAGIC.len() as u64 + u64::from(variants) * self.stride as u64;
                 if fileset.pgen.len != expected {
                     let message = format!("it holds {} bytes, not the {expected} its .pvar and .psam ask for", fileset.pgen.len);
@@ -147,29 +143,20 @@ impl PgenCalls {
                 if alts.iter().any(|&alts| alts > 1) {
                     return Err(failed(path, "it is a .bed, which holds one ALT a variant, but its .pvar lists others"));
                 }
-                records.push(Records::Bed);
+                records.push(None);
                 continue;
-            }
+            };
             let source: Arc<dyn ByteRangeSource> = Arc::<Fetched>::clone(&fileset.pgen);
-            let decoder = PgenDecoder::new(source, fileset.header.clone(), people, variants as usize, alts)
-                .map_err(|err| of_file(path, err))?;
-            let pool = DecoderPool::new(decoder);
-            if let Some(last) = variants.checked_sub(1) {
-                let [last, _] = pool.record_ranges(last).map_err(|err| of_file(path, err))?;
-                if last.end > fileset.pgen.len {
-                    let message = format!("it is truncated: its last variant ends at byte {} of {}", last.end, fileset.pgen.len);
-                    return Err(failed(path, message));
-                }
-            }
-            records.push(Records::Pgen(pool));
+            let of_pgen = PgenRecords::new(source, Arc::clone(header), people, alts).map_err(|err| of_file(path, err))?;
+            records.push(Some(of_pgen));
         }
         Ok((found, records))
     }
 
     /// Bytes that `row`'s record takes in its file.
     pub(super) fn stored_len(&self, row: &Row) -> usize {
-        let record = self.filesets[row.fileset as usize].header.record_len(row.record);
-        record.map_or(self.stride, |len| len as usize)
+        let header = &self.filesets[row.fileset as usize].header;
+        header.as_ref().map_or(self.stride, |header| header.len_of(row.record))
     }
 
     /// Where `row`'s calls lie when its file is a `.bed`.
@@ -179,17 +166,21 @@ impl PgenCalls {
     }
 
     /// Reads the records of `rows`, and those they are written against, into memory.
-    fn fetch(&self, rows: &[Row], records: &[Records]) -> Result<(), PipelineError> {
-        for (number, (fileset, records)) in self.filesets.iter().zip(records).enumerate() {
+    fn fetch(&self, rows: &[Row]) -> Result<(), PipelineError> {
+        for (number, fileset) in self.filesets.iter().enumerate() {
+            let path = fileset.pgen.object.path();
             let mut ranges = Vec::new();
             let mut last = None;
             for row in rows.iter().filter(|row| row.fileset as usize == number) {
                 if last.replace(row.record) == Some(row.record) {
                     continue;
                 }
-                match records {
-                    Records::Pgen(pool) => ranges.extend(pool.record_ranges(row.record)?),
-                    Records::Bed => ranges.push(self.bed_range(row)),
+                match &fileset.header {
+                    Some(header) => {
+                        let places = header.places(row.record);
+                        ranges.extend(places.map_err(|err| of_file(path, of_variant(row.record, err)))?);
+                    }
+                    None => ranges.push(self.bed_range(row)),
                 }
             }
             fileset.pgen.hold(ranges)?;
@@ -197,7 +188,7 @@ impl PgenCalls {
         Ok(())
     }
 
-    /// Fills `out` with the calls of `rows`, `width` of them a row, on the pool: `write` gets each
+    /// Fills `out` with the calls of `rows`, `width` of them a row, on every thread: `write` gets each
     /// row with what decodes its fileset, or `None` for a `.bed`.
     fn decode<T: Send>(
         &self,
@@ -205,7 +196,7 @@ impl PgenCalls {
         records: &[Records],
         out: &mut [T],
         width: usize,
-        write: impl Fn(Option<&mut Decoding>, &Row, &mut [T]) -> Result<(), PipelineError> + Sync,
+        write: impl Fn(Option<&mut Decoding<'_>>, &Row, &mut [T]) -> Result<(), PipelineError> + Sync,
     ) -> Result<(), PipelineError> {
         let per_task = rows.len().div_ceil(rayon::current_num_threads().max(1) * 4);
         rows.par_chunks(per_task)
@@ -215,12 +206,9 @@ impl PgenCalls {
                     let (mine, tail) = std::mem::take(&mut out).split_at_mut(run.len() * width);
                     out = tail;
                     let number = run[0].fileset as usize;
-                    let mut taken = match &records[number] {
-                        Records::Pgen(pool) => Some(pool.take()),
-                        Records::Bed => None,
-                    };
+                    let mut decoding = records[number].as_ref().map(PgenRecords::decoding);
                     for (row, calls) in run.iter().zip(mine.chunks_exact_mut(width)) {
-                        write(taken.as_mut().map(|taken| taken.decoding()), row, calls).map_err(|err| {
+                        write(decoding.as_mut(), row, calls).map_err(|err| {
                             let path = self.filesets[number].pgen.object.path();
                             of_file(path, of_variant(row.record, err))
                         })?;
@@ -233,37 +221,37 @@ impl PgenCalls {
     /// Reads the hard calls of `rows` into `codes`, row after row, as a `.bed` holds them: they count
     /// the REF.
     pub(super) fn read_as_bed(&self, rows: &[Row], records: &[Records], codes: &mut [u8]) -> Result<(), PipelineError> {
-        self.fetch(rows, records)?;
+        self.fetch(rows)?;
         self.decode(rows, records, codes, self.stride, |decoding, row, codes| {
-            self.bed_codes(decoding, row, codes)?;
-            clear_padding(codes, self.samples.len());
-            Ok(())
+            self.codes(decoding, row, Counted::Others, codes)
         })
     }
 
-    /// Writes `row`'s calls as codes that count its REF, with anything past the last person.
-    fn bed_codes(&self, decoding: Option<&mut Decoding>, row: &Row, codes: &mut [u8]) -> Result<(), PipelineError> {
+    /// Writes `row`'s calls as codes of the copies of what is `counted`.
+    fn codes(
+        &self,
+        decoding: Option<&mut Decoding<'_>>,
+        row: &Row,
+        counted: Counted,
+        codes: &mut [u8],
+    ) -> Result<(), PipelineError> {
         match decoding {
             _ if row.failed && self.failed_missing => codes.fill(0b01_01_01_01),
-            Some(decoding) => decoding.bed_codes(row.record, row.alt, codes)?,
+            Some(decoding) => decoding.codes(row.record, row.alt, counted, codes)?,
             None => {
                 let pgen = &self.filesets[row.fileset as usize].pgen;
                 pgen.read_at(self.bed_range(row).start, codes)?;
+                if counted == Counted::Alt {
+                    count_other_allele(codes);
+                }
             }
         }
-        Ok(())
-    }
-
-    /// Writes `row`'s calls as codes that count its ALT.
-    fn codes(&self, decoding: Option<&mut Decoding>, row: &Row, codes: &mut [u8]) -> Result<(), PipelineError> {
-        self.bed_codes(decoding, row, codes)?;
-        count_other_allele(codes);
         clear_padding(codes, self.samples.len());
         Ok(())
     }
 
     /// Writes `row`'s copies of its ALT, in 16,384ths.
-    fn dosages(&self, decoding: Option<&mut Decoding>, row: &Row, digits: &mut [i32]) -> Result<(), PipelineError> {
+    fn dosages(&self, decoding: Option<&mut Decoding<'_>>, row: &Row, digits: &mut [i32]) -> Result<(), PipelineError> {
         if row.failed && self.failed_missing {
             digits.fill(i32::MIN);
             return Ok(());
@@ -272,7 +260,7 @@ impl PgenCalls {
             return decoding.dosages(row.record, row.alt, digits);
         }
         let mut codes = vec![0u8; self.stride];
-        self.codes(None, row, &mut codes)?;
+        self.codes(None, row, Counted::Alt, &mut codes)?;
         for (person, digits) in digits.iter_mut().enumerate() {
             let code = codes[person / 4] >> (2 * (person % 4)) & 3;
             *digits = [0, i32::MIN, 1 << 14, 2 << 14][usize::from(code)];
@@ -291,7 +279,7 @@ impl CallSource for PgenCalls {
     }
 
     fn unit(&self) -> Unit {
-        if !self.hard && self.filesets.iter().any(|fileset| fileset.header.holds_any_dosages()) {
+        if !self.hard && self.filesets.iter().flat_map(|fileset| &fileset.header).any(|header| header.holds_any_dosages()) {
             Unit::Binary(14)
         } else {
             Unit::Decimal(0)
@@ -313,7 +301,8 @@ impl CallSource for PgenCalls {
         found.sort();
         self.highest.clone_from(&found.chroms);
         self.failed_filters = std::mem::take(&mut found.failed_filters);
-        let dosed = |row: &Row| !self.hard && self.filesets[row.fileset as usize].header.holds_dosages(row.record);
+        let header = |row: &Row| self.filesets[row.fileset as usize].header.as_ref();
+        let dosed = |row: &Row| !self.hard && header(row).is_some_and(|header| header.holds_dosages(row.record));
         // The records of a batch are in memory with its calls, and one with dosages may be far longer
         // than the hard calls read from it.
         let len = |row: &Row, dosages| {
@@ -326,7 +315,7 @@ impl CallSource for PgenCalls {
             let (taken, dosages) = next_batch(rest, budget, dosed, len);
             let (rows, tail) = rest.split_at(taken);
             rest = tail;
-            self.fetch(rows, &records)?;
+            self.fetch(rows)?;
             let calls = if dosages {
                 digits.resize(taken * people, 0);
                 self.decode(rows, &records, &mut digits, people, |decoding, row, digits| {
@@ -338,7 +327,7 @@ impl CallSource for PgenCalls {
             } else {
                 codes.resize(taken * self.stride, 0);
                 self.decode(rows, &records, &mut codes, self.stride, |decoding, row, codes| {
-                    self.codes(decoding, row, codes)
+                    self.codes(decoding, row, Counted::Alt, codes)
                 })?;
                 Calls::Hard {
                     bytes: Cow::Borrowed(&codes[..]),
@@ -581,8 +570,8 @@ mod tests {
         for (name, bytes, expected) in [
             ("pgen", pgen[..pgen.len() - 1].to_vec(), "truncated"),
             ("pgen", above, "variant 2: "),
-            ("pvar", pvar[..last_line(&pvar)].to_vec(), "Variant count mismatch"),
-            ("psam", psam[..last_line(&psam)].to_vec(), "Sample count mismatch"),
+            ("pvar", pvar[..last_line(&pvar)].to_vec(), "but its .pvar lists 4"),
+            ("psam", psam[..last_line(&psam)].to_vec(), "but its .psam lists 5"),
         ] {
             write_fileset(&prefix);
             std::fs::write(prefix.with_extension(name), bytes).expect("write");
