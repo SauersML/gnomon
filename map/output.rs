@@ -43,11 +43,12 @@ pub fn default_output_path(input: &Path, name: &str) -> PathBuf {
 }
 
 /// The name of a genotype file without the endings that say its format. Any other dot
-/// belongs to the name: `chr22.filtered.bcf` is `chr22.filtered`.
+/// belongs to the name: `chr22.filtered.bcf` is `chr22.filtered`, and so is the prefix of
+/// a fileset with that name.
 fn dataset_name(path: &Path) -> String {
-    const ENDINGS: [&str; 12] = [
+    const ENDINGS: [&str; 13] = [
         ".vcf.bgz", ".vcf.gz", ".bcf.bgz", ".bcf.gz", ".bed", ".bim", ".fam", ".pgen", ".pvar",
-        ".psam", ".vcf", ".bcf",
+        ".psam", ".vcf", ".bcf", ".bgz",
     ];
     let Some(file) = path.file_name() else {
         return "dataset".to_string();
@@ -57,12 +58,7 @@ fn dataset_name(path: &Path) -> String {
     let known = ENDINGS
         .iter()
         .find(|ending| lower.ends_with(*ending) && lower.len() > ending.len());
-    match known {
-        Some(ending) => file[..file.len() - ending.len()].to_string(),
-        None => Path::new(&*file)
-            .file_stem()
-            .map_or_else(|| "dataset".to_string(), |stem| stem.to_string_lossy().into_owned()),
-    }
+    file[..file.len() - known.map_or(0, |ending| ending.len())].to_string()
 }
 
 /// The files of a projection.
@@ -126,7 +122,8 @@ pub fn save_fit_scores_at(
     model: &HwePcaModel,
     samples: &[SampleRecord],
 ) -> Result<(PathBuf, PathBuf), DatasetOutputError> {
-    let metadata = write_matrix(path, "scores", model.sample_scores(), samples)?;
+    let ids: Vec<&str> = samples.iter().map(|sample| &*sample.individual_id).collect();
+    let metadata = write_matrix(path, "scores", model.sample_scores(), &ids)?;
     Ok((path.to_path_buf(), metadata))
 }
 
@@ -175,19 +172,19 @@ const IDS_MAGIC: &str = "GNPSID01";
 const IDS_VERSION: u32 = 1;
 const IDS_HEADER_BYTES: usize = 32;
 
-/// Writes `matrix`, a row for each of `samples`, with their IDs behind it. Returns the
+/// Writes `matrix`, a row for each person of `ids`, with their IDs behind it. Returns the
 /// path of the description beside it.
 pub fn write_matrix(
     path: &Path,
     kind: &str,
     matrix: MatRef<'_, f64>,
-    samples: &[SampleRecord],
+    ids: &[&str],
 ) -> Result<PathBuf, DatasetOutputError> {
     let (rows, columns) = matrix.shape();
-    if rows != samples.len() {
+    if rows != ids.len() {
         return Err(DatasetOutputError::InvalidState(format!(
             "{rows} people have coordinates, but the genotypes hold {}",
-            samples.len()
+            ids.len()
         )));
     }
     let metadata_path = path.with_extension("metadata.json");
@@ -196,8 +193,7 @@ pub fn write_matrix(
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
         _ => {}
     }
-    let ids = || samples.iter().map(|sample| sample.individual_id.as_str());
-    let id_bytes: usize = ids().map(str::len).sum();
+    let id_bytes: usize = ids.iter().map(|id| id.len()).sum();
     write_atomically(path, |out| {
         out.write_all(MATRIX_MAGIC.as_bytes())?;
         out.write_all(&MATRIX_VERSION.to_le_bytes())?;
@@ -216,11 +212,11 @@ pub fn write_matrix(
         out.write_all(&(id_bytes as u64).to_le_bytes())?;
         let mut end = 0u64;
         out.write_all(&end.to_le_bytes())?;
-        for id in ids() {
+        for id in ids {
             end += id.len() as u64;
             out.write_all(&end.to_le_bytes())?;
         }
-        ids().try_for_each(|id| out.write_all(id.as_bytes()))
+        ids.iter().try_for_each(|id| out.write_all(id.as_bytes()))
     })?;
     save_json(&metadata_path, &describe_matrix(kind, rows, columns, id_bytes))?;
     Ok(metadata_path)
@@ -355,24 +351,13 @@ mod tests {
     use super::*;
     use faer::mat;
 
-    fn person(id: &str) -> SampleRecord {
-        SampleRecord {
-            family_id: "F".to_string(),
-            individual_id: id.to_string(),
-            paternal_id: "0".to_string(),
-            maternal_id: "0".to_string(),
-            sex: "0".to_string(),
-            phenotype: "-9".to_string(),
-        }
-    }
-
     /// Reads a matrix file with nothing but its description, as a stranger would.
     #[test]
     fn a_matrix_is_read_back_by_its_description() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new").join("cohort.projection_scores.bin");
         let matrix = mat![[1.25, 0.0, -3.0], [2.5, f64::NAN, 1e-300]];
-        let metadata = write_matrix(&path, "scores", matrix.as_ref(), &[person("A"), person("Zoë")]).unwrap();
+        let metadata = write_matrix(&path, "scores", matrix.as_ref(), &["A", "Zoë"]).unwrap();
         assert_eq!(metadata, dir.path().join("new").join("cohort.projection_scores.metadata.json"));
 
         let bytes = fs::read(&path).unwrap();
@@ -415,8 +400,11 @@ mod tests {
             ("/data/cohort.vcf.gz", "/data/cohort.hwe.json"),
             ("/data/chr20.phased.shapeit5.bcf", "/data/chr20.phased.shapeit5.hwe.json"),
             ("cohort.bed", "cohort.hwe.json"),
+            ("cohort.chr2", "cohort.chr2.hwe.json"),
+            ("cohort.chr2.bim", "cohort.chr2.hwe.json"),
+            ("gs://bucket/cohort.chr2", "cohort.chr2.hwe.json"),
             ("gs://bucket/cohort.vcf.bgz", "cohort.hwe.json"),
-            ("https://host/parts/*", "parts.hwe.json"),
+            ("https://host/parts.v2/*", "parts.v2.hwe.json"),
         ] {
             assert_eq!(default_output_path(Path::new(input), "hwe.json"), Path::new(expected), "{input}");
         }

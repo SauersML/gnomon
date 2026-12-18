@@ -110,7 +110,7 @@ pub fn infer_sex_to_tsv(
     let mut source = open_hard_calls(genotype_path, failed_missing)?;
     // Refuse before inference when the table could not be saved, typically a
     // default location beside read-only inputs.
-    let output = output.map_or_else(|| default_output(genotype_path), Path::to_path_buf);
+    let output = output.map_or_else(|| default_output_path(genotype_path, "sex.tsv"), Path::to_path_buf);
     crate::output::ensure_output_writable(&output)?;
     let (build, records) = infer(&mut *source, force_build, true)?;
     if let Some(filters) = source.failed_filters() {
@@ -133,21 +133,6 @@ pub fn infer_first_sample_sex(
     crate::text::forget_remote_text();
     let (_, records) = infer(&mut *open_hard_calls(genotype_path, failed_missing)?, force_build, false)?;
     Ok(records.first().map(|record| record.call.sex))
-}
-
-/// Where the table of the genotypes at `path` goes unless the caller says: beside a local file,
-/// inside a local directory, and for remote genotypes in the working directory.
-fn default_output(path: &Path) -> PathBuf {
-    const TABLE: &str = "sex.tsv";
-    let text = path.to_string_lossy();
-    let listed = ["bed", "bim", "fam", "pgen", "pvar", "psam", "vcf", "bcf", "gz", "bgz"];
-    let ending = path.extension().map(|ending| ending.to_string_lossy().to_ascii_lowercase());
-    let is_file = ending.is_some_and(|ending| listed.contains(&ending.as_str()));
-    if is_file || text.ends_with(['/', '*']) || path.exists() {
-        return default_output_path(path, TABLE);
-    }
-    // A name that no file has is a fileset's prefix, whose last part is no extension.
-    default_output_path(Path::new(&format!("{text}.bed")), TABLE)
 }
 
 /// The build, if it is known, and one record per sample of `source`.
@@ -702,23 +687,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_table_goes_beside_its_genotypes() {
-        let dir = tempdir().expect("tempdir");
-        for (input, table) in [("a.chr1.bim", "a.chr1"), ("a.chr1", "a.chr1"), ("a.chr1.vcf.gz", "a.chr1")] {
-            assert_eq!(default_output(&dir.path().join(input)), dir.path().join(format!("{table}.sex.tsv")));
-        }
-        for (input, table) in [
-            ("gs://bucket/a.chr1.bed", "a.chr1.sex.tsv"),
-            ("gs://bucket/a.chr1", "a.chr1.sex.tsv"),
-            ("gs://bucket/a.chr1.pgen", "a.chr1.sex.tsv"),
-            ("gs://bucket/cohort/*", "cohort.sex.tsv"),
-            ("https://host/a.chr1.vcf.gz", "a.chr1.sex.tsv"),
-        ] {
-            assert_eq!(default_output(Path::new(input)), Path::new(table), "{input}");
-        }
-    }
-
     /// A directory of per-chromosome PLINK filesets must infer exactly what the
     /// same rows in one fileset infer, and filesets whose samples differ are refused.
     #[test]
@@ -755,7 +723,6 @@ mod tests {
         }
         assert!(parts.len() > 20, "the fixture spans many chromosomes");
 
-        assert_eq!(default_output(split_dir.path()), split_dir.path().join("sex.tsv"));
         assert_eq!(infer_path(split_dir.path())?, expected);
 
         std::fs::write(

@@ -68,12 +68,6 @@ impl Reach {
         }
     }
 
-    pub(crate) fn merge(&mut self, other: &Self) {
-        for (last, other) in self.0.iter_mut().zip(other.0) {
-            *last = (*last).max(other);
-        }
-    }
-
     /// Says which position there is not in `build`, if there is one.
     fn past_end(&self, build: GenomeBuild) -> Option<String> {
         let mut chromosomes = (1..).zip(self.0.iter().zip(LENGTHS));

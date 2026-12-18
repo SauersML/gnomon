@@ -255,22 +255,6 @@ impl PgenCalls {
     }
 }
 
-/// The rows of a `.pvar` at `wanted` positions whose records failed a filter, and those filters. A row is
-/// numbered as in the fileset's `.bim`, which has one for each ALT and one for a record without any.
-pub(crate) fn failed_rows(pvar: &Path, wanted: &Positions) -> Result<(Vec<u64>, FailedFilters), PipelineError> {
-    let mut found = Rows::default();
-    let (_, alts) = found.read(pvar, Table::pvar(), 0, Keep::At(wanted))?;
-    let mut starts = Vec::with_capacity(alts.len());
-    let mut next = 0;
-    for alts in alts {
-        starts.push(next);
-        next += u64::from(alts.max(1));
-    }
-    let failed = found.rows.iter().filter(|row| row.failed);
-    let rows = failed.map(|row| starts[row.record as usize] + u64::from(row.alt) - 1).collect();
-    Ok((rows, found.failed_filters))
-}
-
 impl CallSource for PgenCalls {
     fn samples(&self) -> &[Sample] {
         &self.samples

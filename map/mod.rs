@@ -1,3 +1,4 @@
+mod absent;
 mod blocklanczos;
 pub mod correctability;
 pub mod fit;
@@ -5,6 +6,7 @@ pub mod genotypes;
 pub mod io;
 pub mod main;
 pub mod matching;
+mod model_calls;
 pub mod output;
 pub mod packed;
 pub mod partitioned;

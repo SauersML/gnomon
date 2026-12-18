@@ -8,13 +8,8 @@ pub const CORRECTABILITY_FORMULA_CONTRACT: &str = "rank_one_hudson_fst_independe
 #[derive(Debug, Clone, Deserialize)]
 pub struct MarkerClassInput {
     pub name: String,
-    /// Effectively independent marker count for this class, after accounting for
-    /// linkage disequilibrium. This is NOT a raw SNP count. Feeding a raw count
-    /// is measured to overstate correctability by roughly twentyfold in M: at
-    /// Fst = 0.001 the raw count predicts eigenvector overlap 0.87 where the
-    /// simulated truth is 0.014. The field is named unambiguously, and the
-    /// rename is deliberately breaking, so that existing inputs supplying a raw
-    /// count fail to parse rather than silently producing an optimistic answer.
+    /// How many independent markers the class is worth once linkage disequilibrium is taken into
+    /// account. The raw number of SNPs is far larger and would promise a correction that PCs do not give.
     pub effective_independent_markers: f64,
     pub differentiation: f64,
     pub theoretical_pc_rank: usize,

@@ -1,14 +1,19 @@
 """How often `gnomon` can fit a survival model with a competing event, and how close its risks come
 to the true ones (gnomon#2384), also with covariates beside the score, sex and ancestry (gnomon#2394).
 
-    python sims/survival_fits.py path/to/gnomon [--covariates] [--people 300 3000] [--draws 5] [--jobs 4]
-                                                [--threads 4] [--limit 600]
+    python sims/survival_fits.py path/to/gnomon [--yes-no] [--covariates] [--people 300 3000] [--draws 5]
+                                                [--jobs 4] [--threads 4] [--limit 600]
 
 Both events follow probit models with a constant score effect and an index linear in log age. People enter at
 ages 40 to 65 and are followed for 3 to 20 years. The score's mean and spread move with ancestry, as real scores
 do. With --covariates, smoking raises the index of both events and body mass index bends it: the main event's
 levels off at both ends, the competing one's is lowest in the middle. Every table comes from a fixed seed. Needs
 numpy and scipy.
+
+With --yes-no the same people become a yes/no phenotype, whether they had the main event during the follow-up
+planned for them, with the covariates `age` at entry and `years` of that follow-up. The risk of a yes over a
+number of years is the absolute risk over them, so both kinds of model are held to the same truth. The planned
+years are the covariate, not those until an event or death, which would give the answer away.
 """
 import argparse
 import os
@@ -105,14 +110,23 @@ def case(args, work, n, effect, draw):
     pcs, sex, u, score = people(n, rng)
     entry = rng.uniform(40, 65, n)
     ages = [age_at_event(event, slope, entry, pcs, sex, u, rng, extra) for event, slope in enumerate(slopes)]
-    leave = np.minimum(np.minimum(*ages), entry + rng.uniform(3, 20, n))
+    years = rng.uniform(3, 20, n)
+    leave = np.minimum(np.minimum(*ages), entry + years)
     events = [(age == leave).astype(int) for age in ages]
-    write(f"{folder}/train.tsv", age_entry=entry, age_exit=leave, event_target=events[0], event_competing=events[1],
-          score=score, sex=sex, PC1=pcs[:, 0], PC2=pcs[:, 1], **named)
+    if args.yes_no:
+        named = dict(age=entry, years=years, **named)
+        outcome = dict(phenotype=events[0])
+    else:
+        outcome = dict(age_entry=entry, age_exit=leave, event_target=events[0], event_competing=events[1])
+    write(f"{folder}/train.tsv", **outcome, score=score, sex=sex, PC1=pcs[:, 0], PC2=pcs[:, 1], **named)
     pcs, sex, u, score = people(NEW_PEOPLE, rng)
     entry = rng.uniform(40, 65, NEW_PEOPLE)
-    write(f"{folder}/new.tsv", sample_id=range(NEW_PEOPLE), age_entry=entry, age_exit=entry + YEARS, score=score, sex=sex,
-          PC1=pcs[:, 0], PC2=pcs[:, 1], **new_named)
+    if args.yes_no:
+        window = dict(age=entry, years=np.full(NEW_PEOPLE, YEARS))
+    else:
+        window = dict(age_entry=entry, age_exit=entry + YEARS)
+    write(f"{folder}/new.tsv", sample_id=range(NEW_PEOPLE), **window, score=score, sex=sex, PC1=pcs[:, 0],
+          PC2=pcs[:, 1], **new_named)
 
     ask = ["--covariates", ",".join(named)] if named else []
     text, trained, seconds = run(args.binary, folder, args.limit, "train", "train.tsv", "--num-pcs", "2", *ask,
@@ -126,14 +140,18 @@ def case(args, work, n, effect, draw):
         return (n, effect, False, False), line + f"main REFUSED: {why}"
     without = "not absolute risk: the competing event could not be fitted in training:"
     both = without not in text
-    line += "both fitted" if both else f"main fitted, competing REFUSED: {reason(text, without)}"
+    if args.yes_no:
+        line += "fitted"
+    else:
+        line += "both fitted" if both else f"main fitted, competing REFUSED: {reason(text, without)}"
     text, predicted, _ = run(args.binary, folder, args.limit, "infer", "new.tsv", "--model", "model.json",
                              threads=args.threads)
     if not predicted:
         return (n, effect, True, both), line + f"; infer FAILED: {text.strip().splitlines()[-1][:150]}"
     with open(f"{folder}/predictions.tsv") as file:
         header, *rows = [row.rstrip("\n").split("\t") for row in file]
-    for name, truth in zip(("net_risk", "absolute_risk"), true_risks(slopes, entry, pcs, sex, u, new_extra)):
+    net, absolute = true_risks(slopes, entry, pcs, sex, u, new_extra)
+    for name, truth in [("prediction", absolute)] if args.yes_no else [("net_risk", net), ("absolute_risk", absolute)]:
         risk = np.array([np.nan if row[header.index(name)] == "NA" else float(row[header.index(name)]) for row in rows])
         if np.isfinite(risk).any():
             error = np.sqrt(np.nanmean((risk - truth) ** 2))
@@ -144,6 +162,7 @@ def case(args, work, n, effect, draw):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", type=os.path.abspath)
+    parser.add_argument("--yes-no", action="store_true", help="fit whether the main event came during follow-up")
     parser.add_argument("--covariates", action="store_true", help="let smoking and body mass index act on both events")
     parser.add_argument("--people", type=int, nargs="+", default=SIZES)
     parser.add_argument("--draws", type=int, default=5)
@@ -163,8 +182,8 @@ def main():
     for n in args.people:
         for effect in SLOPES:
             these = [r for r in results if r[:2] == (n, effect)]
-            print(f"{n} people, {effect} effect: main event fitted in {sum(r[2] for r in these)} of {len(these)}, "
-                  f"both in {sum(r[3] for r in these)}")
+            print(f"{n} people, {effect} effect: main event fitted in {sum(r[2] for r in these)} of {len(these)}"
+                  + ("" if args.yes_no else f", both in {sum(r[3] for r in these)}"))
 
 
 if __name__ == "__main__":

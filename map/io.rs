@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::str;
@@ -16,7 +15,6 @@ use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSe
 use crate::map::vcf::{VcfLikeDataset, VcfLikeVariantBlockSource};
 use crate::pipeline_error::PipelineError;
 use crate::text::{TextSource, open_text_source};
-use memmap2::Mmap;
 use rayon::prelude::*;
 use thiserror::Error;
 
@@ -81,12 +79,6 @@ pub enum GenotypeDataset {
     Pgen(PgenDataset),
 }
 
-/// A fileset's variant table, one variant a line.
-pub(crate) enum VariantLines {
-    Mapped(Mmap),
-    Stream(Box<dyn TextSource>),
-}
-
 #[derive(Clone, Debug)]
 pub struct OrderedSelectionPlan {
     pub indices: Vec<usize>,
@@ -129,36 +121,6 @@ pub(super) fn selected_model_key(
 }
 
 impl GenotypeDataset {
-    /// [`GenotypeDataset::open`], without the pass that counts the rows of a `.bim`
-    /// and checks their order. Projection reads every row anyway, in any order.
-    pub(crate) fn open_to_project(
-        path: &Path,
-        genome_build: Option<GenomeBuild>,
-    ) -> Result<Self, GenotypeIoError> {
-        let resolved = resolve_fileset_prefix(path);
-        let path = resolved.as_deref().unwrap_or(path);
-        if is_pgen_path(path) || guess_is_variant_dataset(path) {
-            return Self::open(path, genome_build);
-        }
-        Ok(Self::Plink(PlinkDataset::open_uncounted(path)?))
-    }
-
-    /// The text of the `.bim`, or of the one that a `.pvar` stands for.
-    pub(crate) fn variant_lines(&self) -> Result<VariantLines, GenotypeIoError> {
-        let source = match self {
-            Self::Plink(dataset) if !is_remote_path(&dataset.bim_path) => {
-                let file = File::open(&dataset.bim_path).map_err(VariantIoError::from)?;
-                // SAFETY: the file is an input, which nothing rewrites during a run.
-                let text = unsafe { Mmap::map(&file) }.map_err(VariantIoError::from)?;
-                return Ok(VariantLines::Mapped(text));
-            }
-            Self::Plink(dataset) => open_text_source(&dataset.bim_path),
-            Self::Pgen(dataset) => dataset.virtual_plink.bim_source(),
-            Self::Variants(_) => unreachable!("VCF and BCF records carry their own variants"),
-        };
-        Ok(VariantLines::Stream(source.map_err(PlinkIoError::from)?))
-    }
-
     pub fn open<P: AsRef<Path>>(
         path: P,
         genome_build: Option<GenomeBuild>,
@@ -530,21 +492,7 @@ pub struct PlinkDataset {
 
 impl PlinkDataset {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, PlinkIoError> {
-        let dataset = Self::open_uncounted(path.as_ref())?;
-        let listed = count_bim_records(&dataset.bim_path)?;
-        if listed != dataset.n_variants {
-            return Err(PlinkIoError::TruncatedBed {
-                expected: listed as u64 * dataset.bytes_per_variant as u64,
-                actual: dataset.bed.len() - PLINK_HEADER_LEN,
-            });
-        }
-        Ok(dataset)
-    }
-
-    /// Opens the fileset with as many variants as its `.bed` has rows, whatever the
-    /// `.bim` lists.
-    fn open_uncounted(path: &Path) -> Result<Self, PlinkIoError> {
-        let bed_path = normalize_path(path, "bed");
+        let bed_path = normalize_path(path.as_ref(), "bed");
         let bim_path = bed_path.with_extension("bim");
         let fam_path = bed_path.with_extension("fam");
 
@@ -571,6 +519,13 @@ impl PlinkDataset {
             });
         }
         let n_variants = n_variants as usize;
+        let listed = count_bim_records(&bim_path)?;
+        if listed != n_variants {
+            return Err(PlinkIoError::TruncatedBed {
+                expected: listed as u64 * bytes_per_variant as u64,
+                actual: payload,
+            });
+        }
 
         Ok(Self {
             bed,

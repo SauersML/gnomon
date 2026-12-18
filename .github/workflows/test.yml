@@ -1,11 +1,14 @@
 name: Rust Test CI
 
-# A push to main and a pull request run the Rust tests on Linux, in one job. With `full` the run
-# also covers what a release needs; Build and Release All asks for that.
+# The Rust tests on Linux, in one job. A pull request starts them. A push to main does not: several
+# pushes in a few minutes would each start a run and cancel the one before. Main is tested by hand
+# (workflow_dispatch) at its newest commit, once the last run has ended. With `full` the run also
+# covers what a release needs; Build and Release All asks for that.
 on:
-  push:
+  pull_request:
     branches: [main]
-    paths: &code
+    types: [opened, synchronize, reopened]
+    paths:
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
@@ -25,10 +28,6 @@ on:
       # patterns are applied in order, so this trims markdown out of the
       # directory globs above without narrowing them for source.
       - '!**/*.md'
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened]
-    paths: *code
   workflow_call:
     inputs:
       full:
@@ -42,8 +41,7 @@ on:
         default: false
 
 concurrency:
-  # A newer commit of a pull request replaces the run of the older one. A run on main goes to its end,
-  # so that main always gets a verdict however often it is pushed to; of those that wait, the newest stays.
+  # A newer commit of a pull request replaces the run of the older one. A run on main goes to its end.
   group: rust-tests-${{ inputs.full && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -161,6 +159,18 @@ jobs:
         run: |
           python -m pip install pytest
           python -m pytest -q examples/tests
+
+      - name: Run the risk example as its page says
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 20
+        working-directory: examples/risk
+        run: |
+          python -m pip install numpy
+          python make_example.py demo
+          gnomon fit demo/panel --components 2 --build 38
+          python risk.py --scores demo/score.tsv --pca-model demo/panel.hwe.json --num-pcs 2 --build 38 \
+            --train demo/train --outcomes demo/train.outcomes.tsv --new demo/new --out results
+          python check.py results/risk.predictions.tsv demo/new.outcomes.tsv --by ancestry
 
       # A score file is downloaded once and kept, also by a run that then fails for want of another.
       - name: Restore the score files of earlier runs

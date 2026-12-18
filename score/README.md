@@ -1,47 +1,20 @@
-#### Example biobank run:
-Get gnomon ready:
-```
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && { for f in ~/.bashrc ~/.profile; do [ -f "$f" ] || touch "$f"; grep -qxF 'source "$HOME/.cargo/env"' "$f" || printf '\n# Rust / Cargo\nsource "$HOME/.cargo/env"\n' >> "$f"; done; } && source "$HOME/.cargo/env" && git clone https://github.com/SauersML/gnomon.git && cd gnomon && rustup override set nightly && cargo build --release && cd ~
-```
-
-Or to update gnomon:
-```
-cd ~/gnomon && git remote set-url origin https://github.com/SauersML/gnomon.git && git fetch --prune origin && br=$(git remote show origin | sed -n 's/.*HEAD branch: //p') && git checkout "$br" && git reset --hard "origin/$br" && git submodule update --init --recursive && cargo build --release && cd ~
-```
-
-Download data:
-```
-gsutil -u "$GOOGLE_PROJECT" -m cp -r gs://fc-aou-datasets-controlled/v8/microarray/plink/* .
-```
-
-Run a local score:
-```
-./gnomon/target/release/gnomon score "score.txt" arrays
-```
-
-`arrays` is a prefix: its `.bed` fileset is scored, or its `.pgen` fileset when there is no `.bed`.
-Name one of the files, such as `arrays.pgen --build 38`, to choose yourself.
-
-Or use a score from PGS catalog:
-```
-./gnomon/target/release/gnomon score "PGS003725" arrays
-```
-
-Or stream the data:
-```
-./gnomon/target/release/gnomon score "PGS003725" gs://fc-aou-datasets-controlled/v8/microarray/plink/*
-```
-
-Optionally, use a keep file:
-```
-awk '{print $2}' arrays.fam | head -n 256 > keep.txt
-```
+# Polygenic scores
 
 ```
-./gnomon/target/release/gnomon score "PGS003725" arrays --keep keep.txt
+gnomon score PGS003725 cohort                    # a score of the PGS Catalog
+gnomon score my_score.txt cohort                 # a score file of your own, or a directory of them
+gnomon score PGS003725 cohort --keep keep.txt    # only the people in keep.txt, one ID (IID) a line
+gnomon score PGS003725 'gs://BUCKET/plink/*'     # every fileset there, read without a copy
 ```
 
-#### Genome builds
+`cohort` is a prefix: its `.bed` fileset is scored, or its `.pgen` fileset when there is no `.bed`.
+Name one of the files, such as `cohort.pgen --build 38`, to choose yourself. For a bucket whose
+readers pay, set `GOOGLE_PROJECT` to the project that is billed.
+
+The front page says how to [install gnomon](../README.md#installation), and
+[`examples/risk/`](../examples/risk/) goes on from a score to a risk.
+
+## Genome builds
 
 A score named by its PGS ID is downloaded for GRCh38. Without `--panel`, a VCF or BCF is
 scored at the positions it has, and so is a PLINK fileset, so its build has to be the
@@ -49,18 +22,19 @@ score's. gnomon finds it from the genotypes themselves and refuses two builds th
 genotypes whose build nothing shows. `--build` states it there, or where a header is wrong.
 With `--panel PANEL.vcf`, a file of one person on GRCh37 is moved to GRCh38 first.
 
-#### Choosing where outputs go
+## Choosing where outputs go
 
 By default the results land beside the genotypes as `<genotypes>_<score stem>.sscore`
-(`arrays_score.sscore` for the first run above), or in the working directory for
-`gs://` and `https://` inputs. gnomon refuses to overwrite an existing `.sscore`. Beside it,
+(`cohort_my_score.sscore` for the second command above), or in the working directory for
+`gs://` and `https://` inputs. For PGS IDs the stem is their number and a short code made from the
+argument, as in `cohort_pgs1_` and eight characters. gnomon refuses to overwrite an existing `.sscore`. Beside it,
 under the same name, goes `.matched.tsv` (see [Matched score rows](#matched-score-rows)).
 
 `--out PREFIX` writes the results to `PREFIX.sscore` instead. Everything else the run
 keeps goes into `gnomon_score_cache/` under PREFIX's directory: downloaded PGS Catalog
 files and converted genotypes.
 ```
-./gnomon/target/release/gnomon score "PGS003725" arrays --out results/arrays_pgs003725
+gnomon score PGS003725 cohort --out results/cohort_pgs003725
 ```
 
 Nothing is written beside the genotypes or the score files, so the inputs may sit in a
@@ -80,7 +54,7 @@ Results are written to a temporary file in their destination directory
 and renamed into place once complete, so another process never reads a partial
 `.sscore`.
 
-#### Score files
+## Score files
 
 A score file is a PGS Catalog file as published, or a tab-separated table headed
 `variant_id`, `effect_allele`, `other_allele` and one column per score, whose ids are
@@ -120,7 +94,7 @@ and gets a warning when its alleles leave the matter open. A score named by its 
 downloaded for GRCh38. For a file of one person on GRCh37, `--panel PANEL.vcf` moves the calls
 there.
 
-#### Sites with one allele
+## Sites with one allele
 
 A file whose people all carry one allele at a site may leave the other unnamed: `0` in a
 `.bim`, an ALT of `.` in a VCF, BCF or `.pvar`, and in a gVCF an ALT of `<NON_REF>` or
@@ -148,7 +122,7 @@ gives the others, and the score rows inside blocks are scored like the rest. Wit
 are not, since the file does not say which of their alleles the reference is: the run says
 how many there are, and `--unmatched-report` names them.
 
-#### Records that failed a filter
+## Records that failed a filter
 
 The FILTER column of a VCF, BCF or `.pvar` says `PASS`, or which of the caller's filters
 a record failed. Calls that failed one count like any others: reference panels and
@@ -158,7 +132,7 @@ leaves their calls missing, dosages too, also with `--panel`. Use it for a singl
 from a sequencing lab, where a failed record is a call the lab does not stand behind.
 `gnomon project`, `gnomon sex` and all three phases of `gnomon all` treat them alike.
 
-#### Reference panels
+## Reference panels
 
 `--panel PANEL.vcf` places each SNV call of a DTC file or a single-sample VCF or BCF on
 the panel's alleles at its site before scoring. A call that fits none of them, or fits
@@ -179,15 +153,15 @@ reference. Such a file, and a gVCF, cannot be moved to GRCh38 and placed on a pa
 run: the two builds have different bases at some of the sites it leaves out. The run stops
 and asks for `--build GRCh37`, with a panel and score files on GRCh37.
 
-#### Per-block partial scores
+## Per-block partial scores
 
 `--blocks` adds, beside each score, the same weighted sum restricted to each block
 of a genomic partition: the genetic feature interface a phenotype-supervised
 calibrator needs.
 
 ```
-./gnomon/target/release/gnomon score "PGS003725" arrays --blocks chrom
-./gnomon/target/release/gnomon score "PGS003725" arrays --blocks ld_blocks.bed
+gnomon score PGS003725 cohort --blocks chrom
+gnomon score PGS003725 cohort --blocks ld_blocks.bed
 ```
 
 `chrom` gives one block per chromosome, with PLINK's number as its id (`b0001`-`b0022`,
@@ -206,7 +180,7 @@ Each weight counts in its score's column and in its block's, with the same exact
 arithmetic. The cost is `people x scores x (blocks + 2)` accumulator cells; more than 500 blocks
 needs `--blocks-max <n>` to proceed. Without `--blocks` nothing changes.
 
-#### Matched score rows
+## Matched score rows
 
 `_MISSING_PCT` is about one person: the share of the variants found for the score at which they
 have no call. It is 100 when none was found. What the genotypes lack of a score is the same for
@@ -224,7 +198,7 @@ scores that lose most, and warns when less than half of a score's rows match: pe
 on different parts of a score cannot be compared. Rows outside a score's region are in
 neither count, nor are rows that name no variant.
 
-#### Unmatched score rows
+## Unmatched score rows
 
 `--unmatched-report PATH` writes each weight of a score row that adds no variant to its
 score, one line a weight: the score, the row's variant and alleles, why, and the
@@ -250,7 +224,7 @@ give the same file, and so does a `.bed` wherever its alleles read as the REF th
 declare (a `.bim` declares none). Rows left out as the score files are read, for want of
 a position or a weight, are in that warning instead.
 
-#### Genotypes that lack variants of a score
+## Genotypes that lack variants of a score
 
 A chip or an imputation panel lacks some of a score's variants, and their weight is lost. The lost ones are
 often common, and differ in frequency between ancestries, so some people's scores lose more than others'.
@@ -282,7 +256,7 @@ variants, in each ancestry group, before and after, also on people who were not 
 
 Of a dominant or recessive row, only the half that counts copies moves.
 
-##### The table of neighbors
+### The table of neighbors
 
 `PREFIX.moves.tsv` holds all that the new scores are made from. It belongs to the panel and the list, not to a
 score, and other programs can use it. A row says that one copy of `neighbor_allele` stands for `weight` copies
@@ -307,7 +281,7 @@ The table's SHA-256 is its version. Each new score names it in a line `#moves_sh
 prints it and writes `#MOVES SCORE TABLE_SHA256` above the results. Compare a person's score only with scores of
 the same version: another table, or the original score, has another zero.
 
-#### X, Y and MT
+## X, Y and MT
 
 Every format counts copies as `plink2 --score` does by default. A call of one allele, such as
 `1` on a man's X, is two copies of it, as `1/1` is; a man's heterozygous calls on X stay one
@@ -315,7 +289,7 @@ copy of each. Two copies on Y or MT count as one. The sex in a `.fam` or `.psam`
 so a woman's calls on Y count as the file writes them. `_AVG` divides by the variants a person
 has calls at, on Y and MT too; plink2's divides by their alleles.
 
-#### VCF and BCF dosages
+## VCF and BCF dosages
 
 `DS` and `GP` values are read to nine decimal places. A REF effect allele has the copies
 that a person's ALT dosages leave of the ploidy. Dosages that pass the ploidy by
@@ -338,13 +312,3 @@ Two values stop the run, because they say that the whole file counts in another 
 single `GP` above 1 (VCF 4.2 and older define `GP` as phred-scaled). When the header
 itself calls `GP` phred-scaled, `GP` is not read: a person counts by their `DS` or `GT`,
 and a warning says so.
-
-#### Example:
-```
-./target/release/gnomon score ./ci_workdir/PGS004696_hmPOS_GRCh38.txt ./ci_workdir/gnomon_native_data
-```
-
-#### Debug:
-```
-./target/debug/gnomon score ./ci_workdir/PGS004696_hmPOS_GRCh38.txt ./ci_workdir/gnomon_native_data
-```

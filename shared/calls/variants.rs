@@ -21,7 +21,7 @@ use crate::bcf_genotypes::{Cursor, GenotypeSeries, Series};
 use crate::filters::{self, FailedFilters};
 use crate::pipeline_error::PipelineError;
 use crate::reader::index::{Place, join};
-use crate::reader::records::{Layout, bcf_record_len, line_ends, parts, read_u32};
+use crate::reader::records::{Layout, bcf_record_len, line_ends, read_u32};
 use crate::reader::{VariantFile, check_same_samples};
 use crate::score::reference::Reference;
 use crate::score::site::{DATA_FIELDS, names_no_alternate};
@@ -38,6 +38,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 /// Bytes that a row takes beside its calls, for its position, its record and its alleles.
 const SITE_BYTES: usize = 32;
+/// Bytes of rows that are a batch by themselves. Fewer are gathered with those of other runs.
+const WHOLE_BYTES: usize = 64 << 10;
 
 /// The FORMAT keys that give a call, and then the [`DATA_FIELDS`].
 const KEYS: [&str; 3 + DATA_FIELDS.len()] = {
@@ -102,17 +104,17 @@ pub struct VariantCalls {
 struct Marks {
     /// The chromosomes in the order of the file, one for each run of records.
     runs: Vec<Chrom>,
-    marks: Vec<Mark<Place>>,
+    marks: Vec<Mark>,
 }
 
 /// A record whose place is kept, which each run starts with.
 #[derive(Clone, Copy)]
-struct Mark<P> {
+struct Mark {
     run: usize,
     pos: u32,
     /// The last position that this record or one ahead of the next mark gives calls for.
     reach: u32,
-    place: P,
+    place: Place,
 }
 
 impl Marks {
@@ -181,6 +183,11 @@ struct Pass<'p> {
     reference: Option<&'p Reference>,
 }
 
+/// Bytes a row of codes takes: whole words, as whoever counts them all wants them.
+fn row_len(people: usize) -> usize {
+    people.div_ceil(32) * 8
+}
+
 /// The calls of some rows: codes, until one of the rows has dosages.
 #[derive(Default)]
 struct Rows {
@@ -191,16 +198,13 @@ struct Rows {
 }
 
 impl Rows {
-    /// Lets go of every row and keeps the memory, which the next ones then need not ask for again.
-    fn clear(&mut self) {
-        self.codes.clear();
-        self.digits.clear();
-        self.dosed = false;
+    fn bytes(&self) -> usize {
+        self.codes.len() + size_of_val(&self.digits[..])
     }
 
     /// Moves the codes, of `people` a row, to the end of the dosages.
     fn dose(&mut self, people: usize) {
-        for row in self.codes.chunks_exact(people.div_ceil(4)) {
+        for row in self.codes.chunks_exact(row_len(people)) {
             let codes = row.iter().flat_map(|byte| [0, 2, 4, 6].map(|shift| byte >> shift & 3));
             self.digits.extend(codes.take(people).map(|code| DOSES[usize::from(code)]));
         }
@@ -216,7 +220,7 @@ impl Rows {
             }
             self.digits.extend_from_slice(&others.digits[row * people..][..people]);
         } else {
-            let stride = people.div_ceil(4);
+            let stride = row_len(people);
             self.codes.extend_from_slice(&others.codes[row * stride..][..stride]);
             if self.dosed {
                 self.dose(people);
@@ -324,9 +328,11 @@ struct Block {
     missing: Missing,
 }
 
-/// What one part of a batch of records holds.
+/// What one run of a file's records holds.
 #[derive(Default)]
 struct Part {
+    /// How many bytes of the file come ahead of it, if that is known.
+    from: u64,
     runs: Vec<Run>,
     /// Where the rows lie, in a pass for the loci alone. What follows is empty there.
     loci: Vec<Locus>,
@@ -342,8 +348,9 @@ struct Part {
     without_data: LeftOut,
     failed_filters: FailedFilters,
     blocks: Vec<Block>,
-    /// Records to keep the places of, each by where it starts in the part.
-    marks: Vec<Mark<usize>>,
+    /// Records to keep the places of, and whether one of them has none.
+    marks: Vec<Mark>,
+    unplaced: bool,
 }
 
 /// Records of one chromosome that follow one another.
@@ -360,7 +367,11 @@ struct PartReader<'p> {
     pass: &'p Pass<'p>,
     /// Whether GP is not read, since the header calls it phred-scaled.
     without_gp: bool,
+    /// Gives the place in the file of a byte of the part.
+    place: &'p dyn Fn(usize) -> Option<Place>,
     part: Part,
+    /// How many records it has if they are all as long as the one at hand.
+    records: usize,
     /// The chromosome of the last record as the file spells it, and the positions wanted on it.
     label: String,
     positions: &'p [u32],
@@ -382,7 +393,7 @@ struct Shape {
 impl Shape {
     /// Bytes a row takes.
     fn stride(self) -> usize {
-        self.people.div_ceil(4)
+        row_len(self.people)
     }
 
     /// The largest allele number a GT may name. Where no ALT is listed, 1 stands for one that is not
@@ -401,20 +412,31 @@ impl Shape {
 }
 
 impl<'p> PartReader<'p> {
-    fn read(layout: Layout<'_>, text: &[u8], pass: &'p Pass<'p>, without_gp: bool) -> Result<Part, String> {
+    fn read(
+        layout: Layout<'_>,
+        text: &[u8],
+        pass: &'p Pass<'p>,
+        without_gp: bool,
+        place: &'p dyn Fn(usize) -> Option<Place>,
+    ) -> Result<Part, String> {
         let mut reader = Self {
             pass,
             without_gp,
-            part: Part::default(),
+            place,
+            part: Part { from: place(0).map_or(0, |place| place.block), ..Part::default() },
+            records: 0,
             label: String::new(),
             positions: &[],
             number: 0,
             next_mark: 0,
         };
+        // One with calls has a byte or more of each person.
+        let like_this = |len: usize| 1 + text.len() / len.max(pass.people).max(1);
         let mut start = 0usize;
         match layout {
             Layout::Vcf => {
                 for end in line_ends(text) {
+                    reader.records = like_this(end - start);
                     reader.line(&text[start..end], start)?;
                     start = end;
                 }
@@ -424,6 +446,7 @@ impl<'p> PartReader<'p> {
                 let keys = KEYS.map(|name| number(name).filter(|_| !(without_gp && name == "GP")));
                 while start < text.len() {
                     let end = start + bcf_record_len(text, start);
+                    reader.records = like_this(end - start);
                     reader.record(&text[start..end], start, header, keys)?;
                     start = end;
                 }
@@ -460,7 +483,10 @@ impl<'p> PartReader<'p> {
         run.last = pos;
         if self.pass.wanted.is_none() && offset >= self.next_mark {
             let run = self.part.runs.len() - 1;
-            self.part.marks.push(Mark { run, pos, reach: pos, place: offset });
+            match (self.place)(offset) {
+                Some(place) => self.part.marks.push(Mark { run, pos, reach: pos, place }),
+                None => self.part.unplaced = true,
+            }
             self.next_mark = offset + MARK_GAP;
         }
         Ok(self.pass.wanted.is_none() || self.positions.binary_search(&pos).is_ok())
@@ -469,8 +495,8 @@ impl<'p> PartReader<'p> {
     /// Finds the wanted positions that a record at `pos`, which names no ALT, gives its calls for as
     /// well: those after its REF, `first`, up to `last`.
     fn covers(&mut self, pos: u32, first: &str, last: u32) -> Result<Range<usize>, String> {
-        if self.pass.wanted.is_none() {
-            let mark = self.part.marks.last_mut().expect("a run starts with a mark");
+        // A run starts with a mark, unless there are none.
+        if let Some(mark) = self.part.marks.last_mut() {
             mark.reach = mark.reach.max(last);
         }
         let after = pos.saturating_add(first.len() as u32);
@@ -542,6 +568,9 @@ impl<'p> PartReader<'p> {
                 calls.dose(people);
             }
             let start = calls.digits.len();
+            if start == 0 {
+                calls.digits.reserve(self.records * people);
+            }
             calls.digits.resize(start + rows * people, 0);
             let row = &mut calls.digits[start..];
             let odd = columns.doses(Rule::new(shape.alts, self.number, pos), people, row)?;
@@ -555,6 +584,9 @@ impl<'p> PartReader<'p> {
             }
         } else {
             let start = calls.codes.len();
+            if start == 0 {
+                calls.codes.reserve(self.records * shape.stride());
+            }
             calls.codes.resize(start + rows * shape.stride(), 0);
             let row = &mut calls.codes[start..];
             if dropped {
@@ -1526,14 +1558,13 @@ impl VariantCalls {
         Self { hard: true, ..self }
     }
 
-    /// Reads the files one after the other, giving `take` what each part of their records holds.
+    /// Reads the files one after the other, giving `take` what each run of their records holds.
     fn read(
         &mut self,
         pass: &Pass<'_>,
         mut take: impl FnMut(Part) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let names: Vec<String> = self.samples.iter().map(|sample| sample.iid.clone()).collect();
-        let tasks = rayon::current_num_threads().max(1) * 4;
         let mut order = Order::default();
         let mut before = 0u64;
         let mut phred: Vec<String> = Vec::new();
@@ -1548,24 +1579,21 @@ impl VariantCalls {
             let mut marks = pass.wanted.is_none().then(Marks::default);
             let without_gp = has_phred_gp(file.header());
             phred.extend(without_gp.then(|| path.display().to_string()));
-            file.for_each_batch(|layout, text, place| {
-                let read = place(0).map_or(0, |place| place.block);
-                self.progress.read.store(before.saturating_add(read), Ordering::Relaxed);
-                let ranges = parts(layout, text, tasks);
-                let read: Vec<Result<Part, String>> = ranges
-                    .par_iter()
-                    .map(|range| PartReader::read(layout, &text[range.clone()], pass, without_gp))
-                    .collect();
-                for (range, part) in ranges.iter().zip(read) {
+            file.for_each_run(
+                |layout, text, place| PartReader::read(layout, text, pass, without_gp, place),
+                |part| {
                     let part = part.map_err(|problem| failed(path, problem))?;
+                    self.progress.read.store(before.saturating_add(part.from), Ordering::Relaxed);
                     for run in &part.runs {
                         order.follow(run).map_err(|problem| failed(path, problem))?;
                     }
-                    marks = marks.take().and_then(|marks| marks.with(&part, |offset| place(range.start + offset)));
-                    take(part)?;
-                }
-                Ok(())
-            })?;
+                    match &mut marks {
+                        Some(marks) if !part.unplaced => marks.add(&part),
+                        marks => *marks = None,
+                    }
+                    take(part)
+                },
+            )?;
             if pass.wanted.is_none() {
                 *kept = marks;
             }
@@ -1622,7 +1650,7 @@ impl VariantCalls {
         giving.beyond.warn("are missing because the dosages add up to more copies than the person has, the call has more than two alleles, or a DS on X, Y or MT has no GT beside it that tells whether it counts a man's copies to 1 or to 2 (add GT to the file)", &self.said);
         giving.shares.warn("have a GP that adds up to less than 0.9 or to more than 1, and count by their shares of that sum", &self.said);
         giving.without_data.warn("are missing because the file has no data for them: a DP of 0 or, where the record names no other allele, a MIN_DP, GQ or RGQ of 0", &self.said);
-        giving.held.give(people.div_ceil(4), giving.visit)?;
+        giving.held.give(people, giving.visit)?;
         self.in_blocks = giving.in_blocks.into_iter().collect();
         self.failed_filters = giving.failed_filters;
         Ok(())
@@ -1630,23 +1658,15 @@ impl VariantCalls {
 }
 
 impl Marks {
-    /// These with those of `part`, the records after them, unless a record has no `place`.
-    fn with(mut self, part: &Part, place: impl Fn(usize) -> Option<Place>) -> Option<Self> {
+    /// Adds those of `part`, the records after them.
+    fn add(&mut self, part: &Part) {
         let Some(first) = part.runs.first() else {
-            return Some(self);
+            return;
         };
         let joins = self.runs.last() == Some(&first.chrom);
         let before = self.runs.len() - usize::from(joins);
         self.runs.extend(part.runs.iter().skip(usize::from(joins)).map(|run| run.chrom.clone()));
-        for mark in &part.marks {
-            self.marks.push(Mark {
-                run: before + mark.run,
-                pos: mark.pos,
-                reach: mark.reach,
-                place: place(mark.place)?,
-            });
-        }
-        Some(self)
+        self.marks.extend(part.marks.iter().map(|mark| Mark { run: before + mark.run, ..*mark }));
     }
 }
 
@@ -1661,34 +1681,27 @@ struct Held {
 }
 
 impl Held {
-    /// Gives `visit` the rows held, if any, and lets go of them.
+    /// Gives `visit` the rows held of `people`, if any, and lets go of them.
     fn give(
         &mut self,
-        stride: usize,
+        people: usize,
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
-        let Some(chrom) = self.chrom.take() else {
+        let Self { chrom: Some(chrom), pos, alleles, record, calls } = std::mem::take(self) else {
             return Ok(());
         };
         visit(SiteBatch {
             chrom,
-            declared: vec![true; self.pos.len()],
-            pos: std::mem::take(&mut self.pos),
-            alleles: std::mem::take(&mut self.alleles),
-            record: std::mem::take(&mut self.record),
-            calls: if self.calls.dosed {
-                Calls::Dosed {
-                    digits: Cow::Borrowed(&self.calls.digits),
-                }
+            declared: vec![true; pos.len()],
+            pos,
+            alleles,
+            record,
+            calls: if calls.dosed {
+                Calls::Dosed { digits: Cow::Owned(calls.digits) }
             } else {
-                Calls::Hard {
-                    bytes: Cow::Borrowed(&self.calls.codes),
-                    stride,
-                }
+                Calls::Hard { bytes: Cow::Owned(calls.codes), stride: row_len(people) }
             },
-        })?;
-        self.calls.clear();
-        Ok(())
+        })
     }
 }
 
@@ -1721,8 +1734,45 @@ struct Giving<'v> {
 }
 
 impl Giving<'_> {
-    fn take(&mut self, part: Part) -> Result<(), PipelineError> {
-        let mut blocks = part.blocks.into_iter().peekable();
+    fn take(&mut self, mut part: Part) -> Result<(), PipelineError> {
+        if self.passes_whole(&part) {
+            self.held.give(self.people, self.visit)?;
+            self.chrom = part.runs.pop().map(|run| run.chrom);
+            let numbers = part.leads.iter().scan(0u32, |leads, &lead| {
+                *leads += u32::from(lead);
+                Some(*leads - 1)
+            });
+            self.held = Held {
+                chrom: self.chrom.clone(),
+                record: numbers.collect(),
+                pos: part.pos,
+                alleles: part.alleles,
+                calls: part.calls,
+            };
+        } else {
+            self.gather(&mut part)?;
+        }
+        self.beyond.merge(part.beyond);
+        self.shares.merge(part.shares);
+        self.without_data.merge(part.without_data);
+        self.failed_filters.merge(&part.failed_filters);
+        Ok(())
+    }
+
+    /// Whether the rows of `part` can follow those held as they are: they are many, but no more than a
+    /// batch may have, they begin at another position, and no block gives calls among them.
+    fn passes_whole(&self, part: &Part) -> bool {
+        let [run] = &part.runs[..] else {
+            return false;
+        };
+        let bytes = part.calls.bytes() + part.pos.len() * SITE_BYTES;
+        let joins = self.held.chrom.as_ref() == Some(&run.chrom) && self.held.pos.last() == part.pos.first();
+        (WHOLE_BYTES..=self.budget).contains(&bytes) && !joins && self.blocks.is_empty() && part.blocks.is_empty()
+    }
+
+    /// Adds the rows of `part` to those held, and the calls that blocks give among them.
+    fn gather(&mut self, part: &mut Part) -> Result<(), PipelineError> {
+        let mut blocks = std::mem::take(&mut part.blocks).into_iter().peekable();
         let mut rows = 0..0;
         for run in &part.runs {
             if self.chrom.as_ref() != Some(&run.chrom) {
@@ -1743,10 +1793,6 @@ impl Giving<'_> {
                 }
             }
         }
-        self.beyond.merge(part.beyond);
-        self.shares.merge(part.shares);
-        self.without_data.merge(part.without_data);
-        self.failed_filters.merge(&part.failed_filters);
         Ok(())
     }
 
@@ -1793,11 +1839,10 @@ impl Giving<'_> {
     /// It `leads` when it is the first of its record.
     fn push(&mut self, pos: u32, (first, second): (&str, &str), leads: bool, calls: &Rows, row: usize) -> Result<(), PipelineError> {
         let held = &mut self.held;
-        let stride = self.people.div_ceil(4);
-        let bytes = if calls.dosed || held.calls.dosed { self.people * size_of::<i32>() } else { stride };
+        let bytes = if calls.dosed || held.calls.dosed { self.people * size_of::<i32>() } else { row_len(self.people) };
         let full = held.pos.last() != Some(&pos) && (held.pos.len() + 1) * (bytes + SITE_BYTES) > self.budget;
         if full || held.chrom != self.chrom {
-            held.give(stride, self.visit)?;
+            held.give(self.people, self.visit)?;
             held.chrom.clone_from(&self.chrom);
         }
         let record = held.record.last().map_or(0, |&last| last + u32::from(leads));

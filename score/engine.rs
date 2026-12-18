@@ -1,10 +1,11 @@
 //! Scores the genotypes of a [`CallSource`]: every score's variants, added to every scored person.
 //!
-//! The source gives the rows at the weights' positions in batches of whole sites. Each batch is cut
-//! into pieces that bound what planning them takes; packing a piece moves the scored people's calls
-//! together. Other threads match the piece to its weights ([`Join`]) and plan its rows: a row whose
-//! calls are mostly alike is walked ([`Walk`]), any other goes to the blocks of lanes it has weights
-//! in ([`Tables`]), so a row costs nothing in the scores that lack it. Meanwhile the source reads on.
+//! The source gives the rows at the weights' positions in batches of whole sites, small or large. They
+//! go into pieces that bound what planning them takes. That packs the scored people's calls, unless
+//! everyone is scored and a batch is a piece as it is. Other threads match the piece to its weights
+//! ([`Join`]) and plan its rows: a row whose calls are mostly alike is walked ([`Walk`]), any other goes
+//! to the blocks of lanes it has weights in ([`Tables`]), so a row costs nothing in the scores that lack
+//! it. Meanwhile the source reads on.
 //!
 //! The scoring is split one of two ways ([`Split`]). With few cells, each worker scores whole pieces
 //! into cells of its own, and the copies are added at the end. With many, there is one set of cells,
@@ -26,6 +27,7 @@ use crate::score::unmatched::Rows;
 use crate::score::weights::{Factor, Weight};
 use crossbeam_channel::bounded;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::ops::Range;
@@ -43,6 +45,10 @@ const SHARED_PIECE_BYTES: usize = 32 << 20;
 /// Bytes of calls the source gives at once.
 const SOURCE_BYTES: usize = 64 << 20;
 const MAX_PIECE_ROWS: usize = 4096;
+/// Bytes of calls that are worth a thread to pack.
+const PACK_BYTES: usize = 256 << 10;
+/// A batch with this share of a piece's bytes starts one, and then need not be copied.
+const PIECE_SHARE: usize = 8;
 /// Cell bytes a walk job covers, so that they stay in a core's cache while rows pass over them.
 const WALK_CELL_BYTES: usize = 512 << 10;
 
@@ -203,6 +209,8 @@ struct Piece<const W: usize> {
     index: usize,
     /// The weights at its positions and at those before it that the last piece did not have.
     weights: u64,
+    /// What its rows and their weights take when planned, at most.
+    takes: usize,
     sites: SiteBatch<'static>,
     /// Packed calls, a slot each: the piece's rows, then those the join makes of them.
     calls: Vec<u8>,
@@ -315,39 +323,13 @@ fn renew<T: Clone>(values: &mut Vec<T>, len: usize, value: T) {
     values.resize(len, value);
 }
 
-/// The sites of a batch, cut so that no piece takes more than `bytes`, unless one site does: each
-/// piece's rows, and how many weights lie at its positions and before them. `weights` are those from
-/// the batch's first position on, and `cost` what one of them takes when planned.
-fn cut<'a>(
-    batch: &'a SiteBatch<'_>,
-    mut weights: &'a [Weight],
-    row_bytes: usize,
-    cost: usize,
-    bytes: usize,
-) -> impl Iterator<Item = (Range<usize>, u64)> + 'a {
-    let chromosome = batch.chrom.number();
-    let mut start = 0;
-    std::iter::from_fn(move || {
-        let (mut end, mut held, mut passed) = (start, 0usize, 0usize);
-        for site in batch.pos[start..].chunk_by(|a, b| a == b) {
-            let here = chromosome.map_or(0, |chromosome| {
-                let key = (chromosome, site[0]);
-                weights[passed..].iter().take_while(|weight| weight.key() <= key).count()
-            });
-            // The join may make a row of each of the site's, and one more, and as many again for the
-            // unlike copies.
-            let unlike = weights[passed..passed + here].iter().any(|weight| weight.factor == Factor::Unlike);
-            let rows = (1 + usize::from(unlike)) * if site.len() > 1 { 2 * site.len() + 1 } else { 1 };
-            let takes = rows * row_bytes + here * cost;
-            if end > start && (held + takes > bytes || end + site.len() - start > MAX_PIECE_ROWS) {
-                break;
-            }
-            (end, held, passed) = (end + site.len(), held + takes, passed + here);
-        }
-        weights = &weights[passed..];
-        let rows = std::mem::replace(&mut start, end)..end;
-        (!rows.is_empty()).then_some((rows, passed as u64))
-    })
+/// Makes room for `more` values: for as many again as there are, though for no more than `most` in all
+/// unless they need it.
+fn widen<T>(values: &mut Vec<T>, more: usize, most: usize) {
+    let (len, needed) = (values.len(), values.len() + more);
+    if needed > values.capacity() {
+        values.reserve_exact((2 * len).min(most).max(needed) - len);
+    }
 }
 
 impl<const W: usize> Piece<W> {
@@ -355,6 +337,7 @@ impl<const W: usize> Piece<W> {
         Self {
             index: 0,
             weights: 0,
+            takes: 0,
             sites: SiteBatch {
                 chrom: Chrom::Number(0),
                 pos: Vec::new(),
@@ -384,41 +367,97 @@ impl<const W: usize> Piece<W> {
             + self.dose_terms.capacity() * size_of::<DoseTerm>()
     }
 
-    /// Takes the `rows` of `batch`, with the calls of `cohort` alone, out of `people`.
-    fn take(&mut self, batch: &SiteBatch<'_>, rows: Range<usize>, cohort: &Cohort, people: usize) {
-        let sites = &mut self.sites;
-        sites.chrom.clone_from(&batch.chrom);
-        sites.pos.clear();
-        sites.pos.extend_from_slice(&batch.pos[rows.clone()]);
-        sites.record.clear();
-        sites.record.extend_from_slice(&batch.record[rows.clone()]);
-        sites.declared.clear();
-        sites.declared.extend_from_slice(&batch.declared[rows.clone()]);
-        sites.alleles = Alleles::default();
-        for row in rows.clone() {
-            let (first, second) = batch.alleles.get(row);
-            sites.alleles.push(first, second);
-        }
+    /// Lets go of its rows, to hold others at `index`.
+    fn clear(&mut self, index: usize) {
+        (self.index, self.weights, self.takes) = (index, 0, 0);
+        self.sites.pos.clear();
+        self.sites.record.clear();
+        self.sites.declared.clear();
+        self.sites.alleles = Alleles::default();
         self.calls.clear();
         self.digits.clear();
-        match &batch.calls {
-            Calls::Hard { bytes, stride } => {
-                let row_bytes = cohort.row_bytes();
-                renew(&mut self.calls, rows.len() * row_bytes, 0);
-                self.calls
+    }
+
+    /// Whether the rows of `batch` are to follow its own, in a piece of at most `bytes`.
+    fn goes_on(&self, batch: &SiteBatch<'_>, bytes: usize) -> bool {
+        let (dosed, takes) = match &batch.calls {
+            Calls::Hard { bytes, .. } => (false, bytes.len()),
+            Calls::Dosed { digits } => (true, size_of_val(&digits[..])),
+        };
+        takes < bytes / PIECE_SHARE && self.sites.chrom == batch.chrom && self.digits.is_empty() != dosed
+    }
+
+    /// Finds the sites of `batch` from row `start` on that it has room for, so that it takes no more than
+    /// `bytes`, unless its one site does, and counts the weights at their positions and before them.
+    /// `weights` are those from there on, and `cost` what one of them takes when planned.
+    fn fit(
+        &mut self,
+        batch: &SiteBatch<'_>,
+        start: usize,
+        weights: &[Weight],
+        [row_bytes, cost, bytes]: [usize; 3],
+    ) -> (Range<usize>, usize) {
+        let chromosome = batch.chrom.number();
+        let (mut end, mut passed) = (start, 0usize);
+        for site in batch.pos[start..].chunk_by(|a, b| a == b) {
+            let here = chromosome.map_or(0, |chromosome| {
+                let key = (chromosome, site[0]);
+                weights[passed..].iter().take_while(|weight| weight.key() <= key).count()
+            });
+            // The join may make a row of each of the site's, and one more, and as many again for the
+            // unlike copies.
+            let unlike = weights[passed..passed + here].iter().any(|weight| weight.factor == Factor::Unlike);
+            let rows = (1 + usize::from(unlike)) * if site.len() > 1 { 2 * site.len() + 1 } else { 1 };
+            let takes = rows * row_bytes + here * cost;
+            let held = self.sites.len() + end - start;
+            if held > 0 && (self.takes + takes > bytes || held + site.len() > MAX_PIECE_ROWS) {
+                break;
+            }
+            (end, passed) = (end + site.len(), passed + here);
+            self.takes += takes;
+        }
+        self.weights += passed as u64;
+        (start..end, passed)
+    }
+
+    /// Adds the `rows` of `batch`, with the calls of `cohort` alone, out of `people`. A batch that is all
+    /// its own and everyone's is not copied. The calls take `bytes` at most.
+    fn take(&mut self, batch: &mut SiteBatch<'_>, rows: Range<usize>, cohort: &Cohort, people: usize, bytes: usize) {
+        let whole = self.sites.is_empty() && rows.len() == batch.len() && matches!(cohort.pick, Pick::Everyone);
+        match &mut batch.calls {
+            Calls::Hard { bytes: Cow::Owned(codes), stride } if whole && *stride == cohort.row_bytes() => {
+                self.calls = std::mem::take(codes);
+            }
+            Calls::Dosed { digits: Cow::Owned(digits) } if whole => self.digits = std::mem::take(digits),
+            Calls::Hard { bytes: codes, stride } => {
+                let (held, row_bytes) = (self.calls.len(), cohort.row_bytes());
+                widen(&mut self.calls, rows.len() * row_bytes, bytes);
+                self.calls.resize(held + rows.len() * row_bytes, 0);
+                self.calls[held..]
                     .par_chunks_exact_mut(row_bytes)
-                    .zip(bytes[rows.start * stride..rows.end * stride].par_chunks_exact(*stride))
-                    .with_min_len((1 << 18) / *stride + 1)
+                    .zip(codes[rows.start * *stride..rows.end * *stride].par_chunks_exact(*stride))
+                    .with_min_len(PACK_BYTES / *stride + 1)
                     .for_each(|(packed, stored)| cohort.pack(&stored[cohort.start..], packed));
             }
             Calls::Dosed { digits } => {
-                renew(&mut self.digits, rows.len() * cohort.count, 0);
-                self.digits
+                let held = self.digits.len();
+                widen(&mut self.digits, rows.len() * cohort.count, bytes / size_of::<i32>());
+                self.digits.resize(held + rows.len() * cohort.count, 0);
+                self.digits[held..]
                     .par_chunks_exact_mut(cohort.count)
                     .zip(digits[rows.start * people..rows.end * people].par_chunks_exact(people))
-                    .with_min_len((1 << 16) / people + 1)
+                    .with_min_len(PACK_BYTES / (people * size_of::<i32>()) + 1)
                     .for_each(|(kept, all)| cohort.gather(all, kept));
             }
+        }
+        let sites = &mut self.sites;
+        sites.chrom.clone_from(&batch.chrom);
+        sites.pos.extend_from_slice(&batch.pos[rows.clone()]);
+        sites.record.extend_from_slice(&batch.record[rows.clone()]);
+        sites.declared.extend_from_slice(&batch.declared[rows.clone()]);
+        for row in rows {
+            let (first, second) = batch.alleles.get(row);
+            sites.alleles.push(first, second);
         }
     }
 
@@ -488,7 +527,10 @@ impl<const W: usize> Piece<W> {
 
     /// Puts together the rows of dosages that add to each band of a score.
     fn plan_doses(&mut self, terms: &[Term], scorer: &Scorer<'_, W>) {
-        let lacks: Vec<bool> = self.digits.par_chunks_exact(scorer.people).map(|row| row.contains(&MISSING)).collect();
+        // Whole stretches at a time, which vector registers compare.
+        let lacks = |stretch: &[i32]| stretch.iter().fold(false, |lacks, &dosage| lacks | (dosage == MISSING));
+        let lacks: Vec<bool> =
+            self.digits.chunks_exact(scorer.people).map(|row| row.chunks(1024).any(lacks)).collect();
         let columns = scorer.columns;
         let mut placed: Vec<(usize, usize, &Term, i128)> = terms
             .iter()
@@ -1232,8 +1274,10 @@ impl<'c> Sums<'c> {
                 });
             }
             drop(free_tx);
-            let mut index = 0;
-            source.for_each_batch(Some(&wanted), SOURCE_BYTES, &mut |batch| {
+            let mut pieces = 0;
+            // The piece that has room yet.
+            let mut open: Option<Piece<W>> = None;
+            source.for_each_batch(Some(&wanted), SOURCE_BYTES, &mut |mut batch| {
                 let row_bytes = match &batch.calls {
                     Calls::Hard { .. } => row_bytes,
                     Calls::Dosed { .. } => dosage_bytes,
@@ -1244,21 +1288,37 @@ impl<'c> Sums<'c> {
                 let from = batch.chrom.number().map_or(weights.len(), |chromosome| {
                     weights.partition_point(|weight| weight.key() < (chromosome, *first))
                 });
-                for (rows, held) in cut(&batch, &weights[from..], row_bytes, cost, shape.piece_bytes) {
-                    let mut piece = free_rx.recv().map_err(|_| {
-                        PipelineError::Compute("A scoring thread ended before the genotypes did.".to_string())
-                    })?;
-                    if piece.room() > 2 * shape.piece_bytes {
-                        let mut large = std::mem::replace(&mut piece, Piece::new(columns));
-                        piece.tally.absorb(&mut large.tally);
+                let mut weights = &weights[from..];
+                let mut start = 0;
+                while start < batch.len() {
+                    let mut piece = match open.take() {
+                        Some(piece) if piece.goes_on(&batch, shape.piece_bytes) => piece,
+                        full => {
+                            let _ = full.map(|piece| packed_tx.send(piece));
+                            let mut piece = free_rx.recv().map_err(|_| {
+                                PipelineError::Compute("A scoring thread ended before the genotypes did.".to_string())
+                            })?;
+                            if piece.room() > 2 * shape.piece_bytes {
+                                let mut large = std::mem::replace(&mut piece, Piece::new(columns));
+                                piece.tally.absorb(&mut large.tally);
+                            }
+                            piece.clear(pieces);
+                            pieces += 1;
+                            piece
+                        }
+                    };
+                    let (rows, passed) = piece.fit(&batch, start, weights, [row_bytes, cost, shape.piece_bytes]);
+                    (start, weights) = (rows.end, &weights[passed..]);
+                    piece.take(&mut batch, rows, cohort, everyone, shape.piece_bytes);
+                    if start < batch.len() {
+                        let _ = packed_tx.send(piece);
+                    } else {
+                        open = Some(piece);
                     }
-                    (piece.index, piece.weights) = (index, held);
-                    index += 1;
-                    piece.take(&batch, rows, cohort, everyone);
-                    let _ = packed_tx.send(piece);
                 }
                 Ok(())
             })?;
+            let _ = open.map(|piece| packed_tx.send(piece));
             drop(packed_tx);
             for mut piece in free_rx {
                 tally.absorb(&mut piece.tally);
@@ -1439,12 +1499,15 @@ mod tests {
         }
 
         fn batch(&self, rows: &[&(u32, &'static str, Vec<u8>)]) -> SiteBatch<'static> {
-            let stride = self.samples.len().div_ceil(4);
+            // Some have rows of whole words, as the engine wants them.
+            let bytes = self.samples.len().div_ceil(4);
+            let stride = if rows[0].0 % 2 == 0 { bytes } else { bytes.next_multiple_of(8) };
             let mut alleles = Alleles::default();
             let (mut bytes, mut digits) = (Vec::new(), Vec::new());
             for (_, second, codes) in rows {
                 alleles.push("A", second);
                 bytes.extend(codes.chunks(4).map(|four| four.iter().rev().fold(0u8, |byte, code| byte << 2 | code)));
+                bytes.resize(alleles.len() * stride, 0);
                 digits.extend(codes.iter().map(|&code| match code {
                     1 => MISSING,
                     code => i32::from(code).saturating_sub(1).max(0) * one(self.unit),
@@ -1621,7 +1684,7 @@ mod tests {
         weights.sort_by_key(Weight::key);
         let columns = columns_of(&weights, scores, given.unit);
         let all: Vec<_> = given.rows.iter().collect();
-        let whole = given.batch(&all);
+        let mut whole = given.batch(&all);
         let cohort = Cohort::everyone(people);
         let most = 256 << 10;
         for dispatch in [Dispatch::Decide, Dispatch::Dense, Dispatch::Sparse] {
@@ -1629,17 +1692,18 @@ mod tests {
             let (matches, mut counts) = (Matches::new(&join, given.unit), join.counts());
             let scorer = Scorer::<8> { columns: &columns, people, row_bytes: cohort.row_bytes(), dispatch };
             let mut piece = Piece::<8>::new(&columns);
-            let (mut rows, mut passed) = (0, 0);
-            for (range, held) in cut(&whole, &weights, cohort.row_bytes(), weight_cost(&columns, 8), most) {
-                assert_eq!(range.start, rows);
-                (rows, passed) = (range.end, passed + held);
-                piece.take(&whole, range, &cohort, people);
+            let (mut row, mut passed) = (0, 0);
+            while row < whole.len() {
+                let (rows, held) =
+                    piece.fit(&whole, row, &weights[passed..], [cohort.row_bytes(), weight_cost(&columns, 8), most]);
+                assert!(rows.start == row && !rows.is_empty());
+                (row, passed) = (rows.end, passed + held);
+                piece.take(&mut whole, rows, &cohort, people, most);
                 piece.plan(&matches, &mut counts, &scorer);
-                piece.index += 1;
-                assert!(piece.room() <= 2 * most, "{} bytes at row {rows}, {dispatch:?}", piece.room());
+                piece.clear(piece.index + 1);
+                assert!(piece.room() <= 2 * most, "{} bytes at row {row}, {dispatch:?}", piece.room());
             }
-            assert_eq!(rows, whole.len());
-            assert!(passed as usize <= weights.len());
+            assert!(passed <= weights.len());
         }
     }
 }
