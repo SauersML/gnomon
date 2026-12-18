@@ -4,9 +4,8 @@ mod cloud;
 mod http;
 mod variants;
 
-pub use cloud::list_cloud_objects;
 pub(crate) use http::stream;
-pub(crate) use variants::{has_variant_extension, list_variant_paths};
+pub(crate) use variants::{has_variant_extension, list_folder, list_variant_paths};
 
 use crate::pipeline_error::PipelineError;
 use crate::range_fetch::SegmentFetch;
@@ -15,11 +14,6 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Once;
-
-/// True for a PLINK 2 genotype table (`.pgen`), local or remote.
-pub fn is_pgen_path(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "pgen")
-}
 
 /// Bytes that can be read from any place, such as those of a `.pgen`.
 pub(crate) trait ByteRangeSource: Send + Sync {

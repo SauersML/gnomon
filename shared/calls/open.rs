@@ -1,27 +1,51 @@
 //! Opens genotypes by the path that names them.
 
 use super::{BedCalls, CallSource, PgenCalls, VariantCalls};
-use crate::files::{has_variant_extension, list_variant_paths};
+use crate::files::{has_variant_extension, is_gcs_path, is_remote_path, list_folder, open_object};
 use crate::filters::no_filter;
 use crate::pipeline_error::PipelineError;
+use crate::reader::VariantFile;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// What a path names.
+/// What a path names: genotypes of one kind.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Named {
+pub enum Named {
     /// PLINK 1 filesets, by their prefixes.
     Bed(Vec<PathBuf>),
     /// PLINK 2 filesets, by their prefixes.
     Pgen(Vec<PathBuf>),
-    /// A VCF or BCF file, or a directory or a Cloud Storage prefix that holds some.
+    /// A VCF or BCF file, or a folder with some.
     Variants(PathBuf),
 }
 
-/// Opens the hard calls of the genotypes at `path`, local or remote: a PLINK 1 or PLINK 2 fileset
-/// by any of its files or by its prefix, or a VCF or BCF file. A directory is one cohort, split
-/// over its VCF and BCF files or, when it holds none, over its PLINK 1 filesets, or else over its PLINK 2
-/// ones. The calls of records that failed a filter are missing when `failed_missing`, which PLINK 1 filesets
-/// cannot say.
+impl Named {
+    /// Whether its records say which filters they failed.
+    pub fn has_filter(&self) -> bool {
+        !matches!(self, Self::Bed(_))
+    }
+
+    /// Opens its hard calls.
+    pub fn open_hard_calls(&self) -> Result<Box<dyn CallSource>, PipelineError> {
+        self.open(false, PgenCalls::hard_calls, VariantCalls::hard_calls)
+    }
+
+    fn open(
+        &self,
+        failed_missing: bool,
+        pgen: fn(PgenCalls) -> PgenCalls,
+        variants: fn(VariantCalls) -> VariantCalls,
+    ) -> Result<Box<dyn CallSource>, PipelineError> {
+        Ok(match self {
+            Self::Bed(prefixes) => Box::new(BedCalls::open(prefixes)?),
+            Self::Pgen(prefixes) => Box::new(pgen(PgenCalls::open(prefixes)?).failed_calls_missing(failed_missing)),
+            Self::Variants(path) => Box::new(variants(VariantCalls::open(path)?).failed_calls_missing(failed_missing)),
+        })
+    }
+}
+
+/// Opens the hard calls of the genotypes that `path` names. The calls of records that failed a filter are
+/// missing when `failed_missing`, which PLINK 1 filesets cannot say.
 pub fn open_hard_calls(path: &Path, failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
     open(path, failed_missing, PgenCalls::hard_calls, VariantCalls::hard_calls)
 }
@@ -38,68 +62,154 @@ fn open(
     pgen: fn(PgenCalls) -> PgenCalls,
     variants: fn(VariantCalls) -> VariantCalls,
 ) -> Result<Box<dyn CallSource>, PipelineError> {
-    Ok(match named(path)? {
-        Named::Bed(_) if failed_missing => return Err(PipelineError::Compute(no_filter(path))),
-        Named::Bed(prefixes) => Box::new(BedCalls::open(&prefixes)?),
-        Named::Pgen(prefixes) => Box::new(pgen(PgenCalls::open(&prefixes)?).failed_calls_missing(failed_missing)),
-        Named::Variants(path) => Box::new(variants(VariantCalls::open(&path)?).failed_calls_missing(failed_missing)),
-    })
+    let named = named(path)?;
+    if failed_missing && !named.has_filter() {
+        return Err(PipelineError::Compute(no_filter(path)));
+    }
+    named.open(failed_missing, pgen, variants)
 }
 
-/// What `path`, local or remote, names, by what lies there.
-pub(crate) fn named(path: &Path) -> Result<Named, PipelineError> {
-    if path.is_dir() {
-        let [beds, pgens] = [filesets_in(path, "bed")?, filesets_in(path, "pgen")?];
-        return Ok(if list_variant_paths(path).is_ok() || beds.is_empty() && pgens.is_empty() {
-            Named::Variants(path.to_path_buf())
-        } else if beds.is_empty() {
-            Named::Pgen(pgens)
-        } else {
-            Named::Bed(beds)
-        });
-    }
+/// What `path`, local or remote, names: a VCF or BCF file by its name, a PLINK 1 or PLINK 2 fileset by any
+/// of its files or by its prefix, or what [`in_folder`] finds in a folder. A prefix that both kinds of
+/// fileset share names the PLINK 1 one.
+pub fn named(path: &Path) -> Result<Named, PipelineError> {
     let text = path.to_string_lossy().to_ascii_lowercase();
-    let remote = text.contains("://");
-    if has_variant_extension(path) || (remote && [".bgz", "/", "/*"].iter().any(|end| text.ends_with(end))) {
+    if path.is_dir() || is_gcs_path(path) && (text.ends_with('/') || text.ends_with("/*")) {
+        return in_folder(path, &list_folder(path)?, lists_people);
+    }
+    let remote = is_remote_path(path);
+    if has_variant_extension(path) || remote && text.ends_with(".bgz") {
         return Ok(Named::Variants(path.to_path_buf()));
     }
+    // A server is asked for a small file, in case it can only send whole ones.
     let member = |extension: &str| PathBuf::from(format!("{}.{extension}", path.display()));
-    Ok(match text.rsplit('.').next() {
-        Some("pgen" | "pvar" | "psam") => Named::Pgen(vec![path.with_extension("")]),
+    let asked = if remote { ["bim", "pvar"] } else { ["bed", "pgen"] };
+    let [first, second] = asked.map(member);
+    let named = match text.rsplit('.').next() {
         Some("bed" | "bim" | "fam") => Named::Bed(vec![path.with_extension("")]),
-        // A prefix that both kinds of fileset share names the PLINK 1 one, as it does for a score.
-        _ if !remote && !member("bed").is_file() && member("pgen").is_file() => Named::Pgen(vec![path.to_path_buf()]),
-        _ => Named::Bed(vec![path.to_path_buf()]),
-    })
+        Some("pgen" | "pvar" | "psam") => Named::Pgen(vec![path.with_extension("")]),
+        _ if is_there(&first)? => Named::Bed(vec![path.to_path_buf()]),
+        _ if is_there(&second)? => Named::Pgen(vec![path.to_path_buf()]),
+        _ if remote => {
+            return Err(PipelineError::Io(format!("There is neither '{}' nor '{}'.", first.display(), second.display())));
+        }
+        _ => {
+            let problem = if path.exists() { "this file is not named as one with genotypes" } else { "no such file or PLINK/PGEN fileset" };
+            return Err(PipelineError::Io(format!(
+                "{problem}: {}. Genotypes are a PLINK fileset (.bed/.bim/.fam or .pgen/.pvar/.psam), a VCF (.vcf, .vcf.gz), a BCF (.bcf), a folder of these, or a consumer (DTC) text file (.txt or .csv, also as .gz or .zip).",
+                path.display()
+            )));
+        }
+    };
+    // What a remote fileset lacks its server says when it is opened.
+    if remote { Ok(named) } else { complete(path, named, Path::is_file) }
 }
 
-/// The prefixes of the filesets in `directory` whose genotypes are in a `.table`, chromosome 2 ahead of
-/// chromosome 10.
-fn filesets_in(directory: &Path, table: &str) -> Result<Vec<PathBuf>, PipelineError> {
-    let failed = |err| PipelineError::Io(format!("Unable to list {}: {err}", directory.display()));
-    let mut prefixes = Vec::new();
-    for entry in std::fs::read_dir(directory).map_err(failed)? {
-        let path = entry.map_err(failed)?.path();
-        if path.extension().is_some_and(|end| end == table) && path.is_file() {
-            prefixes.push(path.with_extension(""));
+/// `named`, which `path` names, unless a file of its filesets is not there.
+fn complete(path: &Path, named: Named, is_there: impl Fn(&Path) -> bool) -> Result<Named, PipelineError> {
+    let (prefixes, members) = match &named {
+        Named::Bed(prefixes) => (prefixes, ["bed", "bim", "fam"]),
+        Named::Pgen(prefixes) => (prefixes, ["pgen", "pvar", "psam"]),
+        Named::Variants(_) => return Ok(named),
+    };
+    let files_of = |prefix: &PathBuf| members.map(|member| PathBuf::from(format!("{}.{member}", prefix.display())));
+    let missing = prefixes.iter().flat_map(files_of).find(|file| !is_there(file));
+    match missing {
+        None => Ok(named),
+        Some(missing) => Err(PipelineError::Io(format!(
+            "'{}' does not name a complete PLINK fileset (.bed/.bim/.fam or .pgen/.pvar/.psam): there is no '{}'.",
+            path.display(),
+            missing.display()
+        ))),
+    }
+}
+
+/// Whether there is a file at `member`. A server that does not answer leaves open which genotypes a prefix
+/// means.
+fn is_there(member: &Path) -> Result<bool, PipelineError> {
+    if !is_remote_path(member) {
+        return Ok(member.is_file());
+    }
+    match open_object(member, 0) {
+        Ok(_) => Ok(true),
+        Err(PipelineError::NotFound(_)) => Ok(false),
+        Err(error) => Err(PipelineError::Io(format!(
+            "Which fileset is meant is not known, since '{}' could not be asked for. A .bed or .pgen file given by its whole name is taken without asking. {error}",
+            member.display()
+        ))),
+    }
+}
+
+/// Whether the VCF or BCF at `path` has people, and is not a list of sites.
+fn lists_people(path: &Path) -> Result<bool, PipelineError> {
+    let file = VariantFile::open(path).map_err(|error| PipelineError::Io(error.to_string()))?;
+    Ok(file.sample_names().next().is_some())
+}
+
+/// The genotypes among the `files` of `folder`, which are one cohort: its VCF and BCF files or, when it has
+/// none, its PLINK 1 filesets, or else its PLINK 2 ones, chromosome 2 ahead of chromosome 10. Says what it
+/// leaves out. Beside filesets, VCFs without people are no genotypes, and nor is a .bed that has neither a
+/// .bim nor a .fam, which lists intervals.
+fn in_folder(
+    folder: &Path,
+    files: &[PathBuf],
+    lists_people: impl Fn(&Path) -> Result<bool, PipelineError>,
+) -> Result<Named, PipelineError> {
+    let there: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+    let filesets = |table: &str, others: [&str; 2]| {
+        let tables = files.iter().filter(|file| file.extension().is_some_and(|end| end == table));
+        let of_filesets = tables.filter(|file| others.iter().any(|other| there.contains(&*file.with_extension(other))));
+        let mut prefixes: Vec<PathBuf> = of_filesets.map(|file| file.with_extension("")).collect();
+        prefixes.sort_by(|a, b| natord::compare(&a.to_string_lossy(), &b.to_string_lossy()));
+        prefixes
+    };
+    let (beds, pgens) = (filesets("bed", ["bim", "fam"]), filesets("pgen", ["pvar", "psam"]));
+    let mut variants: Vec<&PathBuf> = files.iter().filter(|file| has_variant_extension(file)).collect();
+    if !(beds.is_empty() && pgens.is_empty()) {
+        // The headers are read up to the first with people.
+        let mut listed = variants.iter().map(|file| lists_people(file));
+        if listed.find(|listed| !matches!(listed, Ok(false))).transpose()?.is_none() {
+            variants.clear();
         }
     }
-    prefixes.sort_by(|a, b| natord::compare(&a.to_string_lossy(), &b.to_string_lossy()));
-    Ok(prefixes)
+    let kinds = [("VCF or BCF", variants.len()), (".bed", beds.len()), (".pgen", pgens.len())];
+    let mut there_are = kinds.into_iter().filter(|&(_, count)| count > 0);
+    let Some((read, count)) = there_are.next() else {
+        return Err(PipelineError::Io(format!(
+            "There is no VCF or BCF file and no PLINK fileset (.bed/.bim/.fam or .pgen/.pvar/.psam) in {}.",
+            folder.display()
+        )));
+    };
+    for (left, others) in there_are {
+        eprintln!("> {}: reading its {read} files ({count}), and not its {left} files ({others}).", folder.display());
+    }
+    let named = match read {
+        ".bed" => Named::Bed(beds),
+        ".pgen" => Named::Pgen(pgens),
+        _ => Named::Variants(folder.to_path_buf()),
+    };
+    complete(folder, named, |file| there.contains(file))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reader::tests::serve;
 
     #[test]
     fn a_path_names_what_lies_there() {
         let dir = tempfile::tempdir().expect("tempdir");
         let at = |name: &str| dir.path().join(name);
-        let touch = |name: &str| std::fs::write(at(name), "").expect("write");
+        let write = |name: &str, text: &str| std::fs::write(at(name), text).expect("write");
         let of = |path: PathBuf| named(&path).expect("named");
-        for name in ["a.chr10.bed", "a.chr2.bed", "b.v1.pgen", "both.bed", "both.pgen"] {
-            touch(name);
+        let refused = |path: PathBuf, reason: &str| {
+            let refusal = named(&path).expect_err(reason).to_string();
+            assert!(refusal.contains(reason), "{refusal}");
+        };
+        for (prefix, members) in
+            [("a.chr10", "bed bim fam"), ("a.chr2", "bed bim fam"), ("b.v1", "pgen pvar psam"), ("both", "bed bim fam pgen pvar psam")]
+        {
+            members.split(' ').for_each(|member| write(&format!("{prefix}.{member}"), ""));
         }
         let beds = |names: &[&str]| Named::Bed(names.iter().map(|name| at(name)).collect());
 
@@ -110,15 +220,56 @@ mod tests {
         assert_eq!(of(at("both")), beds(&["both"]));
         assert_eq!(of(at("b.v1")), Named::Pgen(vec![at("b.v1")]));
         assert_eq!(of(at("b.v1.psam")), Named::Pgen(vec![at("b.v1")]));
+        // Neither intervals nor sites without people are genotypes.
+        write("targets.bed", "");
+        write("notes.md", "");
+        let sites = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO";
+        write("sites.vcf", &format!("{sites}\n"));
         assert_eq!(of(dir.path().to_path_buf()), beds(&["a.chr2", "a.chr10", "both"]));
-        touch("calls.vcf.gz");
-        assert_eq!(of(at("calls.vcf.gz")), Named::Variants(at("calls.vcf.gz")));
+        refused(at("nothing"), "no such file");
+        refused(at("notes.md"), "not named as one with genotypes");
+        refused(at("targets"), "there is no");
+        write("a.chr3.bed", "");
+        write("a.chr3.bim", "");
+        refused(dir.path().to_path_buf(), "a.chr3.fam");
+        write("calls.vcf", &format!("{sites}\tFORMAT\tP0\n"));
+        assert_eq!(of(at("calls.vcf")), Named::Variants(at("calls.vcf")));
         assert_eq!(of(dir.path().to_path_buf()), Named::Variants(dir.path().to_path_buf()));
-        for remote in ["gs://bucket/cohort/", "gs://bucket/cohort/*", "https://host/calls.BCF"] {
-            assert_eq!(of(PathBuf::from(remote)), Named::Variants(PathBuf::from(remote)));
-        }
-        let prefix = PathBuf::from("gs://bucket/cohort.chr2");
-        assert_eq!(of(PathBuf::from("gs://bucket/cohort.chr2.bed")), Named::Bed(vec![prefix.clone()]));
-        assert_eq!(of(prefix.clone()), Named::Bed(vec![prefix]));
+        // These are not there to be asked for.
+        let remote = |name: &str| PathBuf::from(format!("http://127.0.0.1:1/{name}"));
+        assert_eq!(of(remote("calls.BCF")), Named::Variants(remote("calls.BCF")));
+        assert_eq!(of(remote("cohort.chr2.fam")), Named::Bed(vec![remote("cohort.chr2")]));
+        assert_eq!(of(remote("cohort.chr2.pvar")), Named::Pgen(vec![remote("cohort.chr2")]));
+    }
+
+    #[test]
+    fn a_folder_of_a_bucket_holds_one_kind_of_genotypes() {
+        let folder = Path::new("gs://bucket/cohort/*");
+        let files = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|name| Path::new("gs://bucket/cohort").join(name)).collect() };
+        let of = |names: &[&str], people: bool| in_folder(folder, &files(names), |_| Ok(people));
+        let pgens = ["sites/all.vcf.gz", "targets.bed", "c10.pgen", "c10.pvar", "c10.psam", "parts/c2.pgen", "parts/c2.pvar", "parts/c2.psam"];
+        assert_eq!(of(&pgens, false).expect("filesets"), Named::Pgen(files(&["c10", "parts/c2"])));
+        assert_eq!(of(&pgens, true).expect("a VCF"), Named::Variants(folder.to_path_buf()));
+        let refusal = of(&pgens[..4], false).expect_err("no .psam").to_string();
+        assert!(refusal.contains("there is no 'gs://bucket/cohort/c10.psam'"), "{refusal}");
+        of(&["README", "targets.bed"], true).expect_err("no genotypes");
+    }
+
+    /// A prefix with 404 in it, so that no message can pass for the server's answer.
+    #[test]
+    fn a_remote_prefix_means_a_pgen_only_where_there_is_no_bim() {
+        let served = |files: &[&'static str]| {
+            let files = files.iter().map(|&name| (name, b"1 v 0 1 A G\n".to_vec())).collect();
+            PathBuf::from(format!("{}/cohort404", serve(files, true).0))
+        };
+        let both = served(&["/cohort404.bim", "/cohort404.pvar"]);
+        assert_eq!(named(&both).expect("both"), Named::Bed(vec![both]));
+        let pgen = served(&["/cohort404.pvar"]);
+        assert_eq!(named(&pgen).expect("a .pgen"), Named::Pgen(vec![pgen]));
+        let neither = named(&served(&[])).expect_err("neither").to_string();
+        assert!(neither.starts_with("There is neither") && neither.contains("cohort404.pvar"), "{neither}");
+        // Nobody listens there, so whether it has a .bim is not known.
+        let unknown = named(Path::new("http://127.0.0.1:1/cohort404")).expect_err("no answer").to_string();
+        assert!(unknown.contains("could not be asked for") && unknown.contains("cohort404.bim"), "{unknown}");
     }
 }

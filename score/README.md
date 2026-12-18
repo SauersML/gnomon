@@ -4,12 +4,15 @@
 gnomon score PGS003725 cohort                    # a score of the PGS Catalog
 gnomon score my_score.txt cohort                 # a score file of your own, or a directory of them
 gnomon score PGS003725 cohort --keep keep.txt    # only the people in keep.txt, one ID (IID) a line
-gnomon score PGS003725 'gs://BUCKET/plink/*'     # every fileset there, read without a copy
+gnomon score PGS003725 'gs://BUCKET/plink/*'     # all genotypes there, read without a copy
 ```
 
 `cohort` is a prefix: its `.bed` fileset is scored, or its `.pgen` fileset when there is no `.bed`.
-Name one of the files, such as `cohort.pgen --build 38`, to choose yourself. For a bucket whose
-readers pay, set `GOOGLE_PROJECT` to the project that is billed.
+Name one of the files, such as `cohort.pgen --build 38`, to choose yourself. A folder, here or in a
+bucket with the folders in it, is one cohort: its VCF and BCF files are scored, or its `.bed` filesets
+when it has none, or else its `.pgen` filesets, and the run says what it leaves out. Beside filesets a
+VCF without people, such as a list of sites, does not count. Every command reads the same of a folder.
+For a bucket whose readers pay, set `GOOGLE_PROJECT` to the project that is billed.
 
 The front page says how to [install gnomon](../README.md#installation), and
 [`examples/risk/`](../examples/risk/) goes on from a score to a risk.

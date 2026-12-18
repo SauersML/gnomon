@@ -38,7 +38,7 @@ pub(super) fn open(uri: &str, first_len: usize) -> Result<OpenedObject, Pipeline
 }
 
 /// The objects whose addresses start with `uri`, each by its own.
-pub fn list_cloud_objects(uri: &str) -> Result<Vec<String>, PipelineError> {
+pub(super) fn list_cloud_objects(uri: &str) -> Result<Vec<String>, PipelineError> {
     STORAGE.list(uri)
 }
 

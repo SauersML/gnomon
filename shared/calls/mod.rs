@@ -20,8 +20,8 @@ pub(crate) mod written;
 
 pub use bed::BedCalls;
 pub(crate) use numbered::{NumberedRows, RowCalls};
-pub use open::open_hard_calls;
-pub(crate) use open::{Named, named, open_to_project};
+pub(crate) use open::open_to_project;
+pub use open::{Named, named, open_hard_calls};
 pub use pgen::PgenCalls;
 pub(crate) use rows::listed_variants;
 pub use variants::{Progress, Share, VariantCalls};

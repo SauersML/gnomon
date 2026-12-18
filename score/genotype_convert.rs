@@ -42,19 +42,6 @@ const GRCH38_SOURCES: &[&str] = &[
     "https://ilmn-dragen-giab-samples.s3.amazonaws.com/FASTA/hg38.fa",
 ];
 
-/// Supported input formats for genotype data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InputFormat {
-    /// PLINK binary format (.bed/.bim/.fam)
-    Plink,
-    /// Variant Call Format text (.vcf, .vcf.gz)
-    Vcf,
-    /// Binary Call Format (.bcf)
-    Bcf,
-    /// Direct-to-consumer text format (23andMe, AncestryDNA, etc.)
-    Dtc,
-}
-
 fn to_convert_sex(sex: Sex) -> convert_genome::cli::Sex {
     match sex {
         Sex::Male => convert_genome::cli::Sex::Male,
@@ -80,80 +67,10 @@ pub fn without_format_extension(path: &Path) -> PathBuf {
         )
 }
 
-/// The format of the genotypes at `path`, or an error that names the formats there are.
-pub fn require_input_format(path: &Path) -> Result<InputFormat, String> {
-    detect_input_format(path).ok_or_else(|| {
-        format!(
-            "Could not determine input format for '{}'. Expected PLINK (.bed/.bim/.fam or .pgen/.pvar/.psam), VCF (.vcf, .vcf.gz), BCF (.bcf), or consumer (DTC) text (.txt or .csv, also as .gz or .zip).",
-            path.display()
-        )
-    })
-}
-
-/// Detects the input format based on file extension.
-///
-/// Returns `None` if the format cannot be determined.
-pub fn detect_input_format(path: &Path) -> Option<InputFormat> {
-    let path_str = path.to_string_lossy().to_lowercase();
-
-    // Check for PLINK format (by extension or existence of the fileset).
-    // `.pgen` is PLINK 2's genotype table and is read through the same path.
-    if path_str.ends_with(".bed") || path_str.ends_with(".pgen") {
-        return Some(InputFormat::Plink);
-    }
-
-    // Remote PLINK directories cannot be inspected with `Path::exists`. The score
-    // resolver validates every discovered bed/bim/fam or pgen/pvar/psam triad after
-    // format dispatch, so a GCS directory is unambiguously the multi-fileset PLINK
-    // form accepted by `gnomon score`.
-    if path_str.starts_with("gs://") && (path_str.ends_with('/') || path_str.ends_with("/*")) {
-        return Some(InputFormat::Plink);
-    }
-
-    // Check for DTC text format (must check before PLINK prefix detection)
-    if path_str.ends_with(".zip") || CONSUMER_TEXT.iter().any(|extension| path_str.ends_with(extension)) {
-        return Some(InputFormat::Dtc);
-    }
-
-    // Check if it's a prefix pointing to a PLINK fileset, of either version.
-    let is_vcf = [".vcf", ".vcf.gz", ".vcf.bgz"].iter().any(|extension| path_str.ends_with(extension));
-    if !is_vcf && !path_str.ends_with(".bcf") {
-        // Not `with_extension`: a prefix may carry dots of its own
-        // (`acaf_threshold.chr22`), which that would truncate.
-        let stem =
-            crate::score::filesets::strip_fileset_extension(&path.to_string_lossy()).to_string();
-        let exists = |ext: &str| Path::new(&format!("{stem}.{ext}")).exists();
-        if (exists("bed") && exists("bim") && exists("fam"))
-            || (exists("pgen") && exists("pvar") && exists("psam"))
-        {
-            return Some(InputFormat::Plink);
-        }
-    }
-
-    // Check for VCF format
-    if is_vcf {
-        return Some(InputFormat::Vcf);
-    }
-
-    // Check for BCF format
-    if path_str.ends_with(".bcf") {
-        return Some(InputFormat::Bcf);
-    }
-
-    // A directory holds PLINK filesets, or the VCF and BCF parts of one cohort.
-    if path.is_dir() {
-        let holds_filesets = fs::read_dir(path).ok()?.flatten().any(|entry| {
-            let entry = entry.path();
-            entry.extension().is_some_and(|extension| extension == "bed" || extension == "pgen")
-        });
-        return Some(if !holds_filesets && crate::files::list_variant_paths(path).is_ok() {
-            InputFormat::Vcf
-        } else {
-            InputFormat::Plink
-        });
-    }
-
-    None
+/// Whether `path` is named as a consumer (DTC) text file is.
+pub fn is_consumer_text(path: &Path) -> bool {
+    let name = path.to_string_lossy().to_ascii_lowercase();
+    name.ends_with(".zip") || CONSUMER_TEXT.iter().any(|extension| name.ends_with(extension))
 }
 
 /// Returns the gnomon cache directory (~/.gnomon or fallback to current dir)
@@ -420,18 +337,17 @@ impl ConvertOptions<'_> {
     }
 }
 
-/// The prefix of the PLINK fileset at `input`, or of the one that its VCF, BCF or DTC file is converted to.
+/// The prefix of the PLINK fileset that the VCF, BCF or consumer (DTC) text file at `input` is converted to.
 pub fn ensure_plink_format(input: &Path, options: &ConvertOptions<'_>) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
-    let format = match require_input_format(input)? {
-        InputFormat::Plink => return Ok(input.to_path_buf()),
-        InputFormat::Vcf => ConvertInputFormat::Vcf,
-        InputFormat::Bcf => ConvertInputFormat::Bcf,
-        InputFormat::Dtc => ConvertInputFormat::Dtc,
+    let of_consumer = is_consumer_text(input);
+    let format = match input.extension() {
+        _ if of_consumer => ConvertInputFormat::Dtc,
+        Some(extension) if extension.eq_ignore_ascii_case("bcf") => ConvertInputFormat::Bcf,
+        _ => ConvertInputFormat::Vcf,
     };
     if is_remote_path(input) {
         return Err(format!("'{}' has to be converted first, which takes a local file. Download it and name the copy.", input.display()).into());
     }
-    let of_consumer = format == ConvertInputFormat::Dtc;
     // A conversion writes one genome, so a cohort would be merged into one sample.
     let samples = if of_consumer { 1 } else { VariantFile::open(input)?.sample_names().len() };
     if samples > 1 {
@@ -707,58 +623,13 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_plink_bed() {
-        assert_eq!(
-            detect_input_format(Path::new("/path/to/data.bed")),
-            Some(InputFormat::Plink)
-        );
-    }
-
-    #[test]
-    fn test_detect_remote_plink_directory() {
-        assert_eq!(
-            detect_input_format(Path::new("gs://bucket/callset/pgen/")),
-            Some(InputFormat::Plink)
-        );
-        assert_eq!(
-            detect_input_format(Path::new("gs://bucket/callset/pgen/*")),
-            Some(InputFormat::Plink)
-        );
-    }
-
-    #[test]
-    fn test_detect_vcf() {
-        assert_eq!(
-            detect_input_format(Path::new("/path/to/data.vcf")),
-            Some(InputFormat::Vcf)
-        );
-        assert_eq!(
-            detect_input_format(Path::new("/path/to/data.vcf.gz")),
-            Some(InputFormat::Vcf)
-        );
-    }
-
-    #[test]
-    fn test_detect_bcf() {
-        assert_eq!(
-            detect_input_format(Path::new("/path/to/data.bcf")),
-            Some(InputFormat::Bcf)
-        );
-    }
-
-    #[test]
-    fn test_detect_dtc_txt() {
-        assert_eq!(
-            detect_input_format(Path::new("/path/to/23andme_data.txt")),
-            Some(InputFormat::Dtc)
-        );
-        assert_eq!(
-            detect_input_format(Path::new("/path/to/ancestry_data.csv")),
-            Some(InputFormat::Dtc)
-        );
-        for packed in ["person.txt.gz", "person.CSV.gz", "person.zip"] {
-            assert_eq!(detect_input_format(Path::new(packed)), Some(InputFormat::Dtc), "{packed}");
-            assert_eq!(stem_of(Path::new(packed)), "person");
+    fn a_consumer_file_is_known_by_its_name() {
+        for name in ["person.txt", "person.csv", "person.txt.gz", "person.CSV.gz", "person.zip"] {
+            assert!(is_consumer_text(Path::new(name)), "{name}");
+            assert_eq!(stem_of(Path::new(name)), "person");
+        }
+        for name in ["person.vcf.gz", "person.bcf", "person.bed", "person", "gs://bucket/person/*"] {
+            assert!(!is_consumer_text(Path::new(name)), "{name}");
         }
     }
 

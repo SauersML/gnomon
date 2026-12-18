@@ -11,11 +11,11 @@ use std::path::Path;
 use std::thread::{self, ScopedJoinHandle};
 use std::time::Instant;
 
-use gnomon::calls::Share;
+use gnomon::calls::{Named, Share, named};
 use gnomon::map::prefit;
 use gnomon::map::projection_model::projection_file_path;
 use gnomon::output::prefixed_path;
-use gnomon::score::genotype_convert::{InputFormat, detect_input_format};
+use gnomon::score::genotype_convert::is_consumer_text;
 use gnomon::score_main::ScoreArgs;
 
 use super::{AllArgs, CliResult, GenotypeArgs, ProjectArgs};
@@ -44,10 +44,9 @@ fn run_phase(name: &'static str, phase: impl FnOnce() -> CliResult) -> PhaseOutc
 /// naming every phase that failed.
 pub(super) fn run(args: AllArgs) -> CliResult {
     let start = Instant::now();
-    let format = detect_input_format(&args.genotypes);
-    if let Some(format) = format {
-        args.inputs.refuse_unused(&args.genotypes, format)?;
-    }
+    let consumer = is_consumer_text(&args.genotypes);
+    let named = (!consumer).then(|| named(&args.genotypes)).transpose()?;
+    args.inputs.refuse_unused(&args.genotypes, named.as_ref())?;
     // One pool, brought up before any phase, so that no phase configures it while
     // another is already using it.
     gnomon::parallel::init_global_thread_pool();
@@ -60,7 +59,7 @@ pub(super) fn run(args: AllArgs) -> CliResult {
             out: args.out.clone(),
             build: args.build,
             // Of a VCF or BCF, only the score phase reads it.
-            reference: args.inputs.reference.clone().filter(|_| format == Some(InputFormat::Dtc)),
+            reference: args.inputs.reference.clone().filter(|_| consumer),
             set_failed_calls_missing: args.inputs.set_failed_calls_missing,
         },
         model: args.model.clone(),
@@ -70,8 +69,9 @@ pub(super) fn run(args: AllArgs) -> CliResult {
     project_args.convert_consumer_file(args.inputs.panel.as_deref(), args.inputs.inferred_sex)?;
 
     // A phase waits for the others where they can read the file together, so all of them run at once.
-    let together = matches!(format, Some(InputFormat::Vcf | InputFormat::Bcf));
-    let [for_score, for_project, for_sex] = if together { Share::among().map(Some) } else { Default::default() };
+    let together = matches!(named, Some(Named::Variants(_)));
+    let shares: [Option<Share>; 3] = if together { Share::among().map(Some) } else { Default::default() };
+    let [for_score, for_project, for_sex] = shares;
     let score = || {
         run_phase("score", || {
             let score_args = ScoreArgs {
