@@ -19,7 +19,7 @@ fn components_are_stated_in_a_canonical_sign() {
     let recoded: Vec<f64> = data.iter().map(|&call| 2.0 - call).collect();
     let [model, other] = [&data, &recoded].map(|calls| {
         let mut source = DenseBlockSource::new(calls, PEOPLE, VARIANTS).expect("dense source");
-        HwePcaModel::fit_k(&mut source, 3).expect("model fit")
+        HwePcaModel::fit(&mut source, 3, FitOptions::default()).expect("model fit")
     });
     for (loadings, others) in model.loadings.col_iter().zip(other.loadings.col_iter()) {
         let pivot = loadings
@@ -188,7 +188,8 @@ fn components_are_those_of_plink2() {
     let dataset = GenotypeDataset::open(&fixture, None).expect("the fileset");
     for components in [3, 6] {
         let mut source = dataset.block_source().expect("its genotypes");
-        let model = HwePcaModel::fit_k(&mut source, components).expect("a fit");
+        let model =
+            HwePcaModel::fit(&mut source, components, FitOptions::default()).expect("a fit");
         let rescale = model.n_variants() as f64 / (model.n_samples() - 1) as f64;
         for axis in 0..3 {
             let (mut product, mut plinks, mut ours) = (0.0, 0.0, 0.0);

@@ -1,4 +1,4 @@
-use super::fit::compute_variant_statistics;
+use super::fit::{FitOptions, compute_variant_statistics};
 use super::genotypes::{ChosenPeople, DenseBlockSource, HardCallPacked, VariantBlockSource};
 use super::model::{HwePcaModel, HweScaler};
 use super::partitioned::gram_rows;
@@ -135,7 +135,7 @@ pub(super) fn single_chromosome_keys(n_variants: usize) -> Vec<VariantKey> {
 pub(super) fn small_model() -> HwePcaModel {
     let data = synthetic_genotypes(9, 40);
     let mut source = DenseBlockSource::new(&data, 9, 40).expect("dense source");
-    HwePcaModel::fit_k(&mut source, 8).expect("fit succeeds")
+    HwePcaModel::fit(&mut source, 8, FitOptions::default()).expect("fit succeeds")
 }
 
 /// Calls that repeat one of `axes` hidden ones for three people in four and are drawn for the

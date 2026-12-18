@@ -47,13 +47,6 @@ pub struct FitOptions {
 }
 
 impl HwePcaModel {
-    pub fn fit_k<S: VariantBlockSource>(
-        source: &mut S,
-        components: usize,
-    ) -> Result<Self, HwePcaError> {
-        Self::fit(source, components, FitOptions::default())
-    }
-
     pub fn fit<S: VariantBlockSource>(
         source: &mut S,
         components: usize,

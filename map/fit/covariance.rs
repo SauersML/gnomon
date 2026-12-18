@@ -6,7 +6,7 @@ use crate::map::genotypes::{
     DEFAULT_BLOCK_WIDTH, HardCallPacked, MORE_THAN_HINTED, NO_VARIANTS, VariantBlockSource,
     as_columns, for_each_block,
 };
-use crate::map::model::{HWE_SCALE_FLOOR, HwePcaError, HweScaler, VariantStatistics};
+use crate::map::model::{HwePcaError, HweScaler, VariantStatistics};
 use crate::map::packed::Product;
 use crate::map::partitioned::{add_gram_lower, add_mul_rows_in_chunks, gram_rows_in_chunks};
 use crate::map::progress::{Progress, Stage, StageProgress};
@@ -176,7 +176,7 @@ fn packed_code_values(
         (0..variants)
             .map(|variant| {
                 let mean = 2.0 * scaler.frequencies[variant];
-                let inv = scaler.scales[variant].max(HWE_SCALE_FLOOR).recip();
+                let inv = scaler.scales[variant].recip();
                 let weight = ld_weights.map_or(1.0, |weights| weights[variant]);
                 let value = |dosage: f64| (dosage - mean) * inv * weight;
                 let (zero, one, two) = (value(0.0), value(1.0), value(2.0));

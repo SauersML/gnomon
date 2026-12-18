@@ -525,6 +525,7 @@ pub fn projection_file_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    use crate::map::fit::FitOptions;
     use crate::map::genotypes::DenseBlockSource;
 
     /// Uniform numbers in `0..1`, the same for a seed every time.
@@ -566,9 +567,8 @@ pub(crate) mod testing {
     pub fn fitted(calls: &[f64], keys: Vec<VariantKey>, components: usize) -> HwePcaModel {
         let mut source =
             DenseBlockSource::new(calls, calls.len() / keys.len(), keys.len()).expect("cohort");
-        let mut model = HwePcaModel::fit_k(&mut source, components).expect("fit");
-        model.set_variant_keys(Some(keys));
-        model
+        let options = FitOptions { variant_keys: Some(keys), ..FitOptions::default() };
+        HwePcaModel::fit(&mut source, components, options).expect("fit")
     }
 
     /// A model of the variants `keys`, fitted on a cohort of forty.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::map::fit::FitOptions;
 use crate::map::model::HwePcaModel;
 use crate::map::model_calls::TELLING_SNPS;
 use crate::map::io::{GenotypeDataset, SelectionPlan};
@@ -754,8 +755,9 @@ fn a_pgen_of_plink2_projects_like_its_bed() {
     let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("data/testdata");
     let dir = tempdir().unwrap();
     let dataset = GenotypeDataset::open(data.join("ld.bed"), None).unwrap();
-    let mut fit = HwePcaModel::fit_k(&mut dataset.block_source().unwrap(), 2).unwrap();
-    fit.set_variant_keys(Some(dataset.variant_keys_for_plan(&SelectionPlan::All).unwrap()));
+    let variant_keys = Some(dataset.variant_keys_for_plan(&SelectionPlan::All).unwrap());
+    let options = FitOptions { variant_keys, ..FitOptions::default() };
+    let fit = HwePcaModel::fit(&mut dataset.block_source().unwrap(), 2, options).unwrap();
     let model = dir.path().join("model.json");
     save_hwe_model_at(&model, &fit).unwrap();
     let [bed, pgen] = ["ld.bed", "ld_p.pgen"].map(|name| {

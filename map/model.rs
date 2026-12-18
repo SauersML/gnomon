@@ -9,8 +9,9 @@ use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::error::Error;
 
-pub const HWE_VARIANCE_EPSILON: f64 = 1.0e-12;
-pub const HWE_SCALE_FLOOR: f64 = 1.0e-6;
+/// The least scale of a variant. One that everybody carries alike has no variance, and its
+/// calls, which are all at their mean, have to stay 0 when they are divided by its scale.
+const HWE_SCALE_FLOOR: f64 = 1.0e-6;
 
 #[derive(Debug)]
 pub enum HwePcaError {
@@ -66,7 +67,7 @@ impl HweScaler {
         columns.for_each(|(at, column)| {
             let variant = first_variant + at;
             let mean = 2.0 * self.frequencies[variant];
-            let inv = self.scales[variant].max(HWE_SCALE_FLOOR).recip();
+            let inv = self.scales[variant].recip();
             let weight = weights.map_or(1.0, |weights| weights[variant]);
             for value in column {
                 *value = if value.is_finite() {
@@ -121,7 +122,7 @@ fn finalize_variant_moments(sum: f64, sum_sq: f64, calls: usize) -> (f64, f64, f
 
     let mean_genotype = sum / (calls as f64);
     let allele_freq = (mean_genotype / 2.0).clamp(0.0, 1.0);
-    let variance = (2.0 * allele_freq * (1.0 - allele_freq)).max(HWE_VARIANCE_EPSILON);
+    let variance = 2.0 * allele_freq * (1.0 - allele_freq);
     let scale = variance.sqrt().max(HWE_SCALE_FLOOR);
     let centered_sum_sq = (sum_sq - sum * mean_genotype).max(0.0);
     let standardized_sum_sq = centered_sum_sq / (scale * scale);
@@ -302,10 +303,6 @@ impl HwePcaModel {
 
     pub fn component_weighted_norms_sq(&self) -> &[f64] {
         &self.component_weighted_norms_sq
-    }
-
-    pub fn set_variant_keys(&mut self, keys: Option<Vec<VariantKey>>) {
-        self.variant_keys = keys;
     }
 
     pub fn variant_keys(&self) -> Option<&[VariantKey]> {

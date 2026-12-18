@@ -1,4 +1,5 @@
 use super::*;
+use crate::map::fit::FitOptions;
 use crate::map::fit::budget::forms_covariance;
 use crate::map::fit::compute_variant_statistics;
 use crate::map::fit::covariance::statistics_and_covariance;
@@ -85,7 +86,8 @@ fn axes_that_are_alike_are_given_and_marked_at_every_size() {
         // Five are asked for, and there are two.
         for (requested, given) in [(1, 1), (2, 2), (5, 2)] {
             let mut source = DenseBlockSource::new(&data, n_samples, 30).expect("source");
-            let model = HwePcaModel::fit_k(&mut source, requested).expect("a fit");
+            let model =
+                HwePcaModel::fit(&mut source, requested, FitOptions::default()).expect("a fit");
             assert_eq!(model.components(), given, "{n_samples}");
             let found = model.fit_diagnostics().expect("diagnostics");
             assert_eq!(found.determined, Some(0), "{n_samples}: {found:?}");
