@@ -3,7 +3,7 @@ use crate::map::fit::tests::covariance_operator;
 use crate::map::genotypes::DenseBlockSource;
 use crate::map::packed::LEAF_ROWS;
 use crate::map::store::GenotypeStore;
-use crate::map::testing::{DirectPackedSource, scaler_of, synthetic_genotypes};
+use crate::map::testing::{DirectPackedSource, bits, scaler_of, synthetic_genotypes, with_threads};
 
 /// `C·q` and `Xᵀ·q`.
 fn products<S: VariantBlockSource>(
@@ -29,16 +29,6 @@ fn gram_products<S: VariantBlockSource>(
         .apply_gram(image.as_mut(), out.as_mut(), q.as_ref())
         .expect("a product from the variants' side");
     [image, out]
-}
-
-fn same_bits(left: &[Mat<f64>; 2], right: &[Mat<f64>; 2]) -> bool {
-    left.iter().zip(right).all(|(left, right)| {
-        (left.nrows(), left.ncols()) == (right.nrows(), right.ncols())
-            && (0..left.ncols()).all(|col| {
-                (0..left.nrows())
-                    .all(|row| left[(row, col)].to_bits() == right[(row, col)].to_bits())
-            })
-    })
 }
 
 fn assert_close(actual: &Mat<f64>, expected: &Mat<f64>, scale: f64, what: &str) {
@@ -114,17 +104,13 @@ fn packed_products_are_those_of_the_decoded_genotypes() {
             // `XᵀX·(Xᵀ·q)/(n−1)`.
             let next = products(&mut decoded, &expected[0]);
             let results = [1, 3, 8].map(|threads| {
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .build()
-                    .expect("thread pool")
-                    .install(|| {
-                        [
-                            products(&mut packed, &q),
-                            products(&mut packed, &expected[0]),
-                            gram_products(&mut packed, &expected[1]),
-                        ]
-                    })
+                with_threads(threads, || {
+                    [
+                        products(&mut packed, &q),
+                        products(&mut packed, &expected[0]),
+                        gram_products(&mut packed, &expected[1]),
+                    ]
+                })
             });
             let [first, second, turned] = &results[0];
             for (actual, expected) in first.iter().zip(&expected).chain(second.iter().zip(&next)) {
@@ -132,10 +118,14 @@ fn packed_products_are_those_of_the_decoded_genotypes() {
             }
             assert_close(&turned[0], &expected[0], packed.scale(), &what);
             assert_close(&turned[1], &next[1], 1.0, &what);
+            let serial = results[0].as_flattened();
             for threaded in &results[1..] {
-                for (left, right) in results[0].iter().zip(threaded) {
-                    assert!(same_bits(left, right), "{what}: the thread count shows");
-                }
+                let same = serial.iter().zip(threaded.as_flattened());
+                assert!(
+                    same.into_iter()
+                        .all(|(left, right)| bits(left) == bits(right)),
+                    "{what}"
+                );
             }
         }
     }
@@ -182,6 +172,11 @@ fn covariance_products_do_not_depend_on_the_tile_width() {
         products(&mut operator, &q)
     });
     for tiled in &tiled {
-        assert!(same_bits(&whole, tiled));
+        assert!(
+            whole
+                .iter()
+                .zip(tiled)
+                .all(|(left, right)| bits(left) == bits(right))
+        );
     }
 }
