@@ -9,20 +9,14 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
-/// Text that is read line by line.
-pub trait TextSource: Send {
-    /// The next line without its line break, or `None` after the last.
-    fn next_line(&mut self) -> Result<Option<&[u8]>, PipelineError>;
-}
-
 /// Opens the text at `path`. A remote one is kept in memory until [`forget_remote_text`], since one
 /// command reads the same `.bim` several times: to count its rows, to name them and to match them.
 /// One that is too long for that, such as the `.pvar` of sequenced genomes, is streamed.
-pub fn open_text_source(path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
+pub fn open_text_source(path: &Path) -> Result<Lines, PipelineError> {
     open_keeping(&KEPT, path)
 }
 
-fn open_keeping(kept: &Kept, path: &Path) -> Result<Box<dyn TextSource>, PipelineError> {
+fn open_keeping(kept: &Kept, path: &Path) -> Result<Lines, PipelineError> {
     let bytes: Box<dyn Read + Send> = if is_remote_path(path) {
         let mut reader = RangeReader::whole(kept.open(path)?);
         reader.read_ahead();
@@ -32,7 +26,7 @@ fn open_keeping(kept: &Kept, path: &Path) -> Result<Box<dyn TextSource>, Pipelin
             .map_err(|e| PipelineError::Io(format!("Opening {}: {e}", path.display())))?;
         Box::new(file)
     };
-    Ok(Box::new(Lines::new(path, bytes, READ_BYTES)))
+    Ok(Lines::new(path, bytes, READ_BYTES))
 }
 
 /// The most bytes of one remote text that are kept: an eighth of the memory available when first
@@ -81,7 +75,8 @@ impl Kept {
 /// costs one read per megabyte and no copy per line.
 const READ_BYTES: usize = 1 << 20;
 
-struct Lines {
+/// Text that is read line by line.
+pub struct Lines {
     path: PathBuf,
     bytes: Box<dyn Read + Send>,
     /// Grows when one line is longer than it.
@@ -105,15 +100,9 @@ impl Lines {
             at_end: false,
         }
     }
-}
 
-/// A line without the one carriage return a CRLF file leaves before its newline.
-fn without_carriage_return(line: &[u8]) -> &[u8] {
-    line.strip_suffix(b"\r").unwrap_or(line)
-}
-
-impl TextSource for Lines {
-    fn next_line(&mut self) -> Result<Option<&[u8]>, PipelineError> {
+    /// The next line without its line break, or `None` after the last.
+    pub fn next_line(&mut self) -> Result<Option<&[u8]>, PipelineError> {
         let mut scanned = self.start;
         loop {
             if let Some(offset) = memchr::memchr(b'\n', &self.buffer[scanned..self.end]) {
@@ -148,6 +137,11 @@ impl TextSource for Lines {
     }
 }
 
+/// A line without the one carriage return a CRLF file leaves before its newline.
+fn without_carriage_return(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,7 +149,7 @@ mod tests {
     use crate::reader::tests::serve;
     use std::io::BufRead;
 
-    fn lines(mut source: Box<dyn TextSource>) -> Vec<String> {
+    fn lines(mut source: Lines) -> Vec<String> {
         let mut lines = Vec::new();
         while let Some(line) = source.next_line().expect("line") {
             lines.push(String::from_utf8(line.to_vec()).expect("UTF-8"));
@@ -224,7 +218,7 @@ mod tests {
                 .collect();
             for capacity in 1..=64 {
                 let source = Lines::new(Path::new("text"), Box::new(text), capacity);
-                assert_eq!(lines(Box::new(source)), expected, "{text:?} at capacity {capacity}");
+                assert_eq!(lines(source), expected, "{text:?} at capacity {capacity}");
             }
             let file = tempfile::NamedTempFile::new().expect("create fixture");
             std::fs::write(file.path(), text).expect("write fixture");
