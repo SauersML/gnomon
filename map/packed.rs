@@ -164,28 +164,26 @@ enum Rows<'a> {
 
 impl<'a> Rows<'a> {
     fn new(packed: &'a HardCallPacked<'_>, n_samples: usize) -> Option<Self> {
-        match (packed.sample_selection(), packed.sample_byte_masks()) {
-            (None, None) => Some(Self::Whole {
+        let Some(people) = packed.people() else {
+            return Some(Self::Whole {
                 bytes_needed: n_samples.div_ceil(4),
-            }),
-            (Some(selection), Some(masks)) => {
-                let bytes_needed = selection.last().map_or(0, |&last| last / 4 + 1);
-                if selection.len() != n_samples || masks.len() < bytes_needed {
-                    return None;
-                }
-                let starts = selection
-                    .iter()
-                    .step_by(LEAF_ROWS)
-                    .map(|&physical| (physical / 4, (physical % 4) as u32))
-                    .collect();
-                Some(Self::Selected {
-                    masks,
-                    starts,
-                    bytes_needed,
-                })
-            }
-            _ => None,
+            });
+        };
+        let (numbers, masks) = (people.numbers(), people.masks());
+        let bytes_needed = numbers.last().map_or(0, |&last| last / 4 + 1);
+        if numbers.len() != n_samples {
+            return None;
         }
+        let starts = numbers
+            .iter()
+            .step_by(LEAF_ROWS)
+            .map(|&person| (person / 4, (person % 4) as u32))
+            .collect();
+        Some(Self::Selected {
+            masks,
+            starts,
+            bytes_needed,
+        })
     }
 
     fn bytes_needed(&self) -> usize {
@@ -1064,6 +1062,7 @@ pub(crate) fn serves(packed: &HardCallPacked<'_>, n_samples: usize, variants: us
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::map::genotypes::ChosenPeople;
 
     /// Every way of taking the eight calls of a word apart, against the calls.
     #[test]
@@ -1129,8 +1128,8 @@ mod tests {
         for keep_of_16 in [1u64, 9, 15, 16] {
             let selection: Vec<usize> =
                 (0..PHYSICAL).filter(|_| draw() % 16 < keep_of_16).collect();
-            let packed =
-                HardCallPacked::new(&bytes, bytes.len(), 1).with_sample_selection(&selection);
+            let people = ChosenPeople::new(selection.clone(), bytes.len());
+            let packed = HardCallPacked::new(&bytes, bytes.len(), 1).of_people(Some(&people));
             let rows = Rows::new(&packed, selection.len()).expect("a valid selection");
             for (leaf, chosen) in selection.chunks(LEAF_ROWS).enumerate() {
                 let mut words = [0u64; LEAF_WORDS];

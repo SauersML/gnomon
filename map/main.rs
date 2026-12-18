@@ -989,7 +989,7 @@ mod tests {
         retain_selection_plan_by_logical_indices, run, samples_passing_missingness,
         scan_sample_missing_filter,
     };
-    use crate::map::genotypes::{DenseBlockSource, HardCallPacked, VariantBlockSource};
+    use crate::map::genotypes::{ChosenPeople, DenseBlockSource, HardCallPacked, VariantBlockSource};
     use crate::map::io::{GenotypeDataset, OrderedSelectionPlan, SelectionPlan};
     use crate::map::progress::{Progress, Stage};
     use crate::map::project_command::ProjectRequest;
@@ -1144,26 +1144,24 @@ mod tests {
             MatchKind::Exact,
             MatchKind::Swap,
         ];
-        let packed = HardCallPacked::new_selected(&bytes, 1, bytes.len(), &selection, Some(&kinds));
+        let packed = || HardCallPacked::new(&bytes, 1, bytes.len()).of_variants(Some(&selection), Some(&kinds));
+        let everyone = packed();
 
-        assert_eq!(passing(&packed, 4, Some(0.05), None), Some(vec![1]));
-        assert_eq!(passing(&packed, 4, None, Some(0.20)), Some(vec![0, 3]));
-        assert_eq!(passing(&packed, 4, None, Some(0.25)), Some(vec![0, 1, 3]));
-        assert_eq!(passing(&packed, 4, Some(0.05), Some(0.25)), Some(vec![1]));
+        assert_eq!(passing(&everyone, 4, Some(0.05), None), Some(vec![1]));
+        assert_eq!(passing(&everyone, 4, None, Some(0.20)), Some(vec![0, 3]));
+        assert_eq!(passing(&everyone, 4, None, Some(0.25)), Some(vec![0, 1, 3]));
+        assert_eq!(passing(&everyone, 4, Some(0.05), Some(0.25)), Some(vec![1]));
 
-        let one_sample =
-            HardCallPacked::new_selected(&bytes, 1, bytes.len(), &selection, Some(&kinds))
-                .with_sample_selection(&[0]);
+        let first = ChosenPeople::new(vec![0], 1);
+        let one_sample = packed().of_people(Some(&first));
         assert_eq!(passing(&one_sample, 1, Some(0.05), None), Some(vec![]));
 
-        let two_samples =
-            HardCallPacked::new_selected(&bytes, 1, bytes.len(), &selection, Some(&kinds))
-                .with_sample_selection(&[0, 1]);
+        let first_two = ChosenPeople::new(vec![0, 1], 1);
+        let two_samples = packed().of_people(Some(&first_two));
         assert_eq!(passing(&two_samples, 2, Some(0.05), None), Some(vec![1]));
 
-        let missing_sample =
-            HardCallPacked::new_selected(&bytes, 1, bytes.len(), &selection, Some(&kinds))
-                .with_sample_selection(&[3]);
+        let last = ChosenPeople::new(vec![3], 1);
+        let missing_sample = packed().of_people(Some(&last));
         assert_eq!(
             passing(&missing_sample, 1, None, Some(0.0)),
             Some(vec![0, 3]),

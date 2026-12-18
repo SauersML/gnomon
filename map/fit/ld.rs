@@ -4,10 +4,7 @@ mod pairs;
 
 use super::FitOptions;
 use super::budget::krylov_basis_budget_bytes;
-use crate::map::genotypes::{
-    NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block,
-    for_each_packed_masked_code,
-};
+use crate::map::genotypes::{NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block};
 use crate::map::model::{HwePcaError, LdWeights, VariantStatistics};
 use crate::map::progress::{Progress, Stage, StageProgress};
 use crate::map::variant_filter::{MatchKind, VariantKey};
@@ -225,15 +222,14 @@ pub(super) fn statistics_and_ld_weights<S: VariantBlockSource>(
         let marker = |variant| {
             let bytes = packed.slice(variant, 1)?;
             let swapped = packed.match_kind(variant) == MatchKind::Swap;
-            if packed.sample_selection().is_none() {
+            let Some(people) = packed.people() else {
                 return Some(Marker::from_codes(bytes, n_samples, swapped));
-            }
-            let mut kept = vec![0u8; n_samples.div_ceil(4)];
-            let masks = packed.sample_byte_masks()?;
-            for_each_packed_masked_code(bytes, masks, n_samples, |sample, code| {
-                kept[sample / 4] |= code << (2 * (sample % 4));
-            })?;
-            Some(Marker::from_codes(&kept, n_samples, swapped))
+            };
+            let mut theirs = vec![0u8; n_samples.div_ceil(4)];
+            people.for_each_code(bytes, |place, code| {
+                theirs[place / 4] |= code << (2 * (place % 4));
+            });
+            Some(Marker::from_codes(&theirs, n_samples, swapped))
         };
         let n_variants = packed.n_variants();
         for start in (0..n_variants).step_by(LD_PUSH_CHUNK) {

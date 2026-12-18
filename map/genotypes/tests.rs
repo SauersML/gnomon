@@ -11,9 +11,9 @@ fn packed_hard_call_counts_match_decoded_values_for_every_tail() {
     for n_samples in (0..=9usize).chain([31, 32, 33, 63, 64, 65, 70]) {
         let mut packed = vec![0u8; n_samples.div_ceil(4)];
         assert!(pack_calls(&mut packed, &values[..n_samples]));
-        let view = HardCallPacked::new(&packed, packed.len(), 1);
+        let everyone = HardCallPacked::new(&packed, packed.len(), 1);
         assert_eq!(
-            view.sample_missing_counts(n_samples, &silent()),
+            everyone.sample_missing_counts(n_samples, &silent()),
             Some(
                 values[..n_samples]
                     .iter()
@@ -23,6 +23,8 @@ fn packed_hard_call_counts_match_decoded_values_for_every_tail() {
         );
 
         for swap in [false, true] {
+            let kinds = [if swap { MatchKind::Swap } else { MatchKind::Exact }];
+            let view = || HardCallPacked::new(&packed, packed.len(), 1).of_variants(None, Some(&kinds));
             let expected: Vec<f64> = values[..n_samples]
                 .iter()
                 .copied()
@@ -32,7 +34,7 @@ fn packed_hard_call_counts_match_decoded_values_for_every_tail() {
             let expected_sum = expected.iter().sum::<f64>();
             let expected_sum_sq = expected.iter().map(|value| value * value).sum::<f64>();
             assert_eq!(
-                packed_variant_moments(&packed, None, n_samples, swap),
+                view().moments(0, n_samples),
                 Some((expected_sum, expected_sum_sq, expected.len()))
             );
 
@@ -45,9 +47,9 @@ fn packed_hard_call_counts_match_decoded_values_for_every_tail() {
                 .collect();
             let selected_sum = selected.iter().sum::<f64>();
             let selected_sum_sq = selected.iter().map(|value| value * value).sum::<f64>();
-            let masks = build_sample_byte_masks(packed.len(), &selection).unwrap();
+            let people = ChosenPeople::new(selection, packed.len());
             assert_eq!(
-                packed_variant_moments(&packed, Some(&masks), selection.len(), swap),
+                view().of_people(Some(&people)).moments(0, n_samples),
                 Some((selected_sum, selected_sum_sq, selected.len()))
             );
         }
@@ -103,7 +105,8 @@ fn packed_sample_missing_counts_match_selected_logical_rows() {
         "the padded tail lane must not become a sample"
     );
 
-    let selected = packed.with_sample_selection(&[0, 3, 5]);
+    let people = ChosenPeople::new(vec![0, 3, 5], bytes_per_variant);
+    let selected = packed.of_people(Some(&people));
     assert_eq!(
         selected.sample_missing_counts(3, &silent()),
         Some(vec![2, 2, 1])
