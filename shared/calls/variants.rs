@@ -2128,7 +2128,7 @@ mod tests {
             let part = head.clone() + &lines.collect::<String>();
             std::fs::write(parts.join(format!("{contig}.vcf.gz")), compress(part.as_bytes(), 60_000)).expect("write");
         }
-        for (name, bytes) in [("plain.vcf", text.as_bytes()), ("blocks.vcf.gz", &whole), ("damaged.vcf.gz", &damaged)] {
+        for (name, bytes) in [("plain.vcf", text.as_bytes()), ("blocks.vcf.gz", &whole[..]), ("damaged.vcf.gz", &damaged[..])] {
             std::fs::write(dir.path().join(name), bytes).expect("write");
         }
         type Passes<'a> = &'a (dyn Fn(&mut VariantCalls) -> String + Sync);
@@ -2173,24 +2173,24 @@ mod tests {
         let len = bytes.len();
         let (address, requests) = crate::reader::tests::serve(vec![("/calls.vcf.gz", bytes)], true);
         let path = PathBuf::from(format!("{address}/calls.vcf.gz"));
-        let wanted: Positions = read_slowly(&text).iter().map(|row| (Chrom::parse(&row.0), row.1)).collect();
-        let shares = Share::among::<3>();
+        let rows = read_slowly(&text);
+        let wanted: Positions = rows.iter().map(|row| (Chrom::parse(&row.0), row.1)).collect();
         std::thread::scope(|scope| {
-            for (number, share) in shares.into_iter().enumerate() {
-                let (path, wanted) = (&path, &wanted);
+            for (number, share) in Share::among::<3>().into_iter().enumerate() {
+                let (path, rows, wanted) = (&path, &rows, &wanted);
                 scope.spawn(move || {
-                    let mut source = VariantCalls::open(path).expect("open");
+                    let mut source = VariantCalls::open(path).expect("open").hard_calls();
                     source.share_reading(share);
                     if number == 0 {
                         assert!(!source.loci().expect("loci").is_empty());
                     } else {
-                        assert_eq!(told(&mut source, Some(wanted), 1 << 20).expect("read").len(), read_slowly(&text).len());
+                        assert!(told(&mut source, Some(wanted), 1 << 20).expect("read") == *rows);
                     }
                 });
             }
         });
         let log = requests.lock().expect("log").clone();
-        let ends = log.iter().filter(|(_, range)| range.is_some_and(|(_, end)| end + 1 >= len)).count();
+        let ends = log.iter().filter(|(path, range)| path == "/calls.vcf.gz" && range.is_some_and(|(_, end)| end + 1 >= len)).count();
         assert_eq!(ends, 1, "{log:?}");
     }
 
