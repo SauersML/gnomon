@@ -129,13 +129,13 @@ pub(super) struct Panel {
 
 /// Neighbouring X variants are inherited together, so a woman is often heterozygous
 /// at all of them at once, or at none. A window of this many base pairs counts as one
-/// heterozygous call at most. With 200 neighbouring X loci of an array and no Y, windows
-/// of 50 kb called 67 of 1,735 women male, and these none.
+/// heterozygous call at most. With 200 neighbouring X loci of an array and no Y, much
+/// shorter windows call some women male, and these none.
 pub(super) const X_WINDOW: u64 = 250_000;
 
 /// X heterozygosity relative to the autosomes: below the first with one X, above
 /// the second with two. On the 1000 Genomes Omni 2.5 and Affymetrix 6.0 arrays,
-/// 99.7% of men are below 0.09 and 99% of women above 0.5.
+/// 99.7% of men are below 0.09 and 99% of women above 0.5 (`benches/sex.py`).
 const X_HET_RATIO_GAP: (f64, f64) = (0.2, 0.35);
 
 /// Y call rate relative to the autosomes: below the first without a Y, above the

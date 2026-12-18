@@ -29,7 +29,7 @@ heterozygous call at most, because they are inherited together. The constants ar
 | **X does not tell** | male | unknown | unknown |
 
 A missing Y alone is no call, because some men have lost it in the sampled tissue: 5 of 1,715 on
-one array.
+one array and 3 of 1,115 on another.
 
 `unknown` therefore means one of two things, and `X_Copies` and `Y_Chromosome` say which. Either
 there was too little to read, or the two contradict each other: an unusual karyotype such as X0 or
@@ -41,11 +41,12 @@ XXY, a lost Y, two mixed samples, or a long homozygous X.
   then called male: 6 of 1,735 and 9 of 1,160 women on two 1000 Genomes arrays read without their Y.
 - **No X on the array.** Men are called and women are `unknown`.
 - **Another array.** The constants were chosen on those two arrays, Affymetrix 6.0 and Omni 2.5, and
-  have never been tested on one that had no part in the choice. So the counts above are not an
-  independent test. When a search over gaps and windows sees only one array, and its best setting is used on
-  the other, Omni's setting makes 25 wrong calls on Affymetrix instead of 22, and Affymetrix's makes
-  73 on Omni instead of 39. That is of 110,400 and 72,800 calls: each array whole and thinned, with
-  and without its Y.
+  have never been tested on one that had no part in the choice. So the counts here are not an
+  independent test. With each array whole and thinned, and with and without its Y, 25 of 110,400 calls
+  are wrong on Affymetrix and 30 of 72,800 on Omni, and more than half are `unknown`, mostly in the
+  thinned files. Constants chosen on Omni alone did about as well on Affymetrix. Those chosen on
+  Affymetrix alone did clearly worse on Omni, where some women have many more Y calls.
+  [`benches/sex.py`](../benches/sex.py) makes the counts on this page.
 - **Y calls that do not follow the Y.** Some files have the Y blanked or its missing calls filled in
   for everybody. When no sample misses a Y call, or at least ten samples and most of their kind
   contradict their X, the Y is ignored for the whole file.
