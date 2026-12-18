@@ -6,11 +6,9 @@
 //! places that an earlier pass kept.
 
 use super::genotypes::VariantBlockSource;
-use super::io::{
-    SampleRecord, Selecting, SelectionOutcome, SelectionPlan, VariantIoError, chosen_people, selected_model_key,
-};
+use super::io::{SampleRecord, Selecting, SelectionOutcome, SelectionPlan, VariantIoError, chosen_people};
 use super::store::unpack_calls;
-use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
+use super::variant_filter::{VariantFilter, VariantKey, VariantSelection};
 use crate::calls::{CallSource, Calls, Chrom, Locus, Positions, Progress, SiteBatch, Unit, VariantCalls};
 use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;
@@ -153,8 +151,7 @@ impl VcfLikeDataset {
     pub fn block_source_with_plan(&self, plan: SelectionPlan) -> Result<VcfLikeVariantBlockSource, VariantIoError> {
         let (plan, wanted) = match plan {
             SelectionPlan::All => (Plan::All, None),
-            SelectionPlan::ByIndices(indices) => self.rows_plan(&indices, None)?,
-            SelectionPlan::Ordered(selection) => self.rows_plan(&selection.indices, Some(&selection.match_kinds))?,
+            SelectionPlan::ByIndices(indices) => self.rows_plan(&indices)?,
             SelectionPlan::ByKeys(filter) => {
                 let wanted = filter.positions();
                 (Plan::Keys(filter), Some(wanted))
@@ -181,27 +178,18 @@ impl VcfLikeDataset {
             picks: Vec::new().into_iter(),
             next_row: 0,
             seen: HashSet::new(),
-            matched: Vec::new(),
             loci: Vec::new(),
             emitted: 0,
             block_keys: Vec::new(),
-            keys: Vec::new(),
             outcome: None,
         })
     }
 
-    /// The plan that reads the variants numbered `indices`, which ascend, each as its kind says.
-    fn rows_plan(
-        &self,
-        indices: &[usize],
-        kinds: Option<&[MatchKind]>,
-    ) -> Result<(Plan, Option<Positions>), VariantIoError> {
-        let refused = |message: &str| Err(VariantIoError::Decode(message.to_string()));
-        if kinds.is_some_and(|kinds| kinds.len() != indices.len()) {
-            return refused("ordered variant indices and allele match kinds must have equal lengths");
-        }
+    /// The plan that reads the variants numbered `indices`, which ascend.
+    fn rows_plan(&self, indices: &[usize]) -> Result<(Plan, Option<Positions>), VariantIoError> {
         if indices.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return refused("the variants selected of a VCF or BCF must be in its order, each once");
+            let message = "the variants selected of a VCF or BCF must be in its order, each once";
+            return Err(VariantIoError::Decode(message.to_string()));
         }
         if self.files.loci.get().is_none() {
             self.for_each_key(|_| {})?;
@@ -222,7 +210,6 @@ impl VcfLikeDataset {
                 run,
                 pos,
                 nth: index - before - positions.partition_point(|&other| other < pos),
-                swapped: kinds.is_some_and(|kinds| kinds[at] == MatchKind::Swap),
             });
         }
         let wanted = rows.iter().map(|row| (loci[row.run].0.clone(), row.pos)).collect();
@@ -234,7 +221,7 @@ impl VcfLikeDataset {
 enum Plan {
     All,
     Rows(Vec<Selected>),
-    /// The first that matches each key.
+    /// The first at each place.
     Keys(Arc<VariantFilter>),
 }
 
@@ -245,14 +232,11 @@ struct Selected {
     pos: u32,
     /// How many variants come ahead of it at its position.
     nth: usize,
-    /// Whether its REF is counted.
-    swapped: bool,
 }
 
 /// A variant of the batch at hand that the source gives.
 struct Pick {
     row: usize,
-    swapped: bool,
     key: VariantKey,
 }
 
@@ -297,17 +281,13 @@ pub struct VcfLikeVariantBlockSource {
     /// What the source gives of the batch at hand.
     batch: Option<SiteBatch<'static>>,
     picks: std::vec::IntoIter<Pick>,
-    /// What this pass has found: how many of the plan's rows, or which of the keys it asks for and
-    /// the variants' own.
+    /// What this pass has found: how many of the plan's rows, or which of its places.
     next_row: usize,
     seen: HashSet<VariantKey>,
-    matched: Vec<VariantKey>,
     /// Where every variant lies, in a pass over all.
     loci: Vec<Locus>,
     emitted: usize,
     block_keys: Vec<VariantKey>,
-    /// The key of each variant given since the last reset.
-    keys: Vec<VariantKey>,
     outcome: Option<SelectionOutcome>,
 }
 
@@ -380,7 +360,7 @@ impl VcfLikeVariantBlockSource {
                 for row in variants_of(batch) {
                     note(&mut self.loci, batch, row);
                     if given {
-                        picks.push(Pick { row, swapped: false, key: key_of(batch, row) });
+                        picks.push(Pick { row, key: key_of(batch, row) });
                     }
                 }
             }
@@ -394,11 +374,7 @@ impl VcfLikeVariantBlockSource {
                         break;
                     };
                     if next.nth == nth && at == Some(next.pos) && loci[next.run].0 == batch.chrom {
-                        let mut key = key_of(batch, row);
-                        if let (true, Some((first, second))) = (next.swapped, &mut key.alleles) {
-                            std::mem::swap(first, second);
-                        }
-                        picks.push(Pick { row, swapped: next.swapped, key });
+                        picks.push(Pick { row, key: key_of(batch, row) });
                         self.next_row += 1;
                     }
                 }
@@ -406,12 +382,10 @@ impl VcfLikeVariantBlockSource {
             Plan::Keys(filter) => {
                 for row in variants_of(batch) {
                     let key = key_of(batch, row);
-                    if let Some((kind, requested)) = filter.match_key(&key)
-                        && self.seen.insert(requested.clone())
+                    if let Some(place) = filter.place_of(&key)
+                        && self.seen.insert(place)
                     {
-                        let key = selected_model_key(kind, &requested, key);
-                        self.matched.push(key.clone());
-                        picks.push(Pick { row, swapped: kind == MatchKind::Swap, key });
+                        picks.push(Pick { row, key });
                     }
                 }
             }
@@ -419,19 +393,18 @@ impl VcfLikeVariantBlockSource {
         picks
     }
 
-    /// What this pass has found of the keys that the plan asks for.
+    /// What this pass has found of the places that the plan asks for.
     fn selection(&self) -> Option<SelectionOutcome> {
         let Plan::Keys(filter) = &self.plan else {
             return None;
         };
         Some(SelectionOutcome {
-            matched_keys: self.matched.clone(),
-            missing_keys: filter.missing_keys(&self.seen),
+            matched_unique: self.seen.len(),
             requested_unique: filter.requested_unique(),
         })
     }
 
-    /// Which of the keys that the plan asks for the last whole pass found, or this one so far.
+    /// How many of the places that the plan asks for the last whole pass found, or this one so far.
     pub fn take_selection_outcome(&mut self) -> Option<SelectionOutcome> {
         self.outcome.take().or_else(|| self.selection())
     }
@@ -456,11 +429,9 @@ impl VariantBlockSource for VcfLikeVariantBlockSource {
         self.picks = Vec::new().into_iter();
         self.next_row = 0;
         self.seen.clear();
-        self.matched.clear();
         self.loci.clear();
         self.emitted = 0;
         self.block_keys.clear();
-        self.keys.clear();
         Ok(())
     }
 
@@ -483,18 +454,15 @@ impl VariantBlockSource for VcfLikeVariantBlockSource {
                 .zip(&self.picks.as_slice()[..count])
                 .for_each_init(Vec::new, |all, (copies, pick)| {
                     let Some(chosen) = chosen else {
-                        return write_copies(batch, pick.row, pick.swapped, unit, copies);
+                        return write_copies(batch, pick.row, unit, copies);
                     };
                     all.resize(everyone, 0.0);
-                    write_copies(batch, pick.row, pick.swapped, unit, all);
+                    write_copies(batch, pick.row, unit, all);
                     for (copies, &person) in copies.iter_mut().zip(chosen) {
                         *copies = all[person];
                     }
                 });
-            for pick in self.picks.by_ref().take(count) {
-                self.keys.push(pick.key.clone());
-                self.block_keys.push(pick.key);
-            }
+            self.block_keys.extend(self.picks.by_ref().take(count).map(|pick| pick.key));
             filled += count;
             self.emitted += count;
         }
@@ -513,10 +481,6 @@ impl VariantBlockSource for VcfLikeVariantBlockSource {
     fn block_variant_keys(&self) -> Option<&[VariantKey]> {
         (!self.block_keys.is_empty()).then_some(&self.block_keys)
     }
-
-    fn take_variant_keys(&mut self) -> Option<Vec<VariantKey>> {
-        (!self.keys.is_empty()).then(|| std::mem::take(&mut self.keys))
-    }
 }
 
 /// How many digits of a dosage in `unit` are one copy.
@@ -527,10 +491,8 @@ pub(super) fn digits_per_copy(unit: Unit) -> f64 {
     }
 }
 
-/// Writes everyone's copies of the second allele of `row`, or what they leave of two when `swapped`: a
-/// third allele then counts as the first, as it does where each ALT has a record of its own. `unit`
-/// digits of a dosage are one copy.
-pub(super) fn write_copies(batch: &SiteBatch<'_>, row: usize, swapped: bool, unit: f64, copies: &mut [f64]) {
+/// Writes everyone's copies of the second allele of `row`. `unit` digits of a dosage are one copy.
+pub(super) fn write_copies(batch: &SiteBatch<'_>, row: usize, unit: f64, copies: &mut [f64]) {
     let people = copies.len();
     match &batch.calls {
         Calls::Hard { bytes, stride } => {
@@ -542,18 +504,16 @@ pub(super) fn write_copies(batch: &SiteBatch<'_>, row: usize, swapped: bool, uni
             }
         }
     }
-    if swapped {
-        copies.iter_mut().for_each(|copies| *copies = 2.0 - *copies);
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::calls::written::write_vcf_and_bcf;
-    use crate::map::io::{GenotypeDataset, GenotypeIoError, OrderedSelectionPlan};
+    use crate::map::io::{GenotypeDataset, GenotypeIoError};
     use crate::reader::bgzf::{EOF_BLOCK, compress};
     use std::fs;
+    use std::io::Write;
 
     const FORMATS: &str = "##contig=<ID=1>\n##contig=<ID=2>\n##contig=<ID=X>\n\
         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
@@ -584,8 +544,17 @@ mod tests {
         VariantKey::new_with_alleles("1", position, first, second)
     }
 
-    fn by_keys(keys: impl IntoIterator<Item = VariantKey>) -> SelectionPlan {
-        SelectionPlan::ByKeys(Arc::new(VariantFilter::from_keys(keys)))
+    /// A list that names these positions of chromosome 1.
+    fn list(positions: &[u64]) -> VariantFilter {
+        let mut file = tempfile::NamedTempFile::new().expect("a list");
+        for position in positions {
+            writeln!(file, "chr1 {position}").expect("write a list");
+        }
+        VariantFilter::from_file(file.path()).expect("a list")
+    }
+
+    fn by_list(positions: &[u64]) -> SelectionPlan {
+        SelectionPlan::ByKeys(Arc::new(list(positions)))
     }
 
     /// The variants a source gives in blocks of `width`, each with its key.
@@ -631,7 +600,7 @@ mod tests {
             ("dosages", "1\t100\t.\tA\tG\t.\t.\t.\tDS\t0.5\t.\t1.25\t2\n1\t200\t.\tC\tT\t.\t.\t.\tDS\t0\t0.75\t1\t.\n"),
         ] {
             let path = write(dir.path(), &format!("{name}.vcf"), &vcf(4, records));
-            let plan = by_keys([key(100, "G", "A"), key(200, "C", "T")]);
+            let plan = by_list(&[100, 200]);
             let mut source = VcfLikeDataset::open(&path).expect("open").block_source_with_plan(plan).expect("plan");
             let everyone = drain(&mut source, 2);
             source.select_samples(vec![0, 1, 3]).expect("select");
@@ -723,12 +692,10 @@ mod tests {
         };
         let annotated = VcfLikeDataset::open(write(dir.path(), "a.vcf", &text(["DR2=0.25,0.75", "IMP", "DR2=0"]))).expect("open");
         let bare = VcfLikeDataset::open(write(dir.path(), "b.vcf", &text(["."; 3]))).expect("open");
-        let ordered = OrderedSelectionPlan::new(vec![0, 2], vec![MatchKind::Exact, MatchKind::Swap]);
         for (plan, expected) in [
             (SelectionPlan::All, vec![(key(100, "A", "G"), 1.0), (key(100, "A", "T"), 1.0), (key(200, "A", "C"), 1.0), (key(300, "A", "G"), 2.0)]),
             (SelectionPlan::ByIndices(vec![1, 2]), vec![(key(100, "A", "T"), 1.0), (key(200, "A", "C"), 1.0)]),
-            (SelectionPlan::Ordered(ordered), vec![(key(100, "A", "G"), 1.0), (key(200, "C", "A"), 1.0)]),
-            (by_keys([key(100, "T", "A"), VariantKey::new("1", 300)]), vec![(key(100, "T", "A"), 1.0), (key(300, "A", "G"), 2.0)]),
+            (by_list(&[100, 300]), vec![(key(100, "A", "G"), 1.0), (key(300, "A", "G"), 2.0)]),
         ] {
             let expected: Vec<_> = expected.into_iter().map(|(key, copies)| (key, vec![copies])).collect();
             for dataset in [&annotated, &bare] {
@@ -736,63 +703,32 @@ mod tests {
                 for width in [1, 3] {
                     source.reset().expect("reset");
                     assert_eq!(drain(&mut source, width), expected, "{width} at a time");
-                    let keys: Vec<_> = expected.iter().map(|(key, _)| key.clone()).collect();
-                    assert_eq!(source.take_variant_keys(), Some(keys));
                     assert_eq!(source.n_variants(), expected.len());
                 }
             }
         }
     }
 
-    /// A variant matched with its alleles the other way round counts all but its own ALT, whether a
-    /// record holds several, as at 100, or each has its own, as at 500.
+    /// A list takes the first variant at each of its places, and what it found is told, however far the pass
+    /// has come when it is asked.
     #[test]
-    fn a_swapped_variant_counts_all_but_its_alt() {
+    fn a_list_takes_the_first_variant_at_each_place() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let paths = both(dir.path(), "reference", &vcf(2, "\
-1\t100\t.\tA\tG,T\t.\t.\t.\tGT\t1/2\t2/2
-1\t200\t.\tA\tG,T\t.\t.\t.\tGT:DS\t1/2:0.8,1.1\t1:0.2,0.6
-1\t300\t.\tA\tG,T\t.\t.\t.\tGP\t0,0,0,0,1,0\t0.25,0.25,0.5
-1\t400\t.\tA\tG\t.\t.\t.\tGT\t0/0\t./.
-1\t500\t.\tA\tG\t.\t.\t.\tGT\t1/0\t0/0
-1\t500\t.\tA\tT\t.\t.\t.\tGT\t0/1\t1/1
-"));
-        // The GP of three values are of one allele, which counts twice.
-        let expected: [&[f64]; 5] = [&[1.0, 2.0], &[1.2, 1.6], &[1.0, 1.5], &[2.0, f64::NAN], &[1.0, 2.0]];
-        let keys = [100, 200, 300, 400, 500].map(|position| key(position, "G", "A"));
-        for path in paths {
-            let ordered = OrderedSelectionPlan::new(vec![0, 2, 4, 6, 7], vec![MatchKind::Swap; 5]);
-            for plan in [SelectionPlan::Ordered(ordered), by_keys(keys.clone())] {
-                let given = read(&path, plan);
-                assert!(given.iter().map(|(key, _)| key).eq(&keys));
-                assert_copies(&given, &expected);
-            }
-        }
-    }
-
-    /// Keys match in either order of their alleles or by their position alone, and those that no
-    /// record holds are told, however far the pass has come when it is asked.
-    #[test]
-    fn keys_select_what_matches_and_tell_what_does_not() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let records = "1\t100\t.\tA\tG\t.\t.\t.\tGT\t0/0\n1\t200\t.\tT\tC\t.\t.\t.\tGT\t0/0\n1\t300\t.\tG\tC\t.\t.\t.\tGT\t0/1\n";
+        let records = "1\t100\t.\tA\tG,T\t.\t.\t.\tGT\t0/2\n1\t200\t.\tT\tC\t.\t.\t.\tGT\t1/1\n1\t200\t.\tT\tG\t.\t.\t.\tGT\t0/1\n1\t300\t.\tG\tC\t.\t.\t.\tGT\t0/1\n";
         let dataset = VcfLikeDataset::open(write(dir.path(), "keys.vcf", &vcf(1, records))).expect("open");
-        let filter = || VariantFilter::from_keys([key(100, "A", "G"), key(200, "C", "T"), key(300, "G", "T")]);
-        let selection = dataset.select_variants(&filter()).expect("select");
-        assert_eq!((selection.indices, selection.match_kinds), (vec![0, 1], vec![MatchKind::Exact, MatchKind::Swap]));
-        assert_eq!((selection.keys, selection.missing), (vec![key(100, "A", "G"), key(200, "C", "T")], vec![key(300, "G", "T")]));
-        let mut source = dataset.block_source_with_plan(SelectionPlan::ByKeys(Arc::new(filter()))).expect("plan");
+        let expected = [(key(100, "A", "G"), vec![0.0]), (key(200, "T", "C"), vec![2.0])];
+        let selection = dataset.select_variants(&list(&[100, 200, 400])).expect("select");
+        assert_eq!((selection.indices, selection.requested_unique), (vec![0, 2], 3));
+        assert!(selection.keys.iter().eq(expected.iter().map(|(key, _)| key)));
+        let mut source = dataset.block_source_with_plan(by_list(&[100, 200, 400])).expect("plan");
         assert_eq!(source.n_variants(), 3);
-        for take_keys_first in [false, true] {
+        for _ in 0..2 {
             source.reset().expect("reset");
-            assert_eq!(drain(&mut source, 10), [(key(100, "A", "G"), vec![0.0]), (key(200, "C", "T"), vec![2.0])]);
+            source.next_block_into(1, &mut [0.0]).expect("read a block");
+            source.reset().expect("reset");
+            assert_eq!(drain(&mut source, 10), expected);
             assert_eq!(source.n_variants(), 2);
-            if take_keys_first {
-                source.take_variant_keys().expect("keys");
-            }
-            let outcome = source.take_selection_outcome().expect("a plan by keys has an outcome");
-            assert_eq!(outcome.matched_keys, [key(100, "A", "G"), key(200, "C", "T")]);
-            assert_eq!((outcome.missing_keys, outcome.requested_unique), (vec![key(300, "G", "T")], 3));
+            assert_eq!(source.take_selection_outcome(), Some(SelectionOutcome { matched_unique: 2, requested_unique: 3 }));
         }
     }
 
@@ -914,9 +850,9 @@ mod tests {
             assert!(["unsorted.vcf", "200", "100"].iter().all(|part| refused.contains(part)), "{refused}");
         }
         let sorted = GenotypeDataset::open(write(dir.path(), "sorted.vcf", &vcf(1, &(record(100) + &record(200)))), None).expect("open");
-        let ordered = |indices: &[usize], kinds: usize| SelectionPlan::Ordered(OrderedSelectionPlan::new(indices.to_vec(), vec![MatchKind::Exact; kinds]));
-        for plan in [ordered(&[0, 1], 1), ordered(&[1, 0], 2), ordered(&[1, 1], 2)] {
-            assert!(matches!(sorted.block_source_with_plan(plan), Err(GenotypeIoError::Variant(VariantIoError::Decode(_)))));
+        for unordered in [vec![1, 0], vec![1, 1]] {
+            let source = sorted.block_source_with_plan(SelectionPlan::ByIndices(unordered));
+            assert!(matches!(source, Err(GenotypeIoError::Variant(VariantIoError::Decode(_)))));
         }
         let beyond = sorted.block_source_with_plan(SelectionPlan::ByIndices(vec![0, 2]));
         assert!(matches!(beyond, Err(GenotypeIoError::Variant(VariantIoError::UnexpectedEof { expected: 2, actual: 1 }))));

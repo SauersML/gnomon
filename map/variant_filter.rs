@@ -74,6 +74,7 @@ impl From<PipelineError> for VariantListError {
     }
 }
 
+/// The places that a list of variants names.
 #[derive(Clone, Debug)]
 pub struct VariantFilter {
     unique: HashSet<VariantKey>,
@@ -127,34 +128,10 @@ impl VariantFilter {
         Ok(Self { unique })
     }
 
-    pub fn from_keys(keys: impl IntoIterator<Item = VariantKey>) -> Self {
-        Self { unique: keys.into_iter().collect() }
-    }
-
-    pub fn match_key(&self, key: &VariantKey) -> Option<(MatchKind, VariantKey)> {
-        if self.unique.contains(key) {
-            return Some((MatchKind::Exact, key.clone()));
-        }
-        if let Some((ref r, ref a)) = key.alleles {
-            let wildcard = VariantKey {
-                chromosome: key.chromosome.clone(),
-                position: key.position,
-                alleles: None,
-            };
-            if self.unique.contains(&wildcard) {
-                return Some((MatchKind::Wildcard, wildcard));
-            }
-
-            let swapped = VariantKey {
-                chromosome: key.chromosome.clone(),
-                position: key.position,
-                alleles: Some((a.clone(), r.clone())),
-            };
-            if self.unique.contains(&swapped) {
-                return Some((MatchKind::Swap, swapped));
-            }
-        }
-        None
+    /// The place of `key`, whatever its alleles are, if the list names it.
+    pub(crate) fn place_of(&self, key: &VariantKey) -> Option<VariantKey> {
+        let place = VariantKey { chromosome: key.chromosome.clone(), position: key.position, alleles: None };
+        self.unique.contains(&place).then_some(place)
     }
 
     /// Where the variants lie.
@@ -175,22 +152,12 @@ impl VariantFilter {
     pub fn requested_unique(&self) -> usize {
         self.unique.len()
     }
-
-    pub fn missing_keys(&self, matched: &HashSet<VariantKey>) -> Vec<VariantKey> {
-        self.unique
-            .iter()
-            .filter(|key| !matched.contains(*key))
-            .cloned()
-            .collect()
-    }
 }
 
 #[derive(Clone, Debug)]
 pub struct VariantSelection {
     pub indices: Vec<usize>,
     pub keys: Vec<VariantKey>,
-    pub match_kinds: Vec<MatchKind>,
-    pub missing: Vec<VariantKey>,
     pub requested_unique: usize,
 }
 
@@ -230,12 +197,8 @@ mod tests {
                 let stored = format!(r#"[{{"chromosome":"{stored}","position":5,"alleles":["A","G"]}}]"#);
                 let stored: Vec<VariantKey> = serde_json::from_str(&stored).expect("stored keys");
                 assert_eq!(stored[0].chromosome, names[0]);
-                let filter = VariantFilter::from_keys(stored);
                 for data in names {
-                    for (first, second, kind) in [("A", "G", MatchKind::Exact), ("G", "A", MatchKind::Swap)] {
-                        let found = filter.match_key(&VariantKey::new_with_alleles(data, 5, first, second));
-                        assert_eq!(found.map(|(kind, _)| kind), Some(kind), "{data}");
-                    }
+                    assert_eq!(stored[0], VariantKey::new_with_alleles(data, 5, "A", "G"), "{data}");
                 }
             }
         }
@@ -254,7 +217,7 @@ mod tests {
         let mut filter = parse_list("chr1 5\nX 5\nchrM 9\n22 7\n").expect("list");
         filter.retain_autosomes();
         assert_eq!(filter.requested_unique(), 2);
-        assert!(filter.match_key(&VariantKey::new("22", 7)).is_some());
+        assert!(filter.place_of(&VariantKey::new("22", 7)).is_some());
     }
 
     #[test]
@@ -263,8 +226,11 @@ mod tests {
             let filter = parse_list(&format!("# comment\n\n{header}\nchr1 42\n2 73\n"))
                 .expect("valid header");
             assert_eq!(filter.requested_unique(), 2);
-            assert!(filter.match_key(&VariantKey::new("1", 42)).is_some());
-            assert!(filter.match_key(&VariantKey::new("2", 73)).is_some());
+            for (chrom, position, named) in [("1", 42, true), ("2", 73, true), ("1", 73, false)] {
+                let place = VariantKey::new(chrom, position);
+                let found = filter.place_of(&VariantKey::new_with_alleles(chrom, position, "A", "G"));
+                assert_eq!(found, named.then_some(place));
+            }
         }
         let filter = parse_list("1 42\n2 73\n").expect("headerless list");
         assert_eq!(filter.requested_unique(), 2);

@@ -3,7 +3,7 @@
 use super::fileset::{FilesetBlockSource, FilesetDataset};
 use super::genotypes::{HardCallPacked, VariantBlockSource};
 use super::output::default_output_path;
-use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
+use super::variant_filter::{VariantFilter, VariantKey, VariantSelection};
 use super::vcf::{VcfLikeDataset, VcfLikeVariantBlockSource};
 use crate::assembly::GenomeBuild;
 use crate::calls::{Named, named};
@@ -46,58 +46,31 @@ pub struct SampleRecord {
     pub phenotype: String,
 }
 
-#[derive(Clone, Debug)]
-pub struct OrderedSelectionPlan {
-    pub indices: Vec<usize>,
-    pub match_kinds: Vec<MatchKind>,
-}
-
-impl OrderedSelectionPlan {
-    pub fn new(indices: Vec<usize>, match_kinds: Vec<MatchKind>) -> Self {
-        Self {
-            indices,
-            match_kinds,
-        }
-    }
-}
-
 /// Which variants of a dataset are read. They are numbered in the order of its files, once those of PLINK
 /// files are sorted.
 #[derive(Clone, Debug)]
 pub enum SelectionPlan {
     All,
     ByIndices(Vec<usize>),
-    Ordered(OrderedSelectionPlan),
+    /// The first at each place that a list names.
     ByKeys(Arc<VariantFilter>),
 }
 
-#[derive(Clone, Debug, Default)]
+/// How many of the places that a list names have a variant.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SelectionOutcome {
-    pub matched_keys: Vec<VariantKey>,
-    pub missing_keys: Vec<VariantKey>,
+    pub matched_unique: usize,
     pub requested_unique: usize,
 }
 
-pub(super) fn selected_model_key(
-    match_kind: MatchKind,
-    requested_key: &VariantKey,
-    observed_key: VariantKey,
-) -> VariantKey {
-    match match_kind {
-        MatchKind::Wildcard => observed_key,
-        MatchKind::Exact | MatchKind::Swap => requested_key.clone(),
-    }
-}
-
 /// Finds the variants that a filter asks for among all of a dataset, given one after the other: the first
-/// that matches each of its keys.
+/// at each of its places.
 pub(super) struct Selecting<'f> {
     filter: &'f VariantFilter,
     seen: usize,
     matched: HashSet<VariantKey>,
     indices: Vec<usize>,
     keys: Vec<VariantKey>,
-    match_kinds: Vec<MatchKind>,
 }
 
 impl<'f> Selecting<'f> {
@@ -108,29 +81,25 @@ impl<'f> Selecting<'f> {
             matched: HashSet::new(),
             indices: Vec::new(),
             keys: Vec::new(),
-            match_kinds: Vec::new(),
         }
     }
 
     /// Takes the key of the next variant.
     pub(super) fn see(&mut self, key: VariantKey) {
-        if let Some((kind, requested)) = self.filter.match_key(&key)
-            && self.matched.insert(requested.clone())
+        if let Some(place) = self.filter.place_of(&key)
+            && self.matched.insert(place)
         {
             self.indices.push(self.seen);
-            self.keys.push(selected_model_key(kind, &requested, key));
-            self.match_kinds.push(kind);
+            self.keys.push(key);
         }
         self.seen += 1;
     }
 
     pub(super) fn finish(self) -> VariantSelection {
         VariantSelection {
-            missing: self.filter.missing_keys(&self.matched),
             requested_unique: self.filter.requested_unique(),
             indices: self.indices,
             keys: self.keys,
-            match_kinds: self.match_kinds,
         }
     }
 }
@@ -211,7 +180,6 @@ impl GenotypeDataset {
             SelectionPlan::ByKeys(filter) => return Ok(self.select_variants(filter)?.keys),
             SelectionPlan::All => None,
             SelectionPlan::ByIndices(indices) => Some(indices),
-            SelectionPlan::Ordered(selection) => Some(&selection.indices),
         };
         let keys = match self {
             Self::Fileset(dataset) => dataset.variant_keys_all(),
@@ -304,13 +272,6 @@ impl VariantBlockSource for DatasetBlockSource {
         match self {
             Self::Fileset(_) => None,
             Self::Variants(source) => source.block_variant_keys(),
-        }
-    }
-
-    fn take_variant_keys(&mut self) -> Option<Vec<VariantKey>> {
-        match self {
-            Self::Fileset(_) => None,
-            Self::Variants(source) => source.take_variant_keys(),
         }
     }
 

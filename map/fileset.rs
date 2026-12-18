@@ -8,7 +8,7 @@
 use super::genotypes::{ChosenPeople, HardCallPacked, VariantBlockSource};
 use super::io::{SampleRecord, Selecting, SelectionPlan, chosen_people};
 use super::store::{COPIES, unpack_calls};
-use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
+use super::variant_filter::{VariantFilter, VariantKey, VariantSelection};
 use crate::calls::NumberedRows;
 use crate::pipeline_error::PipelineError;
 use crate::psam;
@@ -84,14 +84,10 @@ impl FilesetDataset {
     }
 
     pub fn block_source_with_plan(&self, plan: SelectionPlan) -> Result<FilesetBlockSource, PipelineError> {
-        let (selection, kinds) = match plan {
-            SelectionPlan::All => (None, None),
-            SelectionPlan::ByIndices(indices) => (Some(indices), None),
-            SelectionPlan::Ordered(selection) => (Some(selection.indices), Some(selection.match_kinds)),
-            SelectionPlan::ByKeys(filter) => {
-                let selection = self.select_variants(&filter);
-                (Some(selection.indices), Some(selection.match_kinds))
-            }
+        let selection = match plan {
+            SelectionPlan::All => None,
+            SelectionPlan::ByIndices(indices) => Some(indices),
+            SelectionPlan::ByKeys(filter) => Some(self.select_variants(&filter).indices),
         };
         let given = selection.as_ref().map_or(self.rows.len(), Vec::len);
         if let Some(beyond) = selection.iter().flatten().find(|&&row| row >= self.rows.len()) {
@@ -103,7 +99,6 @@ impl FilesetDataset {
             fits: given as u64 * self.rows.stride() as u64 <= free / 4,
             rows: Arc::clone(&self.rows),
             selection,
-            kinds,
             people: None,
             held: None,
             block: Vec::new(),
@@ -159,8 +154,6 @@ pub struct FilesetBlockSource {
     rows: Arc<NumberedRows>,
     /// The numbers of the rows it gives, or `None` for every row.
     selection: Option<Vec<usize>>,
-    /// How each of them matched a list: a swapped one's dosages count its first allele.
-    kinds: Option<Vec<MatchKind>>,
     /// The people it gives, or `None` for everyone.
     people: Option<ChosenPeople>,
     /// Whether the rows it gives take at most a quarter of the memory that was free.
@@ -283,9 +276,6 @@ impl VariantBlockSource for FilesetBlockSource {
                 None => unpack_calls(codes, copies),
                 Some(people) => people.for_each_code(codes, |person, code| copies[person] = COPIES[usize::from(code)]),
             }
-            if self.kinds.as_ref().is_some_and(|kinds| kinds[start + at] == MatchKind::Swap) {
-                copies.iter_mut().for_each(|copies| *copies = 2.0 - *copies);
-            }
         });
         self.cursor += count;
         Ok(count)
@@ -300,7 +290,7 @@ impl VariantBlockSource for FilesetBlockSource {
         self.hold().ok()?;
         let stride = self.rows.stride();
         let (codes, rows, places) = self.packed()?;
-        let packed = HardCallPacked::new(codes, stride, rows).of_variants(places, self.kinds.as_deref());
+        let packed = HardCallPacked::new(codes, stride, rows).of_variants(places, None);
         Some(packed.of_people(self.people.as_ref()))
     }
 }
@@ -308,7 +298,7 @@ impl VariantBlockSource for FilesetBlockSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::io::{GenotypeDataset, OrderedSelectionPlan};
+    use crate::map::io::GenotypeDataset;
     use crate::reader::tests::serve;
 
     /// Each person's code at each variant: 0, 2 and 3 for no, one and two copies, 1 for a missing call.
@@ -395,9 +385,7 @@ mod tests {
         ];
         // Runs of neighbours, a gap of one row, one out of order and one twice.
         let some = vec![7, 8, 9, 11, 12, 40, 3, 4, 4, 5, 299];
-        let kinds = |at: usize| if at % 4 == 2 { MatchKind::Swap } else { MatchKind::Exact };
-        let ordered = OrderedSelectionPlan::new(some.clone(), (0..some.len()).map(kinds).collect());
-        for (plan, count) in [(SelectionPlan::All, rows.len()), (SelectionPlan::Ordered(ordered), some.len())] {
+        for (plan, count) in [(SelectionPlan::All, rows.len()), (SelectionPlan::ByIndices(some.clone()), some.len())] {
             for people in [None, Some(vec![0, 2, 5, 6, 8_000])] {
                 let select = |dataset: &GenotypeDataset| {
                     let mut source = source(dataset, plan.clone());
@@ -417,7 +405,6 @@ mod tests {
                             for len in 1..=4 {
                                 assert!(held.slice(start, len) == mapped.slice(start, len), "{start}, {len}");
                             }
-                            assert_eq!(held.match_kind(start), mapped.match_kind(start));
                         }
                     }
                     assert!(two_passes(&mut held) == expected, "{dataset:?} in memory");
@@ -443,22 +430,21 @@ mod tests {
 
     /// The codes of a mapped `.bed` as copies of the second allele, with the people and variants chosen.
     #[test]
-    fn dosages_count_the_second_allele_and_a_swapped_row_the_first() {
+    fn dosages_count_the_second_allele() {
         let dir = tempfile::tempdir().expect("tempdir");
         let prefix = dir.path().join("cohort");
         let rows = [[0, 2, 3, 1, 3, 2, 0], [2; 7], [3, 0, 2, 3, 1, 0, 2]].map(Vec::from);
         write_filesets(&prefix, &rows);
         let dataset = open(&prefix);
-        let plan = OrderedSelectionPlan::new(vec![0, 2], vec![MatchKind::Exact, MatchKind::Swap]);
-        let mut source = source(&dataset, SelectionPlan::Ordered(plan));
+        let mut source = source(&dataset, SelectionPlan::ByIndices(vec![0, 2]));
         let mut copies = [99.0; 15];
         assert_eq!(source.next_block_into(5, &mut copies).expect("a block"), 2);
         let told = |copies: &[f64]| copies.iter().map(|copies| if copies.is_nan() { -1.0 } else { *copies }).collect::<Vec<_>>();
-        assert_eq!(told(&copies), [0., 1., 2., -1., 2., 1., 0., 0., 2., 1., 0., -1., 2., 1., 99.]);
+        assert_eq!(told(&copies), [0., 1., 2., -1., 2., 1., 0., 2., 0., 1., 2., -1., 0., 1., 99.]);
         source.select_samples(vec![1, 3, 6]).expect("select");
         assert_eq!(source.hard_call_packed().expect("mapped").people().expect("some").numbers(), [1, 3, 6]);
         assert_eq!(source.next_block_into(5, &mut copies).expect("a block"), 2);
-        assert_eq!(told(&copies[..6]), [1., -1., 0., 2., 0., 1.]);
+        assert_eq!(told(&copies[..6]), [1., -1., 0., 0., 2., 1.]);
         for refused in [vec![], vec![3, 1], vec![1, 7]] {
             source.select_samples(refused).expect_err("refused");
         }

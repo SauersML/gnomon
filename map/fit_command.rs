@@ -369,7 +369,7 @@ impl<'a> Chosen<'a> {
         self.report_stream()?;
         let model = fitted?;
         if let Some(outcome) = stream.source.take_selection_outcome() {
-            report_matches(outcome.matched_keys.len(), outcome.requested_unique);
+            report_matches(outcome.matched_unique, outcome.requested_unique);
         }
         Ok(model)
     }
