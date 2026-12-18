@@ -5,11 +5,11 @@ use crate::pipeline_error::PipelineError;
 use std::path::{Path, PathBuf};
 
 /// The file extensions that make up a PLINK 1.9 or PLINK 2 fileset.
-pub const FILESET_EXTENSIONS: [&str; 6] = ["bed", "bim", "fam", "pgen", "pvar", "psam"];
+const FILESET_EXTENSIONS: [&str; 6] = ["bed", "bim", "fam", "pgen", "pvar", "psam"];
 
 /// The extension of the genotype table of the fileset whose member `path_str` names, or `None` for
 /// a bare prefix.
-pub fn named_table(path_str: &str) -> Option<&'static str> {
+fn named_table(path_str: &str) -> Option<&'static str> {
     match &path_str[strip_fileset_extension(path_str).len()..] {
         "" => None,
         ".bed" | ".bim" | ".fam" => Some("bed"),

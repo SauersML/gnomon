@@ -94,7 +94,7 @@ pub fn resolve_and_download_scores(
 // ========================================================================================
 
 #[derive(Debug)]
-pub enum DownloadError {
+enum DownloadError {
     Io(io::Error, PathBuf),
     Network(String),
     InvalidId(String),

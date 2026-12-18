@@ -305,11 +305,13 @@ impl Moves {
         let used: Vec<bool> = weights
             .names
             .par_iter()
+            .zip(&weights.rows)
             .zip(&of_score)
-            .map(|(name, places)| {
-                let rows = self.rows(held, places, strands, sites, &neighbors);
+            .map(|((name, of_all), places)| {
+                let (rows, lost) = self.rows(held, places, strands, sites, &neighbors);
+                let lost = if of_all.weight > 0.0 { lost / of_all.weight } else { 0.0 };
                 write_atomically(&directory.join(format!("{name}.txt")), |writer| {
-                    write_score(writer, name, build.as_deref(), &self.sha256, &rows)
+                    write_score(writer, name, build.as_deref(), &self.sha256, lost, &rows)
                 })?;
                 Ok(!rows.is_empty())
             })
@@ -321,7 +323,8 @@ impl Moves {
         Ok(())
     }
 
-    /// The rows of the score whose weights are those of `held` at `places`.
+    /// The rows of the score whose weights are those of `held` at `places`, and the absolute weight that is
+    /// in none of them.
     fn rows<'s>(
         &self,
         held: &[Weight],
@@ -329,8 +332,9 @@ impl Moves {
         strands: &'s BothStrands<'_>,
         sites: &'s Sites,
         neighbors: &[Option<Listed<'s>>],
-    ) -> Vec<Row<'s>> {
+    ) -> (Vec<Row<'s>>, f64) {
         let mut rows = Vec::with_capacity(places.len());
+        let mut lost = 0.0;
         // What the alternate allele of each neighbour gains.
         let mut gains: AHashMap<Variant<'_>, f64> = AHashMap::new();
         for &index in places {
@@ -360,6 +364,8 @@ impl Moves {
                     let gain = sign * weight.share() * weight.value() * neighbor.weight;
                     *gains.entry((neighbor.key, listed.reference, listed.alternate)).or_default() += gain;
                 }
+            } else {
+                lost += weight.share() * weight.value().abs();
             }
         }
         for row in rows.iter_mut().filter(|row| row.counts == Counts::Copies && !row.whole_site) {
@@ -375,7 +381,7 @@ impl Moves {
             value,
         }));
         rows.sort_by_key(|row| (row.variant, row.reference));
-        rows
+        (rows, lost)
     }
 }
 
@@ -400,12 +406,20 @@ struct Row<'a> {
     value: f64,
 }
 
-fn write_score(writer: &mut impl Write, name: &str, build: Option<&str>, table: &str, rows: &[Row<'_>]) -> io::Result<()> {
+fn write_score(
+    writer: &mut impl Write,
+    name: &str,
+    build: Option<&str>,
+    table: &str,
+    lost: f64,
+    rows: &[Row<'_>],
+) -> io::Result<()> {
     writeln!(writer, "#pgs_id={name}")?;
     if let Some(build) = build {
         writeln!(writer, "{BUILD}{build}")?;
     }
     writeln!(writer, "#{MOVES_HEADER}={table}")?;
+    writeln!(writer, "#weight_lost={lost:.4}")?;
     writeln!(writer, "chr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\tis_dominant\tis_recessive")?;
     for row in rows {
         let ((chromosome, position), reference, alternate) = row.variant;
