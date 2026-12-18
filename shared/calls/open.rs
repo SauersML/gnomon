@@ -180,8 +180,9 @@ fn in_folder(
             folder.display()
         )));
     };
-    for (left, others) in there_are {
-        eprintln!("> {}: reading its {read} files ({count}), and not its {left} files ({others}).", folder.display());
+    let left: Vec<String> = there_are.map(|(kind, count)| format!("its {kind} files ({count})")).collect();
+    if !left.is_empty() {
+        eprintln!("> {}: reading its {read} files ({count}), and not {}.", folder.display(), left.join(" or "));
     }
     let named = match read {
         ".bed" => Named::Bed(beds),
