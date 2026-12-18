@@ -178,6 +178,22 @@ fn with_gaps(mut calls: Vec<f64>, share: f64) -> Vec<f64> {
     calls
 }
 
+/// The rows of a VCF come padded to whole words and those of a .bed to whole bytes. Both give
+/// the same coordinates, whether or not the people fill them.
+#[test]
+fn a_vcf_and_a_bed_agree_for_any_number_of_people() {
+    let fixture = Fixture::new(snps(VARIANTS));
+    for people in [1, 5, 32, 130] {
+        let calls = with_gaps(cohort(people, VARIANTS, 2), 0.1);
+        let vcf = fixture.vcf("a.vcf", &calls, diploid);
+        let vcf = fixture.project(&vcf).unwrap();
+        let bed = fixture.bed("a.bed", &calls, &fixture.keys);
+        let bed = fixture.project(&bed).unwrap();
+        assert_eq!(vcf.scores, bed.scores, "{people} people");
+        assert_eq!(vcf.quality, bed.quality, "{people} people");
+    }
+}
+
 /// A VCF, the .bed with its alleles in either order, the .bed of the other strand, the
 /// .bed with its rows in any order, and the .pgen hold the same calls and give the same
 /// coordinates.
