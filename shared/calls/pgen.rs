@@ -8,11 +8,11 @@ use super::bed::{MAGIC, clear_padding};
 use super::fetched::Fetched;
 use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch, of_file};
 use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
-use crate::adapt_plink2::{Decoding, DecoderPool, PgenDecoder, PgenHeader, PsamInfo, count_other_allele};
+use crate::adapt_plink2::{Decoding, DecoderPool, PgenDecoder, PgenHeader, count_other_allele};
 use crate::files::ByteRangeSource;
 use crate::filters::FailedFilters;
 use crate::pipeline_error::PipelineError;
-use crate::text::open_text_source;
+use crate::psam;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -84,8 +84,7 @@ impl PgenCalls {
                 PathBuf::from(format!("{}.{extension}", text.strip_suffix(".pgen").unwrap_or(&text)))
             };
             let psam = member("psam");
-            let people = PsamInfo::from_psam(&mut *open_text_source(&psam)?).map_err(|err| of_file(&psam, err))?;
-            let people = people.fam_rows.into_iter().map(|person| Sample {
+            let people = psam::read(&psam)?.into_iter().map(|person| Sample {
                 fid: person.fid,
                 iid: person.iid,
                 sex: match person.sex.as_str() {

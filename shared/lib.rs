@@ -20,7 +20,8 @@ pub mod pipeline_error;
 /// The stderr logger the command-line programs install, so library warnings print.
 pub mod logging;
 
-pub(crate) mod assembly;
+/// Which genome build the positions of a file are on.
+pub mod assembly;
 pub(crate) mod genotype_table;
 
 pub mod files;
@@ -53,6 +54,8 @@ pub mod shared {
 }
 
 pub mod adapt_plink2;
+pub(crate) mod psam;
+pub(crate) mod pvar;
 
 #[path = "../score/mod.rs"]
 pub mod score;

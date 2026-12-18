@@ -5,7 +5,7 @@ use super::genotypes::{HardCallPacked, VariantBlockSource};
 use super::output::default_output_path;
 use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use super::vcf::{VcfLikeDataset, VcfLikeVariantBlockSource};
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::calls::{Named, named};
 use crate::files::PGEN_NEEDS_BUILD;
 use crate::pipeline_error::PipelineError;

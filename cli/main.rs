@@ -12,7 +12,7 @@
 #![deny(clippy::no_effect_underscore_binding)]
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use gnomon::adapt_plink2::GenomeBuild;
+use gnomon::assembly::GenomeBuild;
 use gnomon::calibrate::estimate::train_model;
 use gnomon::calibrate::model::{
     LatentLaw, ModelConfig, ModelFamily, PcSmoothConfig, SmoothConfig, SurvivalModelConfig,

@@ -9,7 +9,7 @@ use super::matching::{Conventions, Match, Matcher, resolve};
 use super::project::{BLOCK, Projector, Rows};
 use super::projection_model::ProjectionModel;
 use super::vcf::{digits_per_copy, write_copies};
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::calls::{CallSource, Calls, SiteBatch, Unit};
 use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;

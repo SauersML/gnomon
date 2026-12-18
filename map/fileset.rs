@@ -9,9 +9,9 @@ use super::genotypes::{ChosenPeople, HardCallPacked, VariantBlockSource};
 use super::io::{SampleRecord, Selecting, SelectionPlan, chosen_people};
 use super::store::{COPIES, unpack_calls};
 use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
-use crate::adapt_plink2::PsamInfo;
 use crate::calls::NumberedRows;
 use crate::pipeline_error::PipelineError;
+use crate::psam;
 use crate::text::open_text_source;
 use rayon::prelude::*;
 use std::fmt;
@@ -140,15 +140,16 @@ fn read_fam(path: &Path) -> Result<Vec<SampleRecord>, PipelineError> {
 
 /// The people that a `.psam` lists, as the columns of a `.fam`.
 fn read_psam(path: &Path) -> Result<Vec<SampleRecord>, PipelineError> {
-    let people = PsamInfo::from_psam(&mut *open_text_source(path)?)?.fam_rows.into_iter();
+    let people = psam::read(path)?;
     Ok(people
+        .into_iter()
         .map(|person| SampleRecord {
             family_id: person.fid,
             individual_id: person.iid,
             paternal_id: person.pat,
             maternal_id: person.mat,
             sex: person.sex,
-            phenotype: person.phe,
+            phenotype: person.phenotype,
         })
         .collect())
 }
@@ -346,7 +347,7 @@ mod tests {
     }
 
     fn open(path: &Path) -> GenotypeDataset {
-        GenotypeDataset::open(path, Some(crate::adapt_plink2::GenomeBuild::Grch38)).expect("open")
+        GenotypeDataset::open(path, Some(crate::assembly::GenomeBuild::Grch38)).expect("open")
     }
 
     fn source(dataset: &GenotypeDataset, plan: SelectionPlan) -> FilesetBlockSource {
@@ -514,7 +515,7 @@ mod tests {
         assert_eq!(open(&prefix).n_variants(), 3);
         let pvar = "#CHROM\tPOS\tID\tREF\tALT\n1\t9\ta\tA\tG\n1\t8\tb\tA\tG\n1\t10\tc\tA\tG\n";
         std::fs::write(member(&prefix, "pvar"), pvar).expect("write");
-        let build = Some(crate::adapt_plink2::GenomeBuild::Grch38);
+        let build = Some(crate::assembly::GenomeBuild::Grch38);
         let refused = GenotypeDataset::open(&member(&prefix, "pgen"), build).expect_err("refused").to_string();
         assert!(refused.contains("cohort.pvar': variant 2, at 1:8, comes after one at 1:9"), "{refused}");
         let beyond = open(&prefix).block_source_with_plan(SelectionPlan::ByIndices(vec![1, 3])).expect_err("refused");

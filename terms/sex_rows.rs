@@ -6,7 +6,7 @@
 use super::sex::SexInferenceError;
 use super::sex_call::{EvidenceCounts, LocusClass, Panel, X_WINDOW};
 use super::sex_counts::EvidenceCounter;
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::calls::{CallSource, Calls, Chrom, Locus, Positions};
 use std::collections::{HashMap, HashSet};
 

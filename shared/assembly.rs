@@ -1,7 +1,36 @@
 //! Which human genome build the positions of a file are on.
 
-use crate::adapt_plink2::GenomeBuild;
 use crate::calls::Chrom;
+
+/// The human genome build that positions are on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenomeBuild {
+    Grch37,
+    Grch38,
+}
+
+impl GenomeBuild {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "37" | "grch37" | "hg19" => Ok(Self::Grch37),
+            "38" | "grch38" | "hg38" => Ok(Self::Grch38),
+            _ => Err(format!("unsupported genome build '{value}'; expected 37 or 38")),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Grch37 => "GRCh37",
+            Self::Grch38 => "GRCh38",
+        }
+    }
+}
+
+impl std::fmt::Display for GenomeBuild {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
 
 /// The lengths of chromosomes 1 to 22, X and Y in GRCh37 and in GRCh38.
 const LENGTHS: [(u32, u32); 24] = [

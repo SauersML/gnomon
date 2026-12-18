@@ -19,7 +19,7 @@ pub(crate) mod object;
 pub(crate) mod records;
 pub(crate) mod stream;
 
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::assembly::build_with_lengths;
 use crate::files::{has_variant_extension, is_gcs_path, list_variant_paths, refuse_cut_bgzf};
 use crate::pipeline_error::PipelineError;

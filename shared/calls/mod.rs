@@ -25,7 +25,7 @@ pub use pgen::PgenCalls;
 pub(crate) use rows::listed_variants;
 pub use variants::{Progress, VariantCalls};
 
-pub use crate::adapt_plink2::GenomeBuild as Build;
+pub use crate::assembly::GenomeBuild as Build;
 use crate::filters::FailedFilters;
 use crate::pipeline_error::PipelineError;
 use std::borrow::Cow;

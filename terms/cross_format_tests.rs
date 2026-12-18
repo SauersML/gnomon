@@ -5,7 +5,7 @@
 //! also held to their recorded sex.
 
 use super::sex::infer_sex_to_tsv;
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use noodles_vcf::variant::RecordBuf;
 use noodles_vcf::variant::io::Write as _;
 use noodles_vcf::variant::record_buf::samples::{Keys, Samples, sample::Value};

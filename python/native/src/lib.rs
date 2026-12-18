@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
-use gnomon::adapt_plink2::GenomeBuild;
+use gnomon::assembly::GenomeBuild;
 use gnomon::map::ProjectRequest;
 use gnomon::map::main as map_cli;
 use gnomon::output::{parse_out_prefix, prefixed_path};
