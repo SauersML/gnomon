@@ -1,6 +1,7 @@
+//! How far principal components can correct a study design for one ancestry axis, by the rank-one
+//! spike model of each class of markers.
+
 use serde::{Deserialize, Serialize};
-use std::fmt;
-use std::fs;
 use std::path::Path;
 
 pub const CORRECTABILITY_FORMULA_CONTRACT: &str = "rank_one_hudson_fst_independent_markers_v2";
@@ -76,217 +77,104 @@ pub struct CorrectabilityReport {
     pub marker_classes: Vec<MarkerClassReport>,
 }
 
-#[derive(Debug)]
-pub enum CorrectabilityError {
-    Io(std::io::Error),
-    Json(serde_json::Error),
-    InvalidInput(String),
+fn require(holds: bool, rule: &str) -> Result<(), String> {
+    if holds { Ok(()) } else { Err(format!("invalid correctability input: {rule}")) }
 }
 
-impl fmt::Display for CorrectabilityError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(formatter, "I/O error: {error}"),
-            Self::Json(error) => write!(formatter, "JSON error: {error}"),
-            Self::InvalidInput(message) => {
-                write!(formatter, "invalid correctability input: {message}")
-            }
-        }
-    }
+fn positive(value: f64, name: &str) -> Result<(), String> {
+    require(value.is_finite() && value > 0.0, &format!("{name} must be finite and positive"))
 }
 
-impl std::error::Error for CorrectabilityError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Io(error) => Some(error),
-            Self::Json(error) => Some(error),
-            Self::InvalidInput(_) => None,
-        }
-    }
+fn not_negative(value: f64, name: &str) -> Result<(), String> {
+    require(value.is_finite() && value >= 0.0, &format!("{name} must be finite and nonnegative"))
 }
 
-impl From<std::io::Error> for CorrectabilityError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Io(error)
+fn validate(input: &CorrectabilityInput) -> Result<(), String> {
+    positive(input.sample_size, "sample_size")?;
+    positive(input.subgroup_size, "subgroup_size")?;
+    require(input.subgroup_size < input.sample_size, "subgroup_size must be smaller than sample_size")?;
+    let classes = &input.marker_classes;
+    require(!classes.is_empty(), "marker_classes must contain at least one class")?;
+    for class in classes {
+        require(!class.name.trim().is_empty(), "marker class names must not be empty")?;
+        positive(class.effective_independent_markers, "effective_independent_markers")?;
+        not_negative(class.differentiation, "differentiation")?;
+        require(class.differentiation <= 1.0, "differentiation must be on the Hudson F_ST scale in [0, 1]")?;
+        require(class.theoretical_pc_rank > 0, "theoretical_pc_rank is one-based and must be positive")?;
     }
-}
-
-impl From<serde_json::Error> for CorrectabilityError {
-    fn from(error: serde_json::Error) -> Self {
-        Self::Json(error)
-    }
-}
-
-fn require_finite_positive(value: f64, name: &str) -> Result<(), CorrectabilityError> {
-    if value.is_finite() && value > 0.0 {
-        Ok(())
-    } else {
-        Err(CorrectabilityError::InvalidInput(format!(
-            "{name} must be finite and positive"
-        )))
-    }
-}
-
-fn require_finite_nonnegative(value: f64, name: &str) -> Result<(), CorrectabilityError> {
-    if value.is_finite() && value >= 0.0 {
-        Ok(())
-    } else {
-        Err(CorrectabilityError::InvalidInput(format!(
-            "{name} must be finite and nonnegative"
-        )))
-    }
-}
-
-fn validate(input: &CorrectabilityInput) -> Result<(), CorrectabilityError> {
-    require_finite_positive(input.sample_size, "sample_size")?;
-    require_finite_positive(input.subgroup_size, "subgroup_size")?;
-    if input.subgroup_size >= input.sample_size {
-        return Err(CorrectabilityError::InvalidInput(
-            "subgroup_size must be smaller than sample_size".to_owned(),
-        ));
-    }
-    if input.marker_classes.is_empty() {
-        return Err(CorrectabilityError::InvalidInput(
-            "marker_classes must contain at least one class".to_owned(),
-        ));
-    }
-
-    let mut has_differentiated_class = false;
-    for marker_class in &input.marker_classes {
-        if marker_class.name.trim().is_empty() {
-            return Err(CorrectabilityError::InvalidInput(
-                "marker class names must not be empty".to_owned(),
-            ));
-        }
-        require_finite_positive(
-            marker_class.effective_independent_markers,
-            "effective_independent_markers",
-        )?;
-        require_finite_nonnegative(marker_class.differentiation, "differentiation")?;
-        if marker_class.differentiation > 1.0 {
-            return Err(CorrectabilityError::InvalidInput(
-                "differentiation must be on the Hudson F_ST scale in [0, 1]".to_owned(),
-            ));
-        }
-        if marker_class.theoretical_pc_rank == 0 {
-            return Err(CorrectabilityError::InvalidInput(
-                "theoretical_pc_rank is one-based and must be positive".to_owned(),
-            ));
-        }
-        has_differentiated_class |= marker_class.differentiation > 0.0;
-    }
-    if !has_differentiated_class {
-        return Err(CorrectabilityError::InvalidInput(
-            "at least one marker class must have positive differentiation".to_owned(),
-        ));
-    }
-
+    require(
+        classes.iter().any(|class| class.differentiation > 0.0),
+        "at least one marker class must have positive differentiation",
+    )?;
     if let Some(application) = &input.application {
-        require_finite_positive(application.susceptibility, "application.susceptibility")?;
-        require_finite_positive(
-            application.expected_pgs_variants,
-            "application.expected_pgs_variants",
-        )?;
-        require_finite_positive(application.effect_sd, "application.effect_sd")?;
-        require_finite_nonnegative(
-            application.directional_amplification,
-            "application.directional_amplification",
-        )?;
-        require_finite_nonnegative(application.count_inflation, "application.count_inflation")?;
-        if !application.confounder.is_finite() {
-            return Err(CorrectabilityError::InvalidInput(
-                "application.confounder must be finite".to_owned(),
-            ));
-        }
-        require_finite_positive(application.critical_signal, "application.critical_signal")?;
+        positive(application.susceptibility, "application.susceptibility")?;
+        positive(application.expected_pgs_variants, "application.expected_pgs_variants")?;
+        positive(application.effect_sd, "application.effect_sd")?;
+        not_negative(application.directional_amplification, "application.directional_amplification")?;
+        not_negative(application.count_inflation, "application.count_inflation")?;
+        require(application.confounder.is_finite(), "application.confounder must be finite")?;
+        positive(application.critical_signal, "application.critical_signal")?;
     }
-
     Ok(())
 }
 
-pub fn calculate(input: &CorrectabilityInput) -> Result<CorrectabilityReport, CorrectabilityError> {
+impl ApplicationRiskInput {
+    /// The susceptibility that is left when this fraction of the axis is, the standardized bias it
+    /// gives, and the confounder at which that bias is critical.
+    fn risk(&self, residual_axis_fraction: f64) -> (f64, f64, f64) {
+        let residual = self.susceptibility * residual_axis_fraction;
+        let amplification = (1.0 + self.directional_amplification + self.count_inflation)
+            / (1.0 + self.count_inflation).sqrt();
+        let coefficient =
+            self.expected_pgs_variants.sqrt() * residual.sqrt() / self.effect_sd * amplification;
+        (residual, coefficient * self.confounder, self.critical_signal / coefficient)
+    }
+}
+
+pub fn calculate(input: &CorrectabilityInput) -> Result<CorrectabilityReport, String> {
     validate(input)?;
 
     let effective_subgroup_size =
         input.subgroup_size * (input.sample_size - input.subgroup_size) / input.sample_size;
-    let total_frequency_information = input
-        .marker_classes
-        .iter()
-        .map(|class| class.effective_independent_markers * class.differentiation.powi(2))
-        .sum::<f64>();
-    let total_matched_weight = input
-        .marker_classes
-        .iter()
-        .map(|class| class.effective_independent_markers * class.differentiation)
-        .sum::<f64>();
+    let matched_weight =
+        |class: &MarkerClassInput| class.effective_independent_markers * class.differentiation;
+    let total_matched_weight: f64 = input.marker_classes.iter().map(matched_weight).sum();
 
-    let marker_classes = input
-        .marker_classes
-        .iter()
-        .map(|class| {
-            let aspect_ratio = input.sample_size / class.effective_independent_markers;
-            let bbp_threshold = aspect_ratio.sqrt();
-            let bbp_spike = 4.0 * class.differentiation * effective_subgroup_size;
-            let detectable_by_sample_pca = bbp_spike > bbp_threshold;
-            let included_by_fitted_pcs =
-                detectable_by_sample_pca && class.theoretical_pc_rank <= input.fitted_pcs;
-            let sample_pc_overlap_squared = if detectable_by_sample_pca {
-                (1.0 - aspect_ratio / bbp_spike.powi(2)) / (1.0 + aspect_ratio / bbp_spike)
-            } else {
-                0.0
-            };
-            let removed_axis_fraction = if included_by_fitted_pcs {
-                sample_pc_overlap_squared
-            } else {
-                0.0
-            };
-            let residual_axis_fraction = 1.0 - removed_axis_fraction;
-            let matched_weight =
-                class.effective_independent_markers * class.differentiation / total_matched_weight;
-            let information = class.effective_independent_markers * class.differentiation.powi(2);
-
-            let (residual_susceptibility, standardized_bias, critical_confounding) = match &input
-                .application
-            {
-                Some(application) => {
-                    let residual = application.susceptibility * residual_axis_fraction;
-                    let amplification =
-                        (1.0 + application.directional_amplification + application.count_inflation)
-                            / (1.0 + application.count_inflation).sqrt();
-                    let coefficient = application.expected_pgs_variants.sqrt() * residual.sqrt()
-                        / application.effect_sd
-                        * amplification;
-                    (
-                        Some(residual),
-                        Some(coefficient * application.confounder),
-                        Some(application.critical_signal / coefficient),
-                    )
-                }
-                None => (None, None, None),
-            };
-
-            MarkerClassReport {
-                name: class.name.clone(),
-                aspect_ratio,
-                bbp_spike,
-                bbp_threshold,
-                margin: bbp_spike - bbp_threshold,
-                detectable_by_sample_pca,
-                included_by_fitted_pcs,
-                minimum_pcs_to_include_axis: detectable_by_sample_pca
-                    .then_some(class.theoretical_pc_rank),
-                no_pc_count_suffices: !detectable_by_sample_pca,
-                sample_pc_overlap_squared,
-                removed_axis_fraction,
-                residual_axis_fraction,
-                matched_weight,
-                information,
-                residual_susceptibility,
-                standardized_bias,
-                critical_confounding,
-            }
-        })
-        .collect::<Vec<_>>();
+    let report = |class: &MarkerClassInput| {
+        let aspect_ratio = input.sample_size / class.effective_independent_markers;
+        let bbp_threshold = aspect_ratio.sqrt();
+        let bbp_spike = 4.0 * class.differentiation * effective_subgroup_size;
+        let detectable = bbp_spike > bbp_threshold;
+        let included = detectable && class.theoretical_pc_rank <= input.fitted_pcs;
+        let overlap = if detectable {
+            (1.0 - aspect_ratio / bbp_spike.powi(2)) / (1.0 + aspect_ratio / bbp_spike)
+        } else {
+            0.0
+        };
+        let removed = if included { overlap } else { 0.0 };
+        let risk = input.application.as_ref().map(|application| application.risk(1.0 - removed));
+        MarkerClassReport {
+            name: class.name.clone(),
+            aspect_ratio,
+            bbp_spike,
+            bbp_threshold,
+            margin: bbp_spike - bbp_threshold,
+            detectable_by_sample_pca: detectable,
+            included_by_fitted_pcs: included,
+            minimum_pcs_to_include_axis: detectable.then_some(class.theoretical_pc_rank),
+            no_pc_count_suffices: !detectable,
+            sample_pc_overlap_squared: overlap,
+            removed_axis_fraction: removed,
+            residual_axis_fraction: 1.0 - removed,
+            matched_weight: matched_weight(class) / total_matched_weight,
+            information: class.effective_independent_markers * class.differentiation.powi(2),
+            residual_susceptibility: risk.map(|(residual, _, _)| residual),
+            standardized_bias: risk.map(|(_, bias, _)| bias),
+            critical_confounding: risk.map(|(_, _, confounder)| confounder),
+        }
+    };
+    let marker_classes: Vec<_> = input.marker_classes.iter().map(report).collect();
+    let total_frequency_information: f64 = marker_classes.iter().map(|class| class.information).sum();
 
     Ok(CorrectabilityReport {
         formula_contract: CORRECTABILITY_FORMULA_CONTRACT,
@@ -298,74 +186,66 @@ pub fn calculate(input: &CorrectabilityInput) -> Result<CorrectabilityReport, Co
         combined_information_index: 4.0
             * effective_subgroup_size
             * (total_frequency_information / input.sample_size).sqrt(),
-        any_single_class_detectable: marker_classes
-            .iter()
-            .any(|class| class.detectable_by_sample_pca),
+        any_single_class_detectable: marker_classes.iter().any(|class| class.detectable_by_sample_pca),
         marker_classes,
     })
 }
 
-pub fn calculate_json_file(path: &Path) -> Result<String, CorrectabilityError> {
-    let input: CorrectabilityInput = serde_json::from_slice(&fs::read(path)?)?;
-    let report = calculate(&input)?;
-    Ok(serde_json::to_string_pretty(&report)?)
+pub fn calculate_json_file(path: &Path) -> Result<String, String> {
+    let json = |error: serde_json::Error| format!("JSON error: {error}");
+    let input = std::fs::read(path).map_err(|error| format!("I/O error: {error}"))?;
+    let report = calculate(&serde_json::from_slice(&input).map_err(json)?)?;
+    serde_json::to_string_pretty(&report).map_err(json)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A design without an application, its classes as name, markers, differentiation and PC rank.
+    fn design(
+        sample_size: f64,
+        subgroup_size: f64,
+        fitted_pcs: usize,
+        classes: &[(&str, f64, f64, usize)],
+    ) -> CorrectabilityInput {
+        let class = |&(name, markers, differentiation, rank): &(&str, f64, f64, usize)| MarkerClassInput {
+            name: name.to_owned(),
+            effective_independent_markers: markers,
+            differentiation,
+            theoretical_pc_rank: rank,
+        };
+        CorrectabilityInput {
+            sample_size,
+            subgroup_size,
+            fitted_pcs,
+            marker_classes: classes.iter().map(class).collect(),
+            application: None,
+        }
+    }
+
     #[test]
     fn distinguishes_subthreshold_common_from_detectable_rare_structure() {
-        let input = CorrectabilityInput {
-            sample_size: 400_000.0,
-            subgroup_size: 1_000.0,
-            fitted_pcs: 40,
-            marker_classes: vec![
-                MarkerClassInput {
-                    name: "common".to_owned(),
-                    effective_independent_markers: 100_000.0,
-                    differentiation: 0.0001,
-                    theoretical_pc_rank: 1,
-                },
-                MarkerClassInput {
-                    name: "rare".to_owned(),
-                    effective_independent_markers: 1_000_000.0,
-                    differentiation: 0.001,
-                    theoretical_pc_rank: 1,
-                },
-            ],
-            application: None,
-        };
-
-        let report = calculate(&input).expect("valid design");
-        assert!(!report.marker_classes[0].detectable_by_sample_pca);
-        assert!(report.marker_classes[1].detectable_by_sample_pca);
-        assert!(report.marker_classes[1].matched_weight > report.marker_classes[0].matched_weight);
+        let classes = [("common", 100_000.0, 0.0001, 1), ("rare", 1_000_000.0, 0.001, 1)];
+        let report = calculate(&design(400_000.0, 1_000.0, 40, &classes)).expect("valid design");
+        let [common, rare] = &report.marker_classes[..] else { panic!("two classes") };
+        assert!(!common.detectable_by_sample_pca);
+        assert!(rare.detectable_by_sample_pca);
+        assert!(rare.matched_weight > common.matched_weight);
     }
 
     #[test]
     fn residual_susceptibility_drives_critical_confounding() {
-        let input = CorrectabilityInput {
-            sample_size: 100_000.0,
-            subgroup_size: 1_000.0,
-            fitted_pcs: 40,
-            marker_classes: vec![MarkerClassInput {
-                name: "common".to_owned(),
-                effective_independent_markers: 100_000.0,
-                differentiation: 0.0001,
-                theoretical_pc_rank: 1,
-            }],
-            application: Some(ApplicationRiskInput {
-                susceptibility: 1e-5,
-                expected_pgs_variants: 10_000.0,
-                effect_sd: 0.1,
-                directional_amplification: 2.0,
-                count_inflation: 0.0,
-                confounder: 0.5,
-                critical_signal: 3.85,
-            }),
-        };
+        let mut input = design(100_000.0, 1_000.0, 40, &[("common", 100_000.0, 0.0001, 1)]);
+        input.application = Some(ApplicationRiskInput {
+            susceptibility: 1e-5,
+            expected_pgs_variants: 10_000.0,
+            effect_sd: 0.1,
+            directional_amplification: 2.0,
+            count_inflation: 0.0,
+            confounder: 0.5,
+            critical_signal: 3.85,
+        });
 
         let report = calculate(&input).expect("valid design");
         let class = &report.marker_classes[0];
@@ -376,19 +256,7 @@ mod tests {
 
     #[test]
     fn balanced_contrast_and_overlap_match_the_rank_one_formulas() {
-        let input = CorrectabilityInput {
-            sample_size: 1_000.0,
-            subgroup_size: 500.0,
-            fitted_pcs: 2,
-            marker_classes: vec![MarkerClassInput {
-                name: "channel".to_owned(),
-                effective_independent_markers: 4_000.0,
-                differentiation: 0.01,
-                theoretical_pc_rank: 3,
-            }],
-            application: None,
-        };
-
+        let mut input = design(1_000.0, 500.0, 2, &[("channel", 4_000.0, 0.01, 3)]);
         let report = calculate(&input).expect("valid design");
         let class = &report.marker_classes[0];
         let expected_spike: f64 = 4.0 * 0.01 * 250.0;
@@ -405,36 +273,20 @@ mod tests {
         assert_eq!(class.removed_axis_fraction, 0.0);
         assert_eq!(class.residual_axis_fraction, 1.0);
 
-        let mut included_input = input;
-        included_input.fitted_pcs = 3;
-        let included = calculate(&included_input).expect("valid design");
-        let included_class = &included.marker_classes[0];
+        input.fitted_pcs = 3;
+        let included = calculate(&input).expect("valid design");
+        let class = &included.marker_classes[0];
         let expected_overlap = (1.0 - expected_aspect_ratio / expected_spike.powi(2))
             / (1.0 + expected_aspect_ratio / expected_spike);
 
-        assert!((included_class.sample_pc_overlap_squared - expected_overlap).abs() < 1e-15);
-        assert!((included_class.removed_axis_fraction - expected_overlap).abs() < 1e-15);
-        assert!((included_class.residual_axis_fraction - (1.0 - expected_overlap)).abs() < 1e-15);
+        assert!((class.sample_pc_overlap_squared - expected_overlap).abs() < 1e-15);
+        assert!((class.removed_axis_fraction - expected_overlap).abs() < 1e-15);
+        assert!((class.residual_axis_fraction - (1.0 - expected_overlap)).abs() < 1e-15);
     }
 
     #[test]
     fn rejects_differentiation_outside_the_hudson_fst_scale() {
-        let input = CorrectabilityInput {
-            sample_size: 1_000.0,
-            subgroup_size: 100.0,
-            fitted_pcs: 1,
-            marker_classes: vec![MarkerClassInput {
-                name: "invalid".to_owned(),
-                effective_independent_markers: 10_000.0,
-                differentiation: 1.01,
-                theoretical_pc_rank: 1,
-            }],
-            application: None,
-        };
-
-        assert!(matches!(
-            calculate(&input),
-            Err(CorrectabilityError::InvalidInput(_))
-        ));
+        let refused = calculate(&design(1_000.0, 100.0, 1, &[("invalid", 10_000.0, 1.01, 1)]));
+        assert!(refused.expect_err("a refusal").contains("Hudson F_ST scale"));
     }
 }
