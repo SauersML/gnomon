@@ -4,7 +4,7 @@ use super::model::{HwePcaModel, HweScaler};
 use super::partitioned::gram_rows;
 use super::progress::{Progress, Stage, StageProgress};
 use super::store::pack_calls;
-use super::variant_filter::{MatchKind, VariantKey};
+use super::variant_filter::VariantKey;
 use faer::Mat;
 use std::convert::Infallible;
 
@@ -22,18 +22,18 @@ pub(super) fn synthetic_genotypes(n_samples: usize, n_variants: usize) -> Vec<f6
     data
 }
 
-pub(super) struct DirectPackedSource<'a> {
-    inner: DenseBlockSource<'a>,
+/// Genotypes that come as 2-bit calls and in no other way: a pass that decodes them, though it could
+/// have taken them packed, fails.
+pub(super) struct DirectPackedSource {
     packed: Vec<u8>,
     bytes_per_variant: usize,
+    n_samples: usize,
     n_variants: usize,
-    match_kinds: Option<Vec<MatchKind>>,
     people: Option<ChosenPeople>,
 }
 
-impl<'a> DirectPackedSource<'a> {
-    pub(super) fn new(data: &'a [f64], n_samples: usize, n_variants: usize) -> Self {
-        let inner = DenseBlockSource::new(data, n_samples, n_variants).expect("dense source");
+impl DirectPackedSource {
+    pub(super) fn new(data: &[f64], n_samples: usize, n_variants: usize) -> Self {
         let bytes_per_variant = n_samples.div_ceil(4);
         let mut packed = vec![0u8; bytes_per_variant * n_variants];
         for variant in 0..n_variants {
@@ -42,37 +42,30 @@ impl<'a> DirectPackedSource<'a> {
             assert!(pack_calls(dst, src));
         }
         Self {
-            inner,
             packed,
             bytes_per_variant,
+            n_samples,
             n_variants,
-            match_kinds: None,
             people: None,
         }
-    }
-
-    pub(super) fn with_match_kinds(mut self, match_kinds: Vec<MatchKind>) -> Self {
-        assert_eq!(match_kinds.len(), self.n_variants);
-        self.match_kinds = Some(match_kinds);
-        self
     }
 
     pub(super) fn with_sample_selection(mut self, sample_selection: Vec<usize>) -> Self {
         assert!(!sample_selection.is_empty());
         assert!(sample_selection.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(sample_selection.last().copied().unwrap() < self.inner.n_samples());
+        assert!(sample_selection.last().copied().unwrap() < self.n_samples);
         self.people = Some(ChosenPeople::new(sample_selection, self.bytes_per_variant));
         self
     }
 }
 
-impl VariantBlockSource for DirectPackedSource<'_> {
+impl VariantBlockSource for DirectPackedSource {
     type Error = Infallible;
 
     fn n_samples(&self) -> usize {
         self.people
             .as_ref()
-            .map_or_else(|| self.inner.n_samples(), |people| people.numbers().len())
+            .map_or(self.n_samples, |people| people.numbers().len())
     }
 
     fn n_variants(&self) -> usize {
@@ -80,35 +73,16 @@ impl VariantBlockSource for DirectPackedSource<'_> {
     }
 
     fn reset(&mut self) -> Result<(), Self::Error> {
-        self.inner.reset()
+        Ok(())
     }
 
-    fn next_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Self::Error> {
-        let Some(selection) = self.people.as_ref().map(ChosenPeople::numbers) else {
-            return self.inner.next_block_into(max_variants, storage);
-        };
-        let physical_n_samples = self.inner.n_samples();
-        let mut physical = vec![0.0; physical_n_samples * max_variants];
-        let filled = self.inner.next_block_into(max_variants, &mut physical)?;
-        for variant in 0..filled {
-            for (logical, &sample) in selection.iter().enumerate() {
-                storage[variant * selection.len() + logical] =
-                    physical[variant * physical_n_samples + sample];
-            }
-        }
-        Ok(filled)
+    fn next_block_into(&mut self, _: usize, _: &mut [f64]) -> Result<usize, Self::Error> {
+        panic!("a pass decoded genotypes that it could have taken as 2-bit calls");
     }
 
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
         let view = HardCallPacked::new(&self.packed, self.bytes_per_variant, self.n_variants);
-        Some(
-            view.of_variants(None, self.match_kinds.as_deref())
-                .of_people(self.people.as_ref()),
-        )
+        Some(view.of_people(self.people.as_ref()))
     }
 }
 

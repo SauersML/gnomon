@@ -7,7 +7,7 @@ use super::budget::krylov_basis_budget_bytes;
 use crate::map::genotypes::{NO_VARIANTS, NOT_IN_PACKED_CALLS, VariantBlockSource, for_each_block};
 use crate::map::model::{HwePcaError, LdWeights, VariantStatistics};
 use crate::map::progress::{Progress, Stage, StageProgress};
-use crate::map::variant_filter::{MatchKind, VariantKey};
+use crate::map::variant_filter::VariantKey;
 use dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::{factor as llt_factor, solve as llt_solve};
 use faer::{Conj, Mat, Par};
@@ -202,15 +202,14 @@ pub(super) fn statistics_and_ld_weights<S: VariantBlockSource>(
     if let Some(packed) = source.hard_call_packed() {
         let marker = |variant| {
             let bytes = packed.slice(variant, 1)?;
-            let swapped = packed.match_kind(variant) == MatchKind::Swap;
             let Some(people) = packed.people() else {
-                return Some(Marker::from_codes(bytes, n_samples, swapped));
+                return Some(Marker::from_codes(bytes, n_samples));
             };
             let mut theirs = vec![0u8; n_samples.div_ceil(4)];
             people.for_each_code(bytes, |place, code| {
                 theirs[place / 4] |= code << (2 * (place % 4));
             });
-            Some(Marker::from_codes(&theirs, n_samples, swapped))
+            Some(Marker::from_codes(&theirs, n_samples))
         };
         let n_variants = packed.n_variants();
         for start in (0..n_variants).step_by(LD_PUSH_CHUNK) {

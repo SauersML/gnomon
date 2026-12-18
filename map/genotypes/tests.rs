@@ -22,37 +22,19 @@ fn packed_hard_call_counts_match_decoded_values_for_every_tail() {
             )
         );
 
-        for swap in [false, true] {
-            let kinds = [if swap { MatchKind::Swap } else { MatchKind::Exact }];
-            let view = || HardCallPacked::new(&packed, packed.len(), 1).of_variants(None, Some(&kinds));
-            let expected: Vec<f64> = values[..n_samples]
-                .iter()
-                .copied()
-                .filter(|value| value.is_finite())
-                .map(|value| if swap { 2.0 - value } else { value })
-                .collect();
-            let expected_sum = expected.iter().sum::<f64>();
-            let expected_sum_sq = expected.iter().map(|value| value * value).sum::<f64>();
-            assert_eq!(
-                view().moments(0, n_samples),
-                Some((expected_sum, expected_sum_sq, expected.len()))
-            );
+        let sums = |people: &[usize]| {
+            let calls = people.iter().map(|&person| values[person]);
+            let calls: Vec<f64> = calls.filter(|call| call.is_finite()).collect();
+            let squares = calls.iter().map(|call| call * call);
+            (calls.iter().sum::<f64>(), squares.sum::<f64>(), calls.len())
+        };
+        let all: Vec<usize> = (0..n_samples).collect();
+        assert_eq!(everyone.moments(0, n_samples), Some(sums(&all)));
 
-            let selection: Vec<usize> = (0..n_samples).filter(|sample| sample % 3 != 1).collect();
-            let selected: Vec<f64> = selection
-                .iter()
-                .map(|&sample| values[sample])
-                .filter(|value| value.is_finite())
-                .map(|value| if swap { 2.0 - value } else { value })
-                .collect();
-            let selected_sum = selected.iter().sum::<f64>();
-            let selected_sum_sq = selected.iter().map(|value| value * value).sum::<f64>();
-            let people = ChosenPeople::new(selection, packed.len());
-            assert_eq!(
-                view().of_people(Some(&people)).moments(0, n_samples),
-                Some((selected_sum, selected_sum_sq, selected.len()))
-            );
-        }
+        let some = (0..n_samples).filter(|person| person % 3 != 1).collect();
+        let people = ChosenPeople::new(some, packed.len());
+        let theirs = everyone.of_people(Some(&people)).moments(0, n_samples);
+        assert_eq!(theirs, Some(sums(people.numbers())));
     }
 }
 

@@ -41,7 +41,7 @@ fn assert_close(actual: &Mat<f64>, expected: &Mat<f64>, scale: f64, what: &str) 
 }
 
 /// The products from 2-bit calls are those of the decoded genotypes to roundoff, and the
-/// same bits on any number of threads, with calls missing, alleles swapped and people left
+/// same bits on any number of threads, with calls missing and people left
 /// out. The sizes leave a short last byte, a short last table of eight variants, several
 /// leaves of people and several tiles of variants; the widths fill the vectors and do not.
 #[test]
@@ -59,34 +59,18 @@ fn packed_products_are_those_of_the_decoded_genotypes() {
         for value in physical.iter_mut().skip(7).step_by(23) {
             *value = f64::NAN;
         }
-        let kinds: Vec<_> = (0..n_variants)
-            .map(|variant| {
-                if variant % 5 == 2 {
-                    MatchKind::Swap
-                } else {
-                    MatchKind::Exact
-                }
-            })
-            .collect();
         let kept: Vec<usize> = (0..people)
             .filter(|row| left_out.is_none_or(|every| row % every != 1))
             .collect();
         let logical: Vec<f64> = physical
             .chunks(people)
-            .zip(&kinds)
-            .flat_map(|(calls, kind)| {
-                kept.iter().map(move |&row| match kind {
-                    MatchKind::Swap => 2.0 - calls[row],
-                    _ => calls[row],
-                })
-            })
+            .flat_map(|calls| kept.iter().map(move |&row| calls[row]))
             .collect();
         let n_samples = kept.len();
         let scaler = scaler_of(&logical, n_samples);
         let mut dense = DenseBlockSource::new(&logical, n_samples, n_variants).expect("source");
         let mut decoded = covariance_operator(&mut dense, n_variants, &scaler);
-        let mut direct =
-            DirectPackedSource::new(&physical, people, n_variants).with_match_kinds(kinds);
+        let mut direct = DirectPackedSource::new(&physical, people, n_variants);
         if left_out.is_some() {
             direct = direct.with_sample_selection(kept);
         }

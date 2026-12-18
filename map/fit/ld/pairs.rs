@@ -41,9 +41,8 @@ impl Marker {
     /// A code's low bit is set for a missing call and for the dosage-2
     /// homozygote, its high bit for the heterozygote and the dosage-2
     /// homozygote, so each plane is bit arithmetic on the even and odd bits of
-    /// the bytes. `swapped` exchanges the two homozygotes, as a swapped allele
-    /// match does; heterozygotes and missing calls stay where they are.
-    pub(super) fn from_codes(bytes: &[u8], n_samples: usize, swapped: bool) -> Self {
+    /// the bytes.
+    pub(super) fn from_codes(bytes: &[u8], n_samples: usize) -> Self {
         let words = n_samples.div_ceil(64);
         let [mut present, mut het, mut alt] = [(); 3].map(|()| Vec::with_capacity(words));
         for (word, chunk) in bytes.chunks(16).take(words).enumerate() {
@@ -56,10 +55,9 @@ impl Marker {
                 first | (second << 32)
             });
             let valid = u64::MAX >> (64 - (n_samples - word * 64).min(64));
-            let two = if swapped { !(low | high) } else { low & high };
             present.push((high | !low) & valid);
             het.push(high & !low & valid);
-            alt.push(two & valid);
+            alt.push(low & high & valid);
         }
         let [calls, ones, twos] = [&present, &het, &alt].map(|plane| {
             plane
@@ -85,7 +83,7 @@ impl Marker {
     pub(super) fn from_dosages(dosages: &[f64]) -> Self {
         let mut codes = vec![0; dosages.len().div_ceil(4)];
         if pack_calls(&mut codes, dosages) {
-            return Self::from_codes(&codes, dosages.len(), false);
+            return Self::from_codes(&codes, dosages.len());
         }
         let moments = finite_moments(dosages);
         let mean = moments.0 / moments.2 as f64;

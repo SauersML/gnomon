@@ -10,7 +10,6 @@ use crate::map::model::{HwePcaError, HweScaler, VariantStatistics};
 use crate::map::packed::Product;
 use crate::map::partitioned::{add_gram_lower, add_mul_rows_in_chunks, gram_rows_in_chunks};
 use crate::map::progress::{Progress, Stage, StageProgress};
-use crate::map::variant_filter::MatchKind;
 use faer::prelude::ReborrowMut;
 use faer::{Mat, MatMut, MatRef};
 use std::sync::mpsc::sync_channel;
@@ -169,9 +168,6 @@ fn packed_code_values(
     if packed.n_variants() < variants {
         return None;
     }
-    // The scaler was estimated from the logically oriented stream, while
-    // the view holds physical BED codes: a swapped match maps physical
-    // dosage 0 to logical dosage 2, so its code values trade places.
     Some(
         (0..variants)
             .map(|variant| {
@@ -179,12 +175,8 @@ fn packed_code_values(
                 let inv = scaler.scales[variant].recip();
                 let weight = ld_weights.map_or(1.0, |weights| weights[variant]);
                 let value = |dosage: f64| (dosage - mean) * inv * weight;
-                let (zero, one, two) = (value(0.0), value(1.0), value(2.0));
                 // Codes 0 to 3: no copy, missing, one copy, two copies.
-                match packed.match_kind(variant) {
-                    MatchKind::Swap => [two, 0.0, one, zero],
-                    _ => [zero, 0.0, one, two],
-                }
+                [value(0.0), 0.0, value(1.0), value(2.0)]
             })
             .collect(),
     )

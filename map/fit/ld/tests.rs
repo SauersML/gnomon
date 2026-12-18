@@ -102,10 +102,10 @@ fn assert_weights_are_those_of(r2: &Mat<f64>, windows: &LdWindows, weights: &[f6
     }
 }
 
-/// Neighbouring markers share most of their calls, some calls are missing, some alleles
-/// swapped, two markers stand at each position and people are left out. From 2-bit calls
-/// and from dosages, on one thread and on several, the weights are those of the definition
-/// and the same to the bit. 131 people leave a partial last byte and a partial last word.
+/// Neighbouring markers share most of their calls, some calls are missing, two markers
+/// stand at each position and people are left out. From 2-bit calls and from dosages, on one
+/// thread and on several, the weights are those of the definition and the same to the bit.
+/// 131 people leave a partial last byte and a partial last word.
 #[test]
 fn weights_are_those_of_the_definition_by_every_route() {
     const PEOPLE: usize = 131;
@@ -121,16 +121,6 @@ fn weights_are_those_of_the_definition_by_every_route() {
             *value = f64::NAN;
         }
     }
-    let swapped = |marker: usize| marker % 4 == 1;
-    let kinds: Vec<MatchKind> = (0..MARKERS)
-        .map(|marker| {
-            if swapped(marker) {
-                MatchKind::Swap
-            } else {
-                MatchKind::Exact
-            }
-        })
-        .collect();
     let keys: Vec<VariantKey> = (0..MARKERS)
         .map(|marker| {
             let chromosome = if marker < 125 { "1" } else { "2" };
@@ -144,16 +134,7 @@ fn weights_are_those_of_the_definition_by_every_route() {
             .collect();
         let logical: Vec<f64> = physical
             .chunks(PEOPLE)
-            .enumerate()
-            .flat_map(|(marker, calls)| {
-                kept.iter().map(move |&person| {
-                    if swapped(marker) {
-                        2.0 - calls[person]
-                    } else {
-                        calls[person]
-                    }
-                })
-            })
+            .flat_map(|calls| kept.iter().map(move |&person| calls[person]))
             .collect();
         let r2 = reference_r2(&logical, kept.len());
         for window in [
@@ -167,10 +148,7 @@ fn weights_are_those_of_the_definition_by_every_route() {
             let expected = pass(&mut dosages, &windows, 1);
             assert_weights_are_those_of(&r2, &windows, &expected[0]);
             assert!(pass(&mut dosages, &windows, 8) == expected);
-            // Decoded, this source would give the alleles as they are in the file, so a pass
-            // that did not use its calls would end up elsewhere.
-            let mut calls =
-                DirectPackedSource::new(&physical, PEOPLE, MARKERS).with_match_kinds(kinds.clone());
+            let mut calls = DirectPackedSource::new(&physical, PEOPLE, MARKERS);
             if left_out.is_some() {
                 calls = calls.with_sample_selection(kept.clone());
             }

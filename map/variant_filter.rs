@@ -80,13 +80,6 @@ pub struct VariantFilter {
     unique: HashSet<VariantKey>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MatchKind {
-    Exact,
-    Wildcard,
-    Swap,
-}
-
 fn is_header(chrom: &str, position: &str) -> bool {
     let is_one_of = |text: &str, names: [&str; 3]| names.iter().any(|name| text.eq_ignore_ascii_case(name));
     is_one_of(chrom, ["chrom", "chr", "chromosome"]) && is_one_of(position, ["pos", "position", "bp"])

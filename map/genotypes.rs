@@ -3,7 +3,7 @@
 
 use super::model::HwePcaError;
 use super::progress::StageProgress;
-use super::variant_filter::{MatchKind, VariantKey};
+use super::variant_filter::VariantKey;
 use core::cmp::min;
 use faer::MatMut;
 use rayon::prelude::*;
@@ -36,10 +36,6 @@ pub trait VariantBlockSource: Send {
     }
 
     fn block_variant_keys(&self) -> Option<&[VariantKey]> {
-        None
-    }
-
-    fn take_variant_keys(&mut self) -> Option<Vec<VariantKey>> {
         None
     }
 
@@ -159,8 +155,6 @@ pub struct HardCallPacked<'a> {
     physical_n_variants: usize,
     /// The row of each variant, or `None` where they are the rows one after the other.
     selection: Option<&'a [usize]>,
-    /// How each variant matched a list: a swapped one's dosages count its first allele.
-    match_kinds: Option<&'a [MatchKind]>,
     people: Option<&'a ChosenPeople>,
 }
 
@@ -171,17 +165,12 @@ impl<'a> HardCallPacked<'a> {
             bytes_per_variant,
             physical_n_variants: n_variants,
             selection: None,
-            match_kinds: None,
             people: None,
         }
     }
 
-    pub(crate) fn of_variants(
-        self,
-        selection: Option<&'a [usize]>,
-        match_kinds: Option<&'a [MatchKind]>,
-    ) -> Self {
-        Self { selection, match_kinds, ..self }
+    pub(crate) fn of_variants(self, selection: Option<&'a [usize]>) -> Self {
+        Self { selection, ..self }
     }
 
     pub(crate) fn of_people(self, people: Option<&'a ChosenPeople>) -> Self {
@@ -225,13 +214,6 @@ impl<'a> HardCallPacked<'a> {
         self.selection.map_or(self.physical_n_variants, <[usize]>::len)
     }
 
-    pub(crate) fn match_kind(&self, logical_variant: usize) -> MatchKind {
-        self.match_kinds
-            .and_then(|kinds| kinds.get(logical_variant))
-            .copied()
-            .unwrap_or(MatchKind::Exact)
-    }
-
     /// The people whose calls these are, or `None` for everyone in the rows.
     pub(crate) fn people(&self) -> Option<&'a ChosenPeople> {
         self.people
@@ -245,9 +227,7 @@ impl<'a> HardCallPacked<'a> {
         n_samples: usize,
     ) -> Option<(f64, f64, usize)> {
         let [none, one, two] = packed_counts(self.slice(logical_variant, 1)?, self.people, n_samples)?;
-        let swapped = self.match_kind(logical_variant) == MatchKind::Swap;
-        let other = if swapped { none } else { two };
-        let (ones, twos) = (one as f64, other as f64);
+        let (ones, twos) = (one as f64, two as f64);
         Some((ones + 2.0 * twos, ones + 4.0 * twos, none + one + two))
     }
 

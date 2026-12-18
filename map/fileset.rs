@@ -290,7 +290,7 @@ impl VariantBlockSource for FilesetBlockSource {
         self.hold().ok()?;
         let stride = self.rows.stride();
         let (codes, rows, places) = self.packed()?;
-        let packed = HardCallPacked::new(codes, stride, rows).of_variants(places, None);
+        let packed = HardCallPacked::new(codes, stride, rows).of_variants(places);
         Some(packed.of_people(self.people.as_ref()))
     }
 }
