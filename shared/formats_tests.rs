@@ -7,7 +7,7 @@ use crate::map::fit_command::{FitRequest, run_fit};
 use crate::map::model::HwePcaModel;
 use crate::map::project_command::{ProjectRequest, run_project};
 use crate::output::prefixed_path;
-use crate::score_main::{ScoreArgs, ScoreInputs, run as run_score};
+use crate::score_main::{AdaptArgs, ScoreArgs, ScoreInputs, run as run_score, run_adapt};
 use crate::terms::infer_sex_to_tsv;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
@@ -18,6 +18,7 @@ const PEOPLE: usize = 59;
 /// The end of the pseudoautosomal part at the start of GRCh38's X.
 const PAR1_END: u32 = 2_781_479;
 
+#[derive(Clone)]
 struct Site {
     chrom: &'static str,
     pos: u32,
@@ -256,18 +257,16 @@ impl Files<'_> {
     }
 
     /// The average over the rows a person has a call at, where two copies on Y and MT count once, and the share
-    /// of the others. On the chromosomes that come `of_bed`, an ALT that begins with the REF does not count beside
-    /// other ALTs, since a `.bim` leaves open which of the two is the REF.
-    fn right_scores(&self, of_bed: &[&str]) -> Answer {
+    /// of the others. The rows that are `lost`, by their site, their ALT and whether they count the REF, are none.
+    fn right_scores(&self, lost: impl Fn(&Site, usize, bool) -> bool) -> Answer {
         let of = |person: usize| {
             let (mut sum, mut called, mut rows) = (0.0, 0.0, 0.0);
             for (site, alt, of_ref, weight) in self.score_rows() {
-                if of_bed.contains(&site.chrom) && site.alleles.len() > 2 && site.alleles[alt].starts_with(site.alleles[0]) {
+                if lost(site, alt, of_ref) {
                     continue;
                 }
                 rows += 1.0;
-                if let Some(copies) = site.copies(alt, person) {
-                    let copies = if of_ref { 2.0 - copies } else { copies };
+                if let Some(copies) = if of_ref { self.of_reference(site, person) } else { site.copies(alt, person) } {
                     sum += weight * if matches!(site.chrom, "Y" | "MT") { copies / 2.0 } else { copies };
                     called += 1.0;
                 }
@@ -277,7 +276,14 @@ impl Files<'_> {
         (0..PEOPLE).map(of).collect()
     }
 
-    fn score(&self, genotypes: &Path) -> Answer {
+    /// The copies of the REF: what the ALTs of every record at the position leave of two.
+    fn of_reference(&self, site: &Site, person: usize) -> Option<f64> {
+        let here = self.sites.iter().filter(|other| (other.chrom, other.pos) == (site.chrom, site.pos));
+        let alts = here.flat_map(|site| (1..site.alleles.len()).map(move |alt| site.copies(alt, person))).sum::<Option<f64>>()?;
+        (alts <= 2.0).then_some(2.0 - alts)
+    }
+
+    fn score(&self, genotypes: &Path, reference: Option<PathBuf>) -> Answer {
         let out = self.out(genotypes, "score");
         let args = ScoreArgs {
             score: self.write_scores(),
@@ -286,7 +292,7 @@ impl Files<'_> {
             build: Some(GenomeBuild::Grch38),
             inputs: ScoreInputs {
                 keep: None,
-                reference: None,
+                reference,
                 panel: None,
                 inferred_sex: None,
                 set_failed_calls_missing: false,
@@ -365,7 +371,8 @@ impl Files<'_> {
         .expect("a projection");
         let places = coordinates(&written.scores);
         let (_, quality) = table(&written.quality, "IID");
-        (0..PEOPLE).map(|person| vec![Some(places[person]), Some(places[PEOPLE + person]), quality[person][1].parse().ok()]).collect()
+        let people = places.len() / 2;
+        (0..people).map(|person| vec![Some(places[person]), Some(places[people + person]), quality[person][1].parse().ok()]).collect()
     }
 
     /// Calls and heterozygous calls on the autosomes and on X outside its pseudoautosomal part, calls on Y, and
@@ -415,6 +422,19 @@ fn difference(found: &Answer, right: &Answer) -> Option<String> {
     Some(format!("P{person} is {:?}, not {:?}", found.get(person), right.get(person)))
 }
 
+/// Adds to `wrong` how what `command` found in the file at `genotypes` differs from what is `right`.
+fn note(wrong: &mut String, command: &str, genotypes: &Path, found: &Answer, right: &Answer) {
+    if let Some(difference) = difference(found, right) {
+        let name = genotypes.file_name().expect("a name").to_string_lossy();
+        writeln!(wrong, "{command}, {name}: {difference}").expect("text");
+    }
+}
+
+/// Everyone's coordinates one by one.
+fn each(axes: &[f64]) -> Answer {
+    axes.iter().map(|&place| vec![Some(place)]).collect()
+}
+
 #[test]
 fn every_command_gives_the_same_people_the_same_answer_in_every_format() {
     let mut wrong = String::new();
@@ -447,6 +467,10 @@ fn every_command_gives_the_same_people_the_same_answer_in_every_format() {
                 "mixed" if what == "called" => &["1", "MT"],
                 _ => &[],
             };
+            // A `.bim` leaves open whether the REF is this ALT or the allele it begins with.
+            let open = |site: &Site, alt: usize, _| {
+                of_bed.contains(&site.chrom) && site.alleles.len() > 2 && site.alleles[alt].starts_with(site.alleles[0])
+            };
             // An allele's frequency is that of the calls, and a component has one sign, whichever allele a file
             // names first.
             let frequency = |calls: &Vec<Option<f64>>| {
@@ -455,19 +479,238 @@ fn every_command_gives_the_same_people_the_same_answer_in_every_format() {
             };
             let frequencies: Answer = files.at_variants(fitted).iter().map(frequency).collect();
             let found: Answer = fitted.scaler().allele_frequencies().iter().map(|&frequency| vec![Some(frequency)]).collect();
-            let each = |axes: &[f64]| -> Answer { axes.iter().map(|&place| vec![Some(place)]).collect() };
             for (command, found, right) in [
-                ("score", files.score(genotypes), &files.right_scores(of_bed)),
+                ("score", files.score(genotypes, None), &files.right_scores(open)),
                 ("project", files.project(genotypes, model_path), &places),
                 ("sex", files.sex(genotypes), &sexes),
                 ("fit, frequencies", found, &frequencies),
                 ("fit, coordinates", each(axes), &each(first_axes)),
             ] {
-                if let Some(difference) = difference(&found, right) {
-                    writeln!(wrong, "{command}, {what}, {name}: {difference}").expect("text");
-                }
+                note(&mut wrong, &format!("{command}, {what}"), genotypes, &found, right);
             }
         }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// Positions at which nobody carries an ALT.
+const UNCARRIED: [&str; 4] = ["91000", "92000", "93000", "94000"];
+
+fn is_snp(site: &Site) -> bool {
+    site.alleles.iter().all(|allele| allele.len() == 1)
+}
+
+/// An insertion or a deletion that is written out.
+fn is_indel(site: &Site) -> bool {
+    !is_snp(site) && !site.alleles[1].starts_with('<')
+}
+
+/// The first person's calls at `sites`, all of chromosome 1, as a gVCF, and the genome that they were called on. Where
+/// they carry no ALT a block has the site, and where their call is not known one without reads.
+fn gvcf(sites: &[Site]) -> (String, String) {
+    let last = sites.last().expect("a site").pos + 100;
+    let mut genome = b"ACGT".repeat(last as usize / 4 + 1);
+    for site in sites {
+        genome[site.pos as usize - 1..][..site.alleles[0].len()].copy_from_slice(site.alleles[0].as_bytes());
+    }
+    let mut text = String::from(
+        "##fileformat=VCFv4.2\n##contig=<ID=1,length=248956422>\n\
+         ##INFO=<ID=END,Number=1,Type=Integer,Description=\"End\">\n\
+         ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+         ##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">\n\
+         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tP0\n",
+    );
+    let block = |text: &mut String, from: u32, to: u32, reads: u32| {
+        if from <= to {
+            let base = char::from(genome[from as usize - 1]);
+            writeln!(text, "1\t{from}\t.\t{base}\t<NON_REF>\t.\tPASS\tEND={to}\tGT:DP\t0/0:{reads}").expect("text");
+        }
+    };
+    let mut next = 1;
+    for site in sites {
+        let (pos, alleles) = (site.pos, &site.alleles);
+        match site.calls[0][..] {
+            [Some(0), Some(0)] => continue,
+            [Some(a), Some(b)] => {
+                block(&mut text, next, pos - 1, 30);
+                writeln!(text, "1\t{pos}\t.\t{}\t{},<NON_REF>\t.\tPASS\t.\tGT:DP\t{a}/{b}:30", alleles[0], alleles[1]).expect("text");
+                next = pos + alleles[0].len() as u32;
+            }
+            _ => {
+                block(&mut text, next, pos - 1, 30);
+                block(&mut text, pos, pos, 0);
+                next = pos + 1;
+            }
+        }
+    }
+    block(&mut text, next, last, 30);
+    let genome = format!(">1\n{}\n", String::from_utf8(genome).expect("bases"));
+    (text, genome)
+}
+
+/// What the cohort above leaves out, in files as small as they can be, against the rule that gnomon states for each:
+/// two records at one position, and ALTs that a file does not name, since nobody carries them.
+#[test]
+fn records_that_say_less_are_read_by_one_rule_in_every_format() {
+    let site = |pos: &str, alleles: [&'static str; 2], share: usize| {
+        let pos: u32 = pos.parse().expect("a position");
+        let allele = |person: usize, copy: usize| Some(usize::from(draw([pos as usize + alleles[1].len(), person, copy], 100) < share));
+        let calls = (0..PEOPLE).map(|person| vec![allele(person, 0), allele(person, 1)]).collect();
+        Site { chrom: "1", pos, alleles: alleles.to_vec(), calls, dosages: None }
+    };
+    let mut sites = vec![site("90000", ["G", "A"], 30), site("90000", ["G", "GACGT"], 30)];
+    let uncarried = UNCARRIED.into_iter().zip([["G", "A"], ["A", "C"], ["TCA", "T"], ["G", "GAC"]]);
+    sites.extend(uncarried.map(|(pos, alleles)| site(pos, alleles, 0)));
+    sites.extend(cohort().into_iter().filter(|site| site.alleles.len() == 2));
+    let is_uncarried = |site: &Site| site.chrom == "1" && UNCARRIED.contains(&&*site.pos.to_string());
+    let text = vcf_text(&sites);
+    let mut wrong = String::new();
+
+    // The REF of a position is what the ALTs of both of its records leave.
+    let dir = tempdir().expect("a directory");
+    let mut genotypes = Vec::from(cohort_files(dir.path(), &text));
+    genotypes.push(write_pgen(dir.path(), "cohort", &text));
+    let files = Files { dir, sites: &sites, genotypes };
+    for genotypes in &files.genotypes {
+        note(&mut wrong, "score, two records", genotypes, &files.score(genotypes, None), &files.right_scores(|_, _, _| false));
+    }
+    let (model_path, model, axes) = files.fit(&files.genotypes[0]);
+
+    let unnamed: String = text
+        .lines()
+        .map(|line| {
+            let mut fields: Vec<&str> = line.split('\t').collect();
+            if fields[0] == "1" && UNCARRIED.contains(&fields[1]) {
+                fields[4] = ".";
+            }
+            fields.join("\t") + "\n"
+        })
+        .collect();
+    let dir = tempdir().expect("a directory");
+    let mut genotypes = Vec::from(cohort_files(dir.path(), &unnamed));
+    genotypes.push(write_pgen(dir.path(), "cohort", &unnamed));
+    let bed = write_bed(dir.path(), "cohort", &text);
+    let bim = std::fs::read_to_string(bed.with_extension("bim")).expect("a .bim");
+    let of_nobody = |line: &str| {
+        let mut fields: Vec<&str> = line.split('\t').collect();
+        if fields[0] == "1" && UNCARRIED.contains(&fields[3]) {
+            fields[4] = "0";
+        }
+        fields.join("\t") + "\n"
+    };
+    std::fs::write(bed.with_extension("bim"), bim.lines().map(of_nobody).collect::<String>()).expect("write a .bim");
+    genotypes.push(bed);
+    let silent = Files { dir, sites: &sites, genotypes };
+    let varied: Vec<Site> = sites.iter().filter(|site| !is_uncarried(site)).cloned().collect();
+    let varied = Files { dir: tempdir().expect("a directory"), sites: &varied, genotypes: Vec::new() };
+    // The allele that everyone has says nothing of an indel here, so two variants less place everyone.
+    let mut places = files.right_places(&model);
+    places.iter_mut().for_each(|place| place[2] = place[2].map(|used| used - 2.0));
+    for genotypes in &silent.genotypes {
+        let is_bed = genotypes.extension().is_some_and(|end| end == "bed");
+        let lost = |site: &Site, alt: usize, _: bool| {
+            // Two copies of G say nothing of an insertion after it, and two of TCA that nothing is deleted.
+            let inserted = site.alleles[alt].len() > 1 && site.alleles[alt].starts_with(site.alleles[0]);
+            // A `.bim` leaves open which of G and GACGT is the REF.
+            inserted && (is_uncarried(site) || is_bed && site.pos == 90_000)
+        };
+        note(&mut wrong, "score, unnamed", genotypes, &silent.score(genotypes, None), &silent.right_scores(lost));
+        note(&mut wrong, "project, unnamed", genotypes, &silent.project(genotypes, &model_path), &places);
+        // A record without an ALT is no variant. A `.bim` does not say that the allele it names is the REF.
+        let sexes = if is_bed { silent.right_sexes() } else { varied.right_sexes() };
+        note(&mut wrong, "sex, unnamed", genotypes, &silent.sex(genotypes), &sexes);
+        note(&mut wrong, "fit, unnamed", genotypes, &each(&silent.fit(genotypes).2), &each(&axes));
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// A block of a gVCF says that its person has two copies of the base there, which speaks for SNPs and symbolic alleles
+/// and not for an indel. A projection takes it for SNPs alone.
+#[test]
+fn a_gvcf_gives_a_person_the_answer_of_their_calls() {
+    let mut sites = cohort();
+    sites.retain(|site| site.chrom == "1" && site.alleles.len() == 2);
+    let carried = |site: &Site| site.calls[0].iter().all(Option::is_some) && site.calls[0].contains(&Some(1));
+    let (text, genome) = gvcf(&sites);
+    let everyone = tempdir().expect("a directory");
+    let [vcf, ..] = cohort_files(everyone.path(), &vcf_text(&sites));
+    let files = Files { dir: everyone, sites: &sites, genotypes: Vec::new() };
+    let (model_path, model, _) = files.fit(&vcf);
+    let dir = tempdir().expect("a directory");
+    let reference = dir.path().join("genome.fa");
+    std::fs::write(&reference, genome).expect("write a genome");
+    let genotypes = Vec::from(cohort_files(dir.path(), &text));
+    let one = Files { dir, sites: &sites, genotypes };
+    let mut shown = sites.clone();
+    shown.iter_mut().filter(|site| !is_snp(site) && !carried(site)).for_each(|site| site.calls[0].fill(None));
+    let shown = Files { dir: tempdir().expect("a directory"), sites: &shown, genotypes: Vec::new() };
+    let scores = one.right_scores(|site, _, _| is_indel(site) && !carried(site))[..1].to_vec();
+    let places = shown.right_places(&model)[..1].to_vec();
+    let mut wrong = String::new();
+    for genotypes in &one.genotypes {
+        note(&mut wrong, "score, gVCF", genotypes, &one.score(genotypes, Some(reference.clone())), &scores);
+        note(&mut wrong, "project, gVCF", genotypes, &one.project(genotypes, &model_path), &places);
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// adapt writes the same from a panel in every format, and needs one of 100 people. Each SNP of the score has a neighbour
+/// with the same calls, and the genotypes that are to be scored have the neighbours alone.
+#[test]
+fn adapt_gives_the_same_scores_from_a_panel_in_every_format() {
+    let mut of_score = cohort();
+    of_score.retain(|site| site.chrom == "1" && site.alleles == ["G", "A"]);
+    let beside = |site: &Site| Site { pos: site.pos + 1_000, alleles: vec!["C", "T"], ..site.clone() };
+    let neighbours: Vec<Site> = of_score.iter().map(beside).collect();
+    let panel: Vec<Site> = of_score.iter().cloned().zip(neighbours.iter().cloned()).flat_map(|(site, beside)| [site, beside]).collect();
+    let few = vcf_text(&panel);
+    // Everyone a second time, by another name.
+    let twice = |line: &str| {
+        let more: String = line.split('\t').skip(9).map(|field| format!("\t{}", field.replace('P', "Q"))).collect();
+        format!("{line}{more}\n")
+    };
+    let many: String = few.lines().map(twice).collect();
+    let mut populations = String::from("IID\tPopulation\tSuperPop\n");
+    for (name, person) in ["P", "Q"].into_iter().flat_map(|name| (0..PEOPLE).map(move |person| (name, person))) {
+        writeln!(populations, "{name}{person}\t{}\t{}", ["a", "b", "c"][person % 3], ["A", "B", "C"][person % 3]).expect("text");
+    }
+    let dir = tempdir().expect("a directory");
+    let at = |name: &str| dir.path().join(name);
+    std::fs::write(at("populations.tsv"), populations).expect("write the populations");
+    let sites = write_bed(dir.path(), "sites", &vcf_text(&neighbours)).with_extension("bim");
+    std::fs::write(at("few.vcf"), few).expect("write a VCF");
+    let mut genotypes = Vec::from(cohort_files(dir.path(), &many));
+    genotypes.extend([write_pgen(dir.path(), "cohort", &many), write_bed(dir.path(), "cohort", &many)]);
+    let files = Files { dir: tempdir().expect("a directory"), sites: &of_score, genotypes };
+    let adapted = |genotypes: &Path| -> Result<Vec<String>, String> {
+        let out = files.out(genotypes, "adapt");
+        let args = AdaptArgs {
+            score: files.write_scores(),
+            sites: sites.clone(),
+            panel: Some(genotypes.to_path_buf()),
+            moves: None,
+            populations: Some(at("populations.tsv")),
+            out: out.clone(),
+            build: Some(GenomeBuild::Grch38),
+            leave_out_joint_rows: false,
+        };
+        let scores = run_adapt(&args).map_err(|error| error.to_string())?;
+        let mut written: Vec<PathBuf> = std::fs::read_dir(scores).expect("the scores").map(|entry| entry.expect("a score").path()).collect();
+        written.sort();
+        let tables = ["moves.tsv", "missing.tsv", "adapted.tsv"].map(|end| prefixed_path(&out, end));
+        Ok(tables.iter().chain(&written).map(|path| std::fs::read_to_string(path).expect("a table")).collect())
+    };
+    let refusal = adapted(&at("few.vcf")).expect_err("59 people");
+    assert!(refusal.contains("100 are needed"), "{refusal}");
+    let first = adapted(&files.genotypes[0]).expect("adapted scores");
+    let moved = first[0].lines().filter(|line| !line.starts_with('#')).count() - 1;
+    assert!(2 * moved > of_score.len(), "{moved} moves:\n{}", first[0]);
+    for genotypes in &files.genotypes[1..] {
+        let other = adapted(genotypes).expect("adapted scores");
+        assert_eq!(first.len(), other.len());
+        for (one, other) in first.iter().zip(&other) {
+            let differs = one.lines().zip(other.lines()).find(|(one, other)| one != other);
+            assert!(one == other, "{}: {differs:?}", genotypes.display());
+        }
+    }
 }
