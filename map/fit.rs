@@ -7,9 +7,7 @@ use super::partitioned::{
     add_gram_lower, add_mul_rows_in_chunks, gram_rows, gram_rows_in_chunks, mul_rows,
     self_adjoint_eigen_seq,
 };
-use super::progress::{
-    FitProgressObserver, FitProgressStage, NoopFitProgress, StageProgressHandle,
-};
+use super::progress::{Progress, Stage, StageProgress};
 use super::variant_filter::{MatchKind, VariantKey};
 use core::cmp::min;
 use core::fmt;
@@ -214,6 +212,7 @@ pub struct FitOptions {
     /// Ceiling on eigensolver genome passes; `None` takes
     /// [`BlockKrylovParams::DEFAULT_MAX_PASSES`].
     pub max_passes: Option<usize>,
+    pub progress: Progress,
 }
 
 #[derive(Clone, Debug)]
@@ -942,10 +941,10 @@ impl<'a> HardCallPacked<'a> {
     }
 
     /// `(sum, sum of squares, calls)` of every variant's dosages.
-    pub(crate) fn all_moments<P: FitProgressObserver>(
+    pub(crate) fn all_moments(
         &self,
         n_samples: usize,
-        progress: Option<&StageProgressHandle<P>>,
+        progress: &StageProgress,
     ) -> Option<Vec<(f64, f64, usize)>> {
         const BATCH: usize = 1_024;
         let n_variants = self.n_variants();
@@ -953,9 +952,7 @@ impl<'a> HardCallPacked<'a> {
             .into_par_iter()
             .map(|batch| {
                 let variants = batch * BATCH..((batch + 1) * BATCH).min(n_variants);
-                if let Some(progress) = progress {
-                    progress.increment(variants.len());
-                }
+                progress.increment(variants.len());
                 variants
                     .map(|variant| self.moments(variant, n_samples))
                     .collect()
@@ -968,10 +965,10 @@ impl<'a> HardCallPacked<'a> {
     ///
     /// Counts are taken for the physical rows, one array a worker, and read off
     /// for the selected ones at the end.
-    pub(crate) fn sample_missing_counts<P: FitProgressObserver>(
+    pub(crate) fn sample_missing_counts(
         &self,
         n_samples: usize,
-        progress: Option<&StageProgressHandle<P>>,
+        progress: &StageProgress,
     ) -> Option<Vec<usize>> {
         const BATCH: usize = 1_024;
         let physical = self.bytes_per_variant.checked_mul(4)?;
@@ -994,9 +991,7 @@ impl<'a> HardCallPacked<'a> {
                             }
                         }
                     }
-                    if let Some(progress) = progress {
-                        progress.increment(batch.len());
-                    }
+                    progress.increment(batch.len());
                 }
                 Some(counts)
             })
@@ -1451,23 +1446,21 @@ impl HwePcaModel {
         S: VariantBlockSource + Send,
         S::Error: Error + Send + Sync + 'static,
     {
-        let progress = Arc::new(NoopFitProgress);
-        Self::fit_k_with_options_and_progress(source, components, &FitOptions::default(), &progress)
+        Self::fit(source, components, &FitOptions::default())
     }
 
-    pub fn fit_k_with_options_and_progress<S, P>(
+    pub fn fit<S>(
         source: &mut S,
         components: usize,
         options: &FitOptions,
-        progress: &Arc<P>,
     ) -> Result<Self, HwePcaError>
     where
         S: VariantBlockSource + Send,
         S::Error: Error + Send + Sync + 'static,
-        P: FitProgressObserver + Send + Sync + 'static,
     {
         let n_samples = source.n_samples();
         let n_variants_hint = source.n_variants();
+        let progress = options.progress;
 
         if n_samples < 2 {
             return Err(HwePcaError::InvalidInput(
@@ -1554,10 +1547,6 @@ impl HwePcaModel {
             } else {
                 // Statistics: reused from the LD pass or from the variant
                 // filters, computed in a pass of their own when there was neither.
-                let stats_progress = StageProgressHandle::new(
-                    Arc::clone(progress),
-                    FitProgressStage::AlleleStatistics,
-                );
                 let statistics = match (ld_statistics, &options.variant_statistics) {
                     (Some(statistics), _) => statistics,
                     (None, Some(statistics)) => {
@@ -1566,47 +1555,33 @@ impl HwePcaModel {
                                 "precomputed variant statistics do not match the fit source",
                             ));
                         }
-                        progress
-                            .on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
-                        stats_progress.advance(n_variants_hint);
-                        stats_progress.finish();
                         statistics.clone()
                     }
                     (None, None) => {
-                        progress
-                            .on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
-                        compute_variant_statistics(source, block_capacity, par, stats_progress)?
+                        let stage = progress.start(Stage::AlleleStatistics, n_variants_hint);
+                        compute_variant_statistics(source, block_capacity, par, &stage)?
                     }
                 };
 
-                // Every adaptive solver application is one complete genome
-                // pass. The handle lives in the operator so decoded-block
-                // completion, rather than mere reads, drives the pass ETA.
-                progress.on_stage_start(FitProgressStage::GramMatrix, statistics.len());
-                let gram_progress_handle = Some(StageProgressHandle::new(
-                    Arc::clone(progress),
-                    FitProgressStage::GramMatrix,
-                ));
                 let operator = StandardizedCovarianceOp::new(
                     source,
                     block_capacity,
                     product_chunk,
                     statistics.scaler.clone(),
                     ld_weights_arc.clone(),
-                    gram_progress_handle,
+                    progress.start(Stage::Components, statistics.len()),
                 );
 
                 // Run matrix-free eigensolver
-                let decomposition_result = compute_covariance_eigenpairs(
+                let decomposition = compute_covariance_eigenpairs(
                     &operator,
                     par,
                     target_components,
                     options.max_passes,
-                );
+                )?;
+                operator.progress.finish(statistics.len());
 
-                progress.on_stage_finish(FitProgressStage::GramMatrix);
-
-                (decomposition_result?, statistics)
+                (decomposition, statistics)
             };
 
         let VariantStatistics {
@@ -1647,11 +1622,9 @@ impl HwePcaModel {
         // standardized matrix to recompute it to roundoff. Only a covariance that was
         // formed, or a basis whose images did not fit the Krylov budget, still costs a
         // traversal, which forms `B` and — out of the same blocks — `BᵀB`.
-        progress.on_stage_start(FitProgressStage::Loadings, variant_count);
         let mut loadings = match decomposition.factor_products.take() {
             Some(cross_products) => {
                 debug_assert_eq!(cross_products.nrows(), variant_count);
-                progress.on_stage_advance(FitProgressStage::Loadings, variant_count);
                 cross_products
             }
             None => {
@@ -1662,10 +1635,7 @@ impl HwePcaModel {
                     product_chunk,
                     scaler.clone(),
                     ld_weights_arc.clone(),
-                    Some(StageProgressHandle::new(
-                        Arc::clone(progress),
-                        FitProgressStage::Loadings,
-                    )),
+                    progress.start(Stage::Loadings, variant_count),
                 );
                 let mut image = Mat::zeros(n_samples, width);
                 let mut cross_products = Mat::zeros(variant_count, width);
@@ -1675,10 +1645,10 @@ impl HwePcaModel {
                     decomposition.vectors.as_ref(),
                     par,
                 )?;
+                operator.progress.finish(variant_count);
                 cross_products
             }
         };
-        progress.on_stage_finish(FitProgressStage::Loadings);
         let mut restricted_gram = Mat::zeros(loadings.ncols(), loadings.ncols());
         gram_rows(
             restricted_gram.as_mut(),
@@ -1882,11 +1852,10 @@ impl HwePcaModel {
     }
 }
 
-struct StandardizedCovarianceOp<'a, S, P>
+struct StandardizedCovarianceOp<'a, S>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
     source: Mutex<&'a mut S>,
     n_samples: usize,
@@ -1897,14 +1866,13 @@ where
     scaler: HweScaler,
     observed_variants: usize,
     ld_weights: Option<Arc<[f64]>>,
-    progress: Option<StageProgressHandle<P>>,
+    progress: StageProgress,
 }
 
-impl<'a, S, P> StandardizedCovarianceOp<'a, S, P>
+impl<'a, S> StandardizedCovarianceOp<'a, S>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
     fn new(
         source: &'a mut S,
@@ -1912,7 +1880,7 @@ where
         product_chunk: usize,
         scaler: HweScaler,
         ld_weights: Option<Arc<[f64]>>,
-        progress: Option<StageProgressHandle<P>>,
+        progress: StageProgress,
     ) -> Self {
         let n_samples = source.n_samples();
         let scale = 1.0 / ((n_samples - 1) as f64);
@@ -1936,9 +1904,7 @@ where
     /// Counts one more pass and tells the progress display.
     fn begin_pass(&self, passes: &AtomicUsize, max_passes: usize) {
         let pass = passes.fetch_add(1, AtomicOrdering::Relaxed) + 1;
-        if let Some(progress) = self.progress.as_ref() {
-            progress.begin_pass(pass, max_passes);
-        }
+        self.progress.begin_pass(pass, max_passes);
     }
 
     /// `out ← C·rhs`, and, when `factor` is given, `factor ← Xᵀ·rhs` for the
@@ -2010,9 +1976,7 @@ where
                     self.product_chunk,
                     DEFAULT_BLOCK_WIDTH,
                 );
-                if let Some(progress) = self.progress.as_ref() {
-                    progress.advance(start + filled);
-                }
+                self.progress.advance(start + filled);
             },
         )
     }
@@ -2189,23 +2153,21 @@ fn adaptive_block_capacity(n_samples: usize, n_variants_hint: usize) -> usize {
 }
 
 /// Adapts the streaming covariance operator to the block-Krylov solver.
-struct StreamingBlockOperator<'a, 'b, S, P>
+struct StreamingBlockOperator<'a, 'b, S>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
-    inner: &'a StandardizedCovarianceOp<'b, S, P>,
+    inner: &'a StandardizedCovarianceOp<'b, S>,
     par: Par,
     pass: AtomicUsize,
     max_passes: usize,
 }
 
-impl<S, P> BlockOperator for StreamingBlockOperator<'_, '_, S, P>
+impl<S> BlockOperator for StreamingBlockOperator<'_, '_, S>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
     type Error = HwePcaError;
 
@@ -2259,8 +2221,8 @@ fn solver_params(components: usize, dim: usize, max_passes: Option<usize>) -> Bl
     params
 }
 
-fn compute_covariance_eigenpairs<S, P>(
-    operator: &StandardizedCovarianceOp<'_, S, P>,
+fn compute_covariance_eigenpairs<S>(
+    operator: &StandardizedCovarianceOp<'_, S>,
     par: Par,
     top_k: usize,
     max_passes: Option<usize>,
@@ -2268,7 +2230,6 @@ fn compute_covariance_eigenpairs<S, P>(
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
     let n = operator.n_samples();
     let requested = top_k.min(n.saturating_sub(1));
@@ -2393,13 +2354,12 @@ fn krylov_diagnostics(outcome: &BlockKrylovOutcome) -> FitDiagnostics {
 
 /// The block solver's operator on the variant side, `XᵀX/(n−1)`, whose blocks
 /// have a row per observed variant; see [`compute_variant_side_eigenpairs`].
-struct VariantSideBlockOperator<'a, 'b, S, P>
+struct VariantSideBlockOperator<'a, 'b, S>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
-    inner: &'a StandardizedCovarianceOp<'b, S, P>,
+    inner: &'a StandardizedCovarianceOp<'b, S>,
     /// The `n × b` sample image every pass multiplies through, kept from one
     /// pass to the next.
     image: Mutex<Mat<f64>>,
@@ -2407,11 +2367,10 @@ where
     max_passes: usize,
 }
 
-impl<S, P> BlockOperator for VariantSideBlockOperator<'_, '_, S, P>
+impl<S> BlockOperator for VariantSideBlockOperator<'_, '_, S>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
     type Error = HwePcaError;
 
@@ -2465,15 +2424,14 @@ fn packed_view_lost() -> HwePcaError {
 /// `u = X·B₁` orthonormalized, and the cross-products `B = Xᵀ·u` for exactly
 /// that `u`, which the fit's Rayleigh–Ritz rotation then works from as it does
 /// for the sample side.
-fn compute_variant_side_eigenpairs<S, P>(
-    operator: &StandardizedCovarianceOp<'_, S, P>,
+fn compute_variant_side_eigenpairs<S>(
+    operator: &StandardizedCovarianceOp<'_, S>,
     requested: usize,
     max_passes: Option<usize>,
 ) -> Result<Eigenpairs, HwePcaError>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
     let n = operator.n_samples();
     let variants = operator.observed_variants;
@@ -2559,11 +2517,10 @@ where
     })
 }
 
-impl<'a, S, P> StandardizedCovarianceOp<'a, S, P>
+impl<'a, S> StandardizedCovarianceOp<'a, S>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
     /// `out ← out + C·rhs`, and `factor ← Xᵀ·rhs` when given, straight from
     /// the source's 2-bit codes; see [`super::packed`]. `false` leaves both
@@ -2589,11 +2546,6 @@ where
         let Some(code_values) = self.packed_code_values(&packed) else {
             return false;
         };
-        let progress = |processed: usize| {
-            if let Some(progress) = self.progress.as_ref() {
-                progress.advance(processed);
-            }
-        };
         covariance_product(
             &packed,
             &code_values,
@@ -2601,7 +2553,7 @@ where
             rhs,
             out,
             factor,
-            &progress,
+            &|variants| self.progress.advance(variants),
         )
     }
 
@@ -2629,11 +2581,6 @@ where
         let Some(code_values) = self.packed_code_values(&packed) else {
             return false;
         };
-        let progress = |processed: usize| {
-            if let Some(progress) = self.progress.as_ref() {
-                progress.advance(processed);
-            }
-        };
         gram_product(
             &packed,
             &code_values,
@@ -2641,7 +2588,7 @@ where
             rhs,
             image,
             out,
-            &progress,
+            &|variants| self.progress.advance(variants),
         )
     }
 
@@ -2705,18 +2652,17 @@ const MORE_THAN_HINTED: &str = "VariantBlockSource returned more variants than r
 /// decoded block to `consume` with the position of its first variant. Returns the
 /// number of variants. Progress is told in bytes where the source can, else in
 /// variants.
-pub(crate) fn for_each_block<S, P>(
+pub(crate) fn for_each_block<S>(
     source: &mut S,
     block_capacity: usize,
-    progress: &StageProgressHandle<P>,
+    progress: &StageProgress,
     mut consume: impl FnMut(usize, &mut [f64]) -> Result<(), HwePcaError>,
 ) -> Result<usize, HwePcaError>
 where
     S: VariantBlockSource,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync,
 {
-    let (n_samples, hint) = (source.n_samples(), source.n_variants());
+    let n_samples = source.n_samples();
     if n_samples == 0 {
         return Err(HwePcaError::InvalidInput("the genotypes have no samples"));
     }
@@ -2736,20 +2682,13 @@ where
         } else if let Some((done, total)) = source.progress_variants() {
             if let Some(total) = total {
                 progress.set_total(total);
-            } else if hint > 0 {
-                progress.estimate(hint);
             }
             progress.advance(done);
         } else {
             progress.advance(processed);
         }
     }
-    if let Some((_, Some(total))) = source.progress_variants() {
-        progress.set_total(total);
-    } else if source.progress_bytes().is_none() {
-        progress.set_total(processed);
-    }
-    progress.finish();
+    progress.finish(processed);
     Ok(processed)
 }
 
@@ -2759,16 +2698,15 @@ fn as_columns(values: &mut [f64], n_samples: usize) -> MatMut<'_, f64> {
     MatMut::from_column_major_slice_mut(values, n_samples, variants)
 }
 
-fn compute_variant_statistics<S, P>(
+fn compute_variant_statistics<S>(
     source: &mut S,
     block_capacity: usize,
     par: Par,
-    progress: StageProgressHandle<P>,
+    progress: &StageProgress,
 ) -> Result<VariantStatistics, HwePcaError>
 where
     S: VariantBlockSource,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync,
 {
     let n_samples = source.n_samples();
     let mut statistics = VariantStatistics::default();
@@ -2776,16 +2714,15 @@ where
         .reset()
         .map_err(|err| HwePcaError::Source(Box::new(err)))?;
     if let Some(packed) = source.hard_call_packed() {
-        let moments =
-            packed
-                .all_moments(n_samples, Some(&progress))
-                .ok_or(HwePcaError::InvalidInput(
-                    "packed hard-call source contains an invalid variant selection",
-                ))?;
+        let moments = packed
+            .all_moments(n_samples, progress)
+            .ok_or(HwePcaError::InvalidInput(
+                "packed hard-call source contains an invalid variant selection",
+            ))?;
         statistics.push_moments(&moments);
-        progress.finish();
+        progress.finish(moments.len());
     } else {
-        for_each_block(source, block_capacity, &progress, |_, values| {
+        for_each_block(source, block_capacity, progress, |_, values| {
             statistics.push_block(as_columns(values, n_samples).as_ref(), par);
             Ok(())
         })?;
@@ -2818,18 +2755,17 @@ fn build_sample_scores(n_samples: usize, decomposition: &Eigenpairs) -> (Vec<f64
 
 /// The variant statistics and the lower triangle of the sample covariance
 /// `X·Xᵀ/(n−1)`, from one read of the source.
-fn compute_stats_and_covariance_blockwise<S, P>(
+fn compute_stats_and_covariance_blockwise<S>(
     source: &mut S,
     block_capacity: usize,
     par: Par,
-    progress: &Arc<P>,
+    progress: Progress,
     n_variants_hint: usize,
     ld_weights: Option<Arc<[f64]>>,
 ) -> Result<(VariantStatistics, Mat<f64>), HwePcaError>
 where
     S: VariantBlockSource,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync,
 {
     let n_samples = source.n_samples();
     let mut statistics = VariantStatistics::default();
@@ -2837,9 +2773,7 @@ where
     source
         .reset()
         .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-    progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
-    let stats_progress =
-        StageProgressHandle::new(Arc::clone(progress), FitProgressStage::AlleleStatistics);
+    let stats_progress = progress.start(Stage::AlleleStatistics, n_variants_hint);
     for_each_block(source, block_capacity, &stats_progress, |start, values| {
         let mut block = as_columns(values, n_samples);
         let variants = start..start + block.ncols();
@@ -2866,33 +2800,27 @@ where
             covariance[(col, row)] = covariance[(row, col)];
         }
     }
-    progress.on_stage_start(FitProgressStage::GramMatrix, 0);
-    progress.on_stage_finish(FitProgressStage::GramMatrix);
     Ok((statistics, covariance))
 }
 
-fn compute_stats_and_ld_weights<S, P>(
+fn compute_stats_and_ld_weights<S>(
     source: &mut S,
     block_capacity: usize,
     windows: LdWindows,
     n_variants_hint: usize,
-    progress: &Arc<P>,
+    progress: Progress,
     par: Par,
 ) -> Result<(VariantStatistics, LdWeights), HwePcaError>
 where
     S: VariantBlockSource + Send,
     S::Error: Error + Send + Sync + 'static,
-    P: FitProgressObserver + Send + Sync + 'static,
 {
     let n_samples = source.n_samples();
     let mut statistics = VariantStatistics::default();
 
-    progress.on_stage_start(FitProgressStage::AlleleStatistics, n_variants_hint);
-    let stats_progress =
-        StageProgressHandle::new(Arc::clone(progress), FitProgressStage::AlleleStatistics);
+    let stats_progress = progress.start(Stage::AlleleStatistics, n_variants_hint);
 
-    progress.on_stage_start(FitProgressStage::LdWeights, n_variants_hint);
-    let ld_progress = StageProgressHandle::new(Arc::clone(progress), FitProgressStage::LdWeights);
+    let ld_progress = progress.start(Stage::LdWeights, n_variants_hint);
 
     let mut stream = LdWeightStream::new(n_samples, windows.clone());
 
@@ -2948,8 +2876,7 @@ where
             chunk_start = chunk_end;
         }
 
-        stats_progress.set_total(processed);
-        stats_progress.finish();
+        stats_progress.finish(processed);
         processed
     } else {
         for_each_block(source, block_capacity, &stats_progress, |start, values| {
@@ -2978,8 +2905,7 @@ where
         bp_window: windows.bp_window,
         ridge: windows.ridge,
     };
-    ld_progress.set_total(processed);
-    ld_progress.finish();
+    ld_progress.finish(processed);
     Ok((statistics, weights))
 }
 
@@ -3553,10 +3479,10 @@ impl LdWeightStream {
 
     /// Streams the next `block.ncols()` raw genotype columns and solves every centre
     /// they complete.
-    fn push_block<P: FitProgressObserver>(
+    fn push_block(
         &mut self,
         block: MatRef<'_, f64>,
-        progress: &StageProgressHandle<P>,
+        progress: &StageProgress,
         par: Par,
     ) -> Result<(), HwePcaError> {
         let filled = block.ncols();
@@ -3606,10 +3532,10 @@ impl LdWeightStream {
 
     /// Streams the next `entries.len()` encoded markers and solves every centre
     /// they complete.
-    fn push_encoded<P: FitProgressObserver>(
+    fn push_encoded(
         &mut self,
         entries: Vec<LdVariantCodes>,
-        progress: &StageProgressHandle<P>,
+        progress: &StageProgress,
         parallel: bool,
     ) -> Result<(), HwePcaError> {
         let first = self.pushed;
@@ -3662,11 +3588,7 @@ impl LdWeightStream {
     }
 
     /// Solves every centre whose window is now complete, once there are enough of them.
-    fn solve_ready<P: FitProgressObserver>(
-        &mut self,
-        progress: &StageProgressHandle<P>,
-        parallel: bool,
-    ) {
+    fn solve_ready(&mut self, progress: &StageProgress, parallel: bool) {
         let next = self.next_weight;
         let ready_end = self.windows.ready_end(next, self.pushed);
         if ready_end - next < LD_SOLVE_CHUNK && self.pushed < self.windows.len() {
@@ -4168,7 +4090,7 @@ mod tests {
             block_capacity,
             windows.clone(),
             n_variants,
-            &Arc::new(NoopFitProgress),
+            Progress::Silent,
             par,
         )
         .expect("ld weights");
@@ -4525,14 +4447,7 @@ mod tests {
                 .install(|| {
                     let mut source =
                         DenseBlockSource::new(&data, n_samples, n_variants).expect("dense source");
-                    let progress = Arc::new(NoopFitProgress);
-                    let model = HwePcaModel::fit_k_with_options_and_progress(
-                        &mut source,
-                        3,
-                        &options,
-                        &progress,
-                    )
-                    .expect("model fit");
+                    let model = HwePcaModel::fit(&mut source, 3, &options).expect("model fit");
                     serde_json::to_string(&model).expect("serialize model")
                 })
         };
@@ -4705,11 +4620,7 @@ mod tests {
             inner: DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("dense source"),
             traversals: 0,
         };
-        let progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        let statistics = compute_variant_statistics(&mut source, 8, Par::Seq, progress)
+        let statistics = compute_variant_statistics(&mut source, 8, Par::Seq, &silent())
             .expect("the first traversal succeeds");
         let operator = covariance_operator(&mut source, 8, statistics.scaler);
         let error = compute_covariance_eigenpairs(&operator, Par::Seq, 3, None)
@@ -4884,7 +4795,7 @@ mod tests {
                 4,
                 config.clone(),
                 n_variants,
-                &Arc::new(NoopFitProgress),
+                Progress::Silent,
                 par,
             )
             .expect("ld weights");
@@ -4994,7 +4905,6 @@ mod tests {
         let isolated = (1.0f64 / (1.0 + DEFAULT_LD_RIDGE)).sqrt();
         for config in &configs {
             for par in [Par::Seq, Par::rayon(4)] {
-                let progress = Arc::new(NoopFitProgress);
                 let mut decoded =
                     DenseBlockSource::new(&logical, N_SAMPLES, N_VARIANTS).expect("dense source");
                 let (decoded_statistics, decoded_weights) = compute_stats_and_ld_weights(
@@ -5002,7 +4912,7 @@ mod tests {
                     8,
                     config.clone(),
                     N_VARIANTS,
-                    &progress,
+                    Progress::Silent,
                     par,
                 )
                 .expect("decoded pass");
@@ -5013,7 +4923,7 @@ mod tests {
                     8,
                     config.clone(),
                     N_VARIANTS,
-                    &progress,
+                    Progress::Silent,
                     par,
                 )
                 .expect("packed pass");
@@ -5263,7 +5173,7 @@ mod tests {
                 streamed,
                 config,
                 streamed,
-                &Arc::new(NoopFitProgress),
+                Progress::Silent,
                 Par::Seq,
             )
             .map(|_| ())
@@ -5459,7 +5369,7 @@ mod tests {
             assert!(pack_calls(&mut packed, &values[..n_samples]));
             let view = HardCallPacked::new(&packed, packed.len(), 1);
             assert_eq!(
-                view.sample_missing_counts::<NoopFitProgress>(n_samples, None),
+                view.sample_missing_counts(n_samples, &silent()),
                 Some(
                     values[..n_samples]
                         .iter()
@@ -5545,14 +5455,14 @@ mod tests {
 
         let packed = HardCallPacked::new(&bytes, bytes_per_variant, VARIANTS);
         assert_eq!(
-            packed.sample_missing_counts::<NoopFitProgress>(SAMPLES, None),
+            packed.sample_missing_counts(SAMPLES, &silent()),
             Some(vec![2, 2, 1, 2, 2, 1, 1]),
             "the padded tail lane must not become a sample"
         );
 
         let selected = packed.with_sample_selection(&[0, 3, 5]);
         assert_eq!(
-            selected.sample_missing_counts::<NoopFitProgress>(3, None),
+            selected.sample_missing_counts(3, &silent()),
             Some(vec![2, 2, 1])
         );
     }
@@ -5832,31 +5742,36 @@ mod tests {
         );
     }
 
+    fn silent() -> StageProgress {
+        Progress::Silent.start(Stage::AlleleStatistics, 0)
+    }
+
     /// What a fit standardizes the variants of `data` with.
     fn scaler_of(data: &[f64], n_samples: usize) -> HweScaler {
         let n_variants = data.len() / n_samples;
         let mut source = DenseBlockSource::new(data, n_samples, n_variants).expect("source");
-        let progress = StageProgressHandle::new(
-            Arc::new(NoopFitProgress),
-            FitProgressStage::AlleleStatistics,
-        );
-        compute_variant_statistics(&mut source, n_variants, Par::Seq, progress)
+        compute_variant_statistics(&mut source, n_variants, Par::Seq, &silent())
             .expect("variant statistics")
             .scaler
     }
 
-    /// Builds a streaming covariance operator over `source`, pinning the
-    /// progress-observer type parameter for a test with no progress output.
     fn covariance_operator<S>(
         source: &mut S,
         block_capacity: usize,
         scaler: HweScaler,
-    ) -> StandardizedCovarianceOp<'_, S, NoopFitProgress>
+    ) -> StandardizedCovarianceOp<'_, S>
     where
         S: VariantBlockSource + Send,
         S::Error: Error + Send + Sync + 'static,
     {
-        StandardizedCovarianceOp::new(source, block_capacity, block_capacity, scaler, None, None)
+        StandardizedCovarianceOp::new(
+            source,
+            block_capacity,
+            block_capacity,
+            scaler,
+            None,
+            silent(),
+        )
     }
 
     /// The packed 2-bit kernel must compute the same operator application as
@@ -6476,13 +6391,13 @@ mod tests {
             let mut image = Mat::<f64>::zeros(N_SAMPLES, rhs.ncols());
             let mut factor = Mat::<f64>::zeros(N_VARIANTS, rhs.ncols());
             {
-                let operator = StandardizedCovarianceOp::<_, NoopFitProgress>::new(
+                let operator = StandardizedCovarianceOp::new(
                     &mut source,
                     capacity,
                     CHUNK,
                     scaler.clone(),
                     None,
-                    None,
+                    silent(),
                 );
                 operator
                     .apply_with_factor(image.as_mut(), Some(factor.as_mut()), rhs.as_ref(), par)
@@ -6542,13 +6457,7 @@ mod tests {
             // Five are asked for, and there are two.
             for (requested, given) in [(1, 1), (2, 2), (5, 2)] {
                 let mut source = DenseBlockSource::new(&data, n_samples, 30).expect("source");
-                let model = HwePcaModel::fit_k_with_options_and_progress(
-                    &mut source,
-                    requested,
-                    &FitOptions::default(),
-                    &Arc::new(NoopFitProgress),
-                )
-                .expect("a fit");
+                let model = HwePcaModel::fit_k(&mut source, requested).expect("a fit");
                 assert_eq!(model.components(), given, "{n_samples}");
                 let found = model.fit_diagnostics().expect("diagnostics");
                 assert_eq!(found.determined, Some(0), "{n_samples}: {found:?}");
@@ -6585,12 +6494,11 @@ mod tests {
             })
             .collect();
         let mut source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
-        let progress = Arc::new(NoopFitProgress);
         let (statistics, covariance) = compute_stats_and_covariance_blockwise(
             &mut source,
             64,
             Par::Seq,
-            &progress,
+            Progress::Silent,
             N_VARIANTS,
             None,
         )
@@ -7067,13 +6975,7 @@ mod tests {
             allow_unconverged: true,
             ..FitOptions::default()
         };
-        let model = HwePcaModel::fit_k_with_options_and_progress(
-            &mut source,
-            COMPONENTS,
-            &options,
-            &Arc::new(NoopFitProgress),
-        )
-        .expect("fit succeeds");
+        let model = HwePcaModel::fit(&mut source, COMPONENTS, &options).expect("fit succeeds");
         let components = model.components();
         assert!(components > 0);
 

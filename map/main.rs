@@ -11,9 +11,7 @@ use super::output::{
     save_sample_manifest_at,
 };
 use super::prefit::BuiltinModelError;
-use super::progress::{
-    AdaptiveFitProgress, FitProgressObserver, FitProgressStage, StageProgressHandle, fit_progress,
-};
+use super::progress::{Progress, Stage, StageProgress};
 use super::project_command::{ProjectRequest, run_project};
 use super::store::GenotypeStore;
 use super::variant_filter::{VariantFilter, VariantKey, VariantListError};
@@ -418,7 +416,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
         }
     }
 
-    let progress = fit_progress();
+    let progress = Progress::detect();
     let open_source = |plan: &SelectionPlan, keep: Option<&[usize]>| {
         let mut source = dataset.block_source_with_plan(plan.clone())?;
         if let (false, SelectionPlan::All, DatasetBlockSource::Variants(stream)) =
@@ -433,10 +431,8 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
     // sees the marker list after --list/--markers but before --geno and --maf.
     if let Some(max_missing_rate) = mind {
         let mut source = open_source(&selection_plan, keep_indices.as_deref())?;
-        progress.on_stage_start(FitProgressStage::SampleQc, source.n_variants());
-        let stage_progress =
-            StageProgressHandle::new(Arc::clone(&progress), FitProgressStage::SampleQc);
-        let scan = scan_sample_missing_filter(&mut source, max_missing_rate, &stage_progress);
+        let stage = progress.start(Stage::SampleQc, source.n_variants());
+        let scan = scan_sample_missing_filter(&mut source, max_missing_rate, &stage);
         report_stream()?;
         let scan = scan?;
         if scan.retained.is_empty() {
@@ -467,29 +463,27 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
     let mut variant_statistics = None;
     if indexed && filters_variants {
         let mut source = open_source(&selection_plan, keep_indices.as_deref())?;
-        progress.on_stage_start(FitProgressStage::VariantQc, source.n_variants());
-        let stage_progress =
-            StageProgressHandle::new(Arc::clone(&progress), FitProgressStage::VariantQc);
+        let stage = progress.start(Stage::VariantQc, source.n_variants());
         source
             .reset()
             .map_err(|err| HwePcaError::Source(Box::new(err)))?;
         let retained = if let Some(packed) = source.hard_call_packed() {
             let n_samples = retained_samples.len();
             let (retained, statistics) =
-                packed_variant_filter(&packed, n_samples, maf, geno, Some(&stage_progress))
+                packed_variant_filter(&packed, n_samples, maf, geno, &stage)
                     .ok_or_else(|| {
                         MapDriverError::InvalidState(
                             "packed hard-call source contains an invalid variant selection".into(),
                         )
                     })?;
-            stage_progress.finish();
+            stage.finish(packed.n_variants());
             variant_statistics = Some(statistics);
             retained
         } else {
             let mut source = StreamingVariantFilterSource::new(source, maf, geno)?;
             let capacity =
                 fit_scan_block_capacity(source.block_storage_samples(), source.n_variants());
-            for_each_block(&mut source, capacity, &stage_progress, |_, _| Ok(()))?;
+            for_each_block(&mut source, capacity, &stage, |_, _| Ok(()))?;
             source.retained_indices().to_vec()
         };
         if retained.is_empty() {
@@ -520,6 +514,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
     let fit_options = FitOptions {
         allow_unconverged,
         max_passes,
+        progress,
         variant_statistics,
         ld: ld.map(|window| LdConfig {
             window: Some(window),
@@ -533,17 +528,17 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
             Some(keys) => keys,
             None => dataset.variant_keys_for_plan(&selection_plan)?,
         };
-        let fitted = fit_with_keys(&mut source, components, fit_options, keys, &progress);
+        let fitted = fit_with_keys(&mut source, components, fit_options, keys);
         (fitted, None)
     } else if filters_variants {
         // The rows of a VCF cannot be selected beforehand, so it is filtered as
         // it is read.
         let mut source = StreamingVariantFilterSource::new(source, maf, geno)?;
-        let fitted = fit_vcf_source(&mut source, components, fit_options, &progress);
+        let fitted = fit_vcf_source(&mut source, components, fit_options);
         let outcome = source.inner_mut().inner_mut().take_selection_outcome();
         (fitted, outcome)
     } else {
-        let fitted = fit_vcf_source(&mut source, components, fit_options, &progress);
+        let fitted = fit_vcf_source(&mut source, components, fit_options);
         (fitted, source.inner_mut().take_selection_outcome())
     };
     report_stream()?;
@@ -765,7 +760,7 @@ fn samples_passing_missingness(
 fn scan_sample_missing_filter<S>(
     source: &mut S,
     max_missing_rate: f64,
-    progress: &StageProgressHandle<AdaptiveFitProgress>,
+    progress: &StageProgress,
 ) -> Result<SampleMissingnessScan, MapDriverError>
 where
     S: VariantBlockSource + Send,
@@ -778,13 +773,13 @@ where
 
     let (counts, variants) = if let Some(packed) = source.hard_call_packed() {
         let counts = packed
-            .sample_missing_counts(n_samples, Some(progress))
+            .sample_missing_counts(n_samples, progress)
             .ok_or_else(|| {
                 MapDriverError::InvalidState(
                     "packed hard-call source contains an invalid sample selection".into(),
                 )
             })?;
-        progress.finish();
+        progress.finish(packed.n_variants());
         (counts, packed.n_variants())
     } else {
         let capacity = fit_scan_block_capacity(source.block_storage_samples(), source.n_variants());
@@ -829,7 +824,7 @@ fn packed_variant_filter(
     n_samples: usize,
     min_maf: Option<f64>,
     max_missing_rate: Option<f64>,
-    progress: Option<&StageProgressHandle<AdaptiveFitProgress>>,
+    progress: &StageProgress,
 ) -> Option<(Vec<usize>, VariantStatistics)> {
     let moments = packed.all_moments(n_samples, progress)?;
     let retained: Vec<usize> = (0..moments.len())
@@ -888,7 +883,7 @@ fn subset_samples(
 fn scan_vcf<S>(
     source: &mut S,
     budget_bytes: usize,
-    progress: &Arc<AdaptiveFitProgress>,
+    progress: Progress,
 ) -> Result<(Option<GenotypeStore>, Vec<VariantKey>), HwePcaError>
 where
     S: VariantBlockSource + Send,
@@ -904,10 +899,8 @@ where
     source
         .reset()
         .map_err(|err| HwePcaError::Source(Box::new(err)))?;
-    progress.on_stage_start(FitProgressStage::Genotypes, hint);
-    let stage_progress =
-        StageProgressHandle::new(Arc::clone(progress), FitProgressStage::Genotypes);
-    let n_variants = for_each_block(source, capacity, &stage_progress, |_, values| {
+    let stage = progress.start(Stage::Genotypes, hint);
+    let n_variants = for_each_block(source, capacity, &stage, |_, values| {
         store = store
             .take()
             .and_then(|mut store| store.push(values).then_some(store));
@@ -936,16 +929,15 @@ fn fit_vcf_source<S>(
     source: &mut S,
     components: usize,
     options: FitOptions,
-    progress: &Arc<AdaptiveFitProgress>,
 ) -> Result<HwePcaModel, MapDriverError>
 where
     S: VariantBlockSource + Send,
     S::Error: std::error::Error + Send + Sync + 'static,
 {
     let budget_bytes = genotype_store_budget_bytes();
-    let (store, keys) = scan_vcf(source, budget_bytes, progress)?;
+    let (store, keys) = scan_vcf(source, budget_bytes, options.progress)?;
     if let Some(mut store) = store {
-        return fit_with_keys(&mut store, components, options, keys, progress);
+        return fit_with_keys(&mut store, components, options, keys);
     }
     eprintln!(
         "The genotypes of {} samples at {} variants do not fit in the {:.1} GiB of memory a fit gives them. It reads the VCF again for every solver pass, which is slower.",
@@ -953,7 +945,7 @@ where
         keys.len(),
         budget_bytes as f64 / (1u64 << 30) as f64
     );
-    fit_with_keys(source, components, options, keys, progress)
+    fit_with_keys(source, components, options, keys)
 }
 
 /// Fits `source`, whose variants `keys` names in stream order, and gives the
@@ -964,7 +956,6 @@ fn fit_with_keys<S>(
     components: usize,
     mut options: FitOptions,
     keys: Vec<VariantKey>,
-    progress: &Arc<AdaptiveFitProgress>,
 ) -> Result<HwePcaModel, MapDriverError>
 where
     S: VariantBlockSource + Send,
@@ -974,8 +965,7 @@ where
     if let Some(ld) = options.ld.as_mut() {
         ld.variant_keys = Some(Arc::clone(&keys));
     }
-    let mut model =
-        HwePcaModel::fit_k_with_options_and_progress(source, components, &options, progress)?;
+    let mut model = HwePcaModel::fit(source, components, &options)?;
     // Keys that do not line up with the loadings would not fail later: the model
     // would project wrong answers onto every cohort it is applied to.
     if model.n_variants() != keys.len() {
@@ -1019,9 +1009,7 @@ mod tests {
     use crate::map::fit::{DenseBlockSource, HardCallPacked, HwePcaModel, VariantBlockSource};
     use crate::map::io::{GenotypeDataset, OrderedSelectionPlan, SelectionPlan};
     use crate::map::output::save_hwe_model_at;
-    use crate::map::progress::{
-        AdaptiveFitProgress, CiFitProgress, FitProgressStage, StageProgressHandle,
-    };
+    use crate::map::progress::{Progress, Stage};
     use crate::map::project_command::ProjectRequest;
     use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
     use crate::shared::files::ensure_rustls_provider;
@@ -1030,7 +1018,7 @@ mod tests {
     use std::io::Write;
     use std::path::{Path, PathBuf};
     use std::process::Command;
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
     use tempfile::{NamedTempFile, tempdir};
@@ -1162,10 +1150,7 @@ mod tests {
             2.0,
         ];
         let mut source = DenseBlockSource::new(&data, 4, 3).unwrap();
-        let progress = StageProgressHandle::new(
-            Arc::new(AdaptiveFitProgress::Ci(CiFitProgress::new())),
-            FitProgressStage::SampleQc,
-        );
+        let progress = Progress::Silent.start(Stage::SampleQc, 0);
         let scan = scan_sample_missing_filter(&mut source, 1.0 / 3.0, &progress).unwrap();
         assert_eq!(scan.variants, 3);
         assert_eq!(scan.retained, vec![0, 1, 3]);
@@ -1178,7 +1163,8 @@ mod tests {
     #[test]
     fn packed_variant_filter_handles_missing_calls_selection_and_swaps() {
         let passing = |packed: &HardCallPacked<'_>, n_samples, maf, geno| {
-            packed_variant_filter(packed, n_samples, maf, geno, None).map(|(retained, _)| retained)
+            let stage = Progress::Silent.start(Stage::VariantQc, 0);
+            packed_variant_filter(packed, n_samples, maf, geno, &stage).map(|(retained, _)| retained)
         };
         let bytes = [0x00, 0x78, 0xff, 0x55];
         let selection = [2, 1, 3, 0];
