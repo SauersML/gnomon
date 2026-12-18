@@ -11,6 +11,7 @@
 //! number of threads: terms are added in groups of four and blocks of [`BLOCK`]
 //! variants whatever the division of the work.
 
+use super::genotypes::for_each_missing;
 use super::matching::Match;
 use super::projection_model::{ProjectionModel, add_outer, triangle};
 use crate::genotype_table::{
@@ -177,19 +178,12 @@ impl<'m> Projector<'m> {
                     match rows {
                         Rows::Calls(rows) => {
                             let codes = &rows[index][start / 4..(start + count).div_ceil(4)];
-                            for (at, codes) in codes.chunks(8).enumerate() {
-                                let mut word = [0; 8];
-                                word[..codes.len()].copy_from_slice(codes);
-                                let word = u64::from_le_bytes(word);
-                                let mut gaps = word & !(word >> 1) & 0x5555_5555_5555_5555;
-                                while gaps != 0 {
-                                    let person = at * 32 + gaps.trailing_zeros() as usize / 2;
-                                    if person < count {
-                                        add(person, found.row);
-                                    }
-                                    gaps &= gaps - 1;
+                            for_each_missing(codes, |person| {
+                                // Bits past the last person may hold anything.
+                                if person < count {
+                                    add(person, found.row);
                                 }
-                            }
+                            });
                         }
                         Rows::Dosages(rows) => {
                             for (person, dosage) in
@@ -278,7 +272,6 @@ impl<'m> Projector<'m> {
             .collect();
         let used = rows.len();
         Ok(Projection {
-            components: k,
             scores,
             used: self
                 .missing
@@ -293,7 +286,6 @@ impl<'m> Projector<'m> {
 /// Where people landed.
 #[derive(Debug)]
 pub struct Projection {
-    pub components: usize,
     /// The components of each person together, NaN for a person whose calls do not
     /// determine them.
     pub scores: Vec<f64>,
@@ -531,6 +523,7 @@ impl Factor {
 mod tests {
     use super::super::projection_model::testing::{cohort, model_of, snps, uniform};
     use super::*;
+    use crate::map::store::pack_calls;
 
     const VARIANTS: usize = 2 * BLOCK + 3;
 
@@ -558,21 +551,12 @@ mod tests {
     }
 
     fn pack(calls: &[f64], people: usize) -> Vec<Vec<u8>> {
-        calls
-            .chunks_exact(people)
-            .map(|calls| {
-                let mut bytes = vec![0u8; people.div_ceil(4)];
-                for (person, &call) in calls.iter().enumerate() {
-                    let code = if call.is_nan() {
-                        1
-                    } else {
-                        [0, 2, 3][call as usize]
-                    };
-                    bytes[person / 4] |= code << (2 * (person % 4));
-                }
-                bytes
-            })
-            .collect()
+        let packed = |calls: &[f64]| {
+            let mut bytes = vec![0; people.div_ceil(4)];
+            assert!(pack_calls(&mut bytes, calls));
+            bytes
+        };
+        calls.chunks_exact(people).map(packed).collect()
     }
 
     fn project(model: &ProjectionModel, calls: &[f64], people: usize, packed: bool) -> Projection {

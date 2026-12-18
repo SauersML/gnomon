@@ -293,14 +293,7 @@ impl<'a> HardCallPacked<'a> {
                 for first in (worker * n_variants / workers..end).step_by(BATCH) {
                     let batch = first..(first + BATCH).min(end);
                     for variant in batch.clone() {
-                        for (index, bytes) in self.slice(variant, 1)?.chunks(8).enumerate() {
-                            let word = packed_word(bytes);
-                            let mut missing = word & !(word >> 1) & EVEN_BITS;
-                            while missing != 0 {
-                                counts[index * 32 + missing.trailing_zeros() as usize / 2] += 1;
-                                missing &= missing - 1;
-                            }
-                        }
+                        for_each_missing(self.slice(variant, 1)?, |person| counts[person] += 1);
                     }
                     progress.increment(batch.len());
                 }
@@ -347,6 +340,19 @@ fn packed_word(bytes: &[u8]) -> u64 {
     let mut word = [0u8; 8];
     word[..bytes.len()].copy_from_slice(bytes);
     u64::from_le_bytes(word)
+}
+
+/// Visits the place of every missing call in a packed row.
+#[inline(always)]
+pub(super) fn for_each_missing(row: &[u8], mut visit: impl FnMut(usize)) {
+    for (index, bytes) in row.chunks(8).enumerate() {
+        let word = packed_word(bytes);
+        let mut missing = word & !(word >> 1) & EVEN_BITS;
+        while missing != 0 {
+            visit(index * 32 + missing.trailing_zeros() as usize / 2);
+            missing &= missing - 1;
+        }
+    }
 }
 
 /// How many people have no, one and two copies in a packed row: `people`, or else the first
