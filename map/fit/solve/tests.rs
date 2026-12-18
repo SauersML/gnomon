@@ -8,7 +8,9 @@ use crate::map::genotypes::DenseBlockSource;
 use crate::map::model::HwePcaModel;
 use crate::map::partitioned::gram_rows;
 use crate::map::progress::Progress;
-use crate::map::testing::{DirectPackedSource, scaler_of, silent, synthetic_genotypes};
+use crate::map::testing::{
+    DirectPackedSource, scaler_of, silent, structured_genotypes, synthetic_genotypes,
+};
 
 /// With more samples than variants a packed source is solved on the variant side and
 /// lifted. The Krylov spaces of both sides exhaust the rank here, so both answers are exact
@@ -65,6 +67,33 @@ fn the_variant_side_gives_the_components_of_the_sample_side() {
     let lifted = variants.factor_products.expect("the lift forms them");
     let off = (&lifted - &expected).as_ref().norm_l2() / expected.as_ref().norm_l2();
     assert!(off <= 1.0e-9, "the cross-products are {off:.1e} off");
+}
+
+/// What the first pass shows of the squares behind the last axis, on the side of the people
+/// and on that of the variants, against every entry of the covariance. The three axes of
+/// these people have over a hundred times as much, and twelve random directions leave an error of
+/// about 3%.
+#[test]
+fn the_squares_behind_the_last_axis_are_seen_from_both_sides() {
+    const N_SAMPLES: usize = 900;
+    const N_VARIANTS: usize = 400;
+    const COMPONENTS: usize = 4;
+    let data = structured_genotypes(N_SAMPLES, N_VARIANTS, 3);
+    let mut dense = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
+    let (statistics, covariance) =
+        statistics_and_covariance(&mut dense, 64, Progress::Silent, N_VARIANTS, None)
+            .expect("covariance");
+    let formed = formed_components(covariance, COMPONENTS, None).expect("formed");
+    let mut direct = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
+    let mut decoded = covariance_operator(&mut dense, 64, &statistics.scaler);
+    let mut packed = covariance_operator(&mut direct, 64, &statistics.scaler);
+    assert!(!decoded.multiplies_in_either_order() && packed.multiplies_in_either_order());
+    let people = streamed_components(&mut decoded, COMPONENTS, None).expect("sample side");
+    let variants = streamed_components(&mut packed, COMPONENTS, None).expect("variant side");
+    for (side, found) in [("people", people), ("variants", variants)] {
+        let share = found.squares_behind / formed.squares_behind;
+        assert!((share - 1.0).abs() < 0.12, "from the {side}: {share}");
+    }
 }
 
 /// Three populations of equal size, each with the same number of variants of its own:

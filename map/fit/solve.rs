@@ -3,7 +3,7 @@
 use super::budget::krylov_basis_budget_bytes;
 use super::covariance::StandardizedCovarianceOp;
 use crate::map::blocklanczos::{
-    BlockKrylovParams, BlockOperator, Eigenpairs, block_krylov_eigen, orthonormalize,
+    BlockKrylovParams, BlockOperator, Eigenpairs, block_krylov_eigen, orthonormalize, square_sum,
 };
 use crate::map::genotypes::{DEFAULT_BLOCK_WIDTH, VariantBlockSource};
 use crate::map::model::HwePcaError;
@@ -103,7 +103,12 @@ pub(super) fn formed_components(
         residual_tol: 1.0e-9,
         ..solver_params(components, covariance.nrows(), max_passes)
     };
-    block_krylov_eigen(&mut covariance, components, params).map(with_variance)
+    let all_squares = square_sum(covariance.as_ref());
+    let mut pairs = block_krylov_eigen(&mut covariance, components, params).map(with_variance)?;
+    // Every entry is there, so this one needs no estimate.
+    let squares: f64 = pairs.values.iter().map(|value| value * value).sum();
+    pairs.squares_behind = (all_squares - squares).max(0.0);
+    Ok(pairs)
 }
 
 /// The leading components of the covariance behind `operator`, which is not formed.

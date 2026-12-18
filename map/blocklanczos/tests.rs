@@ -96,6 +96,20 @@ fn assert_values(pairs: &Eigenpairs, spectrum: &[f64], tolerance: f64) {
     }
 }
 
+/// The squares behind the pairs come from `width` random directions, which leave a standard
+/// error of `√(2·Σλ⁴/width)`.
+fn assert_squares_behind(pairs: &Eigenpairs, spectrum: &[f64], width: usize) {
+    let behind = &spectrum[pairs.values.len()..];
+    let sum = |power: i32| behind.iter().map(|value| value.powi(power)).sum::<f64>();
+    let error = (2.0 * sum(4) / width as f64).sqrt();
+    assert!(
+        (pairs.squares_behind - sum(2)).abs() <= 5.0 * error,
+        "{} for {}, give or take {error}",
+        pairs.squares_behind,
+        sum(2)
+    );
+}
+
 /// `max ‖C u − θ u‖ / θ` by a product with the operator, and `Xᵀ·u` from the same one.
 fn measured(op: &mut Reflected, pairs: &Eigenpairs) -> (f64, Mat<f64>) {
     let (n, k) = (pairs.vectors.nrows(), pairs.vectors.ncols());
@@ -187,6 +201,7 @@ fn restarts_change_the_memory_and_not_the_answer() {
         );
         assert_eq!(found.determined, Some(k));
         assert_values(&pairs, &spectrum, 1e-9);
+        assert_squares_behind(&pairs, &spectrum, params.block_width);
         let (_, products) = measured(&mut op, &pairs);
         assert_eq!(pairs.factor_products.is_some(), images);
         if let Some(assembled) = &pairs.factor_products {
@@ -321,6 +336,8 @@ fn axes_past_the_structure_are_given_and_marked() {
         assert!(found.passes < max_passes, "{found:?}");
         assert_eq!(found.determined, Some(4), "{found:?}");
         assert_values(&pairs, &spectrum, BASIS_RESIDUAL);
+        // A thousandth of what the four have, and it is seen beside them.
+        assert_squares_behind(&pairs, &spectrum, params.block_width);
         for axis in 0..4 {
             assert!((pairs.values[axis] / spectrum[axis] - 1.0).abs() <= 1e-12);
             let vector = |row: usize| pairs.vectors[(row, axis)];

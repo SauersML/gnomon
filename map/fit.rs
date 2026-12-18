@@ -212,6 +212,7 @@ impl HwePcaModel {
             ld,
             genome_build: None,
             diagnostics: Some(pairs.diagnostics),
+            squares_behind: Some(pairs.squares_behind),
         })
     }
 }

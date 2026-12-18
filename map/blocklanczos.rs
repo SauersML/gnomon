@@ -58,6 +58,25 @@
 //! hand these images back says so with [`BlockOperator::factor_rows`], and they are kept
 //! beside the basis while both fit the byte budget.
 //!
+//! # What is left behind the last pair
+//!
+//! How far the axes of a cohort follow the noise of its own people depends on the
+//! eigenvalues that nobody asked for, through the sum of their squares. The first pass
+//! shows it. The start `Q_0` spans random directions, `r` of the `n − 1` that are not
+//! constant, so `‖M·Q_0‖²` is on average `r/(n−1)` of `‖M‖²` for a symmetric `M`. For
+//! `M = C − U·Θ·Uᵀ`, which has the eigenvalues behind the pairs,
+//!
+//! ```text
+//!   ‖M·Q_0‖² = ‖C·Q_0‖² − ‖Θ·Uᵀ·Q_0‖²
+//! ```
+//!
+//! and `C·Q_0` is what the first pass computes. Taking the pairs out of the start itself
+//! matters: their share of it is as random as the rest, and their squares are by far the
+//! largest. What remains is an estimate with a relative error of about `√(2/(r·m))` for
+//! `m` eigenvalues of similar size. It is a little low where pairs are returned that many
+//! others resemble, since their vectors are mixed from the start and hold more of it than
+//! chance. The start is drawn again for this, as it is gone after a restart.
+//!
 //! # Axes past the structure
 //!
 //! Ask for twenty components of a cohort with four ancestry axes, and sixteen of
@@ -193,6 +212,8 @@ pub(super) struct Eigenpairs {
     /// `Xᵀ·vectors`, put together from the passes the solver made. `None` where the
     /// operator does not offer it or the images did not fit beside the basis.
     pub(super) factor_products: Option<Mat<f64>>,
+    /// The sum of the squares of all other eigenvalues, estimated from the first pass.
+    pub(super) squares_behind: f64,
     pub(super) diagnostics: FitDiagnostics,
 }
 
@@ -217,6 +238,8 @@ pub(super) fn block_krylov_eigen<Op: BlockOperator>(
     let image_depth = factor_rows.map_or(0, |rows| affordable(n + rows));
 
     let (mut passes, mut restarts) = (0, 0);
+    // `‖C·Q_0‖²` for the first start.
+    let mut first_image = 0.0;
     let mut start = random_start_block(n, width, SEED);
     loop {
         orthonormalize(start.as_mut());
@@ -250,6 +273,9 @@ pub(super) fn block_krylov_eigen<Op: BlockOperator>(
 
             let basis: Vec<_> = blocks.iter().map(|block| block.as_ref()).collect();
             let (along, beta, rank) = extend_basis(&basis, z.as_mut(), 0.0, orthonormalize_panels);
+            if passes == 1 {
+                first_image = square_sum(along.as_ref()) + square_sum(beta.as_ref());
+            }
             blocks.push(z);
             let dim = (depth + 1) * width;
             h.as_mut()
@@ -322,11 +348,16 @@ pub(super) fn block_krylov_eigen<Op: BlockOperator>(
                 .filter(|_| last > RITZ_SCALE_FLOOR)
                 .map(|behind| (theta[output - 1] - behind) / last);
             theta.truncate(output);
+            let factor_products =
+                (images.len() > depth).then(|| lift(&images, s.as_ref().subcols(0, output)));
+            // The start that is drawn again takes the place of a block.
+            drop((blocks, images));
+            let squares_behind = squares_behind(first_image, width, &theta, vectors.as_ref());
             return Ok(Eigenpairs {
                 values: theta,
                 vectors,
-                factor_products: (images.len() > depth)
-                    .then(|| lift(&images, s.as_ref().subcols(0, output))),
+                factor_products,
+                squares_behind,
                 diagnostics: FitDiagnostics {
                     converged,
                     determined: Some(determined),
@@ -339,6 +370,34 @@ pub(super) fn block_krylov_eigen<Op: BlockOperator>(
         };
         restarts += 1;
     }
+}
+
+/// The sum of the squared eigenvalues behind the pairs of `values` and `vectors`, from
+/// `first_image`, the squares of the image of the first start of `width` columns; see the
+/// module's documentation.
+fn squares_behind(first_image: f64, width: usize, values: &[f64], vectors: MatRef<'_, f64>) -> f64 {
+    let n = vectors.nrows();
+    let mut start = random_start_block(n, width, SEED);
+    let (_, rank) = orthonormalize(start.as_mut());
+    let mut shares = Mat::<f64>::zeros(width, values.len());
+    gram_rows(shares.as_mut(), start.as_ref(), vectors);
+    let taken: f64 = values
+        .iter()
+        .enumerate()
+        .map(|(axis, value)| value * value * square_sum(shares.as_ref().subcols(axis, 1)))
+        .sum();
+    // A start of rank 0 has no image either.
+    (first_image - taken).max(0.0) * (n - 1) as f64 / rank.max(1) as f64
+}
+
+/// The sum of the squared entries, in order.
+pub(super) fn square_sum(matrix: MatRef<'_, f64>) -> f64 {
+    let column = |col: usize| -> f64 {
+        (0..matrix.nrows())
+            .map(|row| matrix[(row, col)].powi(2))
+            .sum()
+    };
+    (0..matrix.ncols()).map(column).sum()
 }
 
 /// What each residual has to come down to: the tolerance for the `output` pairs that

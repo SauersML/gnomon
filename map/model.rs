@@ -236,6 +236,8 @@ pub struct HwePcaModel {
     /// `None` in the published models, which were fitted before this was recorded.
     #[serde(default, rename = "fit_diagnostics")]
     pub(super) diagnostics: Option<FitDiagnostics>,
+    #[serde(skip)]
+    pub(super) squares_behind: Option<f64>,
 }
 
 impl HwePcaModel {
@@ -315,6 +317,13 @@ impl HwePcaModel {
 
     pub fn genome_build(&self) -> Option<&str> {
         self.genome_build.as_deref()
+    }
+
+    /// The sum of the squares of the eigenvalues that are not kept: exact where the fit formed
+    /// the covariance, and otherwise an estimate from its first pass. How far the axes follow
+    /// the noise of the fitted people depends on it. `None` for a model read from a file.
+    pub fn squares_behind(&self) -> Option<f64> {
+        self.squares_behind
     }
 
     /// How the eigensolver ended. `None` says that nobody recorded it, not that it
