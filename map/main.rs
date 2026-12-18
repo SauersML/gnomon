@@ -92,6 +92,11 @@ impl From<BuiltinModelError> for MapDriverError {
     }
 }
 
+/// Why a command cannot do what it was asked to.
+pub(super) fn refused(message: impl ToString) -> MapDriverError {
+    MapDriverError::InvalidState(message.to_string())
+}
+
 /// Runs `command`, and returns the path of the model it fitted or of the scores it projected.
 pub fn run(command: MapCommand) -> Result<PathBuf, MapDriverError> {
     match command {

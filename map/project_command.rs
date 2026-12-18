@@ -1,7 +1,7 @@
 //! `gnomon project`: reads a dataset's calls at a model's variants, places everyone
 //! on the model's axes, and writes the coordinates with their precision.
 
-use super::main::MapDriverError;
+use super::main::{MapDriverError, refused};
 use super::model_calls::ModelCalls;
 use super::output::{ProjectionOutputPaths, default_output_path, save_json, write_matrix};
 use super::prefit;
@@ -33,10 +33,6 @@ pub struct ProjectRequest {
     pub absent_is_reference: bool,
     /// Take the calls of records that failed a filter for missing.
     pub set_failed_calls_missing: bool,
-}
-
-fn refused(message: impl ToString) -> MapDriverError {
-    MapDriverError::InvalidState(message.to_string())
 }
 
 fn load_model(genotypes: &Path, name: Option<&str>) -> Result<ProjectionModel, MapDriverError> {
