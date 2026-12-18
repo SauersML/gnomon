@@ -7,7 +7,7 @@
 use super::bed::{MAGIC, clear_padding};
 use super::fetched::Fetched;
 use super::numbered::RowCalls;
-use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch, of_file};
+use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch};
 use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::files::ByteRangeSource;
 use crate::filters::FailedFilters;
@@ -52,13 +52,13 @@ impl Fetched {
         let mut start = [0u8; 20];
         if self.len >= start.len() as u64 {
             self.read_at(0, &mut start)
-                .map_err(|err| of_file(self.object.path(), err))?;
+                .map_err(|err| failed(self.object.path(), err))?;
             if let [_, _, 0x10 | 0x11, .., a, b, c, d, e, f, g, h] = start {
                 let first_record = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
                 self.hold(std::iter::once(0..first_record.min(self.len)).collect())?;
             }
         }
-        PgenHeader::parse(self).map_err(|err| of_file(self.object.path(), err))
+        PgenHeader::parse(self).map_err(|err| failed(self.object.path(), err))
     }
 }
 
@@ -148,7 +148,7 @@ impl PgenCalls {
                 continue;
             };
             let source: Arc<dyn ByteRangeSource> = Arc::<Fetched>::clone(&fileset.pgen);
-            let of_pgen = PgenRecords::new(source, Arc::clone(header), people, alts).map_err(|err| of_file(path, err))?;
+            let of_pgen = PgenRecords::new(source, Arc::clone(header), people, alts).map_err(|err| failed(path, err))?;
             records.push(Some(of_pgen));
         }
         Ok((found, records))
@@ -185,7 +185,7 @@ impl PgenCalls {
                 match &fileset.header {
                     Some(header) => {
                         let places = header.places(row.record);
-                        ranges.extend(places.map_err(|err| of_file(path, of_variant(row.record, err)))?);
+                        ranges.extend(places.map_err(|err| failed(path, of_variant(row.record, err)))?);
                     }
                     None => ranges.push(self.bed_range(row)),
                 }
@@ -217,7 +217,7 @@ impl PgenCalls {
                     for (row, calls) in run.iter().zip(mine.chunks_exact_mut(width)) {
                         write(decoding.as_mut(), row, calls).map_err(|err| {
                             let path = self.filesets[number].pgen.object.path();
-                            of_file(path, of_variant(row.record, err))
+                            failed(path, of_variant(row.record, err))
                         })?;
                     }
                 }
