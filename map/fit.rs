@@ -70,8 +70,7 @@ impl HwePcaModel {
         // Even streaming must hold one variant in its two decode buffers and
         // projection scratch. Refuse an impossible floor before allocating;
         // choosing a one-variant tile cannot make an exhausted budget safe.
-        let storage_samples = source.block_storage_samples();
-        if storage_samples
+        if n_samples
             .checked_mul(3 * size_of::<f64>())
             .is_none_or(|bytes| bytes > streaming_tile_budget_bytes())
         {
@@ -84,7 +83,7 @@ impl HwePcaModel {
         // kernel below runs sequentially or on fixed row leaves, so no answer
         // depends on how many threads there are.
         let par = Par::rayon(rayon::current_num_threads());
-        let block_capacity = adaptive_block_capacity(storage_samples, n_variants_hint);
+        let block_capacity = adaptive_block_capacity(n_samples, n_variants_hint);
         let progress = options.progress;
 
         // The LD pass takes every variant's statistics on the way, the ones the fit needs
@@ -141,7 +140,7 @@ impl HwePcaModel {
         let mut operator = StandardizedCovarianceOp::new(
             source,
             block_capacity,
-            product_chunk_width(storage_samples),
+            product_chunk_width(n_samples),
             par,
             &statistics.scaler,
             ld_weights,

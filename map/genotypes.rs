@@ -20,14 +20,6 @@ pub trait VariantBlockSource: Send {
     fn n_samples(&self) -> usize;
     fn n_variants(&self) -> usize;
 
-    /// Sample rows that one requested variant may occupy across this source's
-    /// decode buffers. A row-subsetting wrapper still has to decode the
-    /// physical cohort before gathering retained rows, so block planning must
-    /// use this footprint rather than only the rows it ultimately yields.
-    fn block_storage_samples(&self) -> usize {
-        self.n_samples()
-    }
-
     fn reset(&mut self) -> Result<(), Self::Error>;
     fn next_block_into(
         &mut self,
@@ -494,172 +486,6 @@ impl<'a> VariantBlockSource for DenseBlockSource<'a> {
     }
 }
 
-/// Restricts a [`VariantBlockSource`] to a subset of the dataset's sample rows.
-///
-/// Blocks are laid out column-major per variant
-/// (`storage[variant * n_samples + sample]`), so a row subset is a per-variant
-/// gather of the retained positions. Wrapping happens above the raw dataset
-/// source and below the variant filter, which is what makes `--keep` mean
-/// "fit the PCA on these samples only": allele frequencies, the MAF/call-rate
-/// screen, LD weights and the covariance are all computed from the retained
-/// rows alone.
-///
-/// [`SampleSubsetSource::passthrough`] is the identity case used when no subset
-/// was requested; it forwards every call — including the packed hard-call fast
-/// path — to the inner source untouched, so the unsubset fit is byte-identical
-/// to one that never saw this wrapper.
-pub struct SampleSubsetSource<S>
-where
-    S: VariantBlockSource,
-{
-    inner: S,
-    /// `None` means "keep every sample", i.e. identity passthrough.
-    indices: Option<Vec<usize>>,
-    inner_n_samples: usize,
-    n_samples: usize,
-    inner_storage: Vec<f64>,
-}
-
-impl<S> SampleSubsetSource<S>
-where
-    S: VariantBlockSource,
-{
-    /// Wraps `inner` without dropping any sample.
-    pub fn passthrough(inner: S) -> Self {
-        let n_samples = inner.n_samples();
-        Self {
-            inner,
-            indices: None,
-            inner_n_samples: n_samples,
-            n_samples,
-            inner_storage: Vec::new(),
-        }
-    }
-
-    /// Wraps `inner`, retaining only the rows at `indices`.
-    ///
-    /// `indices` are positions in the dataset's own sample order and must be
-    /// strictly increasing, which both rules out duplicates and keeps the
-    /// retained rows in dataset order.
-    pub fn new(inner: S, indices: Vec<usize>) -> Result<Self, HwePcaError> {
-        if indices.is_empty() {
-            return Err(HwePcaError::InvalidInput(
-                "sample subset must retain at least one sample",
-            ));
-        }
-        if indices.windows(2).any(|pair| pair[1] <= pair[0]) {
-            return Err(HwePcaError::InvalidInput(
-                "sample subset indices must be strictly increasing",
-            ));
-        }
-        let inner_n_samples = inner.n_samples();
-        if indices.last().copied().unwrap_or(0) >= inner_n_samples {
-            return Err(HwePcaError::InvalidInput(
-                "sample subset index exceeds the dataset sample count",
-            ));
-        }
-        let n_samples = indices.len();
-        Ok(Self {
-            inner,
-            indices: Some(indices),
-            inner_n_samples,
-            n_samples,
-            inner_storage: Vec::new(),
-        })
-    }
-
-    pub fn inner_mut(&mut self) -> &mut S {
-        &mut self.inner
-    }
-}
-
-impl<S> VariantBlockSource for SampleSubsetSource<S>
-where
-    S: VariantBlockSource,
-{
-    type Error = S::Error;
-
-    fn n_samples(&self) -> usize {
-        self.n_samples
-    }
-
-    fn n_variants(&self) -> usize {
-        self.inner.n_variants()
-    }
-
-    fn block_storage_samples(&self) -> usize {
-        self.inner.block_storage_samples().max(self.inner_n_samples)
-    }
-
-    fn reset(&mut self) -> Result<(), Self::Error> {
-        self.inner.reset()
-    }
-
-    fn next_block_into(
-        &mut self,
-        max_variants: usize,
-        storage: &mut [f64],
-    ) -> Result<usize, Self::Error> {
-        if self.indices.is_none() {
-            return self.inner.next_block_into(max_variants, storage);
-        }
-        if max_variants == 0 {
-            return Ok(0);
-        }
-
-        let capacity = self.inner_n_samples.saturating_mul(max_variants);
-        if self.inner_storage.len() < capacity {
-            self.inner_storage.resize(capacity, 0.0);
-        }
-
-        let filled = self
-            .inner
-            .next_block_into(max_variants, &mut self.inner_storage[..])?;
-
-        let indices = match self.indices.as_deref() {
-            Some(indices) => indices,
-            None => return Ok(filled),
-        };
-        for local_idx in 0..filled {
-            let src_start = local_idx * self.inner_n_samples;
-            let src = &self.inner_storage[src_start..src_start + self.inner_n_samples];
-            let dst_start = local_idx * self.n_samples;
-            let dst = &mut storage[dst_start..dst_start + self.n_samples];
-            for (out, &row) in dst.iter_mut().zip(indices.iter()) {
-                *out = src[row];
-            }
-        }
-
-        Ok(filled)
-    }
-
-    fn progress_bytes(&self) -> Option<(u64, Option<u64>)> {
-        self.inner.progress_bytes()
-    }
-
-    fn progress_variants(&self) -> Option<(usize, Option<usize>)> {
-        self.inner.progress_variants()
-    }
-
-    fn block_variant_keys(&self) -> Option<&[VariantKey]> {
-        self.inner.block_variant_keys()
-    }
-
-    fn take_variant_keys(&mut self) -> Option<Vec<VariantKey>> {
-        self.inner.take_variant_keys()
-    }
-
-    fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
-        match self.indices.as_deref() {
-            Some(indices) => self
-                .inner
-                .hard_call_packed()
-                .map(|packed| packed.with_sample_selection(indices)),
-            None => self.inner.hard_call_packed(),
-        }
-    }
-}
-
 /// Filters streamed variants by observed allele frequency and call rate.
 ///
 /// Indexed hard-call sources perform the same screen directly on their packed
@@ -752,10 +578,6 @@ where
     fn n_variants(&self) -> usize {
         self.retained_variants_hint
             .unwrap_or_else(|| self.inner.n_variants())
-    }
-
-    fn block_storage_samples(&self) -> usize {
-        self.inner.block_storage_samples().max(self.n_samples)
     }
 
     fn reset(&mut self) -> Result<(), Self::Error> {

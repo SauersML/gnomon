@@ -225,6 +225,21 @@ impl GenotypeDataset {
     }
 }
 
+/// The people numbered `people` out of `all`, or `None` where that is everyone.
+pub(super) fn chosen_people(people: Vec<usize>, all: usize) -> Result<Option<Vec<usize>>, PipelineError> {
+    let refused = |message: String| Err(PipelineError::Compute(message));
+    let Some(&last) = people.last() else {
+        return refused("nobody was selected".to_string());
+    };
+    if people.windows(2).any(|pair| pair[1] <= pair[0]) {
+        return refused("the selected people must be in the order of the files, each once".to_string());
+    }
+    if last >= all {
+        return refused(format!("person {} was selected of {all} people", last + 1));
+    }
+    Ok((people.len() < all).then_some(people))
+}
+
 #[derive(Debug)]
 pub enum DatasetBlockSource {
     Fileset(FilesetBlockSource),
@@ -307,6 +322,15 @@ impl VariantBlockSource for DatasetBlockSource {
 }
 
 impl DatasetBlockSource {
+    /// Leaves everyone out but the people numbered `people`, which ascend.
+    pub fn select_samples(&mut self, people: Vec<usize>) -> Result<(), GenotypeIoError> {
+        match self {
+            Self::Fileset(source) => source.select_samples(people)?,
+            Self::Variants(source) => source.select_samples(people)?,
+        }
+        Ok(())
+    }
+
     pub fn take_selection_outcome(&mut self) -> Option<SelectionOutcome> {
         match self {
             Self::Variants(source) => source.take_selection_outcome(),

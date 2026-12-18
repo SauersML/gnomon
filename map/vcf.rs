@@ -6,7 +6,9 @@
 //! places that an earlier pass kept.
 
 use super::genotypes::VariantBlockSource;
-use super::io::{SampleRecord, Selecting, SelectionOutcome, SelectionPlan, VariantIoError, selected_model_key};
+use super::io::{
+    SampleRecord, Selecting, SelectionOutcome, SelectionPlan, VariantIoError, chosen_people, selected_model_key,
+};
 use super::store::unpack_calls;
 use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::calls::{CallSource, Calls, Chrom, Locus, Positions, Progress, SiteBatch, Unit, VariantCalls};
@@ -161,6 +163,7 @@ impl VcfLikeDataset {
         let calls = self.files.calls();
         Ok(VcfLikeVariantBlockSource {
             people: self.samples.len(),
+            chosen: None,
             total: match &plan {
                 Plan::All => self.variant_count_hint(),
                 Plan::Rows(rows) => Some(rows.len()),
@@ -276,7 +279,9 @@ impl Pass {
 /// The variants of a [`VcfLikeDataset`] in blocks.
 pub struct VcfLikeVariantBlockSource {
     files: Arc<Files>,
+    /// How many people the files hold, and the numbers of those it gives, or `None` for everyone.
     people: usize,
+    chosen: Option<Vec<usize>>,
     plan: Plan,
     /// Whether a pass over all gives only what lies on chromosomes 1 to 22.
     autosomes_only: bool,
@@ -317,6 +322,12 @@ impl fmt::Debug for VcfLikeVariantBlockSource {
 }
 
 impl VcfLikeVariantBlockSource {
+    /// Leaves everyone out but the people numbered `people`, which ascend.
+    pub(crate) fn select_samples(&mut self, people: Vec<usize>) -> Result<(), VariantIoError> {
+        self.chosen = chosen_people(people, self.people)?;
+        self.reset()
+    }
+
     /// Leaves the variants outside chromosomes 1 to 22 out of a pass over all.
     pub(crate) fn keep_autosomes(&mut self) {
         self.autosomes_only = true;
@@ -430,7 +441,7 @@ impl VariantBlockSource for VcfLikeVariantBlockSource {
     type Error = VariantIoError;
 
     fn n_samples(&self) -> usize {
-        self.people
+        self.chosen.as_ref().map_or(self.people, Vec::len)
     }
 
     fn n_variants(&self) -> usize {
@@ -465,11 +476,21 @@ impl VariantBlockSource for VcfLikeVariantBlockSource {
             }
             let batch = self.batch.as_ref().expect("picks are of a batch");
             let count = self.picks.len().min(max_variants - filled);
-            let unit = self.unit;
-            storage[filled * self.people..][..count * self.people]
-                .par_chunks_mut(self.people)
+            let (unit, everyone, people) = (self.unit, self.people, self.n_samples());
+            let chosen = self.chosen.as_deref();
+            storage[filled * people..][..count * people]
+                .par_chunks_mut(people)
                 .zip(&self.picks.as_slice()[..count])
-                .for_each(|(copies, pick)| write_copies(batch, pick.row, pick.swapped, unit, copies));
+                .for_each_init(Vec::new, |all, (copies, pick)| {
+                    let Some(chosen) = chosen else {
+                        return write_copies(batch, pick.row, pick.swapped, unit, copies);
+                    };
+                    all.resize(everyone, 0.0);
+                    write_copies(batch, pick.row, pick.swapped, unit, all);
+                    for (copies, &person) in copies.iter_mut().zip(chosen) {
+                        *copies = all[person];
+                    }
+                });
             for pick in self.picks.by_ref().take(count) {
                 self.keys.push(pick.key.clone());
                 self.block_keys.push(pick.key);
@@ -598,6 +619,28 @@ mod tests {
         assert_eq!(given.len(), expected.len());
         for ((key, given), expected) in given.iter().zip(expected) {
             assert!(alike(given, expected), "{key:?}: {given:?}, not {expected:?}");
+        }
+    }
+
+    /// Some of the people have the copies that they have among everyone.
+    #[test]
+    fn chosen_people_keep_their_copies() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, records) in [
+            ("calls", "1\t100\t.\tA\tG\t.\t.\t.\tGT\t0/1\t./.\t1/1\t0/0\n1\t200\t.\tC\tT\t.\t.\t.\tGT\t1/1\t0/1\t0/0\t./.\n"),
+            ("dosages", "1\t100\t.\tA\tG\t.\t.\t.\tDS\t0.5\t.\t1.25\t2\n1\t200\t.\tC\tT\t.\t.\t.\tDS\t0\t0.75\t1\t.\n"),
+        ] {
+            let path = write(dir.path(), &format!("{name}.vcf"), &vcf(4, records));
+            let plan = by_keys([key(100, "G", "A"), key(200, "C", "T")]);
+            let mut source = VcfLikeDataset::open(&path).expect("open").block_source_with_plan(plan).expect("plan");
+            let everyone = drain(&mut source, 2);
+            source.select_samples(vec![0, 1, 3]).expect("select");
+            let chosen = drain(&mut source, 2);
+            assert_eq!(chosen.len(), 2);
+            for ((key, copies), (whole, all)) in chosen.iter().zip(&everyone) {
+                assert_eq!(key, whole);
+                assert!(alike(copies, &[all[0], all[1], all[3]]), "{key:?}: {copies:?} of {all:?}");
+            }
         }
     }
 

@@ -6,7 +6,7 @@
 //! are read again in each pass, a block at a time.
 
 use super::genotypes::{HardCallPacked, VariantBlockSource, build_sample_byte_masks, for_each_packed_masked_code};
-use super::io::{SampleRecord, Selecting, SelectionPlan};
+use super::io::{SampleRecord, Selecting, SelectionPlan, chosen_people};
 use super::store::{COPIES, unpack_calls};
 use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::adapt_plink2::PsamInfo;
@@ -234,22 +234,12 @@ impl FilesetBlockSource {
 
     /// Leaves everyone out but the people numbered `people`, which ascend.
     pub(crate) fn select_samples(&mut self, people: Vec<usize>) -> Result<(), PipelineError> {
-        let refused = |message: String| Err(PipelineError::Compute(message));
-        let all = self.rows.people();
-        let Some(&last) = people.last() else {
-            return refused("nobody was selected".to_string());
-        };
-        if people.windows(2).any(|pair| pair[1] <= pair[0]) {
-            return refused("the selected people must be in the order of the files, each once".to_string());
-        }
-        if last >= all {
-            return refused(format!("person {} was selected of {all} people", last + 1));
-        }
-        self.cursor = 0;
-        self.people = (people.len() < all).then(|| {
+        let with_masks = |people: Vec<usize>| {
             let masks = build_sample_byte_masks(self.rows.stride(), &people).expect("a row holds the last of them");
             (people, masks)
-        });
+        };
+        self.people = chosen_people(people, self.rows.people())?.map(with_masks);
+        self.cursor = 0;
         Ok(())
     }
 }

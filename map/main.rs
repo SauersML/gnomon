@@ -2,8 +2,8 @@ use super::fit::FitOptions;
 use super::fit::budget::genotype_store_budget_bytes;
 use super::fit::ld::{LdConfig, LdWindow};
 use super::genotypes::{
-    DEFAULT_BLOCK_WIDTH, HardCallPacked, SampleSubsetSource, StreamingVariantFilterSource,
-    VariantBlockSource, for_each_block, variant_moments_pass_qc,
+    DEFAULT_BLOCK_WIDTH, HardCallPacked, StreamingVariantFilterSource, VariantBlockSource,
+    for_each_block, variant_moments_pass_qc,
 };
 use super::io::{
     DatasetBlockSource, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan, SelectionPlan,
@@ -427,7 +427,10 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
         {
             stream.keep_autosomes();
         }
-        subset_samples(source, keep)
+        if let Some(people) = keep {
+            source.select_samples(people.to_vec())?;
+        }
+        Ok::<_, MapDriverError>(source)
     };
 
     // Match PLINK's operation order: --keep is already resolved, and --mind
@@ -485,7 +488,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
         } else {
             let mut source = StreamingVariantFilterSource::new(source, maf, geno)?;
             let capacity =
-                fit_scan_block_capacity(source.block_storage_samples(), source.n_variants());
+                fit_scan_block_capacity(source.n_samples(), source.n_variants());
             for_each_block(&mut source, capacity, &stage, |_, _| Ok(()))?;
             source.retained_indices().to_vec()
         };
@@ -538,11 +541,11 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
         // it is read.
         let mut source = StreamingVariantFilterSource::new(source, maf, geno)?;
         let fitted = fit_vcf_source(&mut source, components, fit_options);
-        let outcome = source.inner_mut().inner_mut().take_selection_outcome();
+        let outcome = source.inner_mut().take_selection_outcome();
         (fitted, outcome)
     } else {
         let fitted = fit_vcf_source(&mut source, components, fit_options);
-        (fitted, source.inner_mut().take_selection_outcome())
+        (fitted, source.take_selection_outcome())
     };
     report_stream()?;
     let model = fitted?;
@@ -785,7 +788,7 @@ where
         progress.finish(packed.n_variants());
         (counts, packed.n_variants())
     } else {
-        let capacity = fit_scan_block_capacity(source.block_storage_samples(), source.n_variants());
+        let capacity = fit_scan_block_capacity(source.n_samples(), source.n_variants());
         let mut counts = vec![0usize; n_samples];
         let variants = for_each_block(source, capacity, progress, |_, values| {
             for column in values.chunks_exact(n_samples) {
@@ -857,25 +860,6 @@ fn fit_scan_block_capacity(n_samples: usize, n_variants_hint: usize) -> usize {
     }
 }
 
-/// Wraps a dataset block source so the fit sees only the retained sample rows.
-///
-/// With no `--keep` the wrapper is the identity: it forwards every call. PLINK and
-/// PGEN take the physical row selection themselves and still hand out their rows
-/// at 2 bits a call; a streamed VCF is decoded whole and the rows are picked out.
-fn subset_samples(
-    source: DatasetBlockSource,
-    keep_indices: Option<&[usize]>,
-) -> Result<SampleSubsetSource<DatasetBlockSource>, MapDriverError> {
-    match (source, keep_indices) {
-        (DatasetBlockSource::Fileset(mut source), Some(indices)) => {
-            source.select_samples(indices.to_vec()).map_err(GenotypeIoError::from)?;
-            Ok(SampleSubsetSource::passthrough(DatasetBlockSource::Fileset(source)))
-        }
-        (source, Some(indices)) => Ok(SampleSubsetSource::new(source, indices.to_vec())?),
-        (source, None) => Ok(SampleSubsetSource::passthrough(source)),
-    }
-}
-
 /// Reads the retained genotypes of a VCF to the end of the stream, keeping them
 /// for as long as they fit `budget_bytes`, and returns them and the variants'
 /// keys. The keys are complete either way.
@@ -890,7 +874,7 @@ where
 {
     let n_samples = source.n_samples();
     let hint = source.n_variants();
-    let capacity = fit_scan_block_capacity(source.block_storage_samples(), hint);
+    let capacity = fit_scan_block_capacity(source.n_samples(), hint);
     // A variant list's length is only a ceiling, so one that is too long does
     // not rule the store out; it starts empty and grows instead.
     let mut store = GenotypeStore::new(n_samples, hint, budget_bytes)
