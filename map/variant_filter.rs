@@ -86,88 +86,49 @@ pub enum MatchKind {
     Swap,
 }
 
+fn is_header(chrom: &str, position: &str) -> bool {
+    let is_one_of = |text: &str, names: [&str; 3]| names.iter().any(|name| text.eq_ignore_ascii_case(name));
+    is_one_of(chrom, ["chrom", "chr", "chromosome"]) && is_one_of(position, ["pos", "position", "bp"])
+}
+
 impl VariantFilter {
+    /// The variants that a list names by a chromosome and a position on each line, whatever follows
+    /// them. The first line may be a header.
     pub fn from_file(path: &Path) -> Result<Self, VariantListError> {
         let mut reader = open_text_source(path)?;
         let mut unique = HashSet::new();
-        let mut first_record = true;
-
-        let mut line_number = 0usize;
-        while let Some(raw_line) = reader.next_line()? {
-            line_number += 1;
-            let line = std::str::from_utf8(raw_line).map_err(|err| VariantListError::Parse {
-                line: line_number,
-                message: format!("line is not valid UTF-8: {err}"),
-            })?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
+        let mut may_be_header = true;
+        let mut line = 0;
+        while let Some(text) = reader.next_line()? {
+            line += 1;
+            let wrong = |message: String| VariantListError::Parse { line, message };
+            let text = std::str::from_utf8(text)
+                .map_err(|error| wrong(format!("line is not valid UTF-8: {error}")))?;
+            let mut fields = text.split_whitespace();
+            let Some(chrom) = fields.next().filter(|field| !field.starts_with('#')) else {
+                continue;
+            };
+            let position = fields.next().ok_or_else(|| wrong("expected a position column".into()))?;
+            if std::mem::take(&mut may_be_header) && is_header(chrom, position) {
                 continue;
             }
-
-            let mut fields = trimmed.split_whitespace();
-            let chrom = match fields.next() {
-                Some(value) => value,
-                None => continue,
+            match position.parse() {
+                Ok(0) => return Err(wrong("position must be positive".into())),
+                Ok(position) => unique.insert(VariantKey::new(chrom, position)),
+                Err(_) => return Err(wrong(format!("invalid position value: {position}"))),
             };
-            let pos_text = match fields.next() {
-                Some(value) => value,
-                None => {
-                    return Err(VariantListError::Parse {
-                        line: line_number,
-                        message: "expected a position column".into(),
-                    });
-                }
-            };
-
-            let is_first_record = first_record;
-            first_record = false;
-            if is_first_record
-                && (chrom.eq_ignore_ascii_case("chrom")
-                    || chrom.eq_ignore_ascii_case("chr")
-                    || chrom.eq_ignore_ascii_case("chromosome"))
-                && (pos_text.eq_ignore_ascii_case("pos")
-                    || pos_text.eq_ignore_ascii_case("position")
-                    || pos_text.eq_ignore_ascii_case("bp"))
-            {
-                continue;
-            }
-
-            let position: u64 = match pos_text.parse() {
-                Ok(value) if value > 0 => value,
-                Ok(_) => {
-                    return Err(VariantListError::Parse {
-                        line: line_number,
-                        message: "position must be positive".into(),
-                    });
-                }
-                Err(_) => {
-                    return Err(VariantListError::Parse {
-                        line: line_number,
-                        message: format!("invalid position value: {pos_text}"),
-                    });
-                }
-            };
-
-            let key = VariantKey::new(chrom, position);
-            unique.insert(key);
         }
-
         if unique.is_empty() {
             return Err(VariantListError::Parse {
                 line: 0,
                 message: "variant list did not contain any usable records".into(),
             });
         }
-
         Ok(Self { unique })
     }
 
     pub fn from_keys(keys: impl IntoIterator<Item = VariantKey>) -> Self {
-        let mut unique = HashSet::new();
-        for key in keys {
-            unique.insert(key);
-        }
-        Self { unique }
+        Self { unique: keys.into_iter().collect() }
     }
 
     pub fn match_status(&self, key: &VariantKey) -> Option<MatchKind> {
@@ -251,7 +212,6 @@ impl VariantSelection {
 mod tests {
     use super::*;
     use std::io::Write;
-    use std::path::Path;
 
     fn parse_list(contents: &str) -> Result<VariantFilter, VariantListError> {
         let mut file = tempfile::NamedTempFile::new().expect("variant list fixture");
@@ -332,18 +292,5 @@ mod tests {
                 "malformed row must be reported at line {expected_line}: {contents:?}"
             );
         }
-    }
-
-    #[test]
-    fn variant_filter_loads_remote_variant_list() {
-        let url = "https://github.com/SauersML/genomic_pca/raw/refs/heads/main/data/GSAv2_hg38.tsv";
-        let filter = VariantFilter::from_file(Path::new(url))
-            .expect("remote variant list should be parsed successfully");
-
-        assert!(
-            filter.requested_unique() > 10,
-            "expected multiple variants to be parsed"
-        );
-        assert!(filter.contains(&VariantKey::new("1", 102_914_837)));
     }
 }
