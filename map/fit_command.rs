@@ -645,20 +645,7 @@ fn report_request(request: &FitRequest, dataset: &GenotypeDataset) {
         dataset.n_samples(),
         dataset.data_path().display()
     );
-    let limits = crate::cpu::cpu_limits();
-    let affinity = limits.affinity.map_or_else(
-        || "affinity not visible".to_string(),
-        |cpus| format!("affinity {cpus} CPUs"),
-    );
-    let quota = limits.quota.map_or_else(
-        || "no CPU quota".to_string(),
-        |cpus| format!("quota {cpus} CPUs"),
-    );
-    eprintln!(
-        "Fit worker threads: {} ({affinity}, {quota}, NUMA nodes {:?})",
-        rayon::current_num_threads(),
-        limits.numa_nodes
-    );
+    eprintln!("Threads: {}", rayon::current_num_threads());
     eprintln!("Requested principal components: {}", request.components);
     for (what, limit) in [
         ("Samples with a share of missing calls up to", request.mind),

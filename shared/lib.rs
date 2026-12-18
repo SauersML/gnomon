@@ -38,9 +38,6 @@ pub mod output;
 
 pub mod memory;
 
-/// CPUs this process can run on: affinity, cgroup quota and NUMA nodes.
-pub mod cpu;
-
 mod range_fetch;
 
 /// VCF and BCF files, local or remote, as batches of whole records.
