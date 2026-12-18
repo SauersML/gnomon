@@ -20,6 +20,7 @@ pub use bed::BedCalls;
 pub use open::open_hard_calls;
 pub use pgen::PgenCalls;
 pub(crate) use pgen::failed_rows;
+pub(crate) use rows::listed_variants;
 pub use variants::{Progress, VariantCalls};
 
 pub use crate::adapt_plink2::GenomeBuild as Build;

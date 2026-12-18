@@ -9,6 +9,7 @@ use crate::reader::object::Object;
 use crate::reader::records::{Layout, complete_records, parts};
 use crate::reader::stream::{Bytes, InflatedStream};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -445,6 +446,16 @@ impl Rows {
             calls,
         }
     }
+}
+
+/// The variants that the `.bim`, `.pvar` or VCF at `path` lists: a batch without calls for each chromosome.
+pub(crate) fn listed_variants(path: &Path) -> Result<Vec<SiteBatch<'static>>, PipelineError> {
+    let is_bim = path.extension().is_some_and(|end| end.eq_ignore_ascii_case("bim"));
+    let mut rows = Rows::default();
+    rows.read(path, if is_bim { Table::Bim } else { Table::pvar() }, 0, Keep::All)?;
+    rows.sort();
+    let of_chromosomes = rows.rows.chunk_by(|a, b| a.chrom == b.chrom);
+    Ok(of_chromosomes.map(|listed| rows.batch(listed, !is_bim, Calls::Dosed { digits: Cow::Borrowed(&[]) })).collect())
 }
 
 /// How many of `rows`, which are not empty, make the next batch, and whether its calls are

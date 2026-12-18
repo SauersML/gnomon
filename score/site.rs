@@ -129,6 +129,30 @@ pub(crate) fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allel
     Some(unseen).filter(differs)
 }
 
+/// Adds to `written` the row of `record` with these `alleles`, or, where it holds one allele alone, the
+/// rows it stands for beside the score rows `named` at its position. Says whether it holds one alone.
+pub(crate) fn add_row<'r>(
+    written: &mut Vec<(usize, &'r str, &'r str)>,
+    record: usize,
+    alleles: (&'r str, &'r str),
+    named: impl Iterator<Item = (&'r str, &'r str)> + Clone,
+) -> bool {
+    match alleles {
+        (UNSEEN, known) if known != UNSEEN => {
+            written.extend(unseen_alleles(known, named).map(|allele| (record, allele, known)));
+            true
+        }
+        (known, UNSEEN) if known != UNSEEN => {
+            written.extend(unseen_alleles(known, named).map(|allele| (record, known, allele)));
+            true
+        }
+        (first, second) => {
+            written.push((record, first, second));
+            false
+        }
+    }
+}
+
 /// Which side of the variant with the trimmed `reference` and `alternate` a score row names:
 /// `Some(true)` the REF, `Some(false)` the ALT, and `None` neither. A row naming its other allele names the side of
 /// its effect allele when its trimmed alleles are the variant's; a row naming none, or several
@@ -397,6 +421,16 @@ impl<'a> Site<'a> {
                 && self.variants.len() > 1
                 && (!self.settled[variant] || matches!(allele, SiteAllele::Reference(_))));
         if unread { RowMatch::Several } else { RowMatch::Scores(allele) }
+    }
+
+    /// [`Self::match_row`] for a row that is to be scored. A record that lists an ALT twice leaves its
+    /// copies unknown, and so the REF's.
+    pub(crate) fn scored(&self, effect_allele: &str, other_allele: &str) -> RowMatch {
+        match (self.match_row(effect_allele, other_allele), self.listed_twice) {
+            (RowMatch::Scores(SiteAllele::Reference(_)), Some(_)) => RowMatch::Several,
+            (RowMatch::Scores(allele), Some(twice)) if allele.variant() == twice => RowMatch::Several,
+            (decision, _) => decision,
+        }
     }
 }
 

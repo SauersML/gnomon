@@ -23,6 +23,9 @@ With `--leave-out-joint-rows`, a score that lost rows for an interaction, a hapl
 diplotype has a line `#LEFT_OUT <SCORE> <ROWS> <SHARE_OF_ABSOLUTE_WEIGHT>`, below one with
 these column names.
 
+A score that `gnomon adapt` changed has a line `#MOVES <SCORE> <TABLE_SHA256>` in the same way, with the
+version of the table that it was changed by.
+
 `--blocks` adds the same two columns per block, named `<SCORE>_b<ID>_...`, and
 `PREFIX.blocks.tsv` with `#BLOCK_ID`, `CHROM`, `START`, `END` (0-based, half-open) and `NAME`.
 
@@ -32,6 +35,40 @@ absolute weight in the unmatched rows.
 
 `--unmatched-report FILE` has one row per weight that joined no variant: `#score`,
 `variant_id`, `effect_allele`, `other_allele`, `reason` and `alleles_seen` (`.` for none).
+
+## `adapt`
+
+`PREFIX.scores/<SCORE>.txt` is each score for the listed variants alone, as a PGS Catalog file. `gnomon score`
+takes the directory as its score files. The other files are written with `--panel`.
+
+`PREFIX.moves.tsv` has one row per missing variant and neighbor, below a line `#genome_build=`.
+
+| Column | Meaning |
+| --- | --- |
+| `missing_id`, `missing_allele`, `missing_other_allele` | The missing variant, with the allele that is counted first |
+| `neighbor_id`, `neighbor_allele`, `neighbor_other_allele` | A listed variant near it |
+| `weight` | How many copies of `missing_allele` one copy of `neighbor_allele` stands for |
+
+`PREFIX.missing.tsv` has one row per missing variant.
+
+| Column | Meaning |
+| --- | --- |
+| `missing_id`, `missing_allele`, `missing_other_allele` | As in the table of neighbors |
+| `status` | `moved`, `not_predicted` when its neighbors do not help in every group, or `not_in_panel` |
+| `neighbors` | How many variants its weight moved to |
+| `constant` | The copies that remain for a person with none of the neighbors' counted alleles, on average over the panel |
+| `correlation_<GROUP>` | Correlation of the predicted with the true copies within populations, in people who were not used for the fit; `NA` where the group hardly has the variant |
+
+`PREFIX.adapted.tsv` has one row per score and ancestry group of the panel. The scores it compares are
+those of people who were not used to fit what predicts them.
+
+| Column | Meaning |
+| --- | --- |
+| `score`, `ancestry`, `people` | The score, the group and how many people of the panel are in it |
+| `weight_missing` | Share of the score's total absolute weight whose variants are not listed |
+| `weight_lost` | Share that is neither listed nor moved |
+| `correlation_before`, `correlation_after` | Correlation with the score of all variants within populations, without the missing variants and with their weight moved |
+| `shift_before`, `shift_after` | How far the group's mean moves against the other groups', in standard deviations of the score of all variants |
 
 ## `sex`
 
