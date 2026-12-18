@@ -14,7 +14,7 @@ Gnomon is a Rust engine for computing and calibrating polygenic scores at bioban
 - **[`map/`](map/)** – Infer genetic ancestry by fitting and projecting samples onto principal components that capture population structure. See [`map/README.md`](map/README.md) for details.
 - **[`calibrate/`](calibrate/)** – Calibration and survival workflows.
 - **[`terms/`](terms/)** – Infer each sample's sex from its X and Y genotypes. See [`terms/README.md`](terms/README.md) for how it decides.
-- **[`examples/`](examples/)** – Reproduce published polygenic score analyses and validate calibration performance.
+- **[`examples/risk/`](examples/risk/)** – From genotypes and a score to calibrated risks in one command, with made-up people to try it on.
 
 ## Installation
 
