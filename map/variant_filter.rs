@@ -131,10 +131,6 @@ impl VariantFilter {
         Self { unique: keys.into_iter().collect() }
     }
 
-    pub fn match_status(&self, key: &VariantKey) -> Option<MatchKind> {
-        self.match_key(key).map(|(kind, _)| kind)
-    }
-
     pub fn match_key(&self, key: &VariantKey) -> Option<(MatchKind, VariantKey)> {
         if self.unique.contains(key) {
             return Some((MatchKind::Exact, key.clone()));
@@ -159,10 +155,6 @@ impl VariantFilter {
             }
         }
         None
-    }
-
-    pub fn contains(&self, key: &VariantKey) -> bool {
-        self.match_status(key).is_some()
     }
 
     /// Where the variants lie.
@@ -262,7 +254,7 @@ mod tests {
         let mut filter = parse_list("chr1 5\nX 5\nchrM 9\n22 7\n").expect("list");
         filter.retain_autosomes();
         assert_eq!(filter.requested_unique(), 2);
-        assert!(filter.contains(&VariantKey::new("22", 7)));
+        assert!(filter.match_key(&VariantKey::new("22", 7)).is_some());
     }
 
     #[test]
@@ -271,8 +263,8 @@ mod tests {
             let filter = parse_list(&format!("# comment\n\n{header}\nchr1 42\n2 73\n"))
                 .expect("valid header");
             assert_eq!(filter.requested_unique(), 2);
-            assert!(filter.contains(&VariantKey::new("1", 42)));
-            assert!(filter.contains(&VariantKey::new("2", 73)));
+            assert!(filter.match_key(&VariantKey::new("1", 42)).is_some());
+            assert!(filter.match_key(&VariantKey::new("2", 73)).is_some());
         }
         let filter = parse_list("1 42\n2 73\n").expect("headerless list");
         assert_eq!(filter.requested_unique(), 2);

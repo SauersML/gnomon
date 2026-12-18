@@ -26,7 +26,7 @@ pub struct BuiltinModel {
 }
 
 /// Registry of all built-in models.
-pub static BUILTIN_MODELS: &[BuiltinModel] = &[
+static BUILTIN_MODELS: &[BuiltinModel] = &[
     BuiltinModel {
         name: "hwe_1kg_hgdp_gsa_v2",
         url: "https://github.com/SauersML/gnomon/releases/download/models-v2/hwe_1kg_hgdp_gsa_v2.json.zst",
