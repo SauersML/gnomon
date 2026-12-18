@@ -97,13 +97,14 @@ pub(super) fn column_starts(columns: &[u8], people: usize) -> Result<Vec<u32>, S
         if next > people {
             return wrong(memchr::memchr_iter(b'\t', columns).count() + 1);
         }
-        // Eight at a time whether there are as many or not, which spares a guess of where they end.
+        // Four at a time whether there are as many or not, which spares a guess of where they end. Columns
+        // with dosages are mostly 9 to 30 bytes long, so that one or two rounds do for all of a chunk.
         while found < next {
-            for start in &mut starts[found..found + DOSED] {
+            for start in &mut starts[found..found + 4] {
                 *start = after + tabs.trailing_zeros();
                 tabs &= tabs.wrapping_sub(1);
             }
-            found += DOSED;
+            found += 4;
         }
         found = next;
     }
@@ -131,12 +132,17 @@ fn piece<const N: usize>(columns: &[u8], at: usize) -> [u8; N] {
 /// counts as it is written.
 #[inline]
 pub(super) fn doses_of_columns(columns: &[u8], starts: &[u32; DOSED]) -> ([i32; DOSED], u8) {
-    let genotypes = u32x8::from_array(starts.map(|start| u32::from_le_bytes(piece(columns, start as usize)))).to_le_bytes();
+    // Two alleles and a colon, and the eight bytes after them.
+    let heads = starts.map(|start| {
+        let [a, b, c, d, text @ ..] = piece::<12>(columns, start as usize);
+        (u32::from_le_bytes([a, b, c, d]), u64::from_le_bytes(text))
+    });
+    let genotypes = u32x8::from_array(heads.map(|(genotype, _)| genotype)).to_le_bytes();
     let is = |bytes: [u8; 4]| genotypes.simd_eq(u32x8::splat(u32::from_le_bytes(bytes)).to_le_bytes());
     let known = (is(*b"0/0:") | is(*b"1|1:") | is(*b"./.:")).to_simd().cast::<u8>();
     let known = u32x8::from_le_bytes(known).simd_eq(u32x8::splat(u32::MAX));
 
-    let texts = u64x8::from_array(starts.map(|start| u64::from_le_bytes(piece(columns, start as usize + 4))));
+    let texts = u64x8::from_array(heads.map(|(_, text)| text));
     let bytes = texts.to_le_bytes();
     let ends = bytes.simd_eq(u8x64::splat(b'\t')) | bytes.simd_eq(u8x64::splat(b':'));
     let ends = u64x8::from_le_bytes(ends.to_simd().cast::<u8>());
