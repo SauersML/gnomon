@@ -5,7 +5,7 @@
 //! names the variants, only the parts of the files that hold them are read, by an index or by the
 //! places that an earlier pass kept.
 
-use super::fit::VariantBlockSource;
+use super::genotypes::VariantBlockSource;
 use super::io::{
     OutputHint, SampleRecord, SelectionOutcome, SelectionPlan, VariantIoError, append_output_filename,
     compute_output_hint, decode_plink_variant, decode_table, output_path_from_local_input, selected_model_key,

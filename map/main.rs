@@ -1,13 +1,16 @@
-use super::fit::{
-    DEFAULT_BLOCK_WIDTH, FitOptions, HardCallPacked, HwePcaError, HwePcaModel, LdConfig, LdWindow,
-    SampleSubsetSource, StreamingVariantFilterSource, VariantBlockSource, VariantStatistics,
-    for_each_block, genotype_store_budget_bytes, variant_moments_pass_qc,
+use super::fit::FitOptions;
+use super::fit::budget::genotype_store_budget_bytes;
+use super::fit::ld::{LdConfig, LdWindow};
+use super::genotypes::{
+    DEFAULT_BLOCK_WIDTH, HardCallPacked, SampleSubsetSource, StreamingVariantFilterSource,
+    VariantBlockSource, for_each_block, variant_moments_pass_qc,
 };
 use super::io::{
     DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
     SelectionPlan, save_fit_scores_at, save_fit_summary_at, save_hwe_model_at,
     save_sample_manifest_at,
 };
+use super::model::{HwePcaError, HwePcaModel, VariantStatistics};
 use super::prefit::BuiltinModelError;
 use super::progress::{Progress, Stage, StageProgress};
 use super::project_command::{ProjectRequest, run_project};
@@ -1004,10 +1007,11 @@ mod tests {
         retain_selection_plan_by_logical_indices, run, run_project,
         samples_passing_missingness, scan_sample_missing_filter,
     };
-    use crate::map::fit::{DenseBlockSource, HardCallPacked, HwePcaModel, VariantBlockSource};
+    use crate::map::genotypes::{DenseBlockSource, HardCallPacked, VariantBlockSource};
     use crate::map::io::{
         GenotypeDataset, OrderedSelectionPlan, SelectionPlan, save_hwe_model, save_hwe_model_at,
     };
+    use crate::map::model::HwePcaModel;
     use crate::map::progress::{Progress, Stage};
     use crate::map::project_command::ProjectRequest;
     use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
@@ -2117,8 +2121,10 @@ mod fit_source_tests {
     use super::tests::project_request;
     use super::{MapCommand, MapDriverError, ProjectRequest, prefixed_path, run, run_project};
     use crate::adapt_plink2::GenomeBuild;
-    use crate::map::fit::{HwePcaModel, LdWindow, VariantBlockSource};
+    use crate::map::fit::ld::LdWindow;
+    use crate::map::genotypes::VariantBlockSource;
     use crate::map::io::GenotypeDataset;
+    use crate::map::model::HwePcaModel;
     use std::fmt::Write as _;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};

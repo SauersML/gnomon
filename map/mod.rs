@@ -1,9 +1,11 @@
 pub mod blocklanczos;
 pub mod correctability;
 pub mod fit;
+pub mod genotypes;
 pub mod io;
 pub mod main;
 pub mod matching;
+pub mod model;
 pub mod packed;
 pub mod partitioned;
 pub mod prefit;
@@ -12,10 +14,12 @@ pub mod project;
 pub mod project_command;
 pub mod projection_model;
 pub(crate) mod store;
+#[cfg(test)]
+mod testing;
 pub mod variant_filter;
 pub mod vcf;
-pub use fit::{
-    DEFAULT_BLOCK_WIDTH, DEFAULT_LD_WINDOW, DenseBlockSource, FitOptions, HwePcaError, HwePcaModel,
-    HweScaler, LdConfig, LdWeights, LdWindow, VariantBlockSource,
-};
+pub use fit::FitOptions;
+pub use fit::ld::{DEFAULT_LD_WINDOW, LdConfig, LdWindow};
+pub use genotypes::{DEFAULT_BLOCK_WIDTH, DenseBlockSource, VariantBlockSource};
+pub use model::{HwePcaError, HwePcaModel, HweScaler, LdWeights};
 pub use project_command::{ProjectRequest, run_project};

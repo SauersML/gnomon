@@ -16,7 +16,7 @@
 //! | gram        | `VᵀV`, upper triangle by rows                               |
 //! | rows        | per variant: mean dosage, factor, then its `k` loadings     |
 
-use super::fit::HwePcaModel;
+use super::model::HwePcaModel;
 use super::io::{DatasetOutputError, load_model_from_path};
 use super::variant_filter::VariantKey;
 use crate::calls::{Chrom, Positions};
@@ -520,7 +520,7 @@ pub fn projection_file_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
-    use crate::map::fit::DenseBlockSource;
+    use crate::map::genotypes::DenseBlockSource;
 
     /// Uniform numbers in `0..1`, the same for a seed every time.
     pub fn uniform(seed: u64) -> impl FnMut() -> f64 {
