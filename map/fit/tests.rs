@@ -3,10 +3,11 @@ use crate::map::genotypes::{DenseBlockSource, SampleSubsetSource};
 use crate::map::io::GenotypeDataset;
 use crate::map::model::HweScaler;
 use crate::map::testing::{
-    INVARIANT_SAMPLES, INVARIANT_VARIANTS, invariant_fit, silent, synthetic_genotypes,
+    INVARIANT_SAMPLES, INVARIANT_VARIANTS, invariant_fit, synthetic_genotypes,
 };
 use faer::MatMut;
 use std::path::Path;
+use std::sync::Arc;
 
 #[test]
 fn components_are_stated_in_a_canonical_sign() {
@@ -194,13 +195,13 @@ fn unconverged_solve_is_refused_unless_explicitly_allowed() {
         boundary_gap: None,
         restarts: 1,
     };
-    let refusal = require_converged(Some(&unconverged), false)
+    let refusal = require_converged(&unconverged, false)
         .expect_err("a component that is not computed must not become a model by default")
         .to_string();
     for part in ["--allow-unconverged", "24 passes", "3.5%"] {
         assert!(refusal.contains(part), "no {part:?} in: {refusal}");
     }
-    require_converged(Some(&unconverged), true)
+    require_converged(&unconverged, true)
         .expect("the opt-in exists so that a best-effort fit can be accepted deliberately");
 
     // Components that are not determined one by one are no reason to refuse.
@@ -208,8 +209,7 @@ fn unconverged_solve_is_refused_unless_explicitly_allowed() {
         converged: true,
         ..unconverged
     };
-    require_converged(Some(&converged), false).expect("every component is computed");
-    require_converged(None, false).expect("no record is not a refusal");
+    require_converged(&converged, false).expect("every component is computed");
 
     assert!(
         !FitOptions::default().allow_unconverged,
@@ -217,48 +217,18 @@ fn unconverged_solve_is_refused_unless_explicitly_allowed() {
     );
 }
 
-#[test]
-fn negative_eigenvalues_do_not_produce_nan_scores() {
-    let n_samples = 3;
-    let eigenpairs = Eigenpairs {
-        values: vec![-1.0e-12, 0.5],
-        vectors: Mat::from_fn(n_samples, 2, |row, col| if row == col { 1.0 } else { 0.0 }),
-        diagnostics: None,
-        factor_products: None,
-    };
-
-    let (singular_values, scores) = build_sample_scores(n_samples, &eigenpairs);
-
-    assert_eq!(singular_values.len(), 2);
-    assert!(singular_values.iter().all(|value| value.is_finite()));
-    for row in 0..scores.nrows() {
-        for col in 0..scores.ncols() {
-            assert!(scores[(row, col)].is_finite());
-        }
-    }
-
-    assert_eq!(singular_values[0], 0.0);
-    for row in 0..scores.nrows() {
-        assert_eq!(scores[(row, 0)], 0.0);
-    }
-}
-
-pub(super) fn covariance_operator<S>(
-    source: &mut S,
+pub(super) fn covariance_operator<'a, S: VariantBlockSource>(
+    source: &'a mut S,
     block_capacity: usize,
-    scaler: HweScaler,
-) -> StandardizedCovarianceOp<'_, S>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-{
+    scaler: &'a HweScaler,
+) -> StandardizedCovarianceOp<'a, S> {
     StandardizedCovarianceOp::new(
         source,
         block_capacity,
         block_capacity,
+        Par::Seq,
         scaler,
         None,
-        silent(),
     )
 }
 

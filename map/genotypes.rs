@@ -14,8 +14,8 @@ use std::error::Error;
 /// matched 1,024's throughput while cutting the decode-buffer working set.
 pub const DEFAULT_BLOCK_WIDTH: usize = 512;
 
-pub trait VariantBlockSource {
-    type Error;
+pub trait VariantBlockSource: Send {
+    type Error: Error + Send + Sync + 'static;
 
     fn n_samples(&self) -> usize;
     fn n_variants(&self) -> usize;
@@ -66,16 +66,12 @@ pub(super) const MORE_THAN_HINTED: &str =
 /// decoded block to `consume` with the position of its first variant. Returns the
 /// number of variants. Progress is told in bytes where the source can, else in
 /// variants.
-pub(crate) fn for_each_block<S>(
+pub(crate) fn for_each_block<S: VariantBlockSource>(
     source: &mut S,
     block_capacity: usize,
     progress: &StageProgress,
     mut consume: impl FnMut(usize, &mut [f64]) -> Result<(), HwePcaError>,
-) -> Result<usize, HwePcaError>
-where
-    S: VariantBlockSource,
-    S::Error: Error + Send + Sync + 'static,
-{
+) -> Result<usize, HwePcaError> {
     let n_samples = source.n_samples();
     if n_samples == 0 {
         return Err(HwePcaError::InvalidInput("the genotypes have no samples"));
@@ -85,7 +81,7 @@ where
     loop {
         let filled = source
             .next_block_into(block_capacity, &mut storage)
-            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
+            .map_err(HwePcaError::from_source)?;
         if filled == 0 {
             break;
         }

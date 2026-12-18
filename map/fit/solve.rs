@@ -3,261 +3,123 @@
 use super::budget::krylov_basis_budget_bytes;
 use super::covariance::StandardizedCovarianceOp;
 use crate::map::blocklanczos::{
-    BlockKrylovError, BlockKrylovOutcome, BlockKrylovParams, BlockOperator, block_krylov_eigen,
-    orthonormalize,
+    BlockKrylovParams, BlockOperator, Eigenpairs, block_krylov_eigen, orthonormalize,
 };
 use crate::map::genotypes::{DEFAULT_BLOCK_WIDTH, VariantBlockSource};
-use crate::map::model::{FitDiagnostics, HwePcaError};
-use crate::map::partitioned::{mul_rows, self_adjoint_eigen_seq};
+use crate::map::model::HwePcaError;
+use crate::map::partitioned::mul_rows;
 use faer::linalg::triangular_solve::solve_lower_triangular_in_place;
-use faer::{Accum, Mat, MatMut, MatRef, Par, Side, unzip, zip};
-use std::error::Error;
-use std::sync::Mutex;
-use std::sync::atomic::AtomicUsize;
+use faer::{Accum, Mat, MatMut, MatRef, Par, unzip, zip};
 
-pub const EIGENVALUE_EPSILON: f64 = 1.0e-9;
-
-pub(super) struct Eigenpairs {
-    pub(super) values: Vec<f64>,
-    pub(super) vectors: Mat<f64>,
-    /// How these pairs were obtained. `None` only on the degenerate returns
-    /// where no solve was attempted at all — every one of which leaves the
-    /// values empty and so ends the fit in an error before a model exists.
-    pub(super) diagnostics: Option<FitDiagnostics>,
-    /// `Xᵀ·vectors`, when the block solver assembled it from its own passes.
-    /// `None` sends the fit through the loadings pass instead.
-    pub(super) factor_products: Option<Mat<f64>>,
-}
-
-impl Eigenpairs {
-    fn none(n_samples: usize, diagnostics: Option<FitDiagnostics>) -> Self {
-        Self {
-            values: Vec::new(),
-            vectors: Mat::zeros(n_samples, 0),
-            diagnostics,
-            factor_products: None,
-        }
-    }
-}
-
-/// Adapts the streaming covariance operator to the block-Krylov solver.
-struct StreamingBlockOperator<'a, 'b, S>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-{
-    inner: &'a StandardizedCovarianceOp<'b, S>,
-    par: Par,
-    pass: AtomicUsize,
-    max_passes: usize,
-}
-
-impl<S> BlockOperator for StreamingBlockOperator<'_, '_, S>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-{
-    type Error = HwePcaError;
-
-    fn dim(&self) -> usize {
-        self.inner.n_samples()
-    }
-
-    fn factor_rows(&self) -> Option<usize> {
-        Some(self.inner.observed_variants)
-    }
-
-    fn apply_block(
-        &self,
-        out: MatMut<'_, f64>,
-        factor: Option<MatMut<'_, f64>>,
-        q: MatRef<'_, f64>,
-    ) -> Result<(), Self::Error> {
-        self.inner.begin_pass(&self.pass, self.max_passes);
-        self.inner.apply_with_factor(out, factor, q, self.par)
-    }
-}
+/// Variance up to which a component is none. A cohort can have fewer than were asked for,
+/// and what rounding leaves in place of the rest has no singular value to divide loadings by.
+pub(super) const EIGENVALUE_EPSILON: f64 = 1.0e-9;
 
 /// The covariance itself, for a cohort small enough that forming it was less work.
-pub(super) struct FormedCovariance(pub(super) Mat<f64>);
-
-impl BlockOperator for FormedCovariance {
-    type Error = HwePcaError;
-
+impl BlockOperator for Mat<f64> {
     fn dim(&self) -> usize {
-        self.0.nrows()
+        self.nrows()
     }
 
-    /// `factor_rows` is `None`, so the solver never hands this a factor.
+    fn begin_pass(&mut self, _: usize, _: usize) {}
+
     fn apply_block(
-        &self,
+        &mut self,
         out: MatMut<'_, f64>,
-        _factor: Option<MatMut<'_, f64>>,
+        _: Option<MatMut<'_, f64>>,
         q: MatRef<'_, f64>,
-    ) -> Result<(), Self::Error> {
-        mul_rows(out, Accum::Replace, self.0.as_ref(), q, 1.0);
+    ) -> Result<(), HwePcaError> {
+        mul_rows(out, Accum::Replace, self.as_ref(), q, 1.0);
         Ok(())
     }
 }
 
-/// The block solver's operator on the variant side, `XᵀX/(n−1)`, whose blocks
-/// have a row per observed variant; see [`compute_variant_side_eigenpairs`].
-struct VariantSideBlockOperator<'a, 'b, S>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-{
-    inner: &'a StandardizedCovarianceOp<'b, S>,
-    /// The `n × b` sample image every pass multiplies through, kept from one
-    /// pass to the next.
-    image: Mutex<Mat<f64>>,
-    pass: AtomicUsize,
-    max_passes: usize,
+/// `XᵀX/(n−1)`, whose blocks have a row for each variant; see [`variant_side_components`].
+struct VariantSide<'op, 'a, S> {
+    operator: &'op mut StandardizedCovarianceOp<'a, S>,
+    /// The `n × b` image `X·q` of a pass, kept for the next one to write over.
+    image: Mat<f64>,
 }
 
-impl<S> BlockOperator for VariantSideBlockOperator<'_, '_, S>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-{
-    type Error = HwePcaError;
-
+impl<S: VariantBlockSource> BlockOperator for VariantSide<'_, '_, S> {
     fn dim(&self) -> usize {
-        self.inner.observed_variants
+        self.operator.n_variants()
     }
 
-    /// `factor_rows` is `None`, so the solver never hands this a factor.
+    fn begin_pass(&mut self, pass: usize, most: usize) {
+        self.operator.begin_pass(pass, most);
+    }
+
     fn apply_block(
-        &self,
+        &mut self,
         out: MatMut<'_, f64>,
-        _factor: Option<MatMut<'_, f64>>,
+        _: Option<MatMut<'_, f64>>,
         q: MatRef<'_, f64>,
-    ) -> Result<(), Self::Error> {
-        self.inner.begin_pass(&self.pass, self.max_passes);
-        let mut image = self
-            .image
-            .lock()
-            .expect("variant-side image mutex poisoned");
-        if image.nrows() != self.inner.n_samples || image.ncols() != q.ncols() {
-            *image = Mat::zeros(self.inner.n_samples, q.ncols());
+    ) -> Result<(), HwePcaError> {
+        if self.image.ncols() != q.ncols() {
+            self.image = Mat::zeros(self.operator.dim(), q.ncols());
         }
-        if self
-            .inner
-            .try_apply_gram_packed(image.as_mut(), Some(out), q)
-        {
-            Ok(())
-        } else {
-            Err(packed_view_lost())
-        }
+        self.operator.apply_gram(self.image.as_mut(), out, q)
     }
 }
 
-/// The error of a source that served 2-bit products and then stopped.
-fn packed_view_lost() -> HwePcaError {
-    HwePcaError::Eigen("the packed genotype view stopped serving covariance products".into())
-}
-
-/// What the solver is run with for `components` axes of an operator of dimension `dim`.
-pub(super) fn solver_params(components: usize, dim: usize, max_passes: Option<usize>) -> BlockKrylovParams {
-    let mut params = BlockKrylovParams::auto(components, dim, krylov_basis_budget_bytes());
-    if let Some(max_passes) = max_passes {
-        params.max_passes = max_passes.max(params.min_passes);
+fn solver_params(components: usize, dim: usize, max_passes: Option<usize>) -> BlockKrylovParams {
+    let auto = BlockKrylovParams::auto(components, dim, krylov_basis_budget_bytes());
+    BlockKrylovParams {
+        max_passes: max_passes.unwrap_or(auto.max_passes),
+        ..auto
     }
-    params
 }
 
-pub(super) fn compute_covariance_eigenpairs<S>(
-    operator: &StandardizedCovarianceOp<'_, S>,
-    par: Par,
-    top_k: usize,
-    max_passes: Option<usize>,
-) -> Result<Eigenpairs, HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-{
-    let n = operator.n_samples();
-    let requested = top_k.min(n.saturating_sub(1));
-    if requested == 0 {
-        return Ok(Eigenpairs::none(n, None));
-    }
-
-    // Block Krylov: one genome pass advances every requested component at once.
-    //
-    // The operator already applies `C` to an entire block of sample-space
-    // vectors in a single streamed pass over the variants, so growing the
-    // Krylov space by one column per pass — which is what a vector-at-a-time
-    // Arnoldi does — spends the expensive resource (a genome traversal) to buy
-    // the cheap one (a matrix-vector product). See `super::blocklanczos`.
-
-    // More samples than variants: solve on the variant side, whose Krylov basis
-    // is `p × b` a pass where the sample side's is `n × b`. At 500,000 samples
-    // and 10,000 variants that is 23 MiB of basis in place of 1.1 GiB.
-    let variants = operator.observed_variants;
-    if variants < n && operator.packed_gram_available() {
-        return compute_variant_side_eigenpairs(operator, requested.min(variants), max_passes);
-    }
-
-    let params = solver_params(requested, n, max_passes);
-    let block_operator = StreamingBlockOperator {
-        inner: operator,
-        par,
-        pass: AtomicUsize::new(0),
-        max_passes: params.max_passes,
-    };
-    compute_sample_side_eigenpairs(&block_operator, requested, params)
-}
-
-fn solve_blocks<Op: BlockOperator<Error = HwePcaError>>(
-    operator: &Op,
-    components: usize,
-    params: BlockKrylovParams,
-) -> Result<BlockKrylovOutcome, HwePcaError> {
-    block_krylov_eigen(operator, components, params).map_err(|err| match err {
-        BlockKrylovError::Operator(inner) => inner,
-        other => HwePcaError::Eigen(other.to_string()),
-    })
-}
-
-/// Top eigenpairs of a covariance whose blocks have a row for each sample.
-pub(super) fn compute_sample_side_eigenpairs<Op: BlockOperator<Error = HwePcaError>>(
-    operator: &Op,
-    requested: usize,
-    params: BlockKrylovParams,
-) -> Result<Eigenpairs, HwePcaError> {
-    let n = operator.dim();
-    let outcome = solve_blocks(operator, requested, params)?;
-    let diagnostics = Some(krylov_diagnostics(&outcome));
-
-    // Ritz values arrive in descending order, so the positive prefix is the
-    // usable spectrum.
-    let positive = outcome
+/// Drops what lies behind the last pair with a variance.
+fn with_variance(mut pairs: Eigenpairs) -> Eigenpairs {
+    let kept = pairs
         .values
         .iter()
         .take_while(|value| **value > EIGENVALUE_EPSILON)
         .count();
-    let keep = positive.min(requested);
-    if keep == 0 {
-        return Ok(Eigenpairs::none(n, diagnostics));
-    }
-
-    let values = outcome.values[..keep].to_vec();
-    // Narrowed in place: a copy would hold a second `n × keep` beside the
-    // solver's vectors at the fit's high-water mark.
-    let mut vectors = outcome.vectors;
-    vectors.truncate(n, keep);
-    let factor_products = outcome.factor_products.map(|mut products| {
+    pairs.values.truncate(kept);
+    // In place: a copy would hold the vectors twice where a fit needs the most memory.
+    let rows = pairs.vectors.nrows();
+    pairs.vectors.truncate(rows, kept);
+    if let Some(products) = &mut pairs.factor_products {
         let rows = products.nrows();
-        products.truncate(rows, keep);
-        products
-    });
+        products.truncate(rows, kept);
+    }
+    pairs.diagnostics.determined = pairs.diagnostics.determined.map(|count| count.min(kept));
+    pairs
+}
 
-    Ok(Eigenpairs {
-        values,
-        vectors,
-        diagnostics,
-        factor_products,
-    })
+/// The leading components of a covariance that was formed.
+///
+/// A product with it costs next to nothing, so the solver goes on to where a fit and the
+/// projection of its own samples agree to 1e-8.
+pub(super) fn formed_components(
+    mut covariance: Mat<f64>,
+    components: usize,
+    max_passes: Option<usize>,
+) -> Result<Eigenpairs, HwePcaError> {
+    let params = BlockKrylovParams {
+        residual_tol: 1.0e-9,
+        ..solver_params(components, covariance.nrows(), max_passes)
+    };
+    block_krylov_eigen(&mut covariance, components, params).map(with_variance)
+}
+
+/// The leading components of the covariance behind `operator`, which is not formed.
+pub(super) fn streamed_components<S: VariantBlockSource>(
+    operator: &mut StandardizedCovarianceOp<'_, S>,
+    components: usize,
+    max_passes: Option<usize>,
+) -> Result<Eigenpairs, HwePcaError> {
+    let (n_samples, n_variants) = (operator.dim(), operator.n_variants());
+    // With more samples than variants the basis is `p × b` a pass on the variant side and
+    // `n × b` on this one: 23 MiB for 1.1 GiB at 500,000 samples and 10,000 variants.
+    if n_variants < n_samples && operator.multiplies_in_either_order() {
+        return variant_side_components(operator, components.min(n_variants), max_passes);
+    }
+    let params = solver_params(components, n_samples, max_passes);
+    block_krylov_eigen(operator, components, params).map(with_variance)
 }
 
 /// `‖values‖₂`, its squares summed in order with each rounding error carried
@@ -279,30 +141,11 @@ fn compensated_norm(values: &[f64]) -> f64 {
     (sum + compensation).sqrt()
 }
 
-/// The whole termination record of a block-Krylov solve, carried out with the
-/// eigenpairs so that the serialized model can answer "did this converge?" for
-/// whoever reads it.
-fn krylov_diagnostics(outcome: &BlockKrylovOutcome) -> FitDiagnostics {
-    let determined = outcome.values[..outcome.determined]
-        .iter()
-        .take_while(|value| **value > EIGENVALUE_EPSILON)
-        .count();
-    FitDiagnostics {
-        converged: outcome.converged,
-        determined: Some(determined),
-        passes: outcome.passes,
-        max_relative_residual: Some(outcome.max_relative_residual),
-        boundary_gap: outcome.boundary_gap,
-        restarts: outcome.restarts,
-    }
-}
-
-/// Top eigenpairs of the sample covariance, solved on the variant side.
+/// The leading components, solved on the variant side.
 ///
-/// `XXᵀ` and `XᵀX` share their nonzero eigenvalues, so the solver runs where
-/// the dimension is the variant count and keeps a `p × b` basis where the
-/// sample side keeps `n × b`. Its passes, residuals and stopping rules are the
-/// variant-side operator's; the spectrum is the same.
+/// `XXᵀ` and `XᵀX` share their nonzero eigenvalues, so the solver runs where the
+/// dimension is the variant count. Its passes, residuals and stopping rules are those of
+/// `XᵀX`; the spectrum is the same.
 ///
 /// What it returns are variant-side vectors `v`. As loadings those sit half a
 /// power step behind the sample side's `Xᵀ·u` from as many passes, and `X·v`
@@ -312,61 +155,41 @@ fn krylov_diagnostics(outcome: &BlockKrylovOutcome) -> FitDiagnostics {
 /// `u = X·B₁` orthonormalized, and the cross-products `B = Xᵀ·u` for exactly
 /// that `u`, which the fit's Rayleigh–Ritz rotation then works from as it does
 /// for the sample side.
-fn compute_variant_side_eigenpairs<S>(
-    operator: &StandardizedCovarianceOp<'_, S>,
-    requested: usize,
+fn variant_side_components<S: VariantBlockSource>(
+    operator: &mut StandardizedCovarianceOp<'_, S>,
+    components: usize,
     max_passes: Option<usize>,
-) -> Result<Eigenpairs, HwePcaError>
-where
-    S: VariantBlockSource + Send,
-    S::Error: Error + Send + Sync + 'static,
-{
-    let n = operator.n_samples();
-    let variants = operator.observed_variants;
-    let params = solver_params(requested, variants, max_passes);
-    // The operator, and the sample image it holds, go before the lift.
-    let outcome = {
-        let block_operator = VariantSideBlockOperator {
-            inner: operator,
-            image: Mutex::new(Mat::new()),
-            pass: AtomicUsize::new(0),
-            max_passes: params.max_passes,
+) -> Result<Eigenpairs, HwePcaError> {
+    let (n_samples, n_variants) = (operator.dim(), operator.n_variants());
+    let params = solver_params(components, n_variants, max_passes);
+    // The sample image that this operator holds goes before the lift.
+    let mut pairs = {
+        let mut variant_side = VariantSide {
+            operator: &mut *operator,
+            image: Mat::new(),
         };
-        solve_blocks(&block_operator, requested, params)?
+        block_krylov_eigen(&mut variant_side, components, params).map(with_variance)?
     };
-    let diagnostics = Some(krylov_diagnostics(&outcome));
-
-    let positive = outcome
-        .values
-        .iter()
-        .take_while(|value| **value > EIGENVALUE_EPSILON)
-        .count();
-    let keep = positive.min(requested);
-    if keep == 0 {
-        return Ok(Eigenpairs::none(n, diagnostics));
+    let kept = pairs.values.len();
+    if kept == 0 {
+        return Ok(pairs);
     }
 
-    let values = outcome.values[..keep].to_vec();
-    let mut rhs = outcome.vectors;
-    rhs.truncate(variants, keep);
-    // Each product writes `X·rhs` over `vectors` and `Xᵀ·X·rhs/(n−1)` beside
-    // it, which becomes the next `rhs`: after two, `vectors` holds `X·B₁` and
-    // `rhs` holds `Xᵀ·(X·B₁)/(n−1)`.
-    let mut vectors = Mat::<f64>::zeros(n, keep);
-    let mut images = Mat::<f64>::zeros(variants, keep);
+    // Each product writes `X·v` over `vectors` and `Xᵀ·X·v/(n−1)` beside it, which
+    // becomes the next `v`: after two, `vectors` holds `X·B₁` and `cross_products`
+    // holds `Xᵀ·(X·B₁)/(n−1)`.
+    let mut cross_products = pairs.vectors;
+    let mut vectors = Mat::<f64>::zeros(n_samples, kept);
+    let mut next = Mat::<f64>::zeros(n_variants, kept);
     for _ in 0..2 {
-        if !operator.try_apply_gram_packed(vectors.as_mut(), Some(images.as_mut()), rhs.as_ref()) {
-            return Err(packed_view_lost());
-        }
-        std::mem::swap(&mut rhs, &mut images);
+        operator.apply_gram(vectors.as_mut(), next.as_mut(), cross_products.as_ref())?;
+        std::mem::swap(&mut cross_products, &mut next);
     }
-    let mut cross_products = rhs;
 
     // Unit columns first, so the orthonormalization sees a well-conditioned
     // block whatever the spread of the eigenvalues; the cross-products follow
     // every scaling, and so stay `Xᵀ·vectors`.
-    let lifted_scale = (n - 1) as f64;
-    for (mut column, mut cross) in vectors.col_iter_mut().zip(cross_products.col_iter_mut()) {
+    for (mut column, cross) in vectors.col_iter_mut().zip(cross_products.col_iter_mut()) {
         let norm = compensated_norm(
             column
                 .as_ref()
@@ -375,16 +198,12 @@ where
                 .as_slice(),
         );
         let inverse = if norm > 0.0 { norm.recip() } else { 0.0 };
-        zip!(&mut column).for_each(|unzip!(value)| {
-            *value *= inverse;
-        });
-        let factor = lifted_scale * inverse;
-        zip!(&mut cross).for_each(|unzip!(value)| {
-            *value *= factor;
-        });
+        zip!(&mut column).for_each(|unzip!(value)| *value *= inverse);
+        let factor = (n_samples - 1) as f64 * inverse;
+        zip!(cross).for_each(|unzip!(value)| *value *= factor);
     }
     let (r, rank) = orthonormalize(vectors.as_mut());
-    if rank < keep {
+    if rank < kept {
         return Err(HwePcaError::Eigen(
             "the variant-side lift collapsed a component".into(),
         ));
@@ -396,90 +215,34 @@ where
         cross_products.as_mut().transpose_mut(),
         Par::Seq,
     );
-
-    Ok(Eigenpairs {
-        values,
-        vectors,
-        diagnostics,
-        factor_products: Some(cross_products),
-    })
+    pairs.vectors = vectors;
+    pairs.factor_products = Some(cross_products);
+    Ok(pairs)
 }
 
-/// The eigenpairs of `matrix`, given by its lower triangle, whose eigenvalues
-/// times `scale` are largest: at most `limit` of them, in descending order.
+/// `matrix ← matrix·rotation`, some rows at a time.
 ///
-/// Only values above `EIGENVALUE_EPSILON` count. A cohort can have fewer
-/// components than were asked for, and what rounding leaves in place of the rest
-/// has no variance behind it and no singular value to divide loadings by.
-pub(super) fn leading_eigenpairs(
-    matrix: MatRef<'_, f64>,
-    scale: f64,
-    limit: usize,
-) -> Result<(Vec<f64>, Mat<f64>), HwePcaError> {
-    let (values, vectors) = self_adjoint_eigen_seq(matrix, Side::Lower)
-        .map_err(|err| HwePcaError::Eigen(format!("eigendecomposition failed: {err:?}")))?;
-    let values = values.as_ref();
-    let mut leading: Vec<(usize, f64)> = (0..matrix.ncols())
-        .map(|column| (column, values[column] * scale))
-        .filter(|&(_, value)| value > EIGENVALUE_EPSILON)
-        .collect();
-    leading.sort_by(|a, b| b.1.total_cmp(&a.1));
-    leading.truncate(limit);
-    let vectors = Mat::from_fn(matrix.nrows(), leading.len(), |row, rank| {
-        vectors[(row, leading[rank].0)]
-    });
-    Ok((leading.iter().map(|&(_, value)| value).collect(), vectors))
-}
-
-/// Applies `matrix ← matrix·rotation` in place, one row block at a time.
-///
-/// The two matrices a fit rotates are the two largest things it holds: the `n×k`
-/// sample basis and the `p×k` variant cross-products. Multiplying either into a
-/// freshly allocated result would double the larger of them at the one moment
-/// both are resident, which at biobank `p` is gigabytes. A row block, though,
-/// reads only the rows it is about to overwrite, so a `row_chunk×k` scratch copy
-/// is the entire extra cost.
-///
-/// `rotation` never has more columns than `matrix` does, so the product is
-/// written back over a prefix of the columns it was read from; anything past
-/// `rotation.ncols()` is stale afterwards and the narrowing copy at the end
-/// discards it. The rows go through [`DEFAULT_BLOCK_WIDTH`] at a time. Any
-/// positive chunk gives the same answer up to summation order inside the GEMM,
-/// so the chunk is a constant rather than the memory budget's tile width.
+/// A fit rotates the two largest things it holds, the `n × k` sample basis and the `p × k`
+/// cross-products. A product into a new matrix would double the larger of them; a block of
+/// rows reads only those it writes over, so a copy of the block is all it takes. The
+/// block's height decides how the product's sums are grouped, so it is a constant.
 pub(super) fn rotate_columns(mut matrix: Mat<f64>, rotation: MatRef<'_, f64>) -> Mat<f64> {
-    let rows = matrix.nrows();
-    let width = matrix.ncols();
-    let kept = rotation.ncols();
-    debug_assert_eq!(rotation.nrows(), width);
-    debug_assert!(kept <= width);
-
-    if rows > 0 && width > 0 && kept > 0 {
-        let chunk = DEFAULT_BLOCK_WIDTH.min(rows);
-        let mut scratch = Mat::zeros(chunk, width);
-        let mut start = 0usize;
-        while start < rows {
-            let take = chunk.min(rows - start);
-            scratch
-                .as_mut()
-                .submatrix_mut(0, 0, take, width)
-                .copy_from(matrix.as_ref().submatrix(start, 0, take, width));
-            mul_rows(
-                matrix.as_mut().submatrix_mut(start, 0, take, kept),
-                Accum::Replace,
-                scratch.as_ref().submatrix(0, 0, take, width),
-                rotation,
-                1.0,
-            );
-            start += take;
-        }
+    let (rows, width, kept) = (matrix.nrows(), matrix.ncols(), rotation.ncols());
+    let mut scratch = Mat::<f64>::zeros(DEFAULT_BLOCK_WIDTH.min(rows), width);
+    for start in (0..rows).step_by(DEFAULT_BLOCK_WIDTH) {
+        let take = DEFAULT_BLOCK_WIDTH.min(rows - start);
+        let mut before = scratch.as_mut().subrows_mut(0, take);
+        before.copy_from(matrix.as_ref().subrows(start, take));
+        mul_rows(
+            matrix.as_mut().submatrix_mut(start, 0, take, kept),
+            Accum::Replace,
+            before.as_ref(),
+            rotation,
+            1.0,
+        );
     }
-
-    if kept == width {
-        return matrix;
-    }
-
-    let rotated = matrix.as_ref();
-    Mat::from_fn(rows, kept, |row, col| rotated[(row, col)])
+    matrix.truncate(rows, kept);
+    matrix
 }
 
 #[cfg(test)]
