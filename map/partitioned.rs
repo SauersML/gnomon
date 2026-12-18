@@ -19,12 +19,11 @@
 //! gives the bits of the product taken whole, and a memory budget that widens
 //! or narrows the tiles changes only how much is held at once.
 
-use super::model::HwePcaError;
 use dyn_stack::{MemBuffer, MemStack};
 use faer::diag::Diag;
-use faer::linalg::evd;
+use faer::linalg::evd::{self, EvdError};
 use faer::linalg::matmul::matmul;
-use faer::{Accum, Mat, MatMut, MatRef, Par, unzip, zip};
+use faer::{Accum, Mat, MatMut, MatRef, Par, Side, unzip, zip};
 use rayon::prelude::*;
 
 /// Floating-point operations a leaf is given at least, so that its arithmetic
@@ -307,19 +306,25 @@ fn add_mul_rows_in_chunks_in_leaves(
         });
 }
 
-/// The eigenvalues of a symmetric `matrix` given by its lower triangle, largest first, and
-/// their eigenvectors.
+/// `A = U·diag(s)·Uᵀ` for a symmetric `A` given by its `side` triangle,
+/// computed sequentially.
 ///
 /// faer's `self_adjoint_eigen` runs at the process-wide parallelism, and a
 /// parallel tridiagonalization groups its sums by the thread count. This is the
 /// same decomposition with the same parameters at `Par::Seq`, and it consults
 /// no global state.
-pub(crate) fn eigen_descending(
+pub(crate) fn self_adjoint_eigen_seq(
     matrix: MatRef<'_, f64>,
-) -> Result<(Vec<f64>, Mat<f64>), HwePcaError> {
+    side: Side,
+) -> Result<(Diag<f64>, Mat<f64>), EvdError> {
     let dim = matrix.nrows();
-    let mut values = Diag::<f64>::zeros(dim);
-    let mut vectors = Mat::<f64>::zeros(dim, dim);
+    assert_eq!(dim, matrix.ncols(), "a symmetric matrix is square");
+    let lower = match side {
+        Side::Lower => matrix,
+        Side::Upper => matrix.transpose(),
+    };
+    let mut values = Diag::zeros(dim);
+    let mut vectors = Mat::zeros(dim, dim);
     let mut memory = MemBuffer::new(evd::self_adjoint_evd_scratch::<f64>(
         dim,
         evd::ComputeEigenvectors::Yes,
@@ -327,21 +332,14 @@ pub(crate) fn eigen_descending(
         Default::default(),
     ));
     evd::self_adjoint_evd(
-        matrix,
+        lower,
         values.as_mut(),
         Some(vectors.as_mut()),
         Par::Seq,
         MemStack::new(&mut memory),
         Default::default(),
-    )
-    .map_err(|error| HwePcaError::Eigen(format!("eigendecomposition failed: {error:?}")))?;
-    let values = values.as_ref();
-    let mut order: Vec<usize> = (0..dim).collect();
-    order.sort_by(|&a, &b| values[b].total_cmp(&values[a]));
-    Ok((
-        order.iter().map(|&column| values[column]).collect(),
-        Mat::from_fn(dim, dim, |row, rank| vectors[(row, order[rank])]),
-    ))
+    )?;
+    Ok((values, vectors))
 }
 
 #[cfg(test)]
@@ -573,24 +571,41 @@ mod tests {
     }
 
     #[test]
-    fn the_eigendecomposition_reads_the_lower_triangle_and_starts_with_the_largest() {
+    fn sequential_eigendecomposition_reconstructs_from_either_triangle() {
         let dim = 37;
         let base = pseudo_random(dim, dim, 31);
         let mut symmetric = Mat::zeros(dim, dim);
-        gram_rows(symmetric.as_mut(), base.as_ref(), base.as_ref());
-        let lower = Mat::from_fn(dim, dim, |row, col| {
-            if row < col { f64::NAN } else { symmetric[(row, col)] }
-        });
-        let (values, vectors) = eigen_descending(lower.as_ref()).expect("a decomposition");
-        assert!(values.is_sorted_by(|left, right| left >= right));
+        matmul(
+            symmetric.as_mut(),
+            Accum::Replace,
+            base.as_ref(),
+            base.as_ref().transpose(),
+            1.0,
+            Par::Seq,
+        );
+        let (lower_values, lower_vectors) =
+            self_adjoint_eigen_seq(symmetric.as_ref(), Side::Lower).expect("lower triangle");
+        let (upper_values, _) =
+            self_adjoint_eigen_seq(symmetric.as_ref(), Side::Upper).expect("upper triangle");
+        let lower_values = lower_values.as_ref();
+        let upper_values = upper_values.as_ref();
+        let scale = lower_values[dim - 1].abs().max(1.0);
 
         let mut image = Mat::zeros(dim, dim);
-        mul_rows(image.as_mut(), Accum::Replace, symmetric.as_ref(), vectors.as_ref(), 1.0);
+        matmul(
+            image.as_mut(),
+            Accum::Replace,
+            symmetric.as_ref(),
+            lower_vectors.as_ref(),
+            1.0,
+            Par::Seq,
+        );
         for col in 0..dim {
+            assert!((lower_values[col] - upper_values[col]).abs() <= 1e-10 * scale);
             for row in 0..dim {
-                let expected = vectors[(row, col)] * values[col];
+                let expected = lower_vectors[(row, col)] * lower_values[col];
                 assert!(
-                    (image[(row, col)] - expected).abs() <= 1e-10 * values[0],
+                    (image[(row, col)] - expected).abs() <= 1e-10 * scale,
                     "A·U != U·S at ({row}, {col})"
                 );
             }

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// What a path names.
 #[derive(Debug, PartialEq, Eq)]
-enum Named {
+pub(crate) enum Named {
     /// PLINK 1 filesets, by their prefixes.
     Bed(Vec<PathBuf>),
     /// A PLINK 2 fileset, by its prefix.
@@ -44,7 +44,8 @@ fn open(
     })
 }
 
-fn named(path: &Path) -> Result<Named, PipelineError> {
+/// What `path`, local or remote, names, by what lies there.
+pub(crate) fn named(path: &Path) -> Result<Named, PipelineError> {
     if path.is_dir() {
         let filesets = filesets_in(path)?;
         return Ok(if filesets.is_empty() || list_variant_paths(path).is_ok() {

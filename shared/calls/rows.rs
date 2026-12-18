@@ -1,4 +1,4 @@
-//! The variants of filesets, from their `.bim` or `.pvar` files, in genome order.
+//! The variants of filesets, from their `.bim` or `.pvar` files.
 
 use super::{Alleles, Calls, Chrom, Locus, Positions, Sample, SiteBatch};
 use crate::adapt_plink2::{PvarFields, PvarLayout, PvarLine, alt_alleles, row_alleles};
@@ -62,9 +62,10 @@ pub(super) fn agree(
 }
 
 /// A wanted row, by where it lies in the genome and in the files.
+#[derive(Clone, Copy)]
 pub(super) struct Row {
-    /// Its chromosome's place among those the files name, in genome order.
-    chrom: u32,
+    /// Its chromosome's place among those the files name.
+    pub(super) chrom: u32,
     pub(super) pos: u32,
     pub(super) fileset: u32,
     /// Its record in the fileset, from 0, and which of the record's ALTs it is, from 1.
@@ -72,6 +73,8 @@ pub(super) struct Row {
     pub(super) alt: u16,
     /// Whether its record failed a filter.
     pub(super) failed: bool,
+    /// Whether its chromosome's name is one of the pseudoautosomal part of X alone.
+    pub(super) pseudoautosomal: bool,
     /// Where its alleles start in the text that holds all rows', and the length of each.
     alleles: usize,
     lengths: (u32, u32),
@@ -248,6 +251,7 @@ impl Part {
         // Neighbouring rows are mostly of one chromosome, spelled one way.
         let mut label = String::new();
         let mut number = 0u32;
+        let mut pseudoautosomal = false;
         let mut positions: &[u32] = &[];
         let mut near = 0;
         for line in text.split_inclusive(|&byte| byte == b'\n') {
@@ -299,6 +303,7 @@ impl Part {
                 }) as u32;
                 label.clear();
                 label.push_str(listed.chrom);
+                pseudoautosomal = Chrom::of_locus(&label) == Chrom::Number(25);
             }
             let highest = &mut part.chroms[number as usize].1;
             *highest = pos.max(*highest);
@@ -321,8 +326,8 @@ impl Part {
             } else {
                 part.push(number, pos, record, 1, listed.first, listed.second);
             }
-            if !listed.failed.is_empty() {
-                part.rows[start..].iter_mut().for_each(|row| row.failed = true);
+            for row in &mut part.rows[start..] {
+                (row.failed, row.pseudoautosomal) = (!listed.failed.is_empty(), pseudoautosomal);
             }
         }
         part
@@ -336,6 +341,7 @@ impl Part {
             record,
             alt,
             failed: false,
+            pseudoautosomal: false,
             alleles: self.alleles.len(),
             lengths: (first.len() as u32, second.len() as u32),
         });
@@ -405,6 +411,16 @@ impl Rows {
         number as u32
     }
 
+    pub(super) fn chrom_of(&self, row: &Row) -> &Chrom {
+        &self.chroms[row.chrom as usize].0
+    }
+
+    /// The first and the second allele of `row`.
+    pub(super) fn alleles_of(&self, row: &Row) -> (&str, &str) {
+        let (first, second) = (row.lengths.0 as usize, row.lengths.1 as usize);
+        self.alleles[row.alleles..][..first + second].split_at(first)
+    }
+
     /// Puts the chromosomes and the rows in genome order.
     pub(super) fn sort(&mut self) {
         let mut order: Vec<usize> = (0..self.chroms.len()).collect();
@@ -429,16 +445,15 @@ impl Rows {
         let mut record = Vec::with_capacity(rows.len());
         let mut number = 0u32;
         for (index, row) in rows.iter().enumerate() {
-            let (first, second) = (row.lengths.0 as usize, row.lengths.1 as usize);
-            let text = &self.alleles[row.alleles..row.alleles + first + second];
-            alleles.push(&text[..first], &text[first..]);
+            let (first, second) = self.alleles_of(row);
+            alleles.push(first, second);
             if index > 0 && (rows[index - 1].fileset, rows[index - 1].record) != (row.fileset, row.record) {
                 number += 1;
             }
             record.push(number);
         }
         SiteBatch {
-            chrom: self.chroms[rows[0].chrom as usize].0.clone(),
+            chrom: self.chrom_of(&rows[0]).clone(),
             pos: rows.iter().map(|row| row.pos).collect(),
             alleles,
             record,
@@ -539,6 +554,82 @@ mod tests {
             let text = [&b"1\tv\t0\t3\tA\tG\n"[..], bad].concat();
             let part = Part::read(&text, Table::Bim, Keep::At(&wanted));
             assert_eq!(part.bad.map(|(line, _)| line), Some(2), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    /// A row's chromosome, position, record, ALT number and alleles.
+    type PvarRow = (String, u32, u32, u16, String, String);
+
+    /// The rows of the `.pvar` that holds `text`, and how many ALTs each of its records has.
+    fn pvar_rows(text: &[u8]) -> Result<(Vec<PvarRow>, Vec<u16>), String> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cohort.pvar");
+        std::fs::write(&path, text).expect("write");
+        let mut rows = Rows::default();
+        let (records, alts) = rows.read(&path, Table::pvar(), 0, Keep::All).map_err(message)?;
+        assert_eq!(records as usize, alts.len());
+        let told = |row: &Row| {
+            let (first, second) = rows.alleles_of(row);
+            (rows.chrom_of(row).to_string(), row.pos, row.record, row.alt, first.to_string(), second.to_string())
+        };
+        Ok((rows.rows.iter().map(told).collect(), alts))
+    }
+
+    /// A `.pvar` record gives a row for each of its ALTs in their order, symbolic ones, spanning
+    /// deletions and breakends as they are written, or one row named `.` when it has none.
+    #[test]
+    fn a_pvar_gives_a_row_for_each_alt() {
+        let text = "##fileformat=PVARv1.0\n#CHROM\tPOS\tID\tREF\tALT\n\
+                    chr22\t100\tsv\tT\t<INS:ME:ALU>\n22  200 . A G,*\r\n\n22\t300\tb\tG\tG]22:108]\n\
+                    chrM\u{0b}400\tm\tA\t.\n\u{1f9ec}1\t5\te\tA\tG,.,T\nX\t7\tx\tA\tC";
+        let row = |chrom: &str, pos, record, alt, first: &str, second: &str| {
+            (chrom.to_string(), pos, record, alt, first.to_string(), second.to_string())
+        };
+        let (rows, alts) = pvar_rows(text.as_bytes()).expect("rows");
+        let expected = [
+            row("22", 100, 0, 1, "T", "<INS:ME:ALU>"),
+            row("22", 200, 1, 1, "A", "G"),
+            row("22", 200, 1, 2, "A", "*"),
+            row("22", 300, 2, 1, "G", "G]22:108]"),
+            row("MT", 400, 3, 1, "A", "."),
+            row("\u{1f9ec}1", 5, 4, 1, "A", "G"),
+            row("\u{1f9ec}1", 5, 4, 2, "A", "T"),
+            row("X", 7, 5, 1, "A", "C"),
+        ];
+        assert_eq!(rows, expected);
+        assert_eq!(alts, [1, 2, 1, 0, 2, 1]);
+    }
+
+    /// Without a header line the ALT stands before the REF, as in a `.bim`, so a file and its copy with
+    /// a header that names those columns give the same rows.
+    #[test]
+    fn a_pvar_without_a_header_names_the_alt_first() {
+        for (columns, lines) in [
+            ("ID CM POS ALT REF", "1 rs1 0 100 A G\n1 rs2 0 200 . T\n"),
+            ("ID POS ALT REF", "1 rs1 100 A G\n1 rs2 200 . T\n"),
+        ] {
+            let (rows, _) = pvar_rows(lines.as_bytes()).expect("rows");
+            let alleles: Vec<(&str, &str)> = rows.iter().map(|row| (&row.4[..], &row.5[..])).collect();
+            assert_eq!(alleles, [("G", "A"), ("T", ".")], "{columns}");
+            let named = pvar_rows(format!("#CHROM {columns}\n{lines}").as_bytes()).expect("rows");
+            assert_eq!(rows, named.0, "{columns}");
+        }
+    }
+
+    /// A `.pvar` that cannot be read is refused with its name and, past the header, with the line.
+    #[test]
+    fn a_damaged_pvar_is_refused() {
+        const HEADER: &str = "#CHROM\tPOS\tID\tREF\tALT\n1\t10\ta\tA\tG\n";
+        for (text, expected) in [
+            ([HEADER.as_bytes(), b"1\t20\tb\tA\n"].concat(), "line 3: it lacks a column"),
+            ([HEADER.as_bytes(), b"1\tx\tb\tA\tG\n"].concat(), "line 3: 'x' is not a position"),
+            ([HEADER.as_bytes(), b"1\t20\tb\t\xff\tG\n"].concat(), "line 3: Invalid UTF-8"),
+            (b"#CHROM\tPOS\tID\tREF\n1\t10\ta\tA\n".to_vec(), "header missing ALT"),
+            (b"1 10 rs1 A\n".to_vec(), "requires"),
+            (b"1 rs1 0 10 G A\n1 rs2 0 20 C,T A\n".to_vec(), "line 2: .pvar lists several ALTs but has no header"),
+        ] {
+            let refused = pvar_rows(&text).expect_err("refused");
+            assert!(refused.contains("cohort.pvar'") && refused.contains(expected), "{expected}: {refused}");
         }
     }
 }

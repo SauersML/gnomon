@@ -14,8 +14,8 @@ use std::error::Error;
 /// matched 1,024's throughput while cutting the decode-buffer working set.
 pub const DEFAULT_BLOCK_WIDTH: usize = 512;
 
-pub trait VariantBlockSource: Send {
-    type Error: Error + Send + Sync + 'static;
+pub trait VariantBlockSource {
+    type Error;
 
     fn n_samples(&self) -> usize;
     fn n_variants(&self) -> usize;
@@ -66,12 +66,16 @@ pub(super) const MORE_THAN_HINTED: &str =
 /// decoded block to `consume` with the position of its first variant. Returns the
 /// number of variants. Progress is told in bytes where the source can, else in
 /// variants.
-pub(crate) fn for_each_block<S: VariantBlockSource>(
+pub(crate) fn for_each_block<S>(
     source: &mut S,
     block_capacity: usize,
     progress: &StageProgress,
     mut consume: impl FnMut(usize, &mut [f64]) -> Result<(), HwePcaError>,
-) -> Result<usize, HwePcaError> {
+) -> Result<usize, HwePcaError>
+where
+    S: VariantBlockSource,
+    S::Error: Error + Send + Sync + 'static,
+{
     let n_samples = source.n_samples();
     if n_samples == 0 {
         return Err(HwePcaError::InvalidInput("the genotypes have no samples"));
@@ -81,7 +85,7 @@ pub(crate) fn for_each_block<S: VariantBlockSource>(
     loop {
         let filled = source
             .next_block_into(block_capacity, &mut storage)
-            .map_err(HwePcaError::from_source)?;
+            .map_err(|err| HwePcaError::Source(Box::new(err)))?;
         if filled == 0 {
             break;
         }
@@ -380,7 +384,8 @@ fn packed_variant_moments(
     Some((ones + 2.0 * twos, ones + 4.0 * twos, calls as usize))
 }
 
-fn build_sample_byte_masks(bytes_per_variant: usize, selection: &[usize]) -> Option<Vec<u8>> {
+/// Which of the four calls in each byte of a packed row are those of the people numbered `selection`.
+pub(super) fn build_sample_byte_masks(bytes_per_variant: usize, selection: &[usize]) -> Option<Vec<u8>> {
     let mut masks = vec![0u8; bytes_per_variant];
     for &physical in selection {
         let mask = masks.get_mut(physical / 4)?;

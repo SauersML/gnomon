@@ -1,7 +1,7 @@
 use super::*;
 use crate::map::fit::budget::forms_covariance;
 use crate::map::fit::compute_variant_statistics;
-use crate::map::fit::covariance::statistics_and_covariance;
+use crate::map::fit::covariance::compute_stats_and_covariance_blockwise;
 use crate::map::fit::tests::covariance_operator;
 use crate::map::genotypes::DenseBlockSource;
 use crate::map::model::HwePcaModel;
@@ -9,61 +9,98 @@ use crate::map::partitioned::gram_rows;
 use crate::map::progress::Progress;
 use crate::map::testing::{DirectPackedSource, scaler_of, silent, synthetic_genotypes};
 
-/// With more samples than variants a packed source is solved on the variant side and
-/// lifted. The Krylov spaces of both sides exhaust the rank here, so both answers are exact
-/// to roundoff: the same eigenvalues, the same span, and `Xᵀ·u` for the vectors returned.
+/// With more samples than variants a packed source is solved on the variant
+/// side and lifted. Its eigenvalues, the span of its sample vectors, and its
+/// cross-products `Xᵀ·u` must match the sample-side solve of the tile path.
+/// Both Krylov spaces exhaust the rank here, so both answers are exact to
+/// roundoff.
 #[test]
-fn the_variant_side_gives_the_components_of_the_sample_side() {
+fn variant_side_eigenpairs_match_the_sample_side_solve() {
     const N_SAMPLES: usize = 1_537;
     const N_VARIANTS: usize = 23;
     const COMPONENTS: usize = 4;
+
     let mut data = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
-    for value in data.iter_mut().skip(7).step_by(31) {
-        *value = f64::NAN;
+    for (index, value) in data.iter_mut().enumerate() {
+        if index % 31 == 7 {
+            *value = f64::NAN;
+        }
     }
     let scaler = scaler_of(&data, N_SAMPLES);
-    let mut dense = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
-    let mut direct = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
-    let mut decoded = covariance_operator(&mut dense, N_VARIANTS, &scaler);
-    let mut packed = covariance_operator(&mut direct, N_VARIANTS, &scaler);
-    assert!(!decoded.multiplies_in_either_order() && packed.multiplies_in_either_order());
 
-    let samples = streamed_components(&mut decoded, COMPONENTS, None).expect("sample side");
-    let variants = streamed_components(&mut packed, COMPONENTS, None).expect("variant side");
-    assert_eq!((samples.values.len(), variants.values.len()), (4, 4));
-    for (left, right) in samples.values.iter().zip(&variants.values) {
-        assert!((left / right - 1.0).abs() <= 1.0e-9, "{left} and {right}");
+    let mut general_source =
+        DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("general source");
+    let general = covariance_operator(&mut general_source, N_VARIANTS, scaler.clone());
+    let mut direct = DirectPackedSource::new(&data, N_SAMPLES, N_VARIANTS);
+    let packed = covariance_operator(&mut direct, N_VARIANTS, scaler);
+    assert!(!general.packed_gram_available());
+    assert!(packed.packed_gram_available());
+
+    let sample_side = compute_covariance_eigenpairs(&general, Par::Seq, COMPONENTS, None)
+        .expect("sample-side solve");
+    let variant_side = compute_covariance_eigenpairs(&packed, Par::Seq, COMPONENTS, None)
+        .expect("variant-side solve");
+
+    assert_eq!(sample_side.values.len(), COMPONENTS);
+    assert_eq!(variant_side.values.len(), COMPONENTS);
+    for (component, (&expected, &actual)) in sample_side
+        .values
+        .iter()
+        .zip(&variant_side.values)
+        .enumerate()
+    {
+        assert!(
+            (expected - actual).abs() <= 1.0e-9 * expected.abs(),
+            "eigenvalue {component}: sample side {expected}, variant side {actual}"
+        );
     }
 
     let mut overlap = Mat::<f64>::zeros(COMPONENTS, COMPONENTS);
     gram_rows(
         overlap.as_mut(),
-        variants.vectors.as_ref(),
-        samples.vectors.as_ref(),
+        variant_side.vectors.as_ref(),
+        sample_side.vectors.as_ref(),
     );
-    let mut outside = samples.vectors.clone();
+    let mut residual = sample_side.vectors.clone();
     mul_rows(
-        outside.as_mut(),
+        residual.as_mut(),
         Accum::Add,
-        variants.vectors.as_ref(),
+        variant_side.vectors.as_ref(),
         overlap.as_ref(),
         -1.0,
     );
-    let sine = outside.as_ref().norm_l2();
-    assert!(sine <= 1.0e-8, "the spans differ by {sine:.1e}");
+    let sine = residual.as_ref().norm_l2();
+    assert!(
+        sine <= 1.0e-8,
+        "the sample and variant sides span different subspaces: residual {sine}"
+    );
 
-    let mut image = Mat::<f64>::zeros(N_SAMPLES, COMPONENTS);
+    let cross_products = variant_side
+        .factor_products
+        .as_ref()
+        .expect("the variant side lifts its cross-products");
+    let mut discarded = Mat::<f64>::zeros(N_SAMPLES, COMPONENTS);
     let mut expected = Mat::<f64>::zeros(N_VARIANTS, COMPONENTS);
-    decoded
-        .apply_block(
-            image.as_mut(),
+    general
+        .apply_with_factor(
+            discarded.as_mut(),
             Some(expected.as_mut()),
-            variants.vectors.as_ref(),
+            variant_side.vectors.as_ref(),
+            Par::Seq,
         )
         .expect("tile product");
-    let lifted = variants.factor_products.expect("the lift forms them");
-    let off = (&lifted - &expected).as_ref().norm_l2() / expected.as_ref().norm_l2();
-    assert!(off <= 1.0e-9, "the cross-products are {off:.1e} off");
+    let mut magnitude = 0.0f64;
+    let mut max_diff = 0.0f64;
+    for col in 0..COMPONENTS {
+        for row in 0..N_VARIANTS {
+            magnitude = magnitude.max(expected[(row, col)].abs());
+            max_diff = max_diff.max((expected[(row, col)] - cross_products[(row, col)]).abs());
+        }
+    }
+    assert!(
+        max_diff <= 1.0e-9 * magnitude,
+        "cross-products differ from Xᵀ·u by {max_diff} (magnitude {magnitude})"
+    );
 }
 
 /// Three populations of equal size, each with the same number of variants of its own:
@@ -122,7 +159,7 @@ fn forming_the_covariance_changes_no_answer() {
         })
         .collect();
     let mut source = DenseBlockSource::new(&data, N_SAMPLES, N_VARIANTS).expect("source");
-    let (statistics, mut covariance) = statistics_and_covariance(
+    let (statistics, covariance) = compute_stats_and_covariance_blockwise(
         &mut source,
         64,
         Par::Seq,
@@ -131,12 +168,16 @@ fn forming_the_covariance_changes_no_answer() {
         None,
     )
     .expect("covariance");
-    let mut operator = covariance_operator(&mut source, 64, &statistics.scaler);
+    let formed = FormedCovariance(covariance);
+    let operator = covariance_operator(&mut source, 64, statistics.scaler);
     for components in [3, 8] {
         let params = solver_params(components, N_SAMPLES, None);
-        let a = block_krylov_eigen(&mut covariance, components, params).expect("formed");
-        let b = block_krylov_eigen(&mut operator, components, params).expect("streamed");
-        let [of_a, of_b] = [a.diagnostics, b.diagnostics];
+        let [a, b] = [
+            compute_sample_side_eigenpairs(&formed, components, params).expect("formed"),
+            compute_covariance_eigenpairs(&operator, Par::Seq, components, None)
+                .expect("from the genotypes"),
+        ];
+        let [of_a, of_b] = [&a, &b].map(|pairs| pairs.diagnostics.expect("diagnostics"));
         assert_eq!(of_a.passes, of_b.passes);
         assert_eq!(of_a.determined, of_b.determined);
         assert!(of_a.converged && of_b.converged, "{of_a:?}");
@@ -202,8 +243,8 @@ fn a_read_error_inside_a_pass_is_an_error_and_not_a_panic() {
     };
     let statistics = compute_variant_statistics(&mut source, 8, Par::Seq, &silent())
         .expect("the first traversal succeeds");
-    let mut operator = covariance_operator(&mut source, 8, &statistics.scaler);
-    let error = streamed_components(&mut operator, 3, None)
+    let operator = covariance_operator(&mut source, 8, statistics.scaler);
+    let error = compute_covariance_eigenpairs(&operator, Par::Seq, 3, None)
         .err()
         .expect("the second traversal fails");
     assert!(
