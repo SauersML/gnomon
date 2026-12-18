@@ -278,10 +278,12 @@ The weight moves by the coefficients of the missing variant's regression on up t
 not taken for a link between two variants.
 
 A weight moves only where that helps people who were not used for the fit. The panel's people are split
-into five parts, and each part is predicted from the other four. The prediction has to come closer to the
-variant than leaving it out does in every ancestry group that has the variant. Otherwise the weight stays
-lost, and `PREFIX.missing.tsv` says so. `PREFIX.adapted.tsv` compares each score with the one that has all
-variants, in each ancestry group, before and after, also on people who were not used for the fit.
+into five parts, and each part is predicted from the other four. Over all ancestry groups together, the
+prediction has to come closer to the variant than leaving it out does, by 2 % of its variance or more.
+Otherwise the weight stays lost, and `PREFIX.missing.tsv` says so. It also gives the correlation in each
+ancestry group, where one that the neighbors serve badly shows. `PREFIX.adapted.tsv` compares each score with
+the one that has all variants, in each ancestry group, before and after, also on people who were not used for
+the fit.
 
 Of a dominant or recessive row, only the half that counts copies moves.
 

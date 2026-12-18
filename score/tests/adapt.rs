@@ -235,6 +235,7 @@ fn a_missing_variant_moves_to_the_neighbours_that_predict_it_and_no_other_does()
     assert!(apart.iter().all(|difference| (difference - apart[0]).abs() < 1e-3), "{apart:?}");
     let version = score("new.scores")?.lines().find_map(|line| line.strip_prefix("#moves_sha256=").map(str::to_string));
     let version = version.ok_or("the score does not name its table")?;
+    assert!(score("new.scores")?.contains(&format!("\n#weight_lost={still:.4}\n")), "{}", score("new.scores")?);
     let results = fs::read_to_string(with_suffix(&at("chip_result"), "sscore"))?;
     assert!(results.contains(&format!("\n#MOVES\tMADE_UP\t{version}\n")), "{results}");
     let without = sums(&at("kept.txt"), &at("chip"), &at("chip_without"))?;
