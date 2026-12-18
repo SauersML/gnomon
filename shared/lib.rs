@@ -30,7 +30,7 @@ pub mod text;
 pub(crate) mod filters;
 pub(crate) mod keep;
 pub mod bcf_genotypes;
-pub mod variant_header;
+pub(crate) mod variant_header;
 
 /// Atomic publication of results and caches, so a concurrent
 /// reader never observes a partially written file.

@@ -10,7 +10,7 @@ use log::{LevelFilter, Log, Metadata, Record};
 use std::io::{self, Write};
 
 /// The environment variable that selects the log level.
-pub const LOG_LEVEL_ENV: &str = "GNOMON_LOG_LEVEL";
+const LOG_LEVEL_ENV: &str = "GNOMON_LOG_LEVEL";
 
 struct StderrLogger;
 

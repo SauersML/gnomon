@@ -88,7 +88,7 @@ pub fn read_bcf_header<R: Read>(reader: &mut bcf::io::Reader<R>) -> io::Result<H
 
 /// Parses header text strictly, and again with the reserved-definition check
 /// relaxed when that is all the strict parse refused.
-pub fn parse_header_text(text: &str, with_string_maps: bool) -> io::Result<HeaderRead> {
+fn parse_header_text(text: &str, with_string_maps: bool) -> io::Result<HeaderRead> {
     match parse_with(text, vcf::header::Parser::default(), with_string_maps) {
         Ok(header) => Ok(HeaderRead {
             header,
