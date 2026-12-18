@@ -28,7 +28,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::calls::Chrom;
 use crate::filters::FailedFilters;
 use crate::reader::object::Object;

@@ -1,6 +1,6 @@
 //! What the scoring files share.
 
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;

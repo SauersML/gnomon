@@ -18,7 +18,7 @@ use super::progress::{Progress, Stage, StageProgress};
 use super::project_command::{ProjectRequest, run_project};
 use super::store::GenotypeStore;
 use super::variant_filter::{VariantFilter, VariantKey, VariantListError};
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::calls::Chrom;
 use crate::keep::kept_people;
 use crate::output::prefixed_path;
@@ -1265,7 +1265,7 @@ mod tests {
 mod fit_source_tests {
     use super::tests::project_request;
     use super::{MapCommand, MapDriverError, ProjectRequest, prefixed_path, run, run_project};
-    use crate::adapt_plink2::GenomeBuild;
+    use crate::assembly::GenomeBuild;
     use crate::map::fit::ld::LdWindow;
     use crate::map::genotypes::VariantBlockSource;
     use crate::map::io::GenotypeDataset;

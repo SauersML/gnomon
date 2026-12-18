@@ -7,7 +7,7 @@ use super::output::{ProjectionOutputPaths, default_output_path, save_json, write
 use super::prefit;
 use super::project::{PEOPLE, Projector};
 use super::projection_model::{ProjectionModel, triangle};
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::calls::open_to_project;
 use crate::memory::memory_bytes;
 use crate::output::{ensure_output_writable, write_atomically};

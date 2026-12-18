@@ -10,7 +10,7 @@
 //! together fails the run: a score without them is another score. Such rows can be left out on
 //! request, and the output then says what is missing.
 
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::assembly::{Known, Reach, SharedSnps};
 use crate::score::exact::{WeightSpan, read_decimal};
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};

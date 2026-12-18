@@ -15,7 +15,7 @@
 //!   with alleles that do not fit.
 
 use super::projection_model::ProjectionModel;
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::assembly::{Known, Reach, find_build};
 use crate::calls::Chrom;
 use std::ops::Range;

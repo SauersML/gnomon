@@ -17,7 +17,7 @@
 
 use clap::ValueEnum;
 
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 
 /// A sample's sex as its genotypes show it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

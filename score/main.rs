@@ -1,7 +1,7 @@
 //! `gnomon score` and `gnomon adapt`: from their arguments to their files.
 
 use clap::Args;
-use gnomon::adapt_plink2::GenomeBuild;
+use gnomon::assembly::GenomeBuild;
 use gnomon::calls::{BedCalls, CallSource, PgenCalls, VariantCalls};
 use gnomon::files::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
 use gnomon::output::{parse_out_prefix, prefixed_path};

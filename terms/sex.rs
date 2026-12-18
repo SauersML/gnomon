@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use thiserror::Error;
 
-use crate::adapt_plink2::GenomeBuild;
+use crate::assembly::GenomeBuild;
 use crate::assembly::{Known, Reach, find_build};
 use crate::calls::{CallSource, Locus, open_hard_calls};
 use crate::map::output::default_output_path;

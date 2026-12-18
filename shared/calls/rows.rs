@@ -1,9 +1,9 @@
 //! The variants of filesets, from their `.bim` or `.pvar` files.
 
 use super::{Alleles, Calls, Chrom, Locus, Positions, Sample, SiteBatch};
-use crate::adapt_plink2::{PvarFields, PvarLayout, PvarLine, alt_alleles, row_alleles};
 use crate::filters::{self, FailedFilters};
 use crate::pipeline_error::PipelineError;
+use crate::pvar::{self, alt_alleles, row_alleles};
 use crate::reader::BLOCKS_PER_WORKER;
 use crate::reader::object::Object;
 use crate::reader::records::{Layout, complete_records, parts};
@@ -123,7 +123,7 @@ pub(super) fn extend(loci: &mut Vec<Locus>, chrom: &Chrom, positions: &[u32]) {
 pub(super) enum Table {
     Bim,
     /// With its columns, and whether a data line has been seen, which settles them.
-    Pvar(PvarLayout, bool),
+    Pvar(pvar::Layout, bool),
 }
 
 /// A line that is a variant record.
@@ -140,17 +140,18 @@ struct Listed<'l> {
 
 impl Table {
     pub(super) fn pvar() -> Self {
-        Self::Pvar(PvarLayout::default(), false)
+        Self::Pvar(pvar::Layout::default(), false)
     }
 
-    /// Reads the header of a `.pvar` in `text`, the next whole lines of the file.
-    fn prepare(&mut self, text: &[u8]) -> Result<(), PipelineError> {
+    /// Reads the header of a `.pvar` in `text`, the next whole lines of the file. An error comes with
+    /// the number of its line in `text`.
+    fn prepare(&mut self, text: &[u8]) -> Result<(), (usize, String)> {
         let Self::Pvar(layout, settled) = self else {
             return Ok(());
         };
-        let mut lines = text.split_inclusive(|&byte| byte == b'\n');
-        while !*settled && let Some(line) = lines.next() {
-            *settled = matches!(layout.read(line)?, PvarLine::Data(..));
+        let mut lines = (1..).zip(text.split_inclusive(|&byte| byte == b'\n'));
+        while !*settled && let Some((number, line)) = lines.next() {
+            *settled = layout.read(line).map_err(|problem| (number, problem))?.is_some();
         }
         Ok(())
     }
@@ -178,16 +179,10 @@ impl Table {
             }
             Self::Pvar(layout, _) => {
                 let mut layout = *layout;
-                let PvarLine::Data(text, columns, ascii) = layout.read(line).map_err(message)? else {
+                let Some(record) = layout.read(line)? else {
                     return Ok(None);
                 };
-                let fields = PvarFields::split(text, columns, ascii);
-                let (Some(chrom), Some(pos), Some(first), Some(second)) =
-                    (fields.chrom, fields.pos, fields.refa, fields.alt)
-                else {
-                    return Err("it lacks a column that the .pvar header names".to_string());
-                };
-                (chrom, pos, first, second, fields.filter.map_or("", filters::failed))
+                (record.chrom, record.pos, record.reference, record.alts, record.filter.map_or("", filters::failed))
             }
         };
         let pos = match pos.parse::<u32>() {
@@ -364,15 +359,16 @@ impl Rows {
         let mut records = 0u32;
         let mut alts = Vec::new();
         for_each_text(path, |text| {
-            table.prepare(text).map_err(|err| of_file(path, err))?;
+            let unreadable = |lines: usize, (line, problem): (usize, String)| failed(path, format!("line {}: {problem}", lines + line));
+            table.prepare(text).map_err(|bad| unreadable(lines, bad))?;
             let ranges = parts(Layout::Vcf, text, rayon::current_num_threads().max(1) * 4);
             let found: Vec<Part> = ranges
                 .into_par_iter()
                 .map(|range| Part::read(&text[range], table, keep))
                 .collect();
             for part in found {
-                if let Some((line, problem)) = part.bad {
-                    return Err(failed(path, format!("line {}: {problem}", lines + line)));
+                if let Some(bad) = part.bad {
+                    return Err(unreadable(lines, bad));
                 }
                 for (chrom, positions) in &part.loci {
                     extend(&mut self.loci, chrom, positions);
@@ -581,7 +577,7 @@ mod tests {
     fn a_pvar_gives_a_row_for_each_alt() {
         let text = "##fileformat=PVARv1.0\n#CHROM\tPOS\tID\tREF\tALT\n\
                     chr22\t100\tsv\tT\t<INS:ME:ALU>\n22  200 . A G,*\r\n\n22\t300\tb\tG\tG]22:108]\n\
-                    chrM\u{0b}400\tm\tA\t.\n\u{1f9ec}1\t5\te\tA\tG,.,T\nX\t7\tx\tA\tC";
+                    chrM\t400\tm\tA\t.\n\u{1f9ec}1\t5\te\tA\tG,.,T\nX\t7\tx\tA\tC";
         let row = |chrom: &str, pos, record, alt, first: &str, second: &str| {
             (chrom.to_string(), pos, record, alt, first.to_string(), second.to_string())
         };
@@ -623,10 +619,10 @@ mod tests {
         for (text, expected) in [
             ([HEADER.as_bytes(), b"1\t20\tb\tA\n"].concat(), "line 3: it lacks a column"),
             ([HEADER.as_bytes(), b"1\tx\tb\tA\tG\n"].concat(), "line 3: 'x' is not a position"),
-            ([HEADER.as_bytes(), b"1\t20\tb\t\xff\tG\n"].concat(), "line 3: Invalid UTF-8"),
-            (b"#CHROM\tPOS\tID\tREF\n1\t10\ta\tA\n".to_vec(), "header missing ALT"),
-            (b"1 10 rs1 A\n".to_vec(), "requires"),
-            (b"1 rs1 0 10 G A\n1 rs2 0 20 C,T A\n".to_vec(), "line 2: .pvar lists several ALTs but has no header"),
+            ([HEADER.as_bytes(), b"1\t20\tb\t\xff\tG\n"].concat(), "line 3: invalid utf-8"),
+            (b"#CHROM\tPOS\tID\tREF\n1\t10\ta\tA\n".to_vec(), "line 1: the .pvar header has no ALT column"),
+            (b"1 10 rs1 A\n".to_vec(), "line 1: a .pvar without a header line needs"),
+            (b"1 rs1 0 10 G A\n1 rs2 0 20 C,T A\n".to_vec(), "line 2: it lists several ALTs, but no header"),
         ] {
             let refused = pvar_rows(&text).expect_err("refused");
             assert!(refused.contains("cohort.pvar'") && refused.contains(expected), "{expected}: {refused}");

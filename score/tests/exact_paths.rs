@@ -1056,7 +1056,7 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
     let variants = |build| -> Result<Vec<u32>, String> {
         score_variants(&vcf, &scores(build), &Options::default()).map(|scored| scored.variants)
     };
-    use gnomon::adapt_plink2::GenomeBuild::{Grch37, Grch38};
+    use gnomon::assembly::GenomeBuild::{Grch37, Grch38};
     for (build, why) in [(None, "1:249000000"), (Some(Grch37), "(--build)")] {
         let error = plink(build).unwrap_err();
         assert!(error.contains("is on GRCh38, but") && error.contains(why), "{error}");
@@ -1093,7 +1093,7 @@ fn a_score_file_on_another_build_than_the_genotypes_is_refused() -> TestResult {
 /// have them, as happens by chance, they are on another one, whatever the user states.
 #[test]
 fn the_alleles_at_shared_positions_tell_the_build() -> TestResult {
-    use gnomon::adapt_plink2::GenomeBuild::Grch38;
+    use gnomon::assembly::GenomeBuild::Grch38;
     let dir = tempfile::tempdir()?;
     let score = dir.path().join("score.txt");
     let rows: String = (1..=30).map(|snp| format!("1\t{}\tG\tA\t0.5\n", 100 * snp)).collect();
