@@ -53,6 +53,8 @@ pub struct Scored {
     pub coverage: Coverage,
     /// The scores that lack their joint rows.
     pub joint_rows: Vec<JointRows>,
+    /// The scores that `gnomon adapt` changed, each with the version of its table.
+    pub moves: Vec<(String, String)>,
     /// The filters that the records read had failed.
     pub failed_filters: FailedFilters,
     arithmetic: Columns,
@@ -171,6 +173,7 @@ pub fn score(
         coverage: Coverage { all: weights.rows, matched: counts.rows },
         scores: weights.names,
         joint_rows: weights.joint_rows,
+        moves: weights.moves,
         failed_filters,
         arithmetic,
         cells,

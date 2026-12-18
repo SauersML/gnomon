@@ -26,7 +26,7 @@ use gnomon::output::{ensure_output_writable, parse_out_prefix, prefixed_path, wr
 use gnomon::score::genotype_convert::{
     ConvertOptions, InputFormat, detect_input_format, ensure_plink_format, without_format_extension,
 };
-use gnomon::score_main::{self, ScoreArgs, ScoreInputs};
+use gnomon::score_main::{self, AdaptArgs, ScoreArgs, ScoreInputs};
 use gnomon::terms::{Sex, infer_sex_to_tsv};
 use std::error::Error;
 use std::num::NonZeroUsize;
@@ -64,6 +64,8 @@ struct Cli {
 enum Command {
     /// Calculate polygenic scores: writes PREFIX.sscore
     Score(ScoreArgs),
+    /// Move the weights of variants that the genotypes lack to their neighbours: writes PREFIX.scores/
+    Adapt(AdaptArgs),
     /// Project samples onto the axes of a PCA model: writes PREFIX.projection_scores.bin
     Project(ProjectArgs),
     /// Infer each sample's sex from its X and Y genotypes: writes PREFIX.sex.tsv
@@ -466,6 +468,7 @@ fn main() {
 fn run(command: Command) -> CliResult {
     match command {
         Command::Score(args) => run_score(args),
+        Command::Adapt(args) => run_adapt(&args),
         Command::Project(args) => run_project(args),
         Command::Sex(args) => run_sex(args),
         Command::All(args) => all::run(args),
@@ -487,6 +490,12 @@ fn run(command: Command) -> CliResult {
 fn run_score(args: ScoreArgs) -> CliResult {
     let scores = score_main::run(args).map_err(|err| err as Box<dyn Error>)?;
     println!("{}", scores.display());
+    Ok(())
+}
+
+fn run_adapt(args: &AdaptArgs) -> CliResult {
+    let table = score_main::run_adapt(args).map_err(|err| err as Box<dyn Error>)?;
+    println!("{}", table.display());
     Ok(())
 }
 

@@ -41,6 +41,8 @@ const JOINT: [(&str, &str); 4] = [
 
 /// The column that says in words when a row counts, mostly by the genotype at another variant.
 const INCLUSION: &str = "inclusion_criteria";
+/// What `gnomon adapt` writes above a score's rows: the version of the table that changed them.
+pub(crate) const MOVES_HEADER: &str = "moves_sha256";
 
 /// The share of the available memory the weights may take: the allele pairs and the plan made from
 /// them come on top.
@@ -112,6 +114,8 @@ pub(crate) struct Weights {
     builds: Vec<FileBuild>,
     /// The scores that lack their joint rows.
     pub(crate) joint_rows: Vec<JointRows>,
+    /// The scores that `gnomon adapt` changed, each with the version of its table.
+    pub(crate) moves: Vec<(String, String)>,
     files: Vec<PathBuf>,
     pairs: Pairs,
     skipped: Skipped,
@@ -167,6 +171,7 @@ impl Weights {
         };
         for (path, table) in &mut tables {
             all.joint_rows.extend(table.joint_rows.take());
+            all.moves.extend(table.moves.take().map(|version| (table.names[0].clone(), version)));
             let columns: Vec<u32> = table.names.iter().map(|name| columns[name.as_str()]).collect();
             all.builds.push(FileBuild { path: path.clone(), build: table.build, scores: columns.clone() });
             for block in &mut table.blocks {
@@ -190,6 +195,7 @@ impl Weights {
         all.by_chromosome = tally.by_chromosome.into_iter().map(AtomicU64::into_inner).collect();
         all.groups = groups(&all.by_chromosome, most);
         all.joint_rows.sort_by(|a, b| a.score.cmp(&b.score));
+        all.moves.sort();
         if let Some(regions) = score_files.regions {
             all.empty_regions = all
                 .names
@@ -225,6 +231,11 @@ impl Weights {
             ));
         }
         Ok(Cow::Owned(weights))
+    }
+
+    /// All weights as [`Weights::group`] orders them, where they fit in memory together.
+    pub(crate) fn at_once(&self) -> Result<&[Weight], &'static str> {
+        self.held.as_deref().ok_or("The scores have more weights than the memory holds at once. Give fewer of them in one run.")
     }
 
     /// The weights of `tables` in the order of [`Weights::group`].
@@ -276,6 +287,11 @@ impl Weights {
                 100.0 * share
             );
         }
+        let mut tables: BTreeMap<&str, usize> = BTreeMap::new();
+        self.moves.iter().for_each(|(_, table)| *tables.entry(table).or_default() += 1);
+        for (table, count) in tables {
+            eprintln!("> {count} score(s) changed by gnomon adapt with the table {table}");
+        }
         for name in &self.empty_regions {
             eprintln!("> Warning: score '{name}' has no weights within the requested region.");
         }
@@ -300,6 +316,11 @@ impl Weight {
             (Factor::HalfCopies | Factor::Unlike, _) | (Factor::Copies, 24 | 26) => half(self.digits, self.exponent),
             (Factor::Copies, _) => (self.digits, self.exponent),
         }
+    }
+
+    /// The part of its row's weight that this is.
+    pub(crate) fn share(&self) -> f64 {
+        if self.factor == Factor::Copies { 1.0 } else { 0.5 }
     }
 
     /// Whether this is its row's only weight, or the first of two.
@@ -469,6 +490,11 @@ impl Weights {
         Ok(())
     }
 
+    /// The build that the files state, if one does.
+    pub(crate) fn stated_build(&self) -> Option<String> {
+        self.stated_builds().next().map(|(build, _)| build_name(build))
+    }
+
     /// The builds that files state, each with its file.
     fn stated_builds(&self) -> impl Iterator<Item = (u8, &Path)> {
         self.builds.iter().filter_map(|file| Some((file.build?, &*file.path)))
@@ -488,15 +514,15 @@ fn contradiction(build: u8, path: &Path, why: &str, help: &str) -> String {
 
 /// Allele pairs, each held once: a file of SNVs names a dozen.
 #[derive(Debug, Default)]
-struct Pairs {
-    pairs: Vec<(Box<str>, Box<str>)>,
+pub(crate) struct Pairs {
+    pub(crate) pairs: Vec<(Box<str>, Box<str>)>,
     /// Each pair's index, by its two alleles with a tab between, which no field contains.
     index: AHashMap<Box<str>, u32>,
     text: String,
 }
 
 impl Pairs {
-    fn id(&mut self, effect: &str, other: &str) -> u32 {
+    pub(crate) fn id(&mut self, effect: &str, other: &str) -> u32 {
         self.text.clear();
         self.text.extend([effect, "\t", other]);
         if let Some(&id) = self.index.get(self.text.as_str()) {
@@ -508,7 +534,7 @@ impl Pairs {
         id
     }
 
-    fn find(&self, effect: &str, other: &str) -> Option<u32> {
+    pub(crate) fn find(&self, effect: &str, other: &str) -> Option<u32> {
         self.index.get([effect, "\t", other].concat().as_str()).copied()
     }
 }
@@ -533,6 +559,8 @@ struct Table {
     /// The genome build the file says its positions are on.
     build: Option<u8>,
     joint_rows: Option<JointRows>,
+    /// The version of the table that changed the score.
+    moves: Option<String>,
     blocks: Vec<Block>,
 }
 
@@ -637,7 +665,7 @@ fn read_table(
 ) -> Result<Option<Table>, String> {
     let unreadable = |error: io::Error| format!("Could not read score file '{}': {error}", path.display());
     let mut text = open_text(path).map_err(unreadable)?;
-    let (mut original_build, mut harmonized_build, mut id) = (None, None, None);
+    let (mut original_build, mut harmonized_build, mut id, mut moves) = (None, None, None, None);
     let mut line = String::new();
     let mut line_number = 0u64;
     loop {
@@ -656,6 +684,7 @@ fn read_table(
             Some(("genome_build", build)) => original_build = known_build(build),
             Some(("HmPOS_build", build)) => harmonized_build = known_build(build),
             Some(("pgs_id", value)) => id = Some(value.to_string()),
+            Some((MOVES_HEADER, value)) => moves = Some(value.to_string()),
             _ => {}
         }
     }
@@ -751,7 +780,7 @@ fn read_table(
     parsed.sort_by_key(|(first_line, _)| *first_line);
     let blocks: Vec<Block> = parsed.into_iter().map(|(_, block)| block).collect::<Result<_, _>>()?;
     let joint_rows = joint_rows(&names[0], &blocks);
-    Ok(Some(Table { names, build: harmonized_build.or(original_build), joint_rows, blocks }))
+    Ok(Some(Table { names, build: harmonized_build.or(original_build), joint_rows, moves, blocks }))
 }
 
 /// What `score`, the one score of a PGS Catalog file, lacks without its rows that weigh several variants

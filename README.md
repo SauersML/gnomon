@@ -56,6 +56,7 @@ you have not pushed.
 
 ```
 gnomon score PGS003725 path/to/genotypes              # polygenic scores
+gnomon adapt PGS003725 --sites chip.bim --panel 1000G --build 38 --out new   # a score for a chip's variants
 gnomon fit path/to/genotypes --components 10          # a PCA model
 gnomon project path/to/genotypes                      # samples on that model
 gnomon sex path/to/genotypes                          # each sample's sex

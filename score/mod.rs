@@ -1,3 +1,5 @@
+pub mod adapt;
+mod moves;
 pub mod blocks;
 pub(crate) mod budget;
 mod columns;

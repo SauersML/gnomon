@@ -16,8 +16,8 @@ use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{
-    RowMatch, Site, SiteAllele, UNSEEN, match_lone_row, names_no_alternate, names_no_single_other_allele, trimmed,
-    unseen_alleles,
+    RowMatch, Site, SiteAllele, UNSEEN, add_row, match_lone_row, names_no_alternate, names_no_single_other_allele,
+    trimmed,
 };
 use crate::score::unmatched::{EffectOnlyMatches, Rows, Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::{Factor, Weight};
@@ -305,20 +305,7 @@ impl<'w> Join<'w> {
                 let (effect, other) = &pairs[weight.pair as usize];
                 (&**effect, &**other)
             });
-            let one_allele = match batch.alleles.get(row) {
-                (UNSEEN, known) if known != UNSEEN => {
-                    written.extend(unseen_alleles(known, named).map(|allele| (record, allele, known)));
-                    true
-                }
-                (known, UNSEEN) if known != UNSEEN => {
-                    written.extend(unseen_alleles(known, named).map(|allele| (record, known, allele)));
-                    true
-                }
-                (first, second) => {
-                    written.push((record, first, second));
-                    false
-                }
-            };
+            let one_allele = add_row(&mut written, record, batch.alleles.get(row), named);
             sources.resize(written.len(), (row, one_allele));
         }
         let site = Site::new(&written, declared);
@@ -343,12 +330,7 @@ impl<'w> Join<'w> {
             let (decision, same_snp) = match decisions.iter().find(|(pair, ..)| *pair == weight.pair) {
                 Some(&(_, decision, same_snp)) => (decision, same_snp),
                 None => {
-                    let decision = match (site.match_row(effect, other), site.listed_twice()) {
-                        // A record that lists an ALT twice leaves its copies unknown, and so the REF's.
-                        (RowMatch::Scores(SiteAllele::Reference(_)), Some(_)) => RowMatch::Several,
-                        (RowMatch::Scores(allele), Some(twice)) if allele.variant() == twice => RowMatch::Several,
-                        (decision, _) => decision,
-                    };
+                    let decision = site.scored(effect, other);
                     // As the file names them: a row of one allele stands for whatever the scores put beside it.
                     let same_snp = same_snp((effect, other), rows.clone().map(|row| batch.alleles.get(row)));
                     decisions.push((weight.pair, decision, same_snp));
@@ -464,7 +446,7 @@ impl<'w> Join<'w> {
 /// for the score. The site holds both of the row's alleles then: the REF and an ALT, or two ALTs. `None`
 /// where that says nothing of the genome build: one side has no SNP there, or an allele it does not name,
 /// or the site holds the two alleles of the other strand.
-fn same_snp<'a>(row: (&str, &str), written: impl Iterator<Item = (&'a str, &'a str)>) -> Option<bool> {
+pub(crate) fn same_snp<'a>(row: (&str, &str), written: impl Iterator<Item = (&'a str, &'a str)>) -> Option<bool> {
     // One bit for each base, in an order that puts A opposite T and C opposite G.
     let base = |allele: &str| match allele.as_bytes() {
         b"A" => 0b0001u8,

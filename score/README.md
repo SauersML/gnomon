@@ -250,6 +250,63 @@ give the same file, and so does a `.bed` wherever its alleles read as the REF th
 declare (a `.bim` declares none). Rows left out as the score files are read, for want of
 a position or a weight, are in that warning instead.
 
+#### Genotypes that lack variants of a score
+
+A chip or an imputation panel lacks some of a score's variants, and their weight is lost. The lost ones are
+often common, and differ in frequency between ancestries, so some people's scores lose more than others'.
+`gnomon adapt` moves the weight of each missing variant to variants nearby that the genotypes have:
+
+```
+gnomon adapt PGS003725 --sites cohort.bim --panel all_hg38 --build 38 --out adapted/cohort
+gnomon score adapted/cohort.scores cohort
+```
+
+- `--sites` lists the variants that the genotypes have: a `.bim`, a `.pvar` or a VCF. The genotypes
+  themselves are not read, so one run serves everybody with that chip or imputation panel.
+- `--panel` is a set of whole genomes of people from several populations, such as the
+  [1000 Genomes files for PLINK 2](https://www.cog-genomics.org/plink/2.0/resources#phase3_1kg). Its `.psam` gives
+  each person's `Population` and `SuperPop`, and the parents `PAT` and `MAT` where families are in it. For
+  a VCF, a BCF or a PLINK 1 fileset, `--populations TABLE` names a table with these columns and `IID`.
+  Children of people in the panel are not used.
+- The panel, the list and the scores have to be on one genome build.
+
+The weight moves by the coefficients of the missing variant's regression on up to 16 variants within
+500,000 base pairs. Each population's mean is taken out first, so that a difference between populations is
+not taken for a link between two variants.
+
+A weight moves only where that helps people who were not used for the fit. The panel's people are split
+into five parts, and each part is predicted from the other four. The prediction has to come closer to the
+variant than leaving it out does in every ancestry group that has the variant. Otherwise the weight stays
+lost, and `PREFIX.missing.tsv` says so. `PREFIX.adapted.tsv` compares each score with the one that has all
+variants, in each ancestry group, before and after, also on people who were not used for the fit.
+
+Of a dominant or recessive row, only the half that counts copies moves.
+
+##### The table of neighbors
+
+`PREFIX.moves.tsv` holds all that the new scores are made from. It belongs to the panel and the list, not to a
+score, and other programs can use it. A row says that one copy of `neighbor_allele` stands for `weight` copies
+of `missing_allele`:
+
+| missing_id | missing_allele | missing_other_allele | neighbor_id | neighbor_allele | neighbor_other_allele | weight |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1:1030500 | G | A | 1:1005000 | T | C | 0.41250 |
+
+A missing variant has a row for each of its neighbors, and none if they do not predict it. A score that counts
+`missing_other_allele` takes the same rows with the opposite sign, unless the table has rows for that allele too, as
+at sites with several ALTs. For another score, give the table instead of the panel:
+
+```
+gnomon adapt PGS000018 --sites cohort.bim --moves adapted/cohort.moves.tsv --out adapted/second
+```
+
+It moves the weights of the variants that were missing from the scores the table was made for. So make the
+table for all scores that you will use.
+
+The table's SHA-256 is its version. Each new score names it in a line `#moves_sha256=`, and `gnomon score`
+prints it and writes `#MOVES SCORE TABLE_SHA256` above the results. Compare a person's score only with scores of
+the same version: another table, or the original score, has another zero.
+
 #### X, Y and MT
 
 Every format counts copies as `plink2 --score` does by default. A call of one allele, such as

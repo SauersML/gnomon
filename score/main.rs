@@ -1,4 +1,4 @@
-//! `gnomon score`: from its arguments to its files.
+//! `gnomon score` and `gnomon adapt`: from their arguments to their files.
 
 use clap::Args;
 use gnomon::adapt_plink2::GenomeBuild;
@@ -6,6 +6,7 @@ use gnomon::calls::{BedCalls, CallSource, PgenCalls, VariantCalls};
 use gnomon::files::{gcs_billing_project_from_env, get_shared_runtime, load_adc_credentials};
 use gnomon::output::{parse_out_prefix, prefixed_path};
 use gnomon::pipeline_error::PipelineError;
+use gnomon::score::adapt::{Source, adapt};
 use gnomon::score::blocks::BlockPartition;
 use gnomon::score::filesets::{genotype_table, strip_fileset_extension};
 use gnomon::score::genotype_convert::{
@@ -137,6 +138,93 @@ pub struct ScoreArgs {
     /// Write every weight that matched no variant, with the reason, to this file
     #[arg(long, value_name = "FILE")]
     pub unmatched_report: Option<PathBuf>,
+}
+
+#[derive(Args, Debug)]
+pub struct AdaptArgs {
+    /// A score file, a directory of score files, or PGS Catalog IDs separated by commas
+    #[arg(value_name = "SCORES")]
+    pub score: PathBuf,
+
+    /// The variants the genotypes have: a .bim, a .pvar or a VCF. Its calls, if any, are not read
+    #[arg(long, value_name = "FILE")]
+    pub sites: PathBuf,
+
+    /// Whole genomes of people from several populations: a PLINK 1 or PLINK 2 fileset, VCF or BCF
+    #[arg(long, value_name = "GENOTYPES", required_unless_present = "moves")]
+    pub panel: Option<PathBuf>,
+
+    /// Take the table that an earlier run made from a panel, PREFIX.moves.tsv, instead of a panel
+    #[arg(long, value_name = "TABLE", conflicts_with_all = ["panel", "populations"])]
+    pub moves: Option<PathBuf>,
+
+    /// Table of the panel's people with the columns IID, Population and SuperPop, and PAT and MAT
+    /// where it has families [default: the panel's .psam]
+    #[arg(long, value_name = "TABLE")]
+    pub populations: Option<PathBuf>,
+
+    /// Write PREFIX.scores/<SCORE>.txt, and with --panel PREFIX.moves.tsv, PREFIX.missing.tsv and
+    /// PREFIX.adapted.tsv
+    #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
+    pub out: PathBuf,
+
+    /// Genome build of the panel and the list: 37 or 38. Required for a PLINK 2 (.pgen) panel
+    #[arg(long, value_parser = GenomeBuild::parse)]
+    pub build: Option<GenomeBuild>,
+
+    /// Adapt a PGS Catalog file without its rows for an interaction, a haplotype or a diplotype
+    /// instead of refusing it
+    #[arg(long)]
+    pub leave_out_joint_rows: bool,
+}
+
+/// Runs `gnomon adapt`, and returns the path of the directory with the scores.
+pub fn run_adapt(args: &AdaptArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
+    gnomon::files::forget_remote_text();
+    gnomon::parallel::init_global_thread_pool();
+    let of_panel = ["moves.tsv", "missing.tsv", "adapted.tsv"].into_iter().filter(|_| args.panel.is_some());
+    for output in of_panel.chain(["scores"]) {
+        ensure_output_absent(&prefixed_path(&args.out, output))?;
+    }
+    let mut panel = args.panel.as_deref().map(|panel| open_panel(panel, args)).transpose()?;
+    let source = match (&mut panel, &args.moves) {
+        (Some((panel, populations)), _) => Source::Panel(&mut **panel, populations),
+        (None, Some(table)) => Source::Table(table),
+        (None, None) => return Err("Name a panel with --panel, or a table made from one with --moves.".into()),
+    };
+    let (paths, regions) = resolve_score_files(&args.score, &args.score.to_string_lossy(), &args.out)?;
+    let files = ScoreFiles {
+        paths: &paths,
+        regions: (!regions.is_empty()).then_some(&regions),
+        genome_build: args.build.map(|build| (build, "--build")),
+        leave_out_joint_rows: args.leave_out_joint_rows,
+    };
+    adapt(&files, &args.sites, source, &args.out)
+}
+
+/// Opens the panel at `path` for its calls, and says where its people's populations are.
+fn open_panel(path: &Path, args: &AdaptArgs) -> Result<(Box<dyn CallSource>, PathBuf), Box<dyn Error + Send + Sync>> {
+    let mut beside = None;
+    let panel: Box<dyn CallSource> = match require_input_format(path)? {
+        InputFormat::Plink => {
+            let tables = resolve_filesets(path)?;
+            if gnomon::files::is_pgen_path(&tables[0]) {
+                if args.build.is_none() {
+                    return Err(gnomon::files::PGEN_NEEDS_BUILD.into());
+                }
+                beside = Some(prefixed_path(&fileset_prefix(&tables[0]), "psam"));
+                Box::new(PgenCalls::open(&tables)?.hard_calls())
+            } else {
+                Box::new(BedCalls::open(&tables)?)
+            }
+        }
+        InputFormat::Vcf | InputFormat::Bcf => Box::new(VariantCalls::open(path)?.hard_calls()),
+        InputFormat::Dtc => return Err("--panel needs the genomes of many people, not a consumer (DTC) text file.".into()),
+    };
+    let populations = args.populations.clone().or(beside).ok_or(
+        "Only a .psam says which population each person of a panel is from. For this one, name a table with the columns IID, Population and SuperPop: --populations TABLE",
+    )?;
+    Ok((panel, populations))
 }
 
 fn inline_pgs_output_suffix(score_arg: &str) -> String {
