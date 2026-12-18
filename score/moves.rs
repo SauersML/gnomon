@@ -9,7 +9,7 @@
 use crate::calls::{SiteBatch, listed_variants};
 use crate::output::write_atomically;
 use crate::pipeline_error::PipelineError;
-use crate::score::site::{RowMatch, Site, SiteAllele, Strand, add_row, on_either_strand, on_other_strand};
+use crate::score::site::{BothWays, RowMatch, ScoreStrand, Site, SiteAllele, UNSEEN, add_row, on_other_strand};
 use crate::score::types::{chromosome_label, parse_chromosome_label};
 use crate::score::unmatched::Strands;
 use crate::score::weights::{Factor, MOVES_HEADER, Pairs, Weight, Weights};
@@ -35,21 +35,21 @@ pub(crate) struct BothStrands<'a> {
     pairs: &'a [(Box<str>, Box<str>)],
     /// Those pairs on the other strand, where they are single bases.
     turned: Vec<Option<(Box<str>, Box<str>)>>,
-    /// The strand of each score's rows that fit on both.
-    strands: Vec<Strand>,
+    /// The strand of each score's rows that do not show theirs.
+    strands: Vec<ScoreStrand>,
 }
 
 impl<'a> BothStrands<'a> {
-    /// The rows that fit on both strands are as written until [`Self::settle`] says otherwise.
+    /// The rows that do not show their strand are as written until [`Self::settle`] says otherwise.
     pub(crate) fn new(weights: &'a Weights) -> Self {
         let pairs = weights.pairs();
         let turned = pairs.iter().map(|(effect, other)| on_other_strand(effect, other)).collect();
-        Self { pairs, turned, strands: vec![Strand::default(); weights.names.len()] }
+        Self { pairs, turned, strands: weights.strands() }
     }
 
-    /// Settles each score's strand by its rows that fit on one strand alone.
+    /// Settles each score's strand by its rows that show theirs.
     pub(crate) fn settle(&mut self, strands: &[Strands]) {
-        self.strands = strands.iter().map(Strands::strand).collect();
+        self.strands.iter_mut().zip(strands).for_each(|(score, rows)| score.strand = rows.strand());
     }
 
     /// The alleles of a weight's row, as written and on the other strand.
@@ -60,17 +60,17 @@ impl<'a> BothStrands<'a> {
     }
 
     /// How a weight's row meets what `meets` looks in, as written and on the other strand.
-    fn both(&self, weight: &Weight, meets: impl Fn(&str, &str) -> RowMatch) -> (RowMatch, RowMatch) {
-        let ((effect, other), turned) = self.alleles(weight);
-        (meets(effect, other), turned.map_or(RowMatch::NoVariant, |(effect, other)| meets(effect, other)))
+    fn both(&self, weight: &Weight, meets: impl Fn(&str, &str) -> RowMatch) -> BothWays {
+        let (written, turned) = self.alleles(weight);
+        BothWays::new(written, turned, meets)
     }
 
     /// How a weight's row meets it on the strand that counts, and its alleles there.
     pub(crate) fn meet(&self, weight: &Weight, meets: impl Fn(&str, &str) -> RowMatch) -> (RowMatch, Alleles<'_>) {
-        let (as_written, as_turned) = self.both(weight, meets);
-        let met = on_either_strand(as_written, as_turned, self.strands[weight.column as usize]);
+        let both = self.both(weight, meets);
+        let met = both.on(self.strands[weight.column as usize]);
         let (written, turned) = self.alleles(weight);
-        (met, turned.filter(|_| met != as_written).unwrap_or(written))
+        (met, turned.filter(|_| met != both.written).unwrap_or(written))
     }
 }
 
@@ -259,10 +259,12 @@ impl Moves {
         for weight in held.iter().filter(|weight| weight.of_row()) {
             let listed = sites.site_of(weight, rows);
             let listed = listed.map(|site| rows.both(weight, |effect, other| site.scored(effect, other)));
-            let (written, turned) = listed
-                .filter(|met| *met != (RowMatch::NoVariant, RowMatch::NoVariant))
-                .unwrap_or_else(|| rows.both(weight, |effect, other| self.meets(weight.key(), effect, other)));
-            strands[weight.column as usize].add(written, turned);
+            let (row, whole) = match listed.filter(|row| !row.fits_nowhere()) {
+                Some(row) => (row, sites.rows(weight.key()).all(|(_, alleles, _)| alleles.0 != UNSEEN && alleles.1 != UNSEEN)),
+                None => (rows.both(weight, |effect, other| self.meets(weight.key(), effect, other)), true),
+            };
+            let score = weight.column as usize;
+            strands[score].add(weight.value(), &row, rows.strands[score], whole);
         }
         strands
     }
@@ -303,11 +305,13 @@ impl Moves {
         let used: Vec<bool> = weights
             .names
             .par_iter()
+            .zip(&weights.rows)
             .zip(&of_score)
-            .map(|(name, places)| {
-                let rows = self.rows(held, places, strands, sites, &neighbors);
+            .map(|((name, of_all), places)| {
+                let (rows, lost) = self.rows(held, places, strands, sites, &neighbors);
+                let lost = if of_all.weight > 0.0 { lost / of_all.weight } else { 0.0 };
                 write_atomically(&directory.join(format!("{name}.txt")), |writer| {
-                    write_score(writer, name, build.as_deref(), &self.sha256, &rows)
+                    write_score(writer, name, build.as_deref(), &self.sha256, lost, &rows)
                 })?;
                 Ok(!rows.is_empty())
             })
@@ -319,7 +323,8 @@ impl Moves {
         Ok(())
     }
 
-    /// The rows of the score whose weights are those of `held` at `places`.
+    /// The rows of the score whose weights are those of `held` at `places`, and the absolute weight that is
+    /// in none of them.
     fn rows<'s>(
         &self,
         held: &[Weight],
@@ -327,8 +332,9 @@ impl Moves {
         strands: &'s BothStrands<'_>,
         sites: &'s Sites,
         neighbors: &[Option<Listed<'s>>],
-    ) -> Vec<Row<'s>> {
+    ) -> (Vec<Row<'s>>, f64) {
         let mut rows = Vec::with_capacity(places.len());
+        let mut lost = 0.0;
         // What the alternate allele of each neighbour gains.
         let mut gains: AHashMap<Variant<'_>, f64> = AHashMap::new();
         for &index in places {
@@ -358,6 +364,8 @@ impl Moves {
                     let gain = sign * weight.share() * weight.value() * neighbor.weight;
                     *gains.entry((neighbor.key, listed.reference, listed.alternate)).or_default() += gain;
                 }
+            } else {
+                lost += weight.share() * weight.value().abs();
             }
         }
         for row in rows.iter_mut().filter(|row| row.counts == Counts::Copies && !row.whole_site) {
@@ -373,7 +381,7 @@ impl Moves {
             value,
         }));
         rows.sort_by_key(|row| (row.variant, row.reference));
-        rows
+        (rows, lost)
     }
 }
 
@@ -398,12 +406,20 @@ struct Row<'a> {
     value: f64,
 }
 
-fn write_score(writer: &mut impl Write, name: &str, build: Option<&str>, table: &str, rows: &[Row<'_>]) -> io::Result<()> {
+fn write_score(
+    writer: &mut impl Write,
+    name: &str,
+    build: Option<&str>,
+    table: &str,
+    lost: f64,
+    rows: &[Row<'_>],
+) -> io::Result<()> {
     writeln!(writer, "#pgs_id={name}")?;
     if let Some(build) = build {
         writeln!(writer, "{BUILD}{build}")?;
     }
     writeln!(writer, "#{MOVES_HEADER}={table}")?;
+    writeln!(writer, "#weight_lost={lost:.4}")?;
     writeln!(writer, "chr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\tis_dominant\tis_recessive")?;
     for row in rows {
         let ((chromosome, position), reference, alternate) = row.variant;

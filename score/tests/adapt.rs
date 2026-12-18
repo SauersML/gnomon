@@ -235,6 +235,7 @@ fn a_missing_variant_moves_to_the_neighbours_that_predict_it_and_no_other_does()
     assert!(apart.iter().all(|difference| (difference - apart[0]).abs() < 1e-3), "{apart:?}");
     let version = score("new.scores")?.lines().find_map(|line| line.strip_prefix("#moves_sha256=").map(str::to_string));
     let version = version.ok_or("the score does not name its table")?;
+    assert!(score("new.scores")?.contains(&format!("\n#weight_lost={still:.4}\n")), "{}", score("new.scores")?);
     let results = fs::read_to_string(with_suffix(&at("chip_result"), "sscore"))?;
     assert!(results.contains(&format!("\n#MOVES\tMADE_UP\t{version}\n")), "{results}");
     let without = sums(&at("kept.txt"), &at("chip"), &at("chip_without"))?;
@@ -257,7 +258,7 @@ fn an_a_t_row_follows_the_strand_of_its_score() -> TestResult {
     )?;
     let of_other = ["100\tA\tG\t3", "200\tA\tG\t1", "300\tA\tG\t1", "400\tA\tG\t1", "500\tA\tG\t1"];
     let turned = "7 of 7 variants were written on the other strand and were turned.";
-    let open = "3 of 7 variants were written on the other strand and were turned; 1 could not be decided and were left out";
+    let open = "3 of 7 variants were written on the other strand and were turned; 1 with 18.2% of its absolute weight could not be decided and were left out";
     for (as_written, expected_of_a_t, said) in [(0, Some("600\tT\tA\t2"), turned), (3, None, open)] {
         // The first rows are as the list has them; the others and the missing variant's are not.
         let mut score = String::from("#pgs_id=S\nchr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\n");

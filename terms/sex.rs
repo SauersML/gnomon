@@ -15,7 +15,7 @@ use crate::terms::sex_rows::Selection;
 
 #[derive(Debug, Error)]
 pub enum SexInferenceError {
-    #[error("genotype I/O error: {0}")]
+    #[error(transparent)]
     Genotypes(#[from] PipelineError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

@@ -6,7 +6,8 @@
 
 use super::bed::{MAGIC, clear_padding};
 use super::fetched::Fetched;
-use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch, of_file};
+use super::numbered::RowCalls;
+use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch};
 use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::files::ByteRangeSource;
 use crate::filters::FailedFilters;
@@ -51,13 +52,13 @@ impl Fetched {
         let mut start = [0u8; 20];
         if self.len >= start.len() as u64 {
             self.read_at(0, &mut start)
-                .map_err(|err| of_file(self.object.path(), err))?;
+                .map_err(|err| failed(self.object.path(), err))?;
             if let [_, _, 0x10 | 0x11, .., a, b, c, d, e, f, g, h] = start {
                 let first_record = u64::from_le_bytes([a, b, c, d, e, f, g, h]);
                 self.hold(std::iter::once(0..first_record.min(self.len)).collect())?;
             }
         }
-        PgenHeader::parse(self).map_err(|err| of_file(self.object.path(), err))
+        PgenHeader::parse(self).map_err(|err| failed(self.object.path(), err))
     }
 }
 
@@ -147,7 +148,7 @@ impl PgenCalls {
                 continue;
             };
             let source: Arc<dyn ByteRangeSource> = Arc::<Fetched>::clone(&fileset.pgen);
-            let of_pgen = PgenRecords::new(source, Arc::clone(header), people, alts).map_err(|err| of_file(path, err))?;
+            let of_pgen = PgenRecords::new(source, Arc::clone(header), people, alts).map_err(|err| failed(path, err))?;
             records.push(Some(of_pgen));
         }
         Ok((found, records))
@@ -157,6 +158,12 @@ impl PgenCalls {
     pub(super) fn stored_len(&self, row: &Row) -> usize {
         let header = &self.filesets[row.fileset as usize].header;
         header.as_ref().map_or(self.stride, |header| header.len_of(row.record))
+    }
+
+    /// Whether `row`'s record stores dosages.
+    pub(super) fn holds_dosages(&self, row: &Row) -> bool {
+        let header = &self.filesets[row.fileset as usize].header;
+        header.as_ref().is_some_and(|header| header.holds_dosages(row.record))
     }
 
     /// Where `row`'s calls lie when its file is a `.bed`.
@@ -178,7 +185,7 @@ impl PgenCalls {
                 match &fileset.header {
                     Some(header) => {
                         let places = header.places(row.record);
-                        ranges.extend(places.map_err(|err| of_file(path, of_variant(row.record, err)))?);
+                        ranges.extend(places.map_err(|err| failed(path, of_variant(row.record, err)))?);
                     }
                     None => ranges.push(self.bed_range(row)),
                 }
@@ -210,7 +217,7 @@ impl PgenCalls {
                     for (row, calls) in run.iter().zip(mine.chunks_exact_mut(width)) {
                         write(decoding.as_mut(), row, calls).map_err(|err| {
                             let path = self.filesets[number].pgen.object.path();
-                            of_file(path, of_variant(row.record, err))
+                            failed(path, of_variant(row.record, err))
                         })?;
                     }
                 }
@@ -224,6 +231,33 @@ impl PgenCalls {
         self.fetch(rows)?;
         self.decode(rows, records, codes, self.stride, |decoding, row, codes| {
             self.codes(decoding, row, Counted::Others, codes)
+        })
+    }
+
+    /// Reads `rows`, and has `write` put the copies of the REF of each into its `width` values of `out`.
+    pub(super) fn read_each(
+        &self,
+        rows: &[Row],
+        records: &[Records],
+        out: &mut [f64],
+        width: usize,
+        write: &(impl Fn(RowCalls<'_>, &mut [f64]) + Sync),
+    ) -> Result<(), PipelineError> {
+        self.fetch(rows)?;
+        self.decode(rows, records, out, width, |decoding, row, out| {
+            if self.holds_dosages(row) {
+                let mut digits = vec![0; self.samples.len()];
+                self.dosages(decoding, row, &mut digits)?;
+                for digits in digits.iter_mut().filter(|digits| **digits != i32::MIN) {
+                    *digits = (2 << 14) - *digits;
+                }
+                write(RowCalls::Dosages(&digits), out);
+            } else {
+                let mut codes = vec![0; self.stride];
+                self.codes(decoding, row, Counted::Others, &mut codes)?;
+                write(RowCalls::Codes(&codes), out);
+            }
+            Ok(())
         })
     }
 
@@ -301,8 +335,7 @@ impl CallSource for PgenCalls {
         found.sort();
         self.highest.clone_from(&found.chroms);
         self.failed_filters = std::mem::take(&mut found.failed_filters);
-        let header = |row: &Row| self.filesets[row.fileset as usize].header.as_ref();
-        let dosed = |row: &Row| !self.hard && header(row).is_some_and(|header| header.holds_dosages(row.record));
+        let dosed = |row: &Row| !self.hard && self.holds_dosages(row);
         // The records of a batch are in memory with its calls, and one with dosages may be far longer
         // than the hard calls read from it.
         let len = |row: &Row, dosages| {

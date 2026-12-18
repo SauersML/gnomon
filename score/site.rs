@@ -191,13 +191,25 @@ pub(crate) fn match_lone_row(effect_allele: &str, other_allele: &str, (first, se
     }
 }
 
-/// Which strand a score's rows are on, seen from the genotypes, where their alleles fit on both.
+/// Which strand a score's rows are on, seen from the genotypes, where they do not show it themselves.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Strand {
     #[default]
     Written,
     Other,
+    /// Its rows show both.
     Unknown,
+    /// None of its rows shows one.
+    Unshown,
+}
+
+/// What is known of the strand of all rows of a score.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ScoreStrand {
+    pub(crate) strand: Strand,
+    /// Whether the PGS Catalog looked up the other alleles that the score's rows do not name. Where it found
+    /// none, no variant known there has the effect allele as written.
+    pub(crate) looked_up: bool,
 }
 
 /// The alleles of a score row on the other strand, for a row that names single bases alone.
@@ -216,14 +228,76 @@ pub(crate) fn on_other_strand(effect_allele: &str, other_allele: &str) -> Option
     Some((across(effect_allele)?.into(), other))
 }
 
-/// How a score row meets a site that it meets as `written` and, turned to the other strand, as `turned`.
-/// One that fits both ways, as an A/T row does an A/T site, is on the `strand` of its score.
-pub(crate) fn on_either_strand(written: RowMatch, turned: RowMatch, strand: Strand) -> RowMatch {
-    match (written, turned, strand) {
-        (RowMatch::NoVariant, turned, _) => turned,
-        (written, RowMatch::NoVariant, _) | (written, _, Strand::Written) => written,
-        (_, turned, Strand::Other) => turned,
-        (_, _, Strand::Unknown) => RowMatch::EitherStrand,
+/// How a score row meets a site as its file has it, and on the other strand.
+///
+/// A row that names its other allele, or candidates for it, is on the strand on which its alleles fit. One
+/// that fits on both, as an A/T row does an A/T site, is on the strand of its score. So is a row that names
+/// no other allele, on whichever it fits: the genotypes need not name an allele that nobody has, so where a
+/// row's G is not at a site with a C, it can be the C on the other strand or the unseen G of a C>G.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BothWays {
+    pub(crate) written: RowMatch,
+    /// `None` for a row that names more than single bases, which is not turned.
+    turned: Option<RowMatch>,
+    names_other: bool,
+}
+
+impl BothWays {
+    /// How a row with these alleles `meets` a site, and with those it has on the other strand.
+    pub(crate) fn new(
+        (effect, other): (&str, &str),
+        turned: Option<(&str, &str)>,
+        meets: impl Fn(&str, &str) -> RowMatch,
+    ) -> Self {
+        Self {
+            written: meets(effect, other),
+            turned: turned.map(|(effect, other)| meets(effect, other)),
+            names_other: other != ".",
+        }
+    }
+
+    pub(crate) fn fits_nowhere(&self) -> bool {
+        self.written == RowMatch::NoVariant && self.turned.is_none_or(|turned| turned == RowMatch::NoVariant)
+    }
+
+    /// Whether a fit on one strand alone shows that the row is on it.
+    fn shows_strand(&self, score: ScoreStrand) -> bool {
+        self.names_other || score.looked_up
+    }
+
+    /// The one strand on which the row fits, if it speaks for the strand of its `score`. At a site whose
+    /// record names both alleles, as `whole` says, a row without an other allele does too.
+    pub(crate) fn speaks_for(&self, score: ScoreStrand, whole: bool) -> Option<Strand> {
+        match (self.written, self.turned?) {
+            _ if !whole && !self.shows_strand(score) => None,
+            (RowMatch::Scores(_), RowMatch::NoVariant) => Some(Strand::Written),
+            (RowMatch::NoVariant, RowMatch::Scores(_)) => Some(Strand::Other),
+            _ => None,
+        }
+    }
+
+    /// Whether the row counts by the strand of its `score`.
+    pub(crate) fn follows(&self, score: ScoreStrand) -> bool {
+        self.turned.is_some_and(|turned| match (self.written, turned) {
+            (RowMatch::NoVariant, RowMatch::NoVariant) => false,
+            (RowMatch::NoVariant, _) | (_, RowMatch::NoVariant) => !self.shows_strand(score),
+            _ => true,
+        })
+    }
+
+    /// How the row meets the site on the strand that counts.
+    pub(crate) fn on(&self, score: ScoreStrand) -> RowMatch {
+        let Some(turned) = self.turned else {
+            return self.written;
+        };
+        match (self.written, turned, score.strand) {
+            (RowMatch::NoVariant, turned, _) if self.shows_strand(score) => turned,
+            (written, RowMatch::NoVariant, _) if self.shows_strand(score) => written,
+            (written, RowMatch::NoVariant, Strand::Unknown | Strand::Unshown) => written,
+            (_, _, Strand::Unknown) | (RowMatch::NoVariant, _, Strand::Unshown) => RowMatch::EitherStrand,
+            (written, _, Strand::Written | Strand::Unshown) => written,
+            (_, turned, Strand::Other) => turned,
+        }
     }
 }
 
@@ -274,7 +348,7 @@ pub(crate) enum RowMatch {
     /// They are more than one allele of the site, or not the same one in every reading of it, so
     /// which the row scores is unknown.
     Several,
-    /// They fit as written and on the other strand, and which strand the score is on is unknown.
+    /// They fit on the other strand, do not show that they are on it, and the score's strand is unknown.
     EitherStrand,
 }
 
@@ -553,7 +627,7 @@ mod tests {
     /// The first ten rows of PGS000041 without an inferred other allele, and what Ensembl has at their places
     /// on GRCh38: the REF and its ALTs.
     #[test]
-    fn rows_of_a_published_score_fit_on_the_other_strand_alone() {
+    fn a_row_without_an_other_allele_is_turned_with_its_score_or_where_none_was_found_for_it() {
         for (id, effect, reference, alternates, allele) in [
             ("rs7765379", "C", "T", &["G"][..], SiteAllele::Alternate(0)),
             ("rs9357152", "C", "A", &["G"], SiteAllele::Alternate(0)),
@@ -568,13 +642,19 @@ mod tests {
         ] {
             let rows: Vec<(usize, &str, &str)> = alternates.iter().map(|&alternate| (0, reference, alternate)).collect();
             let site = Site::new(&rows, true);
-            let written = site.scored(effect, ".");
-            let (effect, other) = on_other_strand(effect, ".").expect("a single base");
-            let turned = site.scored(&effect, &other);
-            assert_eq!((written, turned), (RowMatch::NoVariant, RowMatch::Scores(allele)), "{id}");
-            for strand in [Strand::Written, Strand::Other, Strand::Unknown] {
-                assert_eq!(on_either_strand(written, turned, strand), turned, "{id}");
+            let (complement, other) = on_other_strand(effect, ".").expect("a single base");
+            let met = BothWays::new((effect, "."), Some((&complement, &other)), |effect, other| site.scored(effect, other));
+            for (strand, alone) in [
+                (Strand::Written, RowMatch::NoVariant),
+                (Strand::Other, RowMatch::Scores(allele)),
+                (Strand::Unknown, RowMatch::EitherStrand),
+                (Strand::Unshown, RowMatch::EitherStrand),
+            ] {
+                assert_eq!(met.on(ScoreStrand { strand, looked_up: false }), alone, "{id}");
+                assert_eq!(met.on(ScoreStrand { strand, looked_up: true }), RowMatch::Scores(allele), "{id}");
             }
+            let score = ScoreStrand::default();
+            assert_eq!((met.speaks_for(score, true), met.speaks_for(score, false)), (Some(Strand::Other), None), "{id}");
         }
         assert_eq!(on_other_strand("A", "G/C"), Some(("T".into(), "C/G".into())));
         assert!(on_other_strand("AC", ".").is_none() && on_other_strand("A", "AC").is_none() && on_other_strand("A", "N").is_none());

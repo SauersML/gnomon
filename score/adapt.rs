@@ -11,9 +11,10 @@
 //! taken out before anything is fitted.
 //!
 //! The panel's people are split into [`PARTS`] parts, and each part is predicted by a regression on the
-//! others. A weight moves only where that comes closer to the variant than leaving it out does, in every
-//! ancestry group that has the variant. What then moves is fitted on everybody. The scores that the
-//! report compares are those of the predicted parts, so nobody is in the regression that they judge.
+//! others. A weight moves only where that comes closer to the variant than leaving it out does, over all
+//! ancestry groups together. Asking it of every group leaves many weights behind for a group that hardly has
+//! the variant, and the scores of all groups lose by that. What then moves is fitted on everybody. The scores
+//! that the report compares are those of the predicted parts, so nobody is in the regression that they judge.
 
 use crate::assembly::SharedSnps;
 use crate::calls::{CallSource, Calls, Chrom, Positions, Sample, SiteBatch};
@@ -49,8 +50,10 @@ const MOST_NEIGHBORS: usize = 16;
 /// The least sum of squares that a variant needs in the people a regression is fitted on: about as many
 /// people have its rarer allele.
 const LEAST_SQUARES: f32 = 5.0;
-/// The same for an ancestry group that judges a prediction.
+/// The same for an ancestry group whose correlation the report gives.
 const LEAST_JUDGED: f64 = 2.0;
+/// The share of a variant's squares that its prediction has to stay under to move its weight.
+const MOST_MISSED: f64 = 0.98;
 /// The fewest people a panel needs.
 const LEAST_PEOPLE: usize = 100;
 /// The panel's rows that are read at once, and the variants that are held before a round of regressions.
@@ -85,8 +88,8 @@ pub fn adapt(files: &ScoreFiles, sites: &Path, source: Source<'_>, out: &Path) -
     let (table, of_scores) = match source {
         Source::Table(table) => {
             let table = Moves::read(table)?;
+            strands.settle(&table.strands(held, &strands, &sites));
             let of_scores = table.strands(held, &strands, &sites);
-            strands.settle(&of_scores);
             (table, of_scores)
         }
         Source::Panel(panel, populations) => {
@@ -118,7 +121,7 @@ pub fn adapt(files: &ScoreFiles, sites: &Path, source: Source<'_>, out: &Path) -
         }
     };
     let scores = weights.names.iter().zip(&weights.rows).zip(&of_scores);
-    report_strands(scores.map(|((name, rows), strands)| (name, rows.count, strands)));
+    report_strands(scores.map(|((name, rows), strands)| (name, rows, strands)));
     let directory = prefixed_path(out, "scores");
     table.write_scores(&weights, held, &strands, &sites, build, &directory)?;
     Ok(directory)
@@ -281,7 +284,7 @@ impl Place {
 enum Fate {
     /// It stays where it is: the genotypes have its variant.
     Stays,
-    /// Its alleles fit on both strands, and which its score is on is unknown.
+    /// Its alleles do not show which strand they are on, and its score's is unknown.
     StrandUnknown,
     /// The panel does not have the variant either.
     NotInPanel,
@@ -666,11 +669,10 @@ impl<'a> Fit<'a> {
         }
         let squares = people.by_group(doses.iter().map(|dose| dose * dose));
         let missed = people.by_group(doses.iter().zip(&predicted).map(|(dose, predicted)| (dose - predicted).powi(2)));
-        let judges: Vec<usize> = (0..people.groups.len()).filter(|&group| squares[group] >= LEAST_JUDGED).collect();
-        let mut correlations = vec![None; people.groups.len()];
-        let all = people.correlations(&doses, &predicted);
-        judges.iter().for_each(|&group| correlations[group] = Some(all[group]).filter(|value| value.is_finite()));
-        if judges.is_empty() || judges.iter().any(|&group| missed[group] >= squares[group]) {
+        let correlations = people.correlations(&doses, &predicted).into_iter().zip(&squares);
+        let correlations =
+            correlations.map(|(value, &squares)| Some(value).filter(|value| squares >= LEAST_JUDGED && value.is_finite())).collect();
+        if missed.iter().sum::<f64>() >= MOST_MISSED * squares.iter().sum::<f64>() {
             return Prediction { correlations, ..Prediction::default() };
         }
         let onto = fit(PARTS);

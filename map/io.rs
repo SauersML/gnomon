@@ -31,10 +31,11 @@ impl GenotypeDataset {
     /// Opens the genotypes at `path`, local or remote: PLINK filesets by any of their files or by their
     /// prefix, a VCF or BCF file, or a directory of either.
     pub fn open(path: &Path, genome_build: Option<GenomeBuild>) -> Result<Self, PipelineError> {
+        let directory = path.is_dir().then_some(path);
         Ok(match named(path)? {
-            Named::Bed(prefixes) => Self::Fileset(FilesetDataset::of_beds(&prefixes, path.is_dir().then_some(path))?),
+            Named::Bed(prefixes) => Self::Fileset(FilesetDataset::of_beds(&prefixes, directory)?),
             Named::Pgen(_) if genome_build.is_none() => return Err(PipelineError::Io(PGEN_NEEDS_BUILD.to_string())),
-            Named::Pgen(prefix) => Self::Fileset(FilesetDataset::of_pgen(&prefix)?),
+            Named::Pgen(prefixes) => Self::Fileset(FilesetDataset::of_pgens(&prefixes, directory)?),
             Named::Variants(path) => Self::Variants(VcfLikeDataset::open(&path)?),
         })
     }

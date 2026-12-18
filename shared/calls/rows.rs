@@ -18,20 +18,6 @@ pub(super) fn failed(path: &Path, message: impl Display) -> PipelineError {
     PipelineError::Io(format!("'{}': {message}", path.display()))
 }
 
-/// `err`, of a reader that does not know the file's name, with it.
-pub(super) fn of_file(path: &Path, err: PipelineError) -> PipelineError {
-    failed(path, message(err))
-}
-
-fn message(err: PipelineError) -> String {
-    match err {
-        PipelineError::Compute(message)
-        | PipelineError::Io(message)
-        | PipelineError::NotFound(message)
-        | PipelineError::Producer(message) => message,
-    }
-}
-
 /// Keeps the `people` the file at `path` lists, or checks that they are those `kept` from the
 /// filesets before it, in their order. A file may leave out a sex that another states.
 pub(super) fn agree(

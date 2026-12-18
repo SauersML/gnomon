@@ -32,7 +32,7 @@ version of the table that it was changed by.
 `PREFIX.matched.tsv` says how much of each score the genotypes hold, whoever is in them: `#score`,
 `rows_matched`, `rows_unmatched`, `unmatched_weight_share`, the share of the score's total
 absolute weight in the unmatched rows, `rows_turned`, the rows read on the other strand, and
-`rows_strand_unknown`, those left out because both strands fit and nothing tells which is meant.
+`rows_strand_unknown`, those left out because nothing tells which strand they are on.
 
 `--unmatched-report FILE` has one row per weight that joined no variant: `#score`,
 `variant_id`, `effect_allele`, `other_allele`, `reason` and `alleles_seen` (`.` for none).
@@ -40,7 +40,8 @@ absolute weight in the unmatched rows, `rows_turned`, the rows read on the other
 ## `adapt`
 
 `PREFIX.scores/<SCORE>.txt` is each score for the listed variants alone, as a PGS Catalog file. `gnomon score`
-takes the directory as its score files. The other files are written with `--panel`.
+takes the directory as its score files. Its line `#weight_lost=` gives the share of the original score's total
+absolute weight that is not in it. The other files are written with `--panel`.
 
 `PREFIX.moves.tsv` has one row per missing variant and neighbor, below a line `#genome_build=`.
 
@@ -55,7 +56,7 @@ takes the directory as its score files. The other files are written with `--pane
 | Column | Meaning |
 | --- | --- |
 | `missing_id`, `missing_allele`, `missing_other_allele` | As in the table of neighbors |
-| `status` | `moved`, `not_predicted` when its neighbors do not help in every group, `not_in_panel`, or `strand_unknown` when its alleles fit on both strands and the score's other rows do not say which |
+| `status` | `moved`, `not_predicted` when its neighbors do not help, `not_in_panel`, or `strand_unknown` when neither its alleles nor the score's other rows say which strand it is on |
 | `neighbors` | How many variants its weight moved to |
 | `constant` | The copies that remain for a person with none of the neighbors' counted alleles, on average over the panel |
 | `correlation_<GROUP>` | Correlation of the predicted with the true copies within populations, in people who were not used for the fit; `NA` where the group hardly has the variant |

@@ -6,7 +6,7 @@
 //! positional reads on the pool, from a remote one with a request for each stretch of them.
 
 use super::fetched::Fetched;
-use super::rows::{Keep, Row, Rows, Table, agree, failed, for_each_text, next_batch, of_file};
+use super::rows::{Keep, Row, Rows, Table, agree, failed, for_each_text, next_batch};
 use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::files::ByteRangeSource;
 use crate::pipeline_error::PipelineError;
@@ -52,7 +52,7 @@ impl BedCalls {
             agree(&mut samples, fam, people)?;
             let bed = Fetched::open(&member("bed"))?;
             let mut magic = [0u8; MAGIC.len()];
-            bed.read_at(0, &mut magic).map_err(|err| of_file(bed.object.path(), err))?;
+            bed.read_at(0, &mut magic).map_err(|err| failed(bed.object.path(), err))?;
             if magic != MAGIC {
                 return Err(failed(
                     bed.object.path(),
@@ -158,7 +158,7 @@ impl BedCalls {
             let start = self.offset(first);
             let place = |row: &Row| (self.offset(row) - start) as usize;
             let len = place(&run[taken - 1]) + stride;
-            let unread = |err| of_file(bed.object.path(), err);
+            let unread = |err: PipelineError| failed(bed.object.path(), err);
             if len == mine.len() {
                 bed.read_at(start, mine).map_err(unread)?;
                 continue;

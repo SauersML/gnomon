@@ -6,6 +6,7 @@ use super::progress::StageProgress;
 use crate::calls::Progress as FileProgress;
 use faer::MatMut;
 use rayon::prelude::*;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Largest streamed variant tile. On 250k-sample PLINK microarray data, 512
@@ -82,13 +83,27 @@ impl<'t> Blocks<'t> {
         count: usize,
         write: impl Fn(usize, &mut [f64]) + Sync,
     ) -> Result<(), HwePcaError> {
+        let people = self.people;
+        self.add_some(count, |variants, values| {
+            values
+                .par_chunks_mut(people)
+                .enumerate()
+                .for_each(|(at, copies)| write(variants.start + at, copies));
+            Ok(())
+        })
+    }
+
+    /// Adds `count` variants, of which `write` puts as many at a time into their place as a block takes.
+    pub fn add_some(
+        &mut self,
+        count: usize,
+        mut write: impl FnMut(Range<usize>, &mut [f64]) -> Result<(), HwePcaError>,
+    ) -> Result<(), HwePcaError> {
         let mut done = 0;
         while done < count {
             let more = (count - done).min(self.width - self.filled);
-            self.values[self.filled * self.people..][..more * self.people]
-                .par_chunks_mut(self.people)
-                .enumerate()
-                .for_each(|(at, copies)| write(done + at, copies));
+            let place = &mut self.values[self.filled * self.people..][..more * self.people];
+            write(done..done + more, place)?;
             done += more;
             self.filled += more;
             if self.filled == self.width {

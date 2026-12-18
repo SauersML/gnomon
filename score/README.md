@@ -130,12 +130,19 @@ as it would on the genotypes' strand.
 
 An A/T or C/G row fits on both strands, so its alleles do not say which it is on. The score's other
 rows do: with up to a quarter of them on the other strand, it is taken as written, and from three
-quarters on it is turned. In between nothing tells, and it is left out. PGS000041 seems to be such a
-score: beside 1,138 rows that show they are as written, the PGS Catalog found no other allele for 912,
-and the first ten of these are all on the other strand. The same holds for a row without a single
-other allele where the site has both its effect allele and the complement.
+quarters on it is turned. In between nothing tells, and it is left out.
 
-The run says how many variants were turned and how many were left out for this, and `.matched.tsv` says
+A row that names no other allele follows its score too, even if it fits on one strand alone. Genotypes need
+not name an allele that nobody has: where the row's G is not among the alleles of a site with a C, it
+can be that C on the other strand, or the G of a C>G variant that nobody here carries. In a score that is as
+written it is not turned. Where the score's other rows show no strand, or both, it counts only if it fits as
+written and is left out otherwise.
+The exception is a PGS Catalog file whose missing other alleles the Catalog looked up (`hm_inferOtherAllele`).
+A row for which it found none has an effect allele that is not known there as written, so that row is turned
+by itself where it fits on the other strand alone. PGS000041 is such a score: 1,138 of its rows are as written,
+and the Catalog found no other allele for 912, of which the first ten are all on the other strand.
+
+The run says how many variants were turned, and how many were left out for this with their share of the score's weight, and `.matched.tsv` says
 it for each score. The share is that among the rows the genotypes hold, so a score with a share close to
 one of the limits can count its A/T and C/G rows with one cohort and not with another.
 
@@ -271,10 +278,12 @@ The weight moves by the coefficients of the missing variant's regression on up t
 not taken for a link between two variants.
 
 A weight moves only where that helps people who were not used for the fit. The panel's people are split
-into five parts, and each part is predicted from the other four. The prediction has to come closer to the
-variant than leaving it out does in every ancestry group that has the variant. Otherwise the weight stays
-lost, and `PREFIX.missing.tsv` says so. `PREFIX.adapted.tsv` compares each score with the one that has all
-variants, in each ancestry group, before and after, also on people who were not used for the fit.
+into five parts, and each part is predicted from the other four. Over all ancestry groups together, the
+prediction has to come closer to the variant than leaving it out does, by 2 % of its variance or more.
+Otherwise the weight stays lost, and `PREFIX.missing.tsv` says so. It also gives the correlation in each
+ancestry group, where one that the neighbors serve badly shows. `PREFIX.adapted.tsv` compares each score with
+the one that has all variants, in each ancestry group, before and after, also on people who were not used for
+the fit.
 
 Of a dominant or recessive row, only the half that counts copies moves.
 

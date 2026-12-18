@@ -237,25 +237,27 @@ struct LeftOut {
     sites: u64,
     /// Whose calls they are, a bit each, where that is told.
     people: Vec<u64>,
-    examples: Vec<String>,
+    /// Each with the number of the row that it is at or comes ahead of.
+    examples: Vec<(usize, String)>,
 }
 
 impl LeftOut {
     const EXAMPLES: usize = 5;
 
-    fn add(&mut self, calls: u64, site: impl FnOnce() -> String) {
+    /// Adds a site at row number `row`, or ahead of it.
+    fn add(&mut self, calls: u64, row: usize, site: impl FnOnce() -> String) {
         if calls == 0 {
             return;
         }
         self.calls += calls;
         self.sites += 1;
         if self.examples.len() < Self::EXAMPLES {
-            self.examples.push(site());
+            self.examples.push((row, site()));
         }
     }
 
     /// Adds a site where the calls of `people` are left out.
-    fn add_of(&mut self, people: &[u32], site: impl FnOnce() -> String) {
+    fn add_of(&mut self, people: &[u32], row: usize, site: impl FnOnce() -> String) {
         for &person in people {
             let (word, bit) = (person as usize / 64, person % 64);
             if self.people.len() <= word {
@@ -263,7 +265,7 @@ impl LeftOut {
             }
             self.people[word] |= 1 << bit;
         }
-        self.add(people.len() as u64, site);
+        self.add(people.len() as u64, row, site);
     }
 
     /// How many people have such a call.
@@ -271,14 +273,17 @@ impl LeftOut {
         self.people.iter().map(|bits| bits.count_ones()).sum()
     }
 
-    fn merge(&mut self, later: Self) {
-        self.calls += later.calls;
-        self.sites += later.sites;
-        if self.people.len() < later.people.len() {
-            self.people.resize(later.people.len(), 0);
+    /// Adds those of a part that has `before` rows ahead of it. Sites ahead of its rows may be here already.
+    fn merge(&mut self, part: Self, before: usize) {
+        self.calls += part.calls;
+        self.sites += part.sites;
+        if self.people.len() < part.people.len() {
+            self.people.resize(part.people.len(), 0);
         }
-        self.people.iter_mut().zip(&later.people).for_each(|(bits, later)| *bits |= later);
-        self.examples.extend(later.examples);
+        self.people.iter_mut().zip(&part.people).for_each(|(bits, part)| *bits |= part);
+        self.examples.extend(part.examples.into_iter().map(|(row, site)| (before + row, site)));
+        // A site ahead of a row stays ahead of the row's own.
+        self.examples.sort_by_key(|&(row, _)| row);
         self.examples.truncate(Self::EXAMPLES);
     }
 
@@ -287,7 +292,7 @@ impl LeftOut {
         if self.calls == 0 {
             return;
         }
-        let examples = self.examples.join(", ");
+        let examples = self.examples.iter().map(|(_, site)| &site[..]).collect::<Vec<_>>().join(", ");
         let people = match self.of_people() {
             0 => String::new(),
             people => format!(" of {people} person(s)"),
@@ -511,15 +516,16 @@ impl<'p> PartReader<'p> {
     /// Notes what the row added last, which is at `pos`, lacks, and the positions it covers.
     fn note(&mut self, pos: u32, wanted: bool, covers: Range<usize>, missing: Missing) {
         let Part { runs, pos: rows, beyond, shares, without_data, failed_filters, blocks, .. } = &mut self.part;
+        let row = rows.len() - 1;
         if wanted {
             let chrom = &runs.last().expect("the record's chromosome has a run").chrom;
-            beyond.add(missing.beyond, || format!("{chrom}:{pos}"));
-            shares.add(missing.shares, || format!("{chrom}:{pos}"));
-            without_data.add_of(&missing.without_data, || format!("{chrom}:{pos}"));
+            beyond.add(missing.beyond, row, || format!("{chrom}:{pos}"));
+            shares.add(missing.shares, row, || format!("{chrom}:{pos}"));
+            without_data.add_of(&missing.without_data, row, || format!("{chrom}:{pos}"));
             failed_filters.add(&missing.filters);
         }
         if !covers.is_empty() {
-            blocks.push(Block { row: rows.len() - 1, wanted, covers, missing });
+            blocks.push(Block { row, wanted, covers, missing });
         }
     }
 
@@ -1631,6 +1637,7 @@ impl VariantCalls {
         };
         let mut giving = Giving {
             held: Held::default(),
+            rows: 0,
             people,
             budget,
             visit,
@@ -1715,6 +1722,8 @@ struct Covering {
 /// What a pass gives of the parts it reads, in batches.
 struct Giving<'v> {
     held: Held,
+    /// How many rows of the parts are behind.
+    rows: usize,
     people: usize,
     budget: usize,
     visit: &'v mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
@@ -1735,8 +1744,10 @@ struct Giving<'v> {
 
 impl Giving<'_> {
     fn take(&mut self, mut part: Part) -> Result<(), PipelineError> {
+        let before = self.rows;
         if self.passes_whole(&part) {
             self.held.give(self.people, self.visit)?;
+            self.rows += part.pos.len();
             self.chrom = part.runs.pop().map(|run| run.chrom);
             let numbers = part.leads.iter().scan(0u32, |leads, &lead| {
                 *leads += u32::from(lead);
@@ -1752,9 +1763,9 @@ impl Giving<'_> {
         } else {
             self.gather(&mut part)?;
         }
-        self.beyond.merge(part.beyond);
-        self.shares.merge(part.shares);
-        self.without_data.merge(part.without_data);
+        self.beyond.merge(part.beyond, before);
+        self.shares.merge(part.shares, before);
+        self.without_data.merge(part.without_data, before);
         self.failed_filters.merge(&part.failed_filters);
         Ok(())
     }
@@ -1791,6 +1802,7 @@ impl Giving<'_> {
                     calls.push(&part.calls, row, self.people);
                     self.blocks.push(Covering { covers, calls, missing });
                 }
+                self.rows += 1;
             }
         }
         Ok(())
@@ -1823,9 +1835,9 @@ impl Giving<'_> {
                     continue;
                 };
                 let site = || format!("{chrom}:{position}");
-                self.beyond.add(block.missing.beyond, site);
-                self.shares.add(block.missing.shares, site);
-                self.without_data.add_of(&block.missing.without_data, site);
+                self.beyond.add(block.missing.beyond, self.rows, site);
+                self.shares.add(block.missing.shares, self.rows, site);
+                self.without_data.add_of(&block.missing.without_data, self.rows, site);
                 self.failed_filters.add(&block.missing.filters);
                 self.push(position, (base, "."), true, &block.calls, 0)?;
             }
@@ -2350,13 +2362,24 @@ mod tests {
                 assert!(said.len() == notes.len() && said.iter().zip(notes).all(|(said, note)| said.starts_with(note)), "{said:?}");
             }
         }
-        // Whose calls they are is told once each, whichever part of the file has them.
-        let (mut left_out, mut later) = (LeftOut::default(), LeftOut::default());
-        left_out.add_of(&[3], || "1:100".to_string());
-        later.add_of(&[3, 64, 200], || "1:200".to_string());
-        later.add_of(&[], || unreachable!("a site where nobody is left out"));
-        left_out.merge(later);
-        assert_eq!((left_out.calls, left_out.sites, left_out.of_people()), (4, 2, 3));
+    }
+
+    /// Whose calls are left out is told once each, whichever part of the file has them. The examples are
+    /// the first sites, those that a block gives ahead of a part's rows among them.
+    #[test]
+    fn the_sites_left_out_are_told_in_their_order() {
+        let (mut left_out, mut part) = (LeftOut::default(), LeftOut::default());
+        left_out.add_of(&[3], 4, || "1:100".to_string());
+        left_out.add_of(&[3], 12, || "1:250".to_string());
+        part.add_of(&[3, 64, 200], 1, || "1:200".to_string());
+        part.add_of(&[], 1, || unreachable!("a site where nobody is left out"));
+        for (row, site) in [(2, "1:260"), (3, "1:270"), (4, "1:280")] {
+            part.add_of(&[64], row, || site.to_string());
+        }
+        left_out.merge(part, 10);
+        assert_eq!((left_out.calls, left_out.sites, left_out.of_people()), (8, 6, 3));
+        let examples: Vec<&str> = left_out.examples.iter().map(|(_, site)| &site[..]).collect();
+        assert_eq!(examples, ["1:100", "1:200", "1:250", "1:260", "1:270"]);
     }
 
     /// Where the header calls GP phred-scaled, as callers of single genomes write it, a person counts by

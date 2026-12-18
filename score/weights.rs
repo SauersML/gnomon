@@ -13,6 +13,7 @@
 use crate::assembly::GenomeBuild;
 use crate::assembly::{Known, Reach, SharedSnps};
 use crate::score::exact::{WeightSpan, read_decimal};
+use crate::score::site::ScoreStrand;
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
 use crate::score::unmatched::{Rows, Unmatched};
 use ahash::AHashMap;
@@ -109,6 +110,8 @@ pub(crate) struct Weights {
     pub(crate) spans: Vec<WeightSpan>,
     /// For `--unmatched-report`, the weights left out here that have a position.
     pub(crate) left_out: Vec<(Weight, Unmatched)>,
+    /// Whether the PGS Catalog looked up the other alleles that a score's file lacks.
+    looked_up: Vec<bool>,
     /// The scores whose region holds none of their weights.
     pub(crate) empty_regions: Vec<String>,
     builds: Vec<FileBuild>,
@@ -167,6 +170,7 @@ impl Weights {
         let mut all = Self {
             rows: vec![Rows::default(); names.len()],
             spans: vec![WeightSpan::default(); names.len()],
+            looked_up: vec![false; names.len()],
             ..Self::default()
         };
         for (path, table) in &mut tables {
@@ -174,6 +178,8 @@ impl Weights {
             all.moves.extend(table.moves.take().map(|version| (table.names[0].clone(), version)));
             let columns: Vec<u32> = table.names.iter().map(|name| columns[name.as_str()]).collect();
             all.builds.push(FileBuild { path: path.clone(), build: table.build, scores: columns.clone() });
+            let looked_up = table.blocks.iter().any(|block| block.looked_up);
+            columns.iter().for_each(|&column| all.looked_up[column as usize] = looked_up);
             for block in &mut table.blocks {
                 let pairs: Vec<u32> =
                     block.pairs.pairs.iter().map(|(effect, other)| all.pairs.id(effect, other)).collect();
@@ -270,6 +276,11 @@ impl Weights {
     /// none, and `A/G` where it lists candidates.
     pub(crate) fn pairs(&self) -> &[(Box<str>, Box<str>)] {
         &self.pairs.pairs
+    }
+
+    /// What the files say of the strand of each score's rows.
+    pub(crate) fn strands(&self) -> Vec<ScoreStrand> {
+        self.looked_up.iter().map(|&looked_up| ScoreStrand { looked_up, ..ScoreStrand::default() }).collect()
     }
 
     /// Tells the user what was left out.
@@ -576,6 +587,8 @@ struct Block {
     left_out: Vec<(Weight, Unmatched)>,
     pairs: Pairs,
     skipped: Skipped,
+    /// Whether a row has an other allele that the PGS Catalog looked up.
+    looked_up: bool,
     /// For each of [`JOINT`], its rows and the sum of their absolute weights.
     joint: [(u64, f64); JOINT.len()],
     /// The sum of the absolute weights of all rows, in a file with one of those columns.
@@ -606,6 +619,8 @@ struct Catalog {
     effect: usize,
     weight: usize,
     other: Option<usize>,
+    /// The other alleles that the PGS Catalog looked up for a score without that column.
+    looked_up: Option<usize>,
     description: Option<usize>,
     dominant: Option<usize>,
     recessive: Option<usize>,
@@ -721,11 +736,13 @@ fn read_table(
                 }
                 _ => vec![harmonized],
             };
+            let other = find("other_allele");
             let catalog = Catalog {
                 positions: positions.into_iter().flatten().collect(),
                 effect: required("effect_allele")?,
                 weight: required("effect_weight")?,
-                other: find("other_allele").or_else(|| find("hm_inferOtherAllele")),
+                other,
+                looked_up: if other.is_none() { find("hm_inferOtherAllele") } else { None },
                 description: find("variant_description"),
                 dominant: find("is_dominant"),
                 recessive: find("is_recessive"),
@@ -856,6 +873,7 @@ impl Reader<'_> {
                         continue;
                     }
                 }
+                block.looked_up |= catalog.looked_up.and_then(|column| fields.get(column)).is_some_and(|text| !text.is_empty());
                 inheritance = catalog.inheritance(&fields).ok_or_else(|| {
                     format!("Score file '{}' line {line_number}: the row is both dominant and recessive.", self.path.display())
                 })?;
@@ -986,6 +1004,7 @@ impl Catalog {
         field(self.weight).ok_or("no effect_weight")?;
         let other = self
             .other
+            .or(self.looked_up)
             .and_then(field)
             .or_else(|| other_allele_in_description(field(self.description?)?, effect))
             .unwrap_or(".");

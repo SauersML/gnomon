@@ -66,6 +66,19 @@ pub(super) fn unpack_people(codes: &[u8], people: Option<&ChosenPeople>, copies:
     }
 }
 
+/// Writes the copies of `people`, or of everyone, from `digits`, of which `unit` make one copy and
+/// `i32::MIN` is a missing call.
+pub(super) fn scale_people(digits: &[i32], unit: f64, people: Option<&ChosenPeople>, copies: &mut [f64]) {
+    let of = |digits: i32| if digits == i32::MIN { f64::NAN } else { f64::from(digits) / unit };
+    match people {
+        None => copies.iter_mut().zip(digits).for_each(|(copies, &digits)| *copies = of(digits)),
+        Some(people) => {
+            let theirs = people.numbers().iter().map(|&person| digits[person]);
+            copies.iter_mut().zip(theirs).for_each(|(copies, digits)| *copies = of(digits));
+        }
+    }
+}
+
 #[derive(Debug)]
 enum Values {
     /// 2-bit calls, every variant starting on a byte.

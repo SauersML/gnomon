@@ -9,7 +9,7 @@ use super::genotypes::{Blocks, ChosenPeople, TakeBlock, VariantBlockSource, pack
 use super::io::SampleRecord;
 use super::model::HwePcaError;
 use super::progress::StageProgress;
-use super::store::unpack_people;
+use super::store::{scale_people, unpack_people};
 use super::variant_filter::{Filters, VariantFilter, VariantKey, sum_and_count};
 use crate::calls::{CallSource, Calls, Chrom, Positions, SiteBatch, Unit, VariantCalls};
 use crate::pipeline_error::PipelineError;
@@ -222,15 +222,7 @@ pub(super) fn write_copies(
         Calls::Hard { bytes, stride } => unpack_people(&bytes[row * stride..][..*stride], people, copies),
         Calls::Dosed { digits } => {
             let everyone = digits.len() / batch.len();
-            let digits = &digits[row * everyone..][..everyone];
-            let of = |digits: i32| if digits == i32::MIN { f64::NAN } else { f64::from(digits) / unit };
-            match people {
-                None => copies.iter_mut().zip(digits).for_each(|(copies, &digits)| *copies = of(digits)),
-                Some(people) => {
-                    let theirs = people.numbers().iter().map(|&person| digits[person]);
-                    copies.iter_mut().zip(theirs).for_each(|(copies, digits)| *copies = of(digits));
-                }
-            }
+            scale_people(&digits[row * everyone..][..everyone], unit, people, copies);
         }
     }
 }

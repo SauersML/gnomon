@@ -35,8 +35,10 @@ def helper():
     command = ["cargo", "build", "--release", "--bench", "compressed", "--message-format", "json-render-diagnostics"]
     print("+ " + " ".join(command), flush=True)
     lines = subprocess.check_output(command, cwd=parity.ROOT, universal_newlines=True).splitlines()
-    built = [message["executable"] for message in map(json.loads, lines) if message.get("executable")]
-    return built[-1]
+    # Cargo builds gnomon beside a benchmark and names it too.
+    built = [message["executable"] for message in map(json.loads, lines)
+             if message.get("executable") and message["target"]["name"] == "compressed"]
+    return built[0]
 
 
 def scores_of(program, data, case, place, threads):
