@@ -210,7 +210,7 @@ mod tests {
         );
         assert_eq!(terms.smooth_terms.len(), 2);
         assert_eq!(terms.linear_terms.len(), 1);
-        assert_eq!(terms.linear_terms[0].feature_col, 1);
+        assert_eq!(terms.linear_terms[0].feature_cols, [1]);
     }
 
     /// gam builds the joint smooth at its default kernel and the derived center
