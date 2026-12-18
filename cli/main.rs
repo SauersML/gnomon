@@ -96,7 +96,7 @@ struct GenotypeArgs {
     #[arg(long, value_name = "PREFIX", value_parser = parse_out_prefix)]
     out: Option<PathBuf>,
 
-    /// Genome build: 37 or 38 [default: found in the input]. Required for PLINK 2 (.pgen) input
+    /// Genome build: 37 or 38 [default: found in the input]
     #[arg(long, value_parser = GenomeBuild::parse)]
     build: Option<GenomeBuild>,
 

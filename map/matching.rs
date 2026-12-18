@@ -18,7 +18,6 @@ use super::projection_model::ProjectionModel;
 use crate::adapt_plink2::GenomeBuild;
 use crate::assembly::{Known, Reach, find_build};
 use crate::calls::Chrom;
-use rayon::prelude::*;
 use std::ops::Range;
 
 /// Share of the telling variants, in percent, that must agree on a strand or on an
@@ -58,14 +57,12 @@ pub(crate) enum Kind {
     Covered,
 }
 
-/// A dataset record that may be a model variant.
+/// A dataset row that may be a model variant.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Candidate {
-    pub row: u32,
-    pub source: u64,
+    pub row: usize,
+    pub source: usize,
     pub fit: Fit,
-    /// Nobody has a call in it. False for a fileset's row whose calls have not been read.
-    pub uncalled: bool,
 }
 
 /// What the records seen so far show about the dataset.
@@ -89,18 +86,6 @@ pub(crate) struct Evidence {
 }
 
 impl Evidence {
-    pub fn add(&mut self, other: &Self) {
-        self.same_strand += other.same_strand;
-        self.other_strand += other.other_strand;
-        self.same_order += other.same_order;
-        self.other_order += other.other_order;
-        self.orders[0] += other.orders[0];
-        self.orders[1] += other.orders[1];
-        self.misfits += other.misfits;
-        self.covered += other.covered;
-        self.reach.merge(&other.reach);
-    }
-
     fn count(&mut self, fit: Fit) {
         if fit.kind == Kind::Snp {
             let strand = if fit.flipped {
@@ -308,305 +293,150 @@ fn unnamed(known: &[u8], model: (&[u8], &[u8])) -> Option<u8> {
     .find_map(|(one, other)| (one == known).then_some(other))
 }
 
-/// A record's alleles, `None` for one it does not name: a `.bim` row of a site
-/// where nobody differs reads `0`, and a VCF record reads `.`.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Alleles<'a> {
-    pub first: Option<&'a [u8]>,
-    pub second: Option<&'a [u8]>,
+/// How a record relates to a model variant. An allele that it does not name is `None`: a
+/// `.bim` row of a site where nobody differs reads `0`, and a VCF record reads `.`. Everyone
+/// carries the one it names there, which reads the same for every SNP at the position.
+fn relate(record: [Option<&[u8]>; 2], model: (&[u8], &[u8])) -> Option<Fit> {
+    let alone = |fit: Fit| Fit { alone: true, ..fit };
+    match record {
+        [Some(first), Some(second)] => compare((first, second), model),
+        [Some(first), None] => compare((first, &[unnamed(first, model)?]), model).map(alone),
+        [None, Some(second)] => compare((&[unnamed(second, model)?], second), model).map(alone),
+        [None, None] => None,
+    }
 }
 
-/// Walks a dataset's records alongside the model. Records in position order cost
-/// one step each; any other order costs a search.
+/// Walks a dataset's rows alongside the model.
 pub(crate) struct Matcher<'m> {
     model: &'m ProjectionModel,
-    label: Vec<u8>,
-    rows: Range<usize>,
-    cursor: usize,
-    chromosome: Option<u8>,
+    /// The chromosome of the last row offered, and the model's rows there that do not lie
+    /// before it.
+    chrom: Option<Chrom>,
+    ahead: Range<usize>,
     pub evidence: Evidence,
-    /// Rows at whose position the dataset has a record, matching or not.
-    pub visited: Vec<u32>,
+    /// The records that may be model variants.
+    pub candidates: Vec<Candidate>,
+    /// Whether the dataset has a record at the position of each model row, matching or not.
+    pub visited: Vec<bool>,
 }
 
 impl<'m> Matcher<'m> {
     pub fn new(model: &'m ProjectionModel) -> Self {
         Self {
             model,
-            label: Vec::new(),
-            rows: 0..0,
-            cursor: 0,
-            chromosome: None,
+            chrom: None,
+            ahead: 0..0,
             evidence: Evidence::default(),
-            visited: Vec::new(),
+            candidates: Vec::new(),
+            visited: vec![false; model.n_variants()],
         }
     }
 
-    /// The model rows at the position of a record.
-    pub fn locate(&mut self, label: &[u8], position: u64) -> Range<usize> {
-        let rows = self.rows_at(label, position);
-        self.visited.extend(rows.start as u32..rows.end as u32);
-        rows
+    /// Offers the next row of the dataset, its alleles as a [`SiteBatch`] names them. Rows
+    /// come one chromosome after another, positions ascending. Says whether it may be a
+    /// variant of the model, and then keeps it as a candidate that is known by `source`.
+    ///
+    /// [`SiteBatch`]: crate::calls::SiteBatch
+    pub fn offer(
+        &mut self,
+        chrom: &Chrom,
+        position: u32,
+        (first, second): (&str, &str),
+        source: usize,
+    ) -> bool {
+        let rows = self.rows_at(chrom, position);
+        let before = self.candidates.len();
+        if (first, second) == ("N", ".") {
+            self.cover(rows, source);
+        } else {
+            self.visited[rows.clone()].fill(true);
+            fn named(allele: &str) -> Option<&[u8]> {
+                (allele != ".").then_some(allele.as_bytes())
+            }
+            self.compare(rows, [named(first), named(second)], source);
+        }
+        self.candidates.len() > before
     }
 
     /// The model rows at one position.
-    pub fn rows_at(&mut self, label: &[u8], position: u64) -> Range<usize> {
-        if self.label != label {
-            let chrom = Chrom::parse(&String::from_utf8_lossy(label));
-            self.rows = self.model.chromosome_rows(&chrom.to_string());
-            self.cursor = self.rows.start;
-            self.chromosome = chrom.number();
-            self.label.clear();
-            self.label.extend_from_slice(label);
-        }
-        if let Some(chromosome) = self.chromosome {
-            self.evidence.reach.add(chromosome, position);
+    fn rows_at(&mut self, chrom: &Chrom, position: u32) -> Range<usize> {
+        if self.chrom.as_ref() != Some(chrom) {
+            self.ahead = self.model.chromosome_rows(&chrom.to_string());
+            self.chrom = Some(chrom.clone());
         }
         let positions = self.model.positions();
-        let at = |row: usize| u64::from(positions[row]);
-        if self.cursor > self.rows.start && at(self.cursor - 1) >= position {
-            self.cursor = self.rows.start;
+        while self.ahead.start < self.ahead.end && positions[self.ahead.start] < position {
+            self.ahead.start += 1;
         }
-        // Gallop, then search the last stride.
-        let mut stride = 1;
-        let mut low = self.cursor;
-        while low + stride <= self.rows.end && at(low + stride - 1) < position {
-            low += stride;
-            stride *= 2;
-        }
-        let high = (low + stride).min(self.rows.end);
-        low += positions[low..high].partition_point(|&at| u64::from(at) < position);
-        self.cursor = low;
-        let mut end = low;
-        while end < self.rows.end && at(end) == position {
-            end += 1;
-        }
-        low..end
+        let here = positions[self.ahead.clone()].iter().take_while(|&&at| at == position);
+        self.ahead.start..self.ahead.start + here.count()
     }
 
-    /// Offers the calls of a gVCF's block at the rows of a position inside it, and calls
-    /// `found` with every SNP there. Indels stay absent, as at the block's own position.
-    pub fn cover(&mut self, rows: Range<usize>, mut found: impl FnMut(usize, Fit)) {
+    /// Takes the calls of a gVCF's block, whose record does not say which base the reference
+    /// has here, for every SNP at a position inside it. Indels stay absent, as at the block's
+    /// own position.
+    fn cover(&mut self, rows: Range<usize>, source: usize) {
         for row in rows {
             let (first, second) = self.model.alleles(row);
             if is_snp(first, second) {
-                self.visited.push(row as u32);
+                self.visited[row] = true;
                 self.evidence.covered += 1;
-                found(
-                    row,
-                    Fit {
-                        swapped: false,
-                        flipped: false,
-                        kind: Kind::Covered,
-                        ambiguous: false,
-                        alone: true,
-                    },
-                );
+                let fit = Fit {
+                    swapped: false,
+                    flipped: false,
+                    kind: Kind::Covered,
+                    ambiguous: false,
+                    alone: true,
+                };
+                self.candidates.push(Candidate { row, source, fit });
             }
         }
     }
 
-    /// Offers one record at the model rows [`Self::locate`] gave for it, and calls
-    /// `found` with every variant it may be.
-    pub fn compare(
-        &mut self,
-        rows: Range<usize>,
-        alleles: Alleles<'_>,
-        mut found: impl FnMut(usize, Fit),
-    ) {
+    fn compare(&mut self, rows: Range<usize>, record: [Option<&[u8]>; 2], source: usize) {
         let model = self.model;
-        let (first, second) = match (alleles.first, alleles.second) {
-            (Some(first), Some(second)) => (first, second),
-            (None, None) => return,
-            (Some(known), None) | (None, Some(known)) => {
-                // Everyone carries the one allele named, which reads the same for
-                // every SNP at the position.
-                let mut fits = 0;
-                for row in rows.clone() {
-                    let listed = model.alleles(row);
-                    let Some(other) = unnamed(known, listed) else {
-                        continue;
-                    };
-                    let pair = if alleles.first.is_some() {
-                        (known, std::slice::from_ref(&other))
-                    } else {
-                        (std::slice::from_ref(&other), known)
-                    };
-                    if let Some(fit) = compare(pair, listed) {
-                        let fit = Fit { alone: true, ..fit };
-                        self.evidence.count(fit);
-                        found(row, fit);
-                        fits += 1;
-                    }
-                }
-                if fits == 0 && known.len() == 1 {
-                    self.count_misfit(rows);
-                }
-                return;
-            }
-        };
-        let fits = rows
-            .clone()
-            .filter_map(|row| Some((row, compare((first, second), model.alleles(row))?)));
-        let count = fits.clone().count();
-        if count == 0 {
-            if is_snp(first, second) {
-                self.count_misfit(rows);
-            }
-            return;
+        let before = self.candidates.len();
+        self.candidates.extend(rows.clone().filter_map(|row| {
+            let fit = relate(record, model.alleles(row))?;
+            Some(Candidate { row, source, fit })
+        }));
+        let fits = &mut self.candidates[before..];
+        let several = fits.len() > 1;
+        for Candidate { fit, .. } in fits.iter_mut() {
+            fit.ambiguous = several && !fit.alone;
+            self.evidence.count(*fit);
         }
-        for (row, fit) in fits {
-            let fit = Fit {
-                ambiguous: count > 1,
-                ..fit
-            };
-            self.evidence.count(fit);
-            found(row, fit);
-        }
-    }
-
-    /// Counts a record with single-base alleles that fits none of `rows`, if one
-    /// of those is a SNP.
-    fn count_misfit(&mut self, rows: Range<usize>) {
-        let snp = rows.into_iter().any(|row| {
-            let (first, second) = self.model.alleles(row);
-            is_snp(first, second)
-        });
-        self.evidence.misfits += usize::from(snp);
-    }
-
-    /// Offers a line of a `.bim`, the `source`-th record. `false` for a blank one.
-    fn offer_bim_line(
-        &mut self,
-        line: &[u8],
-        source: u64,
-        candidates: &mut Vec<Candidate>,
-    ) -> Result<bool, String> {
-        let mut fields = line
-            .split(|byte| byte.is_ascii_whitespace())
-            .filter(|field| !field.is_empty());
-        let Some(chromosome) = fields.next() else {
-            return Ok(false);
+        let single = match record {
+            [Some(first), Some(second)] => is_snp(first, second),
+            [Some(known), None] | [None, Some(known)] => known.len() == 1,
+            [None, None] => false,
         };
-        let (Some(name), Some(position), Some(first), Some(second)) =
-            (fields.next(), fields.nth(1), fields.next(), fields.next())
-        else {
-            return Err("expected 6 whitespace-delimited fields".to_string());
-        };
-        let position = std::str::from_utf8(position)
-            .ok()
-            .and_then(|text| text.parse::<u64>().ok())
-            .ok_or_else(|| {
-                format!(
-                    "invalid position '{}' for variant {}",
-                    String::from_utf8_lossy(position),
-                    String::from_utf8_lossy(name)
-                )
-            })?;
-        let rows = self.locate(chromosome, position);
-        if !rows.is_empty() {
-            fn named(allele: &[u8]) -> Option<&[u8]> {
-                (!matches!(allele, b"0" | b".")).then_some(allele)
-            }
-            let alleles = Alleles {
-                first: named(first),
-                second: named(second),
-            };
-            self.compare(rows, alleles, |row, fit| {
-                candidates.push(Candidate {
-                    row: row as u32,
-                    source,
-                    fit,
-                    uncalled: false,
-                });
+        // A SNP of the dataset at a SNP of the model, with other alleles.
+        if fits.is_empty() && single {
+            let snp = rows.into_iter().any(|row| {
+                let (first, second) = model.alleles(row);
+                is_snp(first, second)
             });
+            self.evidence.misfits += usize::from(snp);
         }
-        Ok(true)
+    }
+
+    /// Takes in how far the dataset reaches on each chromosome, wherever its rows lie.
+    pub fn reached(&mut self, highest: &[(Chrom, u32)]) {
+        for (chrom, last) in highest {
+            if let Some(number) = chrom.number() {
+                self.evidence.reach.add(number, u64::from(*last));
+            }
+        }
     }
 }
 
-/// What a `.bim` holds of the model.
-#[derive(Default)]
-pub(crate) struct Listing {
-    pub candidates: Vec<Candidate>,
-    pub evidence: Evidence,
-    pub visited: Vec<u32>,
-    pub records: u64,
-}
-
-/// Bytes of a `.bim` one task reads.
-const BIM_CHUNK: usize = 1 << 20;
-
-/// Finds the model's variants in the text of a `.bim`.
-pub(crate) fn match_bim_text(text: &[u8], model: &ProjectionModel) -> Result<Listing, String> {
-    let mut starts = vec![0];
-    while let Some(target) = starts.last().map(|start| start + BIM_CHUNK)
-        && target < text.len()
-        && let Some(newline) = text[target..].iter().position(|&byte| byte == b'\n')
-    {
-        starts.push(target + newline + 1);
-    }
-    starts.push(text.len());
-    let parts: Vec<_> = starts
-        .par_windows(2)
-        .map(|bounds| {
-            let mut lines = text[bounds[0]..bounds[1]].split(|&byte| byte == b'\n');
-            let mut read = 0;
-            let listing = match_bim_lines(model, |visit| {
-                for line in &mut lines {
-                    read += 1;
-                    visit(line)?;
-                }
-                Ok(())
-            });
-            (read, listing)
-        })
-        .collect();
-    let mut whole = Listing::default();
-    let mut lines_before = 0;
-    for (lines, part) in parts {
-        let part = part.map_err(|error| format!("line {}: {error}", lines_before + lines))?;
-        lines_before += lines - 1;
-        let before = whole.records;
-        whole
-            .candidates
-            .extend(part.candidates.into_iter().map(|found| Candidate {
-                source: found.source + before,
-                ..found
-            }));
-        whole.evidence.add(&part.evidence);
-        whole.visited.extend(part.visited);
-        whole.records += part.records;
-    }
-    Ok(whole)
-}
-
-/// Finds the model's variants in the lines that `lines` gives its argument.
-pub(crate) fn match_bim_lines(
-    model: &ProjectionModel,
-    lines: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String>,
-) -> Result<Listing, String> {
-    let mut matcher = Matcher::new(model);
-    let mut candidates = Vec::new();
-    let mut records = 0;
-    lines(&mut |line| {
-        records += u64::from(matcher.offer_bim_line(line, records, &mut candidates)?);
-        Ok(())
-    })?;
-    Ok(Listing {
-        candidates,
-        evidence: matcher.evidence,
-        visited: matcher.visited,
-        records,
-    })
-}
-
-/// A model variant and the dataset record that holds it.
+/// A model variant and the dataset row that holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Match {
     pub row: usize,
-    pub source: u64,
-    /// The record counts the model's first allele.
+    pub source: usize,
+    /// The dataset's row counts the model's first allele.
     pub swapped: bool,
 }
 
@@ -614,12 +444,14 @@ pub(crate) struct Match {
 /// name one variant, one that names both its alleles wins over one that names the one
 /// everyone carries: an array may have a probe for C>G, which nobody has, beside one
 /// for C>T. Then the one in the dataset's own allele order wins, as the other may be
-/// another indel, then one in which somebody has a call, then the first.
+/// another indel, then one in which somebody has a call, which `uncalled` denies of the
+/// others, then the first.
 /// Rows that repeat a variant take its records in turn, as they came in the fit.
 pub(crate) fn resolve(
     mut candidates: Vec<Candidate>,
     conventions: Conventions,
     model: &ProjectionModel,
+    uncalled: impl Fn(usize) -> bool,
 ) -> Vec<Match> {
     let odd = |fit: Fit| {
         !fit.alone
@@ -627,22 +459,18 @@ pub(crate) fn resolve(
                 .swapped
                 .is_some_and(|swapped| fit.swapped != swapped)
     };
-    candidates.sort_unstable_by_key(|found| {
-        let fit = found.fit;
-        (found.row, fit.alone, odd(fit), found.uncalled, found.source)
+    candidates.sort_unstable_by_key(|&Candidate { row, source, fit }| {
+        (row, fit.alone, odd(fit), uncalled(source), source)
     });
     candidates
         .chunk_by(|a, b| a.row == b.row)
         .filter_map(|claims| {
-            let row = claims[0].row as usize;
+            let row = claims[0].row;
             claims
                 .iter()
-                .filter_map(|found| {
-                    Some(Match {
-                        row,
-                        source: found.source,
-                        swapped: conventions.read(found.fit)?,
-                    })
+                .filter_map(|&Candidate { source, fit, .. }| {
+                    let swapped = conventions.read(fit)?;
+                    Some(Match { row, source, swapped })
                 })
                 .nth(model.repeats_before(row))
         })
@@ -655,26 +483,31 @@ mod tests {
     use super::*;
     use crate::map::variant_filter::VariantKey;
 
-    fn bim(rows: &[VariantKey]) -> String {
-        rows.iter()
-            .enumerate()
-            .map(|(at, row)| {
-                let (first, second) = row.alleles.as_ref().expect("alleles");
-                format!(
-                    "{}\tv{at}\t0\t{}\t{first}\t{second}\n",
-                    row.chromosome, row.position
-                )
-            })
-            .collect()
+    /// `model` against the rows of a `.bim`, which a source gives in genome order. Each is
+    /// known by its place in the file.
+    fn offered<'m>(model: &'m ProjectionModel, bim: &[VariantKey]) -> Matcher<'m> {
+        let mut rows: Vec<_> = (0..)
+            .zip(bim)
+            .map(|(at, row)| (Chrom::parse(&row.chromosome), row.position as u32, at, row))
+            .collect();
+        rows.sort_by(|a, b| (&a.0, a.1, a.2).cmp(&(&b.0, b.1, b.2)));
+        let mut matcher = Matcher::new(model);
+        for (chrom, position, at, row) in rows {
+            let (first, second) = row.alleles.as_ref().expect("alleles");
+            fn named(allele: &str) -> &str {
+                if allele == "0" { "." } else { allele }
+            }
+            matcher.offer(&chrom, position, (named(first), named(second)), at);
+            matcher.reached(&[(chrom, position)]);
+        }
+        matcher
     }
 
     /// The model variants found, as (model row, dataset row, swapped).
-    fn found(model: &[VariantKey], dataset: &[VariantKey]) -> Vec<(usize, u64, bool)> {
+    fn found(model: &[VariantKey], dataset: &[VariantKey]) -> Vec<(usize, usize, bool)> {
         let model = model_of(model.to_vec(), 1);
-        let listing = match_bim_text(bim(dataset).as_bytes(), &model).unwrap();
-        assert_eq!(listing.records, dataset.len() as u64);
-        let conventions = listing.evidence.conventions();
-        resolve(listing.candidates, conventions, &model)
+        let Matcher { evidence, candidates, .. } = offered(&model, dataset);
+        resolve(candidates, evidence.conventions(), &model, |_| false)
             .into_iter()
             .map(|found| (found.row, found.source, found.swapped))
             .collect()
@@ -867,7 +700,7 @@ mod tests {
                     key(x, 100, "A", "G"),
                 ],
             );
-            let sources: Vec<u64> = matches.iter().map(|found| found.1).collect();
+            let sources: Vec<usize> = matches.iter().map(|found| found.1).collect();
             assert_eq!(sources, [3, 1, 2, 0], "{x} {mt}");
         }
     }
@@ -875,11 +708,7 @@ mod tests {
     #[test]
     fn another_genome_build_is_refused() {
         let model = model_of(snps(400), 1);
-        let evidence = |rows: &[VariantKey]| {
-            match_bim_text(bim(rows).as_bytes(), &model)
-                .unwrap()
-                .evidence
-        };
+        let evidence = |rows: &[VariantKey]| offered(&model, rows).evidence;
         // Positions that agree by chance, with alleles that do not.
         let mut rows = rewritten(400, "A", "C");
         assert!(evidence(&rows[..99]).check_build(None, None, None).is_ok());
@@ -918,42 +747,5 @@ mod tests {
             let end_of_38 = evidence(&with(snps(400), &[key(x, 155_900_000, "A", "G")]));
             assert!(end_of_38.check_build(Some("GRCh37"), None, None).is_err(), "{x}");
         }
-    }
-
-    /// The pieces that a long `.bim` is read in agree with reading it through.
-    #[test]
-    fn a_long_bim_is_the_same_in_pieces() {
-        let model = model_of(snps(500), 1);
-        let filler = "7\tfiller\t0\t12345\tA\tG\n".repeat(BIM_CHUNK / 20);
-        let text = bim(&snps(500)).replace(
-            "\tv250\t",
-            &format!("\tv250\t0\t3510\tA\tG\n{filler}1\tx\t"),
-        );
-        assert!(text.len() > BIM_CHUNK);
-        let whole = match_bim_lines(&model, |visit| {
-            text.lines().try_for_each(|line| visit(line.as_bytes()))
-        })
-        .unwrap();
-        let pieces = match_bim_text(text.as_bytes(), &model).unwrap();
-        assert_eq!(pieces.records, whole.records);
-        let rows = |listing: Listing| {
-            let conventions = listing.evidence.conventions();
-            resolve(listing.candidates, conventions, &model)
-        };
-        assert_eq!(rows(pieces), rows(whole));
-
-        let lines = text.lines().count();
-        let broken = format!("{text}\n1\tshort\t0\t5\n");
-        let Err(error) = match_bim_text(broken.as_bytes(), &model) else {
-            panic!("a line of four fields was read");
-        };
-        assert!(
-            error.starts_with(&format!("line {}: ", lines + 2)),
-            "{error}"
-        );
-        let Err(error) = match_bim_text(b"1\tv\t0\t1x\tA\tG\n", &model) else {
-            panic!("a position of 1x was read");
-        };
-        assert_eq!(error, "line 1: invalid position '1x' for variant v");
     }
 }

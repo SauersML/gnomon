@@ -18,8 +18,8 @@ pub(crate) mod written;
 
 pub use bed::BedCalls;
 pub use open::open_hard_calls;
+pub(crate) use open::open_to_project;
 pub use pgen::PgenCalls;
-pub(crate) use pgen::failed_rows;
 pub(crate) use rows::listed_variants;
 pub use variants::{Progress, VariantCalls};
 

@@ -22,11 +22,25 @@ enum Named {
 /// over its VCF and BCF files or, when it holds none, over its PLINK 1 filesets. The calls of records that
 /// failed a filter are missing when `failed_missing`, which PLINK 1 filesets cannot say.
 pub fn open_hard_calls(path: &Path, failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
+    open(path, failed_missing, VariantCalls::hard_calls)
+}
+
+/// Opens the genotypes at `path` as [`open_hard_calls`] does, but VCF and BCF files with the dosages
+/// they hold, and with the rows inside a gVCF's blocks also where no genome gives the base.
+pub(crate) fn open_to_project(path: &Path, failed_missing: bool) -> Result<Box<dyn CallSource>, PipelineError> {
+    open(path, failed_missing, VariantCalls::with_unknown_bases)
+}
+
+fn open(
+    path: &Path,
+    failed_missing: bool,
+    variants: fn(VariantCalls) -> VariantCalls,
+) -> Result<Box<dyn CallSource>, PipelineError> {
     Ok(match named(path)? {
         Named::Bed(_) if failed_missing => return Err(PipelineError::Compute(no_filter(path))),
         Named::Bed(prefixes) => Box::new(BedCalls::open(&prefixes)?),
         Named::Pgen(prefix) => Box::new(PgenCalls::open(&[prefix])?.hard_calls().failed_calls_missing(failed_missing)),
-        Named::Variants(path) => Box::new(VariantCalls::open(&path)?.hard_calls().failed_calls_missing(failed_missing)),
+        Named::Variants(path) => Box::new(variants(VariantCalls::open(&path)?).failed_calls_missing(failed_missing)),
     })
 }
 

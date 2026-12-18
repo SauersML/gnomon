@@ -551,7 +551,7 @@ mod tests {
         (0..VARIANTS)
             .map(|row| Match {
                 row,
-                source: row as u64,
+                source: row,
                 swapped: row % 3 == 0,
             })
             .collect()
