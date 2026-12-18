@@ -99,7 +99,6 @@ enum DownloadError {
     Network(String),
     InvalidId(String),
     InvalidRegion(String),
-    RuntimeCreation(io::Error),
 }
 
 impl Display for DownloadError {
@@ -114,7 +113,6 @@ impl Display for DownloadError {
                 "Invalid ID format for '{s}'. All IDs must start with 'PGS'."
             ),
             DownloadError::InvalidRegion(s) => write!(f, "Invalid region specification: {s}"),
-            DownloadError::RuntimeCreation(e) => write!(f, "Failed to create async runtime: {e}"),
         }
     }
 }
@@ -123,7 +121,6 @@ impl Error for DownloadError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             DownloadError::Io(e, _) => Some(e),
-            DownloadError::RuntimeCreation(e) => Some(e),
             _ => None,
         }
     }
