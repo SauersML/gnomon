@@ -739,24 +739,22 @@ mod tests {
         assert_empirical_training_law(&model.saved, column(&table.data, "score"));
         let rows = to_predict(&model, &columns).expect("a prediction table");
         let before = model.predict_survival(&rows).expect("predict fitted survival model");
-        assert!(before.conditional_risk.iter().all(|risk| risk.is_finite() && *risk >= 0.0 && *risk <= 1.0));
+        assert!(before.net_risk.iter().all(|risk| *risk > 0.0 && *risk <= 1.0), "{}", before.net_risk);
         let directory = tempfile::tempdir().expect("model directory");
         let path = directory.path().join("survival.json");
         let loaded = saved_and_loaded(&model, &path);
         let after = loaded.predict_survival(&rows).expect("predict restored survival model");
-        for (expected, actual) in before.cumulative_hazard_exit.iter().zip(after.cumulative_hazard_exit.iter()) {
-            assert!((expected - actual).abs() < 1e-10 * (1.0 + expected.abs()));
+        for (expected, actual) in before.net_risk.iter().zip(after.net_risk.iter()) {
+            assert!((expected - actual).abs() < 1e-10);
         }
         // A single-row batch must retain the fitted time anchor and latent law.
         let one = to_predict(&loaded, &only(&columns, 17)).expect("one row");
         let one = loaded.predict_survival(&one).expect("predict one survival row");
-        assert!((one.cumulative_hazard_entry[0] - after.cumulative_hazard_entry[17]).abs() < 1e-10);
-        assert!((one.cumulative_hazard_exit[0] - after.cumulative_hazard_exit[17]).abs() < 1e-10);
-        assert!((one.conditional_risk[0] - after.conditional_risk[17]).abs() < 1e-10);
+        assert!((one.net_risk[0] - after.net_risk[17]).abs() < 1e-10);
 
         // The competing event's fit is saved with the target's, and lowers every risk.
         let absolute = before.absolute_risk.expect("the competing event was fitted");
-        for (absolute, net) in absolute.iter().zip(before.conditional_risk.iter()) {
+        for (absolute, net) in absolute.iter().zip(before.net_risk.iter()) {
             assert!(*absolute > 0.0 && absolute < net, "absolute {absolute}, net {net}");
         }
         let restored = after.absolute_risk.expect("the competing event's fit was restored");
@@ -775,11 +773,11 @@ mod tests {
         let leaving = loaded.predict_survival(&leaving).expect("predict outside the training ages");
         let absolute = leaving.absolute_risk.expect("the competing event's fit");
         for row in 0..n {
-            let risks = [leaving.conditional_risk[row], leaving.net_risk_exit[row], absolute[row]];
+            let risks = [leaving.net_risk[row], absolute[row]];
             if [3, 5, 9].contains(&row) {
                 assert!(risks.iter().all(|risk| risk.is_nan()), "row {row}: {risks:?}");
             } else {
-                let expected = [after.conditional_risk[row], after.net_risk_exit[row], restored[row]];
+                let expected = [after.net_risk[row], restored[row]];
                 for (risk, expected) in risks.iter().zip(expected) {
                     assert!((risk - expected).abs() < 1e-10, "row {row}: {risk} vs {expected}");
                 }
@@ -810,7 +808,7 @@ mod tests {
         let obstacle = model.absolute_risk_obstacle().expect("no absolute risk");
         assert!(obstacle.contains("without a competing event"), "{obstacle}");
         let net = model.predict_survival(&rows).expect("predict net risk");
-        for (expected, actual) in before.conditional_risk.iter().zip(net.conditional_risk.iter()) {
+        for (expected, actual) in before.net_risk.iter().zip(net.net_risk.iter()) {
             assert!((expected - actual).abs() < 1e-6, "{expected} vs {actual}");
         }
         assert!(net.absolute_risk.is_none());

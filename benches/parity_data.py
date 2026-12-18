@@ -847,7 +847,7 @@ def calibration(root, rng, n, k):
               "survival": ["sample_id\tage_entry\tage_exit\tevent_target\tevent_competing\tscore\tsex" + pcs],
               "survival_predict": ["sample_id\tage_entry\tage_exit\tscore\tsex" + pcs]}
     true = {"binary": ["sample_id\tprediction\n"], "continuous": ["sample_id\tprediction\n"],
-            "survival": ["sample_id\tconditional_risk\n"]}
+            "survival": ["sample_id\tabsolute_risk\n"]}
     for i in range(n):
         name, sex, pc = "T%05d" % i, rng.randint(0, 1), [rng.gauss(0, 1) for _ in range(k)]
         person = [rng.gauss(0, 1), sex] + pc
@@ -855,15 +855,15 @@ def calibration(root, rng, n, k):
         tables["binary"].append(row(float(rng.gauss(0, 1) < index), *person))
         tables["continuous"].append(row(index + rng.gauss(0, 1), *person))
         tables["predict"].append(row(name, *person))
-        entry = rng.uniform(40, 60)
-        failure = entry + rng.expovariate(0.03 * math.exp(0.4 * index))
-        other, censored = entry + rng.expovariate(0.01), entry + rng.uniform(5, 25)
+        entry, hazard, death = rng.uniform(40, 60), 0.03 * math.exp(0.4 * index), 0.01
+        failure = entry + rng.expovariate(hazard)
+        other, censored = entry + rng.expovariate(death), entry + rng.uniform(5, 25)
         leave = min(failure, other, censored)
         tables["survival"].append(row(name, entry, leave, float(leave == failure), float(leave == other), *person))
         tables["survival_predict"].append(row(name, entry, entry + 10, *person))
         true["binary"].append(row(name, 0.5 * math.erfc(-index / 2 ** 0.5)))
         true["continuous"].append(row(name, index))
-        true["survival"].append(row(name, 1 - math.exp(-0.3 * math.exp(0.4 * index))))
+        true["survival"].append(row(name, hazard / (hazard + death) * (1 - math.exp(-10 * (hazard + death)))))
     for name, lines in tables.items():
         write("%s/%s.tsv" % (root, name), "".join(lines))
     for name, lines in true.items():

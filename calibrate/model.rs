@@ -226,22 +226,20 @@ pub struct Prediction {
     pub standard_deviation: Option<Array1<f64>>,
 }
 
-/// Every value is NaN in a row whose age window leaves the training ages.
+/// Each row's risk of the target event over its own `(age_entry, age_exit]`, for a person event-free at
+/// `age_entry`. NaN in a row whose age window leaves the training ages.
+///
+/// There is no risk from age 0. A person followed from age `a` tells the fit only `S(age_exit) / S(a)`,
+/// so the hazard before the first entry could be any without changing the training data. Where people
+/// were followed from birth, `age_entry = 0` asks for that risk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SurvivalPrediction {
-    pub cumulative_hazard_entry: Array1<f64>,
-    pub cumulative_hazard_exit: Array1<f64>,
-    /// `1 − exp(−H)` of the target event's cause-specific hazard at entry and
-    /// exit: net risk, the risk were the competing event unable to occur.
-    pub net_risk_entry: Array1<f64>,
-    pub net_risk_exit: Array1<f64>,
-    /// Net risk over the window, for a person event-free at entry.
-    pub conditional_risk: Array1<f64>,
-    pub logit_risk: Array1<f64>,
-    /// The probability that a person event-free at entry has the target event by
-    /// exit, given that the competing event may come first; `None` from a model
-    /// without the competing event's fit, NaN in a row whose integral did not settle.
+    /// The probability of the target event in the window, where the competing event may come first;
+    /// `None` from a model without the competing event's fit, NaN in a row whose integral did not settle.
     pub absolute_risk: Option<Array1<f64>>,
+    /// `1 − exp(−ΔH)` of the target event's cause-specific hazard over the window: the risk were the
+    /// competing event unable to occur.
+    pub net_risk: Array1<f64>,
 }
 
 #[derive(Debug)]
@@ -424,19 +422,22 @@ impl TrainedModel {
         // Those rows are computed at the nearest training ages, so that they stop no other row.
         let [age_entry, age_exit] = ages.map(|ages| ages.mapv(|age| age.clamp(first, last)));
         let target = CauseHazard::new(&self.saved, &table.data);
-        let mut prediction = survival_risks_from_hazards(
-            target.cumulative(&rows, age_entry.view())?,
-            target.cumulative(&rows, age_exit.view())?,
+        let mut net_risk = net_risks(
+            &target.cumulative(&rows, age_entry.view())?,
+            &target.cumulative(&rows, age_exit.view())?,
         )?;
-        if let CompetingFit::Fitted(saved) = &self.competing {
-            let competing = CauseHazard::new(saved, &table.data);
-            let mut absolute = absolute_risks(age_entry.view(), age_exit.view(), |rows, ages| {
-                Ok([target.cumulative(rows, ages)?, competing.cumulative(rows, ages)?])
-            })?;
-            // Extrapolation can leave [0, net risk] by as much as its tolerance.
-            absolute.zip_mut_with(&prediction.conditional_risk, |risk, &net| *risk = risk.clamp(0.0, net));
-            prediction.absolute_risk = Some(absolute);
-        }
+        let mut absolute_risk = match &self.competing {
+            CompetingFit::None | CompetingFit::Refused(_) => None,
+            CompetingFit::Fitted(saved) => {
+                let competing = CauseHazard::new(saved, &table.data);
+                let mut absolute = absolute_risks(age_entry.view(), age_exit.view(), |rows, ages| {
+                    Ok([target.cumulative(rows, ages)?, competing.cumulative(rows, ages)?])
+                })?;
+                // Extrapolation can leave [0, net risk] by as much as its tolerance.
+                absolute.zip_mut_with(&net_risk, |risk, &net| *risk = risk.clamp(0.0, net));
+                Some(absolute)
+            }
+        };
         if let Some(row) = outside.first() {
             log::warn!(
                 "every risk is NA for {} of {} rows, first for row {}: the age window leaves the ages \
@@ -446,20 +447,12 @@ impl TrainedModel {
                 row + 1
             );
         }
-        let columns = [
-            &mut prediction.cumulative_hazard_entry,
-            &mut prediction.cumulative_hazard_exit,
-            &mut prediction.net_risk_entry,
-            &mut prediction.net_risk_exit,
-            &mut prediction.conditional_risk,
-            &mut prediction.logit_risk,
-        ];
-        for values in columns.into_iter().chain(&mut prediction.absolute_risk) {
+        for risks in std::iter::once(&mut net_risk).chain(&mut absolute_risk) {
             for &row in &outside {
-                values[row] = f64::NAN;
+                risks[row] = f64::NAN;
             }
         }
-        Ok(prediction)
+        Ok(SurvivalPrediction { absolute_risk, net_risk })
     }
 }
 
@@ -636,43 +629,19 @@ fn share_rule(curve: &[[f64; 2]], stride: usize) -> f64 {
     events
 }
 
-fn survival_risks_from_hazards(
-    cumulative_hazard_entry: Array1<f64>,
-    cumulative_hazard_exit: Array1<f64>,
-) -> Result<SurvivalPrediction, ModelError> {
-    if cumulative_hazard_entry.len() != cumulative_hazard_exit.len() {
-        return Err(ModelError::Predict("survival hazard lengths differ".into()));
-    }
-    let mut conditional_risk = Array1::zeros(cumulative_hazard_entry.len());
-    let mut logit_risk = Array1::zeros(cumulative_hazard_entry.len());
-    for (index, (&entry, &exit)) in cumulative_hazard_entry
-        .iter()
-        .zip(cumulative_hazard_exit.iter())
-        .enumerate()
-    {
+/// Each row's net risk over its window, from the target event's cumulative hazards at both ends.
+fn net_risks(entry: &Array1<f64>, exit: &Array1<f64>) -> Result<Array1<f64>, ModelError> {
+    let risk = |(row, (&entry, &exit)): (usize, (&f64, &f64))| {
         if !entry.is_finite() || !exit.is_finite() || entry < 0.0 || exit < entry {
             return Err(ModelError::Predict(format!(
                 "invalid cumulative hazards at row {}: entry={entry}, exit={exit}",
-                index + 1
+                row + 1
             )));
         }
-        let delta = exit - entry;
-        // S(exit)/S(entry) = exp(-(H(exit)-H(entry))). Subtracting two
-        // rounded CIFs loses small risks and yields 0/0 for large hazards.
-        conditional_risk[index] = -(-delta).exp_m1();
-        logit_risk[index] = delta + conditional_risk[index].ln();
-    }
-    let net_risk_entry = cumulative_hazard_entry.mapv(|hazard| -(-hazard).exp_m1());
-    let net_risk_exit = cumulative_hazard_exit.mapv(|hazard| -(-hazard).exp_m1());
-    Ok(SurvivalPrediction {
-        cumulative_hazard_entry,
-        cumulative_hazard_exit,
-        net_risk_entry,
-        net_risk_exit,
-        conditional_risk,
-        logit_risk,
-        absolute_risk: None,
-    })
+        // From the difference of the hazards: that of two rounded risks loses small ones.
+        Ok(-(-(exit - entry)).exp_m1())
+    };
+    entry.iter().zip(exit).enumerate().map(risk).collect()
 }
 
 #[cfg(test)]
@@ -681,37 +650,24 @@ mod tests {
     use ndarray::array;
 
     #[test]
-    fn survival_risks_remain_accurate_for_tiny_intervals_and_large_hazards() {
-        let result =
-            survival_risks_from_hazards(array![0.0, 1000.0, 0.0], array![1e-18, 1001.0, 1000.0])
-                .expect("risks");
-        assert_eq!(result.conditional_risk[0], 1e-18);
-        assert!((result.conditional_risk[1] - 0.6321205588285577).abs() < 1e-15);
-        assert!((result.logit_risk[1] - 0.541324854612918).abs() < 1e-14);
-        assert_eq!(result.logit_risk[2], 1000.0);
-    }
-
-    #[test]
-    fn net_risk_is_one_minus_the_survival_of_the_cause_specific_hazard() {
-        let result = survival_risks_from_hazards(array![0.0, 0.5, 2.0], array![1e-18, 1.5, 700.0])
+    fn net_risk_is_that_of_the_window_also_when_tiny_or_after_a_large_hazard() {
+        let risks = net_risks(&array![0.0, 1000.0, 0.5, 2.0], &array![1e-18, 1001.0, 1.5, 700.0])
             .expect("risks");
-        for (hazard, risk) in [(0.0f64, result.net_risk_entry[0]), (0.5, result.net_risk_entry[1])] {
-            assert_eq!(risk, -(-hazard).exp_m1());
-        }
-        assert_eq!(result.net_risk_exit[0], 1e-18);
-        assert_eq!(result.net_risk_exit[1], -(-1.5f64).exp_m1());
-        assert_eq!(result.net_risk_exit[2], 1.0);
+        assert_eq!(risks[0], 1e-18);
+        let one_unit = 0.6321205588285577;
+        assert!((risks[1] - one_unit).abs() < 1e-15 && (risks[2] - one_unit).abs() < 1e-15, "{risks}");
+        assert_eq!(risks[3], 1.0);
     }
 
     #[test]
-    fn survival_risks_reject_invalid_hazards() {
+    fn net_risk_rejects_invalid_hazards() {
         for (entry, exit) in [
             (2.0, 1.0),
             (-1.0, 1.0),
             (f64::NAN, 1.0),
             (0.0, f64::INFINITY),
         ] {
-            assert!(survival_risks_from_hazards(array![entry], array![exit]).is_err());
+            assert!(net_risks(&array![entry], &array![exit]).is_err());
         }
     }
 
