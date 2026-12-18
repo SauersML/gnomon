@@ -48,7 +48,6 @@ crossbeam-channel = "0.5.15"
 natord = "1.0.9"
 
 indicatif = "0.18"
-google-cloud-storage = "1.1.0"
 google-cloud-auth = "1.0.1"
 flate2 = "1.1.5"
 csv = "1.4.0"
@@ -64,7 +63,8 @@ noodles-bcf = "0.78.0"
 noodles-vcf = "0.81.0"
 libdeflater = "1.26.0"
 memchr = "2.8.0"
-reqwest = { version = "0.12.9", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
+# Trusts what the system trusts and Mozilla's list, since a small container has no certificates of its own.
+reqwest = { version = "0.12.9", default-features = false, features = ["blocking", "rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 rustls = { version = "0.23.36", features = ["ring"] }
 # float_roundtrip parses JSON floats exactly, so a model read from its JSON projects
 # the fitted model's values.
@@ -72,7 +72,6 @@ serde_json = { version = "1.0.145", features = ["float_roundtrip"] }
 sysinfo = "0.30.12"
 
 # Built-in model download and caching
-ureq = { version = "2.10", features = ["proxy-from-env"] }
 sha2 = "0.10"
 hex = "0.4"
 zstd = "0.13"
@@ -114,7 +113,6 @@ unreachable_code = "deny"
 gam-problem = { version = "0.3.157", git = "https://github.com/SauersML/gam", rev = "57f6d5f7e1125e93ac3bda949b4aa193c05f552b" }
 rand = "0.10.0"
 tempfile = "3.21"
-reqwest = { version = "0.12.8", default-features = false, features = ["blocking", "rustls-tls"] }
 noodles-bgzf = "0.43.0"
 
 [[bench]]
