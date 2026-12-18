@@ -30,8 +30,9 @@ version of the table that it was changed by.
 `PREFIX.blocks.tsv` with `#BLOCK_ID`, `CHROM`, `START`, `END` (0-based, half-open) and `NAME`.
 
 `PREFIX.matched.tsv` says how much of each score the genotypes hold, whoever is in them: `#score`,
-`rows_matched`, `rows_unmatched`, and `unmatched_weight_share`, the share of the score's total
-absolute weight in the unmatched rows.
+`rows_matched`, `rows_unmatched`, `unmatched_weight_share`, the share of the score's total
+absolute weight in the unmatched rows, `rows_turned`, the rows read on the other strand, and
+`rows_strand_unknown`, those left out because both strands fit and nothing tells which is meant.
 
 `--unmatched-report FILE` has one row per weight that joined no variant: `#score`,
 `variant_id`, `effect_allele`, `other_allele`, `reason` and `alleles_seen` (`.` for none).

@@ -6,7 +6,8 @@ use crate::calls::written::{bcf_bytes, cohort_files, write_vcf_and_bcf};
 use crate::filters::FailedFilters;
 use crate::reader::bgzf::{EOF_BLOCK, TRAILER_LEN, compress};
 use crate::score::types::ScoreFiles;
-use crate::score::unmatched::{Coverage, Rows};
+use crate::score::blocks::BlockPartition;
+use crate::score::unmatched::{Coverage, Rows, Strands};
 use std::path::{Path, PathBuf};
 
 /// The VCF of `records`, each written `chromosome position REF ALT FORMAT` and the calls of P1, P2 and
@@ -102,7 +103,7 @@ fn people_score_the_copies_that_their_records_give() {
         "1 400 C G,T GT 0/2 1/2",
         "1 500 A G GT 0/0 0/1",
     ];
-    let nobody = "S; 1:100 A G 1; 1:200 C T 10; 1:300 G . 100; 1:400 C T 1000; 1:500 G A 0.5; 1:500 A C 10000";
+    let nobody = "S; 1:100 A G 1; 1:200 C T 10; 1:300 GG . 100; 1:400 C T 1000; 1:500 G A 0.5; 1:500 A C 10000";
     // Three ALTs whose dosages pass two copies in all, by rounding or by more.
     let (g, t, c) = (
         "1 100 A G GT:DS 0/1:1.51 0/1:1.52 0/1:1.2 0/1:2 0/1:2.01",
@@ -384,10 +385,10 @@ fn a_row_naming_alleles_that_records_swap_is_left_out() {
     for (records, effect_only, seen) in [
         (&[first, swapped, other][..], "", "A/G,A/G"),
         (&[first, "1 100 G A,T GT:DS 1|2:1,1 0|1:1,0", other][..], "", "A/G,A/G,G/T"),
-        (&[first, swapped, other][..], "1:100 T . 2; ", "A/G,A/G"),
+        (&[first, swapped, other][..], "1:100 TT . 2; ", "A/G,A/G"),
         (&["1 100 A G,G GT:DS 0|1:0.9,0 0|0:0.1,0", other][..], "", "A/G,A/G"),
     ] {
-        let absent = if effect_only.is_empty() { "" } else { "S 1:100 T . no_allele_pair A/G,A/G\n" };
+        let absent = if effect_only.is_empty() { "" } else { "S 1:100 TT . no_allele_pair A/G,A/G\n" };
         for path in cohort_files(dir.path(), &vcf(records)) {
             let table = format!("S; 1:100 G A 0.5; {effect_only}1:200 T C 1");
             let (scored, report) = reported(VariantCalls::open(&path).unwrap(), &table);
@@ -582,7 +583,68 @@ fn a_row_has_its_whole_weight_in_the_account() {
     let scored = score(&mut source, &ScoreFiles::new(&[table]), &Options::default()).unwrap();
     assert_eq!(numbers(&scored), (vec![2], vec![0], vec![6.0]));
     let rows = |count, weight| vec![Rows { count, weight }];
-    assert_eq!(scored.coverage, Coverage { all: rows(4, 17.0), matched: rows(2, 6.0) });
+    let strands = vec![Strands { written: 2, other: 0, either: 0 }];
+    assert_eq!(scored.coverage, Coverage { all: rows(4, 17.0), matched: rows(2, 6.0), strands });
+}
+
+/// A row counts alike on either strand. An A/T row fits on both, and is read as most of its score's other
+/// rows are: as written, turned, or not at all where they are divided. A score beside it keeps its sums.
+#[test]
+fn rows_count_on_either_strand_and_tell_that_of_an_a_t_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let records = [
+        "1 100 A G GT 0/1 1/1",
+        "1 200 C T GT 1/1 0/0",
+        "1 300 G T GT 0/1 ./.",
+        "1 400 C A GT 0/0 0/1",
+        "1 500 A T GT 0/1 1/1",
+    ];
+    let rows = [
+        ["1:100 G A 1", "1:100 C T 1"],
+        ["1:200 T . 10", "1:200 A . 10"],
+        ["1:300 T G 100", "1:300 A C 100"],
+        ["1:400 A C/T 1000", "1:400 T G/A 1000"],
+    ];
+    let write = |name: &str, turned: usize| {
+        let rows = rows.iter().enumerate().map(|(index, row)| row[usize::from(index < turned)]);
+        let text = format!("variant_id effect_allele other_allele {name}\n{}\n1:500 T A 10000\n", rows.collect::<Vec<_>>().join("\n"));
+        let path = dir.path().join(format!("{name}.tsv"));
+        std::fs::write(&path, text.replace(' ', "\t")).unwrap();
+        path
+    };
+    let beside = write("BESIDE", 0);
+    let blocks = BlockPartition::chromosomes();
+    for path in cohort_files(dir.path(), &vcf(&records)) {
+        for (turned, last, open) in [
+            (0, Some([10_000.0, 20_000.0]), 0),
+            (1, Some([10_000.0, 20_000.0]), 0),
+            (2, None, 1),
+            (3, None, 1),
+            (4, Some([10_000.0, 0.0]), 0),
+        ] {
+            let tables = [beside.clone(), write("S", turned)];
+            let files = ScoreFiles::new(&tables);
+            let report = dir.path().join("report.tsv");
+            for (blocks, unmatched_report) in [(None, None), (None, Some(&*report)), (Some(&blocks), None)] {
+                let options = Options { blocks, unmatched_report, ..Options::default() };
+                let scored = score(&mut VariantCalls::open(&path).unwrap(), &files, &options).unwrap();
+                let per_score = scored.columns.len() / 2;
+                let of = |score: usize| [0, 1].map(|person| scored.sum(person, score * per_score));
+                assert_eq!(of(0), [10_121.0, 21_002.0], "{turned} {path:?}");
+                let [first, second] = last.unwrap_or_default();
+                assert_eq!(of(1), [121.0 + first, 1_002.0 + second], "{turned} {path:?}");
+                assert_eq!([0, 1].map(|score| scored.variants[score * per_score]), [5, 5 - open], "{turned}");
+                let missing = |person: usize| [0, 1].map(|score| scored.missing[person * scored.columns.len() + score * per_score]);
+                assert_eq!([missing(0), missing(1)], [[0, 0], [1, 1]], "{turned}");
+                let (written, other) = (4 - turned as u64, turned as u64);
+                assert_eq!(scored.coverage.strands[1], Strands { written, other, either: 1 });
+                assert_eq!(scored.coverage.matched[1].count, 5 - u64::from(open), "{turned}");
+            }
+            let lines = std::fs::read_to_string(&report).unwrap();
+            let left_out = if open == 1 { "S\t1:500\tT\tA\tstrand_unknown\tA/T\n" } else { "" };
+            assert_eq!(lines.split_once('\n').unwrap().1, left_out, "{turned} {path:?}");
+        }
+    }
 }
 
 /// Of `d` copies, `min(d, 1)` and `max(d - 1, 0)`, as plink2 counts them with `dominant` and

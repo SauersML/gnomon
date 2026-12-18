@@ -923,14 +923,14 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         ));
     }
     fs::write(dir.path().join("cohort.vcf"), vcf)?;
-    // Scored: 1:100 G/A, the site's REF A and 1:200 T/C. Not: C at 1:100 and G at 1:200, which
+    // Scored: 1:100 G/A, the site's REF A and 1:200 T/C. Not: C at 1:100 and AC at 1:200, which
     // no variant carries, and 1:300, where none sits.
     let score = dir.path().join("weights.tsv");
     fs::write(
         &score,
         "variant_id\teffect_allele\tother_allele\tS1\tS2\n\
          1:100\tG\tA\t0.5\t1\n1:100\tC\tA\t1\t\n1:100\tA\t.\t2\t\n\
-         1:200\tT\tC\t\t1\n1:200\tG\t.\t1\t1\n1:200\tT\tN\t3\t\n1:200\tT\tC\t\t4\n1:300\tA\tG\t1\t2\n",
+         1:200\tT\tC\t\t1\n1:200\tAC\t.\t1\t1\n1:200\tT\tN\t3\t\n1:200\tT\tC\t\t4\n1:300\tA\tG\t1\t2\n",
     )?;
     let header = "#score\tvariant_id\teffect_allele\tother_allele\treason\talleles_seen\n";
     // At 1:100, A beside no single other allele names the site's REF through its first variant,
@@ -938,10 +938,10 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
     // S2's two T/C rows at 1:200 are one variant too, and T/N pairs with nothing.
     let unscored = "S1\t1:100\tC\tA\tno_allele_pair\tA/G,A/T\n\
                     S1\t1:100\tG\tA\tsame_variant\tA/G,A/T\n\
-                    S1\t1:200\tG\t.\tno_allele_pair\tC/T\n\
+                    S1\t1:200\tAC\t.\tno_allele_pair\tC/T\n\
                     S1\t1:200\tT\tN\tno_other_allele\t.\n\
                     S1\t1:300\tA\tG\tno_variant_at_position\t.\n\
-                    S2\t1:200\tG\t.\tno_allele_pair\tC/T\n\
+                    S2\t1:200\tAC\t.\tno_allele_pair\tC/T\n\
                     S2\t1:200\tT\tC\tsame_variant\tC/T\n";
     for input in ["cohort", "cohort.vcf"] {
         let report = dir.path().join(format!("{}.unmatched.tsv", input.replace('.', "_")));
@@ -994,8 +994,8 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         for out in [dir.path().to_path_buf(), dir.path().join("plain")] {
             assert_eq!(
                 fs::read_to_string(out.join(format!("{}.matched.tsv", input.replace('.', "_"))))?,
-                "#score\trows_matched\trows_unmatched\tunmatched_weight_share\n\
-                 S1\t2\t4\t0.705882\nS2\t3\t2\t0.333333\n",
+                "#score\trows_matched\trows_unmatched\tunmatched_weight_share\trows_turned\trows_strand_unknown\n\
+                 S1\t2\t4\t0.705882\t0\t0\nS2\t3\t2\t0.333333\t0\t0\n",
                 "{input}, {}",
                 out.display()
             );
@@ -1119,7 +1119,8 @@ fn the_alleles_at_shared_positions_tell_the_build() -> TestResult {
         let error = run(5, "G T", build).unwrap_err();
         assert!(error.contains("on different genome builds: at 30 positions where both have a SNP, 5 have"), "{error}");
     }
-    // The other strand says nothing of the build, and no row matches.
-    assert!(run(0, "C T", None).unwrap_err().contains("No row of the score files names a variant"));
+    // The other strand says nothing of the build, and its rows match.
+    assert!(run(0, "C T", None).unwrap_err().contains("Nothing shows which genome build"));
+    assert_eq!(run(0, "C T", Some(Grch38))?, vec![30]);
     Ok(())
 }

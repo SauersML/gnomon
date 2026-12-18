@@ -1156,6 +1156,17 @@ impl<'c> Sums<'c> {
         Self { columns, cohort, cells, missing }
     }
 
+    /// Takes back all that the marked `columns` have summed.
+    pub(crate) fn clear(&mut self, columns: &[bool]) {
+        let lanes: Vec<usize> =
+            (0..).zip(self.columns.lane_scores()).filter(|&(_, &score)| columns[score as usize]).map(|(lane, _)| lane).collect();
+        let cells = self.cells.par_chunks_mut(self.columns.lanes().max(1));
+        cells.zip(self.missing.par_chunks_mut(self.columns.scores().max(1))).for_each(|(cells, missing)| {
+            lanes.iter().for_each(|&lane| cells[lane] = 0);
+            missing.iter_mut().zip(columns).filter(|(_, clear)| **clear).for_each(|(missing, _)| *missing = 0);
+        });
+    }
+
     /// Adds what the weights of `join` count of the calls of `source`, and gives what these say of the
     /// weights.
     pub(crate) fn add(

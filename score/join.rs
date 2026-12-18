@@ -16,10 +16,10 @@ use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{
-    RowMatch, Site, SiteAllele, UNSEEN, add_row, match_lone_row, names_no_alternate, names_no_single_other_allele,
-    trimmed,
+    RowMatch, Site, SiteAllele, Strand, UNSEEN, add_row, match_lone_row, names_no_alternate, names_no_single_other_allele,
+    on_either_strand, on_other_strand, trimmed,
 };
-use crate::score::unmatched::{EffectOnlyMatches, Rows, Unmatched, UnmatchedRows, alleles_seen};
+use crate::score::unmatched::{EffectOnlyMatches, Rows, Strands, Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::{Factor, Weight};
 use rayon::prelude::*;
 use std::ops::Range;
@@ -54,6 +54,10 @@ pub(crate) struct Join<'w> {
     weights: &'w [Weight],
     /// The (effect, other) alleles that the weights name.
     pairs: &'w [(Box<str>, Box<str>)],
+    /// Those pairs on the other strand, where they are single bases.
+    turned: Vec<Option<(Box<str>, Box<str>)>>,
+    /// The strand of each score's rows that fit on both; of a score past the end, as written.
+    strands: &'w [Strand],
     people: usize,
     scores: usize,
     /// The blocks (`--blocks`) whose parts of each score have columns after the score's own.
@@ -71,6 +75,9 @@ pub(crate) struct Counts {
     pub(crate) rows: Vec<Rows>,
     /// For each score, its SNPs at positions where the genotypes have one.
     pub(crate) snps: Vec<SharedSnps>,
+    /// For each score, its rows by the strand they fit on, and those that name no single other allele.
+    pub(crate) strands: Vec<Strands>,
+    pub(crate) effect_only: Vec<EffectOnlyMatches>,
 }
 
 impl Counts {
@@ -79,6 +86,20 @@ impl Counts {
             variants: vec![0; columns],
             rows: vec![Rows::default(); scores],
             snps: vec![SharedSnps::default(); scores],
+            strands: vec![Strands::default(); scores],
+            effect_only: vec![EffectOnlyMatches::default(); scores],
+        }
+    }
+
+    /// Takes back what the marked `scores` have counted.
+    pub(crate) fn clear(&mut self, scores: &[bool]) {
+        let per_score = self.variants.len() / scores.len().max(1);
+        for score in (0..scores.len()).filter(|&score| scores[score]) {
+            self.variants[score * per_score..(score + 1) * per_score].fill(0);
+            self.rows[score] = Rows::default();
+            self.snps[score] = SharedSnps::default();
+            self.strands[score] = Strands::default();
+            self.effect_only[score] = EffectOnlyMatches::default();
         }
     }
 
@@ -86,6 +107,8 @@ impl Counts {
         self.variants.iter_mut().zip(&other.variants).for_each(|(all, variants)| *all += variants);
         self.rows.iter_mut().zip(&other.rows).for_each(|(all, rows)| all.merge(rows));
         self.snps.iter_mut().zip(&other.snps).for_each(|(all, snps)| all.merge(snps));
+        self.strands.iter_mut().zip(&other.strands).for_each(|(all, strands)| all.merge(strands));
+        self.effect_only.iter_mut().zip(&other.effect_only).for_each(|(all, rows)| all.merge(rows));
     }
 }
 
@@ -94,7 +117,6 @@ impl Counts {
 pub(crate) struct Found {
     /// The weights from the first position to the last of each stretch.
     weights: Vec<Range<usize>>,
-    pub(crate) effect_only: EffectOnlyMatches,
     pub(crate) conflicts: Conflicts,
     /// The weights that add no variant to their score, if they are asked for.
     pub(crate) unmatched: Option<UnmatchedRows>,
@@ -104,7 +126,6 @@ impl Found {
     pub(crate) fn new(unmatched: bool) -> Self {
         Self {
             weights: Vec::new(),
-            effect_only: EffectOnlyMatches::default(),
             conflicts: Conflicts::default(),
             unmatched: unmatched.then(UnmatchedRows::new),
         }
@@ -114,10 +135,16 @@ impl Found {
     /// warnings give their examples in the order these come.
     pub(crate) fn merge(&mut self, found: Self) {
         self.weights.extend(found.weights);
-        self.effect_only.merge(found.effect_only);
         self.conflicts.merge(found.conflicts);
         if let (Some(all), Some(unmatched)) = (&mut self.unmatched, found.unmatched) {
             all.merge(unmatched);
+        }
+    }
+
+    /// Takes back what was found of the marked `scores`, but for the calls that disagree.
+    pub(crate) fn clear(&mut self, scores: &[bool]) {
+        if let Some(unmatched) = &mut self.unmatched {
+            unmatched.clear(scores);
         }
     }
 
@@ -142,7 +169,23 @@ impl<'w> Join<'w> {
         blocks: Option<&'w BlockPartition>,
         unmatched: bool,
     ) -> Self {
-        Self { weights, pairs, people, scores, blocks, unmatched }
+        let turned = pairs.iter().map(|(effect, other)| on_other_strand(effect, other)).collect();
+        Self { weights, pairs, turned, strands: &[], people, scores, blocks, unmatched }
+    }
+
+    /// The same weights, where each score's rows that fit on both strands are on that of `strands`.
+    pub(crate) fn on(self, strands: &'w [Strand]) -> Self {
+        Self { strands, ..self }
+    }
+
+    /// How a `weight` meets a site, by how `written`, its row as the score file has it, and `turned`, the row
+    /// on the other strand, meet it.
+    fn decide(&self, weight: &Weight, written: RowMatch, turned: RowMatch, counts: &mut Counts) -> RowMatch {
+        let score = weight.column as usize;
+        if weight.of_row() {
+            counts.strands[score].add(written, turned);
+        }
+        on_either_strand(written, turned, self.strands.get(score).copied().unwrap_or_default())
     }
 
     pub(crate) fn weights(&self) -> &'w [Weight] {
@@ -254,22 +297,26 @@ impl<'w> Join<'w> {
             && weights.iter().all(|weight| weight.factor == Factor::Copies)
         {
             let start = plan.terms.len();
-            let mut decided: Option<(u32, RowMatch, bool, Option<bool>)> = None;
+            let mut decided: Option<(u32, RowMatch, RowMatch, bool, Option<bool>)> = None;
             for weight in weights {
-                let (_, decision, effect_only, same_snp) = match decided {
+                let (_, written, turned, effect_only, same_snp) = match decided {
                     Some(earlier @ (pair, ..)) if pair == weight.pair => earlier,
                     _ => {
                         let (effect, other) = &pairs[weight.pair as usize];
-                        let decision = match_lone_row(effect, other, alleles);
+                        let written = match_lone_row(effect, other, alleles);
+                        let turned = self.turned[weight.pair as usize]
+                            .as_ref()
+                            .map_or(RowMatch::NoVariant, |(effect, other)| match_lone_row(effect, other, alleles));
                         let same_snp = same_snp((effect, other), std::iter::once(alleles));
-                        *decided.insert((weight.pair, decision, names_no_single_other_allele(other), same_snp))
+                        *decided.insert((weight.pair, written, turned, names_no_single_other_allele(other), same_snp))
                     }
                 };
+                let decision = self.decide(weight, written, turned, counts);
                 if let Some(same) = same_snp {
                     counts.snps[weight.column as usize].add(same);
                 }
                 if effect_only {
-                    found.effect_only.record(decision);
+                    counts.effect_only[weight.column as usize].record(decision);
                 }
                 let RowMatch::Scores(allele) = decision else {
                     continue;
@@ -301,9 +348,9 @@ impl<'w> Join<'w> {
         let mut sources = Vec::with_capacity(rows.len());
         for row in rows.clone() {
             let record = batch.record[row] as usize;
-            let named = weights.iter().map(|weight| {
-                let (effect, other) = &pairs[weight.pair as usize];
-                (&**effect, &**other)
+            let named = weights.iter().flat_map(|weight| {
+                let pair = weight.pair as usize;
+                std::iter::once(&pairs[pair]).chain(&self.turned[pair]).map(|(effect, other)| (&**effect, &**other))
             });
             let one_allele = add_row(&mut written, record, batch.alleles.get(row), named);
             sources.resize(written.len(), (row, one_allele));
@@ -323,25 +370,29 @@ impl<'w> Join<'w> {
         };
 
         // The scores name few allele pairs at a position, however many scores there are.
-        let mut decisions: Vec<(u32, RowMatch, Option<bool>)> = Vec::new();
+        let mut decisions: Vec<(u32, RowMatch, RowMatch, Option<bool>)> = Vec::new();
         let mut named: Vec<(SiteAllele, &Weight)> = Vec::new();
         for weight in weights {
             let (effect, other) = &pairs[weight.pair as usize];
-            let (decision, same_snp) = match decisions.iter().find(|(pair, ..)| *pair == weight.pair) {
-                Some(&(_, decision, same_snp)) => (decision, same_snp),
+            let (as_written, turned, same_snp) = match decisions.iter().find(|(pair, ..)| *pair == weight.pair) {
+                Some(&(_, as_written, turned, same_snp)) => (as_written, turned, same_snp),
                 None => {
-                    let decision = site.scored(effect, other);
+                    let as_written = site.scored(effect, other);
+                    let turned = self.turned[weight.pair as usize]
+                        .as_ref()
+                        .map_or(RowMatch::NoVariant, |(effect, other)| site.scored(effect, other));
                     // As the file names them: a row of one allele stands for whatever the scores put beside it.
                     let same_snp = same_snp((effect, other), rows.clone().map(|row| batch.alleles.get(row)));
-                    decisions.push((weight.pair, decision, same_snp));
-                    (decision, same_snp)
+                    decisions.push((weight.pair, as_written, turned, same_snp));
+                    (as_written, turned, same_snp)
                 }
             };
+            let decision = self.decide(weight, as_written, turned, counts);
             if let Some(same) = same_snp.filter(|_| weight.of_row()) {
                 counts.snps[weight.column as usize].add(same);
             }
             if weight.of_row() && (decision == RowMatch::Several || names_no_single_other_allele(other)) {
-                found.effect_only.record(decision);
+                counts.effect_only[weight.column as usize].record(decision);
             }
             if let RowMatch::Scores(allele) = decision {
                 if weight.of_row() {
@@ -924,7 +975,7 @@ mod tests {
                     let join = Join::new(&weights, &pairs, 5, 2, blocks, unmatched);
                     let (joined, counts, found) = whole(&join, &batch, Unit::Decimal(0));
                     scoring += usize::from(!joined.terms.is_empty());
-                    format!("{joined:?} {counts:?} {:?} {:?}", found.effect_only, found.conflicts)
+                    format!("{joined:?} {counts:?} {:?}", found.conflicts)
                 });
                 assert_eq!(planned[0], planned[1], "{first} {second}");
             }
@@ -936,7 +987,7 @@ mod tests {
     /// for every allele the scores put there; a call of C says nothing about an insertion after it.
     #[test]
     fn a_row_of_one_allele_scores_every_allele_beside_it() {
-        let rows = [(7, "T", "C", 0, 1.0), (7, "C", "T", 0, 10.0), (7, "C", "G", 1, 1.0), (7, "C", ".", 2, 1.0), (7, "A", "G", 3, 1.0), (7, "CA", "C", 3, 1.0)];
+        let rows = [(7, "T", "C", 0, 1.0), (7, "C", "T", 0, 10.0), (7, "C", "G", 1, 1.0), (7, "C", ".", 2, 1.0), (7, "A", "T", 3, 1.0), (7, "CA", "C", 3, 1.0)];
         let (weights, pairs) = weights_of(&rows);
         let calls = |copies: i32| vec![Some(copies), None];
         let layouts = [

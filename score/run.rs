@@ -12,10 +12,12 @@ use crate::score::columns::Columns;
 use crate::score::engine::{Settings, Sums};
 use crate::score::exact::WeightSpan;
 use crate::score::join::{Counts, Found, Join};
+use crate::score::site::Strand;
 use crate::score::types::{JointRows, ScoreFiles};
-use crate::score::unmatched::Coverage;
+use crate::score::unmatched::{Coverage, EffectOnlyMatches};
 use crate::score::weights::Weights;
 use ahash::AHashSet;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::path::Path;
@@ -114,37 +116,70 @@ pub fn score(
     let (mut counts, mut found) = (Counts::new(scores, columns.len()), Found::new(unmatched_report.is_some()));
     let passed = AtomicU64::new(0);
     let (mut failed_filters, mut in_blocks) = (FailedFilters::default(), 0);
+    // The strand of each score's A/T and C/G rows is known once all its rows were seen. Few scores have them on
+    // another than the one written, and only those are summed again.
+    let mut strands = vec![Strand::default(); scores];
+    let mut again: Option<Vec<bool>> = None;
     let sums = with_progress(&passed, weights.count(), || {
         let mut started: Option<(MemoryBudget, Sums<'_>)> = None;
-        for group in &weights.groups {
-            let held = weights.group(files, group)?;
-            // The budget is read with weights in memory, and before there are sums.
-            let (budget, sums) = started
-                .get_or_insert_with(|| (MemoryBudget::default(), Sums::new(&arithmetic, everyone, places.as_deref())));
-            let settings = Settings { budget: *budget, dispatch, split, passed: &passed };
-            let join =
-                Join::new(&held, weights.pairs(), scores, people.len(), blocks, unmatched_report.is_some());
-            let (matched, mut here) = sums.add(source, &join, &settings)?;
-            for (chrom, highest) in source.highest() {
-                if let Some(chromosome) = chrom.number() {
-                    reach.add(chromosome, u64::from(*highest));
+        loop {
+            for group in &weights.groups {
+                let mut held = weights.group(files, group)?;
+                if let Some(again) = &again {
+                    held = Cow::Owned(held.iter().filter(|weight| again[weight.column as usize]).copied().collect());
                 }
+                // The budget is read with weights in memory, and before there are sums.
+                let (budget, sums) = started
+                    .get_or_insert_with(|| (MemoryBudget::default(), Sums::new(&arithmetic, everyone, places.as_deref())));
+                let settings = Settings { budget: *budget, dispatch, split, passed: &passed };
+                let join =
+                    Join::new(&held, weights.pairs(), scores, people.len(), blocks, unmatched_report.is_some()).on(&strands);
+                let (matched, mut here) = sums.add(source, &join, &settings)?;
+                for (chrom, highest) in source.highest() {
+                    if let Some(chromosome) = chrom.number() {
+                        reach.add(chromosome, u64::from(*highest));
+                    }
+                }
+                weights.check_builds(&find_build(stated, header, &reach), &reach)?;
+                if let Some(filters) = source.failed_filters().filter(|_| again.is_none()) {
+                    failed_filters.merge(filters);
+                }
+                if let Some(covered) = source.in_blocks().filter(|covered| !covered.is_empty()) {
+                    let lie_there = here.lie_in_blocks(&held, covered);
+                    in_blocks += if again.is_none() { lie_there } else { 0 };
+                }
+                if again.is_some() {
+                    // The first pass told of every call that disagrees with another.
+                    here.conflicts = Default::default();
+                }
+                counts.merge(&matched);
+                found.merge(here);
             }
-            weights.check_builds(&find_build(stated, header, &reach), &reach)?;
-            if let Some(filters) = source.failed_filters() {
-                failed_filters.merge(filters);
+            if again.is_some() {
+                break;
             }
-            if let Some(covered) = source.in_blocks().filter(|covered| !covered.is_empty()) {
-                in_blocks += here.lie_in_blocks(&held, covered);
+            let known: Vec<Strand> = counts.strands.iter().map(|rows| rows.strand()).collect();
+            let changed: Vec<bool> =
+                known.iter().zip(&counts.strands).map(|(&strand, rows)| strand != Strand::Written && rows.either > 0).collect();
+            if !changed.contains(&true) {
+                break;
             }
-            counts.merge(&matched);
-            found.merge(here);
+            strands = known;
+            let columns: Vec<bool> = changed.iter().flat_map(|&changed| std::iter::repeat_n(changed, per_score)).collect();
+            started.as_mut().expect("the chromosomes are in one group at least").1.clear(&columns);
+            let rows = weights.rows.iter().zip(&changed).filter(|(_, changed)| **changed).map(|(rows, _)| rows.count);
+            passed.store(weights.count().saturating_sub(rows.sum()), Ordering::Relaxed);
+            counts.clear(&changed);
+            found.clear(&changed);
+            again = Some(changed);
         }
         Ok::<_, Box<dyn Error + Send + Sync>>(started.expect("the chromosomes are in one group at least").1)
     })?;
     let Sums { cells, missing, .. } = sums;
 
-    found.effect_only.report();
+    let mut effect_only = EffectOnlyMatches::default();
+    counts.effect_only.iter().for_each(|rows| effect_only.merge(rows));
+    effect_only.report();
     found.conflicts.report();
     if in_blocks > 0 {
         eprintln!(
@@ -170,7 +205,7 @@ pub fn score(
         columns,
         variants: counts.variants,
         missing,
-        coverage: Coverage { all: weights.rows, matched: counts.rows },
+        coverage: Coverage { all: weights.rows, matched: counts.rows, strands: counts.strands },
         scores: weights.names,
         joint_rows: weights.joint_rows,
         moves: weights.moves,

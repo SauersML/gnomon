@@ -122,6 +122,21 @@ gives the others, and the score rows inside blocks are scored like the rest. Wit
 are not, since the file does not say which of their alleles the reference is: the run says
 how many there are, and `--unmatched-report` names them.
 
+## Rows on the other strand
+
+Some score files name the alleles of some variants on the other strand than the genotypes. A row
+of single bases that fits a site only when both its alleles are complemented is turned, and counts
+as it would on the genotypes' strand.
+
+An A/T or C/G row fits on both strands, so its alleles do not say which it is on. The score's other
+rows do: with up to a quarter of them on the other strand, it is taken as written, and from three
+quarters on it is turned. In between nothing tells, and it is left out. PGS000041 is such a score:
+912 of its rows show no allele that the variant has as written, beside 1,138 that do. The same holds
+for a row without a single other allele where the site has both its effect allele and the complement.
+
+The run says how many rows it turned and how many it left out for this, and `.matched.tsv` says it
+for each score.
+
 ## Records that failed a filter
 
 The FILTER column of a VCF, BCF or `.pvar` says `PASS`, or which of the caller's filters
@@ -189,8 +204,8 @@ alleles at its position, and a row that does not match adds nothing to the score
 writes `<results>.matched.tsv`:
 
 ```
-#score	rows_matched	rows_unmatched	unmatched_weight_share
-S1	812	188	0.123400
+#score	rows_matched	rows_unmatched	unmatched_weight_share	rows_turned	rows_strand_unknown
+S1	812	188	0.123400	0	0
 ```
 
 The share is that of the score's total absolute weight. The run also prints it for the five
@@ -216,7 +231,8 @@ The reasons are `no_variant_at_position`, `in_reference_block` (a gVCF's block c
 position without giving its base), `no_allele_pair`, `several_alleles` (the row's alleles
 are more than one allele there, or a `.bim`, which writes no REF, leaves open which: an
 insertion and a deletion of the same bases, say),
-`outside_region`, `no_other_allele` (an N other allele) and `same_variant`: a variant
+`outside_region`, `no_other_allele` (an N other allele), `strand_unknown` (see
+[Rows on the other strand](#rows-on-the-other-strand)) and `same_variant`: a variant
 counts once in its score however many rows name it, every row's weight adding to its
 dose, and the rows after the first by allele text are listed here. Every format is read by
 one site rule, so a joined or split VCF, a BCF and a PGEN of the same genotypes

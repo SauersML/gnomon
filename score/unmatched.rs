@@ -19,6 +19,8 @@
 //!   writes no REF, leaves open which: an insertion and a deletion of the same bases, say.
 //! - `outside_region`: its score is restricted to a region the row lies outside.
 //! - `no_other_allele`: its other allele is N, which pairs with no variant.
+//! - `strand_unknown`: its alleles fit as written and on the other strand, as A/T and C/G do, and too many
+//!   of its score's other rows are on the other strand to tell, or too few.
 //! - `same_variant`: another row of the score names the variant this row names. A variant counts
 //!   once in its score however many rows name it, and each row's weight adds to its dose; of the
 //!   rows naming one variant, the first by effect and then other allele text is the one counted.
@@ -26,7 +28,7 @@
 //! A row [`crate::score::weights`] leaves out for want of a position or an additive weight is in
 //! its warning instead.
 
-use crate::score::site::{RowMatch, trimmed};
+use crate::score::site::{RowMatch, Strand, trimmed};
 use crate::score::types::chromosome_label;
 use std::io::{self, Write};
 use std::path::Path;
@@ -51,12 +53,64 @@ impl Rows {
     }
 }
 
-/// For each score, all its rows and those naming an allele the genotypes hold. A row outside the
-/// score's region is in neither.
+/// The rows of a score that name single bases, by the strand on which the genotypes hold their alleles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Strands {
+    /// Those that fit as written alone, and on the other strand alone.
+    pub written: u64,
+    pub other: u64,
+    /// Those that fit on both, as A/T and C/G rows do.
+    pub either: u64,
+}
+
+impl Strands {
+    pub(crate) fn add(&mut self, written: RowMatch, turned: RowMatch) {
+        match (written, turned) {
+            (RowMatch::Scores(_), RowMatch::NoVariant) => self.written += 1,
+            (RowMatch::NoVariant, RowMatch::Scores(_)) => self.other += 1,
+            (RowMatch::NoVariant, _) | (_, RowMatch::NoVariant) => {}
+            _ => self.either += 1,
+        }
+    }
+
+    pub(crate) fn merge(&mut self, more: &Self) {
+        self.written += more.written;
+        self.other += more.other;
+        self.either += more.either;
+    }
+
+    /// The strand of the rows that fit on both, by the share `p` of the others that are on the other strand.
+    /// The squared error of a row is `4p` as written, `4(1 - p)` turned, and 1 left out, so the least is as
+    /// written up to a quarter, turned from three quarters on, and left out between. One row more as
+    /// written keeps very few rows from turning a score.
+    pub(crate) fn strand(&self) -> Strand {
+        let (other, all) = (4 * self.other, self.written + self.other + 1);
+        if other <= all {
+            Strand::Written
+        } else if other >= 3 * all {
+            Strand::Other
+        } else {
+            Strand::Unknown
+        }
+    }
+
+    /// The rows that were turned to the other strand, and those left out because it is open.
+    fn turned_and_open(&self) -> (u64, u64) {
+        match self.strand() {
+            Strand::Written => (self.other, 0),
+            Strand::Other => (self.other + self.either, 0),
+            Strand::Unknown => (self.other, self.either),
+        }
+    }
+}
+
+/// For each score, all its rows and those naming an allele the genotypes hold, and the strands of these. A
+/// row outside the score's region is in none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Coverage {
     pub all: Vec<Rows>,
     pub matched: Vec<Rows>,
+    pub strands: Vec<Strands>,
 }
 
 impl Coverage {
@@ -89,12 +143,15 @@ impl Coverage {
             })
             .collect();
         crate::output::write_atomically(path, |writer| {
-            writeln!(writer, "#score\trows_matched\trows_unmatched\tunmatched_weight_share")?;
-            for (name, matched, unmatched, share) in &scores {
-                writeln!(writer, "{name}\t{matched}\t{unmatched}\t{share:.6}")?;
+            let columns = "rows_matched\trows_unmatched\tunmatched_weight_share\trows_turned\trows_strand_unknown";
+            writeln!(writer, "#score\t{columns}")?;
+            for ((name, matched, unmatched, share), strands) in scores.iter().zip(&self.strands) {
+                let (turned, open) = strands.turned_and_open();
+                writeln!(writer, "{name}\t{matched}\t{unmatched}\t{share:.6}\t{turned}\t{open}")?;
             }
             Ok(())
         })?;
+        self.report_strands(&scores.iter().map(|score| score.0).collect::<Vec<_>>());
         scores.sort_by(|a, b| b.3.total_cmp(&a.3));
         for (name, matched, unmatched, share) in scores.iter().take(Self::PRINTED) {
             eprintln!(
@@ -112,13 +169,37 @@ impl Coverage {
         eprintln!("> Matched and unmatched rows of {} score(s) written to {}", scores.len(), path.display());
         Ok(())
     }
+
+    /// Prints how many rows were on the other strand, and how many may be, of the scores `names`.
+    fn report_strands(&self, names: &[&String]) {
+        let of_rows = |rows: fn((u64, u64)) -> u64| {
+            let counts = self.strands.iter().map(|strands| rows(strands.turned_and_open()));
+            let mut with: Vec<(usize, u64)> = counts.enumerate().filter(|&(_, rows)| rows > 0).collect();
+            with.sort_by_key(|&(score, rows)| (std::cmp::Reverse(rows), score));
+            (with.iter().map(|(_, rows)| rows).sum::<u64>(), with.len(), with.first().map(|&(score, _)| score))
+        };
+        if let (rows, scores, Some(most)) = of_rows(|(turned, _)| turned) {
+            eprintln!(
+                "> Turned {rows} row(s) of {scores} score(s) that name their alleles on the other strand than the genotypes (most: '{}').",
+                names[most]
+            );
+        }
+        if let (rows, scores, Some(most)) = of_rows(|(_, open)| open) {
+            let Strands { written, other, .. } = self.strands[most];
+            eprintln!(
+                "> Warning: Left out {rows} row(s) of {scores} score(s) whose alleles fit on both strands, as A/T and C/G do: the other rows of these scores are partly on one strand and partly on the other, so nothing tells which these are on (most: '{}', with {other} of {} on the other strand).",
+                names[most],
+                written + other
+            );
+        }
+    }
 }
 
 /// Weights from score rows that name no single other allele, by how they matched the variants at
 /// their loci, and those of any row left out because its alleles are several there. Each weight is
 /// one score column of one score file row. Their positions are for the report alone: of a file with
 /// one person in it, they tell what that person carries.
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct EffectOnlyMatches {
     matched: u64,
     several_rows: u64,
@@ -131,11 +212,12 @@ impl EffectOnlyMatches {
             RowMatch::Scores(_) => self.matched += 1,
             RowMatch::Several => self.several_rows += 1,
             RowMatch::NoVariant => self.no_row += 1,
+            // The account of the strands tells of these.
+            RowMatch::EitherStrand => {}
         }
     }
 
-    /// Adds what a later stretch of the genome has.
-    pub(crate) fn merge(&mut self, later: Self) {
+    pub(crate) fn merge(&mut self, later: &Self) {
         self.matched += later.matched;
         self.several_rows += later.several_rows;
         self.no_row += later.no_row;
@@ -169,6 +251,7 @@ pub(crate) enum Unmatched {
     OutsideRegion,
     NoOtherAllele,
     SameVariant,
+    StrandUnknown,
 }
 
 impl Unmatched {
@@ -181,6 +264,7 @@ impl Unmatched {
             Self::OutsideRegion => "outside_region",
             Self::NoOtherAllele => "no_other_allele",
             Self::SameVariant => "same_variant",
+            Self::StrandUnknown => "strand_unknown",
         }
     }
 
@@ -189,6 +273,7 @@ impl Unmatched {
         match decision {
             RowMatch::NoVariant => Some(Self::NoAllelePair),
             RowMatch::Several => Some(Self::SeveralAlleles),
+            RowMatch::EitherStrand => Some(Self::StrandUnknown),
             RowMatch::Scores(_) => None,
         }
     }
@@ -273,6 +358,11 @@ impl UnmatchedRows {
         });
     }
 
+    /// Takes back the lines of the marked `scores`.
+    pub(crate) fn clear(&mut self, scores: &[bool]) {
+        self.lines.retain(|line| !scores[line.score]);
+    }
+
     /// Adds the lines of `other`.
     pub(crate) fn merge(&mut self, other: Self) {
         let (text, seen) = (self.alleles.len(), self.seen.len() as u32 - 1);
@@ -333,6 +423,7 @@ mod tests {
             Coverage {
                 all: vec![rows(all)],
                 matched: vec![rows(matched)],
+                strands: vec![Strands::default()],
             }
             .unmatched_share(0)
         };
@@ -342,6 +433,23 @@ mod tests {
         assert_eq!(share(&[0.0, 0.0], &[0.0]), 0.0);
         assert_eq!(share(&[-3.0, 1.0], &[1.0]), 0.75);
         assert_eq!(share(&[], &[]), 0.0);
+    }
+
+    /// PGS000041 of the PGS Catalog has 912 rows on the other strand beside 1,138 as written.
+    #[test]
+    fn the_rows_that_show_their_strand_tell_that_of_the_others() {
+        for (written, other, strand) in [
+            (0, 0, Strand::Written),
+            (1_000, 3, Strand::Written),
+            (74, 25, Strand::Written),
+            (74, 26, Strand::Unknown),
+            (1_138, 912, Strand::Unknown),
+            (0, 1, Strand::Unknown),
+            (0, 3, Strand::Other),
+            (3, 1_000, Strand::Other),
+        ] {
+            assert_eq!(Strands { written, other, either: 5 }.strand(), strand, "{written} {other}");
+        }
     }
 
     #[test]

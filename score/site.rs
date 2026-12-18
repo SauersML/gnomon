@@ -191,6 +191,42 @@ pub(crate) fn match_lone_row(effect_allele: &str, other_allele: &str, (first, se
     }
 }
 
+/// Which strand a score's rows are on, seen from the genotypes, where their alleles fit on both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Strand {
+    #[default]
+    Written,
+    Other,
+    Unknown,
+}
+
+/// The alleles of a score row on the other strand, for a row that names single bases alone.
+pub(crate) fn on_other_strand(effect_allele: &str, other_allele: &str) -> Option<(Box<str>, Box<str>)> {
+    let across = |allele: &str| match allele {
+        "A" => Some("T"),
+        "C" => Some("G"),
+        "G" => Some("C"),
+        "T" => Some("A"),
+        _ => None,
+    };
+    let other = match other_allele {
+        "." => other_allele.into(),
+        _ => other_allele.split(BETWEEN_CANDIDATES).map(across).collect::<Option<Vec<_>>>()?.join("/").into(),
+    };
+    Some((across(effect_allele)?.into(), other))
+}
+
+/// How a score row meets a site that it meets as `written` and, turned to the other strand, as `turned`.
+/// One that fits both ways, as an A/T row does an A/T site, is on the `strand` of its score.
+pub(crate) fn on_either_strand(written: RowMatch, turned: RowMatch, strand: Strand) -> RowMatch {
+    match (written, turned, strand) {
+        (RowMatch::NoVariant, turned, _) => turned,
+        (written, RowMatch::NoVariant, _) | (written, _, Strand::Written) => written,
+        (_, turned, Strand::Other) => turned,
+        (_, _, Strand::Unknown) => RowMatch::EitherStrand,
+    }
+}
+
 /// What separates the candidates for an other allele that harmonized PGS Catalog files infer: "G/T",
 /// or in some files "GTT,AT".
 const BETWEEN_CANDIDATES: [char; 2] = ['/', ','];
@@ -238,6 +274,8 @@ pub(crate) enum RowMatch {
     /// They are more than one allele of the site, or not the same one in every reading of it, so
     /// which the row scores is unknown.
     Several,
+    /// They fit as written and on the other strand, and which strand the score is on is unknown.
+    EitherStrand,
 }
 
 /// What the site's rows say about its REF.

@@ -821,7 +821,7 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
         #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n";
     let (mut sample, mut panel) = (header.to_string(), header.to_string());
     // The first row names an allele that no variant there has.
-    let mut score = "variant_id\teffect_allele\tother_allele\tS\n1:100\tC\t.\t1\n".to_string();
+    let mut score = "variant_id\teffect_allele\tother_allele\tS\n1:100\tCT\t.\t1\n".to_string();
     // A conversion of fewer than a thousand variants is refused.
     for index in 0..1500 {
         let position = 100 + 10 * index;
