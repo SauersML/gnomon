@@ -15,7 +15,7 @@ use crate::assembly::{Known, Reach, SharedSnps};
 use crate::score::exact::{WeightSpan, read_decimal};
 use crate::score::site::ScoreStrand;
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
-use crate::score::unmatched::{Rows, Unmatched};
+use crate::score::unmatched::{Rows, Unmatched, Unusable};
 use ahash::AHashMap;
 use flate2::read::MultiGzDecoder;
 use rayon::prelude::*;
@@ -44,6 +44,8 @@ const JOINT: [(&str, &str); 4] = [
 const INCLUSION: &str = "inclusion_criteria";
 /// What `gnomon adapt` writes above a score's rows: the version of the table that changed them.
 pub(crate) const MOVES_HEADER: &str = "moves_sha256";
+/// And the share of the original score's absolute weight that is not in them.
+pub(crate) const LOST_HEADER: &str = "weight_lost";
 
 /// The share of the available memory the weights may take: the allele pairs and the plan made from
 /// them come on top.
@@ -104,8 +106,12 @@ pub(crate) struct Weights {
     pub(crate) groups: Vec<RangeInclusive<u8>>,
     /// How many weights each chromosome has.
     by_chromosome: Vec<u64>,
-    /// All the rows of each score within its region.
+    /// The rows of each score that have a position, within its region.
     pub(crate) rows: Vec<Rows>,
+    /// Those that no genotypes can match.
+    pub(crate) unusable: Vec<Unusable>,
+    /// The share of each score's weight that `gnomon adapt` lost, if it made the score.
+    pub(crate) lost_before: Vec<Option<f64>>,
     /// What the arithmetic of each score has to hold of its weights, a copy each.
     pub(crate) spans: Vec<WeightSpan>,
     /// For `--unmatched-report`, the weights left out here that have a position.
@@ -169,6 +175,8 @@ impl Weights {
 
         let mut all = Self {
             rows: vec![Rows::default(); names.len()],
+            unusable: vec![Unusable::default(); names.len()],
+            lost_before: vec![None; names.len()],
             spans: vec![WeightSpan::default(); names.len()],
             looked_up: vec![false; names.len()],
             ..Self::default()
@@ -180,6 +188,7 @@ impl Weights {
             all.builds.push(FileBuild { path: path.clone(), build: table.build, scores: columns.clone() });
             let looked_up = table.blocks.iter().any(|block| block.looked_up);
             columns.iter().for_each(|&column| all.looked_up[column as usize] = looked_up);
+            all.lost_before[columns[0] as usize] = table.lost_before;
             for block in &mut table.blocks {
                 let pairs: Vec<u32> =
                     block.pairs.pairs.iter().map(|(effect, other)| all.pairs.id(effect, other)).collect();
@@ -188,8 +197,9 @@ impl Weights {
                 for (reason, (count, examples)) in std::mem::take(&mut block.skipped.0) {
                     all.skipped.add(reason, count, &examples);
                 }
-                for ((&column, rows), span) in columns.iter().zip(&block.rows).zip(&block.spans) {
+                for (((&column, rows), unusable), span) in columns.iter().zip(&block.rows).zip(&block.unusable).zip(&block.spans) {
                     all.rows[column as usize].merge(rows);
+                    all.unusable[column as usize].merge(unusable);
                     all.spans[column as usize].merge(span);
                 }
             }
@@ -292,11 +302,8 @@ impl Weights {
                 .collect();
             eprintln!("> Warning: left out {count} score row(s): {reason} (first: {}).", examples.join(", "));
         }
-        for JointRows { score, kinds, share, .. } in &self.joint_rows {
-            eprintln!(
-                "> Warning: score '{score}' lacks its rows that are not weights of one variant: {kinds}, {:.1}% of its absolute weight. The output says so in its #LEFT_OUT lines.",
-                100.0 * share
-            );
+        for JointRows { score, kinds, .. } in &self.joint_rows {
+            eprintln!("> Warning: score '{score}' lacks its rows that are not weights of one variant: {kinds}. The output says so in its #LEFT_OUT lines.");
         }
         let mut tables: BTreeMap<&str, usize> = BTreeMap::new();
         self.moves.iter().for_each(|(_, table)| *tables.entry(table).or_default() += 1);
@@ -572,6 +579,8 @@ struct Table {
     joint_rows: Option<JointRows>,
     /// The version of the table that changed the score.
     moves: Option<String>,
+    /// The share of the original score's weight that was lost then.
+    lost_before: Option<f64>,
     blocks: Vec<Block>,
 }
 
@@ -580,8 +589,10 @@ struct Table {
 #[derive(Default)]
 struct Block {
     weights: Vec<Weight>,
-    /// All the rows each of the file's scores has here, within its region.
+    /// The rows with a position that each of the file's scores has here, within its region, and those that no
+    /// genotypes can match.
     rows: Vec<Rows>,
+    unusable: Vec<Unusable>,
     /// What each of their weights here takes.
     spans: Vec<WeightSpan>,
     left_out: Vec<(Weight, Unmatched)>,
@@ -680,7 +691,7 @@ fn read_table(
 ) -> Result<Option<Table>, String> {
     let unreadable = |error: io::Error| format!("Could not read score file '{}': {error}", path.display());
     let mut text = open_text(path).map_err(unreadable)?;
-    let (mut original_build, mut harmonized_build, mut id, mut moves) = (None, None, None, None);
+    let (mut original_build, mut harmonized_build, mut id, mut moves, mut lost_before) = (None, None, None, None, None);
     let mut line = String::new();
     let mut line_number = 0u64;
     loop {
@@ -700,6 +711,7 @@ fn read_table(
             Some(("HmPOS_build", build)) => harmonized_build = known_build(build),
             Some(("pgs_id", value)) => id = Some(value.to_string()),
             Some((MOVES_HEADER, value)) => moves = Some(value.to_string()),
+            Some((LOST_HEADER, value)) => lost_before = value.parse().ok(),
             _ => {}
         }
     }
@@ -797,7 +809,7 @@ fn read_table(
     parsed.sort_by_key(|(first_line, _)| *first_line);
     let blocks: Vec<Block> = parsed.into_iter().map(|(_, block)| block).collect::<Result<_, _>>()?;
     let joint_rows = joint_rows(&names[0], &blocks);
-    Ok(Some(Table { names, build: harmonized_build.or(original_build), joint_rows, moves, blocks }))
+    Ok(Some(Table { names, build: harmonized_build.or(original_build), joint_rows, moves, lost_before, blocks }))
 }
 
 /// What `score`, the one score of a PGS Catalog file, lacks without its rows that weigh several variants
@@ -850,6 +862,7 @@ impl Reader<'_> {
         })?;
         let mut block = Block {
             rows: vec![Rows::default(); self.regions.len()],
+            unusable: vec![Unusable::default(); self.regions.len()],
             spans: vec![WeightSpan::default(); self.regions.len()],
             ..Block::default()
         };
@@ -870,6 +883,9 @@ impl Reader<'_> {
                         let (rows, sum) = &mut block.joint[kind];
                         *rows += 1;
                         *sum += weight;
+                        if self.regions[0].is_none() {
+                            block.unusable[0].joint.add(weight);
+                        }
                         continue;
                     }
                 }
@@ -887,6 +903,16 @@ impl Reader<'_> {
                 Ok(row) => row,
                 Err(reason) => {
                     block.skipped.add(reason, 1, &here);
+                    for (column, region) in self.regions.iter().enumerate() {
+                        let text = self.catalog.as_ref().map_or(3 + column, |catalog| catalog.weight);
+                        let text = fields.get(text).copied().unwrap_or_default();
+                        // A table's score does not use a row where it has no weight, and a region holds no row
+                        // without a position.
+                        if region.is_none() && (self.catalog.is_some() || !text.is_empty()) {
+                            let weight = text.parse::<f64>().ok().filter(|weight| weight.is_finite());
+                            block.unusable[column].unplaced.add(weight.unwrap_or_default());
+                        }
+                    }
                     continue;
                 }
             };
@@ -928,6 +954,7 @@ impl Reader<'_> {
                         }
                         continue;
                     }
+                    block.unusable[column as usize].no_other_allele.add(weight.value());
                     Unmatched::NoOtherAllele
                 };
                 if self.keep_left_out {
@@ -1136,6 +1163,10 @@ mod tests {
         );
         let left_out: Vec<_> = weights.left_out.iter().map(|(w, why)| (describe(&weights, w), *why)).collect();
         assert_eq!(left_out, [("1:9 A N S 2".to_string(), Unmatched::NoOtherAllele)]);
+        // The row that ends before its weights is one of no score.
+        let [unplaced, no_other_allele] = [2, 1].map(|count| Rows { count, weight: 2.0 });
+        assert_eq!(weights.unusable, [Unusable { unplaced, no_other_allele, joint: Rows::default() }]);
+        assert_eq!(weights.rows, [Rows { count: 2, weight: 5.0 }]);
     }
 
     #[test]
@@ -1166,6 +1197,7 @@ mod tests {
         let lifted = read("s.txt", &text).unwrap();
         assert_eq!(rows(&lifted), ["1:900 A G PGS_T 0.5"]);
         assert_eq!(skipped(&lifted), [(NO_POSITION, 1, vec![7])]);
+        assert_eq!(lifted.unusable[0].unplaced, Rows { count: 1, weight: 0.7 });
         let same = read("s.txt", &text.replace("hg19", "GRCh38")).unwrap();
         assert_eq!(rows(&same), ["1:200 A G PGS_T 0.7", "1:900 A G PGS_T 0.5"]);
         let original = read("s.txt", &text.replace("#HmPOS_build=GRCh38\n", "")).unwrap();
@@ -1293,6 +1325,7 @@ mod tests {
         // 4 + 8 of the 1 + 3 + 4 + 8 the rows weigh.
         let kinds = "2 for an interaction (is_interaction)".to_string();
         assert_eq!(left_out.joint_rows, [JointRows { score: "PGS_T".to_string(), rows: 2, kinds, share: 0.75 }]);
+        assert_eq!(left_out.unusable[0].joint, Rows { count: 2, weight: 12.0 });
     }
 
     #[test]

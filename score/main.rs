@@ -376,7 +376,8 @@ pub fn run(args: ScoreArgs) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
     scored.failed_filters.report("scored", failed_missing);
     scored.write(&output_path, score_regions_ref, args.emit_components)?;
     eprintln!("> {} columns written to {}", scored.columns.len(), output_path.display());
-    scored.coverage.report(&output_path.with_extension("matched.tsv"), scored.scores.iter())?;
+    let listed = args.unmatched_report.is_some();
+    scored.coverage.report(&output_path.with_extension("matched.tsv"), &scored.scores, listed)?;
     if let (Some(partition), Some(sidecar)) = (&blocks, sidecar_path.as_deref()) {
         gnomon::output::write_atomically(sidecar, |writer| partition.write_sidecar(writer))?;
         eprintln!("> Block intervals written to {}", sidecar.display());

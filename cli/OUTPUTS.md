@@ -11,7 +11,7 @@ per sample in input order. `PREFIX` is `--out`, or the default location of the c
 | --- | --- |
 | `#IID` | Individual ID |
 | `<SCORE>_AVG` | Sum of weight times effect-allele count, divided by the number of the score's variants the person has a call for; 0 when there is none |
-| `<SCORE>_MISSING_PCT` | Percentage of the score's matched variants without a call; 100 when none matched |
+| `<SCORE>_MISSING_PCT` | Percentage of the score's matched variants without a call; 100 when none matched. What the genotypes lack of the score is not in it, but in `PREFIX.matched.tsv` |
 
 `--emit-components` replaces the two with `<SCORE>_SUM` and `<SCORE>_MISSING_CT`, and adds
 one `#SCORE_VARIANT_COUNT <SCORE> <COUNT>` line per score, so that scores of separate regions
@@ -29,10 +29,22 @@ version of the table that it was changed by.
 `--blocks` adds the same two columns per block, named `<SCORE>_b<ID>_...`, and
 `PREFIX.blocks.tsv` with `#BLOCK_ID`, `CHROM`, `START`, `END` (0-based, half-open) and `NAME`.
 
-`PREFIX.matched.tsv` says how much of each score the genotypes hold, whoever is in them: `#score`,
-`rows_matched`, `rows_unmatched`, `unmatched_weight_share`, the share of the score's total
-absolute weight in the unmatched rows, `rows_turned`, the rows read on the other strand, and
-`rows_strand_unknown`, those left out because nothing tells which strand they are on.
+`PREFIX.matched.tsv` says how much of each score is in the results, which is the same for everybody.
+Keep it with them.
+
+| Column | Meaning |
+| --- | --- |
+| `#score` | The score |
+| `rows_matched`, `rows_unmatched` | How many of its rows count, and how many are lost |
+| `unmatched_weight_share` | The lost rows' share of the sum of all its absolute weights |
+| `rows_turned` | Matched rows that were on the other strand |
+| `rows_same_variant` | Matched rows that name a variant which another row names too. The weights add up |
+| `rows_no_variant_at_position`, `rows_in_reference_block`, `rows_no_allele_pair`, `rows_several_alleles`, `rows_strand_unknown`, `rows_no_other_allele` | The lost rows by reason, as `--unmatched-report` names it |
+| `rows_unplaced` | Lost rows without a position, an effect allele or a weight in the score file |
+| `rows_joint` | Lost rows whose weight is for several variants together (`--leave-out-joint-rows`) |
+| `weight_lost_by_adapt` | For a score that `gnomon adapt` made, the share of the original score's weight that was lost then, which is in no other column; `NA` for others |
+
+The eight columns of reasons add up to `rows_unmatched`. A score limited to a region has only its rows inside it here.
 
 `--unmatched-report FILE` has one row per weight that joined no variant: `#score`,
 `variant_id`, `effect_allele`, `other_allele`, `reason` and `alleles_seen` (`.` for none).

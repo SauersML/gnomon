@@ -212,19 +212,34 @@ needs `--blocks-max <n>` to proceed. Without `--blocks` nothing changes.
 
 `_MISSING_PCT` is about one person: the share of the variants found for the score at which they
 have no call. It is 100 when none was found. What the genotypes lack of a score is the same for
-everyone in them, and is told apart: a row of a score matches when the genotypes hold its
-alleles at its position, and a row that does not match adds nothing to the score. Every run
-writes `<results>.matched.tsv`:
+everyone in them, and `_MISSING_PCT` does not show it. The run says it at its end:
 
 ```
-#score	rows_matched	rows_unmatched	unmatched_weight_share	rows_turned	rows_strand_unknown
-S1	812	188	0.123400	0	0
+> Score 'S1': 812 of its 1000 rows count. Lost: 188 rows with 12.3% of its absolute weight.
+>   160 rows (10.9%): the genotypes have no variant at the position
+>   20 rows (1.1%): the genotypes have other alleles at the position
+>   8 rows (0.3%): the score file gives no position, allele or weight that can be read
+>   31 rows on the other strand: turned, and counted
+>   2 rows naming a variant that another row names: the weights add up, which is wrong if a row is a repeat
 ```
 
-The share is that of the score's total absolute weight. The run also prints it for the five
-scores that lose most, and warns when less than half of a score's rows match: people scored
-on different parts of a score cannot be compared. Rows outside a score's region are in
-neither count, nor are rows that name no variant.
+A lost row adds nothing to anybody's score. The percentages are shares of the sum of all the score's absolute
+weights. People who are scored on different parts of a score cannot be compared, so compare only those
+whose genotypes lose the same rows. The line is a warning when a score loses more than half of its rows or
+weight. Of several scores, the run tells of the five that lose most.
+
+Every run also writes `<results>.matched.tsv`, with a line for each score and a column for each reason
+([its columns](../cli/OUTPUTS.md#score)). Keep it with the results.
+
+What helps depends on the reason:
+
+- **No variant at the position:** genotypes with more variants, such as imputed ones, or
+  [`gnomon adapt`](#genotypes-that-lack-variants-of-a-score).
+- **A reference block covers the position:** `--reference` with the genome that the gVCF was called on.
+- **More than one allele fits:** a file that says which allele is the reference (`.pgen`, VCF or BCF) in place
+  of a `.bed`, or only the variant that the row means.
+
+Rows outside a score's region are in no count.
 
 ## Unmatched score rows
 
@@ -250,8 +265,8 @@ counts once in its score however many rows name it, every row's weight adding to
 dose, and the rows after the first by allele text are listed here. Every format is read by
 one site rule, so a joined or split VCF, a BCF and a PGEN of the same genotypes
 give the same file, and so does a `.bed` wherever its alleles read as the REF the others
-declare (a `.bim` declares none). Rows left out as the score files are read, for want of
-a position or a weight, are in that warning instead.
+declare (a `.bim` declares none). Rows without a position, an effect allele or a weight have no
+line here. `.matched.tsv` counts them, and the run names the first few lines of the score file.
 
 ## Genotypes that lack variants of a score
 

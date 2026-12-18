@@ -12,7 +12,7 @@ use crate::pipeline_error::PipelineError;
 use crate::score::site::{BothWays, RowMatch, ScoreStrand, Site, SiteAllele, UNSEEN, add_row, on_other_strand};
 use crate::score::types::{chromosome_label, parse_chromosome_label};
 use crate::score::unmatched::Strands;
-use crate::score::weights::{Factor, MOVES_HEADER, Pairs, Weight, Weights};
+use crate::score::weights::{Factor, LOST_HEADER, MOVES_HEADER, Pairs, Weight, Weights};
 use ahash::AHashMap;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -419,7 +419,7 @@ fn write_score(
         writeln!(writer, "{BUILD}{build}")?;
     }
     writeln!(writer, "#{MOVES_HEADER}={table}")?;
-    writeln!(writer, "#weight_lost={lost:.4}")?;
+    writeln!(writer, "#{LOST_HEADER}={lost:.4}")?;
     writeln!(writer, "chr_name\tchr_position\teffect_allele\tother_allele\teffect_weight\tis_dominant\tis_recessive")?;
     for row in rows {
         let ((chromosome, position), reference, alternate) = row.variant;

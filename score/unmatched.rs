@@ -1,6 +1,6 @@
 //! The account of a score's rows the genotypes hold and of those they do not (#2383).
 //!
-//! Every run writes a [`Coverage`]: for each score, how many of its rows matched, how many did not,
+//! Every run writes a [`Coverage`]: for each score, how many of its rows count, how many are lost and why,
 //! and the share of its absolute weight these hold.
 //!
 //! `--unmatched-report PATH` writes a line for each weight of a score row that adds no variant to
@@ -25,8 +25,8 @@
 //!   once in its score however many rows name it, and each row's weight adds to its dose; of the
 //!   rows naming one variant, the first by effect and then other allele text is the one counted.
 //!
-//! A row [`crate::score::weights`] leaves out for want of a position or an additive weight is in
-//! its warning instead.
+//! A row [`crate::score::weights`] leaves out for want of a position or an additive weight has no line there.
+//! The [`Coverage`] counts it.
 
 use crate::score::site::{BothWays, RowMatch, ScoreStrand, Strand, trimmed};
 use crate::score::types::chromosome_label;
@@ -111,8 +111,8 @@ impl Strands {
 /// How many scores a run prints the account of.
 const PRINTED: usize = 5;
 
-/// Prints for each score, given with all its rows, how many of them were on the other strand, and how many may
-/// be and were left out, with their share of its absolute weight.
+/// Prints for each score of `gnomon adapt`, given with all its rows, how many of them were on the other strand,
+/// and how many may be and were left out, with their share of its absolute weight.
 pub(crate) fn report_strands<'n>(scores: impl Iterator<Item = (&'n String, &'n Rows, &'n Strands)>) {
     let mut scores: Vec<_> = scores.filter(|(_, _, strands)| strands.turned + strands.open.count > 0).collect();
     scores.sort_by_key(|(_, _, strands)| std::cmp::Reverse(strands.turned + strands.open.count));
@@ -133,114 +133,253 @@ pub(crate) fn report_strands<'n>(scores: impl Iterator<Item = (&'n String, &'n R
     }
 }
 
-/// For each score, all its rows and those naming an allele the genotypes hold, and the strands of these. A
-/// row outside the score's region is in none.
+/// The rows of a score at positions of the genotypes that add nothing to it, beside those of unknown strand,
+/// which [`Strands`] counts.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Lost {
+    pub in_reference_block: Rows,
+    pub no_allele_pair: Rows,
+    pub several_alleles: Rows,
+}
+
+impl Lost {
+    /// Adds a row with this `weight` that meets its site as `decision`, if it is lost there.
+    pub(crate) fn add(&mut self, decision: RowMatch, weight: f64) {
+        match decision {
+            RowMatch::NoVariant => self.no_allele_pair.add(weight),
+            RowMatch::Several => self.several_alleles.add(weight),
+            RowMatch::EitherStrand | RowMatch::Scores(_) => {}
+        }
+    }
+
+    pub(crate) fn merge(&mut self, more: &Self) {
+        self.in_reference_block.merge(&more.in_reference_block);
+        self.no_allele_pair.merge(&more.no_allele_pair);
+        self.several_alleles.merge(&more.several_alleles);
+    }
+}
+
+/// The rows of a score that no genotypes can match: without a position, an effect allele or a weight, with an N
+/// as other allele, and with a weight for several variants together. A score with a region has only the second
+/// kind, as nothing says where the others lie.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Unusable {
+    pub unplaced: Rows,
+    pub no_other_allele: Rows,
+    pub joint: Rows,
+}
+
+impl Unusable {
+    pub(crate) fn merge(&mut self, more: &Self) {
+        self.unplaced.merge(&more.unplaced);
+        self.no_other_allele.merge(&more.no_other_allele);
+        self.joint.merge(&more.joint);
+    }
+}
+
+/// Why rows of a score are lost: the reason in the columns of `.matched.tsv`, in words, and what can be done.
+const LOSSES: [(&str, &str, &str); 8] = [
+    (
+        "no_variant_at_position",
+        "the genotypes have no variant at the position",
+        "Genotypes with more variants, such as imputed ones, lose fewer rows. gnomon adapt moves the weight of missing variants to variants nearby.",
+    ),
+    (
+        "in_reference_block",
+        "a reference block of the gVCF covers the position and does not give the base there",
+        "--reference GENOME.fa, the genome that the gVCF was called on, gives the bases in its reference blocks.",
+    ),
+    ("no_allele_pair", "the genotypes have other alleles at the position", ""),
+    (
+        "several_alleles",
+        "more than one allele of the genotypes fits",
+        "Where more than one allele fits, keep only the variant that the row means. A .bim does not say which allele is the reference; a .pgen, VCF or BCF does.",
+    ),
+    ("strand_unknown", "nothing shows which strand the row is on", ""),
+    ("no_other_allele", "the other allele is N", ""),
+    ("unplaced", "the score file gives no position, allele or weight that can be read", ""),
+    ("joint", "the weight is for several variants together", ""),
+];
+
+/// For each score, its variants among the genotypes, its rows with a position, those naming an allele the
+/// genotypes hold, the strands of these, and the lost ones. A row outside the score's region is in none.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Coverage {
+    pub variants: Vec<u32>,
     pub all: Vec<Rows>,
     pub matched: Vec<Rows>,
     pub strands: Vec<Strands>,
+    pub lost: Vec<Lost>,
+    pub unusable: Vec<Unusable>,
+    /// The share of a score's weight that `gnomon adapt` lost when it made the score, which has no rows here.
+    pub lost_before: Vec<Option<f64>>,
 }
 
 impl Coverage {
-    /// The share of `score`'s absolute weight that its unmatched rows hold. The two sums round
+    /// All rows of `score`.
+    fn total(&self, score: usize) -> Rows {
+        let (mut total, Unusable { unplaced, joint, .. }) = (self.all[score], self.unusable[score]);
+        total.merge(&unplaced);
+        total.merge(&joint);
+        total
+    }
+
+    /// The lost rows of `score`, by [`LOSSES`].
+    fn losses(&self, score: usize) -> [Rows; LOSSES.len()] {
+        let Lost { in_reference_block, no_allele_pair, several_alleles } = self.lost[score];
+        let Unusable { unplaced, no_other_allele, joint } = self.unusable[score];
+        let elsewhere = [in_reference_block, no_allele_pair, several_alleles, self.strands[score].open, no_other_allele];
+        let mut known = self.matched[score];
+        elsewhere.iter().for_each(|rows| known.merge(rows));
+        let count = self.all[score].count.saturating_sub(known.count);
+        let weight = if count > 0 { (self.all[score].weight - known.weight).max(0.0) } else { 0.0 };
+        let [block, pair, several, strand, other] = elsewhere;
+        [Rows { count, weight }, block, pair, several, strand, other, unplaced, joint]
+    }
+
+    /// The share of `score`'s absolute weight that its lost rows hold. The two sums round
     /// apart, so the counts say when it is nothing or all.
-    fn unmatched_share(&self, score: usize) -> f64 {
-        let (all, matched) = (self.all[score], self.matched[score]);
-        if matched.count == all.count {
+    fn lost_share(&self, score: usize) -> f64 {
+        let (total, matched) = (self.total(score), self.matched[score]);
+        if matched.count == total.count {
             0.0
         } else if matched.count == 0 {
             1.0
-        } else if all.weight == 0.0 {
+        } else if total.weight == 0.0 {
             0.0
         } else {
-            (1.0 - matched.weight / all.weight).clamp(0.0, 1.0)
+            (1.0 - matched.weight / total.weight).clamp(0.0, 1.0)
         }
     }
 
-    /// Writes the account of the scores `names` to `path`, and prints that of the scores that
-    /// lose the largest shares.
-    pub fn report<'n>(&self, path: &Path, names: impl Iterator<Item = &'n String>) -> io::Result<()> {
-        let mut scores: Vec<(&String, u64, u64, f64)> = names
-            .enumerate()
-            .map(|(score, name)| {
-                let matched = self.matched[score].count;
-                (name, matched, self.all[score].count - matched, self.unmatched_share(score))
-            })
-            .collect();
+    /// The rows of `score` that name a variant which another of its rows names too.
+    fn same_variant(&self, score: usize) -> u64 {
+        self.matched[score].count.saturating_sub(self.variants[score].into())
+    }
+
+    /// Whether `score` loses more than half of its rows or of its weight.
+    fn loses_most(&self, score: usize) -> bool {
+        2 * self.matched[score].count < self.total(score).count || self.lost_share(score) > 0.5
+    }
+
+    /// Writes the account of the scores `names` to `path`, and prints that of the scores that lose the largest
+    /// shares. The unmatched rows are `listed` already where `--unmatched-report` asked for them.
+    pub fn report(&self, path: &Path, names: &[String], listed: bool) -> io::Result<()> {
         crate::output::write_atomically(path, |writer| {
-            let columns = "rows_matched\trows_unmatched\tunmatched_weight_share\trows_turned\trows_strand_unknown";
-            writeln!(writer, "#score\t{columns}")?;
-            for ((name, matched, unmatched, share), strands) in scores.iter().zip(&self.strands) {
-                let Strands { turned, open, .. } = strands;
-                writeln!(writer, "{name}\t{matched}\t{unmatched}\t{share:.6}\t{turned}\t{}", open.count)?;
+            write!(writer, "#score\trows_matched\trows_unmatched\tunmatched_weight_share\trows_turned\trows_same_variant")?;
+            LOSSES.iter().try_for_each(|(reason, ..)| write!(writer, "\trows_{reason}"))?;
+            write!(writer, "\tweight_lost_by_adapt")?;
+            for (score, name) in names.iter().enumerate() {
+                let (matched, turned) = (self.matched[score].count, self.strands[score].turned);
+                let (unmatched, share) = (self.total(score).count - matched, self.lost_share(score));
+                write!(writer, "\n{name}\t{matched}\t{unmatched}\t{share:.6}\t{turned}\t{}", self.same_variant(score))?;
+                self.losses(score).iter().try_for_each(|rows| write!(writer, "\t{}", rows.count))?;
+                match self.lost_before[score] {
+                    Some(share) => write!(writer, "\t{share:.4}")?,
+                    None => write!(writer, "\tNA")?,
+                }
             }
-            Ok(())
+            writeln!(writer)
         })?;
-        let of_scores = scores.iter().zip(&self.all).zip(&self.strands);
-        report_strands(of_scores.map(|((score, all), strands)| (score.0, all, strands)));
-        scores.sort_by(|a, b| b.3.total_cmp(&a.3));
-        for (name, matched, unmatched, share) in scores.iter().take(PRINTED) {
-            eprintln!(
-                "> Score '{name}': the genotypes hold {matched} of its {} rows; the other {unmatched} have {:.1}% of its absolute weight.",
-                matched + unmatched,
-                share * 100.0
-            );
+        for line in self.account(names, listed) {
+            eprintln!("> {line}");
         }
-        let low = scores.iter().filter(|(_, matched, unmatched, _)| matched < unmatched).count();
-        if low > 0 {
-            eprintln!(
-                "> Warning: the genotypes hold less than half of the rows of {low} score(s). Do not compare these with the same scores of other genotypes."
-            );
-        }
-        eprintln!("> Matched and unmatched rows of {} score(s) written to {}", scores.len(), path.display());
+        eprintln!("> How many rows of each score count, and why others are lost: {}", path.display());
         Ok(())
     }
-}
 
-/// Weights from score rows that name no single other allele, by how they matched the variants at
-/// their loci, and those of any row left out because its alleles are several there. Each weight is
-/// one score column of one score file row. Their positions are for the report alone: of a file with
-/// one person in it, they tell what that person carries.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct EffectOnlyMatches {
-    matched: u64,
-    several_rows: u64,
-    no_row: u64,
-}
-
-impl EffectOnlyMatches {
-    pub(crate) fn record(&mut self, decision: RowMatch) {
-        match decision {
-            RowMatch::Scores(_) => self.matched += 1,
-            RowMatch::Several => self.several_rows += 1,
-            RowMatch::NoVariant => self.no_row += 1,
-            // The account of the strands tells of these.
-            RowMatch::EitherStrand => {}
+    /// What a run says of the rows that count and of those that are lost.
+    fn account(&self, names: &[String], listed: bool) -> Vec<String> {
+        let lost = |score: usize| self.total(score).count - self.matched[score].count;
+        let mut losing: Vec<usize> = (0..names.len()).filter(|&score| lost(score) > 0).collect();
+        losing.sort_by(|&a, &b| self.lost_share(b).total_cmp(&self.lost_share(a)).then(lost(b).cmp(&lost(a))));
+        let mut lines = Vec::new();
+        // One score is told of whatever it loses.
+        let told = if names.len() == 1 { vec![0] } else { losing.iter().take(PRINTED).copied().collect() };
+        for &score in &told {
+            self.account_of(score, &names[score], &mut lines);
         }
+        if names.len() > 1 {
+            let more = losing.len() - told.len();
+            if more > 0 {
+                lines.push(format!("{more} more score(s) lose rows."));
+            }
+            if losing.len() < names.len() {
+                lines.push(format!("{} score(s) lose no row.", names.len() - losing.len()));
+            }
+            let most = losing.iter().filter(|&&score| self.loses_most(score)).count();
+            if most > 0 {
+                lines.push(format!("Warning: {most} of the {} scores lose more than half of their rows or weight.", names.len()));
+            }
+            let having = |rows: &dyn Fn(usize) -> u64| (0..names.len()).filter(|&score| rows(score) > 0).count();
+            let (turned, same) = (having(&|score| self.strands[score].turned), having(&|score| self.same_variant(score)));
+            if turned + same > 0 {
+                lines.push(format!("{turned} score(s) have rows that were on the other strand and were turned, and {same} have several rows for one variant."));
+            }
+        }
+        let made = self.lost_before.iter().flatten().count();
+        if names.len() > 1 && made > 0 {
+            lines.push(format!("gnomon adapt made {made} of the scores. The column weight_lost_by_adapt says what they had lost before."));
+        }
+        if losing.is_empty() {
+            return lines;
+        }
+        lines.push("Compare these scores only with those of people whose genotypes lose the same rows.".to_string());
+        for (place, (_, _, help)) in LOSSES.iter().enumerate().filter(|(_, (_, _, help))| !help.is_empty()) {
+            if losing.iter().any(|&score| self.losses(score)[place].count > 0) {
+                lines.push(help.to_string());
+            }
+        }
+        if !listed {
+            lines.push("--unmatched-report PATH lists the lost rows, with the alleles that the genotypes have there.".to_string());
+        }
+        lines
     }
 
-    pub(crate) fn merge(&mut self, later: &Self) {
-        self.matched += later.matched;
-        self.several_rows += later.several_rows;
-        self.no_row += later.no_row;
+    /// Adds to `lines` how many rows of `score` count, and what became of the others.
+    fn account_of(&self, score: usize, name: &str, lines: &mut Vec<String>) {
+        let rows = |count: u64| if count == 1 { "1 row".to_string() } else { format!("{count} rows") };
+        let (total, matched, share) = (self.total(score), self.matched[score].count, self.lost_share(score));
+        let warning = if self.loses_most(score) { "Warning: " } else { "" };
+        let lost = total.count - matched;
+        lines.push(match (matched, lost) {
+            (0, 0) => format!("Score '{name}' has no rows to count."),
+            (_, 0) => format!("Score '{name}': all of its rows count ({matched})."),
+            (0, _) => format!("{warning}Score '{name}': none of its rows count ({lost}), and it is 0 for everybody."),
+            _ => format!(
+                "{warning}Score '{name}': {matched} of its {} rows count. Lost: {} with {} of its absolute weight.",
+                total.count,
+                rows(lost),
+                percent(share)
+            ),
+        });
+        for (Rows { count, weight }, (_, reason, _)) in self.losses(score).iter().zip(LOSSES).filter(|(rows, _)| rows.count > 0) {
+            let share = if total.weight > 0.0 { weight / total.weight } else { 0.0 };
+            lines.push(format!("  {} ({}): {reason}", rows(*count), percent(share)));
+        }
+        if let Some(share) = self.lost_before[score] {
+            lines.push(format!("  gnomon adapt made this score, and {} of the original's weight was lost before", percent(share)));
+        }
+        let turned = self.strands[score].turned;
+        if turned > 0 {
+            lines.push(format!("  {} on the other strand: turned, and counted", rows(turned)));
+        }
+        let same = self.same_variant(score);
+        if same > 0 {
+            lines.push(format!("  {} naming a variant that another row names: the weights add up, which is wrong if a row is a repeat", rows(same)));
+        }
     }
+}
 
-    pub(crate) fn report(&self) {
-        if self.matched > 0 {
-            eprintln!(
-                "> Matched {} weight(s) from score rows that name no single other allele on their effect allele, at loci where it names one allele of the variants there.",
-                self.matched
-            );
-        }
-        let skipped = self.several_rows + self.no_row;
-        if skipped == 0 {
-            return;
-        }
-        eprintln!(
-            "> Warning: Left out {skipped} weight(s) of score rows: {} whose alleles may be more than one allele of the variants at their position, and {} that name no single other allele and whose effect allele no variant there carries. --unmatched-report PATH writes them to a file. To score the first kind, keep in the genotypes only the variant the row means, or score a format that writes the REF where the file is a .bim.",
-            self.several_rows, self.no_row
-        );
+/// A share as a percentage. One that is not nothing or all does not read as if it were.
+fn percent(share: f64) -> String {
+    let percent = 100.0 * share;
+    if percent > 0.0 && percent < 0.05 {
+        "less than 0.1%".to_string()
+    } else if percent < 100.0 && percent >= 99.95 {
+        "more than 99.9%".to_string()
+    } else {
+        format!("{percent:.1}%")
     }
 }
 
@@ -415,27 +554,87 @@ mod tests {
     use super::*;
     use crate::score::site::Site;
 
+    fn rows(weights: &[f64]) -> Rows {
+        let mut rows = Rows::default();
+        weights.iter().for_each(|&weight| rows.add(weight));
+        rows
+    }
+
+    /// A score of `all` rows, of which `matched` count, each for a variant of its own.
+    fn of_one(all: &[f64], matched: &[f64]) -> Coverage {
+        Coverage {
+            variants: vec![matched.len() as u32],
+            all: vec![rows(all)],
+            matched: vec![rows(matched)],
+            strands: vec![Strands::default()],
+            lost: vec![Lost::default()],
+            unusable: vec![Unusable::default()],
+            lost_before: vec![None],
+        }
+    }
+
     #[test]
     fn a_score_that_loses_no_row_or_every_row_loses_no_weight_or_all_of_it() {
-        let rows = |weights: &[f64]| {
-            let mut rows = Rows::default();
-            weights.iter().for_each(|&weight| rows.add(weight));
-            rows
-        };
-        let share = |all: &[f64], matched: &[f64]| {
-            Coverage {
-                all: vec![rows(all)],
-                matched: vec![rows(matched)],
-                strands: vec![Strands::default()],
-            }
-            .unmatched_share(0)
-        };
+        let share = |all: &[f64], matched: &[f64]| of_one(all, matched).lost_share(0);
         // These three weights sum to another f64 in the other order.
         assert_eq!(share(&[0.1, 0.2, 0.3], &[0.3, 0.2, 0.1]), 0.0);
         assert_eq!(share(&[0.1, 0.2, 0.3], &[]), 1.0);
         assert_eq!(share(&[0.0, 0.0], &[0.0]), 0.0);
         assert_eq!(share(&[-3.0, 1.0], &[1.0]), 0.75);
         assert_eq!(share(&[], &[]), 0.0);
+        assert_eq!([0.0, 0.0004, 0.0005, 0.123, 0.9996, 1.0].map(percent), [
+            "0.0%", "less than 0.1%", "0.1%", "12.3%", "more than 99.9%", "100.0%"
+        ]);
+    }
+
+    /// Every row is counted or lost for one reason, and the run says which, and what helps.
+    #[test]
+    fn a_run_says_how_much_of_a_score_is_lost_and_why() {
+        let names = ["S".to_string()];
+        let whole = of_one(&[1.0, 2.0], &[1.0, 2.0]);
+        assert_eq!(whole.account(&names, false), ["Score 'S': all of its rows count (2)."]);
+
+        let mut some = of_one(&[10.0, 10.0, 10.0, 5.0, 4.0, 3.0, 2.0, 1.0], &[10.0, 10.0, 10.0]);
+        some.variants = vec![2];
+        some.strands[0] = Strands { turned: 1, open: rows(&[3.0]), ..Strands::default() };
+        some.lost[0] = Lost { no_allele_pair: rows(&[4.0]), ..Lost::default() };
+        some.unusable[0] = Unusable { unplaced: rows(&[5.0]), no_other_allele: rows(&[2.0]), joint: Rows::default() };
+        assert_eq!(some.losses(0).map(|rows| rows.count), [2, 0, 1, 0, 1, 1, 1, 0]);
+        let told = [
+            "Score 'S': 3 of its 9 rows count. Lost: 6 rows with 40.0% of its absolute weight.",
+            "  2 rows (12.0%): the genotypes have no variant at the position",
+            "  1 row (8.0%): the genotypes have other alleles at the position",
+            "  1 row (6.0%): nothing shows which strand the row is on",
+            "  1 row (4.0%): the other allele is N",
+            "  1 row (10.0%): the score file gives no position, allele or weight that can be read",
+            "  1 row on the other strand: turned, and counted",
+            "  1 row naming a variant that another row names: the weights add up, which is wrong if a row is a repeat",
+        ];
+        let said = some.account(&names, true);
+        assert_eq!(said[0], format!("Warning: {}", told[0]));
+        assert_eq!(said[1..8], told[1..]);
+        assert_eq!((said.len(), said[9].contains("gnomon adapt")), (10, true), "{said:?}");
+        some.lost_before = vec![Some(0.05)];
+        let said = some.account(&names, false);
+        assert_eq!(said[6], "  gnomon adapt made this score, and 5.0% of the original's weight was lost before");
+        assert!(said[11].starts_with("--unmatched-report PATH"), "{said:?}");
+
+        // Of several scores, those that lose most are told of, and the others counted.
+        let both = Coverage {
+            variants: vec![1, 2],
+            all: vec![rows(&[1.0, 1.0]); 2],
+            matched: vec![rows(&[1.0]), rows(&[1.0, 1.0])],
+            strands: vec![Strands::default(); 2],
+            lost: vec![Lost::default(); 2],
+            unusable: vec![Unusable::default(); 2],
+            lost_before: vec![None; 2],
+        };
+        let said = both.account(&["HALF".to_string(), "WHOLE".to_string()], true);
+        assert_eq!(said[..3], [
+            "Score 'HALF': 1 of its 2 rows count. Lost: 1 row with 50.0% of its absolute weight.",
+            "  1 row (50.0%): the genotypes have no variant at the position",
+            "1 score(s) lose no row.",
+        ]);
     }
 
     /// PGS000041 of the PGS Catalog has 1,138 rows that show they are as written, and 912 that seem to be on

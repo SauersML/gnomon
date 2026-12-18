@@ -238,6 +238,8 @@ fn a_missing_variant_moves_to_the_neighbours_that_predict_it_and_no_other_does()
     assert!(score("new.scores")?.contains(&format!("\n#weight_lost={still:.4}\n")), "{}", score("new.scores")?);
     let results = fs::read_to_string(with_suffix(&at("chip_result"), "sscore"))?;
     assert!(results.contains(&format!("\n#MOVES\tMADE_UP\t{version}\n")), "{results}");
+    let account = fs::read_to_string(with_suffix(&at("chip_result"), "matched.tsv"))?;
+    assert!(account.ends_with(&format!("\t{still:.4}\n")), "{account}");
     let without = sums(&at("kept.txt"), &at("chip"), &at("chip_without"))?;
     let apart: Vec<f64> = whole.iter().zip(&without).map(|(whole, without)| whole - without).collect();
     assert!(apart.iter().any(|difference| (difference - apart[0]).abs() > 0.4), "{apart:?}");

@@ -7,7 +7,7 @@ use crate::filters::FailedFilters;
 use crate::reader::bgzf::{EOF_BLOCK, TRAILER_LEN, compress};
 use crate::score::types::ScoreFiles;
 use crate::score::blocks::BlockPartition;
-use crate::score::unmatched::{Coverage, Rows, Strands};
+use crate::score::unmatched::{Coverage, Lost, Rows, Strands, Unusable};
 use std::path::{Path, PathBuf};
 
 /// The VCF of `records`, each written `chromosome position REF ALT FORMAT` and the calls of P1, P2 and
@@ -584,7 +584,9 @@ fn a_row_has_its_whole_weight_in_the_account() {
     assert_eq!(numbers(&scored), (vec![2], vec![0], vec![6.0]));
     let rows = |count, weight| vec![Rows { count, weight }];
     let strands = vec![Strands { written: 2, ..Strands::default() }];
-    assert_eq!(scored.coverage, Coverage { all: rows(4, 17.0), matched: rows(2, 6.0), strands });
+    let (lost, unusable) = (vec![Lost::default()], vec![Unusable::default()]);
+    let whole = Coverage { variants: vec![2], all: rows(4, 17.0), matched: rows(2, 6.0), strands, lost, unusable, lost_before: vec![None] };
+    assert_eq!(scored.coverage, whole);
 }
 
 /// A row counts alike on either strand. An A/T row fits on both, and is read as most of its score's other

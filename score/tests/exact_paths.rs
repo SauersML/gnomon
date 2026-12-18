@@ -994,8 +994,11 @@ fn the_unmatched_report_is_the_same_file_from_plink_and_vcf() -> TestResult {
         for out in [dir.path().to_path_buf(), dir.path().join("plain")] {
             assert_eq!(
                 fs::read_to_string(out.join(format!("{}.matched.tsv", input.replace('.', "_"))))?,
-                "#score\trows_matched\trows_unmatched\tunmatched_weight_share\trows_turned\trows_strand_unknown\n\
-                 S1\t2\t4\t0.705882\t0\t0\nS2\t3\t2\t0.333333\t0\t0\n",
+                "#score\trows_matched\trows_unmatched\tunmatched_weight_share\trows_turned\trows_same_variant\t\
+                 rows_no_variant_at_position\trows_in_reference_block\trows_no_allele_pair\trows_several_alleles\t\
+                 rows_strand_unknown\trows_no_other_allele\trows_unplaced\trows_joint\tweight_lost_by_adapt\n\
+                 S1\t2\t4\t0.705882\t0\t1\t1\t0\t2\t0\t0\t1\t0\t0\tNA\n\
+                 S2\t3\t2\t0.333333\t0\t1\t1\t0\t1\t0\t0\t0\t0\t0\tNA\n",
                 "{input}, {}",
                 out.display()
             );

@@ -866,7 +866,8 @@ fn failed_filters_are_treated_alike_with_and_without_a_panel() -> TestResult {
                 let fam = fs::read_to_string(dir.path().join(conversion).join("genotypes.fam"))?;
                 assert_eq!(fam.split_whitespace().nth(4), Some("1"), "a man's {fam}");
             }
-            assert!(messages.contains("Left out 1 weight(s)") && messages.contains("--unmatched-report"), "{messages}");
+            let lost = "1501 of its 1502 rows count. Lost: 1 row with 0.1% of its absolute weight.";
+            assert!(messages.contains(lost) && messages.contains("--unmatched-report"), "{messages}");
             assert!(!messages.to_lowercase().contains("male") && !messages.contains("1:100"), "{messages}");
             let line = messages.lines().find(|line| line.contains("failed a filter")).ok_or(messages.clone())?;
             assert!(line.contains("> 500 ") && line.contains("(q10 500)") && line.contains(said), "{out}: {line}");

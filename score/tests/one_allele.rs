@@ -240,7 +240,8 @@ fn a_row_that_fits_two_variants_is_left_out_alone() {
             "{genotypes}"
         );
         let messages = String::from_utf8_lossy(&output.stderr);
-        assert!(messages.contains("Left out 1 weight(s)"), "{genotypes}: {messages}");
+        let lost = "1 of its 2 rows count. Lost: 1 row with 9.1% of its absolute weight.\n>   1 row (9.1%): more than one allele of the genotypes fits\n";
+        assert!(messages.contains(lost), "{genotypes}: {messages}");
     }
 }
 
@@ -550,7 +551,8 @@ fn a_gvcf_scores_as_the_same_persons_vcf() {
     assert_success(&output);
     assert_eq!(fs::read_to_string(scores).unwrap(), expected(7, &[("20001002.0", 3)]));
     let said = messages(&output);
-    assert!(said.contains("7 of 14 weights are not scored: they lie inside reference blocks"), "{said}");
+    assert!(said.contains("7 of its 14 rows count. Lost: 7 rows with "), "{said}");
+    assert!(said.contains("): a reference block of the gVCF covers the position") && said.contains("--reference GENOME.fa"), "{said}");
     let without_data = "2 call(s) of 1 person(s) at 2 site(s) are missing because the file has no data for them";
     assert!(said.contains(without_data) && said.contains("Examples: 1:1071, 1:1081"), "{said}");
 

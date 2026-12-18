@@ -16,10 +16,10 @@ use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{
-    BothWays, RowMatch, ScoreStrand, Site, SiteAllele, UNSEEN, add_row, match_lone_row, names_no_alternate, names_no_single_other_allele,
+    BothWays, RowMatch, ScoreStrand, Site, SiteAllele, UNSEEN, add_row, match_lone_row, names_no_alternate,
     on_other_strand, trimmed,
 };
-use crate::score::unmatched::{EffectOnlyMatches, Rows, Strands, Unmatched, UnmatchedRows, alleles_seen};
+use crate::score::unmatched::{Lost, Rows, Strands, Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::{Factor, Weight};
 use rayon::prelude::*;
 use std::ops::Range;
@@ -75,9 +75,9 @@ pub(crate) struct Counts {
     pub(crate) rows: Vec<Rows>,
     /// For each score, its SNPs at positions where the genotypes have one.
     pub(crate) snps: Vec<SharedSnps>,
-    /// For each score, its rows by the strand they fit on, and those that name no single other allele.
+    /// For each score, its rows by the strand they fit on, and those that name no allele of the genotypes.
     pub(crate) strands: Vec<Strands>,
-    pub(crate) effect_only: Vec<EffectOnlyMatches>,
+    pub(crate) lost: Vec<Lost>,
 }
 
 impl Counts {
@@ -87,7 +87,7 @@ impl Counts {
             rows: vec![Rows::default(); scores],
             snps: vec![SharedSnps::default(); scores],
             strands: vec![Strands::default(); scores],
-            effect_only: vec![EffectOnlyMatches::default(); scores],
+            lost: vec![Lost::default(); scores],
         }
     }
 
@@ -99,7 +99,7 @@ impl Counts {
             self.rows[score] = Rows::default();
             self.snps[score] = SharedSnps::default();
             self.strands[score] = Strands::default();
-            self.effect_only[score] = EffectOnlyMatches::default();
+            self.lost[score] = Lost::default();
         }
     }
 
@@ -108,7 +108,7 @@ impl Counts {
         self.rows.iter_mut().zip(&other.rows).for_each(|(all, rows)| all.merge(rows));
         self.snps.iter_mut().zip(&other.snps).for_each(|(all, snps)| all.merge(snps));
         self.strands.iter_mut().zip(&other.strands).for_each(|(all, strands)| all.merge(strands));
-        self.effect_only.iter_mut().zip(&other.effect_only).for_each(|(all, rows)| all.merge(rows));
+        self.lost.iter_mut().zip(&other.lost).for_each(|(all, rows)| all.merge(rows));
     }
 }
 
@@ -149,13 +149,15 @@ impl Found {
     }
 
     /// Tells of the `weights` at the `covered` positions, which lie inside a gVCF's blocks without a base
-    /// there, that they do, and how many there are.
-    pub(crate) fn lie_in_blocks(&mut self, weights: &[Weight], covered: &Positions) -> u64 {
+    /// there, that they do, and counts them as `lost` to their scores.
+    pub(crate) fn lie_in_blocks(&mut self, weights: &[Weight], covered: &Positions, lost: &mut [Lost]) {
         let lies = |(chromosome, position)| covered.on(&Chrom::Number(chromosome)).binary_search(&position).is_ok();
         if let Some(unmatched) = &mut self.unmatched {
             unmatched.lie_in_blocks(lies);
         }
-        weights.iter().filter(|weight| weight.of_row() && lies(weight.key())).count() as u64
+        for weight in weights.iter().filter(|weight| weight.of_row() && lies(weight.key())) {
+            lost[weight.column as usize].in_reference_block.add(weight.value());
+        }
     }
 }
 
@@ -303,25 +305,23 @@ impl<'w> Join<'w> {
             && weights.iter().all(|weight| weight.factor == Factor::Copies)
         {
             let start = plan.terms.len();
-            let mut decided: Option<(u32, BothWays, bool, Option<bool>)> = None;
+            let mut decided: Option<(u32, BothWays, Option<bool>)> = None;
             for weight in weights {
-                let (_, both, effect_only, same_snp) = match decided {
+                let (_, both, same_snp) = match decided {
                     Some(earlier @ (pair, ..)) if pair == weight.pair => earlier,
                     _ => {
                         let (effect, other) = &pairs[weight.pair as usize];
                         let both = self.both(weight, |effect, other| match_lone_row(effect, other, alleles));
                         let same_snp = same_snp((effect, other), std::iter::once(alleles));
-                        *decided.insert((weight.pair, both, names_no_single_other_allele(other), same_snp))
+                        *decided.insert((weight.pair, both, same_snp))
                     }
                 };
                 let decision = self.decide(weight, &both, true, counts);
                 if let Some(same) = same_snp {
                     counts.snps[weight.column as usize].add(same);
                 }
-                if effect_only {
-                    counts.effect_only[weight.column as usize].record(decision);
-                }
                 let RowMatch::Scores(allele) = decision else {
+                    counts.lost[weight.column as usize].add(decision, weight.value());
                     continue;
                 };
                 counts.rows[weight.column as usize].add(weight.value());
@@ -392,8 +392,8 @@ impl<'w> Join<'w> {
             if let Some(same) = same_snp.filter(|_| weight.of_row()) {
                 counts.snps[weight.column as usize].add(same);
             }
-            if weight.of_row() && (decision == RowMatch::Several || names_no_single_other_allele(other)) {
-                counts.effect_only[weight.column as usize].record(decision);
+            if weight.of_row() {
+                counts.lost[weight.column as usize].add(decision, weight.value());
             }
             if let RowMatch::Scores(allele) = decision {
                 if weight.of_row() {

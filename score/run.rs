@@ -14,7 +14,7 @@ use crate::score::exact::WeightSpan;
 use crate::score::join::{Counts, Found, Join};
 use crate::score::site::Strand;
 use crate::score::types::{JointRows, ScoreFiles};
-use crate::score::unmatched::{Coverage, EffectOnlyMatches};
+use crate::score::unmatched::Coverage;
 use crate::score::weights::Weights;
 use ahash::AHashSet;
 use std::borrow::Cow;
@@ -115,7 +115,7 @@ pub fn score(
     let places: Option<Vec<u32>> = keep.map(|_| kept.iter().map(|&place| place as u32).collect());
     let (mut counts, mut found) = (Counts::new(scores, columns.len()), Found::new(unmatched_report.is_some()));
     let passed = AtomicU64::new(0);
-    let (mut failed_filters, mut in_blocks) = (FailedFilters::default(), 0);
+    let mut failed_filters = FailedFilters::default();
     // The strand of each score's rows that do not show theirs is known once all its rows were seen. Few scores
     // have them on another than the one written, and only those are summed again.
     let mut strands = weights.strands();
@@ -134,7 +134,7 @@ pub fn score(
                 let settings = Settings { budget: *budget, dispatch, split, passed: &passed };
                 let join =
                     Join::new(&held, weights.pairs(), scores, people.len(), blocks, unmatched_report.is_some()).on(&strands);
-                let (matched, mut here) = sums.add(source, &join, &settings)?;
+                let (mut matched, mut here) = sums.add(source, &join, &settings)?;
                 for (chrom, highest) in source.highest() {
                     if let Some(chromosome) = chrom.number() {
                         reach.add(chromosome, u64::from(*highest));
@@ -145,8 +145,7 @@ pub fn score(
                     failed_filters.merge(filters);
                 }
                 if let Some(covered) = source.in_blocks().filter(|covered| !covered.is_empty()) {
-                    let lie_there = here.lie_in_blocks(&held, covered);
-                    in_blocks += if again.is_none() { lie_there } else { 0 };
+                    here.lie_in_blocks(&held, covered, &mut matched.lost);
                 }
                 if again.is_some() {
                     // The first pass told of every call that disagrees with another.
@@ -176,16 +175,7 @@ pub fn score(
     })?;
     let Sums { cells, missing, .. } = sums;
 
-    let mut effect_only = EffectOnlyMatches::default();
-    counts.effect_only.iter().for_each(|rows| effect_only.merge(rows));
-    effect_only.report();
     found.conflicts.report();
-    if in_blocks > 0 {
-        eprintln!(
-            "> Warning: {in_blocks} of {} weights are not scored: they lie inside reference blocks of this gVCF, which give the calls there but not the base the reference holds. To score them, give the genome the file was called on: --reference GENOME.fa",
-            weights.rows.iter().map(|rows| rows.count).sum::<u64>()
-        );
-    }
     if let (Some(path), Some(mut report)) = (unmatched_report, found.unmatched) {
         for (weight, reason) in &weights.left_out {
             let (effect, other) = &weights.pairs()[weight.pair as usize];
@@ -199,12 +189,21 @@ pub fn score(
         return Err(why_nothing_matched(source, &weights)?.into());
     }
     weights.settle_build(&find_build(stated, header, &reach), &counts.snps)?;
+    let coverage = Coverage {
+        variants: counts.variants.iter().step_by(per_score).copied().collect(),
+        all: weights.rows,
+        matched: counts.rows,
+        strands: counts.strands,
+        lost: counts.lost,
+        unusable: weights.unusable,
+        lost_before: weights.lost_before,
+    };
     Ok(Scored {
         people,
         columns,
         variants: counts.variants,
         missing,
-        coverage: Coverage { all: weights.rows, matched: counts.rows, strands: counts.strands },
+        coverage,
         scores: weights.names,
         joint_rows: weights.joint_rows,
         moves: weights.moves,
