@@ -115,37 +115,35 @@ fn calls_are_centred_scaled_and_weighted_by_their_own_variant() {
     }
 }
 
+/// The file has the model without the people it was fitted on, and refuses a field it does
+/// not know.
 #[test]
-fn portable_model_json_does_not_duplicate_training_coordinates() {
+fn a_model_file_gives_back_the_model_without_its_people() {
     let model = small_model();
-    let value = serde_json::to_value(&model).expect("serialize fitted model");
-    assert!(value.get("sample_basis").is_none());
-    assert!(value.get("sample_scores").is_none());
-
-    let loaded: HwePcaModel = serde_json::from_value(value.clone()).expect("load portable model");
-    assert_eq!(loaded.sample_basis().nrows(), 0);
+    let text = serde_json::to_string(&model).expect("a file");
+    let loaded: HwePcaModel = serde_json::from_str(&text).expect("the model");
     assert_eq!(loaded.sample_scores().nrows(), 0);
-    assert_eq!(loaded.sample_basis().ncols(), model.components());
-    assert_eq!(loaded.sample_scores().ncols(), model.components());
-    assert_eq!(loaded.explained_variance(), model.explained_variance());
-    assert_eq!(
-        loaded.variant_loadings().nrows(),
-        model.variant_loadings().nrows()
-    );
-    assert_eq!(
-        loaded.variant_loadings().ncols(),
-        model.variant_loadings().ncols()
-    );
+    assert_eq!(serde_json::to_string(&loaded).expect("a file"), text);
+    let fields = [
+        "n_samples",
+        "n_variants",
+        "scaler",
+        "eigenvalues",
+        "total_variance",
+        "singular_values",
+        "loadings",
+        "component_weighted_norms_sq",
+        "variant_keys",
+        "ld",
+        "genome_build",
+        "fit_diagnostics",
+    ];
+    let places = fields.map(|field| text.find(&format!("\"{field}\":")).expect(field));
+    assert!(places.is_sorted());
 
-    let mut stale = value;
-    stale.as_object_mut().expect("model object").insert(
-        "sample_scores".into(),
-        serde_json::json!({"nrows": 1, "ncols": 1, "data": [0.0]}),
-    );
-    assert!(
-        serde_json::from_value::<HwePcaModel>(stale).is_err(),
-        "the obsolete cohort-matrix schema must fail rather than silently load"
-    );
+    let mut stale = serde_json::to_value(&model).expect("a file");
+    stale["sample_scores"] = serde_json::json!({"nrows": 1, "ncols": 1, "data": [0.0]});
+    assert!(serde_json::from_value::<HwePcaModel>(stale).is_err());
 }
 
 #[test]
@@ -166,6 +164,7 @@ fn model_json_rejects_inconsistent_dimensions_and_invalid_scalers() {
         ("/loadings/ncols", serde_json::json!(usize::MAX)),
         ("/loadings/data", serde_json::json!([])),
         ("/total_variance", serde_json::json!(-1.0)),
+        ("/loadings/data/0", serde_json::Value::Null),
         (
             "/ld",
             serde_json::json!({"weights": [], "window": 1, "bp_window": null, "ridge": 0.01}),
@@ -178,13 +177,4 @@ fn model_json_rejects_inconsistent_dimensions_and_invalid_scalers() {
             "invalid model field {pointer} must return a deserialization error"
         );
     }
-    assert!(
-        MatrixData {
-            nrows: usize::MAX,
-            ncols: 2,
-            data: Vec::new(),
-        }
-        .into_mat()
-        .is_err()
-    );
 }

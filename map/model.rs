@@ -6,7 +6,6 @@ use core::fmt;
 use faer::{Mat, MatRef};
 use rayon::prelude::*;
 use serde::de::Error as DeError;
-use serde::ser::SerializeStruct;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::error::Error;
 
@@ -175,17 +174,12 @@ pub struct LdWeights {
     pub ridge: f64,
 }
 
-/// How the eigensolver terminated, recorded on the model and serialized with it.
+/// How the eigensolver ended, kept in the model: scores of a fit that ran out of passes
+/// are wrong by an unknown amount, and whoever reads the file a year later has no other way
+/// to find out.
 ///
-/// A fit that ran out of passes short of its tolerance used to leave a line on
-/// stderr and an artifact byte-indistinguishable from a converged one. In a
-/// scientific pipeline that is the dangerous failure: the scores are wrong by an
-/// unknown amount, the file says nothing, and whoever reads it a year later has
-/// no way to find out. Everything needed to judge the solve therefore travels
-/// with the solve.
-///
-/// The measured quantities are `Option` because models from before a quantity was
-/// measured do not have it.
+/// The measured quantities are `Option` because the published models were fitted before
+/// they were measured.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct FitDiagnostics {
     /// Whether every component was computed: the direction solves the eigenvalue
@@ -211,28 +205,35 @@ pub struct FitDiagnostics {
     pub restarts: usize,
 }
 
-#[derive(Clone, Debug)]
+/// A fitted model. Its fields are those of the JSON file, in their order.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct HwePcaModel {
     pub(super) n_samples: usize,
     pub(super) n_variants: usize,
     pub(super) scaler: HweScaler,
     pub(super) eigenvalues: Vec<f64>,
-    /// Total variance of the standardized genotype matrix, i.e. the trace of the
-    /// covariance (the sum of the *entire* eigenvalue spectrum, not just the
-    /// retained components). Stored so `explained_variance_ratio` can normalize
-    /// against the full variance rather than only the kept PCs.
+    /// The trace of the covariance: the sum of all its eigenvalues, not only of those kept.
+    #[serde(default)]
     pub(super) total_variance: f64,
     pub(super) singular_values: Vec<f64>,
+    /// The people's coordinates are in `hwe_scores.bin` alone, which has their IDs too. As
+    /// decimal text they would be most of what a fit of a biobank writes.
+    #[serde(skip, default = "nobody")]
     pub(super) sample_basis: Mat<f64>,
+    #[serde(skip, default = "nobody")]
     pub(super) sample_scores: Mat<f64>,
+    #[serde(serialize_with = "write_columns", deserialize_with = "read_columns")]
     pub(super) loadings: Mat<f64>,
     pub(super) component_weighted_norms_sq: Vec<f64>,
+    #[serde(default)]
     pub(super) variant_keys: Option<Vec<VariantKey>>,
+    #[serde(default)]
     pub(super) ld: Option<LdWeights>,
+    #[serde(default)]
     pub(super) genome_build: Option<String>,
-    /// How the eigensolve terminated. `None` on projection-only stubs and on
-    /// models deserialized from files written before this was recorded, which
-    /// is exactly the population whose convergence is genuinely unknown.
+    /// `None` in the published models, which were fitted before this was recorded.
+    #[serde(default, rename = "fit_diagnostics")]
     pub(super) diagnostics: Option<FitDiagnostics>,
 }
 
@@ -268,18 +269,14 @@ impl HwePcaModel {
         &self.singular_values
     }
 
-    /// Total variance of the data, i.e. the trace of the covariance (sum of the
-    /// full eigenvalue spectrum). Returns `0.0` for projection-only model stubs
-    /// loaded from the binary cache, which do not carry fit statistics.
+    /// Total variance of the data: the trace of the covariance, or 0 where the file does
+    /// not say it.
     pub fn total_variance(&self) -> f64 {
         self.total_variance
     }
 
-    /// Fraction of the **total** data variance captured by each retained PC.
-    ///
-    /// Normalizes against [`HwePcaModel::total_variance`] (the full spectrum), so
-    /// the ratios of a truncated fit sum to less than 1. Projection-only models
-    /// carry no fit variance and therefore report zero ratios.
+    /// The share of the total variance that each component explains, or 0 where the total
+    /// is not known. The shares of a truncated fit add up to less than 1.
     pub fn explained_variance_ratio(&self) -> Vec<f64> {
         if self.total_variance > 0.0 {
             self.eigenvalues
@@ -323,11 +320,8 @@ impl HwePcaModel {
         self.genome_build.as_deref()
     }
 
-    /// How the eigensolve that produced this model terminated.
-    ///
-    /// `None` means the record is genuinely unavailable — a projection-only
-    /// stub, or a model serialized before fits carried one — and specifically
-    /// *not* that the fit converged.
+    /// How the eigensolver ended. `None` says that nobody recorded it, not that it
+    /// converged.
     pub fn fit_diagnostics(&self) -> Option<&FitDiagnostics> {
         self.diagnostics.as_ref()
     }
@@ -338,199 +332,91 @@ impl HwePcaModel {
 }
 
 impl Serialize for HwePcaModel {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("HwePcaModel", 12)?;
-        state.serialize_field("n_samples", &self.n_samples)?;
-        state.serialize_field("n_variants", &self.n_variants)?;
-        state.serialize_field("scaler", &self.scaler)?;
-        state.serialize_field("eigenvalues", &self.eigenvalues)?;
-        state.serialize_field("total_variance", &self.total_variance)?;
-        state.serialize_field("singular_values", &self.singular_values)?;
-        state.serialize_field("loadings", &MatrixData::from_mat(self.loadings.as_ref()))?;
-        state.serialize_field(
-            "component_weighted_norms_sq",
-            &self.component_weighted_norms_sq,
-        )?;
-        state.serialize_field("variant_keys", &self.variant_keys)?;
-        state.serialize_field("ld", &self.ld)?;
-        state.serialize_field("genome_build", &self.genome_build)?;
-        state.serialize_field("fit_diagnostics", &self.diagnostics)?;
-        state.end()
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Self::serialize(self, serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for HwePcaModel {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct ModelData {
-            n_samples: usize,
-            n_variants: usize,
-            scaler: HweScaler,
-            eigenvalues: Vec<f64>,
-            #[serde(default)]
-            total_variance: f64,
-            singular_values: Vec<f64>,
-            loadings: MatrixData,
-            component_weighted_norms_sq: Vec<f64>,
-            #[serde(default)]
-            variant_keys: Option<Vec<VariantKey>>,
-            #[serde(default)]
-            ld: Option<LdWeights>,
-            #[serde(default)]
-            genome_build: Option<String>,
-            /// Absent from every `hwe.json` written before fits recorded their
-            /// convergence; `default` is what keeps those files loading.
-            #[serde(default)]
-            fit_diagnostics: Option<FitDiagnostics>,
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let model = Self::deserialize(deserializer)?;
+        match model.damage() {
+            Some(damage) => Err(DeError::custom(damage)),
+            None => Ok(model),
         }
-
-        let raw = ModelData::deserialize(deserializer)?;
-        let singular_values_len = raw.singular_values.len();
-        if raw.eigenvalues.len() != singular_values_len
-            || !raw.eigenvalues.iter().all(|value| value.is_finite())
-            || !raw
-                .singular_values
-                .iter()
-                .all(|value| value.is_finite() && *value >= 0.0)
-            || !raw.total_variance.is_finite()
-            || raw.total_variance < 0.0
-        {
-            return Err(DeError::custom(
-                "model spectral arrays have invalid dimensions or values",
-            ));
-        }
-        validate_projection_model_parts(
-            raw.n_variants,
-            singular_values_len,
-            &raw.scaler,
-            &raw.loadings,
-            &raw.component_weighted_norms_sq,
-            raw.variant_keys.as_deref(),
-            raw.ld.as_ref(),
-        )
-        .map_err(DeError::custom)?;
-        let loadings = raw.loadings.into_mat().map_err(DeError::custom)?;
-        let ld = raw.ld;
-        let component_weighted_norms_sq = raw.component_weighted_norms_sq;
-
-        Ok(HwePcaModel {
-            n_samples: raw.n_samples,
-            n_variants: raw.n_variants,
-            scaler: raw.scaler,
-            eigenvalues: raw.eigenvalues,
-            total_variance: raw.total_variance,
-            singular_values: raw.singular_values,
-            // Training coordinates live only in `hwe_scores.bin`; duplicating
-            // n_samples × components matrices in decimal JSON dominates fit
-            // output at biobank scale and loses the row IDs the binary carries.
-            sample_basis: Mat::zeros(0, singular_values_len),
-            sample_scores: Mat::zeros(0, singular_values_len),
-            loadings,
-            component_weighted_norms_sq,
-            variant_keys: raw.variant_keys,
-            ld,
-            genome_build: raw.genome_build,
-            diagnostics: raw.fit_diagnostics,
-        })
     }
 }
 
+impl HwePcaModel {
+    /// What makes a file no model, although each of its fields can be read.
+    fn damage(&self) -> Option<&'static str> {
+        let (variants, components) = (self.n_variants, self.components());
+        let ld_weights = self.ld.as_ref().map(|ld| &ld.weights);
+        let shapes = [
+            (self.scaler.frequencies.len(), variants),
+            (self.scaler.scales.len(), variants),
+            (self.loadings.nrows(), variants),
+            (self.loadings.ncols(), components),
+            (self.singular_values.len(), components),
+            (self.component_weighted_norms_sq.len(), components),
+            (
+                self.variant_keys.as_ref().map_or(variants, Vec::len),
+                variants,
+            ),
+            (ld_weights.map_or(variants, Vec::len), variants),
+        ];
+        if variants == 0 || components == 0 || shapes.iter().any(|(found, due)| found != due) {
+            return Some("the model's arrays do not match its numbers of variants and components");
+        }
+        // Not NaN and not infinite either.
+        let within =
+            |values: &[f64], most: f64| values.iter().all(|value| (0.0..=most).contains(value));
+        let valid = within(&self.scaler.frequencies, 1.0)
+            && within(&self.scaler.scales, f64::MAX)
+            && within(&self.singular_values, f64::MAX)
+            && within(&self.component_weighted_norms_sq, f64::MAX)
+            && within(&[self.total_variance], f64::MAX)
+            && ld_weights.is_none_or(|weights| within(weights, f64::MAX))
+            && self.eigenvalues.iter().all(|value| value.is_finite())
+            && self
+                .loadings
+                .col_iter()
+                .all(|column| column.iter().all(|value| value.is_finite()));
+        (!valid).then_some("the model has a value that is not finite or outside its range")
+    }
+}
+
+fn nobody() -> Mat<f64> {
+    Mat::zeros(0, 0)
+}
+
+/// A matrix in the file, one column after the other.
 #[derive(Serialize, Deserialize)]
-struct MatrixData {
+struct Columns {
     nrows: usize,
     ncols: usize,
     data: Vec<f64>,
 }
 
-impl MatrixData {
-    fn from_mat(mat: MatRef<'_, f64>) -> Self {
-        let mut data = Vec::with_capacity(mat.nrows() * mat.ncols());
-        for col in 0..mat.ncols() {
-            for row in 0..mat.nrows() {
-                data.push(mat[(row, col)]);
-            }
-        }
-        Self {
-            nrows: mat.nrows(),
-            ncols: mat.ncols(),
-            data,
-        }
+fn write_columns<S: Serializer>(matrix: &Mat<f64>, serializer: S) -> Result<S::Ok, S::Error> {
+    let (nrows, ncols) = (matrix.nrows(), matrix.ncols());
+    let mut data = Vec::with_capacity(nrows * ncols);
+    for column in matrix.col_iter() {
+        data.extend(column.iter());
     }
-
-    fn into_mat(self) -> Result<Mat<f64>, String> {
-        let MatrixData { nrows, ncols, data } = self;
-        if nrows.checked_mul(ncols) != Some(data.len()) {
-            return Err("matrix data length does not match dimensions".into());
-        }
-        let mut mat = Mat::zeros(nrows, ncols);
-        for col in 0..ncols {
-            for row in 0..nrows {
-                mat[(row, col)] = data[col * nrows + row];
-            }
-        }
-        Ok(mat)
-    }
+    Columns { nrows, ncols, data }.serialize(serializer)
 }
 
-fn validate_projection_model_parts(
-    n_variants: usize,
-    components: usize,
-    scaler: &HweScaler,
-    loadings: &MatrixData,
-    component_weighted_norms_sq: &[f64],
-    variant_keys: Option<&[VariantKey]>,
-    ld: Option<&LdWeights>,
-) -> Result<(), String> {
-    if n_variants == 0
-        || components == 0
-        || loadings.nrows != n_variants
-        || loadings.ncols != components
-        || scaler.frequencies.len() != n_variants
-        || scaler.scales.len() != n_variants
-        || component_weighted_norms_sq.len() != components
-        || variant_keys.is_some_and(|keys| keys.len() != n_variants)
-        || ld.is_some_and(|weights| weights.weights.len() != n_variants)
-    {
-        return Err("projection model arrays do not match variant/component dimensions".into());
+fn read_columns<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Mat<f64>, D::Error> {
+    let Columns { nrows, ncols, data } = Columns::deserialize(deserializer)?;
+    if nrows.checked_mul(ncols) != Some(data.len()) {
+        return Err(DeError::custom(
+            "a matrix has another number of values than its rows and columns",
+        ));
     }
-    let matrix_len = n_variants
-        .checked_mul(components)
-        .filter(|&len| len == loadings.data.len())
-        .ok_or_else(|| "matrix data length does not match dimensions".to_owned())?;
-    matrix_len
-        .checked_mul(3)
-        .and_then(|_| components.checked_add(1))
-        .and_then(|next| components.checked_mul(next))
-        .ok_or_else(|| "projection model dimensions overflow".to_owned())?;
-    if !scaler
-        .frequencies
-        .iter()
-        .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
-        || !scaler
-            .scales
-            .iter()
-            .all(|value| value.is_finite() && *value >= 0.0)
-        || !loadings.data.iter().all(|value| value.is_finite())
-        || !component_weighted_norms_sq
-            .iter()
-            .all(|value| value.is_finite() && *value >= 0.0)
-        || ld.is_some_and(|weights| {
-            !weights
-                .weights
-                .iter()
-                .all(|value| value.is_finite() && *value >= 0.0)
-        })
-    {
-        return Err("projection model contains invalid scaler, loading, or weight values".into());
-    }
-    Ok(())
+    Ok(Mat::from_fn(nrows, ncols, |row, col| {
+        data[col * nrows + row]
+    }))
 }
 
 #[cfg(test)]
