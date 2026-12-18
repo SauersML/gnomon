@@ -133,7 +133,7 @@ fn chosen_people(
     let Some(path) = keep else {
         return Ok(None);
     };
-    let ids = dataset.samples().iter().map(|sample| &*sample.individual_id);
+    let ids = dataset.samples().iter().map(|sample| &*sample.iid);
     let people = kept_people(Some(path), ids).map_err(refused)?;
     eprintln!(
         "Keep list {}: {} of {} samples",

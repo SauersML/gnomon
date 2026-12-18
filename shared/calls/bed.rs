@@ -6,7 +6,8 @@
 //! positional reads on the pool, from a remote one with a request for each stretch of them.
 
 use super::fetched::Fetched;
-use super::rows::{Keep, Row, Rows, Table, agree, failed, for_each_text, next_batch};
+use super::people;
+use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch};
 use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::files::ByteRangeSource;
 use crate::pipeline_error::PipelineError;
@@ -48,7 +49,7 @@ impl BedCalls {
                 PathBuf::from(format!("{}.{extension}", text.strip_suffix(".bed").unwrap_or(&text)))
             };
             let fam = member("fam");
-            let people = read_fam(&fam)?;
+            let people = people::read(&fam)?;
             agree(&mut samples, fam, people)?;
             let bed = Fetched::open(&member("bed"))?;
             let mut magic = [0u8; MAGIC.len()];
@@ -227,36 +228,6 @@ pub(super) fn clear_padding(row: &mut [u8], people: usize) {
     if let (Some(last), used @ 1..) = (row.last_mut(), people % 4) {
         *last &= (1u8 << (2 * used)) - 1;
     }
-}
-
-/// The people a `.fam` lists.
-fn read_fam(path: &Path) -> Result<Vec<Sample>, PipelineError> {
-    let mut samples = Vec::new();
-    let mut number = 0usize;
-    for_each_text(path, |text| {
-        for line in text.split_inclusive(|&byte| byte == b'\n') {
-            number += 1;
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            let line = std::str::from_utf8(line).map_err(|err| failed(path, format!("line {number}: {err}")))?;
-            let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-            let [fid, iid, _, _, sex, ..] = fields[..] else {
-                return Err(failed(path, format!("line {number}: it has fewer than the five columns of a person")));
-            };
-            samples.push(Sample {
-                fid: fid.to_string(),
-                iid: iid.to_string(),
-                sex: match sex {
-                    "1" => 1,
-                    "2" => 2,
-                    _ => 0,
-                },
-            });
-        }
-        Ok(())
-    })?;
-    Ok(samples)
 }
 
 #[cfg(test)]

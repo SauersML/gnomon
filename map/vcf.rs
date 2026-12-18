@@ -6,12 +6,11 @@
 //! earlier pass kept.
 
 use super::genotypes::{Blocks, ChosenPeople, TakeBlock, VariantBlockSource, packed_counts};
-use super::io::SampleRecord;
 use super::model::HwePcaError;
 use super::progress::StageProgress;
 use super::store::{scale_people, unpack_people};
 use super::variant_filter::{Filters, VariantFilter, VariantKey, sum_and_count};
-use crate::calls::{CallSource, Calls, Chrom, Positions, SiteBatch, Unit, VariantCalls};
+use crate::calls::{CallSource, Calls, Chrom, Positions, Sample, SiteBatch, Unit, VariantCalls};
 use crate::pipeline_error::PipelineError;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -23,7 +22,7 @@ const BATCH_BYTES: usize = 16 << 20;
 /// A VCF or BCF file, or a directory of them that hold the same people.
 pub struct VcfLikeDataset {
     input_path: PathBuf,
-    samples: Vec<SampleRecord>,
+    samples: Vec<Sample>,
     /// The files, with where their records lie once a pass over all of them has kept that.
     calls: Mutex<VariantCalls>,
     /// How many variants lie on each chromosome, once a pass has counted them.
@@ -33,23 +32,15 @@ pub struct VcfLikeDataset {
 impl VcfLikeDataset {
     pub fn open(path: &Path) -> Result<Self, PipelineError> {
         let calls = VariantCalls::open(path)?;
-        let sample = |name: &String| SampleRecord {
-            family_id: name.clone(),
-            individual_id: name.clone(),
-            paternal_id: "0".to_string(),
-            maternal_id: "0".to_string(),
-            sex: "0".to_string(),
-            phenotype: "-9".to_string(),
-        };
         Ok(Self {
             input_path: path.to_path_buf(),
-            samples: calls.samples().iter().map(|person| sample(&person.iid)).collect(),
+            samples: calls.samples().to_vec(),
             calls: Mutex::new(calls),
             counted: OnceLock::new(),
         })
     }
 
-    pub fn samples(&self) -> &[SampleRecord] {
+    pub fn samples(&self) -> &[Sample] {
         &self.samples
     }
 

@@ -7,13 +7,13 @@
 use super::bed::{MAGIC, clear_padding};
 use super::fetched::Fetched;
 use super::numbered::RowCalls;
+use super::people;
 use super::rows::{Keep, Row, Rows, Table, agree, failed, next_batch};
 use super::{Build, CallSource, Calls, Chrom, Locus, Positions, Sample, SiteBatch, Unit};
 use crate::files::ByteRangeSource;
 use crate::filters::FailedFilters;
 use crate::pgen::{Counted, Decoding, PgenHeader, PgenRecords, count_other_allele};
 use crate::pipeline_error::PipelineError;
-use crate::psam;
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -82,16 +82,8 @@ impl PgenCalls {
                 PathBuf::from(format!("{}.{extension}", text.strip_suffix(".pgen").unwrap_or(&text)))
             };
             let psam = member("psam");
-            let people = psam::read(&psam)?.into_iter().map(|person| Sample {
-                fid: person.fid,
-                iid: person.iid,
-                sex: match person.sex.as_str() {
-                    "1" | "M" | "m" => 1,
-                    "2" | "F" | "f" => 2,
-                    _ => 0,
-                },
-            });
-            agree(&mut samples, psam, people.collect())?;
+            let people = people::read(&psam)?;
+            agree(&mut samples, psam, people)?;
             let pgen = Fetched::open(&member("pgen"))?;
             filesets.push(Fileset {
                 pvar: member("pvar"),

@@ -48,7 +48,6 @@ pub mod calls;
 
 /// The records of a `.pgen`.
 pub(crate) mod pgen;
-pub(crate) mod psam;
 pub(crate) mod pvar;
 
 #[path = "../score/mod.rs"]

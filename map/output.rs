@@ -5,9 +5,9 @@
 //! presence says that the first is complete.
 
 use super::model::HwePcaModel;
-use super::io::SampleRecord;
 use super::projection_model::{ProjectionModel, SourceIdentity, projection_file_path};
 use super::shrinkage::new_person_scales;
+use crate::calls::Sample;
 use crate::files::is_remote_path;
 use crate::output::{prefixed_path, write_atomically};
 use faer::MatRef;
@@ -93,21 +93,12 @@ pub fn save_hwe_model_at(path: &Path, model: &HwePcaModel) -> Result<PathBuf, Da
 /// Lists the samples a fit used, in the order of its coordinates.
 pub fn save_sample_manifest_at(
     path: &Path,
-    samples: &[SampleRecord],
+    samples: &[Sample],
 ) -> Result<PathBuf, DatasetOutputError> {
     write_atomically(path, |out| {
-        writeln!(out, "FID\tIID\tPAT\tMAT\tSEX\tPHENOTYPE")?;
-        for sample in samples {
-            writeln!(
-                out,
-                "{}\t{}\t{}\t{}\t{}\t{}",
-                sample.family_id,
-                sample.individual_id,
-                sample.paternal_id,
-                sample.maternal_id,
-                sample.sex,
-                sample.phenotype
-            )?;
+        writeln!(out, "FID\tIID\tSEX")?;
+        for Sample { fid, iid, sex } in samples {
+            writeln!(out, "{fid}\t{iid}\t{sex}")?;
         }
         Ok(())
     })?;
@@ -121,9 +112,9 @@ pub fn save_sample_manifest_at(
 pub fn save_fit_scores_at(
     path: &Path,
     model: &HwePcaModel,
-    samples: &[SampleRecord],
+    samples: &[Sample],
 ) -> Result<(PathBuf, PathBuf), DatasetOutputError> {
-    let ids: Vec<&str> = samples.iter().map(|sample| &*sample.individual_id).collect();
+    let ids: Vec<&str> = samples.iter().map(|sample| &*sample.iid).collect();
     let metadata = write_matrix(path, "scores", model.sample_scores(), &ids)?;
     Ok((path.to_path_buf(), metadata))
 }

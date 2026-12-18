@@ -11,6 +11,7 @@ pub(crate) mod dosage;
 mod fetched;
 mod numbered;
 mod open;
+mod people;
 mod pgen;
 mod rows;
 mod variants;

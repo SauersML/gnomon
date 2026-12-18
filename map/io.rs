@@ -6,21 +6,10 @@ use super::genotypes::VariantBlockSource;
 use super::output::default_output_path;
 use super::vcf::VcfLikeDataset;
 use crate::assembly::GenomeBuild;
-use crate::calls::{Named, named};
+use crate::calls::{Named, Sample, named};
 use crate::files::PGEN_NEEDS_BUILD;
 use crate::pipeline_error::PipelineError;
 use std::path::{Path, PathBuf};
-
-/// A person, by the six columns of a `.fam`.
-#[derive(Clone, Debug)]
-pub struct SampleRecord {
-    pub family_id: String,
-    pub individual_id: String,
-    pub paternal_id: String,
-    pub maternal_id: String,
-    pub sex: String,
-    pub phenotype: String,
-}
 
 pub enum GenotypeDataset {
     Fileset(FilesetDataset),
@@ -40,7 +29,7 @@ impl GenotypeDataset {
         })
     }
 
-    pub fn samples(&self) -> &[SampleRecord] {
+    pub fn samples(&self) -> &[Sample] {
         match self {
             Self::Fileset(dataset) => dataset.samples(),
             Self::Variants(dataset) => dataset.samples(),

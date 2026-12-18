@@ -6,7 +6,7 @@
 
 use super::pgen::Records;
 use super::rows::{Keep, Row, Rows, failed};
-use super::{BedCalls, CallSource, Chrom, PgenCalls};
+use super::{BedCalls, CallSource, Chrom, PgenCalls, Sample};
 use crate::pipeline_error::PipelineError;
 use memmap2::Mmap;
 use rayon::prelude::*;
@@ -69,16 +69,16 @@ impl NumberedRows {
         self.found.rows.len()
     }
 
-    pub(crate) fn people(&self) -> usize {
+    pub(crate) fn samples(&self) -> &[Sample] {
         match &self.filesets {
-            Filesets::Bed(calls) => calls.samples().len(),
-            Filesets::Pgen(calls, _) => calls.samples().len(),
+            Filesets::Bed(calls) => calls.samples(),
+            Filesets::Pgen(calls, _) => calls.samples(),
         }
     }
 
     /// Bytes a row takes.
     pub(crate) fn stride(&self) -> usize {
-        self.people().div_ceil(4)
+        self.samples().len().div_ceil(4)
     }
 
     pub(crate) fn site(&self, row: usize) -> NumberedSite<'_> {
@@ -217,7 +217,7 @@ mod tests {
         let pgen = NumberedRows::of_pgens(&[fixture("ld_p")]).expect("the .pgen");
         let expected = beds.mapped().expect("one local .bed");
         let (count, stride) = (pgen.len(), pgen.stride());
-        assert_eq!((count, pgen.people(), expected.len()), (1500, 200, 1500 * 50));
+        assert_eq!((count, pgen.samples().len(), expected.len()), (1500, 200, 1500 * 50));
         for row in 0..count {
             let (a, b) = (beds.site(row), pgen.site(row));
             assert_eq!((a.chrom, a.pos, a.alleles), (b.chrom, b.pos, b.alleles), "row {row}");

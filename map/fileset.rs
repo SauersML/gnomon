@@ -6,15 +6,12 @@
 //! that hold dosages, are read again in each pass, a block at a time.
 
 use super::genotypes::{Blocks, ChosenPeople, HardCallPacked, TakeBlock, VariantBlockSource};
-use super::io::SampleRecord;
 use super::model::HwePcaError;
 use super::progress::StageProgress;
 use super::store::{scale_people, unpack_people};
 use super::variant_filter::{VariantFilter, VariantKey};
-use crate::calls::{NumberedRows, RowCalls};
+use crate::calls::{NumberedRows, RowCalls, Sample};
 use crate::pipeline_error::PipelineError;
-use crate::psam;
-use crate::text::open_text_source;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -25,7 +22,6 @@ const DIGITS_PER_COPY: f64 = 16_384.0;
 /// One cohort in PLINK 1 filesets, or in PLINK 2 ones.
 pub struct FilesetDataset {
     input_path: PathBuf,
-    samples: Vec<SampleRecord>,
     rows: NumberedRows,
 }
 
@@ -40,7 +36,6 @@ impl FilesetDataset {
         let rows = NumberedRows::of_beds(prefixes)?;
         Ok(Self {
             input_path: directory.map_or_else(|| member(&prefixes[0], "bed"), Path::to_path_buf),
-            samples: read_fam(&member(&prefixes[0], "fam"))?,
             rows,
         })
     }
@@ -50,13 +45,12 @@ impl FilesetDataset {
         let rows = NumberedRows::of_pgens(prefixes)?;
         Ok(Self {
             input_path: directory.map_or_else(|| member(&prefixes[0], "pgen"), Path::to_path_buf),
-            samples: read_psam(&member(&prefixes[0], "psam"))?,
             rows,
         })
     }
 
-    pub fn samples(&self) -> &[SampleRecord] {
-        &self.samples
+    pub fn samples(&self) -> &[Sample] {
+        self.rows.samples()
     }
 
     pub fn n_variants(&self) -> usize {
@@ -98,48 +92,6 @@ impl FilesetDataset {
             held: None,
         }
     }
-}
-
-/// The people that a `.fam` lists, by its six columns.
-fn read_fam(path: &Path) -> Result<Vec<SampleRecord>, PipelineError> {
-    let mut lines = open_text_source(path)?;
-    let mut people = Vec::new();
-    let mut number = 0usize;
-    while let Some(line) = lines.next_line()? {
-        number += 1;
-        let refused = |problem: &str| PipelineError::Io(format!("'{}': line {number}: {problem}", path.display()));
-        let line = std::str::from_utf8(line).map_err(|err| refused(&err.to_string()))?;
-        let fields: Vec<&str> = line.split_whitespace().take(6).collect();
-        match fields[..] {
-            [] => {}
-            [family, individual, paternal, maternal, sex, phenotype] => people.push(SampleRecord {
-                family_id: family.to_string(),
-                individual_id: individual.to_string(),
-                paternal_id: paternal.to_string(),
-                maternal_id: maternal.to_string(),
-                sex: sex.to_string(),
-                phenotype: phenotype.to_string(),
-            }),
-            _ => return Err(refused("it has fewer than the six columns of a .fam")),
-        }
-    }
-    Ok(people)
-}
-
-/// The people that a `.psam` lists, as the columns of a `.fam`.
-fn read_psam(path: &Path) -> Result<Vec<SampleRecord>, PipelineError> {
-    let people = psam::read(path)?;
-    Ok(people
-        .into_iter()
-        .map(|person| SampleRecord {
-            family_id: person.fid,
-            individual_id: person.iid,
-            paternal_id: person.pat,
-            maternal_id: person.mat,
-            sex: person.sex,
-            phenotype: person.phenotype,
-        })
-        .collect())
 }
 
 /// The variants of a [`FilesetDataset`] that a fit uses, in blocks.
@@ -210,7 +162,7 @@ impl FilesetBlockSource<'_> {
 
 impl VariantBlockSource for FilesetBlockSource<'_> {
     fn n_samples(&self) -> usize {
-        self.people.as_ref().map_or(self.rows.people(), |people| people.numbers().len())
+        self.people.as_ref().map_or(self.rows.samples().len(), |people| people.numbers().len())
     }
 
     fn n_variants(&self) -> usize {
@@ -438,7 +390,7 @@ mod tests {
             ("bim", bim(["0:0", "1:0", "2:0"]), "cohort.bim': it gives no variant a position"),
             ("bim", bim(["1:200", "2:x", "2:3"]), "cohort.bim': line 2: 'x' is not a position"),
             ("bim", "1\tid\t0\t5\tG\tA\n".to_string(), "cohort.bed': it holds 9 bytes"),
-            ("fam", "f p 0 0 1 -9\n".repeat(5) + "f p 0 0 1\n", "cohort.fam': line 6: it has fewer than the six columns"),
+            ("fam", "f p 0 0 1 -9\n".repeat(5) + "f p 0 0\n", "cohort.fam': line 6: it has 4 columns, not the 5"),
         ] {
             write_filesets(&prefix, &rows);
             std::fs::write(member(&prefix, extension), text).expect("write");
