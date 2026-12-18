@@ -104,25 +104,22 @@ Optional arguments:
   `--mind`, `--geno`, `--maf`. Their thresholds are inclusive.
 * `--out <PREFIX>` – Write `PREFIX.hwe.json` and the other artifacts there
   instead of beside the genotypes, so that several fits can share one input.
-* `--allow-unconverged` – Emit the solver's best available model when it stops
-  without converging: at its bounded pass budget, or sooner once its measured
-  progress shows the requested boundary cannot resolve before that budget (see
-  the eigensolver section below). This never labels the result converged:
-  `hwe.json` and `hwe_summary.tsv` retain the measured residual, subspace
-  change, boundary gap and `converged=false`. Use it when a requested boundary
-  lies inside a nearly degenerate ancestry/noise cluster and a fixed component
-  count is operationally required; without it, an unconverged fit is refused.
+* `--allow-unconverged` – Write the model even when a component is not computed
+  at the pass limit (see [Axes past the structure](#axes-past-the-structure)).
+  `hwe.json` and `hwe_summary.tsv` then record `converged=false` and the residual.
+  Without it such a fit is refused.
 * `--ld` – Enable linkage disequilibrium flattening. When present, LD weights
   use a 500 kbp window unless `--sites-window <SITES>` (odd number of variants)
-  or `--bp-window <BP>` (total genomic span in base pairs) is supplied. Without
-  `--markers`, a PLINK or PGEN fit also keeps at most 100,000 evenly spaced
-  markers. A streamed VCF/BCF cannot be thinned before it is read, so it keeps
-  every variant it streams, or every `--list` variant it matches. Every window
-  is clipped to its chromosome, and to the stretch of it over which positions
-  rise: a PLINK file has the pseudoautosomal part of X after the rest. A marker
-  that is independent of its neighbours has weight 1, and none has more; one that
-  they cover without it takes the smallest weight, 1e-6. The resulting weights are
-  stored inside `hwe.json` so projections can apply the same normalization.
+  or `--bp-window <BP>` (total genomic span in base pairs) is supplied. Every
+  window is clipped to its chromosome, and to the stretch of it over which
+  positions rise: a PLINK file has the pseudoautosomal part of X after the rest.
+  The r² of two markers is the one they have in the matrix the fit decomposes,
+  where a missing call is at the mean. A marker that is independent of its
+  neighbours has weight 1, and none has more; one that they cover without it takes
+  the smallest weight, 1e-6. The resulting weights are stored inside `hwe.json` so
+  projections can apply the same normalization. Windows too large for the memory of
+  the machine, as those of a whole genome with every variant are, are refused with
+  their size.
 
 ### `gnomon project`
 Places new samples on the axes of a fitted model: the `hwe.json` beside the
@@ -144,9 +141,11 @@ sample has a call for and how much noisier that makes it. See
 2. Each variant is centered on its mean and divided by √(2p(1−p)). A missing call
    does not count towards the mean and is 0 afterwards.
 3. `--ld` multiplies each variant by its weight, estimated within its window.
-4. The leading axes are found. With up to 64 people, and up to 4,096 where it is
-   less work, the fit forms the covariance and decomposes it. Every other fit only
-   multiplies by the genotypes (see the eigensolver section).
+4. The leading axes are found (see the eigensolver section). The solver multiplies
+   by the covariance once a pass. In a small cohort, up to about 1,900 people for
+   twenty components, the fit forms the covariance in one pass over the genotypes;
+   every other fit only multiplies by the genotypes. The solver, its tests and its
+   answers are the same.
 5. Components beyond the rank of the data are dropped, and the driver reports how
    many are left.
 
@@ -222,39 +221,33 @@ Lanczos: every pass advances every requested component at once.
   eigenvalues and scores are refined from are assembled from products the
   solver already holds. They are kept under the Krylov basis budget; a basis
   whose products would not fit falls back to one more traversal.
-* **Subspaces, not vectors.** Near-degenerate components rotate freely within
-  their eigenspace, so a per-vector test can report failure forever on a
-  subspace that has in fact settled. A second criterion tracks the mean
-  explained variance between successive top-`k` bases, which is invariant to
-  that rotation. Both must pass.
-* **A clustered `k/k+1` boundary is reported, not papered over.** When
-  `θ_k ≈ θ_{k+1}` the requested truncation cuts through a near-degenerate
-  eigenspace and "the first exactly `k` PCs" is not a well-conditioned object.
-  The solver widens its guard band rather than spending more passes on a
-  distinction the data does not support.
-* **A boundary no pass can resolve is recognised before the ceiling.** Ask for
-  more components than the data has structure and the boundary lands in the
-  noise bulk, whose top eigenvalues sit a few parts in ten thousand apart. The
-  axes above it reach roundoff within about eight passes; the boundary's own
-  residual then falls by roughly a seventh a pass, the Chebyshev rate for a gap
-  that narrow, and would need some eighty passes to reach the tolerance. Once
-  the gap is below `cluster_gap`, the axes above the cluster are at the residual
-  floor, and the boundary's measured rate — granted four times over — cannot
-  reach the tolerance in the passes left, the solver stops and reports exactly
-  what the ceiling would have: `converged=false`, the residual, subspace change
-  and gap. Without `--allow-unconverged` the fit is refused with the same
-  message, sooner. A cluster that is resolving shows it in its rate, so a fit
-  that converges runs exactly as before.
+* **Each axis is judged by its own residual.** The solver goes on until every axis
+  asked for solves `Cu = θu` to 1e-6 of its variance, or to 1e-9 in a cohort small
+  enough to have its covariance formed in memory. Where the passes left cannot
+  bring the next one there, even at four times the rate measured, it ends as soon
+  as every axis does to 1%.
 
 ### Axes past the structure
 
 A cohort of five populations has four axes of structure. Ask for twenty, and the
-other sixteen lie in a bulk of noise whose eigenvalues are almost equal, so the
-gap at the boundary is a tenth of a percent and no number of passes tells those
-axes apart. That is a property of the question. The fit is refused unless
-`--allow-unconverged` is given, and the model and the summary then record
-`converged=false`, the residual, the subspace change and the boundary gap. The
-four axes above the bulk are exact to roundoff either way.
+other sixteen lie in a bulk of noise whose eigenvalues are almost equal. All twenty
+are given, and the fit says how many of them are determined one by one: those that
+are at 1e-6 and explain at least 0.1% more variance than the next. The first axis
+that does not ends the count. It and those behind it are a basis of a space they
+share: each explains the variance reported for it, and a small change of the data
+may mix them differently. The console says where that starts, `hwe_summary.tsv` has
+the count as `determined_components`, and `hwe.json` as `determined`.
+
+The four axes do not depend on how many are asked for. In a large cohort they are at
+roundoff after about eight passes, while the residuals in the bulk fall by about a
+seventh a pass and would need some eighty to reach 1e-6, which is why the solver
+settles for 1% there. An axis that is further off than that at the pass limit
+(`--max-passes`) is not computed, and the fit is refused unless
+`--allow-unconverged` is given.
+
+In a small cohort the eigenvalues of the noise lie further apart, so axes of noise
+can be determined too. The count says that the data fix an axis, not that it is
+ancestry.
 
 `benches/parity.py` fits made-up cohorts and holds their axes to PLINK2's, and those of
 small ones, with `--ld` and `--markers` too, to exact ones worked out from the definition.

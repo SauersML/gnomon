@@ -114,7 +114,7 @@ is written last, so its presence means that the matrix is complete.
 | `PREFIX.hwe.projection-model` | The model in the form that `project` maps; made again when it is missing |
 | `PREFIX.hwe_scores.bin`, `PREFIX.hwe_scores.metadata.json` | The fitted samples' coordinates, in the format of `project` |
 | `PREFIX.samples.tsv` | The samples used: `FID`, `IID`, `PAT`, `MAT`, `SEX`, `PHENOTYPE` |
-| `PREFIX.hwe_summary.tsv` | `metric` and `value`: counts, variance explained, and whether the solver converged |
+| `PREFIX.hwe_summary.tsv` | `metric` and `value`: counts, variance explained, how many components are determined one by one, and how the solver ended |
 
 ## `train` and `infer`
 

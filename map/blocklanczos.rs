@@ -32,8 +32,8 @@
 //!
 //! ```text
 //!   Z          = C·Q_j                       (one genome pass)
-//!   for i ≤ j:   H_ij ← Q_iᵀ Z ; Z ← Z − Q_i H_ij     (twice, accumulating H)
-//!   Q_{j+1} B_j = qr(Z)
+//!   for i ≤ j:   H_ij ← Q_iᵀ Z ; Z ← Z − Q_i H_ij
+//!   Q_{j+1} B_j = qr(Z)                      (both lines twice, accumulating H and B)
 //! ```
 //!
 //! so that, for the arithmetic that *actually ran*,
@@ -82,17 +82,12 @@
 //! must, instead of running a fixed iteration count chosen for someone else's
 //! dataset.
 //!
-//! A second, complementary criterion tracks the *subspace* rather than
-//! individual vectors: the mean explained variance
-//! `MEV = ‖U_prevᵀ U‖_F² / k` between successive Ritz bases. Nearly degenerate
-//! PCs rotate freely within their eigenspace, so a per-vector test can report
-//! non-convergence forever on a subspace that is in fact settled; MEV is
-//! invariant to that rotation. Both must pass.
+//! Each pair is judged by its own residual. An eigenvector is at most about that
+//! residual over the gap to the neighbouring eigenvalues away, so a pair at the
+//! tolerance whose eigenvalue stands clear of the next one is determined.
 //!
-//! While the basis is growing, `K_new`'s leading columns *are* `K_old`, so the
-//! overlap `U_prevᵀ U` equals `S_prevᵀ S` with `S_prev` zero-padded — a few
-//! hundred square rather than `n × k`. The `n`-sized lift is deferred to the
-//! moments that genuinely need vectors: returning, and restarting.
+//! The `n`-sized lift is deferred to the moments that genuinely need vectors:
+//! returning, and restarting.
 //!
 //! # The caller's cross-products, without another pass
 //!
@@ -107,29 +102,24 @@
 //! None of this touches the iteration itself, which runs the same arithmetic
 //! either way.
 //!
-//! # Clustered spectra
+//! # Axes past the structure
 //!
-//! Oversampling means `θ_{k+1}` is always computed, so the solver can see the
-//! `k/k+1` gap it is being asked to split. When that gap is tight the requested
-//! top-k is not a well-conditioned object on its own, and more depth does not
-//! fix it: there is no unique k-dimensional invariant subspace to converge to.
-//! Two things follow. The solver widens its guard band once — extra columns cost
-//! arithmetic *inside* a pass, while extra depth costs another pass — and it
-//! certifies the span of the whole straddling cluster rather than of exactly `k`
-//! columns, reporting through [`BlockKrylovOutcome::truncation_splits_cluster`]
-//! that the requested truncation cuts an eigenspace in half.
+//! Ask for twenty components of a cohort with four ancestry axes, and sixteen of
+//! them are noise, whose eigenvalues stand a few parts in ten thousand apart. The
+//! data hardly tells such axes from one another, and in a large cohort their
+//! residuals fall by some fourteen percent a pass: eighty passes to the tolerance,
+//! where the four are at roundoff after eight. They are still an answer. Each
+//! carries the variance reported for it, and one basis of the space they share is
+//! as good as another.
 //!
-//! # Boundaries no pass can resolve
+//! So a run ends when every pair is at the tolerance, or when every pair is within
+//! [`BASIS_RESIDUAL`] and the passes left cannot bring the first one short of the
+//! tolerance there. [`BlockKrylovOutcome::determined`] says how many leading pairs
+//! are determined one by one; those behind them are a basis.
 //!
-//! Some clusters are not worth splitting. Ask for ten components of a cohort
-//! with four ancestry axes and the boundary lands in the noise bulk: the
-//! cluster runs far past the guard band, so no widening certifies it, and the
-//! residual at component ten falls too slowly to reach the tolerance before the
-//! pass ceiling. Once the axes above the cluster are at roundoff and the
-//! boundary's own rate, with a generous allowance for acceleration, cannot
-//! reach the tolerance in the passes that remain, the solver stops and reports
-//! exactly what the ceiling would have: `converged = false`, the residual, the
-//! subspace change and the gap.
+//! A Ritz value only grows towards its eigenvalue, so a gap read too early looks
+//! wider than it is. The residual of the pair behind it bounds how far that one can
+//! still move, and a gap counts only where it stays open even so.
 
 use super::partitioned::{gram_rows, mul_rows, self_adjoint_eigen_seq};
 use faer::linalg::matmul::matmul;
@@ -148,7 +138,20 @@ const MAX_PROJECTED_DIM: usize = 1024;
 /// testable against a dense operator with no genotype machinery in scope.
 const RITZ_SCALE_FLOOR: f64 = 1.0e-12;
 
-/// Columns orthogonalized as one panel in [`orthonormalize`].
+/// Two neighbouring eigenvalues closer than this part of the larger one belong to
+/// axes the data does not tell apart.
+pub const CLUSTER_GAP: f64 = 1e-3;
+
+/// Relative residual up to which a Ritz pair counts as determined, given that its
+/// eigenvalue stands clear of the next one.
+const DETERMINED_RESIDUAL: f64 = 1e-6;
+
+/// Relative residual up to which a Ritz pair is a direction that carries the variance
+/// reported for it: some eigenvalue lies within that part of the value. A run with a
+/// pair above it has not computed what was asked for.
+pub const BASIS_RESIDUAL: f64 = 1e-2;
+
+/// Columns orthogonalized as one panel in [`orthonormalize_panels`].
 ///
 /// Everything *across* panels is `matmul`; only the `p × p` interior of a panel
 /// runs scalar. Widening the panel moves work out of GEMM and back into scalar
@@ -157,23 +160,16 @@ const RITZ_SCALE_FLOOR: f64 = 1.0e-12;
 /// solver uses (16–64) and sample counts in the hundreds of thousands.
 const ORTHO_PANEL: usize = 8;
 
-/// Passes over which the `k`-th residual's rate is measured before the solver
-/// may conclude that the passes left cannot bring it to the tolerance.
-const UNRESOLVABLE_WINDOW: usize = 4;
+/// Passes over which a residual's rate is measured before the solver may conclude
+/// that the passes left cannot bring it to its target.
+const RATE_WINDOW: usize = 4;
 
-/// Factor by which the projection lets the `k`-th residual beat its measured
-/// rate. Krylov convergence accelerates as neighbouring Ritz values settle: on
-/// a 10k-sample, k = 20 fit the mean rate from pass sixteen until the residual
-/// would reach the tolerance was 1.9 times the rate measured over passes
-/// twelve to sixteen. A projection at the measured rate alone would stop fits
-/// that are about to converge.
-const UNRESOLVABLE_ALLOWANCE: f64 = 4.0;
-
-/// Relative residual at or below which a leading Ritz pair counts as resolved.
-/// The certificate bottoms out between `2e-15` and `8e-15` on real and
-/// synthetic cohorts; this leaves two orders of magnitude of headroom and is
-/// far below any `residual_tol` a fit uses.
-const RESOLVED_RESIDUAL: f64 = 1e-12;
+/// Factor by which a residual may still beat its measured rate. Krylov convergence
+/// accelerates as neighbouring Ritz values settle: on a 10k-sample, k = 20 fit the
+/// mean rate from pass sixteen until the residual reached the tolerance was 1.9 times
+/// the rate measured over passes twelve to sixteen. At the measured rate alone, fits
+/// about to converge would stop.
+const RATE_ALLOWANCE: f64 = 4.0;
 
 /// A covariance operator whose block application costs one data pass.
 pub trait BlockOperator {
@@ -248,20 +244,8 @@ pub struct BlockKrylovParams {
     pub max_passes: usize,
     /// Relative Ritz-residual tolerance, `‖Cu − θu‖ / θ`.
     pub residual_tol: f64,
-    /// Tolerance on `1 − MEV` between successive certified Ritz subspaces.
-    pub mev_tol: f64,
     /// Byte budget for the retained Krylov basis; hitting it forces a restart.
     pub basis_budget_bytes: usize,
-    /// Gap ratio `(θ_k − θ_{k+1}) / θ_k` below which the requested boundary is
-    /// treated as spectrally clustered, triggering one guard-band widening
-    /// rather than further depth, and certification of the cluster's span
-    /// rather than of exactly `k` columns.
-    pub cluster_gap: f64,
-    /// Whether to stop as soon as the requested boundary cannot resolve before
-    /// `max_passes`; see `boundary_unresolvable`. On in [`Self::auto`]. What is
-    /// reported is what the ceiling reports at that pass, so switching it off
-    /// changes only how many passes are spent before the same report.
-    pub stop_when_unresolvable: bool,
     /// Fixed PRNG seed. Fits must be reproducible run to run.
     pub seed: u64,
 }
@@ -276,28 +260,19 @@ impl BlockKrylovParams {
     /// Oversampling is `k + min(32, max(8, k/2))`: a flat `k + 10` is thin for
     /// large `k`, and unbounded `1.5k` wastes arithmetic for very large `k`.
     ///
-    /// `max_passes` is a **pass economy, not a fallback**. Each pass is a whole
-    /// traversal of a logical matrix that can run to terabytes, so a ceiling
-    /// generous enough to "eventually get there" buys a multi-hour run instead
-    /// of an answer — which is why the ceiling is reported pass by pass, and
-    /// why a fit that reaches it is refused rather than shipped. But the
-    /// ceiling has to cover the requests that *are* well posed. Eight passes
-    /// covers continental structure, whose leading eigenvalues stand clear of
-    /// the bulk; a within-population fit asking for sixteen components sits on
-    /// a spectrum that flattens into noise almost immediately, and its
-    /// residual shrinks by roughly a factor of two a pass. Observed on a
-    /// 222k-sample European panel: `1.6e-2` after eight passes, still falling.
-    /// Thirty-two reaches `1e-6` on that shape with margin; a request still
-    /// short at thirty-two is a diagnosis, not a case for more scanning. The
-    /// three causes, in order of likelihood: the requested `k` lands inside a
-    /// near-degenerate cluster (see
-    /// [`BlockKrylovOutcome::truncation_splits_cluster`] and `boundary_gap` —
-    /// ask for a different `k`, not for more passes); the block is too narrow
-    /// for the spectrum's decay, so each pass buys too little (widen
-    /// `block_width`); or `residual_tol` is tighter than the operator's own
-    /// accuracy can support. The first cause is recognised before the ceiling
-    /// once measured progress shows the passes left cannot help; see
-    /// `boundary_unresolvable`.
+    /// `max_passes` is a **pass economy**. Each pass is a whole traversal of a
+    /// logical matrix that can run to terabytes, so a ceiling generous enough to
+    /// "eventually get there" buys a multi-hour run instead of an answer. But it
+    /// has to cover the requests that *are* well posed. Eight passes cover
+    /// continental structure, whose leading eigenvalues stand clear of the bulk; a
+    /// within-population fit asking for sixteen components sits on a spectrum that
+    /// flattens into noise almost immediately, and its residual shrinks by roughly
+    /// a factor of two a pass. Observed on a 222k-sample European panel: `1.6e-2`
+    /// after eight passes, still falling. Thirty-two reaches `1e-6` on that shape
+    /// with margin. A pair still short of it there is one of many alike (see
+    /// [`BlockKrylovOutcome::determined`]), or the block is too narrow for the
+    /// spectrum's decay, so each pass buys too little (widen `block_width`), or
+    /// `residual_tol` is tighter than the operator's own accuracy can support.
     pub fn auto(k: usize, dim: usize, basis_budget_bytes: usize) -> Self {
         let oversample = 32.min(8.max(k.div_ceil(2)));
         let block_width = (k + oversample).clamp(1, dim.max(1));
@@ -305,11 +280,8 @@ impl BlockKrylovParams {
             block_width,
             min_passes: 2,
             max_passes: Self::DEFAULT_MAX_PASSES,
-            residual_tol: 1e-6,
-            mev_tol: 1e-6,
+            residual_tol: DETERMINED_RESIDUAL,
             basis_budget_bytes,
-            cluster_gap: 1e-3,
-            stop_when_unresolvable: true,
             seed: 0x243F_6A88_85A3_08D3,
         }
     }
@@ -324,27 +296,18 @@ pub struct BlockKrylovOutcome {
     pub vectors: Mat<f64>,
     /// Operator applications performed, i.e. genome passes.
     pub passes: usize,
-    /// Whether both stopping criteria were met.
+    /// Whether every returned pair is within [`BASIS_RESIDUAL`].
     pub converged: bool,
-    /// Worst relative Ritz residual over the *certified* pairs — the returned
-    /// ones, plus any straddling cluster they were certified with.
+    /// Leading pairs that are determined one by one: within [`DETERMINED_RESIDUAL`], and
+    /// at least [`CLUSTER_GAP`] clear of the next. The pairs behind them are a basis of a space
+    /// they share, any rotation of which would do as well.
+    pub determined: usize,
+    /// Worst relative Ritz residual over the returned pairs.
     pub max_relative_residual: f64,
-    /// `1 − MEV` between the final two certified subspaces, once measurable.
-    pub subspace_delta: f64,
     /// `(θ_k − θ_{k+1}) / θ_k` at the requested boundary, if it was observed.
     pub boundary_gap: Option<f64>,
-    /// Times the basis was restarted, under the memory budget or to widen.
+    /// Times the basis was restarted under its memory budget.
     pub restarts: usize,
-    /// Leading Ritz pairs the stopping criteria were applied to. Equal to
-    /// `values.len()` unless a cluster straddles the requested boundary, in
-    /// which case the whole cluster was certified and only `k` returned.
-    pub certified_components: usize,
-    /// Set when `θ_k` and `θ_{k+1}` are closer than `cluster_gap`: the
-    /// requested truncation cuts through a near-degenerate eigenspace, so which
-    /// directions land inside the returned `k` is arbitrary within that
-    /// eigenspace. The span is converged; the `k`-th column individually is not
-    /// a meaningful object, and no amount of further work makes it one.
-    pub truncation_splits_cluster: bool,
     /// `Xᵀ · vectors`, one column per returned vector, for an operator that
     /// reports [`BlockOperator::factor_rows`].
     ///
@@ -359,9 +322,7 @@ pub struct BlockKrylovOutcome {
 ///
 /// The `n`-sized lift is the expensive part of an iteration once `n` is half a
 /// million, and nothing inside the loop needs it: residuals come from the
-/// projection, and successive subspaces can be compared through their
-/// coefficients while the basis is only growing. So the loop carries this, and
-/// [`finish`] pays for vectors at the exits.
+/// projection. So the loop carries this, and [`finish`] pays for vectors at the exits.
 struct Stage {
     /// Ritz values for the returned pairs, descending.
     values: Vec<f64>,
@@ -370,29 +331,11 @@ struct Stage {
     /// Columns returned to the caller (`k`, or fewer if the projected problem
     /// is smaller).
     output: usize,
-    /// Columns the stopping criteria were applied to; `>= output`.
-    certified: usize,
     passes: usize,
     converged: bool,
+    determined: usize,
     max_relative_residual: f64,
-    subspace_delta: f64,
     boundary_gap: Option<f64>,
-    splits_cluster: bool,
-}
-
-/// The previous iteration's certified subspace, in whichever representation is
-/// still valid.
-enum PreviousTop {
-    None,
-    /// Coefficients in the *current* Krylov basis. While that basis only grows,
-    /// `K_new`'s leading `dim` columns are exactly `K_old`, so zero-padding
-    /// these expresses the same vectors in the new basis and the overlap is a
-    /// projected-size GEMM.
-    Coefficients { s: Mat<f64>, dim: usize },
-    /// Sample-space copy. A restart rebuilds the basis from scratch, so the
-    /// prefix relation is gone and the comparison has to happen in `n`. That
-    /// costs one lift per restart, not one per pass.
-    Lifted(Mat<f64>),
 }
 
 /// Top-`k` eigenpairs of `op` by adaptive randomized block Lanczos.
@@ -413,11 +356,9 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             passes: 0,
             converged: true,
             max_relative_residual: 0.0,
-            subspace_delta: 0.0,
+            determined: 0,
             boundary_gap: None,
             restarts: 0,
-            certified_components: 0,
-            truncation_splits_cluster: false,
             factor_products: op.factor_rows().map(|rows| Mat::zeros(rows, 0)),
         });
     }
@@ -432,26 +373,21 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
     // two blocks always fit under `MAX_PROJECTED_DIM`; oversampling is the part
     // that gives way, since it is the part that was discretionary.
     let width_cap = n.min((MAX_PROJECTED_DIM / 2).max(1));
-    let mut width = params.block_width.clamp(1, width_cap);
-    let mut widened = false;
+    let width = params.block_width.clamp(1, width_cap);
 
     let mut passes = 0usize;
     let mut restarts = 0usize;
-    let mut previous = PreviousTop::None;
     let mut best: Option<BlockKrylovOutcome> = None;
 
     let mut start = random_start_block(n, width, params.seed);
-    orthonormalize(start.as_mut(), None);
+    orthonormalize(start.as_mut());
     let factor_rows = op.factor_rows();
 
     'restart: loop {
-        // Depth limits, in bytes, recomputed here rather than once up front:
-        // `width` grows when the guard band widens, and a budget derived from
-        // the original width stops describing the allocation being made.
+        // Depth limits, in bytes.
         //
         // This bounds the *retained basis* only. The true peak also carries the
-        // trailing block `Q_{j+1}`, the start block's clone, the operator image
-        // `Z`, the previous certified Ritz matrix and whatever scratch
+        // trailing block `Q_{j+1}`, the operator image `Z` and whatever scratch
         // `apply_block` needs — several more `n × width` objects. Treat this as
         // the term that grows with depth, not as the process's high-water mark.
         let block_bytes = n
@@ -484,10 +420,9 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
         // operator has no factor — this is `None` until the next restart, and
         // the caller forms `Xᵀ·u` with a pass of its own.
         let mut images: Option<Vec<Mat<f64>>> = factor_rows.map(|_| Vec::new());
-        // `(boundary gap, relative residual of the k-th pair)` for every pass
-        // over this basis. A restart changes the recurrence, so a rate measured
-        // across one describes neither basis.
-        let mut boundary_history: Vec<(Option<f64>, f64)> = Vec::new();
+        // The residuals after every pass over this basis. A restart changes the
+        // recurrence, so a rate measured across one describes neither basis.
+        let mut history: Vec<Vec<f64>> = Vec::new();
 
         for depth in 0..max_depth {
             if passes >= params.max_passes {
@@ -525,59 +460,27 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 retained.push(image);
             }
 
-            // Scale reference for the exhaustion test, taken before anything is
-            // subtracted: a Krylov space is exhausted when `C Q_j` lands
-            // entirely inside the space already retained, which is a statement
-            // about how much of `Z` *survives* the projection relative to how
-            // much arrived — not about `Z`'s absolute size, which carries the
-            // operator's units.
-            let image_norm = frobenius_norm(z.as_ref());
-
-            // Two rounds of block Gram–Schmidt against the whole retained
-            // basis, keeping every coefficient. One round loses orthogonality
-            // on a clustered spectrum, and the basis is what the Ritz vectors
-            // are expressed in. This subsumes the three-term recurrence: the
-            // rounds against `Q_j` and `Q_{j−1}` compute `A_j` and `B_{j−1}ᵀ`
-            // from the vectors instead of assuming them, which is both cheaper
-            // (two fewer products) and what makes `H` describe the executed
-            // arithmetic.
+            // The new block extends the basis that the Ritz vectors are expressed in,
+            // so what it takes to write `C·Q_j` in that basis is all kept: this
+            // subsumes the three-term recurrence, computing `A_j` and `B_{j−1}ᵀ` from
+            // the vectors instead of assuming them, which is what makes `H` describe
+            // the executed arithmetic.
+            let basis: Vec<_> = blocks.iter().map(|block| block.as_ref()).collect();
+            let (along, beta, rank) =
+                extend_basis(&basis, z.as_mut(), 0.0, orthonormalize_panels);
             let col_base = depth * width;
-            for _ in 0..2 {
-                for (i, retained) in blocks.iter().enumerate() {
-                    let mut coeff = Mat::<f64>::zeros(width, width);
-                    gram_rows(coeff.as_mut(), retained.as_ref(), z.as_ref());
-                    mul_rows(
-                        z.as_mut(),
-                        Accum::Add,
-                        retained.as_ref(),
-                        coeff.as_ref(),
-                        -1.0,
-                    );
-                    let row_base = i * width;
-                    for c in 0..width {
-                        for r in 0..width {
-                            h[(row_base + r, col_base + c)] += coeff[(r, c)];
-                        }
-                    }
-                }
-            }
-            let residual_norm = frobenius_norm(z.as_ref());
-
-            // Q_{j+1} B_j = qr(Z). The new block extends the Krylov basis that
-            // the Ritz vectors are expressed in, so it must be retained.
-            let mut beta = Mat::<f64>::zeros(width, width);
-            let rank = orthonormalize(z.as_mut(), Some(beta.as_mut()));
+            let beta_row = col_base + width;
+            h.as_mut()
+                .submatrix_mut(0, col_base, beta_row, width)
+                .copy_from(along.as_ref());
             // `B_j` couples block `j` to block `j+1`. It is outside the window
             // the *current* Rayleigh–Ritz sees — that is exactly why it carries
             // the residual — and becomes an interior entry at the next step, so
             // it is written now and only while there is a block row to hold it.
-            let beta_row = (depth + 1) * width;
-            if beta_row + width <= max_dim {
-                for c in 0..width {
-                    for r in 0..width {
-                        h[(beta_row + r, col_base + c)] = beta[(r, c)];
-                    }
-                }
+            if beta_row < max_dim {
+                h.as_mut()
+                    .submatrix_mut(beta_row, col_base, width, width)
+                    .copy_from(beta.as_ref());
             }
             blocks.push(z);
 
@@ -588,14 +491,16 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
             let (theta, s) = dense_eigen_desc(t.as_ref())?;
 
             let available = theta.len();
-            let output = k.min(available);
+            // An eigenvalue within rounding of 0 has no direction of its own, so an
+            // operator of lower rank than `k` has only that many pairs to return.
+            let rounding = f64::EPSILON * dim as f64 * theta[0].abs();
+            let positive = theta.iter().take_while(|value| **value > rounding).count();
+            let output = k.min(positive.max(1));
             // Guard band: what is carried across a restart. The block width is
             // the natural size — it is exactly what a restart block holds, so
             // carrying this much means a restart needs no random padding at all
             // and loses nothing it had converged.
             let guard = width.max(output).min(available);
-            let (certified, splits_cluster) =
-                certification_span(&theta, output, guard, params.cluster_gap);
 
             let boundary_gap = if available > output
                 && output > 0
@@ -606,163 +511,56 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 None
             };
 
-            // Residuals from the projection alone — no extra genome pass.
+            // Residuals from the projection alone — no extra genome pass. The pair
+            // behind the last one has one too, for the gap between them.
+            let measured = available.min(output + 1);
             let residuals =
-                ritz_residuals(window, &theta, beta.as_ref(), s.as_ref(), certified, width);
-            let relative: Vec<f64> = residuals
+                ritz_residuals(window, &theta, beta.as_ref(), s.as_ref(), measured, width);
+            let relative: Vec<f64> = residuals[..output]
                 .iter()
-                .enumerate()
-                .map(|(idx, residual)| residual / theta[idx].abs().max(RITZ_SCALE_FLOOR))
+                .zip(&theta)
+                .map(|(residual, value)| residual / value.abs().max(RITZ_SCALE_FLOOR))
                 .collect();
-            let max_relative = relative
+            let max_relative = relative.iter().copied().fold(0.0f64, f64::max);
+            let targets = residual_targets(&theta[..measured], output, params.residual_tol);
+            let determined = determined_pairs(&theta[..measured], &residuals, output);
+            let settled = relative.iter().all(|residual| *residual <= BASIS_RESIDUAL);
+            let finished = residuals
                 .iter()
-                .fold(0.0f64, |worst, value| worst.max(*value));
-            boundary_history.push((boundary_gap, relative[output - 1]));
+                .zip(&targets)
+                .all(|(residual, target)| residual <= target);
+            history.push(residuals);
 
             let mut coefficients = Mat::<f64>::zeros(dim, guard);
             copy_into(&mut coefficients, s.as_ref(), dim, guard);
 
-            // Compared on the leading columns the two iterations have in
-            // common, not on an exact column-count match. `certified` is
-            // cluster-aware, so it moves as Ritz values settle around the
-            // requested boundary — and requiring the counts to be equal made
-            // any movement fall through to infinity, which left `subspace_ok`
-            // permanently false and meant convergence could never be declared
-            // at all. Measured on a 250k-sample fit: `subspace_delta` came out
-            // infinite after eight passes, so the run reported non-convergence
-            // no matter how small its residuals were.
-            //
-            // The leading Ritz vectors are the stable part of both subspaces,
-            // so comparing `min(prior, current)` of them is the meaningful
-            // question — is the subspace we keep re-finding the same one — and
-            // it stays well defined while the guard band breathes.
-            let subspace_delta = match &previous {
-                PreviousTop::Coefficients {
-                    s: prior,
-                    dim: prior_dim,
-                } if *prior_dim <= dim && prior.ncols() > 0 => {
-                    let shared_cols = prior.ncols().min(certified);
-                    // `K_new`'s leading `prior_dim` columns are `K_old`, so
-                    // truncating the new coefficients to those rows expresses
-                    // both subspaces in the same basis.
-                    let shared = coefficients
-                        .as_ref()
-                        .subcols(0, shared_cols)
-                        .subrows(0, *prior_dim);
-                    1.0 - mev(prior.as_ref().subcols(0, shared_cols), shared)
-                }
-                PreviousTop::Lifted(prior) if prior.ncols() > 0 => {
-                    let shared_cols = prior.ncols().min(certified);
-                    let lifted = lift_ritz_vectors(
-                        &blocks,
-                        coefficients.as_ref().subcols(0, shared_cols),
-                        shared_cols,
-                        width,
-                        n,
-                    );
-                    1.0 - mev(prior.as_ref().subcols(0, shared_cols), lifted.as_ref())
-                }
-                // Only the first iteration has nothing to compare against.
-                _ => f64::INFINITY,
-            };
-            let mut carried = Mat::<f64>::zeros(dim, certified);
-            copy_into(&mut carried, coefficients.as_ref(), dim, certified);
-            previous = PreviousTop::Coefficients { s: carried, dim };
-
-            let residual_ok = max_relative <= params.residual_tol;
-            let subspace_ok = subspace_delta <= params.mev_tol;
             let enough_passes = passes >= params.min_passes;
-            let converged = residual_ok && subspace_ok && enough_passes;
 
-            // A fully exhausted Krylov space is a *complete* answer, not a
-            // failure: the basis already spans an invariant subspace, so no
-            // further pass can add information. Partial rank deficiency is not
-            // exhaustion — the surviving columns still carry the recurrence,
-            // and the collapsed ones only make the residual estimate
-            // conservative (‖Q v‖ ≤ ‖v‖ when Q has zero columns), so the
-            // residual test remains the authority on convergence.
-            let exhausted = rank == 0
-                || residual_norm <= f64::EPSILON * 64.0 * (dim as f64).sqrt() * image_norm;
-            // ...and it stays the authority when the space is spent. Exhaustion
-            // is complete only in exact arithmetic; on a rank-deficient operator
-            // (fewer variants than samples) the basis covers the range with
-            // rounding error still in it, and the Ritz pairs it certified were
-            // 1e-8 off in the eigenvalues with a residual of 7e-5. A residual
-            // above tolerance is not converged, exhausted or not.
-            let complete = exhausted && residual_ok;
+            // Nothing of the new block lies outside the basis, which then spans all that
+            // the operator reaches: the pairs are as exact as they get.
+            let spent = rank == 0;
+            // The passes left would end with the same axes determined and the same
+            // space behind them, only later.
+            let remaining = params.max_passes.saturating_sub(passes);
+            let at_rest = settled
+                && enough_passes
+                && remaining > 0
+                && out_of_reach(&history, &targets, remaining);
 
             let current = Stage {
                 values: theta[..output].to_vec(),
                 coefficients,
                 output,
-                certified,
                 passes,
-                converged: converged || complete,
+                converged: settled,
+                determined,
                 max_relative_residual: max_relative,
-                subspace_delta,
                 boundary_gap,
-                splits_cluster,
             };
 
-            if converged || complete {
+            if spent || at_rest || (finished && enough_passes) {
                 // The trailing block would seed the next pass; the vectors are
                 // combinations of the blocks before it.
-                blocks.truncate(depth + 1);
-                return Ok(finish_returning(
-                    &blocks,
-                    images.as_deref(),
-                    &current,
-                    width,
-                    n,
-                    restarts,
-                ));
-            }
-
-            if exhausted {
-                // No further pass can add a direction to this basis, so the
-                // only way forward is a fresh one: restart from the lifted Ritz
-                // block, which starts inside the range and refines the pairs
-                // the way subspace iteration does. The pass ceiling still
-                // bounds the work; at the ceiling the outcome is reported as
-                // it is, unconverged.
-                let (outcome, retained) = finish(&blocks, images.as_deref(), &current, width, n, restarts);
-                if passes >= params.max_passes {
-                    return Ok(outcome);
-                }
-                previous = PreviousTop::Lifted(leading_columns(&retained, current.certified));
-                best = Some(outcome);
-                start = restart_block(&retained, n, width, params.seed, restarts);
-                restarts += 1;
-                continue 'restart;
-            }
-
-            // A clustered k/k+1 boundary is not fixed by more depth: PC k and
-            // PC k+1 are rotating inside one near-degenerate eigenspace. Widen
-            // the guard band once instead — extra columns are paid for inside a
-            // pass, extra depth costs a whole new one.
-            if !widened
-                && enough_passes
-                && residual_ok
-                && boundary_gap.is_some_and(|gap| gap < params.cluster_gap)
-                && width < width_cap
-            {
-                let (outcome, retained) = finish(&blocks, images.as_deref(), &current, width, n, restarts);
-                previous = PreviousTop::Lifted(leading_columns(&retained, current.certified));
-                best = Some(outcome);
-                widened = true;
-                width = (width + width.div_ceil(2)).min(width_cap);
-                start = restart_block(&retained, n, width, params.seed, restarts);
-                restarts += 1;
-                continue 'restart;
-            }
-
-            // A boundary inside a cluster the remaining passes cannot split:
-            // the ceiling would report this same unconverged subspace, only
-            // later. See `boundary_unresolvable`.
-            if enough_passes
-                && params.stop_when_unresolvable
-                && boundary_unresolvable(&boundary_history, &relative, &theta, output, passes, &params)
-            {
                 blocks.truncate(depth + 1);
                 return Ok(finish_returning(
                     &blocks,
@@ -783,7 +581,6 @@ pub fn block_krylov_eigen<Op: BlockOperator>(
                 // regenerated from the same deterministic padding.
                 let current = stage.take().expect("stage was set immediately above");
                 let (outcome, retained) = finish(&blocks, images.as_deref(), &current, width, n, restarts);
-                previous = PreviousTop::Lifted(leading_columns(&retained, current.certified));
                 best = Some(outcome);
                 start = restart_block(&retained, n, width, params.seed, restarts);
                 restarts += 1;
@@ -878,132 +675,62 @@ fn outcome(
         vectors,
         passes: stage.passes,
         converged: stage.converged,
+        determined: stage.determined,
         max_relative_residual: stage.max_relative_residual,
-        subspace_delta: stage.subspace_delta,
         boundary_gap: stage.boundary_gap,
         restarts,
-        certified_components: stage.certified,
-        truncation_splits_cluster: stage.splits_cluster,
         factor_products,
     }
 }
 
-/// How many leading Ritz pairs have to converge *together* for the requested
-/// top-`k` to mean anything.
-///
-/// If `λ_k ≈ λ_{k+1}` there is no unique k-dimensional invariant subspace: the
-/// two directions rotate freely inside one eigenspace, so a subspace test on
-/// exactly `k` columns can oscillate forever while the eigenproblem is in fact
-/// solved. What *is* well defined is the span of the whole cluster, so that is
-/// what gets certified — and the caller is told separately that the truncation
-/// it asked for cuts an eigenspace, because that is a property of the question
-/// rather than a failure of the answer.
-///
-/// Returns `(columns to certify, whether the boundary splits a cluster)`.
-fn certification_span(theta: &[f64], k: usize, cap: usize, gap_tol: f64) -> (usize, bool) {
-    let available = theta.len();
-    if k == 0 || k >= available {
-        return (k.min(available), false);
+/// What each residual has to come down to: the tolerance for the `output` pairs that
+/// are returned, and for the one behind them whatever leaves no doubt about the gap.
+/// Where that is below [`CLUSTER_GAP`] already it can only close further.
+fn residual_targets(theta: &[f64], output: usize, tolerance: f64) -> Vec<f64> {
+    let mut targets: Vec<f64> = theta[..output]
+        .iter()
+        .map(|value| tolerance * value.abs().max(RITZ_SCALE_FLOOR))
+        .collect();
+    if let Some(behind) = theta.get(output) {
+        let margin = theta[output - 1] * (1.0 - CLUSTER_GAP) - behind;
+        targets.push(if margin > 0.0 { margin } else { f64::INFINITY });
     }
-    if theta[0].abs() <= RITZ_SCALE_FLOOR {
-        // No usable spectral scale: every gap is "tiny" and the statement is
-        // empty. A null operator is not a cluster.
-        return (k, false);
-    }
-
-    let relative_gap = |i: usize| {
-        let scale = theta[i].abs().max(RITZ_SCALE_FLOOR);
-        (theta[i] - theta[i + 1]) / scale
-    };
-    if relative_gap(k - 1) >= gap_tol {
-        return (k, false);
-    }
-
-    let mut end = k;
-    while end < available {
-        if relative_gap(end - 1) >= gap_tol {
-            break;
-        }
-        end += 1;
-        if end > cap {
-            // The cluster runs past the guard band this run is carrying, so
-            // there is no cluster-level certificate on offer. Certify what was
-            // asked for, and let the flag say why it may never settle.
-            return (k, true);
-        }
-    }
-    (end, true)
+    targets
 }
 
-/// Whether the requested boundary sits in a cluster that the passes left before
-/// the ceiling cannot resolve, so that iterating on would deliver the ceiling's
-/// unconverged report later and change nothing in it that matters.
-///
-/// Ask for ten components of a cohort with four ancestry axes and the boundary
-/// lands in the noise bulk, whose top eigenvalues sit a few parts in ten
-/// thousand apart. The four axes reach roundoff within eight passes. The
-/// residual at component ten falls by about fourteen percent a pass — the
-/// Chebyshev rate for a gap that narrow — and would need some eighty passes to
-/// reach the tolerance, so a 32-pass ceiling spends twenty-four more passes to
-/// report `converged = false` over the same axes.
-///
-/// All three must hold on the latest pass:
-///
-/// * the `k/k+1` gap is below `cluster_gap`, so the truncation cuts a cluster;
-/// * the leading pairs up to the first unresolved one are at the residual
-///   floor, [`RESOLVED_RESIDUAL`], and end at a gap of at least `cluster_gap`,
-///   so the axes above the cluster are already what more passes would return;
-/// * over the last [`UNRESOLVABLE_WINDOW`] passes of this basis the `k`-th
-///   residual fell at a rate that, even multiplied by
-///   [`UNRESOLVABLE_ALLOWANCE`], cannot reach `residual_tol` in the passes
-///   that remain.
-///
-/// The last keeps fits that converge today from stopping early: a cluster that
-/// is resolving shows it in its rate. Nothing about the report changes — the
-/// outcome is the one the ceiling would have produced at this pass, and a
-/// caller that refuses unconverged fits refuses it with the same message.
-fn boundary_unresolvable(
-    history: &[(Option<f64>, f64)],
-    relative: &[f64],
-    theta: &[f64],
-    output: usize,
-    passes: usize,
-    params: &BlockKrylovParams,
-) -> bool {
-    let remaining = params.max_passes.saturating_sub(passes);
-    if remaining == 0 || history.len() <= UNRESOLVABLE_WINDOW {
-        return false;
-    }
-    let (gap, boundary) = history[history.len() - 1];
-    if !gap.is_some_and(|gap| gap < params.cluster_gap) {
-        return false;
-    }
+/// How many leading pairs are determined, the next one clear of them wherever
+/// between its value and its residual above it that one ends up.
+fn determined_pairs(theta: &[f64], residuals: &[f64], output: usize) -> usize {
+    (0..output)
+        .take_while(|&at| {
+            let next = theta.get(at + 1).zip(residuals.get(at + 1));
+            let highest = next.map_or(0.0, |(value, residual)| value + residual);
+            let accurate = DETERMINED_RESIDUAL * theta[at].abs().max(RITZ_SCALE_FLOOR);
+            residuals[at] <= accurate && theta[at] * (1.0 - CLUSTER_GAP) > highest
+        })
+        .count()
+}
 
-    let resolved = relative
-        .iter()
-        .take(output)
-        .take_while(|residual| **residual <= RESOLVED_RESIDUAL)
-        .count();
-    if resolved == 0 || resolved >= output {
+/// Whether the first pair short of its target stays short of it in the passes left.
+///
+/// Pairs converge from the top down, so where the first one does not get there, those
+/// behind it do not either. The rate is measured over the last [`RATE_WINDOW`] passes
+/// of this basis and multiplied by [`RATE_ALLOWANCE`]: a cluster that is resolving
+/// shows it in its rate, and is waited for.
+fn out_of_reach(history: &[Vec<f64>], targets: &[f64], remaining: usize) -> bool {
+    let Some(before) = history.len().checked_sub(RATE_WINDOW + 1) else {
         return false;
-    }
-    let scale = theta[resolved - 1].abs().max(RITZ_SCALE_FLOOR);
-    if (theta[resolved - 1] - theta[resolved]) / scale < params.cluster_gap {
+    };
+    let now = &history[history.len() - 1];
+    let Some(open) = (0..targets.len()).find(|&at| now[at] > targets[at]) else {
         return false;
-    }
-
-    let (_, earlier) = history[history.len() - 1 - UNRESOLVABLE_WINDOW];
-    // Written so that NaN fails: an undefined residual never stops a fit.
-    if !(boundary > params.residual_tol
-        && boundary.is_finite()
-        && earlier > 0.0
-        && earlier.is_finite())
-    {
+    };
+    let Some(earlier) = history[before].get(open) else {
         return false;
-    }
-    let rate = (earlier / boundary).ln() / UNRESOLVABLE_WINDOW as f64;
-    (boundary / params.residual_tol).ln()
-        > UNRESOLVABLE_ALLOWANCE * rate.max(0.0) * remaining as f64
+    };
+    let rate = (earlier / now[open]).ln() / RATE_WINDOW as f64;
+    let missing = (now[open] / targets[open]).ln();
+    rate.is_finite() && missing > RATE_ALLOWANCE * rate.max(0.0) * remaining as f64
 }
 
 /// Deterministic pseudo-random start block with the constant direction removed.
@@ -1039,12 +766,9 @@ fn random_start_block(n: usize, width: usize, seed: u64) -> Mat<f64> {
 /// Rebuild a start block from the retained Ritz directions, padding with fresh
 /// pseudo-random ones only where the block is wider than what was retained.
 ///
-/// The guard band is the point. The widening path fires exactly when
-/// `θ_k ≈ θ_{k+1}` — it has just concluded that PC k and PC k+1 are one cluster
-/// — so carrying only the first `k` would discard the approximation to the very
-/// direction that triggered it. The memory-driven restart gains the same way:
-/// it now carries whatever the basis had converged, instead of regenerating the
-/// same deterministic padding on every restart.
+/// The guard band is the point: a restart carries whatever the basis had converged
+/// behind the last requested pair too, instead of regenerating the same deterministic
+/// padding every time.
 ///
 /// Only the padding has its constant direction removed. The retained columns
 /// are approximate eigenvectors of the operator being solved; projecting them
@@ -1077,7 +801,7 @@ fn restart_block(
             }
         }
     }
-    orthonormalize(block.as_mut(), None);
+    orthonormalize(block.as_mut());
     block
 }
 
@@ -1098,139 +822,155 @@ fn remove_constant_direction(mut block: MatMut<'_, f64>) {
     }
 }
 
-/// Block Gram–Schmidt QR: writes the upper-triangular factor into `r` when
-/// requested and returns the numerical rank.
+/// Orthonormalizes the columns of a block, given the length up to which a column is
+/// rounding error. Returns `R` with `block = Q·R`, and the rank.
+type Normalize = fn(MatMut<'_, f64>, f64) -> (Mat<f64>, usize);
+
+/// Extends the orthonormal `basis` by what `z` adds to it.
 ///
-/// Why blocked rather than the textbook column loop: `n` is the sample count,
+/// Returns `(along, beta, rank)`. `z` becomes `Q`, orthonormal and orthogonal to the
+/// basis, and what it was is `basis · along + Q · beta`. `rank` counts the columns of
+/// `Q` that are not 0: a direction that has nothing outside the basis is one.
+///
+/// Everything is done twice, projection and normalization both (Barlow and
+/// Smoktunowicz, "Reorthogonalized block classical Gram–Schmidt", 2013). What a
+/// projection leaves carries rounding error of the size of what arrived, and where little
+/// is left, normalizing makes that error large. That is the rule and not the exception
+/// once leading pairs have converged, or once the basis fills the space, as it does
+/// within a few passes over a cohort of a few hundred. The second round starts from unit
+/// columns, and leaves them orthogonal to rounding.
+///
+/// It holds for a `basis` that is orthonormal to rounding itself, so a block is finished
+/// panel by panel ([`orthonormalize_panels`]) through this same function. A panel projected
+/// on columns that have been through one round only would pick up their error times its own
+/// length: with an operator of rank 3, enough for a fourth axis.
+///
+/// A column is rounding error where no more is left than that of the largest that arrived,
+/// or than `noise`, if a caller has seen a larger one.
+fn extend_basis(
+    basis: &[MatRef<'_, f64>],
+    mut z: MatMut<'_, f64>,
+    mut noise: f64,
+    normalize: Normalize,
+) -> (Mat<f64>, Mat<f64>, usize) {
+    let width = z.ncols();
+    let size = basis.iter().map(|part| part.ncols()).sum();
+    let mut along = Mat::<f64>::zeros(size, width);
+    let mut beta = Mat::<f64>::identity(width, width);
+    let mut rank = 0;
+    for _ in 0..2 {
+        noise = noise.max(rounding_error(z.rb()));
+        let mut taken = Mat::<f64>::zeros(size, width);
+        let mut at = 0;
+        for part in basis {
+            let mut coeff = Mat::<f64>::zeros(part.ncols(), width);
+            gram_rows(coeff.as_mut(), *part, z.rb());
+            mul_rows(z.rb_mut(), Accum::Add, *part, coeff.as_ref(), -1.0);
+            taken
+                .as_mut()
+                .subrows_mut(at, part.ncols())
+                .copy_from(coeff.as_ref());
+            at += part.ncols();
+        }
+        let (r, kept) = normalize(z.rb_mut(), noise);
+        rank = kept;
+        // The columns of this round are `z = Q·r`, those of the one before `z·beta`.
+        matmul(along.as_mut(), Accum::Add, taken.as_ref(), beta.as_ref(), 1.0, Par::Seq);
+        let mut product = Mat::<f64>::zeros(width, width);
+        matmul(product.as_mut(), Accum::Replace, r.as_ref(), beta.as_ref(), 1.0, Par::Seq);
+        beta = product;
+        // The columns have been scaled to length 1, and so has their error.
+        noise = 0.0;
+    }
+    (along, beta, rank)
+}
+
+/// Length up to which what is left of a column is rounding error, from the largest column
+/// it was computed with. An operator's image carries its units, so no fixed length would do.
+fn rounding_error(block: MatRef<'_, f64>) -> f64 {
+    let longest = (0..block.ncols())
+        .map(|col| (0..block.nrows()).map(|row| block[(row, col)].powi(2)).sum::<f64>())
+        .fold(0.0, f64::max)
+        .sqrt();
+    f64::EPSILON * 64.0 * (block.nrows() as f64).sqrt() * longest
+}
+
+/// Makes the columns of `block` orthonormal. Returns the upper-triangular `R` with
+/// `block = Q·R`, and the rank: a column that depends on those before it becomes 0.
+pub(crate) fn orthonormalize(block: MatMut<'_, f64>) -> (Mat<f64>, usize) {
+    let noise = rounding_error(block.rb());
+    orthonormalize_panels(block, noise)
+}
+
+/// [`orthonormalize`], given the length up to which a column is rounding error.
+///
+/// Why in panels rather than the textbook column loop: `n` is the sample count,
 /// 100k–500k in a real fit, and a scalar modified Gram–Schmidt sweeps the whole
 /// `n × b` block once per (column, earlier-column) pair. That is `O(n b²)` in
 /// serial scalar loads with no parallelism — at `n = 500k` and `b = 60`, tens of
 /// gigabytes of memory traffic, which can rival the genome pass this function
-/// exists to protect. So columns are processed in narrow panels: everything
-/// *across* panels is two `matmul` calls per round, and only the `p × p`
+/// exists to protect. So everything *across* panels is `matmul`, and only the `p × p`
 /// interior of a panel stays scalar.
-///
-/// Across panels the scheme is BCGS2 — block classical Gram–Schmidt applied
-/// twice — which is the form with an `O(ε)` orthogonality bound; a single sweep
-/// does not have one, and the regime a converging Krylov space enters is
-/// exactly the near-rank-deficient one where that matters.
-///
-/// Three properties callers depend on, none of which the blocking may lose:
-///
-/// * `Z = Q R` for the returned `R`. `R` *is* the `B_j` of the recurrence, and
-///   the residual certificate is stated in terms of it.
-/// * Reorthogonalization, above.
-/// * Rank deficiency reported rather than normalized away: a collapsed column
-///   is how an exhausted Krylov space announces itself, and normalizing noise
-///   would hand the basis a direction that means nothing.
-///
-/// The collapse threshold is relative to the block's own largest column. `Z` is
-/// `C·Q` and carries the operator's units, so a fixed absolute threshold
-/// quietly changes meaning when the covariance is rescaled.
-pub(crate) fn orthonormalize(mut block: MatMut<'_, f64>, mut r: Option<MatMut<'_, f64>>) -> usize {
-    let n = block.nrows();
+fn orthonormalize_panels(mut block: MatMut<'_, f64>, noise: f64) -> (Mat<f64>, usize) {
     let width = block.ncols();
-    if let Some(r) = r.as_mut() {
-        r.fill(0.0);
-    }
-    if n == 0 || width == 0 {
-        return 0;
-    }
-
-    let mut scale = 0.0f64;
-    for col in 0..width {
-        let mut square = 0.0;
-        for row in 0..n {
-            let value = block[(row, col)];
-            square += value * value;
-        }
-        scale = scale.max(square.sqrt());
-    }
-    let drop_tol = f64::EPSILON * 64.0 * (n as f64).sqrt() * scale;
-
-    let mut rank = 0usize;
-    let mut start = 0usize;
-    while start < width {
+    let mut r = Mat::<f64>::zeros(width, width);
+    let mut rank = 0;
+    for start in (0..width).step_by(ORTHO_PANEL) {
         let panel = ORTHO_PANEL.min(width - start);
-
-        if start > 0 {
-            let mut coeff = Mat::<f64>::zeros(start, panel);
-            for _ in 0..2 {
-                let (done, current) = block.rb_mut().split_at_col_mut(start);
-                let done = done.into_const();
-                let mut current = current.subcols_mut(0, panel);
-                gram_rows(coeff.as_mut(), done, current.rb());
-                mul_rows(current.rb_mut(), Accum::Add, done, coeff.as_ref(), -1.0);
-                if let Some(r) = r.as_mut() {
-                    for c in 0..panel {
-                        for p in 0..start {
-                            r[(p, start + c)] += coeff[(p, c)];
-                        }
-                    }
-                }
-            }
-        }
-
-        // Interior of the panel: the finished columns to its left are already
-        // orthonormal and are not revisited, so this is plain MGS over at most
-        // `ORTHO_PANEL` columns, twice for the same reason as above.
-        for col in start..(start + panel) {
-            for _ in 0..2 {
-                for prev in start..col {
-                    let mut dot = 0.0;
-                    for row in 0..n {
-                        dot += block[(row, prev)] * block[(row, col)];
-                    }
-                    if dot != 0.0 {
-                        for row in 0..n {
-                            let shift = dot * block[(row, prev)];
-                            block[(row, col)] -= shift;
-                        }
-                        if let Some(r) = r.as_mut() {
-                            r[(prev, col)] += dot;
-                        }
-                    }
-                }
-            }
-
-            let mut norm_square = 0.0;
-            for row in 0..n {
-                norm_square += block[(row, col)] * block[(row, col)];
-            }
-            let norm = norm_square.sqrt();
-            if let Some(r) = r.as_mut() {
-                r[(col, col)] = norm;
-            }
-
-            // A NaN column collapses rather than being normalized into one.
-            if norm.is_nan() || norm <= drop_tol {
-                for row in 0..n {
-                    block[(row, col)] = 0.0;
-                }
-                continue;
-            }
-
-            let inv = norm.recip();
-            for row in 0..n {
-                block[(row, col)] *= inv;
-            }
-            rank += 1;
-        }
-
-        start += panel;
+        let (done, rest) = block.rb_mut().split_at_col_mut(start);
+        let (along, beta, kept) = extend_basis(
+            &[done.into_const()],
+            rest.subcols_mut(0, panel),
+            noise,
+            gram_schmidt,
+        );
+        r.as_mut()
+            .submatrix_mut(0, start, start, panel)
+            .copy_from(along.as_ref());
+        r.as_mut()
+            .submatrix_mut(start, start, panel, panel)
+            .copy_from(beta.as_ref());
+        rank += kept;
     }
-
-    rank
+    (r, rank)
 }
 
-fn frobenius_norm(mat: MatRef<'_, f64>) -> f64 {
-    let mut total = 0.0;
-    for col in 0..mat.ncols() {
-        for row in 0..mat.nrows() {
-            total += mat[(row, col)] * mat[(row, col)];
+/// One sweep of modified Gram–Schmidt over the columns of a panel.
+///
+/// A column of which `noise` or less is left becomes 0 and its length stays in `R`:
+/// normalizing it would hand the basis a direction that means nothing.
+fn gram_schmidt(mut panel: MatMut<'_, f64>, noise: f64) -> (Mat<f64>, usize) {
+    let (n, width) = (panel.nrows(), panel.ncols());
+    let mut r = Mat::<f64>::zeros(width, width);
+    let mut rank = 0;
+    for col in 0..width {
+        for prev in 0..col {
+            let mut dot = 0.0;
+            for row in 0..n {
+                dot += panel[(row, prev)] * panel[(row, col)];
+            }
+            for row in 0..n {
+                let shift = dot * panel[(row, prev)];
+                panel[(row, col)] -= shift;
+            }
+            r[(prev, col)] = dot;
         }
+
+        let mut square = 0.0;
+        for row in 0..n {
+            square += panel[(row, col)] * panel[(row, col)];
+        }
+        let length = square.sqrt();
+        r[(col, col)] = length;
+
+        // A NaN column collapses rather than being normalized into one.
+        let collapsed = length.is_nan() || length <= noise;
+        for row in 0..n {
+            panel[(row, col)] = if collapsed { 0.0 } else { panel[(row, col)] / length };
+        }
+        rank += usize::from(!collapsed);
     }
-    total.sqrt()
+    (r, rank)
 }
 
 fn copy_into(dst: &mut Mat<f64>, src: MatRef<'_, f64>, rows: usize, cols: usize) {
@@ -1321,9 +1061,8 @@ fn dense_eigen_desc<E>(mat: MatRef<'_, f64>) -> Result<(Vec<f64>, Mat<f64>), Blo
 /// run and a certificate about an idealized one.
 ///
 /// One assumption survives — the orthonormality of `[K | Q_{j+1}]` — and that is
-/// what the two rounds of reorthogonalization exist to hold at `O(ε)`. Columns
-/// dropped by a rank-deficient QR only make the result conservative: `‖Q v‖ ≤
-/// ‖v‖` when `Q` has zero columns.
+/// what the two rounds of [`extend_basis`] exist to hold at `O(ε)`. A column they
+/// drop was rounding error of its block.
 ///
 /// Everything here is projected-size, a few hundred square, so the certificate
 /// costs no genotype I/O.
@@ -1405,31 +1144,6 @@ fn lift_ritz_vectors(
         mul_rows(out.as_mut(), Accum::Add, block_view, coeff.as_ref(), 1.0);
     }
     out
-}
-
-/// Mean explained variance between two orthonormal bases: `‖AᵀB‖_F² / k`.
-///
-/// Invariant to rotations *within* a nearly degenerate eigenspace, which is
-/// what makes it the right convergence test for PCA — individual eigenvectors
-/// of a clustered spectrum never settle, but the subspace they span does.
-///
-/// Both arguments may be coefficient matrices rather than sample-space ones:
-/// for `U = K S` with `K` orthonormal and shared, `U_prevᵀ U = S_prevᵀ S`, so
-/// the same number comes out of a projected-size product.
-fn mev(previous: MatRef<'_, f64>, current: MatRef<'_, f64>) -> f64 {
-    let k = current.ncols();
-    if k == 0 {
-        return 1.0;
-    }
-    let mut overlap = Mat::<f64>::zeros(previous.ncols(), k);
-    gram_rows(overlap.as_mut(), previous, current);
-    let mut total = 0.0;
-    for col in 0..overlap.ncols() {
-        for row in 0..overlap.nrows() {
-            total += overlap[(row, col)] * overlap[(row, col)];
-        }
-    }
-    total / k as f64
 }
 
 #[cfg(test)]
@@ -1601,15 +1315,9 @@ mod tests {
             // Unsatisfiable, so the run always spends its whole budget and is
             // sampled mid-flight rather than at its own stopping point.
             params.residual_tol = 0.0;
-            // Pin the certified set to exactly the returned columns, so the two
-            // numbers being compared are maxima over the same pairs. Ritz values
-            // this early in a run are not accurate enough to make the default
-            // cluster test reproducible, and that is not what is under test here.
-            params.cluster_gap = 0.0;
             let outcome = block_krylov_eigen(&op, k, params).expect("solver runs");
 
             assert_eq!(outcome.passes, budget);
-            assert_eq!(outcome.certified_components, k, "no cluster at this boundary");
 
             let measured = measured_relative_residual(&op, &outcome);
             assert!(
@@ -1671,9 +1379,8 @@ mod tests {
                 "residual at {threads} threads"
             );
             assert_eq!(
-                serial.subspace_delta.to_bits(),
-                parallel.subspace_delta.to_bits(),
-                "subspace delta at {threads} threads"
+                serial.determined, parallel.determined,
+                "determined pairs at {threads} threads"
             );
             assert!(
                 serial
@@ -1708,7 +1415,7 @@ mod tests {
 
         assert!(outcome.converged, "solver should converge on a clean gap");
         assert_eq!(outcome.vectors.ncols(), 8);
-        assert!(!outcome.truncation_splits_cluster);
+        assert_eq!(outcome.determined, 8);
         assert_values_match(&outcome.values, &spectrum, 1e-6);
     }
 
@@ -1736,94 +1443,33 @@ mod tests {
     }
 
     #[test]
-    fn an_exact_degeneracy_across_the_k_boundary_is_certified_as_a_cluster() {
-        // λ_5 = λ_6 exactly, with the truncation asked for at k = 5. There is no
-        // five-dimensional invariant subspace here at all: the fifth direction
-        // is whatever rotation of the degenerate plane the arithmetic happened
-        // to land on. The span of the cluster is the object that converges, and
-        // the caller has to be told that its k cuts an eigenspace.
+    fn a_last_axis_like_the_next_one_is_given_and_not_counted() {
+        // The last axis asked for shares its eigenvalue with the one behind it, to the
+        // bit or to a part in 1e5: it is whatever mixture of the two the arithmetic
+        // landed on. It is still at the tolerance, and the four before it are what
+        // they are.
         let n = 1500;
-        let mut spectrum = vec![100.0, 80.0, 60.0, 40.0, 25.0, 25.0, 12.0, 9.0, 7.0, 5.0];
-        while spectrum.len() < n {
-            let last = *spectrum.last().expect("non-empty");
-            spectrum.push(last * 0.9);
+        for behind in [25.0, 25.0 * (1.0 - 1e-5)] {
+            let mut spectrum = vec![100.0, 80.0, 60.0, 40.0, 25.0, behind, 12.0, 9.0, 7.0, 5.0];
+            while spectrum.len() < n {
+                let last = *spectrum.last().expect("non-empty");
+                spectrum.push(last * 0.9);
+            }
+            let op = reflected(spectrum.clone(), 13);
+            let params = BlockKrylovParams::auto(5, n, 1 << 30);
+            let outcome = block_krylov_eigen(&op, 5, params).expect("solver runs");
+
+            assert_eq!(outcome.vectors.ncols(), 5);
+            assert!(outcome.max_relative_residual <= params.residual_tol);
+            assert_eq!(outcome.determined, 4, "gap {:?}", outcome.boundary_gap);
+            assert_values_match(&outcome.values, &spectrum, 1e-6);
         }
-        let op = reflected(spectrum.clone(), 13);
-
-        let mut params = BlockKrylovParams::auto(5, n, 1 << 30);
-        // Loosened from the 1e-3 default only to decouple this test from *how
-        // tightly* the two copies of 25 have merged at the iteration the solver
-        // happens to stop on. What is under test is that a boundary inside one
-        // eigenspace is certified across the eigenspace, not the calibration of
-        // the threshold that recognizes one.
-        params.cluster_gap = 1e-2;
-        let outcome = block_krylov_eigen(&op, 5, params).expect("solver runs");
-
-        assert!(
-            outcome.truncation_splits_cluster,
-            "a k that lands inside an exact degeneracy must be reported as such"
-        );
-        assert!(
-            outcome.certified_components >= 6,
-            "the cluster, not the first five columns, is what was certified: got {}",
-            outcome.certified_components
-        );
-        assert_eq!(outcome.vectors.ncols(), 5, "only k is returned");
-        let gap = outcome.boundary_gap.expect("the boundary gap was observable");
-        assert!(gap.abs() < params.cluster_gap, "boundary gap {gap}");
-        assert!(outcome.converged, "the cluster's span still converges");
-        assert_values_match(&outcome.values, &spectrum, 1e-6);
     }
 
     #[test]
-    fn a_tiny_boundary_gap_extends_the_certificate_past_k() {
-        // Not degenerate, just closer than `cluster_gap`: the same reasoning
-        // applies, and the certificate has to reach the far side of the pair.
-        let n = 1200;
-        let mut spectrum = vec![
-            120.0,
-            90.0,
-            70.0,
-            55.0,
-            42.0,
-            30.0,
-            30.0 * (1.0 - 1e-5),
-            12.0,
-            9.0,
-            6.0,
-        ];
-        while spectrum.len() < n {
-            let last = *spectrum.last().expect("non-empty");
-            spectrum.push(last * 0.9);
-        }
-        let op = reflected(spectrum.clone(), 19);
-
-        let mut params = BlockKrylovParams::auto(6, n, 1 << 30);
-        // Comfortably above the 1e-5 gap being planted and comfortably below the
-        // 0.6 gap on the far side of the pair, so which columns land in the
-        // cluster is decided by the spectrum rather than by how far the Ritz
-        // values have converged.
-        params.cluster_gap = 1e-2;
-        let outcome = block_krylov_eigen(&op, 6, params).expect("solver runs");
-
-        assert!(outcome.truncation_splits_cluster);
-        assert!(
-            outcome.certified_components >= 7,
-            "the seventh pair is inside the boundary cluster: certified {}",
-            outcome.certified_components
-        );
-        assert!(outcome.converged);
-        assert_values_match(&outcome.values, &spectrum, 1e-6);
-    }
-
-    #[test]
-    fn a_flat_spectrum_is_reported_honestly() {
-        // The hard case: a slowly decaying tail with no usable gap anywhere,
-        // i.e. fine within-population structure. Every boundary is clustered and
-        // the cluster runs past anything the run is carrying, so there is no
-        // cluster-level certificate to fall back on either. Either it converges,
-        // or it says it did not — what it must never do is quietly return a
-        // wrong subspace while claiming convergence.
+    fn a_flat_spectrum_is_a_basis_and_no_axis_of_it_is_determined() {
+        // A slowly decaying tail with no gap anywhere: eight directions with the most
+        // variance, none of which stands apart from the next.
         let n = 1000;
         let spectrum: Vec<f64> = (0..n).map(|i| 10.0 - 0.002 * i as f64).collect();
         let op = reflected(spectrum.clone(), 16);
@@ -1831,15 +1477,9 @@ mod tests {
         let params = BlockKrylovParams::auto(8, n, 1 << 30);
         let outcome = block_krylov_eigen(&op, 8, params).expect("solver runs");
 
-        if outcome.converged {
-            assert_values_match(&outcome.values, &spectrum, 1e-4);
-        } else {
-            assert!(
-                outcome.max_relative_residual > params.residual_tol
-                    || outcome.subspace_delta > params.mev_tol,
-                "non-convergence must be backed by a measurement that failed"
-            );
-        }
+        assert!(outcome.converged, "residual {:.3e}", outcome.max_relative_residual);
+        assert_eq!(outcome.determined, 0);
+        assert_values_match(&outcome.values, &spectrum, BASIS_RESIDUAL);
         assert!(outcome.passes <= params.max_passes);
     }
 
@@ -1864,9 +1504,9 @@ mod tests {
 
         assert!(outcome.restarts >= 1, "the budget should have forced a restart");
         assert!(
-            outcome.converged,
-            "restarting is a memory strategy, not a reason to give up: residual {}, delta {}",
-            outcome.max_relative_residual, outcome.subspace_delta
+            outcome.max_relative_residual <= params.residual_tol,
+            "restarting is a memory strategy, not a reason to give up: residual {}",
+            outcome.max_relative_residual
         );
         assert_values_match(&outcome.values, &spectrum, 1e-6);
         // A budget that cannot hold two blocks cannot hold their factor images
@@ -1979,7 +1619,7 @@ mod tests {
         assert_eq!(factored.passes, plain.passes);
         assert_eq!(factored.restarts, plain.restarts);
         assert_eq!(factored.max_relative_residual, plain.max_relative_residual);
-        assert_eq!(factored.subspace_delta, plain.subspace_delta);
+        assert_eq!(factored.determined, plain.determined);
         assert_eq!(factored.values, plain.values);
         for col in 0..factored.vectors.ncols() {
             for row in 0..factored.vectors.nrows() {
@@ -1999,69 +1639,46 @@ mod tests {
     }
 
     #[test]
-    fn a_boundary_in_the_bulk_stops_with_the_ceilings_report() {
-        // The ceiling would stop this fit unconverged; the solver sees that
-        // coming and stops sooner. It has to return what the ceiling returns at
-        // the same pass, with the axes above the bulk already exact.
+    fn axes_past_the_structure_are_given_and_marked() {
+        // Ten axes of a cohort with four: the four come back exact, the six behind
+        // them as directions that carry the variance reported for them, and the count
+        // says which is which. More passes would not change that count.
         let n = 1500;
         let k = 10;
-        let op = reflected(axes_over_a_flat_bulk(n), 23);
-        let params = BlockKrylovParams::auto(k, n, 1 << 30);
-
-        let early = block_krylov_eigen(&op, k, params).expect("solver runs");
-        assert!(!early.converged);
-        assert!(
-            early.passes < params.max_passes,
-            "ran to the ceiling: {} passes, residual {:.3e}, gap {:?}",
-            early.passes,
-            early.max_relative_residual,
-            early.boundary_gap
-        );
-        assert!(early.boundary_gap.is_some_and(|gap| gap < params.cluster_gap));
-        assert!(early.max_relative_residual > params.residual_tol);
-        assert_values_match(&early.values[..4], &[164.0, 162.0, 160.0, 155.0], 1e-12);
+        let spectrum = axes_over_a_flat_bulk(n);
+        let op = reflected(spectrum.clone(), 23);
         let exact = op.exact_basis(4);
-        for col in 0..4 {
-            let overlap: f64 = (0..n).map(|row| exact[(row, col)] * early.vectors[(row, col)]).sum();
-            let sign = overlap.signum();
-            let distance = (0..n)
-                .map(|row| (early.vectors[(row, col)] - sign * exact[(row, col)]).powi(2))
-                .sum::<f64>()
-                .sqrt();
-            assert!(distance <= 1e-10, "axis {col} is {distance:e} from the exact eigenvector");
-        }
+        for max_passes in [32, 64] {
+            let mut params = BlockKrylovParams::auto(k, n, 1 << 30);
+            params.max_passes = max_passes;
+            let outcome = block_krylov_eigen(&op, k, params).expect("solver runs");
+            let residual = measured_relative_residual(&op, &outcome);
 
-        // The rule projects against the passes left, so a lower ceiling stops
-        // sooner still: the ceiling's own report at this pass is the one with
-        // the rule switched off, and without it this fit runs to the ceiling.
-        let mut unstopped = params;
-        unstopped.stop_when_unresolvable = false;
-        let full = block_krylov_eigen(&op, k, unstopped).expect("unstopped run");
-        assert!(!full.converged);
-        assert_eq!(full.passes, params.max_passes);
-
-        let mut capped = unstopped;
-        capped.max_passes = early.passes;
-        let ceiling = block_krylov_eigen(&op, k, capped).expect("capped run");
-        assert!(!ceiling.converged);
-        assert_eq!(ceiling.passes, early.passes);
-        assert_eq!(ceiling.restarts, early.restarts);
-        assert_eq!(ceiling.max_relative_residual, early.max_relative_residual);
-        assert_eq!(ceiling.subspace_delta, early.subspace_delta);
-        assert_eq!(ceiling.boundary_gap, early.boundary_gap);
-        assert_eq!(ceiling.certified_components, early.certified_components);
-        assert_eq!(ceiling.truncation_splits_cluster, early.truncation_splits_cluster);
-        assert_eq!(ceiling.values, early.values);
-        for col in 0..early.vectors.ncols() {
-            for row in 0..n {
-                assert_eq!(ceiling.vectors[(row, col)], early.vectors[(row, col)]);
+            assert_eq!(outcome.values.len(), k);
+            assert!(
+                outcome.converged && residual <= BASIS_RESIDUAL,
+                "{} passes, residual {residual:.3e}",
+                outcome.passes
+            );
+            assert_eq!(outcome.determined, 4, "gap {:?}", outcome.boundary_gap);
+            assert!(outcome.passes < max_passes, "ran to the ceiling of {max_passes}");
+            assert_values_match(&outcome.values[..4], &spectrum, 1e-12);
+            assert_values_match(&outcome.values, &spectrum, BASIS_RESIDUAL);
+            for col in 0..4 {
+                let vector = |row: usize| outcome.vectors[(row, col)];
+                let overlap: f64 = (0..n).map(|row| exact[(row, col)] * vector(row)).sum();
+                let distance = (0..n)
+                    .map(|row| (vector(row) - overlap.signum() * exact[(row, col)]).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!(distance <= 1e-10, "axis {col} is {distance:e} from the eigenvector");
             }
         }
     }
 
     #[test]
     fn a_tight_cluster_that_resolves_is_not_stopped() {
-        // The boundary cuts a cluster far tighter than `cluster_gap`, but the
+        // The boundary cuts a cluster far tighter than `CLUSTER_GAP`, but the
         // cluster stands clear of everything below it, so a few passes resolve
         // it. A small gap alone must never stop a fit.
         let n = 1500;
@@ -2074,11 +1691,129 @@ mod tests {
 
         let outcome = block_krylov_eigen(&op, 6, params).expect("solver runs");
         assert!(
-            outcome.converged,
-            "stopped unconverged after {} passes, residual {:.3e}",
+            outcome.max_relative_residual <= params.residual_tol,
+            "stopped after {} passes, residual {:.3e}",
             outcome.passes, outcome.max_relative_residual
         );
+        assert_eq!(outcome.determined, 4);
         assert!(outcome.passes < params.max_passes);
+    }
+
+    /// The gap behind the last axis is measured on the right side of `CLUSTER_GAP`,
+    /// here with a flat bulk behind it.
+    #[test]
+    fn a_run_knows_which_side_its_last_gap_is_on() {
+        let n = 200;
+        for (planted, apart) in [(4e-4, false), (9e-4, false), (1.1e-3, true), (3e-3, true)] {
+            let mut spectrum = vec![9.0, 8.0, 7.0, 5.0];
+            let behind = 5.0 * (1.0 - planted);
+            let rest = n - spectrum.len();
+            spectrum.extend((0..rest).map(|i| behind - 1.5 * i as f64 / rest as f64));
+            let op = reflected(spectrum, 37);
+            let params = BlockKrylovParams::auto(4, n, 1 << 30);
+            let outcome = block_krylov_eigen(&op, 4, params).expect("solver runs");
+            assert_eq!(
+                outcome.determined,
+                if apart { 4 } else { 3 },
+                "gap {planted} measured as {:?} in {} passes",
+                outcome.boundary_gap,
+                outcome.passes
+            );
+        }
+    }
+
+    /// Three axes, and ten asked for: three come back, in place of seven directions of
+    /// rounding error that no pass would settle.
+    #[test]
+    fn an_operator_of_low_rank_returns_as_many_pairs_as_it_has() {
+        for n in [12, 300] {
+            let mut spectrum = vec![0.0; n];
+            spectrum[..3].copy_from_slice(&[5e4, 4e2, 3.0]);
+            let op = reflected(spectrum.clone(), 5);
+            let params = BlockKrylovParams::auto(10, n, 1 << 30);
+            let outcome = block_krylov_eigen(&op, 10, params).expect("solver runs");
+            assert!(outcome.converged, "{} passes", outcome.passes);
+            assert_eq!(outcome.determined, 3);
+            assert_eq!(outcome.values.len(), 3, "{:?}", outcome.values);
+            assert_eq!(outcome.vectors.ncols(), 3);
+            assert_values_match(&outcome.values, &spectrum, 1e-9);
+        }
+    }
+
+    /// The basis fills the whole space within a few passes, and little of the last block
+    /// is new: the answer has to be as exact there as anywhere.
+    #[test]
+    fn a_cohort_smaller_than_the_search_space_is_solved_to_rounding() {
+        for (n, k) in [(12, 3), (50, 10), (60, 40), (200, 20), (200, 40), (300, 20)] {
+            let mut spectrum = vec![30.0, 12.0, 8.0, 5.0];
+            spectrum.extend((4..n).map(|i| 1.6 - 1.2 * (i - 4) as f64 / (n - 4) as f64));
+            let op = reflected(spectrum.clone(), 43);
+            let mut params = BlockKrylovParams::auto(k, n, 1 << 30);
+            params.residual_tol = 1e-9;
+            let outcome = block_krylov_eigen(&op, k, params).expect("solver runs");
+            let residual = measured_relative_residual(&op, &outcome);
+            let passes = outcome.passes;
+
+            assert!(residual <= 2e-9, "{n}, {k}: residual {residual:.1e} in {passes} passes");
+            assert_eq!(outcome.determined, k, "{n}, {k}: {passes} passes");
+            assert_values_match(&outcome.values, &spectrum, 1e-9);
+            let mut overlap = Mat::<f64>::zeros(k, k);
+            gram_rows(overlap.as_mut(), outcome.vectors.as_ref(), outcome.vectors.as_ref());
+            let apart = (overlap - Mat::<f64>::identity(k, k)).as_ref().norm_l2();
+            assert!(apart <= 1e-12, "{n}, {k}: off orthonormal by {apart:.1e}");
+        }
+    }
+
+    /// A block that is almost inside the basis: what it adds is orthogonal to rounding,
+    /// and the block is written out in full.
+    #[test]
+    fn a_block_almost_inside_the_basis_extends_it_exactly() {
+        let (n, width) = (40, 10);
+        let mut inside = random_start_block(n, width, 3);
+        orthonormalize(inside.as_mut());
+        let fresh = random_start_block(n, width, 4);
+        let mixed = random_start_block(width, width, 5);
+        let mut z = Mat::<f64>::zeros(n, width);
+        mul_rows(z.as_mut(), Accum::Replace, inside.as_ref(), mixed.as_ref(), 1.0);
+        // Three columns have a part in 1e12 of something new, the others nothing.
+        for col in 0..3 {
+            for row in 0..n {
+                z[(row, col)] += 1e-12 * fresh[(row, col)];
+            }
+        }
+        let image = z.clone();
+        let (along, beta, rank) =
+            extend_basis(&[inside.as_ref()], z.as_mut(), 0.0, orthonormalize_panels);
+        assert_eq!(rank, 3);
+
+        let mut shared = Mat::<f64>::zeros(width, width);
+        gram_rows(shared.as_mut(), inside.as_ref(), z.as_ref());
+        let along_basis = shared.as_ref().norm_l2();
+        assert!(along_basis <= 1e-13, "{along_basis:.1e} along the basis");
+        let mut rebuilt = Mat::<f64>::zeros(n, width);
+        mul_rows(rebuilt.as_mut(), Accum::Replace, inside.as_ref(), along.as_ref(), 1.0);
+        mul_rows(rebuilt.as_mut(), Accum::Add, z.as_ref(), beta.as_ref(), 1.0);
+        assert!((rebuilt - image).as_ref().norm_l2() <= 1e-13);
+    }
+
+    /// Eighteen columns in three panels, all of them mixtures of three directions whose
+    /// sizes lie four orders apart: three are found, and what is left of the other columns
+    /// stays out of the later panels.
+    #[test]
+    fn columns_of_low_rank_leave_nothing_for_the_panels_behind_them() {
+        let (n, width) = (300, 18);
+        let directions = random_start_block(n, 3, 6);
+        let shares = random_start_block(width, 3, 7);
+        let mixture = Mat::from_fn(3, width, |row, col| [5e4, 4e2, 3.0][row] * shares[(col, row)]);
+        let mut block = Mat::<f64>::zeros(n, width);
+        mul_rows(block.as_mut(), Accum::Replace, directions.as_ref(), mixture.as_ref(), 1.0);
+        let image = block.clone();
+        let (r, rank) = orthonormalize(block.as_mut());
+        assert_eq!(rank, 3);
+        let mut rebuilt = Mat::<f64>::zeros(n, width);
+        mul_rows(rebuilt.as_mut(), Accum::Replace, block.as_ref(), r.as_ref(), 1.0);
+        let off = (rebuilt - &image).as_ref().norm_l2() / image.as_ref().norm_l2();
+        assert!(off <= 1e-14, "{off:.1e} of the block is lost");
     }
 
     #[test]
@@ -2132,11 +1867,13 @@ mod tests {
 
         // Eigenvalues can be right while the subspace is wrong, so check the
         // subspace directly against the operator's exact eigenvectors.
-        let overlap = mev(op.exact_basis(k).as_ref(), u.as_ref());
+        let mut overlap = Mat::<f64>::zeros(k, k);
+        gram_rows(overlap.as_mut(), op.exact_basis(k).as_ref(), u.as_ref());
+        let shared = overlap.as_ref().norm_l2().powi(2) / k as f64;
         assert!(
-            1.0 - overlap < 1e-8,
-            "recovered subspace differs from the exact one: 1-MEV = {}",
-            1.0 - overlap
+            1.0 - shared < 1e-8,
+            "recovered subspace differs from the exact one by {}",
+            1.0 - shared
         );
     }
 
@@ -2158,8 +1895,7 @@ mod tests {
         }
         let original = block.clone();
 
-        let mut r = Mat::<f64>::zeros(width, width);
-        let rank = orthonormalize(block.as_mut(), Some(r.as_mut()));
+        let (r, rank) = orthonormalize(block.as_mut());
         assert_eq!(rank, width - 2, "both duplicates must be reported as collapsed");
 
         for col in [5usize, 13] {
@@ -2214,32 +1950,37 @@ mod tests {
     }
 
     #[test]
-    fn certification_reaches_the_far_side_of_a_boundary_cluster() {
-        // The end-to-end degeneracy tests depend on Ritz values being accurate
-        // enough to expose a cluster; this pins the rule itself, with the
-        // spectrum handed in directly.
-        let tol = 1e-3;
+    fn a_gap_counts_only_where_it_stays_open() {
+        let theta = [100.0, 80.0, 40.0, 39.9];
+        let count = |residuals: [f64; 4]| determined_pairs(&theta, &residuals, 3);
+        assert_eq!(count([0.0; 4]), 3);
+        // 40 stands 0.25% clear of 39.9, unless that one can still rise by 0.07.
+        assert_eq!(count([0.0, 0.0, 0.0, 0.05]), 3);
+        assert_eq!(count([0.0, 0.0, 0.0, 0.07]), 2);
+        // A pair short of the tolerance ends the count, whatever comes behind it.
+        assert_eq!(count([0.0, 1e-3, 0.0, 0.0]), 1);
 
-        let clean = [100.0, 80.0, 60.0, 40.0, 20.0, 10.0, 5.0];
-        assert_eq!(certification_span(&clean, 4, 7, tol), (4, false));
+        // Nothing behind the last pair: it is compared with 0.
+        assert_eq!(residual_targets(&theta[..3], 3, 1e-6).len(), 3);
+        assert_eq!(determined_pairs(&theta[..3], &[0.0; 3], 3), 3);
+        // A gap that is closed already cannot open again, so nobody waits for it.
+        assert_eq!(residual_targets(&[5.0, 4.999], 1, 1e-6)[1], f64::INFINITY);
+    }
 
-        let straddling = [100.0, 80.0, 60.0, 40.0, 40.0, 10.0, 5.0];
-        assert_eq!(certification_span(&straddling, 4, 7, tol), (5, true));
-
-        // A run of three: the whole cluster, not merely the next column.
-        let run = [100.0, 80.0, 60.0, 40.0, 40.0, 40.0, 5.0];
-        assert_eq!(certification_span(&run, 4, 7, tol), (6, true));
-
-        // The cluster runs past what this run is carrying, so there is no
-        // cluster-level certificate on offer — but the caller still learns that
-        // its k lands inside one.
-        assert_eq!(certification_span(&run, 4, 5, tol), (4, true));
-
-        // Nothing beyond k was computed, so there is no boundary to judge.
-        assert_eq!(certification_span(&clean, 7, 7, tol), (7, false));
-
-        // A spectrum with no scale is not a cluster.
-        assert_eq!(certification_span(&[0.0, 0.0, 0.0, 0.0], 2, 4, tol), (2, false));
+    #[test]
+    fn a_residual_that_gets_there_in_time_is_waited_for() {
+        let targets = [1e-6, 1e-6];
+        let falling_by = |factor: f64| -> Vec<Vec<f64>> {
+            (0..6).map(|pass| vec![1e-9, 1e-2 * factor.powi(pass)]).collect()
+        };
+        // Falling to a fifth each pass it needs one more; by 14 percent, some fifty.
+        assert!(!out_of_reach(&falling_by(0.2), &targets, 1));
+        assert!(out_of_reach(&falling_by(0.86), &targets, 10));
+        assert!(!out_of_reach(&falling_by(0.86), &targets, 20));
+        // Standing still, too few passes to tell, and nothing left to reach.
+        assert!(out_of_reach(&falling_by(1.0), &targets, 1_000));
+        assert!(!out_of_reach(&falling_by(1.0)[..RATE_WINDOW], &targets, 1));
+        assert!(!out_of_reach(&falling_by(1.0), &[1e-6, 1.0], 1));
     }
 
     #[test]
@@ -2255,36 +1996,6 @@ mod tests {
                 "start column {col} carries a constant component: sum={sum}"
             );
         }
-    }
-
-    #[test]
-    fn the_subspace_criterion_can_actually_be_satisfied() {
-        // Regression: the subspace test used to require the certified column
-        // count to be identical between iterations. That count is
-        // cluster-aware, so it moves while the Ritz values settle, and any
-        // movement left the delta at infinity — which made `subspace_ok`
-        // permanently false and convergence unreachable regardless of how
-        // small the residuals were. A 250k-sample fit reported
-        // `subspace_delta = inf` after eight passes because of this.
-        //
-        // A clean, well-separated spectrum must therefore both converge and
-        // report a finite subspace delta.
-        let op = reflected(geometric(600, 0.86, 1.0), 41);
-
-        let params = BlockKrylovParams::auto(8, op.dim(), 1 << 30);
-        let outcome = block_krylov_eigen(&op, 8, params).expect("solver runs");
-
-        assert!(
-            outcome.subspace_delta.is_finite(),
-            "subspace delta must be measurable after more than one iteration, got {}",
-            outcome.subspace_delta
-        );
-        assert!(
-            outcome.converged,
-            "a well-separated spectrum must be able to converge: \
-             residual {}, subspace delta {}",
-            outcome.max_relative_residual, outcome.subspace_delta
-        );
     }
 
     #[test]
@@ -2327,7 +2038,7 @@ mod tests {
         let outcome = block_krylov_eigen(&op, 4, params).expect("solver runs");
 
         assert!(outcome.converged);
-        assert!(!outcome.truncation_splits_cluster);
+        assert_eq!(outcome.determined, 0);
         assert!(outcome.passes <= params.max_passes);
         for value in &outcome.values {
             assert!(value.abs() < 1e-10, "expected zero spectrum, got {value}");

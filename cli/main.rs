@@ -254,8 +254,8 @@ struct FitArgs {
     #[arg(long, value_name = "FILE")]
     keep: Option<PathBuf>,
 
-    /// Fit on at most this many evenly spaced variants. Needs a PLINK 1 or PLINK 2 fileset
-    /// [default: all, or 100000 with --ld]
+    /// Fit on at most this many evenly spaced variants [default: all]. Needs a PLINK 1 or
+    /// PLINK 2 fileset
     #[arg(long, value_name = "N")]
     markers: Option<usize>,
 
@@ -291,7 +291,7 @@ struct FitArgs {
     #[arg(long, value_name = "N")]
     max_passes: Option<NonZeroUsize>,
 
-    /// Write the model even when the fit did not converge; its summary says so
+    /// Write the model even when a component could not be computed; its summary says so
     #[arg(long)]
     allow_unconverged: bool,
 }

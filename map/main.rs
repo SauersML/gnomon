@@ -45,10 +45,8 @@ pub enum MapCommand {
         /// the command makes thread control explicit instead of relying on a
         /// process environment variable that schedulers may not propagate.
         threads: Option<usize>,
-        /// Accept the solver's best available estimate when it stops without
-        /// converging: at its bounded pass limit, or sooner once the requested
-        /// boundary cannot resolve before it. Diagnostics still mark the
-        /// resulting model unconverged.
+        /// Accept the solver's best available estimate when some component is not
+        /// computed at the pass limit. The model still records that.
         allow_unconverged: bool,
         /// Ceiling on eigensolver genome passes; `None` takes the solver default.
         max_passes: Option<usize>,
@@ -406,7 +404,7 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
         _ => Ok(()),
     };
 
-    if let Some(budget) = effective_marker_budget(markers, ld.is_some(), indexed, &selection_plan) {
+    if let Some(budget) = markers {
         let available = match &selection_plan {
             SelectionPlan::Ordered(selection) => selection.indices.len(),
             SelectionPlan::ByIndices(indices) => indices.len(),
@@ -586,6 +584,9 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
         );
         eprintln!("Note: dataset provides only {retained} positive principal components.");
     }
+    if let Some(determined) = model.fit_diagnostics().and_then(|found| found.determined) {
+        eprintln!("{}", describe_axes(determined, retained));
+    }
 
     if model.n_samples() != retained_samples.len() {
         return Err(MapDriverError::InvalidState(format!(
@@ -609,6 +610,22 @@ fn run_fit(request: FitRequest<'_>) -> Result<PathBuf, MapDriverError> {
     eprintln!("  • Score metadata  : {}", scores_metadata_path.display());
 
     Ok(model_path)
+}
+
+/// Which of a model's `components` the data determine one by one, for the console.
+fn describe_axes(determined: usize, components: usize) -> String {
+    let shared = "a basis of a space they share, and a small change of the data may mix them \
+                  differently";
+    match determined {
+        0 => format!("None of the {components} components is determined by itself: they are {shared}."),
+        _ if determined == components => {
+            format!("Each of the {components} components is determined by itself.")
+        }
+        _ => format!(
+            "The first {determined} of the {components} components are each determined by themselves. From component {} on they are {shared}.",
+            determined + 1
+        ),
+    }
 }
 
 /// Says how many variants a fit leaves out because they lie outside chromosomes 1 to 22,
@@ -640,48 +657,6 @@ fn report_left_out(
         }
         None => Ok(()),
     }
-}
-
-/// The `--markers` budget `--ld` falls back to when none is given. LD weighting
-/// adds a windowed regression per marker to every stage that already scales in
-/// the marker count, so an unbudgeted 1.2M-marker array fit with a 500 kbp
-/// window can take days.
-const LD_DEFAULT_MARKER_BUDGET: usize = 100_000;
-
-/// The marker budget a fit applies.
-///
-/// An explicit `--markers` always stands, and [`marker_slots`] refuses it
-/// where it cannot be honoured. `--ld` without `--markers` falls back to
-/// [`LD_DEFAULT_MARKER_BUDGET`], but only on an indexed source (PLINK/PGEN). A
-/// streamed VCF/BCF learns which variants it holds only by being read, which is
-/// the cost a budget exists to avoid, so it keeps every variant it streams, or
-/// every `--list` variant it matches.
-fn effective_marker_budget(
-    markers: Option<usize>,
-    ld: bool,
-    indexed: bool,
-    plan: &SelectionPlan,
-) -> Option<usize> {
-    if markers.is_some() || !ld {
-        return markers;
-    }
-    if indexed {
-        eprintln!(
-            "LD safety budget: using {LD_DEFAULT_MARKER_BUDGET} evenly spaced markers; pass --markers explicitly to override."
-        );
-        return Some(LD_DEFAULT_MARKER_BUDGET);
-    }
-    let bound = match plan {
-        SelectionPlan::ByKeys(filter) => format!(
-            "the {} variants of --list bound the fit",
-            filter.requested_unique()
-        ),
-        _ => "the fit keeps every variant it streams".to_string(),
-    };
-    eprintln!(
-        "LD safety budget not applied: a streamed VCF/BCF cannot be thinned before it is read, so {bound}. Pass a shorter --list to fit on fewer markers."
-    );
-    None
 }
 
 /// The items at `positions`, in that order.
@@ -2150,19 +2125,14 @@ mod tests {
     }
 }
 
-/// `--ld` without `--markers` on every genotype source form. The default marker
-/// budget must never make a fit fail where the source cannot honour it.
+/// Fits with `--ld`, and which chromosomes a fit uses, on every genotype source form.
 #[cfg(test)]
-mod ld_marker_budget_tests {
+mod fit_source_tests {
     use super::tests::project_request;
-    use super::{
-        LD_DEFAULT_MARKER_BUDGET, MapCommand, MapDriverError, ProjectRequest,
-        effective_marker_budget, prefixed_path, run, run_project,
-    };
+    use super::{MapCommand, MapDriverError, ProjectRequest, prefixed_path, run, run_project};
     use crate::adapt_plink2::GenomeBuild;
     use crate::map::fit::{HwePcaModel, LdWindow, VariantBlockSource};
-    use crate::map::io::{GenotypeDataset, SelectionPlan};
-    use crate::map::variant_filter::{VariantFilter, VariantKey};
+    use crate::map::io::GenotypeDataset;
     use std::fmt::Write as _;
     use std::fs;
     use std::io::{BufRead, BufReader, Write};
@@ -2400,39 +2370,27 @@ mod ld_marker_budget_tests {
         }
     }
 
+    /// `--ld` keeps the same variants and gives them the same weights, whatever the format.
     #[test]
-    fn ld_without_markers_budgets_only_indexed_sources() {
-        let by_keys = SelectionPlan::ByKeys(Arc::new(VariantFilter::from_keys([VariantKey::new(
-            "1", 100,
-        )])));
-        let all = SelectionPlan::All;
-        assert_eq!(
-            effective_marker_budget(None, true, true, &all),
-            Some(LD_DEFAULT_MARKER_BUDGET)
-        );
-        assert_eq!(effective_marker_budget(None, true, false, &all), None);
-        assert_eq!(effective_marker_budget(None, true, false, &by_keys), None);
-        assert_eq!(effective_marker_budget(None, false, true, &all), None);
-        // An explicit budget always stands; thinning refuses it where it cannot apply.
-        assert_eq!(
-            effective_marker_budget(Some(500), true, false, &by_keys),
-            Some(500)
-        );
-        assert_eq!(
-            effective_marker_budget(Some(500), false, true, &all),
-            Some(500)
-        );
-    }
-
-    #[test]
-    fn ld_fit_without_markers_succeeds_on_a_streamed_vcf_with_a_variant_list() {
+    fn one_data_set_gives_one_ld_model_in_every_format() {
         let dir = tempfile::tempdir().unwrap();
+        let bed = write_plink_fileset(dir.path(), &two_populations());
         let vcf = dir.path().join("cohort.vcf");
         fs::write(&vcf, vcf_text(&two_populations())).unwrap();
-        let list = write_variant_list(dir.path());
-        let model = ld_fit(vcf, None, Some(list), None, 50_000, dir.path())
-            .expect("a streamed VCF with --list and --ld must fit");
-        assert!(model.is_file(), "no model at {}", model.display());
+        let every_other = write_variant_list(dir.path());
+        for (list, variants) in [(None, VARIANTS), (Some(every_other), VARIANTS / 2)] {
+            let [from_bed, from_vcf] = [&bed, &vcf].map(|genotypes| {
+                let list = list.clone();
+                let model = ld_fit(genotypes.clone(), None, list, None, 50_000, dir.path())
+                    .expect("a fit with --ld");
+                let model: HwePcaModel = serde_json::from_slice(&fs::read(model).unwrap()).unwrap();
+                model.ld().expect("LD weights").weights.clone()
+            });
+            assert_eq!((from_bed.len(), from_vcf.len()), (variants, variants));
+            for (a, b) in from_bed.iter().zip(&from_vcf) {
+                assert!((a - b).abs() < 1.0e-12, "{a} and {b}");
+            }
+        }
     }
 
     #[test]
@@ -2449,15 +2407,6 @@ mod ld_marker_budget_tests {
             dir.path(),
         )
         .expect("a remote VCF with --list and --ld must fit");
-        assert!(model.is_file(), "no model at {}", model.display());
-    }
-
-    #[test]
-    fn ld_fit_without_markers_succeeds_on_a_plink_fileset() {
-        let dir = tempfile::tempdir().unwrap();
-        let bed = write_plink_fileset(dir.path(), &two_populations());
-        let model = ld_fit(bed, None, None, None, 50_000, dir.path())
-            .expect("a PLINK fileset with --ld must fit");
         assert!(model.is_file(), "no model at {}", model.display());
     }
 
