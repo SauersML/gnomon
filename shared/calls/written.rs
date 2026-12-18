@@ -19,6 +19,138 @@ pub(crate) fn cohort_files(dir: &Path, text: &str) -> [PathBuf; 3] {
     [vcf, bgzf, bcf]
 }
 
+/// A VCF record as a fileset holds it.
+struct Called<'t> {
+    chrom: &'t str,
+    pos: &'t str,
+    /// The REF, then the ALTs.
+    alleles: Vec<&'t str>,
+    filter: &'t str,
+    /// Each person's two alleles, the lower first, or `None` where one of them is not known. One of a person
+    /// who has no other stands twice.
+    calls: Vec<Option<[usize; 2]>>,
+    /// Each person's copies of the first ALT in 16,384ths, where the record has a DS.
+    dosages: Option<Vec<Option<u16>>>,
+}
+
+/// The people and the records of the VCF `text`.
+fn called(text: &str) -> (Vec<&str>, Vec<Called<'_>>) {
+    let mut lines = text.lines().skip_while(|line| line.starts_with("##"));
+    let people = lines.next().expect("column names").split('\t').skip(9).collect();
+    let records = lines.map(|line| {
+        let columns: Vec<&str> = line.split('\t').collect();
+        let [chrom, pos, _, reference, alternates, _, filter, _, format, samples @ ..] = &columns[..] else {
+            panic!("a record without samples: {line}")
+        };
+        let of_ds = format.split(':').position(|key| key == "DS");
+        let alleles = |sample: &str| -> Option<Vec<usize>> {
+            sample.split(':').next()?.split(['/', '|']).map(|allele| allele.parse().ok()).collect()
+        };
+        let dosage = |sample: &str| {
+            let ds: f64 = sample.split(':').nth(of_ds?)?.parse().ok()?;
+            let of_one = !sample.split(':').next()?.contains(['/', '|']);
+            Some((ds * if of_one { 32_768.0 } else { 16_384.0 }).round() as u16)
+        };
+        Called {
+            chrom: *chrom,
+            pos: *pos,
+            alleles: std::iter::once(*reference).chain(alternates.split(',').filter(|&allele| allele != ".")).collect(),
+            filter: *filter,
+            calls: samples
+                .iter()
+                .map(|sample| alleles(sample).map(|held| [held[0].min(held[held.len() - 1]), held[0].max(held[held.len() - 1])]))
+                .collect(),
+            dosages: of_ds.map(|_| samples.iter().map(|sample| dosage(sample)).collect()),
+        }
+    });
+    (people, records.collect())
+}
+
+/// `values` of `width` bits each, the lowest first.
+fn bits(width: usize, values: impl IntoIterator<Item = usize>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (at, value) in values.into_iter().enumerate() {
+        out.resize((width * (at + 1)).div_ceil(8), 0u8);
+        out[width * at / 8] |= (value << (width * at % 8)) as u8;
+    }
+    out
+}
+
+/// Writes the records of the VCF `text` to `<stem>.bed` with its other files, a row for each ALT, and gives
+/// its path. The first allele of a row is the ALT.
+pub(crate) fn write_bed(dir: &Path, stem: &str, text: &str) -> PathBuf {
+    let (people, records) = called(text);
+    let (mut bed, mut bim) = (vec![0x6c, 0x1b, 0x01], String::new());
+    for record in &records {
+        for alt in 1..record.alleles.len() {
+            let copies = |call: &[usize; 2]| call.iter().filter(|&&allele| allele == alt).count();
+            bed.extend(bits(2, record.calls.iter().map(|call| call.as_ref().map_or(1, |call| [3, 2, 0][copies(call)]))));
+            bim += &format!("{}\t.\t0\t{}\t{}\t{}\n", record.chrom, record.pos, record.alleles[alt], record.alleles[0]);
+        }
+    }
+    let fam: String = people.iter().map(|person| format!("0 {person} 0 0 0 -9\n")).collect();
+    let member = |extension: &str| dir.join(format!("{stem}.{extension}"));
+    for (extension, bytes) in [("bim", bim.into_bytes()), ("fam", fam.into_bytes()), ("bed", bed)] {
+        std::fs::write(member(extension), bytes).expect("write a PLINK 1 fileset");
+    }
+    member("bed")
+}
+
+/// Writes the records of the VCF `text` to `<stem>.pgen` with its other files, as plink2 does, and gives its
+/// path: a record's ALTs in one, and each DS as a dosage.
+pub(crate) fn write_pgen(dir: &Path, stem: &str, text: &str) -> PathBuf {
+    let (people, records) = called(text);
+    let mut pvar = String::from("#CHROM\tPOS\tID\tREF\tALT\tFILTER\n");
+    let (mut kinds, mut lengths, mut stored) = (Vec::new(), Vec::new(), Vec::new());
+    for record in &records {
+        let alts = record.alleles.len() - 1;
+        let carried = |call: &[usize; 2]| call.iter().filter(|&&allele| allele > 0).count();
+        let mut kind = 0u8;
+        let mut bytes = bits(2, record.calls.iter().map(|call| call.as_ref().map_or(3, carried)));
+        if alts > 1 {
+            // Which of those with one ALT have another than the first, and of those with two.
+            assert!(alts < 4, "the widths below are those of two and of three ALTs");
+            kind |= 1 << 3;
+            let of = |count: usize| record.calls.iter().flatten().filter(move |call| carried(call) == count);
+            bytes.push(0);
+            bytes.extend(bits(1, of(1).map(|call| usize::from(call[1] > 1))));
+            bytes.extend(bits(alts - 2, of(1).filter(|call| alts > 2 && call[1] > 1).map(|call| call[1] - 2)));
+            bytes.extend(bits(1, of(2).map(|call| usize::from(*call != [1, 1]))));
+            let others = of(2).filter(|call| **call != [1, 1]);
+            bytes.extend(if alts == 2 {
+                bits(1, others.map(|call| usize::from(*call == [2, 2])))
+            } else {
+                bits(2, others.flatten().map(|allele| allele - 1))
+            });
+        }
+        if let Some(dosages) = &record.dosages {
+            kind |= 0b11 << 5;
+            bytes.extend(bits(1, dosages.iter().map(|dosage| usize::from(dosage.is_some()))));
+            bytes.extend(dosages.iter().flatten().flat_map(|dosage| dosage.to_le_bytes()));
+        }
+        kinds.push(kind);
+        lengths.extend((bytes.len() as u16).to_le_bytes());
+        stored.extend(bytes);
+        let alternates = if alts == 0 { ".".to_string() } else { record.alleles[1..].join(",") };
+        pvar += &format!("{}\t{}\t.\t{}\t{alternates}\t{}\n", record.chrom, record.pos, record.alleles[0], record.filter);
+    }
+    // A byte for the kind of each record and two for its length, and one block of records.
+    let mut pgen = vec![0x6c, 0x1b, 0x10];
+    pgen.extend((records.len() as u32).to_le_bytes());
+    pgen.extend((people.len() as u32).to_le_bytes());
+    pgen.push(0x05);
+    pgen.extend((20 + 3 * records.len() as u64).to_le_bytes());
+    for part in [kinds, lengths, stored] {
+        pgen.extend(part);
+    }
+    let psam: String = people.iter().map(|person| format!("{person}\t0\n")).collect();
+    let member = |extension: &str| dir.join(format!("{stem}.{extension}"));
+    for (extension, bytes) in [("pvar", pvar.into_bytes()), ("psam", format!("#IID\tSEX\n{psam}").into_bytes()), ("pgen", pgen)] {
+        std::fs::write(member(extension), bytes).expect("write a PLINK 2 fileset");
+    }
+    member("pgen")
+}
+
 /// One value of a FORMAT vector.
 #[derive(Clone, Copy)]
 enum Slot {

@@ -46,6 +46,9 @@ pub(crate) mod reader;
 /// Genotypes of every format as one stream of batches of whole sites.
 pub mod calls;
 
+#[cfg(test)]
+mod formats_tests;
+
 /// The records of a `.pgen`.
 pub(crate) mod pgen;
 pub(crate) mod pvar;
