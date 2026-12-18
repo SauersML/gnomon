@@ -12,6 +12,7 @@ use crate::files::ByteRangeSource;
 use crate::pipeline_error::PipelineError;
 use crate::reader::object::one_read;
 use rayon::prelude::*;
+use memmap2::Mmap;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -76,9 +77,27 @@ impl BedCalls {
         })
     }
 
-    /// The rows to `keep` of every fileset, whose `.bed` must hold a row for every
-    /// line of its `.bim` and nothing more.
-    fn rows(&self, keep: Keep<'_>) -> Result<Rows, PipelineError> {
+    /// Bytes a row takes.
+    pub(super) fn stride(&self) -> usize {
+        self.stride
+    }
+
+    /// The file that lists the rows of `fileset`.
+    pub(super) fn table(&self, fileset: u32) -> &Path {
+        &self.filesets[fileset as usize].bim
+    }
+
+    /// The `.bed` of one local fileset, mapped.
+    pub(super) fn map(&self) -> Result<Option<Mmap>, PipelineError> {
+        let [Fileset { bed, .. }] = &self.filesets[..] else {
+            return Ok(None);
+        };
+        bed.object.map().map_err(|err| failed(bed.object.path(), err))
+    }
+
+    /// The rows to `keep` of every fileset, in the order of the files, whose `.bed` must hold a row for
+    /// every line of its `.bim` and nothing more.
+    pub(super) fn rows(&self, keep: Keep<'_>) -> Result<Rows, PipelineError> {
         let mut found = Rows::default();
         for (number, fileset) in self.filesets.iter().enumerate() {
             let (variants, _) = found.read(&fileset.bim, Table::Bim, number as u32, keep)?;
@@ -92,7 +111,6 @@ impl BedCalls {
                 return Err(failed(fileset.bed.object.path(), message));
             }
         }
-        found.sort();
         Ok(found)
     }
 
@@ -103,7 +121,7 @@ impl BedCalls {
 
     /// Reads the calls of `rows` into `calls`, row after row. Those in remote files are fetched
     /// first, all at once.
-    fn read(&self, rows: &[Row], calls: &mut [u8]) -> Result<(), PipelineError> {
+    pub(super) fn read(&self, rows: &[Row], calls: &mut [u8]) -> Result<(), PipelineError> {
         let stride = self.stride;
         for (number, fileset) in self.filesets.iter().enumerate() {
             if fileset.bed.object.is_remote() {
@@ -178,7 +196,8 @@ impl CallSource for BedCalls {
         budget: usize,
         visit: &mut dyn FnMut(SiteBatch<'_>) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
-        let found = self.rows(wanted.into())?;
+        let mut found = self.rows(wanted.into())?;
+        found.sort();
         self.highest.clone_from(&found.chroms);
         let mut calls = Vec::new();
         let mut rest = &found.rows[..];

@@ -1,6 +1,7 @@
 mod absent;
 mod blocklanczos;
 pub mod correctability;
+pub mod fileset;
 pub mod fit;
 pub mod genotypes;
 pub mod io;

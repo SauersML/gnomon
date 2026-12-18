@@ -1,5 +1,5 @@
 use super::*;
-use crate::map::genotypes::{DenseBlockSource, SampleSubsetSource};
+use crate::map::genotypes::DenseBlockSource;
 use crate::map::io::GenotypeDataset;
 use crate::map::model::HweScaler;
 use crate::map::testing::{
@@ -222,73 +222,6 @@ pub(super) fn covariance_operator<'a, S: VariantBlockSource>(
     scaler: &'a HweScaler,
 ) -> StandardizedCovarianceOp<'a, S> {
     StandardizedCovarianceOp::new(source, block_capacity, block_capacity, scaler, None)
-}
-
-#[test]
-fn subset_fit_matches_a_fit_on_the_pre_subset_matrix() {
-    const N_SAMPLES: usize = 12;
-    const N_VARIANTS: usize = 40;
-    const COMPONENTS: usize = 3;
-    let keep: [usize; 7] = [0, 2, 3, 5, 8, 9, 11];
-
-    let full = synthetic_genotypes(N_SAMPLES, N_VARIANTS);
-
-    // What a caller would otherwise have to materialize with plink2 first.
-    let mut pre_subset = Vec::with_capacity(keep.len() * N_VARIANTS);
-    for variant in 0..N_VARIANTS {
-        for &row in keep.iter() {
-            pre_subset.push(full[variant * N_SAMPLES + row]);
-        }
-    }
-
-    let mut subset_source = SampleSubsetSource::new(
-        DenseBlockSource::new(&full, N_SAMPLES, N_VARIANTS).expect("dense source"),
-        keep.to_vec(),
-    )
-    .expect("subset source");
-    let subset_model =
-        HwePcaModel::fit_k(&mut subset_source, COMPONENTS).expect("subset fit succeeds");
-
-    let mut reference_source =
-        DenseBlockSource::new(&pre_subset, keep.len(), N_VARIANTS).expect("dense source");
-    let reference_model =
-        HwePcaModel::fit_k(&mut reference_source, COMPONENTS).expect("reference fit succeeds");
-
-    assert_eq!(subset_model.n_samples(), keep.len());
-    assert_eq!(subset_model.components(), reference_model.components());
-
-    for (subset, reference) in subset_model
-        .explained_variance()
-        .iter()
-        .zip(reference_model.explained_variance())
-    {
-        assert!(
-            (subset - reference).abs() <= 1e-10 * reference.abs().max(1.0),
-            "eigenvalues diverged: {subset} vs {reference}"
-        );
-    }
-
-    // Scores are compared per component up to an overall sign, which is the
-    // only freedom an eigenvector has.
-    let subset_scores = subset_model.sample_scores();
-    let reference_scores = reference_model.sample_scores();
-    assert_eq!(subset_scores.nrows(), reference_scores.nrows());
-    for component in 0..subset_model.components() {
-        let mut max_delta = f64::INFINITY;
-        for sign in [1.0f64, -1.0] {
-            let delta = (0..subset_scores.nrows())
-                .map(|row| {
-                    (subset_scores[(row, component)] - sign * reference_scores[(row, component)])
-                        .abs()
-                })
-                .fold(0.0f64, f64::max);
-            max_delta = max_delta.min(delta);
-        }
-        assert!(
-            max_delta <= 1e-8,
-            "component {component} scores diverged by {max_delta}"
-        );
-    }
 }
 
 /// Rebuilds the standardized matrix the fit decomposed, from the same

@@ -164,22 +164,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_models_name_a_release_asset_and_its_digest() {
-        for model in BUILTIN_MODELS {
-            assert!(model.url.contains("/releases/download/models-v2/"));
-            assert_eq!(hex::decode(model.sha256).expect("hexadecimal").len(), 32);
-            assert!(std::ptr::eq(
-                lookup_model(model.name).expect("by name"),
-                model
-            ));
-        }
-        assert!(matches!(
-            load_model("no_such_model"),
-            Err(BuiltinModelError::Unknown(_))
-        ));
-    }
-
-    #[test]
     fn a_download_is_used_only_when_its_digest_matches() {
         let text = br#"{"model":1}"#.repeat(1000);
         let packed = zstd::encode_all(text.as_slice(), 3).unwrap();

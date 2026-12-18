@@ -1,6 +1,6 @@
 use super::*;
 use crate::map::store::pack_calls;
-use crate::map::testing::{drain_source, silent, synthetic_genotypes};
+use crate::map::testing::{drain_source, silent};
 
 #[test]
 fn packed_hard_call_counts_match_decoded_values_for_every_tail() {
@@ -111,45 +111,6 @@ fn packed_sample_missing_counts_match_selected_logical_rows() {
 }
 
 #[test]
-fn sample_subset_source_gathers_requested_rows() {
-    // 4 samples × 3 variants, column-major per variant.
-    let data: Vec<f64> = vec![
-        10.0, 11.0, 12.0, 13.0, 20.0, 21.0, 22.0, 23.0, 30.0, 31.0, 32.0, 33.0,
-    ];
-    let inner = DenseBlockSource::new(&data, 4, 3).expect("dense source");
-    let mut source = SampleSubsetSource::new(inner, vec![1, 3]).expect("subset source");
-
-    assert_eq!(source.n_samples(), 2);
-    assert_eq!(
-        source.block_storage_samples(),
-        4,
-        "block planning must budget for physical decode rows before the gather"
-    );
-    assert_eq!(source.n_variants(), 3);
-
-    // Block width 2 so the gather runs across more than one block.
-    let gathered = drain_source(&mut source, 2);
-    assert_eq!(
-        gathered,
-        vec![11.0, 13.0, 21.0, 23.0, 31.0, 33.0],
-        "subset must keep the requested rows, in dataset order, per variant"
-    );
-
-    source.reset().expect("reset");
-    assert_eq!(drain_source(&mut source, 3), gathered, "reset must rewind");
-}
-
-#[test]
-fn sample_subset_passthrough_is_the_identity() {
-    let data = synthetic_genotypes(5, 7);
-    let inner = DenseBlockSource::new(&data, 5, 7).expect("dense source");
-    let mut source = SampleSubsetSource::passthrough(inner);
-
-    assert_eq!(source.n_samples(), 5);
-    assert_eq!(drain_source(&mut source, 4), data);
-}
-
-#[test]
 fn streaming_variant_filter_retains_its_post_filter_hint_across_resets() {
     let data = vec![
         0.0,
@@ -192,27 +153,4 @@ fn call_rate_threshold_is_inclusive() {
     let values = [0.0, 1.0, f64::NAN, f64::NAN];
     assert!(variant_passes_qc(&values, Some(0.2), Some(0.5)));
     assert!(!variant_passes_qc(&values, Some(0.2), Some(0.499)));
-}
-
-#[test]
-fn sample_subset_rejects_malformed_index_sets() {
-    let data = synthetic_genotypes(4, 2);
-    let make = || DenseBlockSource::new(&data, 4, 2).expect("dense source");
-
-    assert!(
-        SampleSubsetSource::new(make(), Vec::new()).is_err(),
-        "an empty subset leaves nothing to fit"
-    );
-    assert!(
-        SampleSubsetSource::new(make(), vec![2, 1]).is_err(),
-        "out-of-order indices would scramble the sample order"
-    );
-    assert!(
-        SampleSubsetSource::new(make(), vec![1, 1]).is_err(),
-        "a duplicated row would be counted twice in every statistic"
-    );
-    assert!(
-        SampleSubsetSource::new(make(), vec![0, 4]).is_err(),
-        "an index past the last sample must not read out of bounds"
-    );
 }

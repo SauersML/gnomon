@@ -41,7 +41,7 @@ struct Fileset {
 }
 
 /// What decodes a fileset's records in one pass.
-enum Records {
+pub(super) enum Records {
     Pgen(DecoderPool),
     /// The file is a `.bed`, whose rows count the REF.
     Bed,
@@ -125,9 +125,14 @@ impl PgenCalls {
         Self { failed_missing: missing, ..self }
     }
 
-    /// The rows to `keep` of every fileset, in genome order, and what decodes each
+    /// The file that lists the rows of `fileset`.
+    pub(super) fn table(&self, fileset: u32) -> &Path {
+        &self.filesets[fileset as usize].pvar
+    }
+
+    /// The rows to `keep` of every fileset, in the order of the files, and what decodes each
     /// fileset's records.
-    fn rows(&self, keep: Keep<'_>) -> Result<(Rows, Vec<Records>), PipelineError> {
+    pub(super) fn rows(&self, keep: Keep<'_>) -> Result<(Rows, Vec<Records>), PipelineError> {
         let people = self.samples.len();
         let mut found = Rows::default();
         let mut records = Vec::with_capacity(self.filesets.len());
@@ -159,8 +164,13 @@ impl PgenCalls {
             }
             records.push(Records::Pgen(pool));
         }
-        found.sort();
         Ok((found, records))
+    }
+
+    /// Bytes that `row`'s record takes in its file.
+    pub(super) fn stored_len(&self, row: &Row) -> usize {
+        let record = self.filesets[row.fileset as usize].header.record_len(row.record);
+        record.map_or(self.stride, |len| len as usize)
     }
 
     /// Where `row`'s calls lie when its file is a `.bed`.
@@ -221,17 +231,34 @@ impl PgenCalls {
             })
     }
 
-    /// Writes `row`'s calls as codes that count its ALT.
-    fn codes(&self, decoding: Option<&mut Decoding>, row: &Row, codes: &mut [u8]) -> Result<(), PipelineError> {
+    /// Reads the hard calls of `rows` into `codes`, row after row, as a `.bed` holds them: they count
+    /// the REF.
+    pub(super) fn read_as_bed(&self, rows: &[Row], records: &[Records], codes: &mut [u8]) -> Result<(), PipelineError> {
+        self.fetch(rows, records)?;
+        self.decode(rows, records, codes, self.stride, |decoding, row, codes| {
+            self.bed_codes(decoding, row, codes)?;
+            clear_padding(codes, self.samples.len());
+            Ok(())
+        })
+    }
+
+    /// Writes `row`'s calls as codes that count its REF, with anything past the last person.
+    fn bed_codes(&self, decoding: Option<&mut Decoding>, row: &Row, codes: &mut [u8]) -> Result<(), PipelineError> {
         match decoding {
             _ if row.failed && self.failed_missing => codes.fill(0b01_01_01_01),
-            Some(decoding) => decoding.hard_calls(row.record, row.alt, codes)?,
+            Some(decoding) => decoding.bed_codes(row.record, row.alt, codes)?,
             None => {
                 let pgen = &self.filesets[row.fileset as usize].pgen;
                 pgen.read_at(self.bed_range(row).start, codes)?;
-                count_other_allele(codes);
             }
         }
+        Ok(())
+    }
+
+    /// Writes `row`'s calls as codes that count its ALT.
+    fn codes(&self, decoding: Option<&mut Decoding>, row: &Row, codes: &mut [u8]) -> Result<(), PipelineError> {
+        self.bed_codes(decoding, row, codes)?;
+        count_other_allele(codes);
         clear_padding(codes, self.samples.len());
         Ok(())
     }
@@ -284,6 +311,7 @@ impl CallSource for PgenCalls {
     ) -> Result<(), PipelineError> {
         let people = self.samples.len();
         let (mut found, records) = self.rows(wanted.into())?;
+        found.sort();
         self.highest.clone_from(&found.chroms);
         self.failed_filters = std::mem::take(&mut found.failed_filters);
         let dosed = |row: &Row| !self.hard && self.filesets[row.fileset as usize].header.holds_dosages(row.record);
@@ -291,8 +319,7 @@ impl CallSource for PgenCalls {
         // than the hard calls read from it.
         let len = |row: &Row, dosages| {
             let calls = if dosages { people * size_of::<i32>() } else { self.stride };
-            let record = self.filesets[row.fileset as usize].header.record_len(row.record);
-            calls + record.map_or(self.stride, |len| len as usize)
+            calls + self.stored_len(row)
         };
         let (mut codes, mut digits) = (Vec::new(), Vec::new());
         let mut rest = &found.rows[..];

@@ -7,7 +7,8 @@
 
 use crate::files::{OpenedObject, RangeAccess, open_object};
 use crate::pipeline_error::PipelineError;
-use crate::range_fetch::{BedReadPlan, PlannedReader, fetch_rest, remote_limits};
+use crate::range_fetch::{PlannedReader, RangePlan, fetch_rest, remote_limits};
+use memmap2::Mmap;
 use rayon::prelude::*;
 use std::fs::File;
 use std::io::{self, Read};
@@ -22,7 +23,7 @@ const FIRST_REQUEST_LEN: usize = 256 << 10;
 /// The same for an object read to its end, such as an index or a text: most of them whole.
 const FIRST_WHOLE_REQUEST_LEN: usize = 4 << 20;
 /// Unread bytes one request covers to reach the next range, instead of paying a request's wait.
-const LARGEST_GAP: u64 = BedReadPlan::MAX_GAP;
+const LARGEST_GAP: u64 = RangePlan::MAX_GAP;
 
 /// One open file or remote object.
 pub(crate) struct Object {
@@ -52,6 +53,18 @@ impl Object {
     /// Opens an object that is read to its end.
     pub(crate) fn open_whole(path: &Path) -> Result<Self, PipelineError> {
         Self::open_with(path, FIRST_WHOLE_REQUEST_LEN)
+    }
+
+    /// The bytes of a local file, mapped, for reads that mostly go through it from its start to its end.
+    pub(crate) fn map(&self) -> io::Result<Option<Mmap>> {
+        let RangeAccess::Local(file) = &self.access else {
+            return Ok(None);
+        };
+        // SAFETY: the file is an input, which nothing rewrites during a run.
+        let map = unsafe { Mmap::map(file) }?;
+        #[cfg(unix)]
+        map.advise(memmap2::Advice::Sequential)?;
+        Ok(Some(map))
     }
 
     /// Every byte of the object at `path`, such as an index.
@@ -117,7 +130,7 @@ impl Object {
             return None;
         };
         ranges.retain(|range| range.end > self.first.len() as u64);
-        let plan = BedReadPlan::over(join_near(ranges));
+        let plan = RangePlan::over(join_near(ranges));
         (!plan.is_empty()).then(|| PlannedReader::with_limits(plan, Arc::clone(fetch), remote_limits()))
     }
 

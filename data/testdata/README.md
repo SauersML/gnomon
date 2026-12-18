@@ -5,7 +5,7 @@ generated with strong linkage disequilibrium so that `plink2 --make-pgen`
 emits mostly LD-compressed PGEN records (record types 2 and 3 account for
 ~97% of the file). Those record types are the ones that decode incorrectly
 if a reader assumes a strictly sequential pass, so they are what the
-`score/tests/pgen_parity.rs` parity tests need in order to be meaningful.
+tests of `shared/calls/numbered.rs` read in every order.
 
 Regenerate with `scripts/gen_pgen_fixture.py`, then:
 
@@ -16,7 +16,8 @@ male and 4 female, and every 200th biallelic SNP of the 30x chrX/Y SNP VCF. The
 `terms/cross_format_tests.rs` test runs sex inference on the .bed, the .pgen and
 the .vcf.gz, and again with one female recorded as male in the .psam and the .fam.
 All five tables must be identical: a sex check must not read the label it infers.
-Regenerate from the chrX/Y SNP VCF and its .psam (`xysnp` on the cluster):
+Regenerate from that VCF, here `xysnp.vcf.gz`, and a table `xysnp.psam` with each sample's ID in the
+first column and the recorded sex, 1 or 2, in the fourth:
 
     awk -F'\t' 'NR > 1 && $4 == 1 { print $1 }' xysnp.psam | head -4 > samples
     awk -F'\t' 'NR > 1 && $4 == 2 { print $1 }' xysnp.psam | head -4 >> samples
