@@ -53,7 +53,8 @@ pub mod shared {
     pub use super::files;
 }
 
-pub mod adapt_plink2;
+/// The records of a `.pgen`.
+pub(crate) mod pgen;
 pub(crate) mod psam;
 pub(crate) mod pvar;
 
