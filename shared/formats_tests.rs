@@ -107,10 +107,13 @@ fn cohort() -> Vec<Site> {
     sites
 }
 
-/// The sites of one ALT on 1, 2 and X with uncertain calls: each person's copies in 64ths, which every format
-/// holds to the last bit. The GT is the nearest call.
 fn imputed() -> Vec<Site> {
-    let mut sites = cohort();
+    uncertain(cohort())
+}
+
+/// Those of the sites that have one ALT and lie on 1, 2 and X, with uncertain calls: each person's copies in 64ths,
+/// which every format holds to the last bit. The GT is the nearest call.
+fn uncertain(mut sites: Vec<Site>) -> Vec<Site> {
     sites.retain(|site| site.alleles.len() == 2 && !matches!(site.chrom, "Y" | "MT"));
     for (number, site) in sites.iter_mut().enumerate() {
         let near = |person: usize| {
@@ -177,7 +180,8 @@ fn vcf_text(sites: &[Site]) -> String {
     for (chrom, length) in [("1", 248_956_422), ("2", 242_193_529), ("X", 156_040_895), ("Y", 57_227_415), ("MT", 16_569)] {
         writeln!(text, "##contig=<ID={chrom},length={length}>").expect("text");
     }
-    text += "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
+    text += "##FILTER=<ID=q10,Description=\"Low quality\">\n\
+             ##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n\
              ##FORMAT=<ID=DS,Number=A,Type=Float,Description=\"Dosage\">\n\
              #CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
     (0..PEOPLE).for_each(|person| write!(text, "\tP{person}").expect("text"));
@@ -283,7 +287,7 @@ impl Files<'_> {
         (alts <= 2.0).then_some(2.0 - alts)
     }
 
-    fn score(&self, genotypes: &Path, reference: Option<PathBuf>) -> Answer {
+    fn score(&self, genotypes: &Path, reference: Option<PathBuf>, set_failed_calls_missing: bool) -> Answer {
         let out = self.out(genotypes, "score");
         let args = ScoreArgs {
             score: self.write_scores(),
@@ -295,7 +299,7 @@ impl Files<'_> {
                 reference,
                 panel: None,
                 inferred_sex: None,
-                set_failed_calls_missing: false,
+                set_failed_calls_missing,
                 leave_out_joint_rows: false,
             },
             emit_components: false,
@@ -480,7 +484,7 @@ fn every_command_gives_the_same_people_the_same_answer_in_every_format() {
             let frequencies: Answer = files.at_variants(fitted).iter().map(frequency).collect();
             let found: Answer = fitted.scaler().allele_frequencies().iter().map(|&frequency| vec![Some(frequency)]).collect();
             for (command, found, right) in [
-                ("score", files.score(genotypes, None), &files.right_scores(open)),
+                ("score", files.score(genotypes, None, false), &files.right_scores(open)),
                 ("project", files.project(genotypes, model_path), &places),
                 ("sex", files.sex(genotypes), &sexes),
                 ("fit, frequencies", found, &frequencies),
@@ -566,14 +570,25 @@ fn records_that_say_less_are_read_by_one_rule_in_every_format() {
     let text = vcf_text(&sites);
     let mut wrong = String::new();
 
-    // The REF of a position is what the ALTs of both of its records leave.
-    let dir = tempdir().expect("a directory");
-    let mut genotypes = Vec::from(cohort_files(dir.path(), &text));
-    genotypes.push(write_pgen(dir.path(), "cohort", &text));
-    let files = Files { dir, sites: &sites, genotypes };
-    for genotypes in &files.genotypes {
-        note(&mut wrong, "score, two records", genotypes, &files.score(genotypes, None), &files.right_scores(|_, _, _| false));
+    // The REF of a position is what the ALTs of both of its records leave, by the calls and by the dosages, and is not
+    // known where one record's calls are left out.
+    let dosed = uncertain(sites.clone());
+    let mut failed = sites.clone();
+    failed[1].calls.iter_mut().for_each(|call| call.fill(None));
+    let of_failed = text.replacen("\tG\tGACGT\t.\tPASS\t", "\tG\tGACGT\t.\tq10\t", 1);
+    for (what, sites, text) in [("dosages", &dosed, &vcf_text(&dosed)), ("a failed one", &failed, &of_failed), ("calls", &sites, &text)] {
+        let dir = tempdir().expect("a directory");
+        let mut genotypes = Vec::from(cohort_files(dir.path(), text));
+        genotypes.push(write_pgen(dir.path(), "cohort", text));
+        let files = Files { dir, sites, genotypes };
+        for genotypes in &files.genotypes {
+            let found = files.score(genotypes, None, what == "a failed one");
+            note(&mut wrong, &format!("score, two records, {what}"), genotypes, &found, &files.right_scores(|_, _, _| false));
+        }
     }
+    let dir = tempdir().expect("a directory");
+    let genotypes = Vec::from(cohort_files(dir.path(), &text));
+    let files = Files { dir, sites: &sites, genotypes };
     let (model_path, model, axes) = files.fit(&files.genotypes[0]);
 
     let unnamed: String = text
@@ -614,12 +629,40 @@ fn records_that_say_less_are_read_by_one_rule_in_every_format() {
             // A `.bim` leaves open which of G and GACGT is the REF.
             inserted && (is_uncarried(site) || is_bed && site.pos == 90_000)
         };
-        note(&mut wrong, "score, unnamed", genotypes, &silent.score(genotypes, None), &silent.right_scores(lost));
+        note(&mut wrong, "score, unnamed", genotypes, &silent.score(genotypes, None, false), &silent.right_scores(lost));
         note(&mut wrong, "project, unnamed", genotypes, &silent.project(genotypes, &model_path), &places);
         // A record without an ALT is no variant. A `.bim` does not say that the allele it names is the REF.
         let sexes = if is_bed { silent.right_sexes() } else { varied.right_sexes() };
         note(&mut wrong, "sex, unnamed", genotypes, &silent.sex(genotypes), &sexes);
         note(&mut wrong, "fit, unnamed", genotypes, &each(&silent.fit(genotypes).2), &each(&axes));
+    }
+    assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// A VCF of one person with a DS beside each call places and scores them as the cohort's file does.
+#[test]
+fn a_person_alone_gets_the_answer_of_their_dosages() {
+    let sites = imputed();
+    let text = vcf_text(&sites);
+    let everyone = tempdir().expect("a directory");
+    let [vcf, ..] = cohort_files(everyone.path(), &text);
+    let files = Files { dir: everyone, sites: &sites, genotypes: Vec::new() };
+    let (model_path, model, _) = files.fit(&vcf);
+    let (scores, places) = (files.right_scores(|_, _, _| false), files.right_places(&model));
+    let mut wrong = String::new();
+    for person in 0..3 {
+        let own = |line: &str| {
+            let fields = line.split('\t').enumerate().filter(|&(at, _)| at < 9 || at == 9 + person);
+            fields.map(|(_, field)| field).collect::<Vec<_>>().join("\t") + "\n"
+        };
+        let dir = tempdir().expect("a directory");
+        let genotypes = Vec::from(cohort_files(dir.path(), &text.lines().map(own).collect::<String>()));
+        let alone = Files { dir, sites: &sites, genotypes };
+        for genotypes in &alone.genotypes {
+            let (score, place) = (alone.score(genotypes, None, false), alone.project(genotypes, &model_path));
+            note(&mut wrong, &format!("score, P{person} alone"), genotypes, &score, &scores[person..=person].to_vec());
+            note(&mut wrong, &format!("project, P{person} alone"), genotypes, &place, &places[person..=person].to_vec());
+        }
     }
     assert!(wrong.is_empty(), "\n{wrong}");
 }
@@ -648,7 +691,7 @@ fn a_gvcf_gives_a_person_the_answer_of_their_calls() {
     let places = shown.right_places(&model)[..1].to_vec();
     let mut wrong = String::new();
     for genotypes in &one.genotypes {
-        note(&mut wrong, "score, gVCF", genotypes, &one.score(genotypes, Some(reference.clone())), &scores);
+        note(&mut wrong, "score, gVCF", genotypes, &one.score(genotypes, Some(reference.clone()), false), &scores);
         note(&mut wrong, "project, gVCF", genotypes, &one.project(genotypes, &model_path), &places);
     }
     assert!(wrong.is_empty(), "\n{wrong}");
