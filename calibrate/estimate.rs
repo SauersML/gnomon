@@ -8,8 +8,9 @@
 //! the training rows hold one, through the formula route. In both
 //! marginal-slope fits the marginal index is anchored on the law declared by
 //! `ModelConfig::latent_law`, by default the weighted empirical law of the
-//! training rows' scores given the context. gam assembles every saved payload,
-//! so prediction replays what the fit consumed.
+//! training rows' scores, pooled for a binary phenotype and given the context
+//! for a survival table. gam assembles every saved payload, so prediction
+//! replays what the fit consumed.
 
 use crate::calibrate::construction::{
     AGE_ENTRY_COLUMN, AGE_EXIT_COLUMN, COMPETING_EVENT_COLUMN, EVENT_COLUMN, PHENOTYPE_COLUMN,
@@ -207,7 +208,7 @@ fn fit_binary(
     let fit_config = FitConfig {
         family: Some("bernoulli-marginal-slope".to_string()),
         z_column: Some(SCORE_COLUMN.to_string()),
-        latent_measure: Some(config.latent_law.latent_measure().to_string()),
+        latent_measure: Some(config.latent_measure().to_string()),
         slope_formula: Some(format!("{} + linkwiggle()", slope_formula(&config.pcs, &terms))),
         ..base_fit_config()
     };
@@ -331,7 +332,7 @@ fn fit_survival(
         survival_likelihood: Some("marginal-slope".to_string()),
         slope_formula: Some(slope_formula(&config.pcs, &terms)),
         z_column: Some(SCORE_COLUMN.to_string()),
-        latent_measure: Some(config.latent_law.latent_measure().to_string()),
+        latent_measure: Some(config.latent_measure().to_string()),
         ..base_fit_config()
     };
     // gam's I-spline time basis at its own degree and knot count unless the user
@@ -503,10 +504,16 @@ mod tests {
         assert!((loaded.predict(&one).expect("predict one row").mean[0] - restored[17]).abs() < 1e-10);
     }
 
-    /// A score whose mean differs between the sexes is anchored on its law given sex, not on the
-    /// pooled one, and the saved model replays that for a single row (#2370).
+    /// Whether the fit standardized the score by its law given the context.
+    fn anchored_on_the_law_given_the_context(model: &TrainedModel) -> bool {
+        let law = model.saved.latent_law_consumed.as_ref();
+        matches!(law, Some(LatentLawConsumed::ConditionalLocationScale { calibrated: true, .. }))
+    }
+
+    /// Where the score's mean differs between the sexes, a survival model is anchored on its law given
+    /// sex and a binary one on the pooled law, and the saved model replays that for a single row (#2370).
     #[test]
-    fn a_score_that_moves_with_the_context_is_anchored_on_its_law_there() {
+    fn a_score_that_moves_with_the_context_is_anchored_by_the_kind_of_model() {
         init_engine_test_logging();
         let n = 64;
         let score = |row: usize| 2.0 * (row % 2) as f64 + (row as f64 * 1.9).sin();
@@ -520,12 +527,7 @@ mod tests {
         ];
         let table = train_on(&columns, false, 0, &[]).expect("a training table");
         let model = train_model(&table, &config_for(&table)).expect("train Bernoulli marginal-slope model");
-        let law = model.saved.latent_law_consumed.as_ref().expect("the law the fit consumed");
-        assert!(
-            matches!(law, LatentLawConsumed::ConditionalLocationScale { calibrated: true, .. }),
-            "{}",
-            law.label()
-        );
+        assert!(!anchored_on_the_law_given_the_context(&model));
         let directory = tempfile::tempdir().expect("model directory");
         let loaded = saved_and_loaded(&model, &directory.path().join("model.json"));
         let rows = to_predict(&loaded, &columns).expect("a prediction table");
@@ -533,6 +535,18 @@ mod tests {
         assert!(predicted.iter().all(|risk| *risk > 0.0 && *risk < 1.0), "{predicted}");
         let one = to_predict(&loaded, &only(&columns, 17)).expect("one row");
         assert!((loaded.predict(&one).expect("predict one row").mean[0] - predicted[17]).abs() < 1e-10);
+
+        let mut columns = survival_columns(n);
+        columns[4].1 = cells(n, |row| ((row * 7) % n) as f64 / 8.0 - 2.0 + 5.0 * (row % 2) as f64);
+        let table = train_on(&columns, true, 0, &[]).expect("a training table");
+        let model = train_model(&table, &survival_config(&table)).expect("train survival model");
+        assert!(anchored_on_the_law_given_the_context(&model));
+        let loaded = saved_and_loaded(&model, &directory.path().join("survival.json"));
+        let rows = to_predict(&loaded, &columns).expect("a prediction table");
+        let predicted = loaded.predict_survival(&rows).expect("predict the training rows").net_risk;
+        let one = to_predict(&loaded, &only(&columns, 17)).expect("one row");
+        let one = loaded.predict_survival(&one).expect("predict one row").net_risk[0];
+        assert!((one - predicted[17]).abs() < 1e-10);
     }
 
     /// 48 rows with two PCs, so the joint PC smooth is fitted, saved and replayed.
