@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 
 use super::cli_outputs::{assert_success, command, with_suffix};
@@ -67,6 +68,23 @@ fn write_fileset(prefix: &Path, people: &[Vec<u8>], has: impl Fn(usize) -> bool)
     Ok(())
 }
 
+/// Writes `people` as a BGZF VCF at `path`.
+fn write_vcf(path: &Path, people: &[Vec<u8>]) -> TestResult {
+    let mut text = String::from("##fileformat=VCFv4.2\n##contig=<ID=1>\n##contig=<ID=2>\n");
+    text += "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n";
+    text += "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT";
+    (0..people.len()).for_each(|person| text += &format!("\tI{person}"));
+    for (number, (chromosome, position)) in variants().into_iter().enumerate() {
+        text += &format!("\n{chromosome}\t{position}\t.\tA\tG\t.\tPASS\t.\tGT");
+        people.iter().for_each(|copies| text += ["\t0/0", "\t0/1", "\t1/1"][usize::from(copies[number])]);
+    }
+    text.push('\n');
+    let mut writer = noodles_bgzf::io::Writer::new(Vec::new());
+    writer.write_all(text.as_bytes())?;
+    fs::write(path, writer.finish()?)?;
+    Ok(())
+}
+
 /// The sums of the one score of `file` for the people of the fileset `prefix`.
 fn sums(file: &Path, prefix: &Path, out: &Path) -> Result<Vec<f64>, Box<dyn Error>> {
     assert_success(&command("score").arg(file).arg(prefix).arg("--out").arg(out).args(["--emit-components", "--build", "38"]).output()?);
@@ -94,6 +112,7 @@ fn a_missing_variant_moves_to_the_neighbours_that_predict_it_and_no_other_does()
     let panel = people(&mut rng, &patterns, 120);
     let cohort = people(&mut rng, &patterns, 50);
     write_fileset(&at("panel"), &panel, |_| true)?;
+    write_vcf(&at("panel.vcf.gz"), &panel)?;
     write_fileset(&at("whole"), &cohort, |_| true)?;
     let listed = |number: usize| number < LINKED - 1;
     write_fileset(&at("chip"), &cohort, listed)?;
@@ -130,18 +149,26 @@ fn a_missing_variant_moves_to_the_neighbours_that_predict_it_and_no_other_does()
     fs::write(at("score.txt"), format!("{kept}{lost}1\t1031500\tC\tT\t2\tFalse\n"))?;
     all += 2.0;
 
-    let run = command("adapt")
-        .arg(at("score.txt"))
-        .args(["--build", "38", "--sites"])
-        .arg(at("sites.bim"))
-        .arg("--panel")
-        .arg(at("panel"))
-        .arg("--populations")
-        .arg(at("people.tsv"))
-        .arg("--out")
-        .arg(at("new"))
-        .output()?;
+    let by_panel = |panel: &str, out: &str| {
+        command("adapt")
+            .arg(at("score.txt"))
+            .args(["--build", "38", "--sites"])
+            .arg(at("sites.bim"))
+            .arg("--panel")
+            .arg(at(panel))
+            .arg("--populations")
+            .arg(at("people.tsv"))
+            .arg("--out")
+            .arg(at(out))
+            .output()
+    };
+    let run = by_panel("panel.bed", "new")?;
     assert_success(&run);
+    assert_success(&by_panel("panel.vcf.gz", "of_vcf")?);
+    for told in ["missing.tsv", "adapted.tsv", "moves.tsv"] {
+        let of = |out: &str| fs::read_to_string(at(&format!("{out}.{told}")));
+        assert_eq!(of("of_vcf")?, of("new")?, "{told}");
+    }
     assert_eq!(String::from_utf8(run.stdout)?.trim(), at("new.scores").display().to_string());
 
     let moves = fs::read_to_string(at("new.missing.tsv"))?;
