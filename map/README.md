@@ -214,7 +214,32 @@ gnomon does not correct the shrinkage. So compare new people with other projecte
 not with the scores of the fit, on any axis where the factor is not close to 1. More people in the fit
 bring it closer to 1.
 
-`python3 benches/projection_accuracy.py` measures both on made-up people.
+`python3 benches/projection_accuracy.py` measures both on made-up people. Its tables here are from commit
+2fc92ecb and seed 1: 2,400 people of twelve populations fitted at 20,000 variants, and 1,200 other
+people of the same populations projected from a `.bed`.
+
+What missing calls do to the same 1,200 people. *Moved by* is how far, in spreads among people of one
+population, and the column after it is `√(f/(1−f))`. *Slope* is 1 where nothing pulls them.
+
+| calls missing | moved by | if no sites were linked | slope | `noise_factor` | own population nearest |
+|---:|---:|---:|---:|---:|---:|
+| 5 % | 0.10 | 0.23 | 1.000 | 1.03 | 100.0 % |
+| 20 % | 0.22 | 0.50 | 0.999 | 1.12 | 99.9 % |
+| 60 % | 0.54 | 1.22 | 1.003 | 1.60 | 100.0 % |
+
+What shrinkage does to them with all of their calls. PC1 to PC3 part four groups that are far apart, and
+PC4 to PC11 the close populations within each. *Scale of new people* is the factor itself, measured
+between where the fitted and the new people of each population are on average.
+
+| people fitted | axes | variance of each | scale of new people | `1 − noise/variance` |
+|---:|---|---:|---:|---:|
+| 600 | PC1 to PC3 | 3.91 % | 0.96 | 0.96 |
+| 600 | PC4 to PC11 | 0.28 % | 0.39 | 0.49 |
+| 2,400 | PC1 to PC3 | 3.79 % | 0.99 | 0.99 |
+| 2,400 | PC4 to PC11 | 0.16 % | 0.73 | 0.76 |
+
+Real people differ from these: their linkage reaches further, some are relatives, and calls go missing
+in stretches. None of that is measured here.
 
 **Matching.** A record is a model variant when it has the same chromosome (under
 any of its usual names), position and two alleles, in either order and on either
