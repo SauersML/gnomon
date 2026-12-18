@@ -10,7 +10,7 @@ and `gnomon infer` writes that of the new people to results/risk.predictions.tsv
 
 Run the same command again after an interruption: gnomon gives a file its name only once it is complete,
 so a step whose file is there is skipped. The folder remembers its inputs and refuses others.
-Needs gnomon and nothing beyond Python's own library.
+Needs gnomon and Python 3.6 or newer, nothing else.
 """
 import argparse
 import array
@@ -47,7 +47,7 @@ def read_scores(path, name):
                 header = cells  # the last of these lines names the columns
             else:
                 rows.append(cells)
-    names = [column.removesuffix("_AVG") for column in header if column.endswith("_AVG")]
+    names = [column[:-len("_AVG")] for column in header if column.endswith("_AVG")]
     if name is None and len(names) == 1:
         name = names[0]
     if name not in names:
@@ -109,6 +109,19 @@ def join(prefix, args, extra):
     print(f"{prefix}.tsv: {len(kept)} people; {len(left_out)} left out, see {prefix}.left_out.tsv", flush=True)
 
 
+def compare_scores(train, new, score):
+    """Warns where the genotypes of the two groups lack different parts of a score: that alone moves the scores."""
+    lost = []
+    for prefix in (train, new):
+        with open(prefix + ".matched.tsv", newline="") as file:
+            lost.append({row["#score"]: float(row["unmatched_weight_share"]) for row in csv.DictReader(file, delimiter="\t")})
+    for name in lost[0]:
+        cohort, others = (f"{group[name]:.1%}" for group in lost)
+        if score in (None, name) and cohort != others:
+            print(f"Warning: of the weight of {name}, {cohort} is lost in the cohort and {others} in the new people. "
+                  "Their risks are off by what that does to the score. Use genotypes with the same variants for both", flush=True)
+
+
 def files_of(name):
     """Size and time of every file that an argument stands for: enough to notice that one was replaced."""
     if os.path.isdir(name):
@@ -139,7 +152,7 @@ def main():
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
-    version = subprocess.run([args.gnomon, "--version"], capture_output=True, text=True, check=True).stdout.strip()
+    version = subprocess.check_output([args.gnomon, "--version"], universal_newlines=True).strip()
     inputs = {name: [value, files_of(str(value))] for name, value in vars(args).items() if name != "out"}
     inputs["version of gnomon"] = version
     record = Path(args.out, "inputs.json")
@@ -147,7 +160,7 @@ def main():
         before = json.loads(record.read_text())
         changed = [name for name in inputs if inputs[name] != before.get(name)]
         if changed:
-            raise SystemExit(f"{args.out} was made with another {', '.join(changed)}. Name a new --out, or go back to the old input")
+            raise SystemExit(f"{args.out} was made from other inputs ({', '.join(changed)}). Name a new --out, or go back to the old ones")
     record.write_text(json.dumps(inputs, indent=1) + "\n")
 
     def step(result, *command):
@@ -165,6 +178,7 @@ def main():
         step(prefix + ".projection_scores.metadata.json", "project", genotypes, "--model", args.pca_model, *build, "--out", prefix)
         step(prefix + ".sex.tsv", "sex", genotypes, *build, "--out", prefix)
         join(prefix, args, read_table(table) if table else None)
+    compare_scores(os.path.join(args.out, "train"), os.path.join(args.out, "new"), args.score)
     risk = os.path.join(args.out, "risk")
     covariates = ["--covariates", args.covariates] if args.covariates else []
     step(risk + ".model.json", "train", os.path.join(args.out, "train.tsv"), "--num-pcs", str(args.num_pcs), *covariates, "--out", risk)

@@ -27,13 +27,16 @@ python3 check.py results/risk.predictions.tsv demo/new.outcomes.tsv --by ancestr
 
 ## With your own data
 
-Replace the files. Two things are different:
+Replace the files. Three things are different:
 
 - **The axes of ancestry.** Skip `gnomon fit` and take a built-in model, such as
   `--pca-model hwe_1kg_hgdp_gsa_v3`, so that both groups are placed on the same published axes.
   [map/README.md](../../map/README.md) lists the models. Don't fit the axes on the training cohort
   itself: the people of a fit lie further out on its axes than others like them.
 - **The score** may be a PGS Catalog ID: `--scores PGS000018`.
+- **The variants.** Where the genotypes of the two groups lack different variants of the score, their scores
+  cannot be compared. `risk.py` warns when the two lose different shares of the score's weight. Use the
+  same chip or the same imputation for both.
 
 The outcomes are a table with `sample_id`, as in the genotypes, and `phenotype` (0 or 1, or a
 measured trait). For the risk between two ages it has `age_entry`, `age_exit`, `event_target` and
