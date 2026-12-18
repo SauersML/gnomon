@@ -16,6 +16,7 @@ use faer::{Conj, Mat, MatRef, Par};
 use pairs::{LdPairRow, LdVariantCodes, dot, ld_pair_r2};
 use rayon::prelude::*;
 use std::collections::VecDeque;
+use std::error::Error;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -198,14 +199,18 @@ impl FitOptions {
     }
 }
 
-pub(super) fn compute_stats_and_ld_weights<S: VariantBlockSource>(
+pub(super) fn compute_stats_and_ld_weights<S>(
     source: &mut S,
     block_capacity: usize,
     windows: LdWindows,
     n_variants_hint: usize,
     progress: Progress,
     par: Par,
-) -> Result<(VariantStatistics, LdWeights), HwePcaError> {
+) -> Result<(VariantStatistics, LdWeights), HwePcaError>
+where
+    S: VariantBlockSource + Send,
+    S::Error: Error + Send + Sync + 'static,
+{
     let n_samples = source.n_samples();
     let mut statistics = VariantStatistics::default();
 
@@ -215,7 +220,9 @@ pub(super) fn compute_stats_and_ld_weights<S: VariantBlockSource>(
 
     let mut stream = LdWeightStream::new(n_samples, windows.clone());
 
-    source.reset().map_err(HwePcaError::from_source)?;
+    source
+        .reset()
+        .map_err(|err| HwePcaError::Source(Box::new(err)))?;
 
     // A packed hard-call view already holds what this pass needs: the planes
     // the pair kernels count, and integer moments the allele statistics are

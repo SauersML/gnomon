@@ -34,12 +34,6 @@ impl fmt::Display for HwePcaError {
 
 impl Error for HwePcaError {}
 
-impl HwePcaError {
-    pub(super) fn from_source(error: impl Error + Send + Sync + 'static) -> Self {
-        Self::Source(Box::new(error))
-    }
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct HweScaler {
     pub(super) frequencies: Vec<f64>,
@@ -181,28 +175,24 @@ fn finite_moments(column: ColRef<'_, f64>) -> (f64, f64, usize) {
     (sum, sum_sq, calls)
 }
 
-/// The sum of `terms` in order, each rounding error carried into the next (Kahan).
-pub(super) fn compensated_sum(terms: impl Iterator<Item = f64>) -> f64 {
-    let mut sum = 0.0f64;
-    let mut compensation = 0.0f64;
-    for term in terms {
-        let adjusted = term - compensation;
-        let next = sum + adjusted;
-        compensation = (next - sum) - adjusted;
-        sum = next;
-    }
-    sum
-}
-
 pub(super) fn weighted_standardized_frobenius_sq(
     standardized_sums_sq: &[f64],
     ld_weights: Option<&[f64]>,
 ) -> f64 {
-    let squares = standardized_sums_sq.iter().enumerate();
-    compensated_sum(squares.map(|(variant, &sum_sq)| {
-        let weight = ld_weights.map_or(1.0, |weights| weights[variant]);
-        sum_sq * weight * weight
-    }))
+    let mut total = 0.0f64;
+    let mut compensation = 0.0f64;
+    for (variant, &sum_sq) in standardized_sums_sq.iter().enumerate() {
+        let weight = ld_weights
+            .and_then(|weights| weights.get(variant))
+            .copied()
+            .unwrap_or(1.0);
+        let term = sum_sq * weight * weight;
+        let adjusted = term - compensation;
+        let next = total + adjusted;
+        compensation = (next - total) - adjusted;
+        total = next;
+    }
+    total
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -303,6 +293,13 @@ impl HwePcaModel {
     /// [`HwePcaModel::variant_loadings`] scaled back up by `Σ` is the
     /// cross-product `Xᵀ·sample_basis()`, and `explained_variance()[i]` is
     /// exactly `σ_i²/(n−1)`.
+    ///
+    /// There was a second accessor here for the "canonical" values, because a
+    /// post-fit rescaling of the loadings multiplied these and left the
+    /// eigenvalues alone, breaking that last identity and forcing two
+    /// incompatible answers to the same question to coexist. The final
+    /// Rayleigh-Ritz rotation removed the need for the rescaling, and with it
+    /// the need for the second answer.
     pub fn singular_values(&self) -> &[f64] {
         &self.singular_values
     }

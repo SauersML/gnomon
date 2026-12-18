@@ -5,16 +5,17 @@ use super::genotypes::{HardCallPacked, VariantBlockSource};
 use rayon::prelude::*;
 use std::convert::Infallible;
 
-/// The four calls of every packed byte: codes 0, 2 and 3 are dosages 0, 1 and
-/// 2, and code 1 is a missing call.
+/// The copies that a packed code says: code 1 is a missing call.
+pub(crate) const COPIES: [f64; 4] = [0.0, f64::NAN, 1.0, 2.0];
+
+/// The four calls of every packed byte.
 static CALLS: [[f64; 4]; 256] = {
-    let dosages = [0.0, f64::NAN, 1.0, 2.0];
     let mut table = [[0.0; 4]; 256];
     let mut byte = 0;
     while byte < 256 {
         let mut lane = 0;
         while lane < 4 {
-            table[byte][lane] = dosages[(byte >> (2 * lane)) & 0b11];
+            table[byte][lane] = COPIES[(byte >> (2 * lane)) & 0b11];
             lane += 1;
         }
         byte += 1;
@@ -44,9 +45,15 @@ pub(crate) fn pack_calls(bytes: &mut [u8], dosages: &[f64]) -> bool {
     true
 }
 
-fn unpack_calls(bytes: &[u8], dosages: &mut [f64]) {
-    for (byte, dosages) in bytes.iter().zip(dosages.chunks_mut(4)) {
-        dosages.copy_from_slice(&CALLS[usize::from(*byte)][..dosages.len()]);
+/// Writes the calls of the first `dosages.len()` people of a packed row.
+pub(crate) fn unpack_calls(bytes: &[u8], dosages: &mut [f64]) {
+    let (fours, rest) = dosages.as_chunks_mut::<4>();
+    let (whole, last) = bytes.split_at(fours.len());
+    for (four, &byte) in fours.iter_mut().zip(whole) {
+        *four = CALLS[usize::from(byte)];
+    }
+    if !rest.is_empty() {
+        rest.copy_from_slice(&CALLS[usize::from(last[0])][..rest.len()]);
     }
 }
 
@@ -219,6 +226,18 @@ mod tests {
         assert_eq!(lhs.len(), rhs.len());
         for (lhs, rhs) in lhs.iter().zip(rhs) {
             assert!(lhs == rhs || lhs.is_nan() && rhs.is_nan(), "{lhs} {rhs}");
+        }
+    }
+
+    /// A row is unpacked for as many people as are asked for, whatever its last byte holds past them.
+    #[test]
+    fn a_packed_row_gives_the_calls_of_its_people() {
+        let bytes = [0b00_01_10_11, 0b11_10_01_00, 0b01_11_00_10];
+        let copies = [2.0, 1.0, f64::NAN, 0.0, 0.0, f64::NAN, 1.0, 2.0, 1.0, 0.0, 2.0, f64::NAN];
+        for people in 1..=copies.len() {
+            let mut unpacked = vec![-1.0; people];
+            unpack_calls(&bytes[..people.div_ceil(4)], &mut unpacked);
+            assert_same(&unpacked, &copies[..people]);
         }
     }
 

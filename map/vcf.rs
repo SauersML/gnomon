@@ -6,11 +6,8 @@
 //! places that an earlier pass kept.
 
 use super::genotypes::VariantBlockSource;
-use super::io::{
-    SampleRecord, SelectionOutcome, SelectionPlan, VariantIoError, decode_plink_variant, decode_table,
-    selected_model_key,
-};
-use super::output::default_output_path;
+use super::io::{SampleRecord, Selecting, SelectionOutcome, SelectionPlan, VariantIoError, selected_model_key};
+use super::store::unpack_calls;
 use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::calls::{CallSource, Calls, Chrom, Locus, Positions, Progress, SiteBatch, Unit, VariantCalls};
 use crate::pipeline_error::PipelineError;
@@ -99,10 +96,6 @@ impl VcfLikeDataset {
         &self.samples
     }
 
-    pub fn n_samples(&self) -> usize {
-        self.samples.len()
-    }
-
     /// How many variants the files hold, once a pass has counted them.
     pub fn variant_count_hint(&self) -> Option<usize> {
         let loci = self.files.loci.get()?;
@@ -115,10 +108,6 @@ impl VcfLikeDataset {
         loci.map(|(chrom, positions)| (chrom.clone(), positions.len()))
     }
 
-    pub fn n_variants(&self) -> usize {
-        self.variant_count_hint().unwrap_or(0)
-    }
-
     pub fn input_path(&self) -> &Path {
         &self.input_path
     }
@@ -126,10 +115,6 @@ impl VcfLikeDataset {
     /// The files, to read them other than in blocks.
     pub(crate) fn calls(&self) -> VariantCalls {
         self.files.calls()
-    }
-
-    pub fn output_path(&self, filename: &str) -> PathBuf {
-        default_output_path(&self.input_path, filename)
     }
 
     /// Gives `visit` the key of every variant in the order of the files, without reading any calls.
@@ -154,26 +139,9 @@ impl VcfLikeDataset {
     }
 
     pub fn select_variants(&self, filter: &VariantFilter) -> Result<VariantSelection, VariantIoError> {
-        let (mut indices, mut keys, mut match_kinds) = (Vec::new(), Vec::new(), Vec::new());
-        let mut matched = HashSet::new();
-        let mut index = 0;
-        self.for_each_key(|key| {
-            if let Some((kind, requested)) = filter.match_key(&key)
-                && matched.insert(requested.clone())
-            {
-                indices.push(index);
-                keys.push(selected_model_key(kind, &requested, key));
-                match_kinds.push(kind);
-            }
-            index += 1;
-        })?;
-        Ok(VariantSelection {
-            indices,
-            keys,
-            match_kinds,
-            missing: filter.missing_keys(&matched),
-            requested_unique: filter.requested_unique(),
-        })
+        let mut selecting = Selecting::new(filter);
+        self.for_each_key(|key| selecting.see(key))?;
+        Ok(selecting.finish())
     }
 
     pub fn block_source(&self) -> Result<VcfLikeVariantBlockSource, VariantIoError> {
@@ -545,7 +513,7 @@ pub(super) fn write_copies(batch: &SiteBatch<'_>, row: usize, swapped: bool, uni
     let people = copies.len();
     match &batch.calls {
         Calls::Hard { bytes, stride } => {
-            decode_plink_variant(&bytes[row * stride..][..*stride], copies, people, decode_table());
+            unpack_calls(&bytes[row * stride..][..*stride], copies);
         }
         Calls::Dosed { digits } => {
             for (copies, &digits) in copies.iter_mut().zip(&digits[row * people..]) {

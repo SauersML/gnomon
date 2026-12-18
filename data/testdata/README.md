@@ -5,7 +5,7 @@ generated with strong linkage disequilibrium so that `plink2 --make-pgen`
 emits mostly LD-compressed PGEN records (record types 2 and 3 account for
 ~97% of the file). Those record types are the ones that decode incorrectly
 if a reader assumes a strictly sequential pass, so they are what the
-`score/tests/pgen_parity.rs` parity tests need in order to be meaningful.
+tests of `shared/calls/numbered.rs` read in every order.
 
 Regenerate with `scripts/gen_pgen_fixture.py`, then:
 

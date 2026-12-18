@@ -867,13 +867,9 @@ fn subset_samples(
     keep_indices: Option<&[usize]>,
 ) -> Result<SampleSubsetSource<DatasetBlockSource>, MapDriverError> {
     match (source, keep_indices) {
-        (DatasetBlockSource::Plink(mut source), Some(indices)) => {
-            source
-                .select_samples(indices.to_vec())
-                .map_err(GenotypeIoError::from)?;
-            Ok(SampleSubsetSource::passthrough(DatasetBlockSource::Plink(
-                source,
-            )))
+        (DatasetBlockSource::Fileset(mut source), Some(indices)) => {
+            source.select_samples(indices.to_vec()).map_err(GenotypeIoError::from)?;
+            Ok(SampleSubsetSource::passthrough(DatasetBlockSource::Fileset(source)))
         }
         (source, Some(indices)) => Ok(SampleSubsetSource::new(source, indices.to_vec())?),
         (source, None) => Ok(SampleSubsetSource::passthrough(source)),
