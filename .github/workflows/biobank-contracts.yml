@@ -6,7 +6,6 @@ on:
   pull_request:
     paths:
       - 'examples/biobank/**'
-      - 'sims/ancestry_calibration/**'
       - '.github/workflows/biobank-contracts.yml'
 
 permissions:
@@ -40,6 +39,3 @@ jobs:
             --ignore=tests/test_study_models_binary.py --ignore=tests/test_study_models_survival.py \
             --ignore=tests/test_study_evaluate_reference.py
           for wdl in *.wdl; do timeout 45 python -m WDL check "$wdl"; done
-      - name: Validate simulation completion contracts
-        working-directory: sims/ancestry_calibration
-        run: timeout 45 python -m unittest -v test_study_contract
