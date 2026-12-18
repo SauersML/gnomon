@@ -27,7 +27,7 @@ use crate::reader::index::{Place, join};
 use crate::reader::records::{Layout, bcf_record_len, line_ends, read_u32};
 use crate::reader::{VariantFile, check_same_samples};
 use crate::score::reference::Reference;
-use crate::score::site::{DATA_FIELDS, names_no_alternate};
+use crate::score::site::{DATA_FIELDS, UNSEEN, names_no_alternate};
 use crate::variant_header::has_phred_gp;
 use memchr::{memchr, memchr_iter, memmem, memrchr};
 use rayon::prelude::*;
@@ -542,15 +542,17 @@ impl<'p> PartReader<'p> {
     }
 
     /// Adds the rows of a record, one for each of `alts` or, for a record without any, one whose
-    /// second allele is `.`. Gives how many there are.
+    /// second allele is [`UNSEEN`]. That is also the name of an ALT that stands for every allele the
+    /// record does not name, unless the pass is for calls alone. Gives how many there are.
     fn add<'a>(&mut self, pos: u32, first: &str, alts: impl Iterator<Item = &'a str> + Clone) -> usize {
+        let hard = self.pass.hard;
         let part = &mut self.part;
-        let none = alts.clone().next().is_none().then_some(".");
+        let none = alts.clone().next().is_none().then_some(UNSEEN);
         let start = part.pos.len();
         for alt in alts.chain(none) {
             part.leads.push(part.pos.len() == start);
             part.pos.push(pos);
-            part.alleles.push(first, alt);
+            part.alleles.push(first, if !hard && names_no_alternate(alt) { UNSEEN } else { alt });
         }
         let rows = part.pos.len() - start;
         part.runs.last_mut().expect("the record's chromosome has a run").rows += rows;
@@ -558,8 +560,9 @@ impl<'p> PartReader<'p> {
     }
 
     /// Reads the calls of a record at `pos`, which failed `filters`, for its `rows`, which were added
-    /// last, and gives what they lack. With `names_none` the record names no ALT, and a copy of one is
-    /// a copy of any allele there is, unless the pass is for calls alone.
+    /// last, and gives what they lack. With `names_none` the record names no ALT. A copy of an
+    /// [`UNSEEN`] ALT may be one of any allele, so the call is missing in that row, unless the pass is
+    /// for calls alone.
     fn fill(
         &mut self,
         pos: u32,
@@ -570,13 +573,15 @@ impl<'p> PartReader<'p> {
         columns: &impl Columns,
     ) -> Result<Missing, String> {
         let Pass { people, hard, dosages, failed_missing, .. } = *self.pass;
-        let one_allele = names_none && !hard;
         let dropped = failed_missing && !filters.is_empty();
         let dosed = !dropped && !hard && columns.dosed();
         if dosed && !dosages {
             return Err("it has a DS or a GP, which no header lists; add its ##FORMAT line".to_string());
         }
-        let calls = &mut self.part.calls;
+        let part = &mut self.part;
+        let (alleles, calls) = (&part.alleles, &mut part.calls);
+        let before = alleles.len() - rows;
+        let unseen = (0..rows).filter(|row| !hard && alleles.get(before + row).1 == UNSEEN);
         let mut missing = Missing { filters: filters.to_string(), ..Missing::default() };
         let asked = if names_none { DATA_FIELDS.len() } else { 1 };
         // Without an ALT the one value of a GP is 0 for certain where a file writes phred scores.
@@ -594,7 +599,8 @@ impl<'p> PartReader<'p> {
             let odd = columns.doses(Rule::new(shape.alts, self.number, pos), people, row)?;
             (missing.beyond, missing.shares) = (odd.beyond, odd.shares);
             missing.without_data = columns.without_data(people, asked, odd.zeros && several)?;
-            if one_allele {
+            for one in unseen {
+                let row = &mut row[one * people..][..people];
                 row.iter_mut().filter(|digits| **digits > 0).for_each(|digits| *digits = i32::MIN);
             }
             for &person in &missing.without_data {
@@ -613,8 +619,8 @@ impl<'p> PartReader<'p> {
                 missing.beyond = columns.codes(shape, row)?;
                 missing.without_data = columns.without_data(people, asked, several)?;
             }
-            if one_allele && !dropped {
-                for codes in row.iter_mut() {
+            for one in unseen {
+                for codes in &mut row[one * shape.stride()..][..shape.stride()] {
                     let copies = *codes & 0b1010_1010;
                     *codes = *codes & !(copies | copies >> 1) | copies >> 1;
                 }
@@ -684,7 +690,7 @@ impl<'p> PartReader<'p> {
         };
         let columns = VcfColumns { format, columns: rest.unwrap_or_default(), without_gp: self.without_gp };
         let failed_filters = filters::failed(text(filter.unwrap_or(b"."))?);
-        let rows = self.add(position, first, alts.filter(|_| !one_allele));
+        let rows = self.add(position, first, alts);
         let missing = self
             .fill(position, failed_filters, rows, shape, names_none, &columns)
             .map_err(|problem| format!("{chrom}:{pos}: {problem}"))?;
@@ -751,9 +757,10 @@ impl<'p> PartReader<'p> {
             failed_filters.extend(Some(filters::failed(name)).filter(|name| !name.is_empty()));
         }
         let series = usize::from(fixed[23]);
-        let columns = BcfColumns { series, found: Series::find(calls, series, people, keys).map_err(|err| at_site(&err))? };
+        let columns =
+            BcfColumns { series, found: Series::find(calls, series, people, keys).map_err(|err| at_site(&err))? };
         let shape = self.shape(alts.len());
-        let rows = self.add(pos, first, alts.iter().copied().filter(|_| !one_allele));
+        let rows = self.add(pos, first, alts.iter().copied());
         let missing = self
             .fill(pos, &failed_filters.join(";"), rows, shape, names_none, &columns)
             .map_err(|err| at_site(&err))?;

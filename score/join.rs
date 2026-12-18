@@ -344,7 +344,9 @@ impl<'w> Join<'w> {
                 let (effect, other) = &pairs[weight.pair as usize];
                 std::iter::once((&**effect, &**other)).chain(self.pairs.turned(weight.pair))
             });
-            let one_allele = add_row(&mut written, record, batch.alleles.get(row), named);
+            let of_record = rows.clone().filter(|&other| batch.record[other] as usize == record);
+            let own = of_record.map(|other| batch.alleles.get(other).1);
+            let one_allele = add_row(&mut written, record, batch.alleles.get(row), own, named);
             sources.resize(written.len(), (row, one_allele));
         }
         let site = Site::new(&written, declared);

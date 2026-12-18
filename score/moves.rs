@@ -88,7 +88,10 @@ impl Sites {
     }
 
     /// The rows at a position: the record of each, its alleles, and whether the first is declared the REF.
-    pub(crate) fn rows(&self, (chromosome, position): (u8, u32)) -> impl Iterator<Item = (usize, (&str, &str), bool)> {
+    pub(crate) fn rows(
+        &self,
+        (chromosome, position): (u8, u32),
+    ) -> impl Iterator<Item = (usize, (&str, &str), bool)> + Clone {
         self.0.get(&chromosome).into_iter().flat_map(move |batch| {
             let start = batch.pos.partition_point(|&before| before < position);
             let rows = (start..batch.len()).take_while(move |&row| batch.pos[row] == position);
@@ -100,7 +103,9 @@ impl Sites {
     fn site<'s>(&'s self, key: (u8, u32), pairs: impl Iterator<Item = Alleles<'s>> + Clone) -> Option<Site<'s>> {
         let (mut written, mut all_declared) = (Vec::new(), true);
         for (record, alleles, declared) in self.rows(key) {
-            add_row(&mut written, record, alleles, pairs.clone());
+            let of_record = self.rows(key).filter(move |&(other, ..)| other == record);
+            let own = of_record.map(|(_, (_, second), _)| second);
+            add_row(&mut written, record, alleles, own, pairs.clone());
             all_declared &= declared;
         }
         (!written.is_empty()).then(|| Site::new(&written, all_declared))

@@ -88,12 +88,15 @@ pub(crate) const DATA_FIELDS: [&str; 4] = ["DP", "MIN_DP", "GQ", "RGQ"];
 
 /// The alleles a row holding `known` alone stands for beside it: each allele that `rows`, the
 /// (effect, other) alleles of the score rows at its position, put there, once, or [`UNSEEN`] when
-/// they put none.
+/// they put none. The alleles its record names itself, `own`, have rows already and are not among them.
 pub(crate) fn unseen_alleles<'r>(
     known: &'r str,
+    own: impl Iterator<Item = &'r str> + Clone,
     rows: impl Iterator<Item = (&'r str, &'r str)> + Clone,
 ) -> impl Iterator<Item = &'r str> {
-    let named = rows.filter_map(move |(effect, other)| unseen_allele(known, effect, other));
+    let named = rows
+        .filter_map(move |(effect, other)| unseen_allele(known, effect, other))
+        .filter(move |&allele| own.clone().all(|other| other != allele));
     let earlier = named.clone();
     let mut distinct = named
         .enumerate()
@@ -130,20 +133,22 @@ pub(crate) fn unseen_allele<'r>(known: &str, effect_allele: &'r str, other_allel
 }
 
 /// Adds to `written` the row of `record` with these `alleles`, or, where it holds one allele alone, the
-/// rows it stands for beside the score rows `named` at its position. Says whether it holds one alone.
+/// rows it stands for beside the score rows `named` at its position, other than those of the alleles in
+/// the record's `own` rows. Says whether it holds one alone.
 pub(crate) fn add_row<'r>(
     written: &mut Vec<(usize, &'r str, &'r str)>,
     record: usize,
     alleles: (&'r str, &'r str),
+    own: impl Iterator<Item = &'r str> + Clone,
     named: impl Iterator<Item = (&'r str, &'r str)> + Clone,
 ) -> bool {
     match alleles {
         (UNSEEN, known) if known != UNSEEN => {
-            written.extend(unseen_alleles(known, named).map(|allele| (record, allele, known)));
+            written.extend(unseen_alleles(known, own, named).map(|allele| (record, allele, known)));
             true
         }
         (known, UNSEEN) if known != UNSEEN => {
-            written.extend(unseen_alleles(known, named).map(|allele| (record, known, allele)));
+            written.extend(unseen_alleles(known, own, named).map(|allele| (record, known, allele)));
             true
         }
         (first, second) => {
@@ -742,7 +747,7 @@ mod tests {
     #[test]
     fn a_row_holding_one_allele_stands_for_each_allele_score_rows_put_beside_it() {
         let beside = |known: &'static str, rows: &[(&'static str, &'static str)]| {
-            unseen_alleles(known, rows.iter().copied()).collect::<Vec<_>>()
+            unseen_alleles(known, std::iter::empty(), rows.iter().copied()).collect::<Vec<_>>()
         };
         // Whichever side the score counts, and once however many rows name it.
         assert_eq!(beside("A", &[("A", "G"), ("G", "A"), ("T", "A"), ("AT", "GT")]), ["G", "T"]);
@@ -758,6 +763,16 @@ mod tests {
         assert_eq!(row_side("A", ".", "A", UNSEEN), Some(true));
         assert_eq!(row_side("G", ".", "A", UNSEEN), None);
         assert_eq!(beside(UNSEEN, &[("A", "G"), ("A", ".")]), [UNSEEN]);
+    }
+
+    #[test]
+    fn an_open_row_does_not_stand_for_an_allele_its_record_names() {
+        let rows = [("A", "G"), ("T", "A")];
+        for (own, expected) in [(["G", UNSEEN], "T"), (["T", UNSEEN], "G")] {
+            let mut written = vec![(0, "A", own[0])];
+            assert!(add_row(&mut written, 0, ("A", UNSEEN), own.into_iter(), rows.into_iter()));
+            assert_eq!(written, [(0, "A", own[0]), (0, "A", expected)]);
+        }
     }
 
     #[test]

@@ -318,6 +318,38 @@ fn records_of_the_reference_alone_are_calls() {
     }
 }
 
+/// Beside a named ALT, one that stands for any other allele says who has none of the model's
+/// allele, and leaves open whether a copy of it is one. The named ALT's own calls stay.
+#[test]
+fn an_open_alt_beside_a_named_one_is_a_call_of_the_models_allele() {
+    let fixture = Fixture::new(snps(VARIANTS));
+    let calls = cohort(4, VARIANTS, 2);
+    let project = |name: &str, sites: [&str; 2]| {
+        let path = fixture.vcf(name, &calls, |at, reference, alternate, own| match at % 10 {
+            0 => Some(format!("{reference}\t{}", sites[0])),
+            5 => Some(format!("{reference}\t{}", sites[1])),
+            _ => diploid(at, reference, alternate, own),
+        });
+        fixture.project(&path).unwrap()
+    };
+    let expected = project(
+        "expected.vcf",
+        [
+            "G\t.\t.\t.\tGT\t0/0\t0/0\t0/0\t./.",
+            "G\t.\t.\t.\tGT\t0/0\t0/1\t1/1\t0/0",
+        ],
+    );
+    let found = project(
+        "open.vcf",
+        [
+            "C,<NON_REF>\t.\t.\t.\tGT\t0/0\t0/1\t1/1\t0/2",
+            "G,<NON_REF>\t.\t.\t.\tGT\t0/0\t0/1\t1/1\t0/2",
+        ],
+    );
+    assert_eq!(found.scores, expected.scores);
+    assert_eq!(found.quality, expected.quality);
+}
+
 /// A gVCF gives the reference calls between its variants as blocks, whichever allele
 /// of the model the reference is. A block without reads says nothing, whatever it calls.
 #[test]
