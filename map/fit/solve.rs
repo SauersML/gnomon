@@ -79,7 +79,7 @@ where
 }
 
 /// The covariance itself, for a cohort small enough that forming it was less work.
-pub(super) struct FormedCovariance(Mat<f64>);
+pub(super) struct FormedCovariance(pub(super) Mat<f64>);
 
 impl BlockOperator for FormedCovariance {
     type Error = HwePcaError;
@@ -158,7 +158,7 @@ fn packed_view_lost() -> HwePcaError {
 }
 
 /// What the solver is run with for `components` axes of an operator of dimension `dim`.
-fn solver_params(components: usize, dim: usize, max_passes: Option<usize>) -> BlockKrylovParams {
+pub(super) fn solver_params(components: usize, dim: usize, max_passes: Option<usize>) -> BlockKrylovParams {
     let mut params = BlockKrylovParams::auto(components, dim, krylov_basis_budget_bytes());
     if let Some(max_passes) = max_passes {
         params.max_passes = max_passes.max(params.min_passes);

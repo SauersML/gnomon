@@ -19,7 +19,7 @@ use faer::{Mat, MatRef, Par, unzip, zip};
 use ld::{LdConfig, compute_stats_and_ld_weights};
 use solve::{
     Eigenpairs, FormedCovariance, compute_covariance_eigenpairs, compute_sample_side_eigenpairs,
-    leading_eigenpairs, rotate_columns,
+    leading_eigenpairs, rotate_columns, solver_params,
 };
 use std::error::Error;
 use std::sync::Arc;
