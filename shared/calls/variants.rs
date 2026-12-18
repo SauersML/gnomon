@@ -21,7 +21,7 @@ use crate::bcf_genotypes::{Cursor, GenotypeSeries, Series};
 use crate::filters::{self, FailedFilters};
 use crate::pipeline_error::PipelineError;
 use crate::reader::index::{Place, join};
-use crate::reader::records::{Layout, bcf_record_len, line_ends, parts, read_u32};
+use crate::reader::records::{Layout, bcf_record_len, line_ends, read_u32};
 use crate::reader::{VariantFile, check_same_samples};
 use crate::score::reference::Reference;
 use crate::score::site::{DATA_FIELDS, names_no_alternate};
@@ -102,17 +102,17 @@ pub struct VariantCalls {
 struct Marks {
     /// The chromosomes in the order of the file, one for each run of records.
     runs: Vec<Chrom>,
-    marks: Vec<Mark<Place>>,
+    marks: Vec<Mark>,
 }
 
 /// A record whose place is kept, which each run starts with.
 #[derive(Clone, Copy)]
-struct Mark<P> {
+struct Mark {
     run: usize,
     pos: u32,
     /// The last position that this record or one ahead of the next mark gives calls for.
     reach: u32,
-    place: P,
+    place: Place,
 }
 
 impl Marks {
@@ -324,9 +324,11 @@ struct Block {
     missing: Missing,
 }
 
-/// What one part of a batch of records holds.
+/// What one run of a file's records holds.
 #[derive(Default)]
 struct Part {
+    /// How many bytes of the file come ahead of it, if that is known.
+    from: u64,
     runs: Vec<Run>,
     /// Where the rows lie, in a pass for the loci alone. What follows is empty there.
     loci: Vec<Locus>,
@@ -342,8 +344,9 @@ struct Part {
     without_data: LeftOut,
     failed_filters: FailedFilters,
     blocks: Vec<Block>,
-    /// Records to keep the places of, each by where it starts in the part.
-    marks: Vec<Mark<usize>>,
+    /// Records to keep the places of, and whether one of them has none.
+    marks: Vec<Mark>,
+    unplaced: bool,
 }
 
 /// Records of one chromosome that follow one another.
@@ -360,6 +363,8 @@ struct PartReader<'p> {
     pass: &'p Pass<'p>,
     /// Whether GP is not read, since the header calls it phred-scaled.
     without_gp: bool,
+    /// Gives the place in the file of a byte of the part.
+    place: &'p dyn Fn(usize) -> Option<Place>,
     part: Part,
     /// The chromosome of the last record as the file spells it, and the positions wanted on it.
     label: String,
@@ -401,11 +406,18 @@ impl Shape {
 }
 
 impl<'p> PartReader<'p> {
-    fn read(layout: Layout<'_>, text: &[u8], pass: &'p Pass<'p>, without_gp: bool) -> Result<Part, String> {
+    fn read(
+        layout: Layout<'_>,
+        text: &[u8],
+        pass: &'p Pass<'p>,
+        without_gp: bool,
+        place: &'p dyn Fn(usize) -> Option<Place>,
+    ) -> Result<Part, String> {
         let mut reader = Self {
             pass,
             without_gp,
-            part: Part::default(),
+            place,
+            part: Part { from: place(0).map_or(0, |place| place.block), ..Part::default() },
             label: String::new(),
             positions: &[],
             number: 0,
@@ -460,7 +472,10 @@ impl<'p> PartReader<'p> {
         run.last = pos;
         if self.pass.wanted.is_none() && offset >= self.next_mark {
             let run = self.part.runs.len() - 1;
-            self.part.marks.push(Mark { run, pos, reach: pos, place: offset });
+            match (self.place)(offset) {
+                Some(place) => self.part.marks.push(Mark { run, pos, reach: pos, place }),
+                None => self.part.unplaced = true,
+            }
             self.next_mark = offset + MARK_GAP;
         }
         Ok(self.pass.wanted.is_none() || self.positions.binary_search(&pos).is_ok())
@@ -469,8 +484,8 @@ impl<'p> PartReader<'p> {
     /// Finds the wanted positions that a record at `pos`, which names no ALT, gives its calls for as
     /// well: those after its REF, `first`, up to `last`.
     fn covers(&mut self, pos: u32, first: &str, last: u32) -> Result<Range<usize>, String> {
-        if self.pass.wanted.is_none() {
-            let mark = self.part.marks.last_mut().expect("a run starts with a mark");
+        // A run starts with a mark, unless there are none.
+        if let Some(mark) = self.part.marks.last_mut() {
             mark.reach = mark.reach.max(last);
         }
         let after = pos.saturating_add(first.len() as u32);
@@ -1526,14 +1541,13 @@ impl VariantCalls {
         Self { hard: true, ..self }
     }
 
-    /// Reads the files one after the other, giving `take` what each part of their records holds.
+    /// Reads the files one after the other, giving `take` what each run of their records holds.
     fn read(
         &mut self,
         pass: &Pass<'_>,
         mut take: impl FnMut(Part) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let names: Vec<String> = self.samples.iter().map(|sample| sample.iid.clone()).collect();
-        let tasks = rayon::current_num_threads().max(1) * 4;
         let mut order = Order::default();
         let mut before = 0u64;
         let mut phred: Vec<String> = Vec::new();
@@ -1548,24 +1562,21 @@ impl VariantCalls {
             let mut marks = pass.wanted.is_none().then(Marks::default);
             let without_gp = has_phred_gp(file.header());
             phred.extend(without_gp.then(|| path.display().to_string()));
-            file.for_each_batch(|layout, text, place| {
-                let read = place(0).map_or(0, |place| place.block);
-                self.progress.read.store(before.saturating_add(read), Ordering::Relaxed);
-                let ranges = parts(layout, text, tasks);
-                let read: Vec<Result<Part, String>> = ranges
-                    .par_iter()
-                    .map(|range| PartReader::read(layout, &text[range.clone()], pass, without_gp))
-                    .collect();
-                for (range, part) in ranges.iter().zip(read) {
+            file.for_each_run(
+                |layout, text, place| PartReader::read(layout, text, pass, without_gp, place),
+                |part| {
                     let part = part.map_err(|problem| failed(path, problem))?;
+                    self.progress.read.store(before.saturating_add(part.from), Ordering::Relaxed);
                     for run in &part.runs {
                         order.follow(run).map_err(|problem| failed(path, problem))?;
                     }
-                    marks = marks.take().and_then(|marks| marks.with(&part, |offset| place(range.start + offset)));
-                    take(part)?;
-                }
-                Ok(())
-            })?;
+                    match &mut marks {
+                        Some(marks) if !part.unplaced => marks.add(&part),
+                        marks => *marks = None,
+                    }
+                    take(part)
+                },
+            )?;
             if pass.wanted.is_none() {
                 *kept = marks;
             }
@@ -1630,23 +1641,15 @@ impl VariantCalls {
 }
 
 impl Marks {
-    /// These with those of `part`, the records after them, unless a record has no `place`.
-    fn with(mut self, part: &Part, place: impl Fn(usize) -> Option<Place>) -> Option<Self> {
+    /// Adds those of `part`, the records after them.
+    fn add(&mut self, part: &Part) {
         let Some(first) = part.runs.first() else {
-            return Some(self);
+            return;
         };
         let joins = self.runs.last() == Some(&first.chrom);
         let before = self.runs.len() - usize::from(joins);
         self.runs.extend(part.runs.iter().skip(usize::from(joins)).map(|run| run.chrom.clone()));
-        for mark in &part.marks {
-            self.marks.push(Mark {
-                run: before + mark.run,
-                pos: mark.pos,
-                reach: mark.reach,
-                place: place(mark.place)?,
-            });
-        }
-        Some(self)
+        self.marks.extend(part.marks.iter().map(|mark| Mark { run: before + mark.run, ..*mark }));
     }
 }
 
