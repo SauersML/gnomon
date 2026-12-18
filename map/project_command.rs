@@ -1,15 +1,13 @@
 //! `gnomon project`: reads a dataset's calls at a model's variants, places everyone
 //! on the model's axes, and writes the coordinates with their precision.
 
-use super::io::{
-    GenotypeDataset, PlinkIoError, ProjectionOutputPaths, VariantIoError, VariantLines,
-    create_projection_matrix_sink, save_projection_output_manifest,
-};
+use super::io::{GenotypeDataset, PlinkIoError, VariantIoError, VariantLines};
 use super::main::MapDriverError;
 use super::matching::{
     Alleles, Candidate, Conventions, Evidence, Listing, Match, Matcher, Strand, match_bim_lines,
     match_bim_text, resolve,
 };
+use super::output::{ProjectionOutputPaths, save_json, write_matrix};
 use super::prefit;
 use super::project::{BLOCK, PEOPLE, Projection, Projector, Rows};
 use super::projection_model::{ProjectionModel, triangle};
@@ -21,6 +19,7 @@ use crate::memory::memory_bytes;
 use crate::output::{ensure_output_writable, write_atomically};
 use crate::pipeline_error::PipelineError;
 use crate::shared::files::BedSource;
+use faer::Mat;
 use rayon::prelude::*;
 use std::io::Write;
 use std::ops::Range;
@@ -81,7 +80,7 @@ fn load_model(
 
 /// Projects everyone in a dataset, and returns the files written.
 pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, MapDriverError> {
-    crate::files::forget_remote_text();
+    crate::text::forget_remote_text();
     eprintln!("=== Sample projection into PCA space ===");
     crate::parallel::init_global_thread_pool();
     let dataset = GenotypeDataset::open_to_project(&request.genotype_path, request.genome_build)?;
@@ -126,7 +125,7 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
 
     let start = Instant::now();
     let (people, k) = (dataset.n_samples(), model.components());
-    let mut sink = create_projection_matrix_sink(&dataset, &scores_path, people, k, "scores")?;
+    let mut scores = Mat::<f64>::zeros(people, k);
     let mut quality = String::from("IID\tvariants_used\tmodel_variants\tnoise_factor\n");
     let mut constant = Vec::new();
     let mut undetermined = 0;
@@ -139,7 +138,6 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
             constant = genotypes.settle(&census, request.absent_is_reference)?;
         }
         let projection = projector.finish(&constant).map_err(refused)?;
-        let mut scores = sink.as_mat_mut()?;
         for (row, person) in group.clone().zip(projection.scores.chunks_exact(k)) {
             for (axis, &score) in person.iter().enumerate() {
                 scores[(row, axis)] = score;
@@ -177,7 +175,7 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
         );
     }
 
-    let scores_metadata = sink.finalize()?;
+    let scores_metadata = write_matrix(&scores_path, "scores", scores.as_ref(), dataset.samples())?;
     let quality_path = scores_path.with_extension("quality.tsv");
     write_atomically(&quality_path, |out| out.write_all(quality.as_bytes()))?;
     let outputs = ProjectionOutputPaths {
@@ -192,7 +190,7 @@ pub fn run_project(request: &ProjectRequest) -> Result<ProjectionOutputPaths, Ma
         outputs.quality.display()
     );
     if let Some(manifest) = &request.output_manifest {
-        save_projection_output_manifest(manifest, &outputs)?;
+        save_json(manifest, &outputs)?;
         eprintln!("Output manifest: {}", manifest.display());
     }
     Ok(outputs)
@@ -846,7 +844,7 @@ pub fn model_variant_keys_json(name: &str) -> Result<String, MapDriverError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::io::save_hwe_model_at;
+    use crate::map::output::save_hwe_model_at;
     use crate::map::projection_model::testing::{cohort, fitted, key, snps, uniform};
     use crate::map::variant_filter::VariantKey;
     use std::fs;

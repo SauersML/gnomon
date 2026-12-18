@@ -17,7 +17,7 @@
 //! | rows        | per variant: mean dosage, factor, then its `k` loadings     |
 
 use super::model::HwePcaModel;
-use super::io::{DatasetOutputError, load_model_from_path};
+use super::output::DatasetOutputError;
 use super::variant_filter::VariantKey;
 use crate::calls::{Chrom, Positions};
 use crate::output::write_atomically;
@@ -192,6 +192,15 @@ fn view<T: Copy>(bytes: &[u8]) -> &[T] {
     values
 }
 
+/// Reads the fitted model stored as JSON at `path`.
+fn read_json(path: &Path) -> Result<HwePcaModel, DatasetOutputError> {
+    let file = File::open(path)?;
+    // SAFETY: a model is only ever replaced whole, by renaming over it. A slice parses
+    // much faster than a reader, which serde_json takes a byte at a time.
+    let text = unsafe { Mmap::map(&file) }?;
+    Ok(serde_json::from_slice(&text)?)
+}
+
 impl ProjectionModel {
     /// Lays out a fitted model in memory.
     pub fn from_fit(model: &HwePcaModel) -> Result<Self, DatasetOutputError> {
@@ -209,7 +218,7 @@ impl ProjectionModel {
         if let Some(model) = Self::open(&cache, identity) {
             return Ok(model);
         }
-        let image = Self::layout(&load_model_from_path(path)?, identity)?;
+        let image = Self::layout(&read_json(path)?, identity)?;
         Self::store(&cache, image)
     }
 

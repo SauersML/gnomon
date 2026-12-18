@@ -6,8 +6,10 @@ use super::genotypes::{
     VariantBlockSource, for_each_block, variant_moments_pass_qc,
 };
 use super::io::{
-    DatasetBlockSource, DatasetOutputError, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan,
-    SelectionPlan, save_fit_scores_at, save_fit_summary_at, save_hwe_model_at,
+    DatasetBlockSource, GenotypeDataset, GenotypeIoError, OrderedSelectionPlan, SelectionPlan,
+};
+use super::output::{
+    DatasetOutputError, save_fit_scores_at, save_fit_summary_at, save_hwe_model_at,
     save_sample_manifest_at,
 };
 use super::model::{HwePcaError, HwePcaModel, VariantStatistics};
@@ -143,7 +145,7 @@ impl From<BuiltinModelError> for MapDriverError {
 /// Execute the provided [`MapCommand`], and return the path of the model it fitted
 /// or of the scores it projected.
 pub fn run(command: MapCommand) -> Result<PathBuf, MapDriverError> {
-    crate::files::forget_remote_text();
+    crate::text::forget_remote_text();
     match command {
         MapCommand::Fit {
             genotype_path,
@@ -1008,10 +1010,9 @@ mod tests {
         samples_passing_missingness, scan_sample_missing_filter,
     };
     use crate::map::genotypes::{DenseBlockSource, HardCallPacked, VariantBlockSource};
-    use crate::map::io::{
-        GenotypeDataset, OrderedSelectionPlan, SelectionPlan, save_hwe_model, save_hwe_model_at,
-    };
+    use crate::map::io::{GenotypeDataset, OrderedSelectionPlan, SelectionPlan};
     use crate::map::model::HwePcaModel;
+    use crate::map::output::save_hwe_model_at;
     use crate::map::progress::{Progress, Stage};
     use crate::map::project_command::ProjectRequest;
     use crate::map::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
@@ -1369,7 +1370,7 @@ mod tests {
         let mut fit_source = dataset.block_source()?;
         let mut model = HwePcaModel::fit_k(&mut fit_source, TEST_COMPONENTS)?;
         model.set_variant_keys(Some(dataset.variant_keys_for_plan(&SelectionPlan::All)?));
-        save_hwe_model(&dataset, &model)?;
+        save_hwe_model_at(&dataset.output_path("hwe.json"), &model)?;
 
         let outputs = run_project(&project_request(&bed_path))?;
         let (people, components) = (dataset.n_samples(), model.components());
@@ -1444,7 +1445,7 @@ mod tests {
         let mut model = HwePcaModel::fit_k(&mut fit_source, 2)?;
         let variant_keys = train_dataset.variant_keys_for_plan(&SelectionPlan::All)?;
         model.set_variant_keys(Some(variant_keys));
-        let model_path = save_hwe_model(&train_dataset, &model)?;
+        let model_path = save_hwe_model_at(&train_dataset.output_path("hwe.json"), &model)?;
 
         let projection_dataset = GenotypeDataset::open(&project_path, None)?;
         fs::copy(&model_path, projection_dataset.output_path("hwe.json"))?;
@@ -1567,7 +1568,7 @@ mod tests {
         model.set_variant_keys(Some(
             train_dataset.variant_keys_for_plan(&SelectionPlan::All)?,
         ));
-        let model_path = save_hwe_model(&train_dataset, &model)?;
+        let model_path = save_hwe_model_at(&train_dataset.output_path("hwe.json"), &model)?;
         let components = model.components();
 
         // `Vᵀy` for one person's dosages, and how far two evaluations of it may

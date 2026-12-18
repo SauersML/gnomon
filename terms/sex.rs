@@ -8,7 +8,7 @@ use thiserror::Error;
 use crate::adapt_plink2::GenomeBuild;
 use crate::assembly::{Known, Reach, find_build};
 use crate::calls::{CallSource, Locus, open_hard_calls};
-use crate::map::io::derive_local_output_path;
+use crate::map::output::default_output_path;
 use crate::pipeline_error::PipelineError;
 use crate::terms::sex_call::{EvidenceCounts, Sex, SexCall, call_panel};
 use crate::terms::sex_rows::Selection;
@@ -106,7 +106,7 @@ pub fn infer_sex_to_tsv(
     failed_missing: bool,
     output: Option<&Path>,
 ) -> Result<PathBuf, SexInferenceError> {
-    crate::files::forget_remote_text();
+    crate::text::forget_remote_text();
     let mut source = open_hard_calls(genotype_path, failed_missing)?;
     // Refuse before inference when the table could not be saved, typically a
     // default location beside read-only inputs.
@@ -130,7 +130,7 @@ pub fn infer_first_sample_sex(
     force_build: Option<GenomeBuild>,
     failed_missing: bool,
 ) -> Result<Option<Sex>, SexInferenceError> {
-    crate::files::forget_remote_text();
+    crate::text::forget_remote_text();
     let (_, records) = infer(&mut *open_hard_calls(genotype_path, failed_missing)?, force_build, false)?;
     Ok(records.first().map(|record| record.call.sex))
 }
@@ -139,25 +139,15 @@ pub fn infer_first_sample_sex(
 /// inside a local directory, and for remote genotypes in the working directory.
 fn default_output(path: &Path) -> PathBuf {
     const TABLE: &str = "sex.tsv";
-    if path.is_dir() {
-        return path.join(TABLE);
-    }
     let text = path.to_string_lossy();
-    let remote = text.contains("://");
-    let name = if remote {
-        text.trim_end_matches('*').trim_end_matches('/').rsplit('/').next().unwrap_or_default()
-    } else {
-        &*text
-    };
-    // A name that no file has is a fileset's prefix, whose last part is no extension.
-    let lower = name.to_ascii_lowercase();
     let listed = ["bed", "bim", "fam", "pgen", "pvar", "psam", "vcf", "bcf", "gz", "bgz"];
-    let known = text.ends_with(['/', '*']) || lower.rsplit_once('.').is_some_and(|(_, end)| listed.contains(&end));
-    if known || (!remote && path.exists()) {
-        derive_local_output_path(Path::new(name), TABLE)
-    } else {
-        derive_local_output_path(Path::new(&format!("{name}.bed")), TABLE)
+    let ending = path.extension().map(|ending| ending.to_string_lossy().to_ascii_lowercase());
+    let is_file = ending.is_some_and(|ending| listed.contains(&ending.as_str()));
+    if is_file || text.ends_with(['/', '*']) || path.exists() {
+        return default_output_path(path, TABLE);
     }
+    // A name that no file has is a fileset's prefix, whose last part is no extension.
+    default_output_path(Path::new(&format!("{text}.bed")), TABLE)
 }
 
 /// The build, if it is known, and one record per sample of `source`.

@@ -5,7 +5,7 @@ pub mod genotypes;
 pub mod io;
 pub mod main;
 pub mod matching;
-pub mod model;
+pub mod output;
 pub mod packed;
 pub mod partitioned;
 pub mod prefit;

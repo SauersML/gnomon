@@ -7,9 +7,10 @@
 
 use super::genotypes::VariantBlockSource;
 use super::io::{
-    OutputHint, SampleRecord, SelectionOutcome, SelectionPlan, VariantIoError, append_output_filename,
-    compute_output_hint, decode_plink_variant, decode_table, output_path_from_local_input, selected_model_key,
+    SampleRecord, SelectionOutcome, SelectionPlan, VariantIoError, decode_plink_variant, decode_table,
+    selected_model_key,
 };
+use super::output::default_output_path;
 use super::variant_filter::{MatchKind, VariantFilter, VariantKey, VariantSelection};
 use crate::calls::{CallSource, Calls, Chrom, Locus, Positions, Progress, SiteBatch, Unit, VariantCalls};
 use crate::pipeline_error::PipelineError;
@@ -48,7 +49,6 @@ pub struct VcfLikeDataset {
     input_path: PathBuf,
     samples: Vec<SampleRecord>,
     files: Arc<Files>,
-    output_hint: OutputHint,
 }
 
 impl fmt::Debug for VcfLikeDataset {
@@ -92,7 +92,6 @@ impl VcfLikeDataset {
             input_path: path.to_path_buf(),
             samples: calls.samples().iter().map(|person| sample(&person.iid)).collect(),
             files: Arc::new(Files { calls: Mutex::new(calls), loci: OnceLock::new() }),
-            output_hint: compute_output_hint(path),
         })
     }
 
@@ -130,11 +129,7 @@ impl VcfLikeDataset {
     }
 
     pub fn output_path(&self, filename: &str) -> PathBuf {
-        match &self.output_hint {
-            OutputHint::LocalFile(path) => output_path_from_local_input(path, filename),
-            OutputHint::LocalDirectory(dir) => dir.join(filename),
-            OutputHint::RemoteStem(stem) => append_output_filename(Path::new(stem), filename),
-        }
+        default_output_path(&self.input_path, filename)
     }
 
     /// Gives `visit` the key of every variant in the order of the files, without reading any calls.

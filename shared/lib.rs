@@ -24,6 +24,8 @@ pub(crate) mod assembly;
 pub(crate) mod genotype_table;
 
 pub mod files;
+/// Text files and remote text objects, line by line.
+pub mod text;
 pub(crate) mod filters;
 pub(crate) mod keep;
 pub mod bcf_genotypes;

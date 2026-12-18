@@ -43,16 +43,9 @@ use std::sync::{Arc, Mutex};
 
 use crossbeam_queue::SegQueue;
 
-use crate::files::{
-    // Traits
-    ByteRangeSource,
-    TextSource,
-    // Helpers
-    open_text_source,
-};
-/// Bring in your crate-local traits and error type.
-/// These are expected to already exist (per your provided infrastructure).
+use crate::files::ByteRangeSource;
 use crate::pipeline_error::PipelineError;
+use crate::text::{TextSource, open_text_source};
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Public entrypoints
@@ -92,10 +85,7 @@ impl VirtualPlink19 {
     /// Each call reopens the `.pvar` and regenerates rows as it goes; nothing
     /// is retained between calls.
     pub fn bim_source(&self) -> Result<Box<dyn TextSource>, PipelineError> {
-        Ok(Box::new(StreamingVirtualBim::new(
-            (self.pvar)()?,
-            Some(self.n_variants as u64),
-        )))
+        Ok(Box::new(StreamingVirtualBim::new((self.pvar)()?)))
     }
 
     pub fn fam_source(&self) -> Box<dyn TextSource> {
@@ -948,25 +938,19 @@ struct StreamingVirtualBim {
     lines: VirtualBimLines,
     /// The next row of the current line's rows to return.
     next_row: usize,
-    total: Option<u64>,
 }
 
 impl StreamingVirtualBim {
-    fn new(pvar: Box<dyn TextSource>, total: Option<u64>) -> Self {
+    fn new(pvar: Box<dyn TextSource>) -> Self {
         Self {
             pvar,
             lines: VirtualBimLines::new(PvarLayout::default()),
             next_row: 0,
-            total,
         }
     }
 }
 
 impl TextSource for StreamingVirtualBim {
-    fn len(&self) -> Option<u64> {
-        self.total
-    }
-
     fn next_line(&mut self) -> Result<Option<&[u8]>, PipelineError> {
         loop {
             if let Some(row) = self.lines.row(self.next_row) {
@@ -1431,10 +1415,6 @@ impl VirtualFam {
 }
 
 impl TextSource for VirtualFam {
-    fn len(&self) -> Option<u64> {
-        Some(self.rows.len() as u64)
-    }
-
     fn next_line(&mut self) -> Result<Option<&[u8]>, PipelineError> {
         if self.next_idx >= self.rows.len() {
             return Ok(None);
@@ -4261,7 +4241,7 @@ mod tests {
         let path = dir.path().join("cohort.pvar");
         let rows = |text: &str| {
             std::fs::write(&path, text).unwrap();
-            let mut bim = StreamingVirtualBim::new(open_text_source(&path).unwrap(), None);
+            let mut bim = StreamingVirtualBim::new(open_text_source(&path).unwrap());
             let mut rows = Vec::new();
             while let Some(row) = bim.next_line().unwrap() {
                 rows.push(str::from_utf8(row).unwrap().to_string());
@@ -4598,10 +4578,6 @@ mod tests {
     }
 
     impl TextSource for LineSource {
-        fn len(&self) -> Option<u64> {
-            Some(self.lines.len() as u64)
-        }
-
         fn next_line(&mut self) -> Result<Option<&[u8]>, PipelineError> {
             let Some(line) = self.lines.get(self.index) else {
                 return Ok(None);
@@ -4690,7 +4666,7 @@ mod tests {
         assert_eq!(mappings, vec![(0, 1), (1, 1), (1, 2), (2, 1)]);
         assert_eq!(plan.alt_count_of_in(1), 2);
 
-        let mut bim = StreamingVirtualBim::new(Box::new(LineSource::new(lines)), None);
+        let mut bim = StreamingVirtualBim::new(Box::new(LineSource::new(lines)));
         let mut rows = Vec::new();
         while let Some(row) = bim.next_line().unwrap() {
             let fields: Vec<String> = str::from_utf8(row)
@@ -4726,7 +4702,7 @@ mod tests {
             "1\t300\t.\tAT\tA,ATT\t.",
             "chrM\t400\t.\tG\tC\t.",
         ];
-        let mut bim = StreamingVirtualBim::new(Box::new(LineSource::new(lines)), None);
+        let mut bim = StreamingVirtualBim::new(Box::new(LineSource::new(lines)));
         let mut rows = Vec::new();
         while let Some(row) = bim.next_line().unwrap() {
             rows.push(String::from_utf8(row.to_vec()).unwrap());
