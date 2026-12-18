@@ -653,7 +653,9 @@ fn rows_count_on_either_strand_and_tell_that_of_an_a_t_row() {
 
 /// A row that names no other allele may name one that nobody here has, so it is turned only with its whole
 /// score. Where the PGS Catalog looked up the other alleles and found none for it, it is turned by itself. Those
-/// it found are on the strand of the genotypes: of a turned row, the effect allele alone is on the other.
+/// it found are on the strand of the genotypes: of a turned row, the effect allele alone is on the other. Such a
+/// row is turned only where others show that the score has rows there: its effect allele as written is known at
+/// the place, and the genotypes may be without it.
 #[test]
 fn a_row_without_an_other_allele_is_on_the_strand_of_its_score() {
     let dir = tempfile::tempdir().unwrap();
@@ -665,14 +667,18 @@ fn a_row_without_an_other_allele_is_on_the_strand_of_its_score() {
         let rows = [rows[0], rows[1], "1:100 G . 1000", "1:200 G . 10000"].join("\n");
         format!("variant_id effect_allele other_allele S\n{rows}\n").replace(' ', "\t")
     };
-    let looked_up = "#pgs_id=S\nhm_chr\thm_pos\teffect_allele\teffect_weight\thm_inferOtherAllele\n\
-                     1\t300\tG\t10\tA/C\n1\t400\tC\t100\tA\n1\t100\tG\t1000\t\n1\t200\tG\t10000\t\n";
+    let looked_up = "#pgs_id=S\nhm_chr\thm_pos\teffect_allele\teffect_weight\thm_inferOtherAllele\thm_source\n\
+                     1\t300\tG\t10\tA/C\tENSEMBL\n1\t400\tC\t100\tA\tENSEMBL\n\
+                     1\t100\tG\t1000\t\tENSEMBL\n1\t200\tG\t10000\t\tENSEMBL\n";
+    let with_rare = format!("{looked_up}1\t500\tA\t0.5\tC\tENSEMBL\n1\t600\tA\t0.25\tT\tENSEMBL\n");
+    let blank = "1\t100\tG\t1000\t\tENSEMBL\n1\t200\tG\t10000\t\tENSEMBL\n";
     for (text, sum, turned) in [
         (as_table(["1:300 G A 10", "1:400 C A 100"]), 210.0, 0),
         (as_table(["1:300 C T 10", "1:400 G T 100"]), 12_210.0, 4),
         (looked_up.to_string(), 12_210.0, 2),
-        (looked_up.replace("A/C", "").replace("100\tA", "100\t"), 210.0, 0),
-        (format!("{looked_up}1\t500\tA\t0.5\tC\n1\t600\tA\t0.25\tT\n"), 12_211.25, 4),
+        (looked_up.replace("\t\tENSEMBL", "\t\tAuthor-reported"), 210.0, 0),
+        (with_rare.clone(), 12_211.25, 4),
+        (with_rare.replace(blank, ""), 210.0, 0),
     ] {
         std::fs::write(&table, &text).unwrap();
         let mut source = VariantCalls::open(&cohort).unwrap();

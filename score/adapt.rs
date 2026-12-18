@@ -772,7 +772,7 @@ impl<'a> Fit<'a> {
         let nothing = || std::iter::repeat_n(None::<f64>, self.people.groups.len());
         for (variants, status) in [(unknown, "not_in_panel\t0\tNA"), (open, "strand_unknown\t0\tNA")] {
             for (key, pair) in variants {
-                let (allele, other) = &self.weights.pairs()[pair as usize];
+                let (allele, other) = &self.weights.pairs().pairs[pair as usize];
                 lines.push((key, self.line(key, (allele, other), status, nothing())));
             }
         }

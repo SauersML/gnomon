@@ -16,11 +16,10 @@ use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{
-    BothWays, RowMatch, ScoreStrand, Site, SiteAllele, TurnedPairs, UNSEEN, add_row, match_lone_row,
-    names_no_alternate, trimmed,
+    BothWays, RowMatch, Site, SiteAllele, Strand, UNSEEN, add_row, match_lone_row, names_no_alternate, trimmed,
 };
 use crate::score::unmatched::{Lost, Rows, Strands, Unmatched, UnmatchedRows, alleles_seen};
-use crate::score::weights::{Factor, Weight};
+use crate::score::weights::{Factor, Pairs, Weight};
 use rayon::prelude::*;
 use std::ops::Range;
 
@@ -53,11 +52,9 @@ pub(crate) struct Join<'w> {
     /// In genome order.
     weights: &'w [Weight],
     /// The (effect, other) alleles that the weights name.
-    pairs: &'w [(Box<str>, Box<str>)],
-    /// Those pairs on the other strand, where they are single bases.
-    turned: TurnedPairs,
+    pairs: &'w Pairs,
     /// The strand of each score's rows that fit on both; of a score past the end, as written.
-    strands: &'w [ScoreStrand],
+    strands: &'w [Strand],
     people: usize,
     scores: usize,
     /// The blocks (`--blocks`) whose parts of each score have columns after the score's own.
@@ -165,43 +162,27 @@ impl<'w> Join<'w> {
     /// `weights` ascend by position. The rows no genotypes match are kept when `unmatched`.
     pub(crate) fn new(
         weights: &'w [Weight],
-        pairs: &'w [(Box<str>, Box<str>)],
+        pairs: &'w Pairs,
         scores: usize,
         people: usize,
         blocks: Option<&'w BlockPartition>,
         unmatched: bool,
     ) -> Self {
-        Self { weights, pairs, turned: TurnedPairs::new(pairs), strands: &[], people, scores, blocks, unmatched }
+        Self { weights, pairs, strands: &[], people, scores, blocks, unmatched }
     }
 
     /// The same weights, where each score's rows that do not show their strand are on that of `strands`.
-    pub(crate) fn on(self, strands: &'w [ScoreStrand]) -> Self {
+    pub(crate) fn on(self, strands: &'w [Strand]) -> Self {
         Self { strands, ..self }
-    }
-
-    /// How the row of a `weight` `meets` a site, as its file has it and on the other strand.
-    fn both(&self, weight: &Weight, meets: impl Fn(&str, &str) -> RowMatch) -> BothWays {
-        let (effect, other) = &self.pairs[weight.pair as usize];
-        BothWays::new((effect, other), self.turned.of(weight.pair, self.strand(weight)), meets)
-    }
-
-    /// What is known of the strand of the score of a `weight`.
-    fn strand(&self, weight: &Weight) -> ScoreStrand {
-        self.strands.get(weight.column as usize).copied().unwrap_or_default()
-    }
-
-    /// What tells the alleles of a `weight`, as written and on the other strand.
-    fn told_by(&self, weight: &Weight) -> (u32, bool) {
-        (weight.pair, self.strand(weight).looked_up)
     }
 
     /// What of these counts for a `weight`. `whole` says whether the genotypes name both alleles at the site.
     fn decide(&self, weight: &Weight, row: &BothWays, whole: bool, counts: &mut Counts) -> RowMatch {
-        let score = self.strand(weight);
+        let strand = self.strands.get(weight.column as usize).copied().unwrap_or_default();
         if weight.of_row() {
-            counts.strands[weight.column as usize].add(weight.value(), row, score, whole);
+            counts.strands[weight.column as usize].add(weight.value(), row, strand, whole);
         }
-        row.on(score)
+        row.on(strand)
     }
 
     pub(crate) fn weights(&self) -> &'w [Weight] {
@@ -246,7 +227,7 @@ impl<'w> Join<'w> {
                 let rows = row..row + site.len();
                 row = rows.end;
                 let absent = self.weights[next..].iter().take_while(|weight| weight.key() < key).count();
-                pass(self.weights, next..next + absent, self.pairs, &mut found.unmatched);
+                pass(self.weights, next..next + absent, &self.pairs.pairs, &mut found.unmatched);
                 next += absent;
                 let here = self.weights[next..].iter().take_while(|weight| weight.key() == key).count();
                 if here > 0 {
@@ -283,7 +264,7 @@ impl<'w> Join<'w> {
         held.push(self.weights.len()..self.weights.len());
         let mut next = 0;
         for weights in held {
-            pass(self.weights, next..weights.start, self.pairs, &mut found.unmatched);
+            pass(self.weights, next..weights.start, &self.pairs.pairs, &mut found.unmatched);
             next = weights.end;
         }
     }
@@ -298,7 +279,7 @@ impl<'w> Join<'w> {
         counts: &mut Counts,
         found: &mut Found,
     ) {
-        let pairs = self.pairs;
+        let pairs = &self.pairs.pairs;
         let per_score = self.blocks.map_or(1, BlockPartition::columns_per_score) as u32;
         let block = self.blocks.map(|blocks| 1 + blocks.assign(weights[0].key()));
         let columns = |score: u32| [Some(0), block].into_iter().flatten().map(move |place| score * per_score + place);
@@ -313,15 +294,15 @@ impl<'w> Join<'w> {
             && weights.iter().all(|weight| weight.factor == Factor::Copies)
         {
             let start = plan.terms.len();
-            let mut decided: Option<((u32, bool), BothWays, Option<bool>)> = None;
+            let mut decided: Option<(u32, BothWays, Option<bool>)> = None;
             for weight in weights {
                 let (_, both, same_snp) = match decided {
-                    Some(earlier @ (told_by, ..)) if told_by == self.told_by(weight) => earlier,
+                    Some(earlier @ (pair, ..)) if pair == weight.pair => earlier,
                     _ => {
                         let (effect, other) = &pairs[weight.pair as usize];
-                        let both = self.both(weight, |effect, other| match_lone_row(effect, other, alleles));
+                        let both = self.pairs.both(weight.pair, |effect, other| match_lone_row(effect, other, alleles));
                         let same_snp = same_snp((effect, other), std::iter::once(alleles));
-                        *decided.insert((self.told_by(weight), both, same_snp))
+                        *decided.insert((weight.pair, both, same_snp))
                     }
                 };
                 let decision = self.decide(weight, &both, true, counts);
@@ -361,7 +342,7 @@ impl<'w> Join<'w> {
             let record = batch.record[row] as usize;
             let named = weights.iter().flat_map(|weight| {
                 let (effect, other) = &pairs[weight.pair as usize];
-                std::iter::once((&**effect, &**other)).chain(self.turned.of(weight.pair, self.strand(weight)))
+                std::iter::once((&**effect, &**other)).chain(self.pairs.turned(weight.pair))
             });
             let one_allele = add_row(&mut written, record, batch.alleles.get(row), named);
             sources.resize(written.len(), (row, one_allele));
@@ -390,21 +371,21 @@ impl<'w> Join<'w> {
         };
 
         // The scores name few allele pairs at a position, however many scores there are.
-        let mut decisions: Vec<((u32, bool), BothWays, Option<bool>)> = Vec::new();
+        let mut decisions: Vec<(u32, BothWays, Option<bool>)> = Vec::new();
         let mut named: Vec<(SiteAllele, &Weight)> = Vec::new();
         for weight in weights {
             let (effect, other) = &pairs[weight.pair as usize];
-            let (both, same_snp) = match decisions.iter().find(|(told_by, ..)| *told_by == self.told_by(weight)) {
+            let (both, same_snp) = match decisions.iter().find(|(pair, ..)| *pair == weight.pair) {
                 Some(&(_, both, same_snp)) => (both, same_snp),
                 None => {
                     // What a row without an other allele meets does not depend on another score's rows.
-                    let both = self.both(weight, |effect, other| match site.scored(effect, other) {
+                    let both = self.pairs.both(weight.pair, |effect, other| match site.scored(effect, other) {
                         RowMatch::Scores(_) if other == "." && !held(effect) => RowMatch::NoVariant,
                         met => met,
                     });
                     // As the file names them: a row of one allele stands for whatever the scores put beside it.
                     let same_snp = same_snp((effect, other), rows.clone().map(|row| batch.alleles.get(row)));
-                    decisions.push((self.told_by(weight), both, same_snp));
+                    decisions.push((weight.pair, both, same_snp));
                     (both, same_snp)
                 }
             };
@@ -847,12 +828,14 @@ mod tests {
     }
 
     /// `(position, effect allele, other allele, column, value)` as weights and their pairs.
-    fn weights_of(rows: &[(u32, &str, &str, u32, f64)]) -> (Vec<Weight>, Vec<(Box<str>, Box<str>)>) {
-        let weights = (0..).zip(rows).map(|(pair, &(position, _, _, column, value))| {
+    fn weights_of(rows: &[(u32, &str, &str, u32, f64)]) -> (Vec<Weight>, Pairs) {
+        let mut pairs = Pairs::default();
+        let weights = rows.iter().map(|&(position, effect, other, column, value)| {
             let (digits, exponent) = read_decimal(&value.to_string()).expect("a weight");
+            let pair = pairs.id(effect, other, false);
             Weight { factor: Factor::Copies, chromosome: 1, exponent, position, pair, column, digits }
         });
-        (weights.collect(), rows.iter().map(|&(_, effect, other, ..)| (effect.into(), other.into())).collect())
+        (weights.collect(), pairs)
     }
 
     /// Joins a batch's rows at once.

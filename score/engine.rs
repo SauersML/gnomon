@@ -1388,6 +1388,7 @@ mod tests {
     use super::*;
     use crate::calls::{Build, Locus, Positions, Sample};
     use crate::score::exact::WeightSpan;
+    use crate::score::weights::Pairs;
 
     struct Rng(u64);
 
@@ -1584,11 +1585,12 @@ mod tests {
     }
 
     /// Hundredths for alleles at some of the positions of `given`, in up to `scores` scores.
-    fn random_weights(rng: &mut Rng, given: &Given, scores: u32) -> (Vec<Weight>, Vec<(Box<str>, Box<str>)>) {
-        let pairs: Vec<(Box<str>, Box<str>)> = ["C", "G", "T"]
-            .iter()
-            .flat_map(|&other| [("A".into(), other.into()), (other.into(), "A".into())])
-            .collect();
+    fn random_weights(rng: &mut Rng, given: &Given, scores: u32) -> (Vec<Weight>, Pairs) {
+        let mut pairs = Pairs::default();
+        for other in ["C", "G", "T"] {
+            pairs.id("A", other, false);
+            pairs.id(other, "A", false);
+        }
         let mut weights = Vec::new();
         for site in given.rows.chunk_by(|a, b| a.0 == b.0) {
             for _ in 0..rng.next() % 9 {
@@ -1597,7 +1599,7 @@ mod tests {
                     chromosome: 1,
                     position: site[0].0 + (rng.next() % 8 == 0) as u32,
                     exponent: -2,
-                    pair: rng.next() as u32 % pairs.len() as u32,
+                    pair: rng.next() as u32 % pairs.pairs.len() as u32,
                     column: rng.next() as u32 % scores,
                     digits: rng.next() as i64 % 1000,
                 });

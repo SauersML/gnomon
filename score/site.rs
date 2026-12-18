@@ -203,15 +203,6 @@ pub(crate) enum Strand {
     Unshown,
 }
 
-/// What is known of the strand of all rows of a score.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct ScoreStrand {
-    pub(crate) strand: Strand,
-    /// Whether the PGS Catalog looked up the other alleles, which the score's own rows do not name. Where it
-    /// found none, no variant known there has the effect allele as written.
-    pub(crate) looked_up: bool,
-}
-
 /// The base across from one, for a single base.
 fn across(allele: &str) -> Option<&'static str> {
     match allele {
@@ -223,46 +214,21 @@ fn across(allele: &str) -> Option<&'static str> {
     }
 }
 
-/// The alleles of score rows on the other strand, by their pair of alleles as written. A row of more than single
-/// bases has none.
-pub(crate) struct TurnedPairs {
-    given: Vec<Option<(Box<str>, Box<str>)>>,
-    looked_up: Vec<Option<(Box<str>, Box<str>)>>,
-}
-
-impl TurnedPairs {
-    pub(crate) fn new(pairs: &[(Box<str>, Box<str>)]) -> Self {
-        let turned = |pair: fn(&str, &str) -> Option<(Box<str>, Box<str>)>| {
-            pairs.iter().map(|(effect, other)| pair(effect, other)).collect()
-        };
-        Self { given: turned(both_across), looked_up: turned(effect_across) }
-    }
-
-    /// Those of a row with this `pair` in a score of which this is known.
-    pub(crate) fn of(&self, pair: u32, score: ScoreStrand) -> Option<(&str, &str)> {
-        let pairs = if score.looked_up { &self.looked_up } else { &self.given };
-        pairs[pair as usize].as_ref().map(|(effect, other)| (&**effect, &**other))
-    }
-}
-
-/// A row on the other strand whose file gives the other allele, or candidates for it.
-fn both_across(effect_allele: &str, other_allele: &str) -> Option<(Box<str>, Box<str>)> {
-    let other = match other_allele {
-        "." => other_allele.into(),
-        _ => other_allele.split(BETWEEN_CANDIDATES).map(across).collect::<Option<Vec<_>>>()?.join("/").into(),
-    };
-    Some((across(effect_allele)?.into(), other))
-}
-
-/// The same where the PGS Catalog looked up the candidates. These are the alleles known at the place beside the
-/// effect allele as written, so they are on the strand of the genotypes and stay. If one of them is the effect
-/// allele once it is turned, the others are beside it, or no other allele is told.
-fn effect_across(effect_allele: &str, other_allele: &str) -> Option<(Box<str>, Box<str>)> {
+/// The alleles of a score row on the other strand, or `None` for a row of more than single bases.
+///
+/// The PGS Catalog looks up the alleles known at the place beside the effect allele as written, so an other allele
+/// that was `looked_up` is on the strand of the genotypes and stays. If it is the effect allele once that is
+/// turned, no other allele is told, or the other candidates are.
+pub(crate) fn on_other_strand(effect_allele: &str, other_allele: &str, looked_up: bool) -> Option<(Box<str>, Box<str>)> {
     let effect = across(effect_allele)?;
     let mut others = Vec::new();
-    for allele in other_allele.split(BETWEEN_CANDIDATES).filter(|&allele| allele != effect && allele != ".") {
-        across(allele)?;
-        others.push(allele);
+    for allele in other_allele.split(BETWEEN_CANDIDATES).filter(|&allele| allele != ".") {
+        let turned = across(allele)?;
+        match looked_up {
+            false => others.push(turned),
+            true if allele != effect => others.push(allele),
+            true => {}
+        }
     }
     let others = others.join("/");
     let other = if others.is_empty() { "." } else { others.as_str() };
@@ -275,25 +241,34 @@ fn effect_across(effect_allele: &str, other_allele: &str) -> Option<(Box<str>, B
 /// that fits on both, as an A/T row does an A/T site, is on the strand of its score. So is a row that names
 /// no other allele, on whichever it fits: the genotypes need not name an allele that nobody has, so where a
 /// row's G is not at a site with a C, it can be the C on the other strand or the unseen G of a C>G.
+///
+/// Where the PGS Catalog looked up the other alleles, an effect allele that has one is known at the place as
+/// written. If it fits on the other strand alone, it is that or an allele that the genotypes do not have, and is
+/// turned unless the score is as written. One without is not known there, which shows that it is on the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BothWays {
     pub(crate) written: RowMatch,
     /// `None` for a row that names more than single bases, which is not turned.
     turned: Option<RowMatch>,
     names_other: bool,
+    /// Whether the PGS Catalog looked up the other allele, or found none.
+    looked_up: bool,
 }
 
 impl BothWays {
-    /// How a row with these alleles `meets` a site, and with those it has on the other strand.
+    /// How a row with these alleles `meets` a site, and with those it has on the other strand. `looked_up` says
+    /// that its other allele, or that it has none, is from the PGS Catalog.
     pub(crate) fn new(
         (effect, other): (&str, &str),
         turned: Option<(&str, &str)>,
+        looked_up: bool,
         meets: impl Fn(&str, &str) -> RowMatch,
     ) -> Self {
         Self {
             written: meets(effect, other),
             turned: turned.map(|(effect, other)| meets(effect, other)),
             names_other: other != ".",
+            looked_up,
         }
     }
 
@@ -301,39 +276,47 @@ impl BothWays {
         self.written == RowMatch::NoVariant && self.turned.is_none_or(|turned| turned == RowMatch::NoVariant)
     }
 
-    /// Whether a fit on one strand alone shows that the row is on it.
-    fn shows_strand(&self, score: ScoreStrand) -> bool {
-        self.names_other || score.looked_up
+    /// Whether a fit as written alone shows that the row is as written.
+    fn shows_written(&self) -> bool {
+        self.names_other || self.looked_up
     }
 
-    /// The one strand on which the row fits, if it speaks for the strand of its `score`. At a site whose
+    /// Whether a fit on the other strand alone shows that the row is on it.
+    fn shows_other(&self) -> bool {
+        self.names_other != self.looked_up
+    }
+
+    /// The one strand on which the row fits, if it speaks for the strand of its score. At a site whose
     /// record names both alleles, as `whole` says, a row without an other allele does too.
-    pub(crate) fn speaks_for(&self, score: ScoreStrand, whole: bool) -> Option<Strand> {
+    pub(crate) fn speaks_for(&self, whole: bool) -> Option<Strand> {
         match (self.written, self.turned?) {
-            _ if !whole && !self.shows_strand(score) => None,
-            (RowMatch::Scores(_), RowMatch::NoVariant) => Some(Strand::Written),
-            (RowMatch::NoVariant, RowMatch::Scores(_)) => Some(Strand::Other),
+            (RowMatch::Scores(_), RowMatch::NoVariant) if whole || self.shows_written() => Some(Strand::Written),
+            (RowMatch::NoVariant, RowMatch::Scores(_)) if self.shows_other() || (whole && !self.looked_up) => {
+                Some(Strand::Other)
+            }
             _ => None,
         }
     }
 
-    /// Whether the row counts by the strand of its `score`.
-    pub(crate) fn follows(&self, score: ScoreStrand) -> bool {
+    /// Whether the row counts by the strand of its score.
+    pub(crate) fn follows(&self) -> bool {
         self.turned.is_some_and(|turned| match (self.written, turned) {
             (RowMatch::NoVariant, RowMatch::NoVariant) => false,
-            (RowMatch::NoVariant, _) | (_, RowMatch::NoVariant) => !self.shows_strand(score),
+            (RowMatch::NoVariant, _) => !self.shows_other(),
+            (_, RowMatch::NoVariant) => !self.shows_written(),
             _ => true,
         })
     }
 
-    /// How the row meets the site on the strand that counts.
-    pub(crate) fn on(&self, score: ScoreStrand) -> RowMatch {
+    /// How the row meets the site on the strand that counts, where its score is on this `strand`.
+    pub(crate) fn on(&self, strand: Strand) -> RowMatch {
         let Some(turned) = self.turned else {
             return self.written;
         };
-        match (self.written, turned, score.strand) {
-            (RowMatch::NoVariant, turned, _) if self.shows_strand(score) => turned,
-            (written, RowMatch::NoVariant, _) if self.shows_strand(score) => written,
+        match (self.written, turned, strand) {
+            (RowMatch::NoVariant, turned, _) if self.shows_other() => turned,
+            (RowMatch::NoVariant, turned, Strand::Unknown) if self.names_other => turned,
+            (written, RowMatch::NoVariant, _) if self.shows_written() => written,
             (written, RowMatch::NoVariant, Strand::Unknown | Strand::Unshown) => written,
             (_, _, Strand::Unknown) | (RowMatch::NoVariant, _, Strand::Unshown) => RowMatch::EitherStrand,
             (written, _, Strand::Written | Strand::Unshown) => written,
@@ -683,27 +666,38 @@ mod tests {
         ] {
             let rows: Vec<(usize, &str, &str)> = alternates.iter().map(|&alternate| (0, reference, alternate)).collect();
             let site = Site::new(&rows, true);
-            let score = ScoreStrand::default();
-            let turned = TurnedPairs::new(&[(effect.into(), ".".into())]);
-            let met = BothWays::new((effect, "."), turned.of(0, score), |effect, other| site.scored(effect, other));
+            let met = |looked_up| both(&site, (effect, "."), looked_up);
             for (strand, alone) in [
                 (Strand::Written, RowMatch::NoVariant),
                 (Strand::Other, RowMatch::Scores(allele)),
                 (Strand::Unknown, RowMatch::EitherStrand),
                 (Strand::Unshown, RowMatch::EitherStrand),
             ] {
-                assert_eq!(met.on(ScoreStrand { strand, looked_up: false }), alone, "{id}");
-                assert_eq!(met.on(ScoreStrand { strand, looked_up: true }), RowMatch::Scores(allele), "{id}");
+                assert_eq!(met(false).on(strand), alone, "{id}");
+                assert_eq!(met(true).on(strand), RowMatch::Scores(allele), "{id}");
             }
-            assert_eq!((met.speaks_for(score, true), met.speaks_for(score, false)), (Some(Strand::Other), None), "{id}");
+            assert_eq!((met(false).speaks_for(true), met(false).speaks_for(false)), (Some(Strand::Other), None), "{id}");
+            assert_eq!(met(true).speaks_for(false), Some(Strand::Other), "{id}");
         }
-        assert_eq!(both_across("A", "G/C"), Some(("T".into(), "C/G".into())));
-        assert!([("AC", "."), ("A", "AC"), ("A", "N")].iter().all(|(effect, other)| both_across(effect, other).is_none()));
+        for (effect, other, looked_up, turned) in [
+            ("A", "G/C", false, ("T", "C/G")),
+            ("A", ".", false, ("T", ".")),
+            ("A", ".", true, ("T", ".")),
+            ("A", "C,G", true, ("T", "C/G")),
+            ("A", "C/T", true, ("T", "C")),
+            ("A", "T", true, ("T", ".")),
+        ] {
+            let turned = Some((turned.0.into(), turned.1.into()));
+            assert_eq!(on_other_strand(effect, other, looked_up), turned, "{effect} {other} {looked_up}");
+        }
+        for (effect, other) in [("AC", "."), ("A", "AC"), ("A", "N")] {
+            assert!([false, true].iter().all(|&looked_up| on_other_strand(effect, other, looked_up).is_none()));
+        }
     }
 
     /// Rows of PGS000041 on the other strand whose effect allele as written is known at the place as a rare one:
     /// the Catalog's other allele is the REF there, on the strand of the genotypes. The site has the two common
-    /// alleles that Ensembl gives.
+    /// alleles that Ensembl gives. In a score as written, the same row is the rare allele, which nobody here has.
     #[test]
     fn an_other_allele_that_was_looked_up_stays_on_the_strand_of_the_genotypes() {
         for (id, effect, looked_up, alternate, allele) in [
@@ -714,15 +708,24 @@ mod tests {
             ("rs1536036", "T", "A", "G", SiteAllele::Reference(0)),
         ] {
             let site = Site::new(&[(0, looked_up, alternate)], true);
-            let score = ScoreStrand { strand: Strand::Unknown, looked_up: true };
-            let turned = TurnedPairs::new(&[(effect.into(), looked_up.into())]);
-            let met = BothWays::new((effect, looked_up), turned.of(0, score), |effect, other| site.scored(effect, other));
-            assert_eq!((met.written, met.on(score)), (RowMatch::NoVariant, RowMatch::Scores(allele)), "{id}");
-            assert_eq!(met.speaks_for(score, true), Some(Strand::Other), "{id}");
+            let met = both(&site, (effect, looked_up), true);
+            for (strand, counted) in [
+                (Strand::Written, RowMatch::NoVariant),
+                (Strand::Other, RowMatch::Scores(allele)),
+                (Strand::Unknown, RowMatch::Scores(allele)),
+                (Strand::Unshown, RowMatch::EitherStrand),
+            ] {
+                assert_eq!(met.on(strand), counted, "{id}");
+            }
+            assert_eq!((met.speaks_for(true), met.follows()), (None, true), "{id}");
         }
-        for (effect, looked_up, turned) in [("A", "C/T", ("T", "C")), ("A", "C,G", ("T", "C/G")), ("A", "T", ("T", ".")), ("A", ".", ("T", "."))] {
-            assert_eq!(effect_across(effect, looked_up), Some((turned.0.into(), turned.1.into())), "{effect} {looked_up}");
-        }
+    }
+
+    /// How a row with these alleles meets a site.
+    fn both(site: &Site<'_>, (effect, other): (&str, &str), looked_up: bool) -> BothWays {
+        let turned = on_other_strand(effect, other, looked_up);
+        let turned = turned.as_ref().map(|(effect, other)| (&**effect, &**other));
+        BothWays::new((effect, other), turned, looked_up, |effect, other| site.scored(effect, other))
     }
 
     #[test]

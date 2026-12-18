@@ -118,7 +118,7 @@ pub fn score(
     let mut failed_filters = FailedFilters::default();
     // The strand of each score's rows that do not show theirs is known once all its rows were seen. Few scores
     // have them on another than the one written, and only those are summed again.
-    let mut strands = weights.strands();
+    let mut strands = vec![Strand::default(); counts.strands.len()];
     let mut again: Option<Vec<bool>> = None;
     let sums = with_progress(&passed, weights.count(), || {
         let mut started: Option<(MemoryBudget, Sums<'_>)> = None;
@@ -157,9 +157,9 @@ pub fn score(
             if again.is_some() {
                 break;
             }
-            strands.iter_mut().zip(&counts.strands).for_each(|(score, rows)| score.strand = rows.strand());
+            strands.iter_mut().zip(&counts.strands).for_each(|(strand, rows)| *strand = rows.strand());
             let changed: Vec<bool> =
-                strands.iter().zip(&counts.strands).map(|(score, rows)| score.strand != Strand::Written && rows.either > 0).collect();
+                strands.iter().zip(&counts.strands).map(|(strand, rows)| *strand != Strand::Written && rows.either > 0).collect();
             if !changed.contains(&true) {
                 break;
             }
@@ -178,7 +178,7 @@ pub fn score(
     found.conflicts.report();
     if let (Some(path), Some(mut report)) = (unmatched_report, found.unmatched) {
         for (weight, reason) in &weights.left_out {
-            let (effect, other) = &weights.pairs()[weight.pair as usize];
+            let (effect, other) = &weights.pairs().pairs[weight.pair as usize];
             report.add(weight.column as usize, weight.key(), (effect, other), *reason, 0);
         }
         report.write(path, &weights.names).map_err(|error| format!("Could not write '{}': {error}", path.display()))?;

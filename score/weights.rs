@@ -13,7 +13,7 @@
 use crate::assembly::GenomeBuild;
 use crate::assembly::{Known, Reach, SharedSnps};
 use crate::score::exact::{WeightSpan, read_decimal};
-use crate::score::site::ScoreStrand;
+use crate::score::site::{BothWays, RowMatch, on_other_strand};
 use crate::score::types::{GenomicRegion, JointRows, ScoreFiles, parse_chromosome_label};
 use crate::score::unmatched::{Rows, Unmatched, Unusable};
 use ahash::AHashMap;
@@ -116,8 +116,6 @@ pub(crate) struct Weights {
     pub(crate) spans: Vec<WeightSpan>,
     /// For `--unmatched-report`, the weights left out here that have a position.
     pub(crate) left_out: Vec<(Weight, Unmatched)>,
-    /// Whether the PGS Catalog looked up the other alleles that a score's file lacks.
-    looked_up: Vec<bool>,
     /// The scores whose region holds none of their weights.
     pub(crate) empty_regions: Vec<String>,
     builds: Vec<FileBuild>,
@@ -178,7 +176,6 @@ impl Weights {
             unusable: vec![Unusable::default(); names.len()],
             lost_before: vec![None; names.len()],
             spans: vec![WeightSpan::default(); names.len()],
-            looked_up: vec![false; names.len()],
             ..Self::default()
         };
         for (path, table) in &mut tables {
@@ -186,12 +183,13 @@ impl Weights {
             all.moves.extend(table.moves.take().map(|version| (table.names[0].clone(), version)));
             let columns: Vec<u32> = table.names.iter().map(|name| columns[name.as_str()]).collect();
             all.builds.push(FileBuild { path: path.clone(), build: table.build, scores: columns.clone() });
-            let looked_up = table.blocks.iter().any(|block| block.looked_up);
-            columns.iter().for_each(|&column| all.looked_up[column as usize] = looked_up);
             all.lost_before[columns[0] as usize] = table.lost_before;
             for block in &mut table.blocks {
-                let pairs: Vec<u32> =
-                    block.pairs.pairs.iter().map(|(effect, other)| all.pairs.id(effect, other)).collect();
+                let pairs: Vec<u32> = block
+                    .pairs
+                    .rows()
+                    .map(|(effect, other, looked_up)| all.pairs.id(effect, other, looked_up))
+                    .collect();
                 let left_out = std::mem::take(&mut block.left_out);
                 all.left_out.extend(left_out.iter().map(|(weight, why)| (weight.placed(&pairs, &columns), *why)));
                 for (reason, (count, examples)) in std::mem::take(&mut block.skipped.0) {
@@ -263,7 +261,7 @@ impl Weights {
             let columns = table.names.iter().map(|name| self.names.binary_search(name).ok().map(|column| column as u32));
             let columns: Vec<u32> = columns.collect::<Option<_>>().ok_or_else(changed)?;
             for block in table.blocks {
-                let pairs = block.pairs.pairs.iter().map(|(effect, other)| self.pairs.find(effect, other));
+                let pairs = block.pairs.rows().map(|(effect, other, looked_up)| self.pairs.find(effect, other, looked_up));
                 let pairs: Vec<u32> = pairs.collect::<Option<_>>().ok_or_else(changed)?;
                 weights.extend(block.weights.iter().map(|weight| weight.placed(&pairs, &columns)));
             }
@@ -284,13 +282,8 @@ impl Weights {
 
     /// Every (effect, other) allele pair the rows name. The other allele is "." where a row gives
     /// none, and `A/G` where it lists candidates.
-    pub(crate) fn pairs(&self) -> &[(Box<str>, Box<str>)] {
-        &self.pairs.pairs
-    }
-
-    /// What the files say of the strand of each score's rows.
-    pub(crate) fn strands(&self) -> Vec<ScoreStrand> {
-        self.looked_up.iter().map(|&looked_up| ScoreStrand { looked_up, ..ScoreStrand::default() }).collect()
+    pub(crate) fn pairs(&self) -> &Pairs {
+        &self.pairs
     }
 
     /// Tells the user what was left out.
@@ -534,26 +527,49 @@ fn contradiction(build: u8, path: &Path, why: &str, help: &str) -> String {
 #[derive(Debug, Default)]
 pub(crate) struct Pairs {
     pub(crate) pairs: Vec<(Box<str>, Box<str>)>,
-    /// Each pair's index, by its two alleles with a tab between, which no field contains.
+    /// Each pair on the other strand, where it names single bases alone.
+    turned: Vec<Option<(Box<str>, Box<str>)>>,
+    /// Whether the other allele of each, or that it has none, is what the PGS Catalog looked up.
+    looked_up: Vec<bool>,
+    /// Each pair's index, by its two alleles with a tab between, which no field contains, and one more tab after
+    /// what was looked up.
     index: AHashMap<Box<str>, u32>,
     text: String,
 }
 
 impl Pairs {
-    pub(crate) fn id(&mut self, effect: &str, other: &str) -> u32 {
+    pub(crate) fn id(&mut self, effect: &str, other: &str, looked_up: bool) -> u32 {
         self.text.clear();
-        self.text.extend([effect, "\t", other]);
+        self.text.extend([effect, "\t", other, if looked_up { "\t" } else { "" }]);
         if let Some(&id) = self.index.get(self.text.as_str()) {
             return id;
         }
         let id = self.pairs.len() as u32;
         self.pairs.push((effect.into(), other.into()));
+        self.turned.push(on_other_strand(effect, other, looked_up));
+        self.looked_up.push(looked_up);
         self.index.insert(self.text.as_str().into(), id);
         id
     }
 
-    pub(crate) fn find(&self, effect: &str, other: &str) -> Option<u32> {
-        self.index.get([effect, "\t", other].concat().as_str()).copied()
+    pub(crate) fn find(&self, effect: &str, other: &str, looked_up: bool) -> Option<u32> {
+        self.index.get([effect, "\t", other, if looked_up { "\t" } else { "" }].concat().as_str()).copied()
+    }
+
+    /// The effect allele and the other allele of each, and whether the other one was looked up.
+    fn rows(&self) -> impl Iterator<Item = (&str, &str, bool)> {
+        self.pairs.iter().zip(&self.looked_up).map(|((effect, other), &looked_up)| (&**effect, &**other, looked_up))
+    }
+
+    /// The alleles of a `pair` on the other strand.
+    pub(crate) fn turned(&self, pair: u32) -> Option<(&str, &str)> {
+        self.turned[pair as usize].as_ref().map(|(effect, other)| (&**effect, &**other))
+    }
+
+    /// How a row with this `pair` `meets` a site, as its file has it and on the other strand.
+    pub(crate) fn both(&self, pair: u32, meets: impl Fn(&str, &str) -> RowMatch) -> BothWays {
+        let (effect, other) = &self.pairs[pair as usize];
+        BothWays::new((effect, other), self.turned(pair), self.looked_up[pair as usize], meets)
     }
 }
 
@@ -598,16 +614,15 @@ struct Block {
     left_out: Vec<(Weight, Unmatched)>,
     pairs: Pairs,
     skipped: Skipped,
-    /// Whether a row has an other allele that the PGS Catalog looked up.
-    looked_up: bool,
     /// For each of [`JOINT`], its rows and the sum of their absolute weights.
     joint: [(u64, f64); JOINT.len()],
     /// The sum of the absolute weights of all rows, in a file with one of those columns.
     absolute: f64,
 }
 
-/// A row's position, effect allele, other allele and weights, one per score of its file.
-type Row<'a> = ((u8, u32), &'a str, &'a str, &'a [&'a str]);
+/// A row's position, effect allele, other allele, whether the PGS Catalog looked that one up, and weights, one per
+/// score of its file.
+type Row<'a> = ((u8, u32), &'a str, &'a str, bool, &'a [&'a str]);
 
 /// How to read one file's rows.
 struct Reader<'a> {
@@ -632,6 +647,8 @@ struct Catalog {
     other: Option<usize>,
     /// The other alleles that the PGS Catalog looked up for a score without that column.
     looked_up: Option<usize>,
+    /// Where the PGS Catalog has a row's position from.
+    source: Option<usize>,
     description: Option<usize>,
     dominant: Option<usize>,
     recessive: Option<usize>,
@@ -755,6 +772,7 @@ fn read_table(
                 weight: required("effect_weight")?,
                 other,
                 looked_up: if other.is_none() { find("hm_inferOtherAllele") } else { None },
+                source: find("hm_source"),
                 description: find("variant_description"),
                 dominant: find("is_dominant"),
                 recessive: find("is_recessive"),
@@ -889,7 +907,6 @@ impl Reader<'_> {
                         continue;
                     }
                 }
-                block.looked_up |= catalog.looked_up.and_then(|column| fields.get(column)).is_some_and(|text| !text.is_empty());
                 inheritance = catalog.inheritance(&fields).ok_or_else(|| {
                     format!("Score file '{}' line {line_number}: the row is both dominant and recessive.", self.path.display())
                 })?;
@@ -899,7 +916,7 @@ impl Reader<'_> {
                 None => self.table_row(&fields, line_number)?,
             };
             let here = [(self.file, line_number)];
-            let (key, effect, other, weights) = match row {
+            let (key, effect, other, looked_up, weights) = match row {
                 Ok(row) => row,
                 Err(reason) => {
                     block.skipped.add(reason, 1, &here);
@@ -923,7 +940,7 @@ impl Reader<'_> {
             if unknown_other {
                 block.skipped.add("the other_allele is N, which no variant carries", 1, &here);
             }
-            let pair = block.pairs.id(effect, other);
+            let pair = block.pairs.id(effect, other, looked_up);
             for ((column, region), text) in (0..).zip(&self.regions).zip(weights) {
                 if text.is_empty() {
                     continue;
@@ -988,7 +1005,7 @@ impl Reader<'_> {
                 self.path.display()
             )
         })?;
-        Ok(Ok(((chromosome, position), effect, other, weights)))
+        Ok(Ok(((chromosome, position), effect, other, false, weights)))
     }
 }
 
@@ -1029,13 +1046,16 @@ impl Catalog {
             .ok_or(NO_POSITION)?;
         let effect = field(self.effect).ok_or("no effect_allele")?;
         field(self.weight).ok_or("no effect_weight")?;
+        let found = self.looked_up.and_then(field);
         let other = self
             .other
-            .or(self.looked_up)
             .and_then(field)
-            .or_else(|| other_allele_in_description(field(self.description?)?, effect))
-            .unwrap_or(".");
-        Ok((key, effect, other, &fields[self.weight..=self.weight]))
+            .or(found)
+            .or_else(|| other_allele_in_description(field(self.description?)?, effect));
+        // It looks at the places it has from Ensembl. A place from the author or by liftover was not looked at.
+        let looked_up = found.is_some()
+            || (other.is_none() && self.looked_up.is_some() && self.source.and_then(field) == Some("ENSEMBL"));
+        Ok((key, effect, other.unwrap_or("."), looked_up, &fields[self.weight..=self.weight]))
     }
 }
 
@@ -1086,7 +1106,7 @@ mod tests {
     }
 
     fn describe(weights: &Weights, weight: &Weight) -> String {
-        let (effect, other) = &weights.pairs()[weight.pair as usize];
+        let (effect, other) = &weights.pairs().pairs[weight.pair as usize];
         let (chromosome, position) = weight.key();
         let name = &weights.names[weight.column as usize];
         format!("{chromosome}:{position} {effect} {other} {name} {}", nearest_f64(weight.digits, weight.exponent))

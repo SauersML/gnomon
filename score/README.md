@@ -137,13 +137,19 @@ not name an allele that nobody has: where the row's G is not among the alleles o
 can be that C on the other strand, or the G of a C>G variant that nobody here carries. In a score that is as
 written it is not turned. Where the score's other rows show no strand, or both, it counts only if it fits as
 written and is left out otherwise.
-The exception is a PGS Catalog file whose missing other alleles the Catalog looked up (`hm_inferOtherAllele`).
-A row for which it found none has an effect allele that is not known there as written, so that row is turned
-by itself where it fits on the other strand alone. The other alleles it found are on the strand of the genotypes,
-so of such a row only the effect allele is turned. PGS000041 is such a score. Of its 2,512 rows, 1,806 could be
-judged by the two common alleles that Ensembl gives: 912 are as written, 892 are on the other strand, and 2 could
-be either. Of the 892, the Catalog found no other allele for 771 and gives the REF for 121, whose effect allele as
-written is known there as a rare one.
+The exception is a PGS Catalog file whose missing other alleles the Catalog looked up at Ensembl
+(`hm_inferOtherAllele`, where `hm_source` is `ENSEMBL`). It finds the alleles known at the place beside the effect
+allele as written, on the strand of the genotypes:
+
+- A row for which it found none has an effect allele that is not known there as written, so that row is turned by
+  itself where it fits on the other strand alone.
+- Of a row for which it found some, only the effect allele is turned. That allele is known at the place as written
+  too, and genotypes may be without it. So the row is turned only in a score that is on the other strand or has
+  rows on both, and does not show the strand itself.
+
+PGS000041 is such a score. Of its 2,512 rows, 1,806 could be judged by the two common alleles that Ensembl gives: 912
+are as written, 892 are on the other strand, and 2 could be either. Of the 892, the Catalog found no other allele for
+771 and gives the REF for 121, whose effect allele as written is known there as a rare one.
 
 The run says how many variants were turned, and how many were left out for this with their share of the score's weight, and `.matched.tsv` says
 it for each score. The share is that among the rows the genotypes hold, so a score with a share close to

@@ -28,7 +28,7 @@
 //! A row [`crate::score::weights`] leaves out for want of a position or an additive weight has no line there.
 //! The [`Coverage`] counts it.
 
-use crate::score::site::{BothWays, RowMatch, ScoreStrand, Strand, trimmed};
+use crate::score::site::{BothWays, RowMatch, Strand, trimmed};
 use crate::score::types::chromosome_label;
 use std::io::{self, Write};
 use std::path::Path;
@@ -67,15 +67,15 @@ pub struct Strands {
 }
 
 impl Strands {
-    /// Adds a row of `score` with this `weight`. `whole` says whether the genotypes name both alleles at its site.
-    pub(crate) fn add(&mut self, weight: f64, row: &BothWays, score: ScoreStrand, whole: bool) {
-        match row.speaks_for(score, whole) {
+    /// Adds a row with this `weight` of a score on this `strand`. `whole` says whether the genotypes name both alleles at its site.
+    pub(crate) fn add(&mut self, weight: f64, row: &BothWays, strand: Strand, whole: bool) {
+        match row.speaks_for(whole) {
             Some(Strand::Written) => self.written += 1,
             Some(Strand::Other) => self.other += 1,
             Some(Strand::Unknown | Strand::Unshown) | None => {}
         }
-        self.either += u64::from(row.follows(score));
-        match row.on(score) {
+        self.either += u64::from(row.follows());
+        match row.on(strand) {
             RowMatch::EitherStrand => self.open.add(weight),
             met @ RowMatch::Scores(_) => self.turned += u64::from(met != row.written),
             RowMatch::NoVariant | RowMatch::Several => {}

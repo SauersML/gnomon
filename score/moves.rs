@@ -9,7 +9,7 @@
 use crate::calls::{SiteBatch, listed_variants};
 use crate::output::write_atomically;
 use crate::pipeline_error::PipelineError;
-use crate::score::site::{BothWays, RowMatch, ScoreStrand, Site, SiteAllele, TurnedPairs, UNSEEN, add_row};
+use crate::score::site::{RowMatch, Site, SiteAllele, Strand, UNSEEN, add_row};
 use crate::score::types::{chromosome_label, parse_chromosome_label};
 use crate::score::unmatched::Strands;
 use crate::score::weights::{Factor, LOST_HEADER, MOVES_HEADER, Pairs, Weight, Weights};
@@ -32,39 +32,31 @@ pub(crate) type Alleles<'a> = (&'a str, &'a str);
 
 /// The rows of the scores, as their files have them and on the other strand.
 pub(crate) struct BothStrands<'a> {
-    pairs: &'a [(Box<str>, Box<str>)],
-    turned: TurnedPairs,
+    pairs: &'a Pairs,
     /// The strand of each score's rows that do not show theirs.
-    strands: Vec<ScoreStrand>,
+    strands: Vec<Strand>,
 }
 
 impl<'a> BothStrands<'a> {
     /// The rows that do not show their strand are as written until [`Self::settle`] says otherwise.
     pub(crate) fn new(weights: &'a Weights) -> Self {
-        let pairs = weights.pairs();
-        Self { pairs, turned: TurnedPairs::new(pairs), strands: weights.strands() }
+        Self { pairs: weights.pairs(), strands: vec![Strand::default(); weights.rows.len()] }
     }
 
     /// Settles each score's strand by its rows that show theirs.
     pub(crate) fn settle(&mut self, strands: &[Strands]) {
-        self.strands.iter_mut().zip(strands).for_each(|(score, rows)| score.strand = rows.strand());
+        self.strands.iter_mut().zip(strands).for_each(|(strand, rows)| *strand = rows.strand());
     }
 
     /// The alleles of a weight's row, as written and on the other strand.
     fn alleles(&self, weight: &Weight) -> (Alleles<'_>, Option<Alleles<'_>>) {
-        let (effect, other) = &self.pairs[weight.pair as usize];
-        ((&**effect, &**other), self.turned.of(weight.pair, self.strands[weight.column as usize]))
-    }
-
-    /// How a weight's row meets what `meets` looks in, as written and on the other strand.
-    fn both(&self, weight: &Weight, meets: impl Fn(&str, &str) -> RowMatch) -> BothWays {
-        let (written, turned) = self.alleles(weight);
-        BothWays::new(written, turned, meets)
+        let (effect, other) = &self.pairs.pairs[weight.pair as usize];
+        ((&**effect, &**other), self.pairs.turned(weight.pair))
     }
 
     /// How a weight's row meets it on the strand that counts, and its alleles there.
     pub(crate) fn meet(&self, weight: &Weight, meets: impl Fn(&str, &str) -> RowMatch) -> (RowMatch, Alleles<'_>) {
-        let both = self.both(weight, meets);
+        let both = self.pairs.both(weight.pair, meets);
         let met = both.on(self.strands[weight.column as usize]);
         let (written, turned) = self.alleles(weight);
         (met, turned.filter(|_| met != both.written).unwrap_or(written))
@@ -221,9 +213,9 @@ impl Moves {
             return None;
         };
         let weight = weight.parse::<f64>().ok().filter(|weight| weight.is_finite())?;
-        let missing = (key(missing)?, self.pairs.id(allele, other));
+        let missing = (key(missing)?, self.pairs.id(allele, other, false));
         let at = self.neighbors.len();
-        self.neighbors.push(Neighbor { key: key(neighbor)?, pair: self.pairs.id(its_allele, its_other), weight });
+        self.neighbors.push(Neighbor { key: key(neighbor)?, pair: self.pairs.id(its_allele, its_other, false), weight });
         match self.missing.last_mut() {
             Some((last, neighbors)) if *last == missing => neighbors.end += 1,
             _ => self.missing.push((missing, at..at + 1)),
@@ -235,7 +227,7 @@ impl Moves {
     /// more of one allele is a copy less of the other.
     fn find(&self, key: (u8, u32), effect: &str, other: &str) -> Option<(f64, Range<usize>)> {
         [(1.0, effect, other), (-1.0, other, effect)].into_iter().find_map(|(sign, effect, other)| {
-            let pair = self.pairs.find(effect, other)?;
+            let pair = self.pairs.find(effect, other, false)?;
             let at = self.missing.binary_search_by_key(&(key, pair), |(variant, _)| *variant).ok()?;
             Some((sign, self.missing[at].1.clone()))
         })
@@ -255,10 +247,10 @@ impl Moves {
         let mut strands = vec![Strands::default(); rows.strands.len()];
         for weight in held.iter().filter(|weight| weight.of_row()) {
             let listed = sites.site_of(weight, rows);
-            let listed = listed.map(|site| rows.both(weight, |effect, other| site.scored(effect, other)));
+            let listed = listed.map(|site| rows.pairs.both(weight.pair, |effect, other| site.scored(effect, other)));
             let (row, whole) = match listed.filter(|row| !row.fits_nowhere()) {
                 Some(row) => (row, sites.rows(weight.key()).all(|(_, alleles, _)| alleles.0 != UNSEEN && alleles.1 != UNSEEN)),
-                None => (rows.both(weight, |effect, other| self.meets(weight.key(), effect, other)), true),
+                None => (rows.pairs.both(weight.pair, |effect, other| self.meets(weight.key(), effect, other)), true),
             };
             let score = weight.column as usize;
             strands[score].add(weight.value(), &row, rows.strands[score], whole);
