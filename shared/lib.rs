@@ -1,4 +1,4 @@
-#![feature(portable_simd)]
+#![feature(portable_simd, stmt_expr_attributes)]
 #![deny(unused_variables)]
 #![deny(dead_code)]
 #![deny(unused_imports)]

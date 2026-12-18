@@ -1,6 +1,8 @@
 use super::*;
 use crate::map::genotypes::DenseBlockSource;
-use crate::map::testing::{DirectPackedSource, single_chromosome_keys, synthetic_genotypes};
+use crate::map::testing::{
+    DirectPackedSource, single_chromosome_keys, synthetic_genotypes, with_threads,
+};
 use faer::Side;
 use faer::linalg::solvers::Llt as FaerLlt;
 
@@ -86,12 +88,10 @@ fn pass<S: VariantBlockSource>(
     windows: &LdWindows,
     threads: usize,
 ) -> [Vec<f64>; 4] {
-    let (statistics, ld) = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .expect("thread pool")
-        .install(|| statistics_and_ld_weights(source, 64, windows, Progress::Silent))
-        .expect("ld weights");
+    let (statistics, ld) = with_threads(threads, || {
+        statistics_and_ld_weights(source, 64, windows, Progress::Silent)
+    })
+    .expect("ld weights");
     let scaler = statistics.scaler;
     [
         ld.weights,

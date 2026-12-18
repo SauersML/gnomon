@@ -1,4 +1,5 @@
 use super::*;
+use crate::map::testing::{bits, transposed_product, with_threads};
 
 /// `C = V·diag(λ)·Vᵀ` for the reflector `V = I − 2vvᵀ`, which is orthonormal and its own
 /// inverse: the eigenpairs are known exactly and a product costs two updates of rank one, so
@@ -209,16 +210,7 @@ fn the_same_bits_come_out_at_any_thread_count() {
                 ..params(k, n)
             };
             let mut op = reflected(spectrum.clone(), 21);
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .expect("thread pool")
-                .install(|| solve(&mut op, k, params))
-        };
-        let bits = |matrix: &Mat<f64>| -> Vec<u64> {
-            (0..matrix.ncols())
-                .flat_map(|col| (0..matrix.nrows()).map(move |row| matrix[(row, col)].to_bits()))
-                .collect()
+            with_threads(threads, || solve(&mut op, k, params))
         };
         let serial = run(1);
         for threads in [2, 3, 8] {
@@ -298,12 +290,7 @@ fn a_cohort_smaller_than_the_search_space_is_solved_to_rounding() {
         assert!(residual <= 2e-9, "{n}, {k}: {residual:.1e}");
         assert_eq!(pairs.diagnostics.determined, Some(k), "{n}, {k}");
         assert_values(&pairs, &spectrum, 1e-9);
-        let mut overlap = Mat::<f64>::zeros(k, k);
-        gram_rows(
-            overlap.as_mut(),
-            pairs.vectors.as_ref(),
-            pairs.vectors.as_ref(),
-        );
+        let overlap = transposed_product(&pairs.vectors, &pairs.vectors);
         let apart = distance(&overlap, &Mat::identity(k, k));
         assert!(apart <= 1e-12, "{n}, {k}: off orthonormal by {apart:.1e}");
     }
@@ -440,8 +427,7 @@ fn a_block_almost_inside_the_basis_extends_it_exactly() {
     let (along, beta, rank) =
         extend_basis(&[inside.as_ref()], z.as_mut(), 0.0, orthonormalize_panels);
     assert_eq!(rank, 3);
-    let mut shared = Mat::<f64>::zeros(width, width);
-    gram_rows(shared.as_mut(), inside.as_ref(), z.as_ref());
+    let shared = transposed_product(&inside, &z);
     assert!(shared.as_ref().norm_l2() <= 1e-13, "{shared:?}");
     assert!(distance(&rebuilt(&inside, &along, &z, &beta), &image) <= 1e-13);
 }
@@ -471,8 +457,7 @@ fn dependent_columns_are_found_in_their_panel_and_behind_it() {
         assert_eq!(rank, expected);
         let off = distance(&rebuilt(&nothing, &none, &q, &r), &image) / image.as_ref().norm_l2();
         assert!(off <= 1e-14, "{off:.1e} of the block is lost");
-        let mut overlap = Mat::<f64>::zeros(width, width);
-        gram_rows(overlap.as_mut(), q.as_ref(), q.as_ref());
+        let overlap = transposed_product(&q, &q);
         for col in 0..width {
             for row in 0..width {
                 let unit = f64::from(u8::from(row == col && overlap[(col, col)] > 0.5));

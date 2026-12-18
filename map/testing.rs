@@ -1,10 +1,12 @@
 use super::fit::compute_variant_statistics;
 use super::genotypes::{ChosenPeople, DenseBlockSource, HardCallPacked, VariantBlockSource};
 use super::model::{HwePcaModel, HweScaler};
+use super::partitioned::gram_rows;
 use super::progress::{Progress, Stage, StageProgress};
 use super::store::pack_calls;
 use super::variant_filter::{MatchKind, VariantKey};
 use core::fmt;
+use faer::Mat;
 use std::convert::Infallible;
 use std::error::Error;
 
@@ -105,7 +107,10 @@ impl VariantBlockSource for DirectPackedSource<'_> {
 
     fn hard_call_packed(&mut self) -> Option<HardCallPacked<'_>> {
         let view = HardCallPacked::new(&self.packed, self.bytes_per_variant, self.n_variants);
-        Some(view.of_variants(None, self.match_kinds.as_deref()).of_people(self.people.as_ref()))
+        Some(
+            view.of_variants(None, self.match_kinds.as_deref())
+                .of_people(self.people.as_ref()),
+        )
     }
 }
 
@@ -148,20 +153,67 @@ pub(super) fn single_chromosome_keys(n_variants: usize) -> Vec<VariantKey> {
         .collect()
 }
 
-/// A cohort small enough to check by hand and wide enough to be full rank.
-///
-/// Standardization centres every variant column, so the row space of X lives
-/// in the `n−1` dimensions orthogonal to the all-ones vector; 40 columns
-/// drawn over 9 samples span all of it. Fitting `n−1` components therefore
-/// gives a decomposition that is exact rather than truncated, which is what
-/// lets the reconstruction below be an equality instead of a projection.
-pub(super) const INVARIANT_SAMPLES: usize = 9;
+/// A fit of 9 people at 40 variants with all of its 8 components.
+pub(super) fn small_model() -> HwePcaModel {
+    let data = synthetic_genotypes(9, 40);
+    let mut source = DenseBlockSource::new(&data, 9, 40).expect("dense source");
+    HwePcaModel::fit_k(&mut source, 8).expect("fit succeeds")
+}
 
-pub(super) const INVARIANT_VARIANTS: usize = 40;
+/// Calls that repeat one of `axes` hidden ones for three people in four and are drawn for the
+/// rest, so that the cohort has as many components that stand apart.
+pub(super) fn structured_genotypes(n_samples: usize, n_variants: usize, axes: usize) -> Vec<f64> {
+    let mut state = 0x6A09_E667_F3BC_C909u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let hidden: Vec<u64> = (0..n_samples * axes).map(|_| next() % 3).collect();
+    let mut data = Vec::with_capacity(n_samples * n_variants);
+    for variant in 0..n_variants {
+        for calls in hidden.chunks(axes) {
+            let call = if next() % 4 == 0 {
+                next() % 3
+            } else {
+                calls[variant % axes]
+            };
+            data.push(call as f64);
+        }
+    }
+    data
+}
 
-pub(super) fn invariant_fit() -> HwePcaModel {
-    let data = synthetic_genotypes(INVARIANT_SAMPLES, INVARIANT_VARIANTS);
-    let mut source =
-        DenseBlockSource::new(&data, INVARIANT_SAMPLES, INVARIANT_VARIANTS).expect("dense source");
-    HwePcaModel::fit_k(&mut source, INVARIANT_SAMPLES - 1).expect("fit succeeds")
+/// Entries between −1 and 1.
+pub(super) fn random_matrix(rows: usize, cols: usize, seed: u64) -> Mat<f64> {
+    let mut state = seed;
+    Mat::from_fn(rows, cols, |_, _| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+    })
+}
+
+/// `aᵀ·b`.
+pub(super) fn transposed_product(a: &Mat<f64>, b: &Mat<f64>) -> Mat<f64> {
+    let mut product = Mat::zeros(a.ncols(), b.ncols());
+    gram_rows(product.as_mut(), a.as_ref(), b.as_ref());
+    product
+}
+
+/// Every entry to the last bit, column by column.
+pub(super) fn bits(matrix: &Mat<f64>) -> Vec<u64> {
+    (0..matrix.ncols())
+        .flat_map(|col| (0..matrix.nrows()).map(move |row| matrix[(row, col)].to_bits()))
+        .collect()
+}
+
+pub(super) fn with_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .expect("thread pool")
+        .install(work)
 }

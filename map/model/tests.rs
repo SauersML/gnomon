@@ -1,5 +1,5 @@
 use super::*;
-use crate::map::testing::invariant_fit;
+use crate::map::testing::small_model;
 
 /// Statistics do not depend on how the stream was cut into blocks.
 #[test]
@@ -117,7 +117,7 @@ fn calls_are_centred_scaled_and_weighted_by_their_own_variant() {
 
 #[test]
 fn portable_model_json_does_not_duplicate_training_coordinates() {
-    let model = invariant_fit();
+    let model = small_model();
     let value = serde_json::to_value(&model).expect("serialize fitted model");
     assert!(value.get("sample_basis").is_none());
     assert!(value.get("sample_scores").is_none());
@@ -150,7 +150,7 @@ fn portable_model_json_does_not_duplicate_training_coordinates() {
 
 #[test]
 fn model_json_rejects_inconsistent_dimensions_and_invalid_scalers() {
-    let model = serde_json::to_value(invariant_fit()).unwrap();
+    let model = serde_json::to_value(small_model()).unwrap();
     for (pointer, replacement) in [
         ("/n_variants", serde_json::json!(1)),
         ("/scaler/frequencies", serde_json::json!([])),
