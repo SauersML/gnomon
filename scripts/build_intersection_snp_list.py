@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Download SNP source files, parse chr:pos loci, and compute global intersection.
+"""Makes data/snp_intersection_final_hg38_chrpos.txt, the sites that all of SOURCE_URLS have.
 
-Default URL source is a markdown file containing one URL per line.
-The script assumes all sources are on the same genome build.
+Each source is intersected with the others on its genome build, GRCh37 or GRCh38. The sites on
+GRCh37 are then moved to GRCh38, and those that both sets have are written.
 """
 
 from __future__ import annotations
@@ -25,8 +25,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Iterable, Iterator
 
-
-URL_RE = re.compile(r"^https?://\S+$")
 
 # Hardcoded source URLs for intersection/build-inference runs.
 SOURCE_URLS = [
@@ -240,20 +238,6 @@ def detect_build_from_text(lines: Iterable[str]) -> str | None:
     if "genomebuild,37" in joined or "genomebuild\t37" in joined:
         return "GRCh37"
     return None
-
-
-def read_urls(md_path: Path) -> list[str]:
-    seen: set[str] = set()
-    urls: list[str] = []
-    for raw in md_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not URL_RE.match(line):
-            continue
-        if line in seen:
-            continue
-        seen.add(line)
-        urls.append(line)
-    return urls
 
 
 def local_name_for_url(url: str) -> str:
@@ -571,12 +555,6 @@ def sample_zip_member_lines(path: Path, max_lines: int = 200) -> tuple[str, list
                     if len(out) >= max_lines:
                         break
     return member, out
-
-
-def sniff_delim(line: str) -> str:
-    if line.count("\t") >= line.count(","):
-        return "\t"
-    return ","
 
 
 def parse_illumina_assay_section(lines: Iterable[str]) -> set[str]:
