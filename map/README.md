@@ -119,7 +119,9 @@ sample has a call for and how much noisier that makes it. See
   the samples the fit actually used — the whole cohort unless `--keep` narrowed
   it.
 * **`hwe_summary.tsv`** – Key/value table with overall counts, per-component
-  explained variance, and explained-variance ratios.
+  explained variance, explained-variance ratios, and `new_person_scale`: how far from
+  zero new people land on an axis, compared with the fitted ones. An axis that does not
+  stand out of the noise has none.
 * **`hwe_scores.bin`** (+ **`hwe_scores.metadata.json`**) – The fitted samples'
   own PC scores, in the same self-contained matrix container `gnomon project`
   writes (column-major `f64`, `IID` row IDs embedded, `kind = "scores"`), so the
@@ -203,12 +205,11 @@ of threads, and from a `.bed` as from a VCF with the same calls.
   `noise_factor` takes every site as evidence of its own, so it is the cautious number.
 * *Shrinkage* pulls every new person towards zero, by the same factor on an axis whatever
   calls they have. An axis is drawn through the fitted people, their own noise included, and a
-  new person does not share that noise. Axes far above the noise hardly shrink. On an axis
-  whose variance is only a few times that of the noise, new people land at a fraction of the
-  distance at which the fit put people like them. `1 − noise/variance` is a first guess of the
-  factor, and too high on weak axes. `variance` is the axis's `explained_variance` in
-  `hwe_summary.tsv`, and `noise` is what `total_variance` leaves for the other axes, divided by
-  their number: the people fitted, less one, less the axes that show structure.
+  new person does not share that noise. Axes far above the noise hardly shrink. The fit says
+  the factor it expects on each axis in `hwe_summary.tsv`: a `new_person_scale_PC4` of 0.73
+  means that on PC4 new people lie at about 73 % of the distance of those the map was made
+  from. It follows from the variance of the axis and from the mean and the spread of the
+  variances of noise.
 
 gnomon does not correct the shrinkage. So compare new people with other projected people, and
 not with the scores of the fit, on any axis where the factor is not close to 1. More people in the fit
@@ -231,12 +232,12 @@ What shrinkage does to them with all of their calls. PC1 to PC3 part four groups
 PC4 to PC11 the close populations within each. *Scale of new people* is the factor itself, measured
 between where the fitted and the new people of each population are on average.
 
-| people fitted | axes | variance of each | scale of new people | `1 − noise/variance` |
-|---:|---|---:|---:|---:|
-| 600 | PC1 to PC3 | 3.91 % | 0.96 | 0.96 |
-| 600 | PC4 to PC11 | 0.28 % | 0.39 | 0.49 |
-| 2,400 | PC1 to PC3 | 3.79 % | 0.99 | 0.99 |
-| 2,400 | PC4 to PC11 | 0.16 % | 0.73 | 0.76 |
+| people fitted | axes | variance of each | scale of new people |
+|---:|---|---:|---:|
+| 600 | PC1 to PC3 | 3.91 % | 0.96 |
+| 600 | PC4 to PC11 | 0.28 % | 0.39 |
+| 2,400 | PC1 to PC3 | 3.79 % | 0.99 |
+| 2,400 | PC4 to PC11 | 0.16 % | 0.73 |
 
 Real people differ from these: their linkage reaches further, some are relatives, and calls go missing
 in stretches. None of that is measured here.

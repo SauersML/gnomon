@@ -130,13 +130,11 @@ def at_home(axes, places):
     return home / people
 
 
-def expected_scale(summary, people):
+def expected_scale(summary):
     """What the fit says of each axis: its share of the variance, and the scale of new people on it."""
-    told = {name: value for name, value in table(summary)}
-    variances = [float(told["explained_variance_PC%d" % (j + 1)]) for j in range(AXES)]
-    total = float(told["total_variance"])
-    noise = (total - sum(variances)) / (people - 1 - AXES)
-    return [(value / total, 1 - noise / value) for value in variances]
+    told = dict(table(summary))
+    return [tuple(float(told["%s_PC%d" % (name, j + 1)]) for name in ("explained_variance_ratio", "new_person_scale"))
+            for j in range(AXES)]
 
 
 # --------------------------------------------------------------------------------- the tables
@@ -186,14 +184,14 @@ def main():
         for model, people in [("few", FITTED // FEWER), ("many", FITTED)]:
             fitted = centres(matrix("%s/%s.hwe_scores.bin" % (root, model)))
             found = centres(project("new", model)[0])
-            told = expected_scale("%s/%s.hwe_summary.tsv" % (root, model), people)
+            told = expected_scale("%s/%s.hwe_summary.tsv" % (root, model))
             for first, end in [(0, FAR - 1), (FAR - 1, AXES)]:
                 axes = range(first, end)
                 rows.append(["{:,}".format(people), "PC%d to PC%d" % (first + 1, end),
                              "%.2f %%" % (100 * mean(told[j][0] for j in axes)),
                              "%.2f" % mean(slope(found[j], fitted[j]) for j in axes),
                              "%.2f" % mean(told[j][1] for j in axes)])
-        markdown(["people fitted", "axes", "variance of each", "scale of new people", "`1 - noise/variance`"], rows)
+        markdown(["people fitted", "axes", "variance of each", "scale of new people", "`new_person_scale`"], rows)
 
 
 if __name__ == "__main__":

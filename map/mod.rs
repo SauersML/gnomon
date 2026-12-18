@@ -18,6 +18,7 @@ pub mod progress;
 pub mod project;
 pub mod project_command;
 pub mod projection_model;
+mod shrinkage;
 pub(crate) mod store;
 #[cfg(test)]
 mod testing;

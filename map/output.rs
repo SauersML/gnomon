@@ -7,6 +7,7 @@
 use super::model::HwePcaModel;
 use super::io::SampleRecord;
 use super::projection_model::{ProjectionModel, SourceIdentity, projection_file_path};
+use super::shrinkage::new_person_scales;
 use crate::files::is_remote_path;
 use crate::output::{prefixed_path, write_atomically};
 use faer::MatRef;
@@ -142,6 +143,11 @@ pub fn save_fit_summary_at(
         }
         for (axis, ratio) in model.explained_variance_ratio().iter().enumerate() {
             writeln!(out, "explained_variance_ratio_PC{}\t{ratio}", axis + 1)?;
+        }
+        for (axis, scale) in new_person_scales(model).into_iter().flatten().enumerate() {
+            if let Some(scale) = scale {
+                writeln!(out, "new_person_scale_PC{}\t{scale}", axis + 1)?;
+            }
         }
         let Some(diagnostics) = model.fit_diagnostics() else {
             return Ok(());
