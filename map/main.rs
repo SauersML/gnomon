@@ -1667,12 +1667,12 @@ mod fit_source_tests {
                         "{case}"
                     );
 
-                    let first = super::tests::read_projection_scores_column_major(
-                        &prefixed_path(&prefix, "hwe_scores.bin"),
-                        SAMPLES,
-                        1,
-                    )
-                    .unwrap();
+                    // The first component, behind a header of 32 bytes.
+                    let scores = fs::read(prefixed_path(&prefix, "hwe_scores.bin")).unwrap();
+                    let first: Vec<f64> = scores[32..][..8 * SAMPLES]
+                        .chunks_exact(8)
+                        .map(|score| f64::from_le_bytes(score.try_into().unwrap()))
+                        .collect();
                     // Scores add up to zero, so this is the correlation with sex.
                     let between: f64 = first
                         .iter()
