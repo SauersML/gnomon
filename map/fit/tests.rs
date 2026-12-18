@@ -9,37 +9,40 @@ use crate::map::testing::{
 use faer::Accum;
 use std::path::Path;
 
-/// With every allele counted the other way round `X` becomes `−X`, and every eigenvector
-/// comes back negated unless the fit decides the signs.
+/// With every allele counted the other way round `X` becomes `−X`. The people keep their coordinates, and
+/// the loadings are negated.
 #[test]
-fn components_are_stated_in_a_canonical_sign() {
+fn people_keep_their_coordinates_whichever_allele_is_counted() {
     const PEOPLE: usize = 400;
     const VARIANTS: usize = 120;
-    let data = structured_genotypes(PEOPLE, VARIANTS, 3);
-    let recoded: Vec<f64> = data.iter().map(|&call| 2.0 - call).collect();
-    let [model, other] = [&data, &recoded].map(|calls| {
-        let mut source = DenseBlockSource::new(calls, PEOPLE, VARIANTS).expect("dense source");
-        HwePcaModel::fit(&mut source, 3, FitOptions::default()).expect("model fit")
+    // Two groups of the same calls each, whose people lie equally far on either side of zero.
+    let mirrored = (0..PEOPLE * VARIANTS).map(|at| {
+        let (variant, group) = (at / PEOPLE, at % PEOPLE % 2);
+        if group == variant % 2 { 0.0 } else { (1 + variant % 3 % 2) as f64 }
     });
-    for (loadings, others) in model.loadings.col_iter().zip(other.loadings.col_iter()) {
-        let pivot = loadings
-            .iter()
-            .copied()
-            .max_by(|a, b| a.abs().total_cmp(&b.abs()));
-        assert!(pivot.is_some_and(|pivot| pivot > 0.0), "{pivot:?} leads");
-        for (one, other) in loadings.iter().zip(others.iter()) {
-            assert!((one - other).abs() <= 1e-10, "{one} and {other}");
+    for (data, components) in [(structured_genotypes(PEOPLE, VARIANTS, 3), 3), (mirrored.collect(), 1)] {
+        let recoded: Vec<f64> = data.iter().map(|&call| 2.0 - call).collect();
+        let [model, other] = [&data, &recoded].map(|calls| {
+            let mut source = DenseBlockSource::new(calls, PEOPLE, VARIANTS).expect("dense source");
+            HwePcaModel::fit(&mut source, components, FitOptions::default()).expect("model fit")
+        });
+        for (ours, others, sign) in [(&model.sample_scores, &other.sample_scores, 1.0), (&model.loadings, &other.loadings, -1.0)] {
+            for (ours, others) in ours.col_iter().zip(others.col_iter()) {
+                for (one, other) in ours.iter().zip(others.iter()) {
+                    assert!((one - sign * other).abs() <= 1e-9 * (1.0 + one.abs()), "{one} and {other}");
+                }
+            }
         }
     }
 
-    // A tie goes to the first, and the basis and the scores turn with the loadings.
-    let mut loadings = Mat::from_fn(4, 1, |row, _| [0.5, -2.0, 2.0, 1.0][row]);
-    let mut basis = Mat::from_fn(2, 1, |row, _| [1.0, -1.0][row]);
-    let mut scores = Mat::from_fn(2, 1, |row, _| [3.0, -3.0][row]);
-    canonicalize_component_signs(&mut loadings, &mut basis, &mut scores);
+    // A tie goes to the first, whatever the last bits say, and the loadings and the basis turn with the scores.
+    let mut loadings = Mat::from_fn(2, 1, |row, _| [0.5, 2.0][row]);
+    let mut basis = Mat::from_fn(3, 1, |row, _| [0.5, -1.0, 1.0][row]);
+    let mut scores = Mat::from_fn(3, 1, |row, _| [1.5, -3.0, 3.0f64.next_up()][row]);
+    settle_component_signs(&mut loadings, &mut basis, &mut scores);
     assert_eq!(
-        [loadings[(1, 0)], basis[(0, 0)], scores[(0, 0)]],
-        [2.0, -1.0, -3.0]
+        [loadings[(1, 0)], basis[(1, 0)], scores[(1, 0)]],
+        [-2.0, 1.0, 3.0]
     );
 }
 

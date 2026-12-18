@@ -126,9 +126,9 @@ sample has a call for and how much noisier that makes it. See
   writes (column-major `f64`, `IID` row IDs embedded, `kind = "scores"`), so the
   same readers work on both. Row order matches `samples.tsv`.
 
-The sign of a component means nothing, and rounding would pick it. The fit makes the
-largest loading of each component positive, the first of them on a tie, so that two fits
-of the same data agree in sign.
+The sign of a component means nothing, and rounding would pick it. The fit gives the person
+farthest from zero on each component a positive coordinate, so that two fits of the same data
+agree in sign, from any format. Of people equally far, to a millionth, the first decides.
 
 ## The eigensolver
 

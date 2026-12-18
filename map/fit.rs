@@ -186,7 +186,7 @@ impl HwePcaModel {
             let inverse = sigma.recip();
             zip!(loadings.col_mut(component)).for_each(|unzip!(value)| *value *= inverse);
         }
-        canonicalize_component_signs(&mut loadings, &mut sample_basis, &mut sample_scores);
+        settle_component_signs(&mut loadings, &mut sample_basis, &mut sample_scores);
 
         // 1 to rounding.
         let component_weighted_norms_sq = (0..loadings.ncols())
@@ -285,24 +285,23 @@ pub(super) fn compute_variant_statistics(
     Ok(statistics)
 }
 
-/// Negates every component whose largest-magnitude loading is negative (the
-/// first such entry on a tie), in the loadings, the sample basis and the scores.
+/// Negates every component on which the person farthest from zero has a negative coordinate, in the
+/// loadings, the sample basis and the scores.
 ///
 /// An eigenvector's sign is arbitrary, so roundoff would pick it: two builds that agree on
-/// every eigenvalue to the last digit could hand back a component negated.
-fn canonicalize_component_signs(
+/// every eigenvalue to the last digit could hand back a component negated. The people decide and not the
+/// loadings, since those have the other sign where a file names a variant's alleles the other way round.
+/// Of the people within a millionth of the farthest the first decides, as two that lie equally far on
+/// either side differ in their last bits alone.
+fn settle_component_signs(
     loadings: &mut Mat<f64>,
     basis: &mut Mat<f64>,
     scores: &mut Mat<f64>,
 ) {
     for component in 0..loadings.ncols() {
-        let mut pivot = 0.0f64;
-        zip!(loadings.col(component)).for_each(|unzip!(value)| {
-            if value.abs() > pivot.abs() {
-                pivot = *value;
-            }
-        });
-        if pivot < 0.0 {
+        let farthest = scores.col(component).iter().fold(0.0f64, |farthest, value| farthest.max(value.abs()));
+        let decides = |value: &&f64| value.abs() >= farthest * (1.0 - 1e-6);
+        if scores.col(component).iter().find(decides).is_some_and(|value| *value < 0.0) {
             for matrix in [&mut *loadings, &mut *basis, &mut *scores] {
                 zip!(matrix.col_mut(component)).for_each(|unzip!(value)| *value = -*value);
             }
