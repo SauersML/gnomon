@@ -4,7 +4,7 @@
 //! from the reference genome. Those are calls too, of the reference allele in everyone, and
 //! without them everyone lands in the wrong place.
 
-use super::matching::{Match, Strand};
+use super::matching::Match;
 use super::model_calls::Overlap;
 use super::projection_model::ProjectionModel;
 
@@ -83,12 +83,12 @@ impl Overlap<'_> {
             census.variants, census.swapped
         );
         let conventions = matcher.evidence.conventions();
-        match conventions.strand {
-            Strand::Same => {}
-            Strand::Other => eprintln!(
+        match conventions.flipped {
+            Some(false) => {}
+            Some(true) => eprintln!(
                 "The genotypes read the other strand than the model, and are read accordingly"
             ),
-            Strand::Mixed => eprintln!(
+            None => eprintln!(
                 "The genotypes read some SNPs on the other strand than the model, so A/T and C/G SNPs, which do not show their strand, are left out"
             ),
         }

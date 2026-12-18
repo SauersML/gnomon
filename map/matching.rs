@@ -68,15 +68,13 @@ pub(crate) struct Candidate {
 /// What the records seen so far show about the dataset.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Evidence {
-    /// SNPs that are not palindromic, by strand.
-    same_strand: usize,
-    other_strand: usize,
-    /// Unambiguous matches, by allele order.
-    same_order: usize,
-    other_order: usize,
-    /// Those of them that are no indels, by allele order. An indel in the other order
-    /// may be another variant, which says nothing about the order.
+    /// SNPs that are not palindromic, on the model's strand and on the other.
+    strands: [usize; 2],
+    /// Unambiguous matches, in the model's allele order and in the other.
     orders: [usize; 2],
+    /// Those of them that are no indels. An indel in the other order may be another variant,
+    /// which says nothing about the order.
+    sure_orders: [usize; 2],
     /// SNP records at a model SNP whose alleles do not fit it.
     misfits: usize,
     /// Model SNPs inside a gVCF's blocks.
@@ -88,51 +86,30 @@ pub(crate) struct Evidence {
 impl Evidence {
     fn count(&mut self, fit: Fit) {
         if fit.kind == Kind::Snp {
-            let strand = if fit.flipped {
-                &mut self.other_strand
-            } else {
-                &mut self.same_strand
-            };
-            *strand += 1;
+            self.strands[usize::from(fit.flipped)] += 1;
         }
         // Where a `.bim` puts a `0` depends on which allele these people carry.
         if !fit.ambiguous && !fit.alone && fit.kind != Kind::Palindrome {
-            let order = if fit.swapped {
-                &mut self.other_order
-            } else {
-                &mut self.same_order
-            };
-            *order += 1;
+            self.orders[usize::from(fit.swapped)] += 1;
             if fit.kind != Kind::Indel {
-                self.orders[usize::from(fit.swapped)] += 1;
+                self.sure_orders[usize::from(fit.swapped)] += 1;
             }
         }
     }
 
     pub fn telling_snps(&self) -> usize {
-        self.same_strand + self.other_strand
+        self.strands.iter().sum()
     }
 
     pub fn conventions(&self) -> Conventions {
-        let agree = |share: usize, rest: usize| {
-            share > 0 && share * 100 >= (share + rest) * CONVENTION_PERCENT
-        };
         Conventions {
-            strand: if self.telling_snps() == 0 || agree(self.same_strand, self.other_strand) {
-                Strand::Same
-            } else if agree(self.other_strand, self.same_strand) {
-                Strand::Other
-            } else {
-                Strand::Mixed
-            },
-            swapped: if agree(self.same_order, self.other_order) {
+            flipped: if self.telling_snps() == 0 {
                 Some(false)
-            } else if agree(self.other_order, self.same_order) {
-                Some(true)
             } else {
-                None
+                prevailing(self.strands)
             },
-            always_swapped: match (self.orders[0], self.orders[1]) {
+            swapped: prevailing(self.orders),
+            always_swapped: match (self.sure_orders[0], self.sure_orders[1]) {
                 (1.., 0) => Some(false),
                 (0, 1..) => Some(true),
                 _ => None,
@@ -186,17 +163,22 @@ fn build_named(name: &str) -> Option<GenomeBuild> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Strand {
-    Same,
-    Other,
-    Mixed,
+/// Whether a dataset follows the second of two ways rather than the first, by how many variants
+/// show each, or `None` when they do not agree.
+fn prevailing([first, second]: [usize; 2]) -> Option<bool> {
+    let agree = |share: usize| share > 0 && share * 100 >= (first + second) * CONVENTION_PERCENT;
+    if agree(first) {
+        Some(false)
+    } else {
+        agree(second).then_some(true)
+    }
 }
 
 /// How the dataset as a whole writes alleles, next to the model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Conventions {
-    pub strand: Strand,
+    /// Whether it reads the other strand. `None` when it reads both.
+    pub flipped: Option<bool>,
     /// Whether it lists them in the other order. `None` when it follows no order.
     pub swapped: Option<bool>,
     /// The same without an exception. Calls of a reference allele that the dataset does
@@ -210,11 +192,7 @@ impl Conventions {
     /// or `None` when it is not this variant or does not show that it is.
     pub fn read(self, fit: Fit) -> Option<bool> {
         match (fit.kind, self.swapped) {
-            (Kind::Palindrome, _) => match self.strand {
-                Strand::Same => Some(fit.swapped),
-                Strand::Other => Some(!fit.swapped),
-                Strand::Mixed => None,
-            },
+            (Kind::Palindrome, _) => self.flipped.map(|flipped| fit.swapped != flipped),
             (Kind::Indel, Some(swapped)) => (fit.swapped == swapped).then_some(swapped),
             (Kind::Indel, None) if fit.ambiguous => None,
             (Kind::Covered, _) => self.always_swapped,
