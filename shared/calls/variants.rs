@@ -2640,7 +2640,7 @@ mod tests {
         let expected = [
             row(120, "C", ".", first),
             row(150, "C", "T", [some(1), some(0), some(2)]),
-            row(150, "C", "<NON_REF>", [some(0); 3]),
+            row(150, "C", ".", [some(0); 3]),
             // Two blocks cover it.
             row(166, "T", ".", first),
             row(166, "T", ".", [some(0), some(0), None]),
@@ -2670,7 +2670,7 @@ mod tests {
             let unknown = [
                 row(120, "N", ".", first),
                 row(150, "C", "T", [some(1), some(0), some(2)]),
-                row(150, "C", "<NON_REF>", [some(0); 3]),
+                row(150, "C", ".", [some(0); 3]),
                 row(165, "N", ".", first),
                 row(165, "N", ".", [some(0), some(0), None]),
                 row(166, "N", ".", first),
