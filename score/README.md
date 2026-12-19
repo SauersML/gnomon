@@ -305,8 +305,9 @@ gnomon score adapted/cohort.scores cohort
 - The panel, the list and the scores have to be on one genome build.
 
 The weight moves by the coefficients of the missing variant's regression on up to 16 variants within
-500,000 base pairs. Each population's mean is taken out first, so that a difference between populations is
-not taken for a link between two variants.
+500,000 base pairs. It is fitted on everybody at once, so it also learns from differences between
+populations. That keeps the averages of populations closer to those of the full score, also of populations
+that are not in the panel.
 
 A weight moves only where that helps people who were not used for the fit. The panel's people are split
 into five parts, and each part is predicted from the other four. Over all ancestry groups together, the
