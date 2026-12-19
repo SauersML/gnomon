@@ -206,23 +206,23 @@ impl Decoding<'_> {
         // A track of dosages says nothing of a later ALT than the first.
         let read = alts <= 1 || alt == 1;
         if kind & DOSED != 0 {
-            pass_dosages(&mut rest, people, kind, |person, dosage| {
-                if !read {
-                    return Ok(());
-                }
-                if let Some(dosages) = &mut dosages {
+            match dosages {
+                _ if !read => pass_dosages(&mut rest, people, kind, |_, _| Ok(())),
+                Some(dosages) => pass_dosages(&mut rest, people, kind, |person, dosage| {
                     match dosage {
                         rounding::NONE => {}
                         0..=0x8000 => dosages[person] = i32::from(dosage),
                         _ => return Err(refused("it holds a dosage above two copies")),
                     }
-                    return Ok(());
-                }
-                if let Some(copies) = whole_copies(dosage).filter(|_| tracks::get(categories, person) == MISSING) {
-                    tracks::set(categories, person, copies);
-                }
-                Ok(())
-            })?;
+                    Ok(())
+                }),
+                None => pass_dosages(&mut rest, people, kind, |person, dosage| {
+                    if let Some(copies) = whole_copies(dosage).filter(|_| tracks::get(categories, person) == MISSING) {
+                        tracks::set(categories, person, copies);
+                    }
+                    Ok(())
+                }),
+            }?;
         } else if kind & DOSAGE_PHASED != 0 {
             return Err(refused("its record says how dosages are phased, and holds none"));
         }
@@ -248,9 +248,17 @@ fn pass_dosages(
     };
     let count = listed.as_ref().map_or(people, Vec::len);
     let stored = rest.take(2 * count)?.as_chunks::<2>().0;
-    for (index, dosage) in stored.iter().enumerate() {
-        let person = listed.as_ref().map_or(index, |listed| listed[index] as usize);
-        visit(person, u16::from_le_bytes(*dosage))?;
+    match &listed {
+        None => {
+            for (person, dosage) in stored.iter().enumerate() {
+                visit(person, u16::from_le_bytes(*dosage))?;
+            }
+        }
+        Some(listed) => {
+            for (&person, dosage) in listed.iter().zip(stored) {
+                visit(person as usize, u16::from_le_bytes(*dosage))?;
+            }
+        }
     }
     if kind & DOSAGE_PHASED != 0 {
         let phased = if listed.is_none() { people } else { rest.count_bits(count)? };

@@ -52,9 +52,14 @@ impl<'r> Rest<'r> {
 
     /// Which of the next `count` bits are set.
     pub(super) fn set_bits(&mut self, count: usize) -> Result<Vec<u32>, PipelineError> {
-        let mut set = Vec::new();
-        for (at, &byte) in (0u32..).step_by(8).zip(self.take(count.div_ceil(8))?) {
-            set.extend((0..8u32).filter(|&bit| byte >> bit & 1 == 1).map(|bit| at + bit));
+        let bytes = self.take(count.div_ceil(8))?;
+        let mut set = Vec::with_capacity(bytes.iter().map(|byte| byte.count_ones() as usize).sum());
+        for (at, &byte) in (0u32..).step_by(8).zip(bytes) {
+            let mut left = byte;
+            while left != 0 {
+                set.push(at + left.trailing_zeros());
+                left &= left - 1;
+            }
         }
         set.truncate(set.partition_point(|&bit| (bit as usize) < count));
         Ok(set)
