@@ -16,7 +16,7 @@ use crate::calls::dosage::{Dose, pass as beyond_rounding};
 use crate::calls::{Calls, Chrom, Positions, SiteBatch, Unit};
 use crate::score::blocks::BlockPartition;
 use crate::score::site::{
-    BothWays, RowMatch, Site, SiteAllele, Strand, UNSEEN, add_row, match_lone_row, names_no_alternate, trimmed,
+    BothWays, RowMatch, Site, SiteAllele, Strand, UNSEEN, add_row, match_lone_row, trimmed,
 };
 use crate::score::unmatched::{Lost, Rows, Strands, Unmatched, UnmatchedRows, alleles_seen};
 use crate::score::weights::{Factor, Pairs, Weight};
@@ -416,12 +416,13 @@ impl<'w> Join<'w> {
             let measure = Measure { row, first: !first_is_reference, one_allele };
             measured[variant].push(measure);
             if one_allele && without.last().is_none_or(|last| last.row != row) {
-                without.push(measure);
+                without.push(Measure { first: batch.alleles.get(row).0 == UNSEEN, ..measure });
             }
         }
         for (variant, rows) in site.variants().iter().zip(&mut measured) {
-            // Beside other ALTs, a gVCF's placeholder is every allele that its record does not name.
-            if variant.alternate != UNSEEN && names_no_alternate(variant.alternate) {
+            // Two copies of the one allele of any row are no copy of what a record leaves unnamed.
+            if variant.alternate == UNSEEN {
+                rows.retain(|measure| !measure.one_allele);
                 rows.extend(&without);
             }
             rows.sort_by_key(|measure| measure.one_allele);
