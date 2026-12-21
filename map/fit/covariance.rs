@@ -62,10 +62,14 @@ impl<'a> StandardizedCovarianceOp<'a> {
 
     /// Hands `multiply` the genotypes as the source's 2-bit calls, ready for blocks of `width`
     /// columns, and what to tell about progress. `None` for a source that has no such calls.
-    fn with_packed<T>(
+    ///
+    /// Run the packed product on a Rayon worker so each short parallel loop need not
+    /// wake an outside caller. Only the packed reader can wait on its independent
+    /// read-ahead thread here. Streamed readers use the pool to decode their tiles.
+    fn with_packed<T: Send>(
         &mut self,
         width: usize,
-        multiply: impl FnOnce(&Product<'_>, &(dyn Fn(usize) + Sync)) -> T,
+        multiply: impl FnOnce(&Product<'_>, &(dyn Fn(usize) + Sync)) -> T + Send,
     ) -> Option<T> {
         let scale = self.scale();
         let packed = self.source.hard_call_packed()?;
@@ -76,7 +80,9 @@ impl<'a> StandardizedCovarianceOp<'a> {
             genotypes.add_row_squares(scale, &mut self.sample_variances);
         }
         let progress = &self.progress;
-        Some(multiply(&genotypes, &|variants| progress.advance(variants)))
+        Some(rayon::scope(|_| {
+            multiply(&genotypes, &|variants| progress.advance(variants))
+        }))
     }
 
     /// Whether [`Self::apply_gram`] can be used: only the source's 2-bit calls can be
