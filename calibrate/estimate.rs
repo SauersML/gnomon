@@ -336,6 +336,11 @@ fn fit_survival(
         .iter()
         .zip(column(data, WEIGHT_COLUMN))
         .any(|(&event, &weight)| event == 1.0 && weight > 0.0);
+    if has_competing_event {
+        log::warn!(
+            "The competing event can take much longer to fit than the target event. Training waits for both fits."
+        );
+    }
     // One fit leaves most of a machine's cores idle, so the two events are fitted side by side on
     // gam's pool, each fanning out as it would alone. Neither sees the other's results.
     let top_level = gam::parallel::at_top_level();
